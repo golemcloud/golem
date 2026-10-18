@@ -118,11 +118,17 @@ pub(super) enum OpsRoute {
     DeploymentCompare(DeploymentCompareRoute),
 }
 
-#[derive(Debug)]
 pub(super) struct OpsWorkspace {
     active_destination: OpsDestination,
     tab_offset: std::cell::Cell<usize>,
     routes: [Vec<OpsRoute>; OpsDestination::ALL.len()],
+    pub(in crate::tui) overview: overview::OverviewState,
+    pub(in crate::tui) deployments: deployments::DeploymentsState,
+    pub(in crate::tui) metrics: metrics::MetricsState,
+    pub(in crate::tui) oplog: oplog::OplogState,
+    pub(in crate::tui) configuration: configuration::ConfigurationState,
+    pub(in crate::tui) stream: stream::StreamState,
+    pub(in crate::tui) ssh: ssh::SshState,
 }
 
 impl Default for OpsWorkspace {
@@ -131,6 +137,13 @@ impl Default for OpsWorkspace {
             active_destination: OpsDestination::Overview,
             tab_offset: std::cell::Cell::new(0),
             routes: std::array::from_fn(|_| vec![OpsRoute::Root]),
+            overview: overview::OverviewState::default(),
+            deployments: deployments::DeploymentsState::default(),
+            metrics: metrics::MetricsState::default(),
+            oplog: oplog::OplogState::default(),
+            configuration: configuration::ConfigurationState::default(),
+            stream: stream::StreamState::default(),
+            ssh: ssh::SshState::default(),
         }
     }
 }

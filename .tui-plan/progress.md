@@ -1,5 +1,15 @@
 # Progress
 
+## 2026-10-18: Ops Page State Ownership
+
+- Moved Overview, Deployments, Metrics, Oplog, Configuration, Stream, and SSH
+  state under `OpsWorkspace` without adding another route or focus model.
+- Kept Agents and the shared environment summary in `TuiApp` as explicit next
+  migrations because their provider and metadata-cache boundaries still cross
+  the shell.
+- Preserved the existing event, input, rendering, help, and hit-geometry
+  behavior. Those dispatch paths remain the next delegation slice.
+
 ## 2026-10-18: TUI Module And Navigation Vocabulary
 
 - Reserved `App` for the root `TuiApp` controller and renamed the nested Ops

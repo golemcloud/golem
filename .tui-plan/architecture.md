@@ -23,10 +23,12 @@ name a nested workspace or a deployed Golem application. `OpsWorkspace`
 currently owns the stable destination, tab viewport, and typed route stacks.
 One `OpsEvent` boundary now groups Ops timers, provider completions, Stream
 traffic, and SSH results below the runtime event. Its payload contracts live in
-the Ops module and retain context and request generations. Page state still
-lives in focused modules held by `TuiApp`; the next low-level extraction moves
-page input, update, render, help, and geometry behind that boundary without
-changing their contracts.
+the Ops module and retain context and request generations. `OpsWorkspace` owns
+the existing modular Overview, Deployments, Metrics, Oplog, Configuration,
+Stream, and SSH page states. Agents and the shared environment summary remain
+in `TuiApp` until their provider and cache boundaries are extracted. The next
+low-level extraction moves page input, update, render, help, and geometry behind
+the workspace boundary without changing their contracts.
 
 Navigation vocabulary has one meaning per term:
 

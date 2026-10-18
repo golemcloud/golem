@@ -122,14 +122,7 @@ fn preview_app(case_id: &str) -> TuiApp {
         agents: AgentsState::default(),
         agent_actions: None,
         ops_environment: OpsEnvironmentState::default(),
-        overview: OverviewState::default(),
-        deployments: DeploymentsState::default(),
-        metrics: MetricsState::default(),
         metrics_range_form: None,
-        oplog: OplogState::default(),
-        configuration: ConfigurationState::default(),
-        stream: StreamState::default(),
-        ssh: SshState::default(),
         next_command_id: 1,
         selected_target: SelectedTarget {
             context: TuiContextInfo {
@@ -223,27 +216,27 @@ fn preview_app(case_id: &str) -> TuiApp {
             last_agent_ingest_unix_nanos: Some(now.saturating_sub(4_000_000_000)),
         };
         app.ops_environment.snapshot = Some(preview_environment_snapshot());
-        app.overview.observability.value = Some(OverviewObservability {
+        app.ops.overview.observability.value = Some(OverviewObservability {
             capability: Some(capability),
         });
-        app.stream.status = StreamStatus::Connected;
-        app.stream.target = Some(AgentIdentity {
+        app.ops.stream.status = StreamStatus::Connected;
+        app.ops.stream.target = Some(AgentIdentity {
             component: "checkout".into(),
             agent_id: "checkout(cart-17)".into(),
         });
-        app.stream.unread = 3;
+        app.ops.stream.unread = 3;
     }
     match case_id {
         "ops-agent-detail" => populate_agent_detail(&mut app),
         "ops-ssh" => populate_ssh(&mut app),
         "ops-oplog" => {
             populate_oplog(&mut app);
-            app.oplog.selected = 3;
+            app.ops.oplog.selected = 3;
         }
         "ops-oplog-entries" => {
             populate_oplog(&mut app);
-            app.oplog.representation = OplogRepresentation::Entries;
-            app.oplog.selected = 1;
+            app.ops.oplog.representation = OplogRepresentation::Entries;
+            app.ops.oplog.selected = 1;
         }
         "ops-stream" => populate_stream(&mut app),
         "ops-metrics-dashboard" => populate_metrics_dashboard(&mut app),
@@ -259,37 +252,42 @@ fn populate_ssh(app: &mut TuiApp) {
     let target = app.agents.agents[0].identity();
     app.ops.open_agent(target.clone());
     app.ops.open_ssh(target.clone());
-    app.ssh.target = Some(target);
-    app.ssh.status = SshStatus::Ready;
-    app.ssh.editor = Some(SshEditorServices::offline());
-    app.ssh.push(
+    app.ops.ssh.target = Some(target);
+    app.ops.ssh.status = SshStatus::Ready;
+    app.ops.ssh.editor = Some(SshEditorServices::offline());
+    app.ops.ssh.push(
         SshLineKind::Status,
         "Connected with the Agent's bound `bash` tool".into(),
     );
-    app.ssh.push(
+    app.ops.ssh.push(
         SshLineKind::Command,
         "pwd && find . -maxdepth 2 -type f".into(),
     );
-    app.ssh.push(SshLineKind::Stdout, "/workspace".into());
-    app.ssh
+    app.ops.ssh.push(SshLineKind::Stdout, "/workspace".into());
+    app.ops
+        .ssh
         .push(SshLineKind::Stdout, "./config/app.toml".into());
-    app.ssh.push(SshLineKind::Stdout, "./data/orders.db".into());
-    app.ssh.push(SshLineKind::Status, "exit 0 · 34ms".into());
-    app.ssh.input = "tail -n 20 logs/ag".into();
-    app.ssh.cursor = app.ssh.input.len();
-    app.ssh.completion.candidates = vec![
+    app.ops
+        .ssh
+        .push(SshLineKind::Stdout, "./data/orders.db".into());
+    app.ops
+        .ssh
+        .push(SshLineKind::Status, "exit 0 · 34ms".into());
+    app.ops.ssh.input = "tail -n 20 logs/ag".into();
+    app.ops.ssh.cursor = app.ops.ssh.input.len();
+    app.ops.ssh.completion.candidates = vec![
         SshCompletionCandidate {
             value: "logs/agent.log".into(),
             kind: SshCompletionKind::File,
             start: 11,
-            end: app.ssh.input.len(),
+            end: app.ops.ssh.input.len(),
             append_space: true,
         },
         SshCompletionCandidate {
             value: "logs/agent-errors.log".into(),
             kind: SshCompletionKind::File,
             start: 11,
-            end: app.ssh.input.len(),
+            end: app.ops.ssh.input.len(),
             append_space: true,
         },
     ];
@@ -338,7 +336,7 @@ fn populate_oplog(app: &mut TuiApp) {
         from_unix_nanos: None,
         to_unix_nanos: None,
     });
-    app.oplog.agents = vec![
+    app.ops.oplog.agents = vec![
         OplogAgent {
             component: checkout.component.clone(),
             agent_id: checkout.agent_id.clone(),
@@ -348,7 +346,7 @@ fn populate_oplog(app: &mut TuiApp) {
             agent_id: orders.agent_id.clone(),
         },
     ];
-    app.oplog.entries = vec![
+    app.ops.oplog.entries = vec![
         preview_oplog_entry(&checkout, 1846, "AgentInvocationFinished", None),
         preview_oplog_entry(&checkout, 1845, "End", Some(1843)),
         preview_oplog_entry(&checkout, 1844, "Log", None),
@@ -358,11 +356,11 @@ fn populate_oplog(app: &mut TuiApp) {
         preview_oplog_entry(&orders, 917, "AgentInvocationStarted", None),
         preview_oplog_entry(&orders, 916, "AgentInvocationStarted", None),
     ];
-    app.oplog.progress = vec![
+    app.ops.oplog.progress = vec![
         preview_oplog_progress(&checkout, 1844, true),
         preview_oplog_progress(&orders, 918, false),
     ];
-    app.oplog.paused = true;
+    app.ops.oplog.paused = true;
 }
 
 fn preview_oplog_entry(
@@ -446,10 +444,10 @@ fn populate_stream(app: &mut TuiApp) {
         agent_id: "checkout(cart-17)".into(),
     };
     app.ops.open_stream(target.clone());
-    app.stream.target = Some(target);
-    app.stream.status = StreamStatus::Connected;
+    app.ops.stream.target = Some(target);
+    app.ops.stream.status = StreamStatus::Connected;
     let timestamp = golem_common::model::Timestamp::now_utc();
-    app.stream.events = [
+    app.ops.stream.events = [
         AgentStreamItem::Stdout {
             timestamp,
             message: "cart restored with 3 items".into(),
@@ -472,18 +470,18 @@ fn populate_stream(app: &mut TuiApp) {
     ]
     .into_iter()
     .collect();
-    app.stream.buffered_bytes = 284;
-    app.stream.server_missed = 2;
-    app.stream.locally_dropped = 1;
+    app.ops.stream.buffered_bytes = 284;
+    app.ops.stream.server_missed = 2;
+    app.ops.stream.locally_dropped = 1;
 }
 
 fn populate_metrics_dashboard(app: &mut TuiApp) {
     let now = preview_now();
     let range = preview_metric_range(now);
-    app.metrics.source = LocalMetricSource::Agents;
-    app.metrics.mode = MetricsMode::Dashboard;
-    app.metrics.time_range = Some(range);
-    app.metrics.dashboard = Some(LocalMetricDashboardResponse {
+    app.ops.metrics.source = LocalMetricSource::Agents;
+    app.ops.metrics.mode = MetricsMode::Dashboard;
+    app.ops.metrics.time_range = Some(range);
+    app.ops.metrics.dashboard = Some(LocalMetricDashboardResponse {
         source: LocalMetricSource::Agents,
         range,
         generated_at_unix_nanos: now,
@@ -612,11 +610,11 @@ fn populate_metrics_dashboard(app: &mut TuiApp) {
 fn populate_metrics_explore(app: &mut TuiApp) {
     let now = preview_now();
     let range = preview_metric_range(now);
-    app.metrics.source = LocalMetricSource::Agents;
-    app.metrics.mode = MetricsMode::Explore;
-    app.metrics.focus = MetricsFocus::Chart;
-    app.metrics.time_range = Some(range);
-    app.metrics.agent_scope = vec![
+    app.ops.metrics.source = LocalMetricSource::Agents;
+    app.ops.metrics.mode = MetricsMode::Explore;
+    app.ops.metrics.focus = MetricsFocus::Chart;
+    app.ops.metrics.time_range = Some(range);
+    app.ops.metrics.agent_scope = vec![
         AgentIdentity {
             component: "checkout".into(),
             agent_id: "checkout(cart-17)".into(),
@@ -626,7 +624,7 @@ fn populate_metrics_explore(app: &mut TuiApp) {
             agent_id: "orders(order-04)".into(),
         },
     ];
-    app.metrics.families = vec![
+    app.ops.metrics.families = vec![
         preview_metric_family(
             "golem.agent.invocations",
             "Agent invocation events",
@@ -649,7 +647,7 @@ fn populate_metrics_explore(app: &mut TuiApp) {
             12,
         ),
     ];
-    app.metrics.series = vec![
+    app.ops.metrics.series = vec![
         preview_metric_series(
             "checkout-rate",
             "rate",
@@ -675,8 +673,8 @@ fn populate_metrics_explore(app: &mut TuiApp) {
             now,
         ),
     ];
-    app.metrics.selected_series_keys = vec!["checkout-rate".into(), "orders-rate".into()];
-    app.metrics.series_samples = vec![
+    app.ops.metrics.selected_series_keys = vec!["checkout-rate".into(), "orders-rate".into()];
+    app.ops.metrics.series_samples = vec![
         preview_series_samples(
             "checkout-rate",
             now,
@@ -690,9 +688,9 @@ fn populate_metrics_explore(app: &mut TuiApp) {
             "rate",
         ),
     ];
-    app.metrics.chart_cursor = Some(6);
-    app.metrics.families_next_cursor = Some("family-page-2".into());
-    app.metrics.series_next_cursor = Some("series-page-2".into());
+    app.ops.metrics.chart_cursor = Some(6);
+    app.ops.metrics.families_next_cursor = Some("family-page-2".into());
+    app.ops.metrics.series_next_cursor = Some("series-page-2".into());
 }
 
 fn preview_metric_stat(
@@ -848,7 +846,7 @@ fn preview_now() -> i64 {
 
 fn populate_deployments(app: &mut TuiApp) {
     app.ops_environment.snapshot = Some(preview_environment_snapshot());
-    app.deployments.history = (1..=12)
+    app.ops.deployments.history = (1..=12)
         .rev()
         .map(|revision| DeploymentRecord {
             revision,
@@ -856,7 +854,7 @@ fn populate_deployments(app: &mut TuiApp) {
             hash: format!("d933d8d24db984b94aa{revision:02}"),
         })
         .collect();
-    app.deployments.details.insert(
+    app.ops.deployments.details.insert(
         12,
         DeploymentRevisionDetails {
             revision: 12,
@@ -900,8 +898,8 @@ fn populate_deployments(app: &mut TuiApp) {
 
 fn populate_configuration(app: &mut TuiApp) {
     let context_id = TuiContextId::new(1);
-    let (generation, scope, kind) = app.configuration.begin_load(context_id);
-    app.configuration.finish(
+    let (generation, scope, kind) = app.ops.configuration.begin_load(context_id);
+    app.ops.configuration.finish(
         generation,
         context_id,
         Ok(ConfigurationRefreshPayload {
@@ -937,6 +935,6 @@ fn populate_configuration(app: &mut TuiApp) {
             ],
         }),
     );
-    app.configuration.cycle_focus(true);
-    debug_assert_eq!(app.configuration.focus(), ConfigurationFocus::Items);
+    app.ops.configuration.cycle_focus(true);
+    debug_assert_eq!(app.ops.configuration.focus(), ConfigurationFocus::Items);
 }

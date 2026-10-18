@@ -16,7 +16,10 @@
 - [x] Add horizontal scrollable Ops tab bar and direct leader navigation.
 - [x] Reserve `App` for `TuiApp`, align page modules with destinations, and use
   `mod.rs` for directory-backed TUI modules.
-- [ ] Introduce `OpsWorkspace` and delegate render/input/help/actions from the shell.
+- [x] Move modular Overview, Deployments, Metrics, Oplog, Configuration,
+  Stream, and SSH page state into `OpsWorkspace`.
+- [~] Delegate Ops input, update, render, help, actions, and hit geometry from
+  the shell to `OpsWorkspace` and its page modules.
 - [x] Introduce a typed `OpsEvent` boundary before moving page update loops out
   of the shell; do not create a second route or focus model during extraction.
 - [~] Add shared async, collection, details, time-range, and chart state.
