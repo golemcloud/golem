@@ -19,9 +19,12 @@ animation ticks, and refresh timers.
 
 `TuiApp` owns shell, Dev, overlay, Job, and context state plus one `OpsApp`.
 `OpsApp` currently owns the stable destination, tab viewport, and typed route
-stacks. Page state still lives in focused modules held by `TuiApp`; the next
-low-level extraction introduces one `OpsEvent` boundary, then moves page input,
-update, render, help, and geometry without changing their contracts.
+stacks. One `OpsEvent` boundary now groups Ops timers, provider completions,
+Stream traffic, and SSH results below the runtime event. Its payload contracts
+live in the Ops module and retain context and request generations. Page state
+still lives in focused modules held by `TuiApp`; the next low-level extraction
+moves page input, update, render, help, and geometry behind that boundary
+without changing their contracts.
 
 The target `OpsApp` boundary owns:
 

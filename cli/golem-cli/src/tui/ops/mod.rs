@@ -14,6 +14,7 @@
 
 pub(super) mod activity;
 pub(super) mod deployments;
+pub(super) mod event;
 pub(super) mod metrics;
 pub(super) mod overview;
 pub(super) mod resources;

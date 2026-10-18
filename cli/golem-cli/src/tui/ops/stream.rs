@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::AgentIdentity;
+use super::event::OpsEvent;
 use crate::command_handler::{AgentStreamConsumer, AgentStreamItem, Handlers};
 use crate::context::Context;
 use crate::model::agent::RawAgentId;
@@ -284,20 +285,20 @@ impl AgentStreamConsumer for TuiStreamConsumer {
         self.connected.store(true, Ordering::Release);
         let _ = self
             .control_tx
-            .send(TuiEvent::StreamMessage {
+            .send(TuiEvent::Ops(OpsEvent::StreamMessage {
                 generation: self.generation,
                 message: StreamMessage::Connected,
-            })
+            }))
             .await;
     }
 
     async fn consume(&self, item: AgentStreamItem) {
         let _ = self
             .output_tx
-            .send(TuiEvent::StreamMessage {
+            .send(TuiEvent::Ops(OpsEvent::StreamMessage {
                 generation: self.generation,
                 message: StreamMessage::Item(item),
-            })
+            }))
             .await;
     }
 }
@@ -333,14 +334,14 @@ pub(in crate::tui) async fn run_session(
         let delay = reconnect_delay(attempt);
         let error = result.err().map(|error| format!("{error:#}"));
         control_tx
-            .send(TuiEvent::StreamMessage {
+            .send(TuiEvent::Ops(OpsEvent::StreamMessage {
                 generation,
                 message: StreamMessage::Reconnecting {
                     attempt,
                     delay,
                     error,
                 },
-            })
+            }))
             .await?;
         tokio::time::sleep(delay).await;
     }

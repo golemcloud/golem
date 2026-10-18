@@ -49,6 +49,20 @@ follow-up and is tracked below rather than being presented as complete.
 - Made direct Agent SSH navigation materialize the Agent ancestor before the
   SSH route, so keyboard and pointer back-navigation have the same path.
 
+## 2026-10-18: Ops Event Boundary
+
+- Grouped Agent, environment, deployment, Metrics, Oplog, resource, Stream,
+  and SSH completion traffic under one typed `TuiEvent::Ops(OpsEvent)` runtime
+  boundary.
+- Kept terminal input, Dev PTY traffic, context switching, and authentication
+  outside the Ops contract, so the two execution models cannot be mixed by a
+  page update.
+- Moved the Agent and environment refresh payload contracts into the Ops event
+  module and retained every request-generation and context-identity check.
+- Added one shell dispatcher as the extraction seam. Page state and update
+  loops remain in `TuiApp` until they can move behind this boundary without a
+  second route or focus model.
+
 ## 2026-10-16: Native Agent SSH Checkpoint
 
 - Split SSH's reusable connection, bound-tool validation, submission, cwd, and

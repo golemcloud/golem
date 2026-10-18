@@ -27,20 +27,12 @@ pub(crate) mod terminal_screen;
 mod visual;
 mod widgets;
 
-use crate::command_handler::{
-    EmbeddedSshResult, SshCompletionCandidate, SshEditorServices, SshSession,
-};
-use app::{AgentRefreshPayload, ContextSwitchResult, OpsEnvironmentSnapshot};
+use app::ContextSwitchResult;
 use context_executor::TuiContextTaskResult;
 use crossterm::event::Event;
 use golem_client::model::EnvironmentWithDetails;
 use nested_cli::{NestedCliEvent, NestedCliTarget};
-use ops::activity::ActivityRefreshPayload;
-use ops::deployments::DeploymentsPayload;
-use ops::metrics::MetricsRefreshPayload;
-use ops::overview::OverviewObservability;
-use ops::resources::ResourcesRefreshPayload;
-use ops::stream::StreamMessage;
+use ops::event::OpsEvent;
 use tokio::sync::oneshot;
 
 pub use app::run;
@@ -57,62 +49,7 @@ enum TuiEvent {
     },
     SpinnerTick(u64),
     ServerSpinnerTick(u64),
-    AgentRefreshTick,
-    AgentRefreshSpinnerTick {
-        generation: u64,
-    },
-    AgentRefreshFinished {
-        generation: u64,
-        append: bool,
-        result: TuiContextTaskResult<AgentRefreshPayload>,
-    },
-    OpsEnvironmentRefreshFinished {
-        generation: u64,
-        result: TuiContextTaskResult<OpsEnvironmentSnapshot>,
-    },
-    OverviewObservabilityFinished {
-        generation: u64,
-        result: TuiContextTaskResult<OverviewObservability>,
-    },
-    DeploymentsRefreshFinished {
-        generation: u64,
-        result: TuiContextTaskResult<DeploymentsPayload>,
-    },
-    MetricsRefreshTick,
-    MetricsRefreshFinished {
-        generation: u64,
-        result: TuiContextTaskResult<MetricsRefreshPayload>,
-    },
-    ActivityRefreshFinished {
-        generation: u64,
-        result: TuiContextTaskResult<ActivityRefreshPayload>,
-    },
-    ResourcesRefreshFinished {
-        generation: u64,
-        result: TuiContextTaskResult<ResourcesRefreshPayload>,
-    },
-    StreamMessage {
-        generation: u64,
-        message: StreamMessage,
-    },
-    StreamSessionFinished {
-        generation: u64,
-        result: TuiContextTaskResult<()>,
-    },
-    SshConnected {
-        generation: u64,
-        result: TuiContextTaskResult<(SshSession, SshEditorServices)>,
-    },
-    SshCompletionFinished {
-        generation: u64,
-        line: String,
-        cursor: usize,
-        candidates: Vec<SshCompletionCandidate>,
-    },
-    SshCommandFinished {
-        generation: u64,
-        result: TuiContextTaskResult<(SshSession, EmbeddedSshResult)>,
-    },
+    Ops(OpsEvent),
     ContextSwitchFinished {
         generation: u64,
         result: TuiContextTaskResult<ContextSwitchResult>,

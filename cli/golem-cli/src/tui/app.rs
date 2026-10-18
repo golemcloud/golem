@@ -61,6 +61,9 @@ use crate::tui::ops::activity::{
 use crate::tui::ops::deployments::{
     self, DeploymentChangeKind, DeploymentExplorerFocus, DeploymentsState, RECENT_LIMIT,
 };
+use crate::tui::ops::event::{
+    AgentRefreshPayload, OpsDeploymentSnapshot, OpsEnvironmentSnapshot, OpsEvent,
+};
 use crate::tui::ops::metrics::{
     self, MAX_EXPLORE_SERIES, MetricsFocus, MetricsLoad, MetricsMode, MetricsQuery, MetricsRange,
     MetricsRefreshPayload, MetricsState,
@@ -100,7 +103,6 @@ use fuzzy_matcher::FuzzyMatcher;
 use fuzzy_matcher::skim::SkimMatcherV2;
 use golem_client::model::{EnvironmentWithDetails, OAuth2WebflowData, ScanCursor};
 use golem_common::base_model::tool::ToolName;
-use golem_common::model::agent::DeployedRegisteredAgentType;
 use golem_common::model::oplog::OplogErrorKind;
 use golem_common::model::{AgentStatus, LogLevel};
 use ratatui::Frame;
@@ -317,7 +319,7 @@ fn spawn_agent_auto_refresh(event_tx: TuiEventSender, stop: Arc<AtomicBool>) {
             if stop.load(Ordering::Relaxed) {
                 return;
             }
-            if event_channel_closed(event_tx.try_send(TuiEvent::AgentRefreshTick)) {
+            if event_channel_closed(event_tx.try_send(TuiEvent::Ops(OpsEvent::AgentRefreshTick))) {
                 return;
             }
         }
@@ -328,7 +330,8 @@ fn spawn_metrics_auto_refresh(event_tx: TuiEventSender) {
     tokio::spawn(async move {
         loop {
             sleep(metrics::REFRESH_INTERVAL).await;
-            if event_channel_closed(event_tx.try_send(TuiEvent::MetricsRefreshTick)) {
+            if event_channel_closed(event_tx.try_send(TuiEvent::Ops(OpsEvent::MetricsRefreshTick)))
+            {
                 return;
             }
         }
@@ -342,9 +345,9 @@ fn spawn_agent_refresh_spinner(generation: u64, event_tx: TuiEventSender, stop: 
             if stop.load(Ordering::Relaxed) {
                 return;
             }
-            if event_channel_closed(
-                event_tx.try_send(TuiEvent::AgentRefreshSpinnerTick { generation }),
-            ) {
+            if event_channel_closed(event_tx.try_send(TuiEvent::Ops(
+                OpsEvent::AgentRefreshSpinnerTick { generation },
+            ))) {
                 return;
             }
         }
@@ -689,79 +692,7 @@ impl TuiApp {
             }
             TuiEvent::SpinnerTick(command_id) => self.handle_spinner_tick(command_id),
             TuiEvent::ServerSpinnerTick(server_id) => self.handle_server_spinner_tick(server_id),
-            TuiEvent::AgentRefreshTick => self.refresh_agents(Some(event_tx)),
-            TuiEvent::AgentRefreshSpinnerTick { generation } => {
-                if self.agents.refresh_running && generation == self.agents.refresh_generation {
-                    self.agents.refresh_spinner_frame =
-                        self.agents.refresh_spinner_frame.wrapping_add(1);
-                }
-            }
-            TuiEvent::AgentRefreshFinished {
-                generation,
-                append,
-                result,
-            } => self.finish_agent_refresh(generation, append, result),
-            TuiEvent::OpsEnvironmentRefreshFinished { generation, result } => {
-                self.finish_ops_environment_refresh(generation, result)
-            }
-            TuiEvent::OverviewObservabilityFinished { generation, result } => {
-                self.finish_overview_observability(generation, result)
-            }
-            TuiEvent::DeploymentsRefreshFinished { generation, result } => {
-                let (context_id, result, logs) = result.into_parts();
-                self.deployments.finish(
-                    generation,
-                    context_id,
-                    result.map_err(|error| agent_refresh_error(error, logs)),
-                );
-            }
-            TuiEvent::MetricsRefreshTick => {
-                if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Metrics
-                    && self.metrics.live
-                {
-                    self.refresh_metrics_live(Some(event_tx));
-                }
-            }
-            TuiEvent::MetricsRefreshFinished { generation, result } => {
-                self.finish_metrics_refresh(generation, result)
-            }
-            TuiEvent::ActivityRefreshFinished { generation, result } => {
-                self.finish_activity_refresh(generation, result)
-            }
-            TuiEvent::ResourcesRefreshFinished { generation, result } => {
-                self.finish_resources_refresh(generation, result)
-            }
-            TuiEvent::StreamMessage {
-                generation,
-                message,
-            } => {
-                let visible = self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Stream;
-                self.stream.apply_message(generation, message, visible);
-            }
-            TuiEvent::StreamSessionFinished { generation, result } => {
-                let (context_id, result, logs) = result.into_parts();
-                self.stream.finish(
-                    generation,
-                    context_id,
-                    result.map_err(|error| agent_refresh_error(error, logs)),
-                );
-            }
-            TuiEvent::SshConnected { generation, result } => {
-                self.finish_ssh_connect(generation, result)
-            }
-            TuiEvent::SshCompletionFinished {
-                generation,
-                line,
-                cursor,
-                candidates,
-            } => self
-                .ssh
-                .finish_completion(generation, line, cursor, candidates),
-            TuiEvent::SshCommandFinished { generation, result } => {
-                self.finish_ssh_command(generation, result)
-            }
+            TuiEvent::Ops(event) => self.handle_ops_event(event, event_tx),
             TuiEvent::ContextSwitchFinished { generation, result } => {
                 self.finish_context_switch(generation, result, event_tx)
             }
@@ -778,6 +709,84 @@ impl TuiApp {
             }
             TuiEvent::AuthPromptFinished => {
                 self.auth_prompt = None;
+            }
+        }
+    }
+
+    fn handle_ops_event(&mut self, event: OpsEvent, event_tx: &TuiEventSender) {
+        match event {
+            OpsEvent::AgentRefreshTick => self.refresh_agents(Some(event_tx)),
+            OpsEvent::AgentRefreshSpinnerTick { generation } => {
+                if self.agents.refresh_running && generation == self.agents.refresh_generation {
+                    self.agents.refresh_spinner_frame =
+                        self.agents.refresh_spinner_frame.wrapping_add(1);
+                }
+            }
+            OpsEvent::AgentRefreshFinished {
+                generation,
+                append,
+                result,
+            } => self.finish_agent_refresh(generation, append, result),
+            OpsEvent::EnvironmentRefreshFinished { generation, result } => {
+                self.finish_ops_environment_refresh(generation, result)
+            }
+            OpsEvent::OverviewObservabilityFinished { generation, result } => {
+                self.finish_overview_observability(generation, result)
+            }
+            OpsEvent::DeploymentsRefreshFinished { generation, result } => {
+                let (context_id, result, logs) = result.into_parts();
+                self.deployments.finish(
+                    generation,
+                    context_id,
+                    result.map_err(|error| agent_refresh_error(error, logs)),
+                );
+            }
+            OpsEvent::MetricsRefreshTick => {
+                if self.active_workspace == Workspace::Ops
+                    && self.ops.active() == OpsDestination::Metrics
+                    && self.metrics.live
+                {
+                    self.refresh_metrics_live(Some(event_tx));
+                }
+            }
+            OpsEvent::MetricsRefreshFinished { generation, result } => {
+                self.finish_metrics_refresh(generation, result)
+            }
+            OpsEvent::ActivityRefreshFinished { generation, result } => {
+                self.finish_activity_refresh(generation, result)
+            }
+            OpsEvent::ResourcesRefreshFinished { generation, result } => {
+                self.finish_resources_refresh(generation, result)
+            }
+            OpsEvent::StreamMessage {
+                generation,
+                message,
+            } => {
+                let visible = self.active_workspace == Workspace::Ops
+                    && self.ops.active() == OpsDestination::Stream;
+                self.stream.apply_message(generation, message, visible);
+            }
+            OpsEvent::StreamSessionFinished { generation, result } => {
+                let (context_id, result, logs) = result.into_parts();
+                self.stream.finish(
+                    generation,
+                    context_id,
+                    result.map_err(|error| agent_refresh_error(error, logs)),
+                );
+            }
+            OpsEvent::SshConnected { generation, result } => {
+                self.finish_ssh_connect(generation, result)
+            }
+            OpsEvent::SshCompletionFinished {
+                generation,
+                line,
+                cursor,
+                candidates,
+            } => self
+                .ssh
+                .finish_completion(generation, line, cursor, candidates),
+            OpsEvent::SshCommandFinished { generation, result } => {
+                self.finish_ssh_command(generation, result)
             }
         }
     }
@@ -4244,7 +4253,7 @@ impl TuiApp {
                 )
                 .await
             },
-            move |result| TuiEvent::StreamSessionFinished { generation, result },
+            move |result| TuiEvent::Ops(OpsEvent::StreamSessionFinished { generation, result }),
         );
         self.stream.attach_task(task);
     }
@@ -4297,7 +4306,7 @@ impl TuiApp {
                 let editor = handler.editor_services(&session).await;
                 Ok((session, editor))
             },
-            move |result| TuiEvent::SshConnected { generation, result },
+            move |result| TuiEvent::Ops(OpsEvent::SshConnected { generation, result }),
         );
     }
 
@@ -4354,7 +4363,7 @@ impl TuiApp {
                 let result = handler.run_embedded(&mut session, script, cancel_rx).await;
                 Ok((session, result))
             },
-            move |result| TuiEvent::SshCommandFinished { generation, result },
+            move |result| TuiEvent::Ops(OpsEvent::SshCommandFinished { generation, result }),
         );
     }
 
@@ -4387,12 +4396,12 @@ impl TuiApp {
         let sender = event_tx.control();
         tokio::task::spawn_blocking(move || {
             let candidates = editor.complete(&line, cursor);
-            let _ = sender.blocking_send(TuiEvent::SshCompletionFinished {
+            let _ = sender.blocking_send(TuiEvent::Ops(OpsEvent::SshCompletionFinished {
                 generation,
                 line,
                 cursor,
                 candidates,
-            });
+            }));
         });
     }
 
@@ -4656,7 +4665,7 @@ impl TuiApp {
             move |launch_context| async move {
                 activity::load(launch_context.into_context(), requests, query, append).await
             },
-            move |result| TuiEvent::ActivityRefreshFinished { generation, result },
+            move |result| TuiEvent::Ops(OpsEvent::ActivityRefreshFinished { generation, result }),
         );
         self.activity.task = Some(task);
     }
@@ -5108,7 +5117,7 @@ impl TuiApp {
                 )
                 .await
             },
-            move |result| TuiEvent::ResourcesRefreshFinished { generation, result },
+            move |result| TuiEvent::Ops(OpsEvent::ResourcesRefreshFinished { generation, result }),
         );
     }
 
@@ -5173,7 +5182,9 @@ impl TuiApp {
             move |launch_context| async move {
                 overview::load_observability(launch_context.into_context()).await
             },
-            move |result| TuiEvent::OverviewObservabilityFinished { generation, result },
+            move |result| {
+                TuiEvent::Ops(OpsEvent::OverviewObservabilityFinished { generation, result })
+            },
         );
         self.overview.observability.attach_task(task);
     }
@@ -5599,7 +5610,7 @@ impl TuiApp {
                 )
                 .await
             },
-            move |result| TuiEvent::MetricsRefreshFinished { generation, result },
+            move |result| TuiEvent::Ops(OpsEvent::MetricsRefreshFinished { generation, result }),
         );
     }
 
@@ -6920,10 +6931,12 @@ impl TuiApp {
                     agent_types,
                 })
             },
-            move |result| TuiEvent::AgentRefreshFinished {
-                generation,
-                append,
-                result,
+            move |result| {
+                TuiEvent::Ops(OpsEvent::AgentRefreshFinished {
+                    generation,
+                    append,
+                    result,
+                })
             },
         );
     }
@@ -7044,7 +7057,9 @@ impl TuiApp {
                     .await?;
                 Ok(ops_environment_snapshot(environment))
             },
-            move |result| TuiEvent::OpsEnvironmentRefreshFinished { generation, result },
+            move |result| {
+                TuiEvent::Ops(OpsEvent::EnvironmentRefreshFinished { generation, result })
+            },
         );
     }
 
@@ -7067,7 +7082,9 @@ impl TuiApp {
                 deployments::load_history(launch_context.into_context(), environment_reference)
                     .await
             },
-            move |result| TuiEvent::DeploymentsRefreshFinished { generation, result },
+            move |result| {
+                TuiEvent::Ops(OpsEvent::DeploymentsRefreshFinished { generation, result })
+            },
         );
         self.deployments.attach_task(task);
     }
@@ -7125,7 +7142,9 @@ impl TuiApp {
                 )
                 .await
             },
-            move |result| TuiEvent::DeploymentsRefreshFinished { generation, result },
+            move |result| {
+                TuiEvent::Ops(OpsEvent::DeploymentsRefreshFinished { generation, result })
+            },
         );
         self.deployments.attach_task(task);
     }
@@ -9615,24 +9634,6 @@ fn agent_id_line_spans(agent_id: &str) -> Vec<Span<'static>> {
             Span::styled(span.text.to_string(), Style::default().fg(color))
         })
         .collect()
-}
-
-pub(super) struct AgentRefreshPayload {
-    agents: AgentsMetadataResponseView,
-    cursor: AgentListPageCursor,
-    agent_types: Option<Result<Vec<DeployedRegisteredAgentType>, String>>,
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct OpsEnvironmentSnapshot {
-    deployment: Option<OpsDeploymentSnapshot>,
-}
-
-#[derive(Clone, Debug)]
-struct OpsDeploymentSnapshot {
-    deployment_revision: String,
-    version: String,
-    hash: String,
 }
 
 #[derive(Default)]
@@ -22711,7 +22712,7 @@ mod tests {
         assert!(!app.agents.refresh_running);
 
         app.handle_event(
-            TuiEvent::AgentRefreshFinished {
+            TuiEvent::Ops(OpsEvent::AgentRefreshFinished {
                 generation: 4,
                 append: false,
                 result: agent_refresh_success(
@@ -22722,7 +22723,7 @@ mod tests {
                         AgentStatus::Running,
                     )]),
                 ),
-            },
+            }),
             &tx,
         );
 
@@ -24755,7 +24756,7 @@ mod tests {
         app.agents.refresh_running = true;
 
         app.handle_event(
-            TuiEvent::AgentRefreshFinished {
+            TuiEvent::Ops(OpsEvent::AgentRefreshFinished {
                 generation: 1,
                 append: false,
                 result: agent_refresh_success(
@@ -24766,7 +24767,7 @@ mod tests {
                         golem_common::model::AgentStatus::Idle,
                     )]),
                 ),
-            },
+            }),
             &tx,
         );
 
@@ -24789,7 +24790,7 @@ mod tests {
         app.agents.refresh_running = true;
 
         app.handle_event(
-            TuiEvent::AgentRefreshFinished {
+            TuiEvent::Ops(OpsEvent::AgentRefreshFinished {
                 generation: 2,
                 append: true,
                 result: agent_refresh_success(
@@ -24799,7 +24800,7 @@ mod tests {
                         sample_agent_metadata_view("cart", "cart-2", AgentStatus::Running),
                     ]),
                 ),
-            },
+            }),
             &tx,
         );
 
@@ -24817,7 +24818,7 @@ mod tests {
         app.agents.refresh_running = true;
 
         app.handle_event(
-            TuiEvent::AgentRefreshFinished {
+            TuiEvent::Ops(OpsEvent::AgentRefreshFinished {
                 generation: 1,
                 append: false,
                 result: agent_refresh_success(
@@ -24828,7 +24829,7 @@ mod tests {
                         golem_common::model::AgentStatus::Idle,
                     )]),
                 ),
-            },
+            }),
             &tx,
         );
 
@@ -24911,7 +24912,7 @@ mod tests {
         app.agents.refresh_running = true;
 
         app.handle_event(
-            TuiEvent::AgentRefreshFinished {
+            TuiEvent::Ops(OpsEvent::AgentRefreshFinished {
                 generation: 1,
                 append: false,
                 result: TuiContextTaskResult::new(
@@ -24919,7 +24920,7 @@ mod tests {
                     Err("\u{1b}[31mrefresh failed\u{1b}[0m".to_string()),
                     vec!["\u{1b}[33mcaptured log\u{1b}[0m".to_string()],
                 ),
-            },
+            }),
             &tx,
         );
 
@@ -25692,9 +25693,15 @@ mod tests {
         app.agents.refresh_running = true;
         app.agents.refresh_generation = 7;
 
-        app.handle_event(TuiEvent::AgentRefreshSpinnerTick { generation: 6 }, &tx);
+        app.handle_event(
+            TuiEvent::Ops(OpsEvent::AgentRefreshSpinnerTick { generation: 6 }),
+            &tx,
+        );
         assert_eq!(app.agents.refresh_spinner_frame, 0);
-        app.handle_event(TuiEvent::AgentRefreshSpinnerTick { generation: 7 }, &tx);
+        app.handle_event(
+            TuiEvent::Ops(OpsEvent::AgentRefreshSpinnerTick { generation: 7 }),
+            &tx,
+        );
         assert_eq!(app.agents.refresh_spinner_frame, 1);
 
         let frame = render_app_text_at(&app, 120, 30);
