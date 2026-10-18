@@ -48,6 +48,8 @@ and `tui/app/render`. The root application module contains runtime state and
 event orchestration. Its test suite lives in `app/tests.rs`; shell, Dev, and
 overlay rendering live in `app/render/mod.rs`; Ops rendering lives in
 `app/render/ops.rs` until each page can accept a frontend-neutral view model.
+The command registry, availability policy, scope rules, and ranking live in
+`app/palette.rs`; the controller only executes the selected typed action.
 
 The target `OpsWorkspace` boundary owns:
 

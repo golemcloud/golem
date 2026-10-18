@@ -10,6 +10,8 @@
   the controller, `app/render/mod.rs` owns shell, Dev, and overlay rendering,
   `app/render/ops.rs` owns Ops rendering, and `app/tests.rs` owns the application
   behavior suite.
+- Moved the typed action catalogue, palette visibility and availability rules,
+  and structured/fuzzy ranking policy to `app/palette.rs`.
 - Preserved shell-owned provider execution and async completion translation as
   the next delegation boundary.
 
