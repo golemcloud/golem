@@ -1,5 +1,16 @@
 # Progress
 
+## 2026-10-18: First Ops Page Delegation
+
+- Moved Overview route-local keyboard and pointer decisions behind
+  `OpsWorkspace`, including item selection, issue selection, and the retained
+  Issues route.
+- Added typed Overview action intents for shell-owned destination changes and
+  refresh side effects instead of letting page state call shell services.
+- Made the Overview render entry use a page projection supplied by the
+  workspace. The render body, provider execution, help, and hit geometry remain
+  explicit follow-up work.
+
 ## 2026-10-18: Ops Page State Ownership
 
 - Moved Overview, Deployments, Metrics, Oplog, Configuration, Stream, and SSH

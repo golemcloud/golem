@@ -186,6 +186,91 @@ impl OpsWorkspace {
             .unwrap_or(&OpsRoute::Root)
     }
 
+    pub(super) fn overview_page(&self) -> overview::OverviewPage {
+        match self.current_route() {
+            OpsRoute::OverviewIssues => overview::OverviewPage::Issues,
+            _ => overview::OverviewPage::Cockpit,
+        }
+    }
+
+    pub(super) fn handle_overview_input(
+        &mut self,
+        input: overview::OverviewInput,
+        issues: &[overview::OverviewIssue],
+    ) -> overview::OverviewInputResult {
+        use overview::{OverviewInput, OverviewInputResult, OverviewItem};
+
+        if self.active_destination != OpsDestination::Overview {
+            return OverviewInputResult::Ignored;
+        }
+        match (self.current_route().clone(), input) {
+            (OpsRoute::Root, OverviewInput::Previous) => {
+                self.overview.move_item(false);
+                OverviewInputResult::Handled
+            }
+            (OpsRoute::Root, OverviewInput::Next) => {
+                self.overview.move_item(true);
+                OverviewInputResult::Handled
+            }
+            (OpsRoute::Root, OverviewInput::SelectItem(index)) => {
+                self.overview.selected_item = index.min(OverviewItem::ALL.len() - 1);
+                self.open_selected_overview_item(issues)
+            }
+            (OpsRoute::Root, OverviewInput::Open) => self.open_selected_overview_item(issues),
+            (OpsRoute::OverviewIssues, OverviewInput::Previous) => {
+                self.overview.move_issue(false, issues.len());
+                OverviewInputResult::Handled
+            }
+            (OpsRoute::OverviewIssues, OverviewInput::Next) => {
+                self.overview.move_issue(true, issues.len());
+                OverviewInputResult::Handled
+            }
+            (OpsRoute::OverviewIssues, OverviewInput::SelectIssue(index)) => {
+                self.overview.selected_issue = index.min(issues.len().saturating_sub(1));
+                self.open_selected_overview_issue(issues)
+            }
+            (OpsRoute::OverviewIssues, OverviewInput::Open) => {
+                self.open_selected_overview_issue(issues)
+            }
+            _ => OverviewInputResult::Ignored,
+        }
+    }
+
+    fn open_selected_overview_item(
+        &mut self,
+        issues: &[overview::OverviewIssue],
+    ) -> overview::OverviewInputResult {
+        use overview::{OverviewAction, OverviewInputResult, OverviewItem};
+
+        let item = self.overview.selected_item();
+        if item != OverviewItem::Issues {
+            return OverviewInputResult::Action(OverviewAction::OpenItem(item));
+        }
+        if issues.is_empty() {
+            return OverviewInputResult::Handled;
+        }
+        self.overview.selected_issue = self
+            .overview
+            .selected_issue
+            .min(issues.len().saturating_sub(1));
+        self.open_overview_issues();
+        OverviewInputResult::Handled
+    }
+
+    fn open_selected_overview_issue(
+        &self,
+        issues: &[overview::OverviewIssue],
+    ) -> overview::OverviewInputResult {
+        issues
+            .get(self.overview.selected_issue)
+            .map(|issue| {
+                overview::OverviewInputResult::Action(overview::OverviewAction::OpenIssue(
+                    issue.target,
+                ))
+            })
+            .unwrap_or(overview::OverviewInputResult::Handled)
+    }
+
     pub(super) fn current_agent(&self) -> Option<&AgentIdentity> {
         match self.current_route() {
             OpsRoute::Agent(agent) | OpsRoute::Ssh(agent) => Some(agent),
@@ -424,6 +509,42 @@ mod tests {
         app.select_destination(super::OpsDestination::Agents);
         app.select_destination(super::OpsDestination::Overview);
         assert_eq!(app.current_route(), &super::OpsRoute::OverviewIssues);
+    }
+
+    #[test]
+    fn overview_input_owns_selection_route_and_action_intent() {
+        use super::overview::{
+            OverviewAction, OverviewInput, OverviewInputResult, OverviewIssue, OverviewIssueTarget,
+            OverviewItem, OverviewPage,
+        };
+
+        let mut workspace = super::OpsWorkspace::default();
+        let issues = vec![OverviewIssue {
+            title: "Collector unavailable".to_string(),
+            detail: "Open Metrics for details".to_string(),
+            target: OverviewIssueTarget::Metrics,
+        }];
+
+        assert_eq!(
+            workspace.handle_overview_input(OverviewInput::Next, &issues),
+            OverviewInputResult::Handled
+        );
+        assert_eq!(workspace.overview.selected_item(), OverviewItem::Oplog);
+        assert_eq!(
+            workspace.handle_overview_input(OverviewInput::SelectItem(6), &issues),
+            OverviewInputResult::Handled
+        );
+        assert_eq!(workspace.overview_page(), OverviewPage::Issues);
+        assert_eq!(
+            workspace.handle_overview_input(OverviewInput::Open, &issues),
+            OverviewInputResult::Action(OverviewAction::OpenIssue(OverviewIssueTarget::Metrics))
+        );
+
+        workspace.select_destination(super::OpsDestination::Agents);
+        assert_eq!(
+            workspace.handle_overview_input(OverviewInput::Open, &issues),
+            OverviewInputResult::Ignored
+        );
     }
 
     #[test]

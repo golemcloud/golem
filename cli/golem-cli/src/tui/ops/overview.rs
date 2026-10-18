@@ -45,6 +45,34 @@ pub(in crate::tui) struct OverviewIssue {
     pub(in crate::tui) target: OverviewIssueTarget,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::tui) enum OverviewPage {
+    Cockpit,
+    Issues,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::tui) enum OverviewInput {
+    Previous,
+    Next,
+    Open,
+    SelectItem(usize),
+    SelectIssue(usize),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::tui) enum OverviewAction {
+    OpenItem(OverviewItem),
+    OpenIssue(OverviewIssueTarget),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::tui) enum OverviewInputResult {
+    Ignored,
+    Handled,
+    Action(OverviewAction),
+}
+
 impl OverviewItem {
     pub(in crate::tui) const ALL: [Self; 7] = [
         Self::Agents,

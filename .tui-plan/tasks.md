@@ -20,6 +20,8 @@
   Stream, and SSH page state into `OpsWorkspace`.
 - [~] Delegate Ops input, update, render, help, actions, and hit geometry from
   the shell to `OpsWorkspace` and its page modules.
+- [x] Delegate Overview route-local key/pointer input and render-page selection
+  through typed workspace results; keep provider execution at the shell edge.
 - [x] Introduce a typed `OpsEvent` boundary before moving page update loops out
   of the shell; do not create a second route or focus model during extraction.
 - [~] Add shared async, collection, details, time-range, and chart state.

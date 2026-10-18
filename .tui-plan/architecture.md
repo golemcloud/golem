@@ -57,6 +57,13 @@ The shell delegates Ops input, rendering, actions, help, and geometry to
 state, update logic, focus order, render tree, hit regions, and contextual
 actions.
 
+Overview is the first delegated path. `OpsWorkspace` resolves its route-local
+keyboard and pointer input, owns selection and the Issues route transition, and
+returns typed cross-destination action intents to the shell. Its render entry
+uses an `OverviewPage` projection instead of matching the route in the shell.
+The shell still executes provider refreshes and renders the Overview body until
+the page receives a frontend-neutral data and geometry contract.
+
 ## Reusable Ops Primitives
 
 - `AsyncValue<T>`: initial load, ready, refreshing-with-stale-value, empty,

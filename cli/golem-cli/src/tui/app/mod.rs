@@ -69,7 +69,8 @@ use crate::tui::ops::oplog::{
     OplogRefreshPayload, OplogRepresentation, OplogState,
 };
 use crate::tui::ops::overview::{
-    self, OverviewIssue, OverviewIssueTarget, OverviewItem, OverviewObservability,
+    self, OverviewAction, OverviewInput, OverviewInputResult, OverviewIssue, OverviewIssueTarget,
+    OverviewItem, OverviewObservability, OverviewPage,
 };
 use crate::tui::ops::ssh::{SshLineKind, SshStatus};
 use crate::tui::ops::stream::{self, StreamStatus};
@@ -857,53 +858,10 @@ impl TuiApp {
         if self.handle_modified_shortcut(key, event_tx) {
             return;
         }
+        if self.handle_ops_page_key(key, event_tx) {
+            return;
+        }
         match key.code {
-            KeyCode::Up
-                if self.active_workspace == Workspace::Ops
-                    && self.ops.active_destination() == OpsDestination::Overview
-                    && matches!(self.ops.current_route(), OpsRoute::Root) =>
-            {
-                self.ops.overview.move_item(false)
-            }
-            KeyCode::Down
-                if self.active_workspace == Workspace::Ops
-                    && self.ops.active_destination() == OpsDestination::Overview
-                    && matches!(self.ops.current_route(), OpsRoute::Root) =>
-            {
-                self.ops.overview.move_item(true)
-            }
-            KeyCode::Enter
-                if self.active_workspace == Workspace::Ops
-                    && self.ops.active_destination() == OpsDestination::Overview
-                    && matches!(self.ops.current_route(), OpsRoute::Root) =>
-            {
-                self.open_selected_overview_item(event_tx)
-            }
-            KeyCode::Up
-                if self.active_workspace == Workspace::Ops
-                    && self.ops.active_destination() == OpsDestination::Overview
-                    && matches!(self.ops.current_route(), OpsRoute::OverviewIssues) =>
-            {
-                self.ops
-                    .overview
-                    .move_issue(false, self.overview_issues().len())
-            }
-            KeyCode::Down
-                if self.active_workspace == Workspace::Ops
-                    && self.ops.active_destination() == OpsDestination::Overview
-                    && matches!(self.ops.current_route(), OpsRoute::OverviewIssues) =>
-            {
-                self.ops
-                    .overview
-                    .move_issue(true, self.overview_issues().len())
-            }
-            KeyCode::Enter
-                if self.active_workspace == Workspace::Ops
-                    && self.ops.active_destination() == OpsDestination::Overview
-                    && matches!(self.ops.current_route(), OpsRoute::OverviewIssues) =>
-            {
-                self.open_selected_overview_issue(event_tx)
-            }
             KeyCode::Up
                 if self.active_workspace == Workspace::Ops
                     && self.ops.active_destination() == OpsDestination::Deployments
@@ -1360,6 +1318,21 @@ impl TuiApp {
             }
             _ => {}
         }
+    }
+
+    fn handle_ops_page_key(&mut self, key: KeyEvent, event_tx: Option<&TuiEventSender>) -> bool {
+        if self.active_workspace != Workspace::Ops {
+            return false;
+        }
+        let input = match key.code {
+            KeyCode::Up => OverviewInput::Previous,
+            KeyCode::Down => OverviewInput::Next,
+            KeyCode::Enter => OverviewInput::Open,
+            _ => return false,
+        };
+        let issues = self.overview_issues();
+        let result = self.ops.handle_overview_input(input, &issues);
+        self.apply_overview_input_result(result, event_tx)
     }
 
     fn handle_modified_shortcut(
@@ -2737,17 +2710,22 @@ impl TuiApp {
                     && self.ops.active_destination() == OpsDestination::Overview
                     && matches!(self.ops.current_route(), OpsRoute::Root) =>
             {
-                self.ops.overview.selected_item = index.min(OverviewItem::ALL.len() - 1);
-                self.open_selected_overview_item(event_tx);
+                let issues = self.overview_issues();
+                let result = self
+                    .ops
+                    .handle_overview_input(OverviewInput::SelectItem(index), &issues);
+                self.apply_overview_input_result(result, event_tx);
             }
             Some(RegionKind::OverviewIssue(index))
                 if self.active_workspace == Workspace::Ops
                     && self.ops.active_destination() == OpsDestination::Overview
                     && matches!(self.ops.current_route(), OpsRoute::OverviewIssues) =>
             {
-                self.ops.overview.selected_issue =
-                    index.min(self.overview_issues().len().saturating_sub(1));
-                self.open_selected_overview_issue(event_tx);
+                let issues = self.overview_issues();
+                let result = self
+                    .ops
+                    .handle_overview_input(OverviewInput::SelectIssue(index), &issues);
+                self.apply_overview_input_result(result, event_tx);
             }
             Some(RegionKind::MetricsChart)
                 if self.active_workspace == Workspace::Ops
@@ -5232,8 +5210,30 @@ impl TuiApp {
         );
     }
 
-    fn open_selected_overview_item(&mut self, event_tx: Option<&TuiEventSender>) {
-        match self.ops.overview.selected_item() {
+    fn apply_overview_input_result(
+        &mut self,
+        result: OverviewInputResult,
+        event_tx: Option<&TuiEventSender>,
+    ) -> bool {
+        match result {
+            OverviewInputResult::Ignored => false,
+            OverviewInputResult::Handled => true,
+            OverviewInputResult::Action(action) => {
+                self.apply_overview_action(action, event_tx);
+                true
+            }
+        }
+    }
+
+    fn apply_overview_action(&mut self, action: OverviewAction, event_tx: Option<&TuiEventSender>) {
+        match action {
+            OverviewAction::OpenItem(item) => self.open_overview_item(item, event_tx),
+            OverviewAction::OpenIssue(target) => self.open_overview_issue(target, event_tx),
+        }
+    }
+
+    fn open_overview_item(&mut self, item: OverviewItem, event_tx: Option<&TuiEventSender>) {
+        match item {
             OverviewItem::Agents => self.select_ops_destination(OpsDestination::Agents, event_tx),
             OverviewItem::Oplog => self.select_ops_destination(OpsDestination::Oplog, event_tx),
             OverviewItem::Stream => self.select_ops_destination(OpsDestination::Stream, event_tx),
@@ -5244,16 +5244,7 @@ impl TuiApp {
             OverviewItem::Configuration => {
                 self.select_ops_destination(OpsDestination::Configuration, event_tx)
             }
-            OverviewItem::Issues => {
-                if !self.overview_issues().is_empty() {
-                    self.ops.overview.selected_issue = self
-                        .ops
-                        .overview
-                        .selected_issue
-                        .min(self.overview_issues().len().saturating_sub(1));
-                    self.ops.open_overview_issues();
-                }
-            }
+            OverviewItem::Issues => {}
         }
     }
 
@@ -5267,15 +5258,12 @@ impl TuiApp {
         self.reload_metrics(event_tx);
     }
 
-    fn open_selected_overview_issue(&mut self, event_tx: Option<&TuiEventSender>) {
-        let Some(issue) = self
-            .overview_issues()
-            .get(self.ops.overview.selected_issue)
-            .cloned()
-        else {
-            return;
-        };
-        match issue.target {
+    fn open_overview_issue(
+        &mut self,
+        target: OverviewIssueTarget,
+        event_tx: Option<&TuiEventSender>,
+    ) {
+        match target {
             OverviewIssueTarget::Deployments => {
                 self.ops.open_deployment_history();
                 self.refresh_deployments(event_tx);
@@ -11637,9 +11625,9 @@ fn selection_window_start(
 }
 
 fn render_ops_overview(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
-    match app.ops.current_route() {
-        OpsRoute::OverviewIssues => render_overview_issues(frame, area, app),
-        _ => render_overview_cockpit(frame, area, app),
+    match app.ops.overview_page() {
+        OverviewPage::Cockpit => render_overview_cockpit(frame, area, app),
+        OverviewPage::Issues => render_overview_issues(frame, area, app),
     }
 }
 
