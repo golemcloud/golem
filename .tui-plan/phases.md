@@ -11,8 +11,8 @@ Gate: the implementation requires no product decisions not recorded here.
 
 ## 2. Stable Ops foundation
 
-- Introduce `OpsApp`, destination routes, tab bar, per-page state, and shared
-  collection/async/details/time/chart primitives.
+- Introduce `OpsWorkspace`, destination routes, tab bar, per-page state, and
+  shared collection/async/details/time/chart primitives.
 - Move Ops input/render/help/action ownership out of the shell.
 - Migrate Agents without a visual or behavioral regression.
 - Register deterministic roots for all destinations.

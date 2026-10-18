@@ -459,7 +459,7 @@ fn shell_regions(area: Rect) -> (Rect, Rect, Rect) {
 fn add_workspace_regions(area: Rect, regions: &mut Vec<Region>) {
     let mut x = area.x.saturating_add(2);
     for workspace in Workspace::ALL {
-        let width = workspace.title().chars().count() as u16 + 4;
+        let width = workspace.label().chars().count() as u16 + 4;
         regions.push(Region {
             kind: RegionKind::Workspace(workspace),
             area: Rect::new(

@@ -53,10 +53,8 @@ use crate::tui::navigation::{DevView, Workspace};
 use crate::tui::nested_cli::{
     CommandExit, NestedCliEvent, NestedCliRuntime, NestedCliSpec, NestedCliTarget, spawn_nested_cli,
 };
-use crate::tui::ops::activity::{
-    self, ActivityAgent, ActivityAgentRequest, ActivityFocus, ActivityInputKind,
-    ActivityLoadPosition, ActivityOrder, ActivityRefreshPayload, ActivityRepresentation,
-    ActivityState,
+use crate::tui::ops::configuration::{
+    self, ConfigurationRefreshPayload, ConfigurationScope, ConfigurationState,
 };
 use crate::tui::ops::deployments::{
     self, DeploymentChangeKind, DeploymentExplorerFocus, DeploymentsState, RECENT_LIMIT,
@@ -68,15 +66,18 @@ use crate::tui::ops::metrics::{
     self, MAX_EXPLORE_SERIES, MetricsFocus, MetricsLoad, MetricsMode, MetricsQuery, MetricsRange,
     MetricsRefreshPayload, MetricsState,
 };
+use crate::tui::ops::oplog::{
+    self, OplogAgent, OplogAgentRequest, OplogFocus, OplogInputKind, OplogLoadPosition, OplogOrder,
+    OplogRefreshPayload, OplogRepresentation, OplogState,
+};
 use crate::tui::ops::overview::{
     self, OverviewIssue, OverviewIssueTarget, OverviewItem, OverviewObservability, OverviewState,
 };
-use crate::tui::ops::resources::{self, ResourceScope, ResourcesRefreshPayload, ResourcesState};
 use crate::tui::ops::ssh::{SshLineKind, SshState, SshStatus};
 use crate::tui::ops::stream::{self, StreamState, StreamStatus};
 use crate::tui::ops::{
-    AgentIdentity, DeploymentCompareFocus, OplogEntryIdentity, OplogRoute, OpsApp, OpsDestination,
-    OpsRoute,
+    AgentIdentity, DeploymentCompareFocus, OplogEntryIdentity, OplogRoute, OpsDestination,
+    OpsRoute, OpsWorkspace,
 };
 use crate::tui::terminal::TerminalGuard;
 use crate::tui::terminal_screen::TerminalScreen;
@@ -558,7 +559,7 @@ impl MetricsRangeForm {
 struct TuiApp {
     should_quit: bool,
     active_workspace: Workspace,
-    ops: OpsApp,
+    ops: OpsWorkspace,
     dev_primary: DevView,
     dev_focus: DevView,
     mode: ModeStack,
@@ -588,8 +589,8 @@ struct TuiApp {
     deployments: DeploymentsState,
     metrics: MetricsState,
     metrics_range_form: Option<MetricsRangeForm>,
-    activity: ActivityState,
-    resources: ResourcesState,
+    oplog: OplogState,
+    configuration: ConfigurationState,
     stream: StreamState,
     ssh: SshState,
     next_command_id: u64,
@@ -630,7 +631,7 @@ impl TuiApp {
         Self {
             should_quit: false,
             active_workspace,
-            ops: OpsApp::default(),
+            ops: OpsWorkspace::default(),
             dev_primary: DevView::BuildDeploy,
             dev_focus: DevView::BuildDeploy,
             mode: ModeStack::default(),
@@ -660,8 +661,8 @@ impl TuiApp {
             deployments: DeploymentsState::default(),
             metrics: MetricsState::default(),
             metrics_range_form: None,
-            activity: ActivityState::default(),
-            resources: ResourcesState::default(),
+            oplog: OplogState::default(),
+            configuration: ConfigurationState::default(),
             stream: StreamState::default(),
             ssh: SshState::default(),
             next_command_id: 1,
@@ -743,7 +744,7 @@ impl TuiApp {
             }
             OpsEvent::MetricsRefreshTick => {
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Metrics
+                    && self.ops.active_destination() == OpsDestination::Metrics
                     && self.metrics.live
                 {
                     self.refresh_metrics_live(Some(event_tx));
@@ -752,18 +753,18 @@ impl TuiApp {
             OpsEvent::MetricsRefreshFinished { generation, result } => {
                 self.finish_metrics_refresh(generation, result)
             }
-            OpsEvent::ActivityRefreshFinished { generation, result } => {
-                self.finish_activity_refresh(generation, result)
+            OpsEvent::OplogRefreshFinished { generation, result } => {
+                self.finish_oplog_refresh(generation, result)
             }
-            OpsEvent::ResourcesRefreshFinished { generation, result } => {
-                self.finish_resources_refresh(generation, result)
+            OpsEvent::ConfigurationRefreshFinished { generation, result } => {
+                self.finish_configuration_refresh(generation, result)
             }
             OpsEvent::StreamMessage {
                 generation,
                 message,
             } => {
                 let visible = self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Stream;
+                    && self.ops.active_destination() == OpsDestination::Stream;
                 self.stream.apply_message(generation, message, visible);
             }
             OpsEvent::StreamSessionFinished { generation, result } => {
@@ -874,28 +875,28 @@ impl TuiApp {
         match key.code {
             KeyCode::Up
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Overview
+                    && self.ops.active_destination() == OpsDestination::Overview
                     && matches!(self.ops.current_route(), OpsRoute::Root) =>
             {
                 self.overview.move_item(false)
             }
             KeyCode::Down
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Overview
+                    && self.ops.active_destination() == OpsDestination::Overview
                     && matches!(self.ops.current_route(), OpsRoute::Root) =>
             {
                 self.overview.move_item(true)
             }
             KeyCode::Enter
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Overview
+                    && self.ops.active_destination() == OpsDestination::Overview
                     && matches!(self.ops.current_route(), OpsRoute::Root) =>
             {
                 self.open_selected_overview_item(event_tx)
             }
             KeyCode::Up
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Overview
+                    && self.ops.active_destination() == OpsDestination::Overview
                     && matches!(self.ops.current_route(), OpsRoute::OverviewIssues) =>
             {
                 self.overview
@@ -903,21 +904,21 @@ impl TuiApp {
             }
             KeyCode::Down
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Overview
+                    && self.ops.active_destination() == OpsDestination::Overview
                     && matches!(self.ops.current_route(), OpsRoute::OverviewIssues) =>
             {
                 self.overview.move_issue(true, self.overview_issues().len())
             }
             KeyCode::Enter
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Overview
+                    && self.ops.active_destination() == OpsDestination::Overview
                     && matches!(self.ops.current_route(), OpsRoute::OverviewIssues) =>
             {
                 self.open_selected_overview_issue(event_tx)
             }
             KeyCode::Up
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Deployments
+                    && self.ops.active_destination() == OpsDestination::Deployments
                     && matches!(
                         self.ops.current_route(),
                         OpsRoute::Root | OpsRoute::DeploymentHistory
@@ -927,7 +928,7 @@ impl TuiApp {
             }
             KeyCode::Down
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Deployments
+                    && self.ops.active_destination() == OpsDestination::Deployments
                     && matches!(
                         self.ops.current_route(),
                         OpsRoute::Root | OpsRoute::DeploymentHistory
@@ -937,7 +938,7 @@ impl TuiApp {
             }
             KeyCode::Enter
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Deployments
+                    && self.ops.active_destination() == OpsDestination::Deployments
                     && matches!(
                         self.ops.current_route(),
                         OpsRoute::Root | OpsRoute::DeploymentHistory
@@ -947,49 +948,49 @@ impl TuiApp {
             }
             KeyCode::Enter
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Deployments
+                    && self.ops.active_destination() == OpsDestination::Deployments
                     && matches!(self.ops.current_route(), OpsRoute::DeploymentRevision(_)) =>
             {
                 self.compare_deployment_with_predecessor(event_tx)
             }
             KeyCode::Up
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Deployments
+                    && self.ops.active_destination() == OpsDestination::Deployments
                     && matches!(self.ops.current_route(), OpsRoute::DeploymentCompare(_)) =>
             {
                 self.move_deployment_change_selection(false)
             }
             KeyCode::Down
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Deployments
+                    && self.ops.active_destination() == OpsDestination::Deployments
                     && matches!(self.ops.current_route(), OpsRoute::DeploymentCompare(_)) =>
             {
                 self.move_deployment_change_selection(true)
             }
             KeyCode::Left
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Deployments
+                    && self.ops.active_destination() == OpsDestination::Deployments
                     && matches!(self.ops.current_route(), OpsRoute::DeploymentCompare(_)) =>
             {
                 self.move_deployment_compare_revision(false, event_tx)
             }
             KeyCode::Right
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Deployments
+                    && self.ops.active_destination() == OpsDestination::Deployments
                     && matches!(self.ops.current_route(), OpsRoute::DeploymentCompare(_)) =>
             {
                 self.move_deployment_compare_revision(true, event_tx)
             }
             KeyCode::Tab | KeyCode::BackTab
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Deployments
+                    && self.ops.active_destination() == OpsDestination::Deployments
                     && matches!(self.ops.current_route(), OpsRoute::DeploymentCompare(_)) =>
             {
                 self.toggle_deployment_compare_focus()
             }
             KeyCode::Up
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Deployments
+                    && self.ops.active_destination() == OpsDestination::Deployments
                     && matches!(self.ops.current_route(), OpsRoute::DeploymentRevision(_)) =>
             {
                 if let OpsRoute::DeploymentRevision(revision) = self.ops.current_route() {
@@ -998,7 +999,7 @@ impl TuiApp {
             }
             KeyCode::Down
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Deployments
+                    && self.ops.active_destination() == OpsDestination::Deployments
                     && matches!(self.ops.current_route(), OpsRoute::DeploymentRevision(_)) =>
             {
                 if let OpsRoute::DeploymentRevision(revision) = self.ops.current_route() {
@@ -1007,7 +1008,7 @@ impl TuiApp {
             }
             KeyCode::PageUp
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Deployments
+                    && self.ops.active_destination() == OpsDestination::Deployments
                     && matches!(self.ops.current_route(), OpsRoute::DeploymentRevision(_)) =>
             {
                 if self.deployments.explorer_focus == DeploymentExplorerFocus::Details {
@@ -1020,7 +1021,7 @@ impl TuiApp {
             }
             KeyCode::PageDown
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Deployments
+                    && self.ops.active_destination() == OpsDestination::Deployments
                     && matches!(self.ops.current_route(), OpsRoute::DeploymentRevision(_)) =>
             {
                 if self.deployments.explorer_focus == DeploymentExplorerFocus::Details {
@@ -1033,7 +1034,7 @@ impl TuiApp {
             }
             KeyCode::Home
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Deployments
+                    && self.ops.active_destination() == OpsDestination::Deployments
                     && matches!(self.ops.current_route(), OpsRoute::DeploymentRevision(_)) =>
             {
                 match self.deployments.explorer_focus {
@@ -1049,7 +1050,7 @@ impl TuiApp {
             }
             KeyCode::End
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Deployments
+                    && self.ops.active_destination() == OpsDestination::Deployments
                     && matches!(self.ops.current_route(), OpsRoute::DeploymentRevision(_)) =>
             {
                 match self.deployments.explorer_focus {
@@ -1073,91 +1074,81 @@ impl TuiApp {
             }
             KeyCode::Up
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Stream =>
+                    && self.ops.active_destination() == OpsDestination::Stream =>
             {
                 self.stream.scroll_up(1)
             }
             KeyCode::Down
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Stream =>
+                    && self.ops.active_destination() == OpsDestination::Stream =>
             {
                 self.stream.scroll_down(1)
             }
             KeyCode::PageUp
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Stream =>
+                    && self.ops.active_destination() == OpsDestination::Stream =>
             {
                 self.stream.scroll_up(10)
             }
             KeyCode::PageDown
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Stream =>
+                    && self.ops.active_destination() == OpsDestination::Stream =>
             {
                 self.stream.scroll_down(10)
             }
             KeyCode::Home
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Stream =>
+                    && self.ops.active_destination() == OpsDestination::Stream =>
             {
                 self.stream.scroll_to_start()
             }
             KeyCode::End
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Stream =>
+                    && self.ops.active_destination() == OpsDestination::Stream =>
             {
                 self.stream.follow_latest()
             }
             KeyCode::Up
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Oplog
-                    && self.activity_list_focused() =>
+                    && self.ops.active_destination() == OpsDestination::Oplog
+                    && self.oplog_list_focused() =>
             {
-                self.move_activity_selection(false)
+                self.move_oplog_selection(false)
             }
             KeyCode::Down
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Oplog
-                    && self.activity_list_focused() =>
+                    && self.ops.active_destination() == OpsDestination::Oplog
+                    && self.oplog_list_focused() =>
             {
-                self.move_activity_selection(true)
+                self.move_oplog_selection(true)
             }
-            KeyCode::PageUp if self.activity_list_focused() => {
-                self.move_activity_selection_by(10, false)
+            KeyCode::PageUp if self.oplog_list_focused() => self.move_oplog_selection_by(10, false),
+            KeyCode::PageDown if self.oplog_list_focused() => {
+                self.move_oplog_selection_by(10, true)
             }
-            KeyCode::PageDown if self.activity_list_focused() => {
-                self.move_activity_selection_by(10, true)
-            }
-            KeyCode::Home if self.activity_list_focused() => self.select_first_activity(),
-            KeyCode::End if self.activity_list_focused() => self.select_last_activity(),
-            KeyCode::Up if self.activity_details_focused() => self.scroll_activity_details_up(1),
-            KeyCode::Down if self.activity_details_focused() => {
-                self.scroll_activity_details_down(1)
-            }
-            KeyCode::PageUp if self.activity_details_focused() => {
-                self.scroll_activity_details_up(10)
-            }
-            KeyCode::PageDown if self.activity_details_focused() => {
-                self.scroll_activity_details_down(10)
-            }
-            KeyCode::Home if self.activity_details_focused() => self.activity.details_scroll = 0,
-            KeyCode::End if self.activity_details_focused() => {
-                self.scroll_activity_details_bottom()
-            }
+            KeyCode::Home if self.oplog_list_focused() => self.select_first_oplog_entry(),
+            KeyCode::End if self.oplog_list_focused() => self.select_last_oplog_entry(),
+            KeyCode::Up if self.oplog_details_focused() => self.scroll_oplog_details_up(1),
+            KeyCode::Down if self.oplog_details_focused() => self.scroll_oplog_details_down(1),
+            KeyCode::PageUp if self.oplog_details_focused() => self.scroll_oplog_details_up(10),
+            KeyCode::PageDown if self.oplog_details_focused() => self.scroll_oplog_details_down(10),
+            KeyCode::Home if self.oplog_details_focused() => self.oplog.details_scroll = 0,
+            KeyCode::End if self.oplog_details_focused() => self.scroll_oplog_details_bottom(),
             KeyCode::Left
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Oplog =>
+                    && self.ops.active_destination() == OpsDestination::Oplog =>
             {
-                self.set_activity_representation(self.activity.representation.previous(), event_tx)
+                self.set_oplog_representation(self.oplog.representation.previous(), event_tx)
             }
             KeyCode::Right
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Oplog =>
+                    && self.ops.active_destination() == OpsDestination::Oplog =>
             {
-                self.set_activity_representation(self.activity.representation.next(), event_tx)
+                self.set_oplog_representation(self.oplog.representation.next(), event_tx)
             }
             KeyCode::Left
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Metrics
+                    && self.ops.active_destination() == OpsDestination::Metrics
                     && self.metrics_chart_inspection_active()
                     && key.modifiers.contains(KeyModifiers::SHIFT) =>
             {
@@ -1165,7 +1156,7 @@ impl TuiApp {
             }
             KeyCode::Right
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Metrics
+                    && self.ops.active_destination() == OpsDestination::Metrics
                     && self.metrics_chart_inspection_active()
                     && key.modifiers.contains(KeyModifiers::SHIFT) =>
             {
@@ -1173,7 +1164,7 @@ impl TuiApp {
             }
             KeyCode::Left
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Metrics
+                    && self.ops.active_destination() == OpsDestination::Metrics
                     && key.modifiers.is_empty()
                     && matches!(self.ops.current_route(), OpsRoute::Root) =>
             {
@@ -1181,7 +1172,7 @@ impl TuiApp {
             }
             KeyCode::Right
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Metrics
+                    && self.ops.active_destination() == OpsDestination::Metrics
                     && key.modifiers.is_empty()
                     && matches!(self.ops.current_route(), OpsRoute::Root) =>
             {
@@ -1189,45 +1180,47 @@ impl TuiApp {
             }
             KeyCode::Up
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Metrics
+                    && self.ops.active_destination() == OpsDestination::Metrics
                     && matches!(self.ops.current_route(), OpsRoute::Root) =>
             {
                 self.move_metrics_selection(false, event_tx)
             }
             KeyCode::Down
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Metrics
+                    && self.ops.active_destination() == OpsDestination::Metrics
                     && matches!(self.ops.current_route(), OpsRoute::Root) =>
             {
                 self.move_metrics_selection(true, event_tx)
             }
             KeyCode::Up
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Configuration =>
+                    && self.ops.active_destination() == OpsDestination::Configuration =>
             {
-                self.move_resource_selection(false, event_tx)
+                self.move_configuration_selection(false, event_tx)
             }
             KeyCode::Down
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Configuration =>
+                    && self.ops.active_destination() == OpsDestination::Configuration =>
             {
-                self.move_resource_selection(true, event_tx)
+                self.move_configuration_selection(true, event_tx)
             }
             KeyCode::Left
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Configuration
+                    && self.ops.active_destination() == OpsDestination::Configuration
                     && key.modifiers.is_empty() =>
             {
-                self.resources.select_scope(self.resources.scope.previous());
-                self.refresh_resources(event_tx, false);
+                self.configuration
+                    .select_scope(self.configuration.scope.previous());
+                self.refresh_configuration(event_tx, false);
             }
             KeyCode::Right
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Configuration
+                    && self.ops.active_destination() == OpsDestination::Configuration
                     && key.modifiers.is_empty() =>
             {
-                self.resources.select_scope(self.resources.scope.next());
-                self.refresh_resources(event_tx, false);
+                self.configuration
+                    .select_scope(self.configuration.scope.next());
+                self.refresh_configuration(event_tx, false);
             }
             KeyCode::Esc if self.active_workspace == Workspace::Ops => {
                 if self.ops.pop_route() {
@@ -1236,21 +1229,21 @@ impl TuiApp {
             }
             KeyCode::Enter
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Metrics
+                    && self.ops.active_destination() == OpsDestination::Metrics
                     && self.metrics_chart_inspection_active() =>
             {
                 self.open_metric_sample_in_oplog(event_tx)
             }
             KeyCode::Enter
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Oplog
-                    && self.activity.input_kind == ActivityInputKind::Server =>
+                    && self.ops.active_destination() == OpsDestination::Oplog
+                    && self.oplog.input_kind == OplogInputKind::Server =>
             {
-                self.apply_activity_query(event_tx)
+                self.apply_oplog_query(event_tx)
             }
             KeyCode::Enter
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Metrics
+                    && self.ops.active_destination() == OpsDestination::Metrics
                     && self.metrics.mode == MetricsMode::Dashboard
                     && matches!(self.ops.current_route(), OpsRoute::Root) =>
             {
@@ -1334,36 +1327,36 @@ impl TuiApp {
             }
             KeyCode::Backspace
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Oplog
-                    && self.activity.input_kind == ActivityInputKind::Loaded
-                    && !self.activity.loaded_filter.is_empty() =>
+                    && self.ops.active_destination() == OpsDestination::Oplog
+                    && self.oplog.input_kind == OplogInputKind::Loaded
+                    && !self.oplog.loaded_filter.is_empty() =>
             {
                 self.mode.replace(InteractionMode::OplogFilter);
-                self.activity.loaded_filter.pop();
-                self.activity_filter_changed();
+                self.oplog.loaded_filter.pop();
+                self.oplog_filter_changed();
             }
             KeyCode::Backspace
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Oplog
-                    && self.activity.input_kind == ActivityInputKind::Server
-                    && !self.activity.query.is_empty() =>
+                    && self.ops.active_destination() == OpsDestination::Oplog
+                    && self.oplog.input_kind == OplogInputKind::Server
+                    && !self.oplog.query.is_empty() =>
             {
                 self.mode.replace(InteractionMode::OplogFilter);
-                self.activity.query.pop();
+                self.oplog.query.pop();
             }
             KeyCode::Char(character)
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Oplog
+                    && self.ops.active_destination() == OpsDestination::Oplog
                     && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
-                    && (!character.is_whitespace() || !self.activity.query.is_empty()) =>
+                    && (!character.is_whitespace() || !self.oplog.query.is_empty()) =>
             {
                 self.mode.replace(InteractionMode::OplogFilter);
-                match self.activity.input_kind {
-                    ActivityInputKind::Loaded => {
-                        self.activity.loaded_filter.push(character);
-                        self.activity_filter_changed();
+                match self.oplog.input_kind {
+                    OplogInputKind::Loaded => {
+                        self.oplog.loaded_filter.push(character);
+                        self.oplog_filter_changed();
                     }
-                    ActivityInputKind::Server => self.activity.query.push(character),
+                    OplogInputKind::Server => self.oplog.query.push(character),
                 }
             }
             _ => {}
@@ -1392,13 +1385,13 @@ impl TuiApp {
                 if self.active_workspace == Workspace::Ops
                     && key.modifiers.contains(KeyModifiers::CONTROL) =>
             {
-                match self.ops.active() {
+                match self.ops.active_destination() {
                     OpsDestination::Overview => self.refresh_overview(event_tx, true),
                     OpsDestination::Deployments => self.refresh_deployments(event_tx),
                     OpsDestination::Agents => self.refresh_agents(event_tx),
-                    OpsDestination::Oplog => self.refresh_activity(event_tx),
+                    OpsDestination::Oplog => self.refresh_oplog(event_tx),
                     OpsDestination::Metrics => self.refresh_metrics(event_tx),
-                    OpsDestination::Configuration => self.refresh_resources(event_tx, true),
+                    OpsDestination::Configuration => self.refresh_configuration(event_tx, true),
                     OpsDestination::Stream => {}
                 }
             }
@@ -1410,7 +1403,7 @@ impl TuiApp {
             }
             KeyCode::Char('a')
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Deployments
+                    && self.ops.active_destination() == OpsDestination::Deployments
                     && key.modifiers.contains(KeyModifiers::CONTROL) =>
             {
                 self.ops.open_deployment_history();
@@ -1418,51 +1411,51 @@ impl TuiApp {
             }
             KeyCode::Char('n')
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Oplog
+                    && self.ops.active_destination() == OpsDestination::Oplog
                     && key.modifiers.contains(KeyModifiers::CONTROL) =>
             {
-                self.load_more_activity(event_tx)
+                self.load_more_oplog(event_tx)
             }
             KeyCode::Char('g')
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Oplog
+                    && self.ops.active_destination() == OpsDestination::Oplog
                     && key.modifiers.contains(KeyModifiers::CONTROL) =>
             {
-                self.stop_activity()
+                self.stop_oplog()
             }
             KeyCode::Char('o')
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Oplog
+                    && self.ops.active_destination() == OpsDestination::Oplog
                     && key.modifiers.contains(KeyModifiers::CONTROL) =>
             {
-                self.set_activity_order(self.activity.order.toggle());
+                self.set_oplog_order(self.oplog.order.toggle());
             }
             KeyCode::Enter
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Oplog
+                    && self.ops.active_destination() == OpsDestination::Oplog
                     && key.modifiers.contains(KeyModifiers::CONTROL) =>
             {
-                self.load_selected_activity_context(event_tx);
+                self.load_selected_oplog_context(event_tx);
             }
             KeyCode::Char('f')
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Oplog
+                    && self.ops.active_destination() == OpsDestination::Oplog
                     && key.modifiers.contains(KeyModifiers::CONTROL) =>
             {
-                self.activity.input_kind = ActivityInputKind::Loaded;
+                self.oplog.input_kind = OplogInputKind::Loaded;
                 self.mode.replace(InteractionMode::OplogFilter);
             }
             KeyCode::Char('s')
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Oplog
+                    && self.ops.active_destination() == OpsDestination::Oplog
                     && key.modifiers.contains(KeyModifiers::CONTROL) =>
             {
-                self.activity.input_kind = ActivityInputKind::Server;
+                self.oplog.input_kind = OplogInputKind::Server;
                 self.mode.replace(InteractionMode::OplogFilter);
             }
             KeyCode::Char('s')
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Metrics
+                    && self.ops.active_destination() == OpsDestination::Metrics
                     && key.modifiers.contains(KeyModifiers::CONTROL) =>
             {
                 let source = match self.metrics.source {
@@ -1477,21 +1470,21 @@ impl TuiApp {
             }
             KeyCode::Char('t')
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Metrics
+                    && self.ops.active_destination() == OpsDestination::Metrics
                     && key.modifiers.contains(KeyModifiers::CONTROL) =>
             {
                 self.open_metrics_range_form();
             }
             KeyCode::Char('l')
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Metrics
+                    && self.ops.active_destination() == OpsDestination::Metrics
                     && key.modifiers.contains(KeyModifiers::CONTROL) =>
             {
                 self.set_metrics_live(!self.metrics.live, event_tx);
             }
             KeyCode::Char(' ')
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Metrics
+                    && self.ops.active_destination() == OpsDestination::Metrics
                     && self.metrics.mode == MetricsMode::Explore
                     && self.metrics.focus == MetricsFocus::Series
                     && key.modifiers.contains(KeyModifiers::CONTROL) =>
@@ -1745,14 +1738,14 @@ impl TuiApp {
         }
         match key.code {
             KeyCode::Esc => {
-                if self.activity.input_kind == ActivityInputKind::Server {
-                    self.activity.query = self.activity.applied_query.text.clone();
+                if self.oplog.input_kind == OplogInputKind::Server {
+                    self.oplog.query = self.oplog.applied_query.text.clone();
                 }
                 self.mode.replace(InteractionMode::Normal);
             }
             KeyCode::Enter => {
-                if self.activity.input_kind == ActivityInputKind::Server {
-                    self.apply_activity_query(event_tx);
+                if self.oplog.input_kind == OplogInputKind::Server {
+                    self.apply_oplog_query(event_tx);
                 }
                 self.mode.replace(InteractionMode::Normal);
             }
@@ -1760,41 +1753,41 @@ impl TuiApp {
                 self.mode.replace(InteractionMode::Normal);
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                match self.activity.input_kind {
-                    ActivityInputKind::Loaded => {
-                        self.activity.loaded_filter.clear();
-                        self.activity_filter_changed();
+                match self.oplog.input_kind {
+                    OplogInputKind::Loaded => {
+                        self.oplog.loaded_filter.clear();
+                        self.oplog_filter_changed();
                     }
-                    ActivityInputKind::Server => self.activity.query.clear(),
+                    OplogInputKind::Server => self.oplog.query.clear(),
                 }
             }
-            KeyCode::Backspace => match self.activity.input_kind {
-                ActivityInputKind::Loaded => {
-                    self.activity.loaded_filter.pop();
-                    self.activity_filter_changed();
+            KeyCode::Backspace => match self.oplog.input_kind {
+                OplogInputKind::Loaded => {
+                    self.oplog.loaded_filter.pop();
+                    self.oplog_filter_changed();
                 }
-                ActivityInputKind::Server => {
-                    self.activity.query.pop();
+                OplogInputKind::Server => {
+                    self.oplog.query.pop();
                 }
             },
-            KeyCode::Up => self.move_activity_selection(false),
-            KeyCode::Down => self.move_activity_selection(true),
+            KeyCode::Up => self.move_oplog_selection(false),
+            KeyCode::Down => self.move_oplog_selection(true),
             KeyCode::Tab | KeyCode::BackTab => self.cycle_ops_pane_focus(),
             KeyCode::Left => {
-                self.set_activity_representation(self.activity.representation.previous(), event_tx)
+                self.set_oplog_representation(self.oplog.representation.previous(), event_tx)
             }
             KeyCode::Right => {
-                self.set_activity_representation(self.activity.representation.next(), event_tx)
+                self.set_oplog_representation(self.oplog.representation.next(), event_tx)
             }
             KeyCode::Char(character)
                 if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
             {
-                match self.activity.input_kind {
-                    ActivityInputKind::Loaded => {
-                        self.activity.loaded_filter.push(character);
-                        self.activity_filter_changed();
+                match self.oplog.input_kind {
+                    OplogInputKind::Loaded => {
+                        self.oplog.loaded_filter.push(character);
+                        self.oplog_filter_changed();
                     }
-                    ActivityInputKind::Server => self.activity.query.push(character),
+                    OplogInputKind::Server => self.oplog.query.push(character),
                 }
             }
             _ => {}
@@ -2087,20 +2080,20 @@ impl TuiApp {
                 }
             }
             ScrollbarTarget::OpsList => {
-                if self.ops_activity_focused() {
-                    let count = self.activity_visible_len();
+                if self.ops_oplog_focused() {
+                    let count = self.oplog_visible_len();
                     if count == 0 {
                         return;
                     }
-                    self.activity.focus = ActivityFocus::List;
-                    self.activity.selected =
+                    self.oplog.focus = OplogFocus::List;
+                    self.oplog.selected =
                         scrollbar_value_from_pointer(area, y, count.saturating_sub(1));
-                    self.activity.details_scroll = 0;
-                    self.activity.reveal_selection(count);
+                    self.oplog.details_scroll = 0;
+                    self.oplog.reveal_selection(count);
                     return;
                 }
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Deployments
+                    && self.ops.active_destination() == OpsDestination::Deployments
                 {
                     let count = match self.ops.current_route() {
                         OpsRoute::Root => self.deployments.history.len().min(RECENT_LIMIT),
@@ -2134,19 +2127,19 @@ impl TuiApp {
                 self.agents.reveal_selection(count);
             }
             ScrollbarTarget::OpsDetails | ScrollbarTarget::OpsDocument => {
-                if target == ScrollbarTarget::OpsDetails && self.ops_activity_focused() {
-                    self.activity.focus = ActivityFocus::Details;
+                if target == ScrollbarTarget::OpsDetails && self.ops_oplog_focused() {
+                    self.oplog.focus = OplogFocus::Details;
                     let max = self
-                        .activity
+                        .oplog
                         .details_content_height
                         .get()
-                        .saturating_sub(self.activity.details_viewport_height.get());
-                    self.activity.details_scroll = scrollbar_value_from_pointer(area, y, max);
+                        .saturating_sub(self.oplog.details_viewport_height.get());
+                    self.oplog.details_scroll = scrollbar_value_from_pointer(area, y, max);
                     return;
                 }
                 if target == ScrollbarTarget::OpsDocument
                     && self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Deployments
+                    && self.ops.active_destination() == OpsDestination::Deployments
                     && matches!(self.ops.current_route(), OpsRoute::DeploymentRevision(_))
                 {
                     let max = self
@@ -2243,26 +2236,27 @@ impl TuiApp {
                 }
             }
             ScrollbarTarget::ResourceKinds => {
-                let count = resources::ResourceKind::for_scope(self.resources.scope).len();
+                let count =
+                    configuration::ConfigurationKind::for_scope(self.configuration.scope).len();
                 if count > 0 {
                     let selected = scrollbar_value_from_pointer(area, y, count.saturating_sub(1));
-                    if self.resources.focus_kind(selected) {
-                        self.refresh_resources(event_tx, false);
+                    if self.configuration.focus_kind(selected) {
+                        self.refresh_configuration(event_tx, false);
                     }
                 }
             }
             ScrollbarTarget::ResourceItems => {
-                let count = self.resources.visible_rows().len();
+                let count = self.configuration.visible_rows().len();
                 if count > 0 {
                     let selected = scrollbar_value_from_pointer(area, y, count.saturating_sub(1));
-                    self.resources.focus_row(selected);
+                    self.configuration.focus_row(selected);
                 }
             }
             ScrollbarTarget::ResourceDetails => {
-                let max = self.resources.details_max_scroll();
+                let max = self.configuration.details_max_scroll();
                 let scroll = scrollbar_value_from_pointer(area, y, max);
-                self.resources.focus_details();
-                self.resources.set_details_scroll(scroll);
+                self.configuration.focus_details();
+                self.configuration.set_details_scroll(scroll);
             }
             ScrollbarTarget::Help => {
                 let max = self
@@ -2320,17 +2314,17 @@ impl TuiApp {
                     self.scroll_agent_details_down(amount);
                 }
             }
-            Some(RegionKind::OpsDetails) if self.ops_activity_focused() => {
-                self.activity.focus = ActivityFocus::Details;
+            Some(RegionKind::OpsDetails) if self.ops_oplog_focused() => {
+                self.oplog.focus = OplogFocus::Details;
                 if up {
-                    self.scroll_activity_details_up(amount);
+                    self.scroll_oplog_details_up(amount);
                 } else {
-                    self.scroll_activity_details_down(amount);
+                    self.scroll_oplog_details_down(amount);
                 }
             }
-            Some(RegionKind::OpsList) if self.ops_activity_focused() => {
-                self.activity.focus = ActivityFocus::List;
-                self.move_activity_selection_by(amount, !up);
+            Some(RegionKind::OpsList) if self.ops_oplog_focused() => {
+                self.oplog.focus = OplogFocus::List;
+                self.move_oplog_selection_by(amount, !up);
             }
             Some(RegionKind::DeploymentKinds)
                 if matches!(self.ops.current_route(), OpsRoute::DeploymentRevision(_)) =>
@@ -2385,7 +2379,7 @@ impl TuiApp {
             }
             Some(RegionKind::OpsList)
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Deployments =>
+                    && self.ops.active_destination() == OpsDestination::Deployments =>
             {
                 match self.ops.current_route() {
                     OpsRoute::DeploymentRevision(_) => {
@@ -2410,7 +2404,7 @@ impl TuiApp {
             }
             Some(RegionKind::OpsStream)
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Stream =>
+                    && self.ops.active_destination() == OpsDestination::Stream =>
             {
                 if up {
                     self.stream.scroll_up(amount);
@@ -2420,13 +2414,13 @@ impl TuiApp {
             }
             Some(RegionKind::MetricsChart)
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Metrics =>
+                    && self.ops.active_destination() == OpsDestination::Metrics =>
             {
                 self.move_metrics_chart_cursor(!up)
             }
             Some(RegionKind::MetricsDashboard | RegionKind::MetricsPanel(_))
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Metrics
+                    && self.ops.active_destination() == OpsDestination::Metrics
                     && self.metrics.mode == MetricsMode::Dashboard =>
             {
                 for _ in 0..amount {
@@ -2435,7 +2429,7 @@ impl TuiApp {
             }
             Some(RegionKind::MetricsFamilies)
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Metrics =>
+                    && self.ops.active_destination() == OpsDestination::Metrics =>
             {
                 self.metrics.focus = MetricsFocus::Families;
                 for _ in 0..amount {
@@ -2444,7 +2438,7 @@ impl TuiApp {
             }
             Some(RegionKind::MetricsSeries)
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Metrics =>
+                    && self.ops.active_destination() == OpsDestination::Metrics =>
             {
                 self.metrics.focus = MetricsFocus::Series;
                 for _ in 0..amount {
@@ -2453,30 +2447,30 @@ impl TuiApp {
             }
             Some(RegionKind::ResourceKinds)
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Configuration =>
+                    && self.ops.active_destination() == OpsDestination::Configuration =>
             {
-                self.resources
-                    .focus_kind(self.resources.selected_kind_index());
+                self.configuration
+                    .focus_kind(self.configuration.selected_kind_index());
                 for _ in 0..amount {
-                    self.move_resource_selection(!up, event_tx);
+                    self.move_configuration_selection(!up, event_tx);
                 }
             }
             Some(RegionKind::ResourceItems)
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Configuration =>
+                    && self.ops.active_destination() == OpsDestination::Configuration =>
             {
-                self.resources
-                    .focus_row(self.resources.selected_row_index());
+                self.configuration
+                    .focus_row(self.configuration.selected_row_index());
                 for _ in 0..amount {
-                    self.move_resource_selection(!up, event_tx);
+                    self.move_configuration_selection(!up, event_tx);
                 }
             }
             Some(RegionKind::ResourceDetails)
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Configuration =>
+                    && self.ops.active_destination() == OpsDestination::Configuration =>
             {
-                self.resources.focus_details();
-                self.resources.scroll_details(amount, !up);
+                self.configuration.focus_details();
+                self.configuration.scroll_details(amount, !up);
             }
             _ => {}
         }
@@ -2521,16 +2515,16 @@ impl TuiApp {
             } else {
                 self.scroll_agent_details_down(amount);
             }
-        } else if self.activity_details_focused() {
+        } else if self.oplog_details_focused() {
             if up {
-                self.scroll_activity_details_up(amount);
+                self.scroll_oplog_details_up(amount);
             } else {
-                self.scroll_activity_details_down(amount);
+                self.scroll_oplog_details_down(amount);
             }
-        } else if self.activity_list_focused() {
-            self.move_activity_selection_by(amount, !up);
+        } else if self.oplog_list_focused() {
+            self.move_oplog_selection_by(amount, !up);
         } else if self.active_workspace == Workspace::Ops
-            && self.ops.active() == OpsDestination::Stream
+            && self.ops.active_destination() == OpsDestination::Stream
         {
             if up {
                 self.stream.scroll_up(amount);
@@ -2626,33 +2620,33 @@ impl TuiApp {
                 self.agents.focus = AgentOverviewFocus::List;
                 self.select_agent_at_row(y);
             }
-            Some(RegionKind::OpsList) if self.ops_activity_focused() => {
-                self.activity.focus = ActivityFocus::List;
-                self.select_activity_at_row(y);
+            Some(RegionKind::OpsList) if self.ops_oplog_focused() => {
+                self.oplog.focus = OplogFocus::List;
+                self.select_oplog_at_row(y);
             }
-            Some(RegionKind::OplogMap) if self.ops_activity_focused() => {
+            Some(RegionKind::OplogMap) if self.ops_oplog_focused() => {
                 if let Some(area) = self.geometry.region(RegionKind::OplogMap) {
-                    let count = self.activity_visible_len();
+                    let count = self.oplog_visible_len();
                     if count > 0 {
                         let prefix_width =
                             (UnicodeWidthStr::width("loaded map ") as u16).min(area.width);
                         let map_x = area.x.saturating_add(prefix_width);
                         let map_width = area.width.saturating_sub(prefix_width).max(1);
                         let offset = x.saturating_sub(map_x) as usize;
-                        self.activity.selected = offset
+                        self.oplog.selected = offset
                             .saturating_mul(count.saturating_sub(1))
                             .checked_div(map_width.saturating_sub(1).max(1) as usize)
                             .unwrap_or(0)
                             .min(count.saturating_sub(1));
-                        self.activity.focus = ActivityFocus::List;
-                        self.activity.details_scroll = 0;
-                        self.activity.reveal_selection(count);
+                        self.oplog.focus = OplogFocus::List;
+                        self.oplog.details_scroll = 0;
+                        self.oplog.reveal_selection(count);
                     }
                 }
             }
             Some(RegionKind::OpsList)
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Deployments =>
+                    && self.ops.active_destination() == OpsDestination::Deployments =>
             {
                 self.select_deployment_at_row(y)
             }
@@ -2689,49 +2683,49 @@ impl TuiApp {
             Some(RegionKind::OpsDetails) if self.ops_agents_focused() => {
                 self.agents.focus = AgentOverviewFocus::Details
             }
-            Some(RegionKind::OpsDetails) if self.ops_activity_focused() => {
-                self.activity.focus = ActivityFocus::Details
+            Some(RegionKind::OpsDetails) if self.ops_oplog_focused() => {
+                self.oplog.focus = OplogFocus::Details
             }
             Some(RegionKind::MetricsFamilies)
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Metrics =>
+                    && self.ops.active_destination() == OpsDestination::Metrics =>
             {
                 self.select_metrics_family_at(y, event_tx)
             }
             Some(RegionKind::MetricsSeries)
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Metrics =>
+                    && self.ops.active_destination() == OpsDestination::Metrics =>
             {
                 self.select_metrics_series_at(y)
             }
             Some(RegionKind::MetricsSeriesToggle(index))
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Metrics =>
+                    && self.ops.active_destination() == OpsDestination::Metrics =>
             {
                 self.select_metrics_series(index);
                 self.toggle_metrics_series(event_tx);
             }
             Some(RegionKind::ResourceKinds)
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Configuration =>
+                    && self.ops.active_destination() == OpsDestination::Configuration =>
             {
-                self.select_resource_kind_at(y, event_tx)
+                self.select_configuration_kind_at(y, event_tx)
             }
             Some(RegionKind::ResourceItems)
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Configuration =>
+                    && self.ops.active_destination() == OpsDestination::Configuration =>
             {
-                self.select_resource_row_at(y)
+                self.select_configuration_row_at(y)
             }
             Some(RegionKind::ResourceDetails)
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Configuration =>
+                    && self.ops.active_destination() == OpsDestination::Configuration =>
             {
-                self.resources.focus_details()
+                self.configuration.focus_details()
             }
             Some(RegionKind::OverviewItem(index))
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Overview
+                    && self.ops.active_destination() == OpsDestination::Overview
                     && matches!(self.ops.current_route(), OpsRoute::Root) =>
             {
                 self.overview.selected_item = index.min(OverviewItem::ALL.len() - 1);
@@ -2739,7 +2733,7 @@ impl TuiApp {
             }
             Some(RegionKind::OverviewIssue(index))
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Overview
+                    && self.ops.active_destination() == OpsDestination::Overview
                     && matches!(self.ops.current_route(), OpsRoute::OverviewIssues) =>
             {
                 self.overview.selected_issue =
@@ -2748,13 +2742,13 @@ impl TuiApp {
             }
             Some(RegionKind::MetricsChart)
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Metrics =>
+                    && self.ops.active_destination() == OpsDestination::Metrics =>
             {
                 self.select_metrics_chart_at(x)
             }
             Some(RegionKind::MetricsPanel(index))
                 if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Metrics =>
+                    && self.ops.active_destination() == OpsDestination::Metrics =>
             {
                 self.metrics.selected_panel = index;
                 self.open_selected_metric_panel();
@@ -2891,7 +2885,7 @@ impl TuiApp {
         self.agents.details_scroll = 0;
     }
 
-    fn select_activity_at_row(&mut self, y: u16) {
+    fn select_oplog_at_row(&mut self, y: u16) {
         let Some(area) = self.geometry.region(RegionKind::OpsList) else {
             return;
         };
@@ -2900,13 +2894,13 @@ impl TuiApp {
             return;
         }
         let index = self
-            .activity
+            .oplog
             .list_first_visible
             .get()
             .saturating_add(y.saturating_sub(data_y) as usize);
-        if index < self.activity_visible_len() {
-            self.activity.selected = index;
-            self.activity.details_scroll = 0;
+        if index < self.oplog_visible_len() {
+            self.oplog.selected = index;
+            self.oplog.details_scroll = 0;
         }
     }
 
@@ -2940,34 +2934,34 @@ impl TuiApp {
         self.select_metrics_series(index);
     }
 
-    fn select_resource_kind_at(&mut self, y: u16, event_tx: Option<&TuiEventSender>) {
+    fn select_configuration_kind_at(&mut self, y: u16, event_tx: Option<&TuiEventSender>) {
         let Some(area) = self.geometry.region(RegionKind::ResourceKinds) else {
             return;
         };
         let index = self
-            .resources
+            .configuration
             .kind_first_visible()
             .saturating_add(y.saturating_sub(area.y) as usize);
-        if index >= resources::ResourceKind::for_scope(self.resources.scope).len() {
+        if index >= configuration::ConfigurationKind::for_scope(self.configuration.scope).len() {
             return;
         }
-        if self.resources.focus_kind(index) {
-            self.refresh_resources(event_tx, false);
+        if self.configuration.focus_kind(index) {
+            self.refresh_configuration(event_tx, false);
         }
     }
 
-    fn select_resource_row_at(&mut self, y: u16) {
+    fn select_configuration_row_at(&mut self, y: u16) {
         let Some(area) = self.geometry.region(RegionKind::ResourceItems) else {
             return;
         };
         let index = self
-            .resources
+            .configuration
             .row_first_visible()
             .saturating_add(y.saturating_sub(area.y) as usize);
-        if index >= self.resources.visible_rows().len() {
+        if index >= self.configuration.visible_rows().len() {
             return;
         }
-        self.resources.focus_row(index);
+        self.configuration.focus_row(index);
     }
 
     fn select_deployment_at_row(&mut self, y: u16) {
@@ -3271,7 +3265,7 @@ impl TuiApp {
                 ActionAvailability::Unavailable("select or include at least one Agent")
             }
             ActionId::OpenAgentScopeInOplog | ActionId::OpenAgentScopeInMetrics
-                if self.agent_handoff_scope().len() > activity::HARD_AGENT_LIMIT =>
+                if self.agent_handoff_scope().len() > oplog::HARD_AGENT_LIMIT =>
             {
                 ActionAvailability::Unavailable("include at most 20 Agents")
             }
@@ -3466,17 +3460,17 @@ impl TuiApp {
                 self.dev_focus = visible[(current + 1) % visible.len()];
             }
             Workspace::Ops
-                if self.ops.active() == OpsDestination::Metrics
+                if self.ops.active_destination() == OpsDestination::Metrics
                     && matches!(self.ops.current_route(), OpsRoute::Root)
                     && self.metrics.mode == MetricsMode::Explore =>
             {
                 self.metrics.focus = self.metrics.focus.next()
             }
-            Workspace::Ops if self.ops.active() == OpsDestination::Configuration => {
-                self.resources.cycle_focus(true)
+            Workspace::Ops if self.ops.active_destination() == OpsDestination::Configuration => {
+                self.configuration.cycle_focus(true)
             }
             Workspace::Ops
-                if self.ops.active() == OpsDestination::Deployments
+                if self.ops.active_destination() == OpsDestination::Deployments
                     && matches!(self.ops.current_route(), OpsRoute::DeploymentRevision(_)) =>
             {
                 self.deployments.explorer_focus = self.deployments.explorer_focus.next()
@@ -3496,17 +3490,17 @@ impl TuiApp {
                 self.dev_focus = visible[(current + visible.len() - 1) % visible.len()];
             }
             Workspace::Ops
-                if self.ops.active() == OpsDestination::Metrics
+                if self.ops.active_destination() == OpsDestination::Metrics
                     && matches!(self.ops.current_route(), OpsRoute::Root)
                     && self.metrics.mode == MetricsMode::Explore =>
             {
                 self.metrics.focus = self.metrics.focus.previous()
             }
-            Workspace::Ops if self.ops.active() == OpsDestination::Configuration => {
-                self.resources.cycle_focus(false)
+            Workspace::Ops if self.ops.active_destination() == OpsDestination::Configuration => {
+                self.configuration.cycle_focus(false)
             }
             Workspace::Ops
-                if self.ops.active() == OpsDestination::Deployments
+                if self.ops.active_destination() == OpsDestination::Deployments
                     && matches!(self.ops.current_route(), OpsRoute::DeploymentRevision(_)) =>
             {
                 self.deployments.explorer_focus = self.deployments.explorer_focus.previous()
@@ -3604,9 +3598,9 @@ impl TuiApp {
                 self.make_focused_ops_pane_primary()
             }
             KeyCode::Char('d') if self.active_workspace == Workspace::Ops => {
-                match self.ops.active() {
+                match self.ops.active_destination() {
                     OpsDestination::Agents => self.toggle_agent_details(),
-                    OpsDestination::Oplog => self.toggle_activity_details(),
+                    OpsDestination::Oplog => self.toggle_oplog_details(),
                     _ => {}
                 }
             }
@@ -3731,10 +3725,10 @@ impl TuiApp {
                 MetricsFocus::Families => 1,
                 MetricsFocus::Series => 2,
             },
-            layout::OpsLayoutId::Configuration => match self.resources.focus() {
-                resources::ResourceFocus::Items => 0,
-                resources::ResourceFocus::Kinds => 1,
-                resources::ResourceFocus::Details => 2,
+            layout::OpsLayoutId::Configuration => match self.configuration.focus() {
+                configuration::ConfigurationFocus::Items => 0,
+                configuration::ConfigurationFocus::Kinds => 1,
+                configuration::ConfigurationFocus::Details => 2,
             },
             layout::OpsLayoutId::DeploymentRevision => match self.deployments.explorer_focus {
                 DeploymentExplorerFocus::Entries => 0,
@@ -3752,7 +3746,7 @@ impl TuiApp {
             return;
         };
         match self.active_workspace {
-            Workspace::Ops if self.agent_details_open() || self.activity_details_open() => {
+            Workspace::Ops if self.agent_details_open() || self.oplog_details_open() => {
                 let area = self.ops_details_layout_area().unwrap_or(workspace_area);
                 let layout_id = self.ops_layout_id();
                 let pane_layout = self.layout.ops_panes(layout_id);
@@ -3846,7 +3840,7 @@ impl TuiApp {
         event_tx: Option<&TuiEventSender>,
     ) {
         self.active_workspace = Workspace::Ops;
-        self.ops.select(destination);
+        self.ops.select_destination(destination);
         if destination == OpsDestination::Stream {
             self.stream.mark_visible();
         }
@@ -3854,7 +3848,7 @@ impl TuiApp {
     }
 
     fn refresh_active_ops_destination(&mut self, event_tx: Option<&TuiEventSender>) {
-        match self.ops.active() {
+        match self.ops.active_destination() {
             OpsDestination::Overview => {
                 self.refresh_overview(event_tx, false);
             }
@@ -3871,22 +3865,22 @@ impl TuiApp {
                     self.refresh_agents(event_tx);
                 }
             }
-            OpsDestination::Oplog => self.refresh_activity(event_tx),
+            OpsDestination::Oplog => self.refresh_oplog(event_tx),
             OpsDestination::Metrics => self.refresh_metrics(event_tx),
-            OpsDestination::Configuration => self.refresh_resources(event_tx, false),
+            OpsDestination::Configuration => self.refresh_configuration(event_tx, false),
             OpsDestination::Stream => self.stream.mark_visible(),
         }
     }
 
     fn stream_target_candidate(&self) -> Option<AgentIdentity> {
-        if self.ops.active() == OpsDestination::Stream {
+        if self.ops.active_destination() == OpsDestination::Stream {
             return self
                 .ops
                 .current_stream()
                 .cloned()
                 .or_else(|| self.stream.target.clone());
         }
-        if self.ops.active() == OpsDestination::Agents {
+        if self.ops.active_destination() == OpsDestination::Agents {
             if let Some(agent) = self.ops.current_agent() {
                 return Some(agent.clone());
             }
@@ -3899,7 +3893,7 @@ impl TuiApp {
                 _ => None,
             };
         }
-        if self.ops.active() == OpsDestination::Oplog {
+        if self.ops.active_destination() == OpsDestination::Oplog {
             return self
                 .ops
                 .current_oplog()
@@ -3928,29 +3922,30 @@ impl TuiApp {
         agents
     }
 
-    fn activity_selected_agent(&self) -> Option<AgentIdentity> {
-        match self.activity.representation {
-            ActivityRepresentation::Entries => self
-                .activity_filtered_entries()
-                .get(self.activity.selected)
+    fn oplog_selected_agent(&self) -> Option<AgentIdentity> {
+        match self.oplog.representation {
+            OplogRepresentation::Entries => self
+                .oplog_filtered_entries()
+                .get(self.oplog.selected)
                 .map(|entry| AgentIdentity {
                     component: entry.component.clone(),
                     agent_id: entry.agent_id.clone(),
                 }),
-            ActivityRepresentation::Grouped => self
-                .activity_groups()
-                .get(self.activity.selected)
-                .map(|group| AgentIdentity {
-                    component: group.component.clone(),
-                    agent_id: group.agent_id.clone(),
-                }),
+            OplogRepresentation::Grouped => {
+                self.oplog_groups()
+                    .get(self.oplog.selected)
+                    .map(|group| AgentIdentity {
+                        component: group.component.clone(),
+                        agent_id: group.agent_id.clone(),
+                    })
+            }
         }
     }
 
     fn related_exact_agent(&self) -> Option<AgentIdentity> {
-        match self.ops.active() {
+        match self.ops.active_destination() {
             OpsDestination::Agents => self.stream_target_candidate(),
-            OpsDestination::Oplog => self.activity_selected_agent().or_else(|| {
+            OpsDestination::Oplog => self.oplog_selected_agent().or_else(|| {
                 self.ops
                     .current_oplog()
                     .and_then(|route| (route.agents.len() == 1).then(|| route.agents[0].clone()))
@@ -4001,7 +3996,7 @@ impl TuiApp {
     }
 
     fn ops_handoff_scope(&self) -> Vec<AgentIdentity> {
-        match self.ops.active() {
+        match self.ops.active_destination() {
             OpsDestination::Agents => self.agent_handoff_scope(),
             OpsDestination::Oplog => self
                 .ops
@@ -4024,7 +4019,7 @@ impl TuiApp {
         agents: Vec<AgentIdentity>,
         event_tx: Option<&TuiEventSender>,
     ) {
-        if agents.is_empty() || agents.len() > activity::HARD_AGENT_LIMIT {
+        if agents.is_empty() || agents.len() > oplog::HARD_AGENT_LIMIT {
             return;
         }
         self.ops.open_oplog(OplogRoute {
@@ -4033,8 +4028,8 @@ impl TuiApp {
             from_unix_nanos: None,
             to_unix_nanos: None,
         });
-        self.invalidate_activity();
-        self.refresh_activity(event_tx);
+        self.invalidate_oplog();
+        self.refresh_oplog(event_tx);
     }
 
     fn open_scope_in_metrics(
@@ -4042,13 +4037,13 @@ impl TuiApp {
         agents: Vec<AgentIdentity>,
         event_tx: Option<&TuiEventSender>,
     ) {
-        if agents.is_empty() || agents.len() > activity::HARD_AGENT_LIMIT {
+        if agents.is_empty() || agents.len() > oplog::HARD_AGENT_LIMIT {
             return;
         }
         self.metrics.source = crate::model::local_observability::LocalMetricSource::Agents;
         self.metrics.agent_scope = agents;
         self.active_workspace = Workspace::Ops;
-        self.ops.select(OpsDestination::Metrics);
+        self.ops.select_destination(OpsDestination::Metrics);
         self.reload_metrics(event_tx);
     }
 
@@ -4065,7 +4060,7 @@ impl TuiApp {
                 self.active_workspace = Workspace::Ops;
                 self.ops.open_agent(agent);
             }
-            OpsDestination::Oplog if self.ops.active() == OpsDestination::Metrics => {
+            OpsDestination::Oplog if self.ops.active_destination() == OpsDestination::Metrics => {
                 self.open_metric_sample_in_oplog(event_tx)
             }
             OpsDestination::Oplog => self.open_scope_in_oplog(self.ops_handoff_scope(), event_tx),
@@ -4106,10 +4101,10 @@ impl TuiApp {
     }
 
     fn finish_ops_route_unwind(&mut self, event_tx: Option<&TuiEventSender>) {
-        match self.ops.active() {
+        match self.ops.active_destination() {
             OpsDestination::Oplog => {
-                self.invalidate_activity();
-                self.refresh_activity(event_tx);
+                self.invalidate_oplog();
+                self.refresh_oplog(event_tx);
             }
             OpsDestination::Deployments => {
                 let visible = self.deployment_history_visible_len();
@@ -4128,22 +4123,18 @@ impl TuiApp {
         choice: usize,
         event_tx: Option<&TuiEventSender>,
     ) {
-        match self.ops.active() {
+        match self.ops.active_destination() {
             OpsDestination::Oplog => match (group, choice) {
-                (0, 0) => {
-                    self.set_activity_representation(ActivityRepresentation::Grouped, event_tx)
-                }
-                (0, 1) => {
-                    self.set_activity_representation(ActivityRepresentation::Entries, event_tx)
-                }
-                (1, 0) => self.set_activity_order(ActivityOrder::Newest),
-                (1, 1) => self.set_activity_order(ActivityOrder::Oldest),
+                (0, 0) => self.set_oplog_representation(OplogRepresentation::Grouped, event_tx),
+                (0, 1) => self.set_oplog_representation(OplogRepresentation::Entries, event_tx),
+                (1, 0) => self.set_oplog_order(OplogOrder::Newest),
+                (1, 1) => self.set_oplog_order(OplogOrder::Oldest),
                 (2, 0) => {
-                    self.activity.input_kind = ActivityInputKind::Loaded;
+                    self.oplog.input_kind = OplogInputKind::Loaded;
                     self.mode.replace(InteractionMode::OplogFilter);
                 }
                 (2, 1) => {
-                    self.activity.input_kind = ActivityInputKind::Server;
+                    self.oplog.input_kind = OplogInputKind::Server;
                     self.mode.replace(InteractionMode::OplogFilter);
                 }
                 _ => {}
@@ -4175,11 +4166,11 @@ impl TuiApp {
                 }
             }
             OpsDestination::Configuration if group == 0 => {
-                if let Some(scope) = ResourceScope::ALL.get(choice).copied()
-                    && scope != self.resources.scope
+                if let Some(scope) = ConfigurationScope::ALL.get(choice).copied()
+                    && scope != self.configuration.scope
                 {
-                    self.resources.select_scope(scope);
-                    self.refresh_resources(event_tx, false);
+                    self.configuration.select_scope(scope);
+                    self.refresh_configuration(event_tx, false);
                 }
             }
             OpsDestination::Overview
@@ -4211,7 +4202,7 @@ impl TuiApp {
     }
 
     fn toggle_stream_session(&mut self, event_tx: Option<&TuiEventSender>) {
-        if self.ops.active() == OpsDestination::Stream && self.stream_session_active() {
+        if self.ops.active_destination() == OpsDestination::Stream && self.stream_session_active() {
             self.stream.disconnect();
             return;
         }
@@ -4556,12 +4547,12 @@ impl TuiApp {
         }
     }
 
-    fn activity_scope(&self) -> Option<Vec<ActivityAgent>> {
+    fn oplog_scope(&self) -> Option<Vec<OplogAgent>> {
         self.ops.current_oplog().map(|route| {
             route
                 .agents
                 .iter()
-                .map(|agent| ActivityAgent {
+                .map(|agent| OplogAgent {
                     component: agent.component.clone(),
                     agent_id: agent.agent_id.clone(),
                 })
@@ -4569,34 +4560,34 @@ impl TuiApp {
         })
     }
 
-    fn refresh_activity(&mut self, event_tx: Option<&TuiEventSender>) {
-        if self.activity.loading {
+    fn refresh_oplog(&mut self, event_tx: Option<&TuiEventSender>) {
+        if self.oplog.loading {
             return;
         }
-        let Some(agents) = self.activity_scope() else {
-            self.activity.error = Some(
+        let Some(agents) = self.oplog_scope() else {
+            self.oplog.error = Some(
                 "Oplog has no Agent scope; use an Agent action to open the selected Agent or included set"
                     .to_string(),
             );
             return;
         };
         if agents.is_empty() {
-            self.activity.error = Some("Select an Agent before opening Oplog".to_string());
+            self.oplog.error = Some("Select an Agent before opening Oplog".to_string());
             return;
         }
-        if agents.len() > activity::HARD_AGENT_LIMIT {
-            self.activity.error = Some(format!(
+        if agents.len() > oplog::HARD_AGENT_LIMIT {
+            self.oplog.error = Some(format!(
                 "Oplog is limited to {} Agents; narrow the loaded filter or include fewer Agents",
-                activity::HARD_AGENT_LIMIT
+                oplog::HARD_AGENT_LIMIT
             ));
             return;
         }
         let route = self.ops.current_oplog().cloned();
-        self.activity.applied_query.from = route
+        self.oplog.applied_query.from = route
             .as_ref()
             .and_then(|route| route.from_unix_nanos)
             .and_then(datetime_from_unix_nanos);
-        self.activity.applied_query.to = route
+        self.oplog.applied_query.to = route
             .as_ref()
             .and_then(|route| route.to_unix_nanos)
             .and_then(datetime_from_unix_nanos);
@@ -4610,93 +4601,93 @@ impl TuiApp {
                         focus.agent.component == agent.component
                             && focus.agent.agent_id == agent.agent_id
                     })
-                    .map(|focus| ActivityLoadPosition::Around(focus.index))
+                    .map(|focus| OplogLoadPosition::Around(focus.index))
                     .unwrap_or_else(|| {
-                        if self.activity.applied_query.active() {
-                            ActivityLoadPosition::Search(None)
+                        if self.oplog.applied_query.active() {
+                            OplogLoadPosition::Search(None)
                         } else {
-                            ActivityLoadPosition::Latest
+                            OplogLoadPosition::Latest
                         }
                     });
-                ActivityAgentRequest { agent, position }
+                OplogAgentRequest { agent, position }
             })
             .collect();
-        self.activity.pending_focus = focus.map(|focus| {
+        self.oplog.pending_focus = focus.map(|focus| {
             (
-                ActivityAgent {
+                OplogAgent {
                     component: focus.agent.component,
                     agent_id: focus.agent.agent_id,
                 },
                 focus.index,
             )
         });
-        self.start_activity_load(requests, false, event_tx);
+        self.start_oplog_load(requests, false, event_tx);
     }
 
-    fn start_activity_load(
+    fn start_oplog_load(
         &mut self,
-        requests: Vec<ActivityAgentRequest>,
+        requests: Vec<OplogAgentRequest>,
         append: bool,
         event_tx: Option<&TuiEventSender>,
     ) {
         if requests.is_empty() {
-            self.activity.paused = false;
+            self.oplog.paused = false;
             return;
         }
         let Some(event_tx) = event_tx.cloned() else {
             return;
         };
         let Some(context_executor) = self.context_executor.clone() else {
-            self.activity.error = Some("TUI context executor is not available".to_string());
+            self.oplog.error = Some("TUI context executor is not available".to_string());
             return;
         };
-        self.activity.generation = self.activity.generation.saturating_add(1);
-        let generation = self.activity.generation;
-        self.activity.loading = true;
-        self.activity.paused = false;
-        self.activity.stopped = false;
-        self.activity.error = None;
-        self.activity.context_id = Some(context_executor.current_context_id());
-        let query = self.activity.applied_query.clone();
+        self.oplog.generation = self.oplog.generation.saturating_add(1);
+        let generation = self.oplog.generation;
+        self.oplog.loading = true;
+        self.oplog.paused = false;
+        self.oplog.stopped = false;
+        self.oplog.error = None;
+        self.oplog.context_id = Some(context_executor.current_context_id());
+        let query = self.oplog.applied_query.clone();
         let auth_presenter = Some(tui_auth_presenter(&event_tx));
         let task = context_executor.spawn(
             event_tx.control(),
             auth_presenter,
             move |launch_context| async move {
-                activity::load(launch_context.into_context(), requests, query, append).await
+                oplog::load(launch_context.into_context(), requests, query, append).await
             },
-            move |result| TuiEvent::Ops(OpsEvent::ActivityRefreshFinished { generation, result }),
+            move |result| TuiEvent::Ops(OpsEvent::OplogRefreshFinished { generation, result }),
         );
-        self.activity.task = Some(task);
+        self.oplog.task = Some(task);
     }
 
-    fn finish_activity_refresh(
+    fn finish_oplog_refresh(
         &mut self,
         generation: u64,
-        result: TuiContextTaskResult<ActivityRefreshPayload>,
+        result: TuiContextTaskResult<OplogRefreshPayload>,
     ) {
-        if generation != self.activity.generation {
+        if generation != self.oplog.generation {
             return;
         }
         let (context_id, result, logs) = result.into_parts();
-        if Some(context_id) != self.activity.context_id {
+        if Some(context_id) != self.oplog.context_id {
             return;
         }
-        self.activity.task = None;
-        self.activity.loading = false;
-        self.activity.stopped = false;
+        self.oplog.task = None;
+        self.oplog.loading = false;
+        self.oplog.stopped = false;
         match result {
             Ok(payload) => {
-                let selected = self.activity_selection_key();
+                let selected = self.oplog_selection_key();
                 if payload.append {
                     for agent in payload.agents {
-                        if !self.activity.agents.contains(&agent) {
-                            self.activity.agents.push(agent);
+                        if !self.oplog.agents.contains(&agent) {
+                            self.oplog.agents.push(agent);
                         }
                     }
-                    self.activity.entries.extend(payload.entries);
+                    self.oplog.entries.extend(payload.entries);
                     let mut seen = HashSet::new();
-                    self.activity.entries.retain(|entry| {
+                    self.oplog.entries.retain(|entry| {
                         seen.insert((
                             entry.component.clone(),
                             entry.agent_id.clone(),
@@ -4705,260 +4696,253 @@ impl TuiApp {
                     });
                     for progress in payload.progress {
                         if let Some(existing) = self
-                            .activity
+                            .oplog
                             .progress
                             .iter_mut()
                             .find(|existing| existing.agent == progress.agent)
                         {
                             *existing = progress;
                         } else {
-                            self.activity.progress.push(progress);
+                            self.oplog.progress.push(progress);
                         }
                     }
-                    self.activity.failures.extend(payload.failures);
+                    self.oplog.failures.extend(payload.failures);
                 } else {
-                    self.activity.agents = payload.agents;
-                    self.activity.entries = payload.entries;
-                    self.activity.progress = payload.progress;
-                    self.activity.failures = payload.failures;
+                    self.oplog.agents = payload.agents;
+                    self.oplog.entries = payload.entries;
+                    self.oplog.progress = payload.progress;
+                    self.oplog.failures = payload.failures;
                 }
-                self.sort_activity_entries();
-                self.activity.paused = self
-                    .activity
-                    .progress
-                    .iter()
-                    .any(|progress| progress.has_more);
-                self.activity.selected = self
-                    .activity
+                self.sort_oplog_entries();
+                self.oplog.paused = self.oplog.progress.iter().any(|progress| progress.has_more);
+                self.oplog.selected = self
+                    .oplog
                     .selected
-                    .min(self.activity_visible_len().saturating_sub(1));
-                if let Some((agent, index)) = self.activity.pending_focus.take()
-                    && let Some(position) = self.activity.entries.iter().position(|entry| {
+                    .min(self.oplog_visible_len().saturating_sub(1));
+                if let Some((agent, index)) = self.oplog.pending_focus.take()
+                    && let Some(position) = self.oplog.entries.iter().position(|entry| {
                         entry.component == agent.component
                             && entry.agent_id == agent.agent_id
                             && entry.presentation.index == index
                     })
                 {
-                    self.activity.representation = ActivityRepresentation::Entries;
-                    self.activity.selected = position;
+                    self.oplog.representation = OplogRepresentation::Entries;
+                    self.oplog.selected = position;
                 } else {
-                    self.restore_activity_selection(selected);
+                    self.restore_oplog_selection(selected);
                 }
-                self.activity.details_scroll = 0;
-                self.activity.reveal_selection(self.activity_visible_len());
-                self.activity.error = None;
+                self.oplog.details_scroll = 0;
+                self.oplog.reveal_selection(self.oplog_visible_len());
+                self.oplog.error = None;
             }
-            Err(error) => self.activity.error = Some(agent_refresh_error(error, logs)),
+            Err(error) => self.oplog.error = Some(agent_refresh_error(error, logs)),
         }
     }
 
-    fn apply_activity_query(&mut self, event_tx: Option<&TuiEventSender>) {
-        let query = self.activity.query.trim().to_string();
-        if query == self.activity.applied_query.text && !self.activity.entries.is_empty() {
+    fn apply_oplog_query(&mut self, event_tx: Option<&TuiEventSender>) {
+        let query = self.oplog.query.trim().to_string();
+        if query == self.oplog.applied_query.text && !self.oplog.entries.is_empty() {
             return;
         }
-        self.activity.query = query.clone();
-        self.activity.applied_query.text = query;
-        self.activity.selected = 0;
-        self.activity.list_first_visible.set(0);
-        self.activity.details_scroll = 0;
+        self.oplog.query = query.clone();
+        self.oplog.applied_query.text = query;
+        self.oplog.selected = 0;
+        self.oplog.list_first_visible.set(0);
+        self.oplog.details_scroll = 0;
         self.ops.clear_oplog_focus();
-        self.refresh_activity(event_tx);
+        self.refresh_oplog(event_tx);
     }
 
-    fn activity_filter_changed(&mut self) {
-        self.activity.selected = 0;
-        self.activity.list_first_visible.set(0);
-        self.activity.details_scroll = 0;
+    fn oplog_filter_changed(&mut self) {
+        self.oplog.selected = 0;
+        self.oplog.list_first_visible.set(0);
+        self.oplog.details_scroll = 0;
     }
 
-    fn load_selected_activity_context(&mut self, event_tx: Option<&TuiEventSender>) {
-        let target = match self.activity.representation {
-            ActivityRepresentation::Entries => self
-                .activity_filtered_entries()
-                .get(self.activity.selected)
+    fn load_selected_oplog_context(&mut self, event_tx: Option<&TuiEventSender>) {
+        let target = match self.oplog.representation {
+            OplogRepresentation::Entries => self
+                .oplog_filtered_entries()
+                .get(self.oplog.selected)
                 .map(|entry| {
                     (
-                        ActivityAgent {
+                        OplogAgent {
                             component: entry.component.clone(),
                             agent_id: entry.agent_id.clone(),
                         },
                         entry.presentation.index,
                     )
                 }),
-            ActivityRepresentation::Grouped => self
-                .activity_groups()
-                .get(self.activity.selected)
-                .map(|group| {
+            OplogRepresentation::Grouped => {
+                self.oplog_groups().get(self.oplog.selected).map(|group| {
                     (
-                        ActivityAgent {
+                        OplogAgent {
                             component: group.component.clone(),
                             agent_id: group.agent_id.clone(),
                         },
                         group.first_index,
                     )
-                }),
+                })
+            }
         };
         let Some((agent, index)) = target else {
             return;
         };
-        self.activity.query.clear();
-        self.activity.applied_query = activity::ActivityQuery::default();
-        self.activity.loaded_filter.clear();
-        self.activity.input_kind = ActivityInputKind::Loaded;
-        self.activity.pending_focus = Some((agent.clone(), index));
-        self.start_activity_load(
-            vec![ActivityAgentRequest {
+        self.oplog.query.clear();
+        self.oplog.applied_query = oplog::OplogQuery::default();
+        self.oplog.loaded_filter.clear();
+        self.oplog.input_kind = OplogInputKind::Loaded;
+        self.oplog.pending_focus = Some((agent.clone(), index));
+        self.start_oplog_load(
+            vec![OplogAgentRequest {
                 agent,
-                position: ActivityLoadPosition::Around(index),
+                position: OplogLoadPosition::Around(index),
             }],
             false,
             event_tx,
         );
     }
 
-    fn load_more_activity(&mut self, event_tx: Option<&TuiEventSender>) {
-        if self.activity.loading {
+    fn load_more_oplog(&mut self, event_tx: Option<&TuiEventSender>) {
+        if self.oplog.loading {
             return;
         }
-        if self.activity.stopped && self.activity.progress.is_empty() {
-            self.refresh_activity(event_tx);
+        if self.oplog.stopped && self.oplog.progress.is_empty() {
+            self.refresh_oplog(event_tx);
             return;
         }
-        let search = self.activity.applied_query.active();
+        let search = self.oplog.applied_query.active();
         let requests = self
-            .activity
+            .oplog
             .progress
             .iter()
             .filter(|progress| progress.has_more)
             .filter_map(|progress| {
                 let position = if search {
-                    Some(ActivityLoadPosition::Search(progress.next.clone()))
+                    Some(OplogLoadPosition::Search(progress.next.clone()))
                 } else {
-                    progress
-                        .oldest_loaded_index
-                        .map(ActivityLoadPosition::Before)
+                    progress.oldest_loaded_index.map(OplogLoadPosition::Before)
                 }?;
-                Some(ActivityAgentRequest {
+                Some(OplogAgentRequest {
                     agent: progress.agent.clone(),
                     position,
                 })
             })
             .collect::<Vec<_>>();
-        self.start_activity_load(requests, true, event_tx);
+        self.start_oplog_load(requests, true, event_tx);
     }
 
-    fn stop_activity(&mut self) {
-        if !self.activity.loading {
+    fn stop_oplog(&mut self) {
+        if !self.oplog.loading {
             return;
         }
-        self.activity.generation = self.activity.generation.saturating_add(1);
-        if let Some(task) = self.activity.task.take() {
+        self.oplog.generation = self.oplog.generation.saturating_add(1);
+        if let Some(task) = self.oplog.task.take() {
             task.abort();
         }
-        self.activity.loading = false;
-        self.activity.paused = true;
-        self.activity.stopped = true;
+        self.oplog.loading = false;
+        self.oplog.paused = true;
+        self.oplog.stopped = true;
     }
 
-    fn invalidate_activity(&mut self) {
-        if let Some(task) = self.activity.task.take() {
+    fn invalidate_oplog(&mut self) {
+        if let Some(task) = self.oplog.task.take() {
             task.abort();
         }
-        let representation = self.activity.representation;
-        let order = self.activity.order;
-        let input_kind = self.activity.input_kind;
-        let details_visible = self.activity.details_visible;
-        let generation = self.activity.generation.saturating_add(1);
-        let mut activity = ActivityState::default();
-        activity.generation = generation;
-        activity.representation = representation;
-        activity.order = order;
-        activity.input_kind = input_kind;
-        activity.details_visible = details_visible;
-        self.activity = activity;
+        let representation = self.oplog.representation;
+        let order = self.oplog.order;
+        let input_kind = self.oplog.input_kind;
+        let details_visible = self.oplog.details_visible;
+        let generation = self.oplog.generation.saturating_add(1);
+        let mut oplog = OplogState::default();
+        oplog.generation = generation;
+        oplog.representation = representation;
+        oplog.order = order;
+        oplog.input_kind = input_kind;
+        oplog.details_visible = details_visible;
+        self.oplog = oplog;
     }
 
-    fn move_activity_selection(&mut self, down: bool) {
-        self.move_activity_selection_by(1, down);
+    fn move_oplog_selection(&mut self, down: bool) {
+        self.move_oplog_selection_by(1, down);
     }
 
-    fn move_activity_selection_by(&mut self, amount: usize, down: bool) {
-        let last = self.activity_visible_len().saturating_sub(1);
-        self.activity.selected = if down {
-            self.activity.selected.saturating_add(amount).min(last)
+    fn move_oplog_selection_by(&mut self, amount: usize, down: bool) {
+        let last = self.oplog_visible_len().saturating_sub(1);
+        self.oplog.selected = if down {
+            self.oplog.selected.saturating_add(amount).min(last)
         } else {
-            self.activity.selected.saturating_sub(amount)
+            self.oplog.selected.saturating_sub(amount)
         };
-        self.activity.details_scroll = 0;
-        self.activity.reveal_selection(self.activity_visible_len());
+        self.oplog.details_scroll = 0;
+        self.oplog.reveal_selection(self.oplog_visible_len());
     }
 
-    fn select_first_activity(&mut self) {
-        self.activity.selected = 0;
-        self.activity.details_scroll = 0;
-        self.activity.list_first_visible.set(0);
+    fn select_first_oplog_entry(&mut self) {
+        self.oplog.selected = 0;
+        self.oplog.details_scroll = 0;
+        self.oplog.list_first_visible.set(0);
     }
 
-    fn select_last_activity(&mut self) {
-        self.activity.selected = self.activity_visible_len().saturating_sub(1);
-        self.activity.details_scroll = 0;
-        self.activity.reveal_selection(self.activity_visible_len());
+    fn select_last_oplog_entry(&mut self) {
+        self.oplog.selected = self.oplog_visible_len().saturating_sub(1);
+        self.oplog.details_scroll = 0;
+        self.oplog.reveal_selection(self.oplog_visible_len());
     }
 
-    fn set_activity_representation(
+    fn set_oplog_representation(
         &mut self,
-        representation: ActivityRepresentation,
+        representation: OplogRepresentation,
         _event_tx: Option<&TuiEventSender>,
     ) {
-        let selected = self.activity_selection_key();
-        self.activity.representation = representation;
-        self.restore_activity_selection(selected);
-        self.activity.details_scroll = 0;
-        self.activity.reveal_selection(self.activity_visible_len());
-        self.activity.error = None;
+        let selected = self.oplog_selection_key();
+        self.oplog.representation = representation;
+        self.restore_oplog_selection(selected);
+        self.oplog.details_scroll = 0;
+        self.oplog.reveal_selection(self.oplog_visible_len());
+        self.oplog.error = None;
     }
 
-    fn set_activity_order(&mut self, order: ActivityOrder) {
-        if self.activity.order == order {
+    fn set_oplog_order(&mut self, order: OplogOrder) {
+        if self.oplog.order == order {
             return;
         }
-        let selected = self.activity_selection_key();
-        self.activity.order = order;
-        self.sort_activity_entries();
-        self.restore_activity_selection(selected);
-        self.activity.reveal_selection(self.activity_visible_len());
+        let selected = self.oplog_selection_key();
+        self.oplog.order = order;
+        self.sort_oplog_entries();
+        self.restore_oplog_selection(selected);
+        self.oplog.reveal_selection(self.oplog_visible_len());
     }
 
-    fn activity_visible_len(&self) -> usize {
-        match self.activity.representation {
-            ActivityRepresentation::Grouped => self.activity_groups().len(),
-            ActivityRepresentation::Entries => self.activity_filtered_entries().len(),
+    fn oplog_visible_len(&self) -> usize {
+        match self.oplog.representation {
+            OplogRepresentation::Grouped => self.oplog_groups().len(),
+            OplogRepresentation::Entries => self.oplog_filtered_entries().len(),
         }
     }
 
-    fn activity_filtered_entries(&self) -> Vec<&activity::ActivityEntry> {
-        activity::filtered_entries(&self.activity.entries, &self.activity.loaded_filter)
+    fn oplog_filtered_entries(&self) -> Vec<&oplog::OplogEntry> {
+        oplog::filtered_entries(&self.oplog.entries, &self.oplog.loaded_filter)
     }
 
-    fn activity_groups(&self) -> Vec<activity::ActivityGroup> {
-        activity::grouped_entries(
-            &self.activity.entries,
-            &self.activity.loaded_filter,
-            !self.activity.applied_query.active(),
+    fn oplog_groups(&self) -> Vec<oplog::OplogGroup> {
+        oplog::grouped_entries(
+            &self.oplog.entries,
+            &self.oplog.loaded_filter,
+            !self.oplog.applied_query.active(),
         )
     }
 
-    fn sort_activity_entries(&mut self) {
-        let order = self.activity.order;
-        self.activity.entries.sort_by(|left, right| match order {
-            ActivityOrder::Newest => right
+    fn sort_oplog_entries(&mut self) {
+        let order = self.oplog.order;
+        self.oplog.entries.sort_by(|left, right| match order {
+            OplogOrder::Newest => right
                 .presentation
                 .timestamp
                 .cmp(&left.presentation.timestamp)
                 .then_with(|| left.agent_id.cmp(&right.agent_id))
                 .then_with(|| right.presentation.index.cmp(&left.presentation.index)),
-            ActivityOrder::Oldest => left
+            OplogOrder::Oldest => left
                 .presentation
                 .timestamp
                 .cmp(&right.presentation.timestamp)
@@ -4967,13 +4951,13 @@ impl TuiApp {
         });
     }
 
-    fn activity_selection_key(
+    fn oplog_selection_key(
         &self,
     ) -> Option<(String, String, Option<OplogEntryGroupKey>, u64, bool)> {
-        match self.activity.representation {
-            ActivityRepresentation::Entries => self
-                .activity_filtered_entries()
-                .get(self.activity.selected)
+        match self.oplog.representation {
+            OplogRepresentation::Entries => self
+                .oplog_filtered_entries()
+                .get(self.oplog.selected)
                 .map(|entry| {
                     (
                         entry.component.clone(),
@@ -4983,10 +4967,8 @@ impl TuiApp {
                         true,
                     )
                 }),
-            ActivityRepresentation::Grouped => self
-                .activity_groups()
-                .get(self.activity.selected)
-                .map(|group| {
+            OplogRepresentation::Grouped => {
+                self.oplog_groups().get(self.oplog.selected).map(|group| {
                     (
                         group.component.clone(),
                         group.agent_id.clone(),
@@ -4994,24 +4976,25 @@ impl TuiApp {
                         group.first_index,
                         false,
                     )
-                }),
+                })
+            }
         }
     }
 
-    fn restore_activity_selection(
+    fn restore_oplog_selection(
         &mut self,
         key: Option<(String, String, Option<OplogEntryGroupKey>, u64, bool)>,
     ) {
         let Some((component, agent_id, group, index, exact)) = key else {
-            self.activity.selected = self
-                .activity
+            self.oplog.selected = self
+                .oplog
                 .selected
-                .min(self.activity_visible_len().saturating_sub(1));
+                .min(self.oplog_visible_len().saturating_sub(1));
             return;
         };
-        let position = match self.activity.representation {
-            ActivityRepresentation::Entries => {
-                self.activity_filtered_entries().iter().position(|entry| {
+        let position = match self.oplog.representation {
+            OplogRepresentation::Entries => {
+                self.oplog_filtered_entries().iter().position(|entry| {
                     entry.component == component
                         && entry.agent_id == agent_id
                         && if exact {
@@ -5023,7 +5006,7 @@ impl TuiApp {
                         }
                 })
             }
-            ActivityRepresentation::Grouped => self.activity_groups().iter().position(|entry| {
+            OplogRepresentation::Grouped => self.oplog_groups().iter().position(|entry| {
                 entry.component == component
                     && entry.agent_id == agent_id
                     && if group.is_some() {
@@ -5033,39 +5016,39 @@ impl TuiApp {
                     }
             }),
         };
-        self.activity.selected = position.unwrap_or(0);
+        self.oplog.selected = position.unwrap_or(0);
     }
 
-    fn toggle_activity_details(&mut self) {
-        self.activity.details_visible = !self.activity.details_visible;
-        if !self.activity.details_visible {
-            self.activity.focus = ActivityFocus::List;
+    fn toggle_oplog_details(&mut self) {
+        self.oplog.details_visible = !self.oplog.details_visible;
+        if !self.oplog.details_visible {
+            self.oplog.focus = OplogFocus::List;
         }
     }
 
-    fn scroll_activity_details_up(&mut self, amount: usize) {
-        self.activity.details_scroll = self.activity.details_scroll.saturating_sub(amount);
+    fn scroll_oplog_details_up(&mut self, amount: usize) {
+        self.oplog.details_scroll = self.oplog.details_scroll.saturating_sub(amount);
     }
 
-    fn scroll_activity_details_down(&mut self, amount: usize) {
-        self.activity.details_scroll = self.activity.details_scroll.saturating_add(amount);
-        self.activity.clamp_details_scroll();
+    fn scroll_oplog_details_down(&mut self, amount: usize) {
+        self.oplog.details_scroll = self.oplog.details_scroll.saturating_add(amount);
+        self.oplog.clamp_details_scroll();
     }
 
-    fn scroll_activity_details_bottom(&mut self) {
-        self.activity.details_scroll = self
-            .activity
+    fn scroll_oplog_details_bottom(&mut self) {
+        self.oplog.details_scroll = self
+            .oplog
             .details_content_height
             .get()
-            .saturating_sub(self.activity.details_viewport_height.get());
+            .saturating_sub(self.oplog.details_viewport_height.get());
     }
 
-    fn refresh_resources(&mut self, event_tx: Option<&TuiEventSender>, force: bool) {
-        let kind = self.resources.selected_kind();
-        if self.resources.loading == Some(kind) {
+    fn refresh_configuration(&mut self, event_tx: Option<&TuiEventSender>, force: bool) {
+        let kind = self.configuration.selected_kind();
+        if self.configuration.loading == Some(kind) {
             return;
         }
-        if !force && self.resources.is_loaded(kind) {
+        if !force && self.configuration.is_loaded(kind) {
             return;
         }
         let Some(event_tx) = event_tx.cloned() else {
@@ -5076,10 +5059,10 @@ impl TuiApp {
         };
 
         let (generation, scope, kind) = self
-            .resources
+            .configuration
             .begin_load(context_executor.current_context_id());
         let environment_reference = self.selected_target.environment_reference.clone();
-        let server = resources::ServerResourceSnapshot {
+        let server = configuration::ServerResourceSnapshot {
             status: self.server.run.status.title().to_string(),
             command: (self.server.run.id > 0).then(|| command_display(&self.server.run.args)),
             router_port: self
@@ -5107,7 +5090,7 @@ impl TuiApp {
             event_tx.control(),
             auth_presenter,
             move |launch_context| async move {
-                resources::load(
+                configuration::load(
                     launch_context.into_context(),
                     environment_reference.as_ref(),
                     scope,
@@ -5117,36 +5100,38 @@ impl TuiApp {
                 )
                 .await
             },
-            move |result| TuiEvent::Ops(OpsEvent::ResourcesRefreshFinished { generation, result }),
+            move |result| {
+                TuiEvent::Ops(OpsEvent::ConfigurationRefreshFinished { generation, result })
+            },
         );
     }
 
-    fn finish_resources_refresh(
+    fn finish_configuration_refresh(
         &mut self,
         generation: u64,
-        result: TuiContextTaskResult<ResourcesRefreshPayload>,
+        result: TuiContextTaskResult<ConfigurationRefreshPayload>,
     ) {
-        if generation != self.resources.generation {
+        if generation != self.configuration.generation {
             return;
         }
         let (context_id, result, logs) = result.into_parts();
-        if Some(context_id) != self.resources.context_id {
+        if Some(context_id) != self.configuration.context_id {
             return;
         }
-        self.resources.finish(
+        self.configuration.finish(
             generation,
             context_id,
             result.map_err(|error| anyhow::anyhow!(agent_refresh_error(error, logs))),
         );
     }
 
-    fn invalidate_resources(&mut self) {
-        self.resources.invalidate();
+    fn invalidate_configuration(&mut self) {
+        self.configuration.invalidate();
     }
 
-    fn move_resource_selection(&mut self, down: bool, event_tx: Option<&TuiEventSender>) {
-        if self.resources.move_selection(down) {
-            self.refresh_resources(event_tx, false);
+    fn move_configuration_selection(&mut self, down: bool, event_tx: Option<&TuiEventSender>) {
+        if self.configuration.move_selection(down) {
+            self.refresh_configuration(event_tx, false);
         }
     }
 
@@ -5232,7 +5217,7 @@ impl TuiApp {
         self.metrics.mode = MetricsMode::Dashboard;
         self.metrics.range = metrics::MetricsRange::Minutes15;
         self.metrics.live = true;
-        self.ops.select(OpsDestination::Metrics);
+        self.ops.select_destination(OpsDestination::Metrics);
         self.reload_metrics(event_tx);
     }
 
@@ -5359,7 +5344,7 @@ impl TuiApp {
                 target: OverviewIssueTarget::Agents,
             });
         }
-        if let Some(error) = self.resources.current_error() {
+        if let Some(error) = self.configuration.current_error() {
             issues.push(OverviewIssue {
                 title: "Configuration read failed".to_string(),
                 detail: error.to_string(),
@@ -5951,7 +5936,7 @@ impl TuiApp {
                     from_unix_nanos: None,
                     to_unix_nanos: None,
                 },
-                ActivityRepresentation::Entries,
+                OplogRepresentation::Entries,
             ),
             MetricOplogTarget::Range {
                 agent,
@@ -5964,13 +5949,13 @@ impl TuiApp {
                     from_unix_nanos: Some(from_unix_nanos),
                     to_unix_nanos: Some(to_unix_nanos),
                 },
-                ActivityRepresentation::Grouped,
+                OplogRepresentation::Grouped,
             ),
         };
         self.ops.open_oplog(route);
-        self.invalidate_activity();
-        self.activity.representation = representation;
-        self.refresh_activity(event_tx);
+        self.invalidate_oplog();
+        self.oplog.representation = representation;
+        self.refresh_oplog(event_tx);
     }
 
     fn metric_sample_oplog_target(&self) -> Result<MetricOplogTarget, String> {
@@ -6076,7 +6061,7 @@ impl TuiApp {
 
     fn ops_agents_focused(&self) -> bool {
         self.active_workspace == Workspace::Ops
-            && self.ops.active() == OpsDestination::Agents
+            && self.ops.active_destination() == OpsDestination::Agents
             && matches!(self.ops.current_route(), OpsRoute::Root)
     }
 
@@ -6086,21 +6071,22 @@ impl TuiApp {
 
     fn ops_document_focused(&self) -> bool {
         self.active_workspace == Workspace::Ops
-            && self.ops.active() == OpsDestination::Agents
+            && self.ops.active_destination() == OpsDestination::Agents
             && matches!(self.ops.current_route(), OpsRoute::Agent(_))
     }
 
-    fn ops_activity_focused(&self) -> bool {
-        self.active_workspace == Workspace::Ops && self.ops.active() == OpsDestination::Oplog
+    fn ops_oplog_focused(&self) -> bool {
+        self.active_workspace == Workspace::Ops
+            && self.ops.active_destination() == OpsDestination::Oplog
     }
 
     fn ops_details_requested(&self) -> bool {
         (self.ops_agents_focused() && self.agents.detail_visible)
-            || (self.ops_activity_focused() && self.activity.details_visible)
+            || (self.ops_oplog_focused() && self.oplog.details_visible)
     }
 
     fn ops_layout_id(&self) -> layout::OpsLayoutId {
-        match (self.ops.active(), self.ops.current_route()) {
+        match (self.ops.active_destination(), self.ops.current_route()) {
             (OpsDestination::Overview, _) => layout::OpsLayoutId::Overview,
             (OpsDestination::Agents, _) => layout::OpsLayoutId::Agents,
             (OpsDestination::Oplog, _) => layout::OpsLayoutId::Oplog,
@@ -6138,9 +6124,9 @@ impl TuiApp {
                 .is_none_or(|area| layout::ops_details_visible(area, true, pane_layout.placement))
     }
 
-    fn activity_details_open(&self) -> bool {
-        self.ops_activity_focused()
-            && self.activity.details_visible
+    fn oplog_details_open(&self) -> bool {
+        self.ops_oplog_focused()
+            && self.oplog.details_visible
             && self.geometry.region(RegionKind::OpsDetails).is_some()
     }
 
@@ -6165,13 +6151,13 @@ impl TuiApp {
         ))
     }
 
-    fn activity_list_focused(&self) -> bool {
-        self.ops_activity_focused()
-            && (!self.activity_details_open() || self.activity.focus == ActivityFocus::List)
+    fn oplog_list_focused(&self) -> bool {
+        self.ops_oplog_focused()
+            && (!self.oplog_details_open() || self.oplog.focus == OplogFocus::List)
     }
 
-    fn activity_details_focused(&self) -> bool {
-        self.activity_details_open() && self.activity.focus == ActivityFocus::Details
+    fn oplog_details_focused(&self) -> bool {
+        self.oplog_details_open() && self.oplog.focus == OplogFocus::Details
     }
 
     fn agent_details_layout_area(&self) -> Option<Rect> {
@@ -6193,7 +6179,7 @@ impl TuiApp {
     }
 
     fn cycle_ops_pane_focus(&mut self) {
-        match self.ops.active() {
+        match self.ops.active_destination() {
             OpsDestination::Agents if self.agent_details_open() => {
                 self.agents.focus = match self.agents.focus {
                     AgentOverviewFocus::List => AgentOverviewFocus::Details,
@@ -6203,12 +6189,12 @@ impl TuiApp {
                     self.mode.replace(InteractionMode::Normal);
                 }
             }
-            OpsDestination::Oplog if self.activity_details_open() => {
-                self.activity.focus = match self.activity.focus {
-                    ActivityFocus::List => ActivityFocus::Details,
-                    ActivityFocus::Details => ActivityFocus::List,
+            OpsDestination::Oplog if self.oplog_details_open() => {
+                self.oplog.focus = match self.oplog.focus {
+                    OplogFocus::List => OplogFocus::Details,
+                    OplogFocus::Details => OplogFocus::List,
                 };
-                if self.activity.focus == ActivityFocus::Details {
+                if self.oplog.focus == OplogFocus::Details {
                     self.mode.replace(InteractionMode::Normal);
                 }
             }
@@ -6218,7 +6204,7 @@ impl TuiApp {
             {
                 self.metrics.focus = self.metrics.focus.next()
             }
-            OpsDestination::Configuration => self.resources.cycle_focus(true),
+            OpsDestination::Configuration => self.configuration.cycle_focus(true),
             OpsDestination::Overview
             | OpsDestination::Agents
             | OpsDestination::Metrics
@@ -6591,8 +6577,8 @@ impl TuiApp {
                 self.invalidate_ops_environment();
                 self.overview.reset();
                 self.invalidate_metrics();
-                self.invalidate_activity();
-                self.invalidate_resources();
+                self.invalidate_oplog();
+                self.invalidate_configuration();
                 self.deployments.reset();
                 self.stream.reset();
                 self.ssh.reset();
@@ -11268,14 +11254,14 @@ fn render_ops_workspace(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     };
     let content = layout::ops_content_area(area);
     render_ops_tabs(frame, tabs, app);
-    match app.ops.active() {
+    match app.ops.active_destination() {
         OpsDestination::Overview => render_ops_overview(frame, content, app),
         OpsDestination::Agents => match app.ops.current_route() {
             OpsRoute::Agent(identity) => render_ops_agent_overview(frame, content, app, identity),
             OpsRoute::Ssh(identity) => render_ops_ssh(frame, content, app, identity),
             _ => render_ops_agents_overview(frame, content, app),
         },
-        OpsDestination::Oplog => render_ops_activity(frame, content, app),
+        OpsDestination::Oplog => render_ops_oplog(frame, content, app),
         OpsDestination::Stream => render_ops_stream(frame, content, app),
         OpsDestination::Metrics => match app.ops.current_route() {
             OpsRoute::MetricsPanel(panel_id) => {
@@ -11284,7 +11270,7 @@ fn render_ops_workspace(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             _ => render_ops_metrics(frame, content, app),
         },
         OpsDestination::Deployments => render_ops_deployments(frame, content, app),
-        OpsDestination::Configuration => render_ops_resources(frame, content, app),
+        OpsDestination::Configuration => render_ops_configuration(frame, content, app),
     }
 }
 
@@ -11307,7 +11293,7 @@ fn render_ops_tabs(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     if available == 0 {
         return;
     }
-    let active = app.ops.active().index();
+    let active = app.ops.active_destination().index();
     let widths = OpsDestination::ALL
         .iter()
         .map(|destination| destination.label().chars().count() + 4)
@@ -11357,7 +11343,7 @@ fn render_ops_tabs(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             );
             x = x.saturating_add(1);
         }
-        let selected = *destination == app.ops.active();
+        let selected = *destination == app.ops.active_destination();
         let label = if selected {
             format!("[ {} ]", destination.label())
         } else {
@@ -11387,8 +11373,8 @@ fn render_ops_tabs(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
 }
 
 fn render_ops_route_header(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
-    let destination = app.ops.active();
-    let route = app.ops.route(destination);
+    let destination = app.ops.active_destination();
+    let route = app.ops.route_stack(destination);
     let mut labels = Vec::with_capacity(route.len());
     for (depth, entry) in route.iter().enumerate() {
         let label = if depth == 0 {
@@ -11417,7 +11403,7 @@ fn render_ops_route_header(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
 
 fn ops_route_breadcrumb_label(app: &TuiApp, route: &OpsRoute) -> String {
     match route {
-        OpsRoute::Root => app.ops.active().label().to_string(),
+        OpsRoute::Root => app.ops.active_destination().label().to_string(),
         OpsRoute::OverviewIssues => "Issues".to_string(),
         OpsRoute::Agent(identity) => identity.agent_id.clone(),
         OpsRoute::Ssh(_) => "SSH".to_string(),
@@ -12108,7 +12094,7 @@ fn format_bytes(bytes: usize) -> String {
     }
 }
 
-fn render_ops_activity(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+fn render_ops_oplog(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let chrome = PaneChrome { area };
     render_ops_route_header(frame, area, app);
     let outer_body = chrome.body_area(area);
@@ -12124,35 +12110,35 @@ fn render_ops_activity(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         .areas(outer_body);
     let controls = chrome.content_area(controls_row);
     let query_bar = chrome.content_area(query_row);
-    let representation = app.activity.representation;
+    let representation = app.oplog.representation;
     let representation_choices = [
         ControlChoice {
             label: "Grouped",
-            selected: representation == ActivityRepresentation::Grouped,
+            selected: representation == OplogRepresentation::Grouped,
         },
         ControlChoice {
             label: "Entries",
-            selected: representation == ActivityRepresentation::Entries,
+            selected: representation == OplogRepresentation::Entries,
         },
     ];
     let order_choices = [
         ControlChoice {
             label: "Newest",
-            selected: app.activity.order == ActivityOrder::Newest,
+            selected: app.oplog.order == OplogOrder::Newest,
         },
         ControlChoice {
             label: "Oldest",
-            selected: app.activity.order == ActivityOrder::Oldest,
+            selected: app.oplog.order == OplogOrder::Oldest,
         },
     ];
     let input_choices = [
         ControlChoice {
             label: "Loaded",
-            selected: app.activity.input_kind == ActivityInputKind::Loaded,
+            selected: app.oplog.input_kind == OplogInputKind::Loaded,
         },
         ControlChoice {
             label: "Server",
-            selected: app.activity.input_kind == ActivityInputKind::Server,
+            selected: app.oplog.input_kind == OplogInputKind::Server,
         },
     ];
     let groups = [
@@ -12169,11 +12155,11 @@ fn render_ops_activity(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             choices: &input_choices,
         },
     ];
-    let (load_label, load_tone) = if app.activity.loading {
+    let (load_label, load_tone) = if app.oplog.loading {
         (Some("loading"), PaneStatusTone::Loading)
-    } else if app.activity.stopped {
+    } else if app.oplog.stopped {
         (Some("stopped"), PaneStatusTone::Idle)
-    } else if app.activity.paused {
+    } else if app.oplog.paused {
         (Some("more available"), PaneStatusTone::Active)
     } else {
         (None, PaneStatusTone::Idle)
@@ -12196,7 +12182,7 @@ fn render_ops_activity(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         (
             RelatedTarget::Destination(OpsDestination::Metrics),
             "Metrics",
-            !oplog_scope.is_empty() && oplog_scope.len() <= activity::HARD_AGENT_LIMIT,
+            !oplog_scope.is_empty() && oplog_scope.len() <= oplog::HARD_AGENT_LIMIT,
         ),
         (
             RelatedTarget::Destination(OpsDestination::Stream),
@@ -12206,7 +12192,7 @@ fn render_ops_activity(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     ];
     render_ops_related_links(frame, related_row, app, &related_links);
     let scan_progress = app
-        .activity
+        .oplog
         .progress
         .iter()
         .filter_map(|progress| {
@@ -12218,7 +12204,7 @@ fn render_ops_activity(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         .map(|(scanned, last)| format!("Scan #{scanned}/#{last}"))
         .unwrap_or_default();
     let scan_bound = if app
-        .activity
+        .oplog
         .progress
         .iter()
         .any(|progress| progress.scan_limit_reached && progress.has_more)
@@ -12227,10 +12213,7 @@ fn render_ops_activity(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     } else {
         ""
     };
-    let time_filter = match (
-        app.activity.applied_query.from,
-        app.activity.applied_query.to,
-    ) {
+    let time_filter = match (app.oplog.applied_query.from, app.oplog.applied_query.to) {
         (Some(from), Some(to)) => format!(
             "Time {}→{}",
             from.format("%H:%M:%S%.3fZ"),
@@ -12240,7 +12223,7 @@ fn render_ops_activity(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         (None, Some(to)) => format!("To {}", to.format("%H:%M:%S%.3fZ")),
         (None, None) => String::new(),
     };
-    let scope_status = match app.activity.agents.as_slice() {
+    let scope_status = match app.oplog.agents.as_slice() {
         [agent] => format!(
             "Agent {}",
             fit_middle(&format!("{}/{}", agent.component, agent.agent_id), 42)
@@ -12249,15 +12232,14 @@ fn render_ops_activity(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     };
     let control_status = [
         Some(scope_status),
-        (!app.activity.loaded_filter.is_empty()).then(|| {
+        (!app.oplog.loaded_filter.is_empty()).then(|| {
             format!(
                 "Matches {}/{} loaded",
-                activity::filtered_entries(&app.activity.entries, &app.activity.loaded_filter)
-                    .len(),
-                app.activity.entries.len()
+                oplog::filtered_entries(&app.oplog.entries, &app.oplog.loaded_filter).len(),
+                app.oplog.entries.len()
             )
         }),
-        app.activity
+        app.oplog
             .applied_query
             .active()
             .then_some("Sparse server hits".to_string()),
@@ -12270,12 +12252,10 @@ fn render_ops_activity(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     .collect::<Vec<_>>()
     .join("   ");
     render_ops_control_strip(frame, controls, app, &groups, Some(&control_status));
-    let query_state = match app.activity.input_kind {
-        ActivityInputKind::Loaded => "(loaded only)",
-        ActivityInputKind::Server if app.activity.query == app.activity.applied_query.text => {
-            "(applied)"
-        }
-        ActivityInputKind::Server => "[enter to run]",
+    let query_state = match app.oplog.input_kind {
+        OplogInputKind::Loaded => "(loaded only)",
+        OplogInputKind::Server if app.oplog.query == app.oplog.applied_query.text => "(applied)",
+        OplogInputKind::Server => "[enter to run]",
     };
     let status_width = (UnicodeWidthStr::width(query_state) + 3)
         .min(query_bar.width.saturating_sub(1) as usize) as u16;
@@ -12283,13 +12263,13 @@ fn render_ops_activity(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         .direction(Direction::Horizontal)
         .constraints([Constraint::Min(1), Constraint::Length(status_width)])
         .areas(query_bar);
-    let (input, placeholder) = match app.activity.input_kind {
-        ActivityInputKind::Loaded => (
-            app.activity.loaded_filter.as_str(),
+    let (input, placeholder) = match app.oplog.input_kind {
+        OplogInputKind::Loaded => (
+            app.oplog.loaded_filter.as_str(),
             "filter loaded entries (ctrl+s for server search)",
         ),
-        ActivityInputKind::Server => (
-            app.activity.query.as_str(),
+        OplogInputKind::Server => (
+            app.oplog.query.as_str(),
             "search the server (ctrl+f for loaded filter)",
         ),
     };
@@ -12317,24 +12297,24 @@ fn render_ops_activity(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             query_input.y,
         ));
     }
-    render_activity_map(frame, chrome.content_area(map_row), app);
+    render_oplog_map(frame, chrome.content_area(map_row), app);
 
-    if let Some(error) = &app.activity.error {
+    if let Some(error) = &app.oplog.error {
         render_metrics_notice(frame, chrome.content_area(body), NoticeKind::Warning, error);
         chrome.render_body_boundary(frame, outer_body, &theme());
         return;
     }
-    if app.activity.loading && app.activity.entries.is_empty() {
+    if app.oplog.loading && app.oplog.entries.is_empty() {
         render_metrics_notice(
             frame,
             chrome.content_area(body),
             NoticeKind::Info,
-            "Loading durable Agent activity…",
+            "Loading durable Agent oplog…",
         );
         chrome.render_body_boundary(frame, outer_body, &theme());
         return;
     }
-    if app.activity.entries.is_empty() {
+    if app.oplog.entries.is_empty() {
         render_metrics_notice(
             frame,
             chrome.content_area(body),
@@ -12345,8 +12325,8 @@ fn render_ops_activity(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         return;
     }
 
-    let warning_rows = usize::from(app.activity.agents.len() > activity::SOFT_AGENT_LIMIT)
-        + usize::from(!app.activity.failures.is_empty());
+    let warning_rows = usize::from(app.oplog.agents.len() > oplog::SOFT_AGENT_LIMIT)
+        + usize::from(!app.oplog.failures.is_empty());
     let [notices, content] = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -12355,7 +12335,7 @@ fn render_ops_activity(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         ])
         .areas(body);
     let mut notice_lines = Vec::new();
-    if app.activity.agents.len() > activity::SOFT_AGENT_LIMIT {
+    if app.oplog.agents.len() > oplog::SOFT_AGENT_LIMIT {
         notice_lines.push(
             Notice {
                 kind: NoticeKind::Warning,
@@ -12364,11 +12344,11 @@ fn render_ops_activity(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             .line(&theme()),
         );
     }
-    if !app.activity.failures.is_empty() {
-        let first = &app.activity.failures[0];
+    if !app.oplog.failures.is_empty() {
+        let first = &app.oplog.failures[0];
         let message = format!(
             "Partial result: {} Agent(s) failed; first {}: {}",
-            app.activity.failures.len(),
+            app.oplog.failures.len(),
             first.agent_id,
             plain_tui_text(&first.message)
         );
@@ -12385,17 +12365,17 @@ fn render_ops_activity(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         chrome.content_area(notices),
     );
 
-    render_activity_explorer(frame, content, app, chrome);
+    render_oplog_explorer(frame, content, app, chrome);
     chrome.render_body_boundary(frame, outer_body, &theme());
 }
 
-fn render_activity_map(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+fn render_oplog_map(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     app.geometry.remove_region(RegionKind::OplogMap);
     app.geometry.add_region(RegionKind::OplogMap, area);
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let labels = activity_list_labels(app);
+    let labels = oplog_list_labels(app);
     let prefix = "loaded map ";
     let prefix_width = UnicodeWidthStr::width(prefix).min(area.width as usize);
     let available = area.width as usize - prefix_width;
@@ -12405,7 +12385,7 @@ fn render_activity_map(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         Style::default().fg(visual.text_muted),
     )];
     let selected_cell = app
-        .activity
+        .oplog
         .selected
         .saturating_mul(available.saturating_sub(1))
         .checked_div(labels.len().saturating_sub(1).max(1))
@@ -12442,11 +12422,11 @@ fn render_activity_map(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     );
 }
 
-fn render_activity_explorer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, chrome: PaneChrome) {
+fn render_oplog_explorer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, chrome: PaneChrome) {
     let pane_state = app.ops_pane_layout();
     let (list_pane, divider, details_pane) = layout::ops_pane_regions(
         area,
-        app.activity.details_visible,
+        app.oplog.details_visible,
         pane_state.placement,
         pane_state.primary_ratio,
     );
@@ -12466,46 +12446,46 @@ fn render_activity_explorer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, chr
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(1), Constraint::Min(1)])
         .areas(list_pane);
-    let list_title = match app.activity.representation {
-        ActivityRepresentation::Grouped if app.activity.applied_query.active() => {
+    let list_title = match app.oplog.representation {
+        OplogRepresentation::Grouped if app.oplog.applied_query.active() => {
             "Search hits · explicit links only"
         }
-        ActivityRepresentation::Grouped => "Journal",
-        ActivityRepresentation::Entries => "Entries",
+        OplogRepresentation::Grouped => "Journal",
+        OplogRepresentation::Entries => "Entries",
     };
     chrome.render_header(
         frame,
         list_pane,
         list_title,
-        if details_pane.is_none() || app.activity.focus == ActivityFocus::List {
+        if details_pane.is_none() || app.oplog.focus == OplogFocus::List {
             PaneFocus::Active
         } else {
             PaneFocus::Idle
         },
         &theme(),
     );
-    let labels = activity_list_labels(app);
+    let labels = oplog_list_labels(app);
     PaneHeaderStatus {
         label: &format!("{} visible", labels.len()),
         tone: PaneStatusTone::Idle,
     }
     .render(frame, list_header, &theme());
     let list_region = chrome.region(list_body, labels.len());
-    app.activity
+    app.oplog
         .list_viewport_height
         .set(list_region.content_area.height);
-    app.activity.reveal_selection(labels.len());
-    let start = app.activity.list_first_visible.get();
+    app.oplog.reveal_selection(labels.len());
+    let start = app.oplog.list_first_visible.get();
     let lines = labels
         .iter()
         .enumerate()
         .skip(start)
         .take(list_region.content_area.height as usize)
         .map(|(index, label)| {
-            activity_selection_line(
+            oplog_selection_line(
                 label,
                 index,
-                index == app.activity.selected,
+                index == app.oplog.selected,
                 list_region.content_area.width,
             )
         })
@@ -12516,7 +12496,7 @@ fn render_activity_explorer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, chr
     );
     if let Some(slot) = list_region.scrollbar {
         let mut state = ScrollbarState::new(labels.len())
-            .position(app.activity.selected.min(labels.len().saturating_sub(1)))
+            .position(app.oplog.selected.min(labels.len().saturating_sub(1)))
             .viewport_content_length(list_region.content_area.height as usize);
         render_scrollbar(frame, slot, &mut state, &theme());
         app.geometry
@@ -12529,15 +12509,15 @@ fn render_activity_explorer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, chr
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Min(1)])
             .areas(details_pane);
-        let details_title = match app.activity.representation {
-            ActivityRepresentation::Grouped => "Group details",
-            ActivityRepresentation::Entries => "Entry details",
+        let details_title = match app.oplog.representation {
+            OplogRepresentation::Grouped => "Group details",
+            OplogRepresentation::Entries => "Entry details",
         };
         chrome.render_header(
             frame,
             details_pane,
             details_title,
-            if app.activity.focus == ActivityFocus::Details {
+            if app.oplog.focus == OplogFocus::Details {
                 PaneFocus::Active
             } else {
                 PaneFocus::Idle
@@ -12545,19 +12525,19 @@ fn render_activity_explorer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, chr
             &theme(),
         );
         let mut detail_lines =
-            build_activity_detail_lines(app, chrome.content_area(details_body).width);
+            build_oplog_detail_lines(app, chrome.content_area(details_body).width);
         let mut detail_region = chrome.region(details_body, detail_lines.len());
         if detail_region.scrollbar.is_some() {
-            detail_lines = build_activity_detail_lines(app, detail_region.content_area.width);
+            detail_lines = build_oplog_detail_lines(app, detail_region.content_area.width);
             detail_region = chrome.region(details_body, detail_lines.len());
         }
-        app.activity.details_content_height.set(detail_lines.len());
-        app.activity
+        app.oplog.details_content_height.set(detail_lines.len());
+        app.oplog
             .details_viewport_height
             .set(detail_region.content_area.height as usize);
         ScrollableDocument {
             lines: &detail_lines,
-            offset: app.activity.details_scroll,
+            offset: app.oplog.details_scroll,
         }
         .render(frame, detail_region, &theme());
         if let Some(slot) = detail_region.scrollbar {
@@ -12580,19 +12560,19 @@ fn render_activity_explorer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, chr
     }
 }
 
-struct ActivityListLabel {
+struct OplogListLabel {
     text: String,
     category: crate::model::agent::oplog::OplogEntryCategory,
     context_only: bool,
 }
 
-fn activity_list_labels(app: &TuiApp) -> Vec<ActivityListLabel> {
-    match app.activity.representation {
-        ActivityRepresentation::Grouped => app
-            .activity_groups()
+fn oplog_list_labels(app: &TuiApp) -> Vec<OplogListLabel> {
+    match app.oplog.representation {
+        OplogRepresentation::Grouped => app
+            .oplog_groups()
             .into_iter()
             .map(|group| {
-                let identity = if app.activity.agents.len() > 1 {
+                let identity = if app.oplog.agents.len() > 1 {
                     fit_middle(&format!("{}/{}", group.component, group.agent_id), 32)
                 } else {
                     String::new()
@@ -12621,7 +12601,7 @@ fn activity_list_labels(app: &TuiApp) -> Vec<ActivityListLabel> {
                 let identity = (!identity.is_empty())
                     .then(|| format!("{identity} · "))
                     .unwrap_or_default();
-                ActivityListLabel {
+                OplogListLabel {
                     text: format!(
                         "{branch}{anchor}  {}  [{:<9}] {identity}{}{}{status}",
                         group.timestamp,
@@ -12634,11 +12614,11 @@ fn activity_list_labels(app: &TuiApp) -> Vec<ActivityListLabel> {
                 }
             })
             .collect(),
-        ActivityRepresentation::Entries => app
-            .activity_filtered_entries()
+        OplogRepresentation::Entries => app
+            .oplog_filtered_entries()
             .into_iter()
             .map(|entry| {
-                let identity = if app.activity.agents.len() > 1 {
+                let identity = if app.oplog.agents.len() > 1 {
                     fit_middle(&format!("{}/{}", entry.component, entry.agent_id), 32)
                 } else {
                     String::new()
@@ -12656,7 +12636,7 @@ fn activity_list_labels(app: &TuiApp) -> Vec<ActivityListLabel> {
                 let identity = (!identity.is_empty())
                     .then(|| format!("{identity} · "))
                     .unwrap_or_default();
-                ActivityListLabel {
+                OplogListLabel {
                     text: format!(
                         "#{:05}  {}  [{:<9}] {identity}{}{}",
                         entry.presentation.index,
@@ -12711,8 +12691,8 @@ fn fit_middle(value: &str, width: usize) -> String {
     format!("{left}…{}", right.into_iter().collect::<String>())
 }
 
-fn activity_selection_line(
-    label: &ActivityListLabel,
+fn oplog_selection_line(
+    label: &OplogListLabel,
     index: usize,
     selected: bool,
     width: u16,
@@ -12765,15 +12745,15 @@ fn activity_selection_line(
     ])
 }
 
-fn build_activity_detail_lines(app: &TuiApp, width: u16) -> Vec<Line<'static>> {
-    match app.activity.representation {
-        ActivityRepresentation::Grouped => {
-            let groups = app.activity_groups();
-            let Some(group) = groups.get(app.activity.selected) else {
-                return activity_empty_detail_lines();
+fn build_oplog_detail_lines(app: &TuiApp, width: u16) -> Vec<Line<'static>> {
+    match app.oplog.representation {
+        OplogRepresentation::Grouped => {
+            let groups = app.oplog_groups();
+            let Some(group) = groups.get(app.oplog.selected) else {
+                return oplog_empty_detail_lines();
             };
             let entries = app
-                .activity
+                .oplog
                 .entries
                 .iter()
                 .filter(|entry| {
@@ -12790,7 +12770,7 @@ fn build_activity_detail_lines(app: &TuiApp, width: u16) -> Vec<Line<'static>> {
                 .line(&theme()),
                 Line::default(),
             ];
-            push_activity_identity_lines(&mut lines, &group.component, &group.agent_id, width);
+            push_oplog_identity_lines(&mut lines, &group.component, &group.agent_id, width);
             let anchor = match &group.group {
                 Some(OplogEntryGroupKey::OplogIndex(index)) => format!("oplog #{index}"),
                 Some(OplogEntryGroupKey::Span(span)) => format!("span {span}"),
@@ -12813,14 +12793,14 @@ fn build_activity_detail_lines(app: &TuiApp, width: u16) -> Vec<Line<'static>> {
                 );
             }
             for entry in entries {
-                push_activity_entry_lines(&mut lines, entry, width);
+                push_oplog_entry_lines(&mut lines, entry, width);
             }
             lines
         }
-        ActivityRepresentation::Entries => {
-            let visible = app.activity_filtered_entries();
-            let Some(entry) = visible.get(app.activity.selected) else {
-                return activity_empty_detail_lines();
+        OplogRepresentation::Entries => {
+            let visible = app.oplog_filtered_entries();
+            let Some(entry) = visible.get(app.oplog.selected) else {
+                return oplog_empty_detail_lines();
             };
             let mut lines = vec![
                 SectionHeading {
@@ -12830,7 +12810,7 @@ fn build_activity_detail_lines(app: &TuiApp, width: u16) -> Vec<Line<'static>> {
                 .line(&theme()),
                 Line::default(),
             ];
-            push_activity_identity_lines(&mut lines, &entry.component, &entry.agent_id, width);
+            push_oplog_identity_lines(&mut lines, &entry.component, &entry.agent_id, width);
             lines.push(
                 FieldRow {
                     label: "Category",
@@ -12913,7 +12893,7 @@ fn build_activity_detail_lines(app: &TuiApp, width: u16) -> Vec<Line<'static>> {
     }
 }
 
-fn activity_empty_detail_lines() -> Vec<Line<'static>> {
+fn oplog_empty_detail_lines() -> Vec<Line<'static>> {
     vec![
         Notice {
             kind: NoticeKind::Empty,
@@ -12923,7 +12903,7 @@ fn activity_empty_detail_lines() -> Vec<Line<'static>> {
     ]
 }
 
-fn push_activity_identity_lines(
+fn push_oplog_identity_lines(
     lines: &mut Vec<Line<'static>>,
     component: &str,
     agent_id: &str,
@@ -12956,11 +12936,7 @@ fn push_activity_identity_lines(
     }
 }
 
-fn push_activity_entry_lines(
-    lines: &mut Vec<Line<'static>>,
-    entry: &activity::ActivityEntry,
-    width: u16,
-) {
+fn push_oplog_entry_lines(lines: &mut Vec<Line<'static>>, entry: &oplog::OplogEntry, width: u16) {
     lines.push(Line::default());
     lines.push(
         SectionHeading {
@@ -14135,10 +14111,10 @@ fn metric_series_short_label(
     }
 }
 
-fn render_ops_resources(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+fn render_ops_configuration(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let chrome = PaneChrome { area };
     chrome.render_header(frame, area, "Configuration", PaneFocus::Active, &theme());
-    if app.resources.loading.is_some() {
+    if app.configuration.loading.is_some() {
         PaneHeaderStatus {
             label: "refreshing",
             tone: PaneStatusTone::Loading,
@@ -14151,9 +14127,9 @@ fn render_ops_resources(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         .constraints([Constraint::Length(1), Constraint::Min(1)])
         .areas(outer_body);
     let controls = chrome.content_area(controls_row);
-    let scope_choices = ResourceScope::ALL.map(|scope| ControlChoice {
+    let scope_choices = ConfigurationScope::ALL.map(|scope| ControlChoice {
         label: scope.label(),
-        selected: scope == app.resources.scope,
+        selected: scope == app.configuration.scope,
     });
     let groups = [ControlGroup {
         label: "Scope",
@@ -14161,25 +14137,25 @@ fn render_ops_resources(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     }];
     render_ops_control_strip(frame, controls, app, &groups, None);
 
-    let focus = match app.resources.focus() {
-        resources::ResourceFocus::Items => 0,
-        resources::ResourceFocus::Kinds => 1,
-        resources::ResourceFocus::Details => 2,
+    let focus = match app.configuration.focus() {
+        configuration::ConfigurationFocus::Items => 0,
+        configuration::ConfigurationFocus::Kinds => 1,
+        configuration::ConfigurationFocus::Details => 2,
     };
     let pane_layout = ops_main_subview_pane_layout(body, app.ops_pane_layout(), focus);
-    render_resource_rows(frame, pane_layout.panes[0], chrome, app);
-    render_resource_kinds(frame, pane_layout.panes[1], chrome, app);
-    render_resource_detail(frame, pane_layout.panes[2], chrome, app);
+    render_configuration_rows(frame, pane_layout.panes[0], chrome, app);
+    render_configuration_kinds(frame, pane_layout.panes[1], chrome, app);
+    render_configuration_detail(frame, pane_layout.panes[2], chrome, app);
     chrome.render_dividers(frame, &pane_layout.dividers, &theme());
     chrome.render_body_boundary(frame, outer_body, &theme());
 }
 
-fn render_resource_kinds(frame: &mut Frame<'_>, area: Rect, chrome: PaneChrome, app: &TuiApp) {
+fn render_configuration_kinds(frame: &mut Frame<'_>, area: Rect, chrome: PaneChrome, app: &TuiApp) {
     chrome.render_header(
         frame,
         area,
         "Kinds",
-        if app.resources.focus() == resources::ResourceFocus::Kinds {
+        if app.configuration.focus() == configuration::ConfigurationFocus::Kinds {
             PaneFocus::Active
         } else {
             PaneFocus::Idle
@@ -14190,38 +14166,38 @@ fn render_resource_kinds(frame: &mut Frame<'_>, area: Rect, chrome: PaneChrome, 
     let body = chrome
         .region(
             outer_body,
-            resources::ResourceKind::for_scope(app.resources.scope).len(),
+            configuration::ConfigurationKind::for_scope(app.configuration.scope).len(),
         )
         .content_area;
-    let lines = resources::ResourceKind::for_scope(app.resources.scope)
+    let lines = configuration::ConfigurationKind::for_scope(app.configuration.scope)
         .iter()
         .enumerate()
         .map(|(index, kind)| {
-            let status = if app.resources.loading == Some(*kind) {
+            let status = if app.configuration.loading == Some(*kind) {
                 "…".to_string()
-            } else if app.resources.kind_error(*kind).is_some() {
+            } else if app.configuration.kind_error(*kind).is_some() {
                 "!".to_string()
             } else {
-                app.resources
+                app.configuration
                     .kind_count(*kind)
                     .map(|count| count.to_string())
                     .unwrap_or_else(|| "—".to_string())
             };
             metric_selection_line(
                 format!("{}  {status}", kind.label()),
-                index == app.resources.selected_kind_index(),
+                index == app.configuration.selected_kind_index(),
                 body.width,
             )
         })
         .collect::<Vec<_>>();
-    let (first_visible, viewport_height) = app.resources.kind_viewport();
+    let (first_visible, viewport_height) = app.configuration.kind_viewport();
     render_ops_selection_list(
         frame,
         outer_body,
         chrome,
         app,
         &lines,
-        app.resources.selected_kind_index(),
+        app.configuration.selected_kind_index(),
         first_visible,
         viewport_height,
         RegionKind::ResourceKinds,
@@ -14230,12 +14206,12 @@ fn render_resource_kinds(frame: &mut Frame<'_>, area: Rect, chrome: PaneChrome, 
     chrome.render_body_boundary(frame, outer_body, &theme());
 }
 
-fn render_resource_rows(frame: &mut Frame<'_>, area: Rect, chrome: PaneChrome, app: &TuiApp) {
+fn render_configuration_rows(frame: &mut Frame<'_>, area: Rect, chrome: PaneChrome, app: &TuiApp) {
     chrome.render_header(
         frame,
         area,
-        app.resources.selected_kind().label(),
-        if app.resources.focus() == resources::ResourceFocus::Items {
+        app.configuration.selected_kind().label(),
+        if app.configuration.focus() == configuration::ConfigurationFocus::Items {
             PaneFocus::Active
         } else {
             PaneFocus::Idle
@@ -14244,33 +14220,40 @@ fn render_resource_rows(frame: &mut Frame<'_>, area: Rect, chrome: PaneChrome, a
     );
     let outer_body = chrome.body_area(area);
     let body = chrome
-        .region(outer_body, app.resources.visible_rows().len())
+        .region(outer_body, app.configuration.visible_rows().len())
         .content_area;
     app.geometry.add_region(RegionKind::ResourceItems, body);
-    if app.resources.loading == Some(app.resources.selected_kind())
-        && !app.resources.is_loaded(app.resources.selected_kind())
+    if app.configuration.loading == Some(app.configuration.selected_kind())
+        && !app
+            .configuration
+            .is_loaded(app.configuration.selected_kind())
     {
-        render_metrics_notice(frame, body, NoticeKind::Info, "Loading this resource kind…");
+        render_metrics_notice(
+            frame,
+            body,
+            NoticeKind::Info,
+            "Loading this configuration kind…",
+        );
         chrome.render_body_boundary(frame, outer_body, &theme());
         return;
     }
-    if let Some(error) = app.resources.current_error() {
+    if let Some(error) = app.configuration.current_error() {
         render_metrics_notice(frame, body, NoticeKind::Warning, error);
         chrome.render_body_boundary(frame, outer_body, &theme());
         return;
     }
-    if app.resources.visible_rows().is_empty() {
+    if app.configuration.visible_rows().is_empty() {
         render_metrics_notice(
             frame,
             body,
             NoticeKind::Empty,
-            "No items in this resource kind",
+            "No items in this configuration kind",
         );
         chrome.render_body_boundary(frame, outer_body, &theme());
         return;
     }
     let lines = app
-        .resources
+        .configuration
         .visible_rows()
         .iter()
         .enumerate()
@@ -14281,19 +14264,19 @@ fn render_resource_rows(frame: &mut Frame<'_>, area: Rect, chrome: PaneChrome, a
                 } else {
                     format!("{}  {}", row.name, row.summary)
                 },
-                index == app.resources.selected_row_index(),
+                index == app.configuration.selected_row_index(),
                 body.width,
             )
         })
         .collect::<Vec<_>>();
-    let (first_visible, viewport_height) = app.resources.row_viewport();
+    let (first_visible, viewport_height) = app.configuration.row_viewport();
     render_ops_selection_list(
         frame,
         outer_body,
         chrome,
         app,
         &lines,
-        app.resources.selected_row_index(),
+        app.configuration.selected_row_index(),
         first_visible,
         viewport_height,
         RegionKind::ResourceItems,
@@ -14302,16 +14285,21 @@ fn render_resource_rows(frame: &mut Frame<'_>, area: Rect, chrome: PaneChrome, a
     chrome.render_body_boundary(frame, outer_body, &theme());
 }
 
-fn render_resource_detail(frame: &mut Frame<'_>, area: Rect, chrome: PaneChrome, app: &TuiApp) {
+fn render_configuration_detail(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    chrome: PaneChrome,
+    app: &TuiApp,
+) {
     let selected = app
-        .resources
+        .configuration
         .visible_rows()
-        .get(app.resources.selected_row_index());
+        .get(app.configuration.selected_row_index());
     chrome.render_header(
         frame,
         area,
         "Details",
-        if app.resources.focus() == resources::ResourceFocus::Details {
+        if app.configuration.focus() == configuration::ConfigurationFocus::Details {
             PaneFocus::Active
         } else {
             PaneFocus::Idle
@@ -14353,13 +14341,13 @@ fn render_resource_detail(frame: &mut Frame<'_>, area: Rect, chrome: PaneChrome,
         lines = build_lines(region.content_area.width);
         region = chrome.region(outer_body, lines.len());
     }
-    app.resources
+    app.configuration
         .set_details_dimensions(lines.len(), region.content_area.height);
     app.geometry
         .add_region(RegionKind::ResourceDetails, region.content_area);
     ScrollableDocument {
         lines: &lines,
-        offset: app.resources.details_scroll() as usize,
+        offset: app.configuration.details_scroll() as usize,
     }
     .render(frame, region, &theme());
     if let Some(slot) = region.scrollbar {
@@ -15584,7 +15572,7 @@ fn render_ops_agents_overview(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     }
     .render(frame, list_header, &theme());
     let scope = app.agent_handoff_scope();
-    let scope_available = !scope.is_empty() && scope.len() <= activity::HARD_AGENT_LIMIT;
+    let scope_available = !scope.is_empty() && scope.len() <= oplog::HARD_AGENT_LIMIT;
     let links = [
         (
             RelatedTarget::Destination(OpsDestination::Oplog),
@@ -16407,7 +16395,7 @@ fn render_shell_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             }
         } else if matches!(app.ops.current_route(), OpsRoute::Ssh(_)) {
             ssh.as_slice()
-        } else if app.ops.active() == OpsDestination::Deployments {
+        } else if app.ops.active_destination() == OpsDestination::Deployments {
             match app.ops.current_route() {
                 OpsRoute::DeploymentRevision(_) => deployment_revision.as_slice(),
                 OpsRoute::DeploymentCompare(_) => deployment_compare.as_slice(),
@@ -16652,7 +16640,7 @@ fn render_dev_workspace(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         chrome.render_header(
             frame,
             panel_area,
-            panel.title(),
+            panel.label(),
             if panel == app.dev_focus {
                 PaneFocus::Active
             } else {
@@ -16947,7 +16935,7 @@ fn help_lines(app: &TuiApp, width: usize) -> Vec<Line<'static>> {
             }
             .line(&theme()),
         );
-    } else if app.ops.active() == OpsDestination::Overview {
+    } else if app.ops.active_destination() == OpsDestination::Overview {
         push_section_break(&mut lines, width, "Overview");
         if matches!(app.ops.current_route(), OpsRoute::OverviewIssues) {
             push_raw_help(&mut lines, width, "up / down", "Select an issue");
@@ -16963,7 +16951,7 @@ fn help_lines(app: &TuiApp, width: usize) -> Vec<Line<'static>> {
             push_raw_help(&mut lines, width, "enter / click", "Open destination");
             push_raw_help(&mut lines, width, "ctrl+r", "Refresh Overview status");
         }
-    } else if app.ops.active() == OpsDestination::Oplog {
+    } else if app.ops.active_destination() == OpsDestination::Oplog {
         push_section_break(&mut lines, width, "Oplog");
         push_raw_help(
             &mut lines,
@@ -17000,7 +16988,7 @@ fn help_lines(app: &TuiApp, width: usize) -> Vec<Line<'static>> {
         push_raw_help(&mut lines, width, "ctrl+r", "Restart the bounded query");
         push_raw_help(&mut lines, width, "ctrl+x l", "Resize or hide details");
         push_raw_help(&mut lines, width, "ctrl+x v o", "Open Overview");
-    } else if app.ops.active() == OpsDestination::Stream {
+    } else if app.ops.active_destination() == OpsDestination::Stream {
         push_action_section_for_app(
             &mut lines,
             app,
@@ -17013,7 +17001,7 @@ fn help_lines(app: &TuiApp, width: usize) -> Vec<Line<'static>> {
         push_raw_help(&mut lines, width, "home", "Show oldest buffered events");
         push_raw_help(&mut lines, width, "end", "Follow latest events");
         push_raw_help(&mut lines, width, "ctrl+x v a", "Select an exact Agent");
-    } else if app.ops.active() == OpsDestination::Metrics {
+    } else if app.ops.active_destination() == OpsDestination::Metrics {
         push_section_break(&mut lines, width, "Metrics");
         if matches!(app.ops.current_route(), OpsRoute::MetricsPanel(_)) {
             push_raw_help(
@@ -17083,7 +17071,7 @@ fn help_lines(app: &TuiApp, width: usize) -> Vec<Line<'static>> {
         push_raw_help(&mut lines, width, "ctrl+l", "Toggle Live / Paused");
         push_raw_help(&mut lines, width, "ctrl+r", "Refresh now");
         push_raw_help(&mut lines, width, "ctrl+x v o", "Open Overview");
-    } else if app.ops.active() == OpsDestination::Configuration {
+    } else if app.ops.active_destination() == OpsDestination::Configuration {
         push_section_break(&mut lines, width, "Configuration");
         push_raw_help(
             &mut lines,
@@ -19867,21 +19855,23 @@ fn action_visible_for_state(id: ActionId, app: &TuiApp) -> bool {
         | ActionId::ToggleAgentDetails
         | ActionId::CycleAgentFindScope => app.ops_agents_focused(),
         ActionId::OpenAgentScopeInOplog | ActionId::OpenAgentScopeInMetrics => {
-            app.active_workspace == Workspace::Ops && app.ops.active() == OpsDestination::Agents
+            app.active_workspace == Workspace::Ops
+                && app.ops.active_destination() == OpsDestination::Agents
         }
         ActionId::OpenAgentSsh => {
-            app.active_workspace == Workspace::Ops && app.ops.active() == OpsDestination::Agents
+            app.active_workspace == Workspace::Ops
+                && app.ops.active_destination() == OpsDestination::Agents
         }
         ActionId::ToggleAgentStream => {
             app.active_workspace == Workspace::Ops
                 && matches!(
-                    app.ops.active(),
+                    app.ops.active_destination(),
                     OpsDestination::Agents | OpsDestination::Oplog | OpsDestination::Stream
                 )
         }
         ActionId::UseEnvironmentMetricsScope => {
             app.active_workspace == Workspace::Ops
-                && app.ops.active() == OpsDestination::Metrics
+                && app.ops.active_destination() == OpsDestination::Metrics
                 && app.metrics.source
                     == crate::model::local_observability::LocalMetricSource::Agents
                 && !app.metrics.agent_scope.is_empty()
@@ -20859,14 +20849,14 @@ mod tests {
         app.handle_key(key(KeyCode::Char('v')));
         app.handle_key(key(KeyCode::Char('m')));
         let frame = render_app_text(&app);
-        assert_eq!(app.ops.active(), OpsDestination::Metrics);
+        assert_eq!(app.ops.active_destination(), OpsDestination::Metrics);
         assert!(frame.contains("View  [Dashboard] Explore"), "{frame}");
 
         app.handle_key(modified_key(KeyCode::Char('x'), KeyModifiers::CONTROL));
         app.handle_key(key(KeyCode::Char('v')));
         app.handle_key(key(KeyCode::Char('o')));
         let frame = render_app_text(&app);
-        assert_eq!(app.ops.active(), OpsDestination::Overview);
+        assert_eq!(app.ops.active_destination(), OpsDestination::Overview);
         assert!(frame.contains("[ Overview ]"), "{frame}");
     }
 
@@ -20886,12 +20876,12 @@ mod tests {
             assert!(wide.contains(label), "missing {label}: {wide}");
         }
 
-        app.ops.select(OpsDestination::Configuration);
+        app.ops.select_destination(OpsDestination::Configuration);
         let narrow = render_app_text_at(&app, 42, 20);
         assert!(narrow.contains("[Configuration]"), "{narrow}");
         assert!(narrow.contains('‹'), "{narrow}");
 
-        app.ops.select(OpsDestination::Overview);
+        app.ops.select_destination(OpsDestination::Overview);
         render_app_text_at(&app, 100, 24);
         let metrics = app
             .geometry
@@ -20905,7 +20895,7 @@ mod tests {
             ),
             None,
         );
-        assert_eq!(app.ops.active(), OpsDestination::Metrics);
+        assert_eq!(app.ops.active_destination(), OpsDestination::Metrics);
     }
 
     #[test]
@@ -22268,7 +22258,7 @@ mod tests {
 
         app.execute_action(ActionId::OpenAgentScopeInOplog, None);
 
-        assert_eq!(app.ops.active(), OpsDestination::Oplog);
+        assert_eq!(app.ops.active_destination(), OpsDestination::Oplog);
         assert_eq!(
             app.ops.current_oplog(),
             Some(&OplogRoute {
@@ -22325,7 +22315,7 @@ mod tests {
             None,
         );
 
-        assert_eq!(app.ops.active(), OpsDestination::Oplog);
+        assert_eq!(app.ops.active_destination(), OpsDestination::Oplog);
         assert_eq!(
             app.ops
                 .current_oplog()
@@ -22355,8 +22345,8 @@ mod tests {
             from_unix_nanos: None,
             to_unix_nanos: None,
         });
-        app.activity.representation = ActivityRepresentation::Entries;
-        app.activity.entries = vec![activity::ActivityEntry {
+        app.oplog.representation = OplogRepresentation::Entries;
+        app.oplog.entries = vec![oplog::OplogEntry {
             component: order.component.clone(),
             agent_id: order.agent_id.clone(),
             presentation: crate::model::agent::oplog::OplogEntryPresentation {
@@ -22398,7 +22388,7 @@ mod tests {
             ),
             None,
         );
-        assert_eq!(app.ops.active(), OpsDestination::Metrics);
+        assert_eq!(app.ops.active_destination(), OpsDestination::Metrics);
         assert_eq!(app.metrics.agent_scope, vec![cart]);
     }
 
@@ -22427,7 +22417,7 @@ mod tests {
         );
 
         app.open_related_destination(OpsDestination::Stream, None);
-        assert_eq!(app.ops.active(), OpsDestination::Agents);
+        assert_eq!(app.ops.active_destination(), OpsDestination::Agents);
         assert_eq!(app.stream.target, Some(running));
 
         app.stream.disconnect();
@@ -22461,7 +22451,7 @@ mod tests {
 
         app.execute_action(ActionId::OpenAgentScopeInMetrics, None);
 
-        assert_eq!(app.ops.active(), OpsDestination::Metrics);
+        assert_eq!(app.ops.active_destination(), OpsDestination::Metrics);
         assert_eq!(
             app.metrics
                 .agent_scope
@@ -22537,7 +22527,7 @@ mod tests {
     #[test]
     fn agent_handoff_actions_enforce_the_oplog_scope_limit() {
         let mut app = test_app();
-        app.agents.included = (0..=activity::HARD_AGENT_LIMIT)
+        app.agents.included = (0..=oplog::HARD_AGENT_LIMIT)
             .map(|index| AgentIdentity {
                 component: "cart".to_string(),
                 agent_id: format!("cart-{index}"),
@@ -22581,13 +22571,13 @@ mod tests {
     fn plain_oplog_navigation_does_not_adopt_hidden_agent_selection() {
         let mut app = test_app();
         app.agents.agents = sample_agents();
-        app.ops.select(OpsDestination::Oplog);
+        app.ops.select_destination(OpsDestination::Oplog);
 
-        app.refresh_activity(None);
+        app.refresh_oplog(None);
 
-        assert!(app.activity_scope().is_none());
+        assert!(app.oplog_scope().is_none());
         assert!(
-            app.activity
+            app.oplog
                 .error
                 .as_deref()
                 .is_some_and(|error| error.contains("has no Agent scope"))
@@ -22965,7 +22955,7 @@ mod tests {
         app.handle_key(key(KeyCode::Char('m')));
         let frame = render_app_text_at(&app, 120, 28);
 
-        assert_eq!(app.ops.active(), OpsDestination::Metrics);
+        assert_eq!(app.ops.active_destination(), OpsDestination::Metrics);
         assert!(frame.contains("[ Metrics ]"), "{frame}");
         assert!(frame.contains("View  [Dashboard] Explore"), "{frame}");
         assert!(
@@ -22978,7 +22968,7 @@ mod tests {
     #[test]
     fn overview_cockpit_is_lightweight_responsive_and_routes_explicitly() {
         let mut app = test_app();
-        app.ops.select(OpsDestination::Overview);
+        app.ops.select_destination(OpsDestination::Overview);
         app.metrics.agent_scope = vec![AgentIdentity {
             component: "cart".to_string(),
             agent_id: "cart-1".to_string(),
@@ -23013,7 +23003,7 @@ mod tests {
 
         app.overview.selected_item = 3;
         app.handle_key(key(KeyCode::Enter));
-        assert_eq!(app.ops.active(), OpsDestination::Metrics);
+        assert_eq!(app.ops.active_destination(), OpsDestination::Metrics);
         assert_eq!(app.metrics.source, LocalMetricSource::Agents);
         assert_eq!(app.metrics.mode, MetricsMode::Dashboard);
         assert_eq!(app.metrics.range, metrics::MetricsRange::Minutes15);
@@ -23023,7 +23013,7 @@ mod tests {
     #[test]
     fn overview_issues_link_to_the_owning_destination() {
         let mut app = test_app();
-        app.ops.select(OpsDestination::Overview);
+        app.ops.select_destination(OpsDestination::Overview);
         app.overview.observability.value = Some(OverviewObservability { capability: None });
         app.overview.selected_item = 6;
         app.handle_key(key(KeyCode::Enter));
@@ -23035,13 +23025,13 @@ mod tests {
         );
 
         app.handle_key(key(KeyCode::Enter));
-        assert_eq!(app.ops.active(), OpsDestination::Metrics);
+        assert_eq!(app.ops.active_destination(), OpsDestination::Metrics);
     }
 
     #[test]
     fn production_metrics_dashboard_renders_typed_stats_and_series() {
         let mut app = test_app();
-        app.ops.select(OpsDestination::Metrics);
+        app.ops.select_destination(OpsDestination::Metrics);
         app.metrics.dashboard = Some(LocalMetricDashboardResponse {
             source: LocalMetricSource::Agents,
             range: LocalMetricTimeRange {
@@ -23100,7 +23090,7 @@ mod tests {
     #[test]
     fn metrics_dashboard_windows_panels_without_squeezing_and_supports_pointer_scrolling() {
         let mut app = test_app();
-        app.ops.select(OpsDestination::Metrics);
+        app.ops.select_destination(OpsDestination::Metrics);
         app.metrics.dashboard = Some(sample_metrics_dashboard(6));
 
         render_app_text_at(&app, 60, 24);
@@ -23179,7 +23169,7 @@ mod tests {
     #[test]
     fn metrics_dashboard_panel_expands_and_inspects_exact_samples() {
         let mut app = test_app();
-        app.ops.select(OpsDestination::Metrics);
+        app.ops.select_destination(OpsDestination::Metrics);
         app.metrics.dashboard = Some(LocalMetricDashboardResponse {
             source: LocalMetricSource::Agents,
             range: LocalMetricTimeRange {
@@ -23267,7 +23257,7 @@ mod tests {
     #[test]
     fn metrics_live_mode_is_visible_and_modifier_toggleable() {
         let mut app = test_app();
-        app.ops.select(OpsDestination::Metrics);
+        app.ops.select_destination(OpsDestination::Metrics);
 
         app.handle_key(modified_key(KeyCode::Char('l'), KeyModifiers::CONTROL));
 
@@ -23285,7 +23275,7 @@ mod tests {
     #[test]
     fn metrics_range_form_applies_absolute_range_and_pauses_live() {
         let mut app = test_app();
-        app.ops.select(OpsDestination::Metrics);
+        app.ops.select_destination(OpsDestination::Metrics);
         app.metrics.live = true;
 
         app.handle_key(modified_key(KeyCode::Char('t'), KeyModifiers::CONTROL));
@@ -23325,7 +23315,7 @@ mod tests {
     #[test]
     fn metrics_range_form_keeps_invalid_absolute_input_open() {
         let mut app = test_app();
-        app.ops.select(OpsDestination::Metrics);
+        app.ops.select_destination(OpsDestination::Metrics);
         app.handle_key(modified_key(KeyCode::Char('t'), KeyModifiers::CONTROL));
         let form = app.metrics_range_form.as_mut().unwrap();
         form.custom = true;
@@ -23348,7 +23338,7 @@ mod tests {
     #[test]
     fn metrics_range_editor_shows_cursor_and_editing_help() {
         let mut app = test_app();
-        app.ops.select(OpsDestination::Metrics);
+        app.ops.select_destination(OpsDestination::Metrics);
         app.handle_key(modified_key(KeyCode::Char('t'), KeyModifiers::CONTROL));
         app.handle_key(key(KeyCode::Down));
         app.handle_key(key(KeyCode::Down));
@@ -23367,7 +23357,7 @@ mod tests {
     #[test]
     fn metrics_range_form_applies_presets_and_custom_range_is_exact() {
         let mut app = test_app();
-        app.ops.select(OpsDestination::Metrics);
+        app.ops.select_destination(OpsDestination::Metrics);
         app.handle_key(modified_key(KeyCode::Char('t'), KeyModifiers::CONTROL));
         app.handle_key(key(KeyCode::Down));
         app.handle_key(key(KeyCode::Right));
@@ -23384,7 +23374,7 @@ mod tests {
     #[test]
     fn metrics_explore_marks_and_limits_compatible_series_overlays() {
         let mut app = test_app();
-        app.ops.select(OpsDestination::Metrics);
+        app.ops.select_destination(OpsDestination::Metrics);
         app.metrics.mode = MetricsMode::Explore;
         app.metrics.focus = MetricsFocus::Series;
         app.metrics.families = vec![LocalMetricFamily {
@@ -23457,7 +23447,7 @@ mod tests {
     fn exact_explore_sample_opens_a_retained_oplog_route() {
         let mut app = test_app();
         app.agents.agents = sample_agents();
-        app.ops.select(OpsDestination::Metrics);
+        app.ops.select_destination(OpsDestination::Metrics);
         app.metrics.mode = MetricsMode::Explore;
         app.metrics.focus = MetricsFocus::Chart;
         app.metrics.series = vec![LocalMetricSeries {
@@ -23507,7 +23497,7 @@ mod tests {
             None,
         );
 
-        assert_eq!(app.ops.active(), OpsDestination::Oplog);
+        assert_eq!(app.ops.active_destination(), OpsDestination::Oplog);
         assert_eq!(
             app.ops.current_route(),
             &OpsRoute::Oplog(OplogRoute {
@@ -23526,11 +23516,11 @@ mod tests {
                 to_unix_nanos: None,
             })
         );
-        assert_eq!(app.activity.representation, ActivityRepresentation::Entries);
+        assert_eq!(app.oplog.representation, OplogRepresentation::Entries);
         assert_eq!(
-            app.activity.pending_focus,
+            app.oplog.pending_focus,
             Some((
-                ActivityAgent {
+                OplogAgent {
                     component: "cart".to_string(),
                     agent_id: "cart-1".to_string(),
                 },
@@ -23543,7 +23533,7 @@ mod tests {
     fn aggregate_explore_sample_opens_its_scoped_oplog_bucket() {
         let mut app = test_app();
         app.agents.agents = sample_agents();
-        app.ops.select(OpsDestination::Metrics);
+        app.ops.select_destination(OpsDestination::Metrics);
         app.metrics.mode = MetricsMode::Explore;
         app.metrics.focus = MetricsFocus::Chart;
         app.metrics.time_range = Some(LocalMetricTimeRange {
@@ -23581,7 +23571,7 @@ mod tests {
 
         app.handle_key(key(KeyCode::Enter));
 
-        assert_eq!(app.ops.active(), OpsDestination::Oplog);
+        assert_eq!(app.ops.active_destination(), OpsDestination::Oplog);
         assert_eq!(
             app.ops.current_route(),
             &OpsRoute::Oplog(OplogRoute {
@@ -23594,12 +23584,9 @@ mod tests {
                 to_unix_nanos: Some(50),
             })
         );
-        assert_eq!(app.activity.representation, ActivityRepresentation::Grouped);
-        assert_eq!(
-            app.activity.applied_query.from,
-            datetime_from_unix_nanos(25)
-        );
-        assert_eq!(app.activity.applied_query.to, datetime_from_unix_nanos(50));
+        assert_eq!(app.oplog.representation, OplogRepresentation::Grouped);
+        assert_eq!(app.oplog.applied_query.from, datetime_from_unix_nanos(25));
+        assert_eq!(app.oplog.applied_query.to, datetime_from_unix_nanos(50));
     }
 
     #[test]
@@ -23763,12 +23750,12 @@ mod tests {
     #[test]
     fn empty_metrics_view_does_not_invent_focusable_series() {
         let mut app = test_app();
-        app.ops.select(OpsDestination::Metrics);
+        app.ops.select_destination(OpsDestination::Metrics);
         render_app_text_at(&app, 120, 16);
 
         app.handle_key(key(KeyCode::Down));
 
-        assert_eq!(app.ops.active(), OpsDestination::Metrics);
+        assert_eq!(app.ops.active_destination(), OpsDestination::Metrics);
         let frame = render_app_text_at(&app, 120, 16);
         assert!(!frame.contains("golem.agent.invocations"), "{frame}");
     }
@@ -23776,7 +23763,7 @@ mod tests {
     #[test]
     fn ops_control_strips_and_compare_fields_are_pointer_addressable() {
         let mut app = test_app();
-        app.ops.select(OpsDestination::Oplog);
+        app.ops.select_destination(OpsDestination::Oplog);
         render_app_text_at(&app, 160, 28);
         let entries = snapshot_region(
             &app,
@@ -23793,9 +23780,9 @@ mod tests {
             ),
             None,
         );
-        assert_eq!(app.activity.representation, ActivityRepresentation::Entries);
+        assert_eq!(app.oplog.representation, OplogRepresentation::Entries);
 
-        app.ops.select(OpsDestination::Metrics);
+        app.ops.select_destination(OpsDestination::Metrics);
         render_app_text_at(&app, 160, 28);
         let explore = snapshot_region(
             &app,
@@ -23827,7 +23814,7 @@ mod tests {
         );
         assert_eq!(app.metrics.source, LocalMetricSource::Services);
 
-        app.ops.select(OpsDestination::Configuration);
+        app.ops.select_destination(OpsDestination::Configuration);
         render_app_text_at(&app, 160, 28);
         let account = snapshot_region(
             &app,
@@ -23844,7 +23831,7 @@ mod tests {
             ),
             None,
         );
-        assert_eq!(app.resources.scope, ResourceScope::Account);
+        assert_eq!(app.configuration.scope, ConfigurationScope::Account);
 
         app.ops.open_deployment_compare(1, 2);
         render_app_text_at(&app, 160, 28);
@@ -23869,7 +23856,7 @@ mod tests {
     #[test]
     fn metrics_explore_lists_support_click_wheel_and_scrollbar_selection() {
         let mut app = test_app();
-        app.ops.select(OpsDestination::Metrics);
+        app.ops.select_destination(OpsDestination::Metrics);
         app.metrics.mode = MetricsMode::Explore;
         app.metrics.families = (0..20)
             .map(|index| LocalMetricFamily {
@@ -23951,28 +23938,34 @@ mod tests {
     #[test]
     fn ops_destination_cycle_is_stable() {
         let mut app = test_app();
-        assert_eq!(app.ops.active().next(), OpsDestination::Oplog);
-        app.ops.select(OpsDestination::Configuration);
-        assert_eq!(app.ops.active().next(), OpsDestination::Overview);
-        assert_eq!(app.ops.active().previous(), OpsDestination::Deployments);
+        assert_eq!(app.ops.active_destination().next(), OpsDestination::Oplog);
+        app.ops.select_destination(OpsDestination::Configuration);
+        assert_eq!(
+            app.ops.active_destination().next(),
+            OpsDestination::Overview
+        );
+        assert_eq!(
+            app.ops.active_destination().previous(),
+            OpsDestination::Deployments
+        );
     }
 
     #[test]
-    fn resources_render_as_kind_items_and_safe_details_at_all_sizes() {
+    fn configuration_render_as_kind_items_and_safe_details_at_all_sizes() {
         let mut app = test_app();
-        app.ops.select(OpsDestination::Configuration);
+        app.ops.select_destination(OpsDestination::Configuration);
         let context_id = TuiContextId::new(7);
-        let (generation, scope, kind) = app.resources.begin_load(context_id);
-        app.resources.finish(
+        let (generation, scope, kind) = app.configuration.begin_load(context_id);
+        app.configuration.finish(
             generation,
             context_id,
-            Ok(ResourcesRefreshPayload {
+            Ok(ConfigurationRefreshPayload {
                 scope,
                 kind,
-                rows: vec![resources::ResourceRow {
+                rows: vec![configuration::ConfigurationRow {
                     name: "/payments/token".to_string(),
                     summary: "revision 7".to_string(),
-                    fields: vec![resources::ResourceField {
+                    fields: vec![configuration::ConfigurationField {
                         label: "Value".to_string(),
                         value: "Masked".to_string(),
                     }],
@@ -23990,23 +23983,26 @@ mod tests {
         assert!(frame.contains("revision 7"), "{frame}");
 
         for (scope, expected) in [
-            (ResourceScope::Environment, "[Environment]"),
-            (ResourceScope::Account, "[Account]"),
-            (ResourceScope::Server, "[Server]"),
+            (ConfigurationScope::Environment, "[Environment]"),
+            (ConfigurationScope::Account, "[Account]"),
+            (ConfigurationScope::Server, "[Server]"),
         ] {
-            app.resources.select_scope(scope);
-            if !app.resources.is_loaded(app.resources.selected_kind()) {
-                let (generation, scope, kind) = app.resources.begin_load(context_id);
-                app.resources.finish(
+            app.configuration.select_scope(scope);
+            if !app
+                .configuration
+                .is_loaded(app.configuration.selected_kind())
+            {
+                let (generation, scope, kind) = app.configuration.begin_load(context_id);
+                app.configuration.finish(
                     generation,
                     context_id,
-                    Ok(ResourcesRefreshPayload {
+                    Ok(ConfigurationRefreshPayload {
                         scope,
                         kind,
-                        rows: vec![resources::ResourceRow {
+                        rows: vec![configuration::ConfigurationRow {
                             name: expected.to_string(),
                             summary: "typed projection".to_string(),
-                            fields: vec![resources::ResourceField {
+                            fields: vec![configuration::ConfigurationField {
                                 label: "Status".to_string(),
                                 value: "available".to_string(),
                             }],
@@ -24026,41 +24022,53 @@ mod tests {
     fn configuration_keys_switch_scopes_and_cycle_all_three_panes() {
         let mut app = test_app();
         app.active_workspace = Workspace::Ops;
-        app.ops.select(OpsDestination::Configuration);
+        app.ops.select_destination(OpsDestination::Configuration);
 
         app.handle_key(key(KeyCode::Right));
-        assert_eq!(app.resources.scope, ResourceScope::Account);
+        assert_eq!(app.configuration.scope, ConfigurationScope::Account);
         app.handle_key(key(KeyCode::Left));
-        assert_eq!(app.resources.scope, ResourceScope::Environment);
+        assert_eq!(app.configuration.scope, ConfigurationScope::Environment);
 
-        assert_eq!(app.resources.focus(), resources::ResourceFocus::Kinds);
+        assert_eq!(
+            app.configuration.focus(),
+            configuration::ConfigurationFocus::Kinds
+        );
         app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.resources.focus(), resources::ResourceFocus::Items);
+        assert_eq!(
+            app.configuration.focus(),
+            configuration::ConfigurationFocus::Items
+        );
         app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.resources.focus(), resources::ResourceFocus::Details);
+        assert_eq!(
+            app.configuration.focus(),
+            configuration::ConfigurationFocus::Details
+        );
         app.handle_key(key(KeyCode::BackTab));
-        assert_eq!(app.resources.focus(), resources::ResourceFocus::Items);
+        assert_eq!(
+            app.configuration.focus(),
+            configuration::ConfigurationFocus::Items
+        );
     }
 
     #[test]
     fn configuration_panes_support_click_wheel_and_scrollbar_interaction() {
         let mut app = test_app();
         app.active_workspace = Workspace::Ops;
-        app.ops.select(OpsDestination::Configuration);
+        app.ops.select_destination(OpsDestination::Configuration);
         let context_id = TuiContextId::new(7);
-        let (generation, scope, kind) = app.resources.begin_load(context_id);
-        app.resources.finish(
+        let (generation, scope, kind) = app.configuration.begin_load(context_id);
+        app.configuration.finish(
             generation,
             context_id,
-            Ok(ResourcesRefreshPayload {
+            Ok(ConfigurationRefreshPayload {
                 scope,
                 kind,
                 rows: (0..20)
-                    .map(|index| resources::ResourceRow {
+                    .map(|index| configuration::ConfigurationRow {
                         name: format!("secret-{index:02}"),
                         summary: "masked".to_string(),
                         fields: (0..20)
-                            .map(|field| resources::ResourceField {
+                            .map(|field| configuration::ConfigurationField {
                                 label: format!("Field {field:02}"),
                                 value: format!("value-{index:02}-{field:02}"),
                             })
@@ -24080,10 +24088,13 @@ mod tests {
             ),
             None,
         );
-        assert_eq!(app.resources.focus(), resources::ResourceFocus::Items);
-        assert_eq!(app.resources.selected_row_index(), 1);
+        assert_eq!(
+            app.configuration.focus(),
+            configuration::ConfigurationFocus::Items
+        );
+        assert_eq!(app.configuration.selected_row_index(), 1);
         app.handle_mouse(mouse(MouseEventKind::ScrollDown, items.x, items.y), None);
-        assert_eq!(app.resources.selected_row_index(), 4);
+        assert_eq!(app.configuration.selected_row_index(), 4);
 
         let item_scrollbar =
             snapshot_region(&app, RegionKind::Scrollbar(ScrollbarTarget::ResourceItems));
@@ -24095,7 +24106,7 @@ mod tests {
             ),
             None,
         );
-        assert!(app.resources.selected_row_index() >= 18);
+        assert!(app.configuration.selected_row_index() >= 18);
 
         render_app_text_at(&app, 140, 14);
         let details = snapshot_region(&app, RegionKind::ResourceDetails);
@@ -24103,8 +24114,11 @@ mod tests {
             mouse(MouseEventKind::ScrollDown, details.x, details.y),
             None,
         );
-        assert_eq!(app.resources.focus(), resources::ResourceFocus::Details);
-        assert!(app.resources.details_scroll() > 0);
+        assert_eq!(
+            app.configuration.focus(),
+            configuration::ConfigurationFocus::Details
+        );
+        assert!(app.configuration.details_scroll() > 0);
         let details_scrollbar = snapshot_region(
             &app,
             RegionKind::Scrollbar(ScrollbarTarget::ResourceDetails),
@@ -24118,8 +24132,8 @@ mod tests {
             None,
         );
         assert_eq!(
-            app.resources.details_scroll() as usize,
-            app.resources.details_max_scroll()
+            app.configuration.details_scroll() as usize,
+            app.configuration.details_max_scroll()
         );
 
         render_app_text_at(&app, 140, 14);
@@ -24132,8 +24146,11 @@ mod tests {
             ),
             None,
         );
-        assert_eq!(app.resources.focus(), resources::ResourceFocus::Kinds);
-        assert_eq!(app.resources.selected_kind_index(), 1);
+        assert_eq!(
+            app.configuration.focus(),
+            configuration::ConfigurationFocus::Kinds
+        );
+        assert_eq!(app.configuration.selected_kind_index(), 1);
     }
 
     #[test]
@@ -24219,23 +24236,23 @@ mod tests {
     fn oplog_representation_switches_between_grouped_and_entries() {
         let mut app = test_app();
         app.agents.agents = sample_agents();
-        app.ops.select(OpsDestination::Oplog);
+        app.ops.select_destination(OpsDestination::Oplog);
 
-        app.set_activity_representation(ActivityRepresentation::Entries, None);
+        app.set_oplog_representation(OplogRepresentation::Entries, None);
 
-        assert_eq!(app.activity.representation, ActivityRepresentation::Entries);
-        assert!(!app.activity.loading);
+        assert_eq!(app.oplog.representation, OplogRepresentation::Entries);
+        assert!(!app.oplog.loading);
     }
 
     #[test]
     fn oplog_typed_groups_progress_and_details_render_responsively() {
         let mut app = test_app();
-        app.ops.select(OpsDestination::Oplog);
-        app.activity.agents = vec![ActivityAgent {
+        app.ops.select_destination(OpsDestination::Oplog);
+        app.oplog.agents = vec![OplogAgent {
             component: "cart".to_string(),
             agent_id: "cart-1".to_string(),
         }];
-        let entry = |index, kind: &str| activity::ActivityEntry {
+        let entry = |index, kind: &str| oplog::OplogEntry {
             component: "cart".to_string(),
             agent_id: "cart-1".to_string(),
             presentation: crate::model::agent::oplog::OplogEntryPresentation {
@@ -24251,9 +24268,9 @@ mod tests {
                 search_text: std::sync::OnceLock::new(),
             },
         };
-        app.activity.entries = vec![entry(9, "End"), entry(7, "Start")];
-        app.activity.progress = vec![activity::ActivityAgentProgress {
-            agent: app.activity.agents[0].clone(),
+        app.oplog.entries = vec![entry(9, "End"), entry(7, "Start")];
+        app.oplog.progress = vec![oplog::OplogAgentProgress {
+            agent: app.oplog.agents[0].clone(),
             next: Some(golem_common::model::oplog::OplogCursor {
                 next_oplog_index: 10,
                 current_component_revision: 1,
@@ -24264,27 +24281,22 @@ mod tests {
             has_more: true,
             scan_limit_reached: true,
         }];
-        app.activity.paused = true;
+        app.oplog.paused = true;
 
         let grouped = render_app_text_at(&app, 120, 28);
         assert!(grouped.contains("Scan #9/#20   bounded"), "{grouped}");
         assert!(grouped.contains("#00007"), "{grouped}");
         assert!(grouped.contains("End → Start · 2×"), "{grouped}");
 
-        app.activity.representation = ActivityRepresentation::Entries;
+        app.oplog.representation = OplogRepresentation::Entries;
         let entries = render_app_text_at(&app, 120, 28);
         assert!(entries.contains("#00009"), "{entries}");
         assert!(entries.contains("\"type\": \"End\""), "{entries}");
 
         app.handle_key(modified_key(KeyCode::Char('o'), KeyModifiers::CONTROL));
-        assert_eq!(app.activity.order, ActivityOrder::Oldest);
-        assert_eq!(app.activity.entries[0].presentation.index, 7);
-        assert_eq!(
-            app.activity.entries[app.activity.selected]
-                .presentation
-                .index,
-            9
-        );
+        assert_eq!(app.oplog.order, OplogOrder::Oldest);
+        assert_eq!(app.oplog.entries[0].presentation.index, 7);
+        assert_eq!(app.oplog.entries[app.oplog.selected].presentation.index, 9);
 
         for (width, height) in [(60, 18), (24, 8), (1, 1)] {
             render_app_text_at(&app, width, height);
@@ -24294,9 +24306,9 @@ mod tests {
     #[test]
     fn oplog_master_details_share_focus_scrolling_and_pointer_ownership() {
         let mut app = test_app();
-        app.ops.select(OpsDestination::Oplog);
-        app.activity.representation = ActivityRepresentation::Entries;
-        app.activity.entries = sample_activity_entries(40);
+        app.ops.select_destination(OpsDestination::Oplog);
+        app.oplog.representation = OplogRepresentation::Entries;
+        app.oplog.entries = sample_oplog_entries(40);
 
         let frame = render_app_text_at(&app, 120, 20);
         assert!(frame.contains("Entries"), "{frame}");
@@ -24304,12 +24316,12 @@ mod tests {
         assert!(app.geometry.region(RegionKind::OpsDetailsSplit).is_some());
 
         app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.activity.focus, ActivityFocus::Details);
+        assert_eq!(app.oplog.focus, OplogFocus::Details);
         app.handle_key(key(KeyCode::PageDown));
-        assert!(app.activity.details_scroll > 0);
+        assert!(app.oplog.details_scroll > 0);
 
         let details = snapshot_region(&app, RegionKind::OpsDetails);
-        let before_wheel = app.activity.details_scroll;
+        let before_wheel = app.oplog.details_scroll;
         app.handle_mouse(
             mouse(
                 MouseEventKind::ScrollDown,
@@ -24318,7 +24330,7 @@ mod tests {
             ),
             None,
         );
-        assert!(app.activity.details_scroll >= before_wheel);
+        assert!(app.oplog.details_scroll >= before_wheel);
 
         let scrollbar = snapshot_region(&app, RegionKind::Scrollbar(ScrollbarTarget::OpsDetails));
         app.handle_mouse(
@@ -24329,20 +24341,20 @@ mod tests {
             ),
             None,
         );
-        assert_eq!(app.activity.focus, ActivityFocus::Details);
-        assert!(app.activity.details_scroll > 0);
+        assert_eq!(app.oplog.focus, OplogFocus::Details);
+        assert!(app.oplog.details_scroll > 0);
     }
 
     #[test]
     fn oplog_row_click_preserves_the_visible_window() {
         let mut app = test_app();
-        app.ops.select(OpsDestination::Oplog);
-        app.activity.representation = ActivityRepresentation::Entries;
-        app.activity.entries = sample_activity_entries(40);
+        app.ops.select_destination(OpsDestination::Oplog);
+        app.oplog.representation = OplogRepresentation::Entries;
+        app.oplog.entries = sample_oplog_entries(40);
         render_app_text_at(&app, 120, 18);
-        app.move_activity_selection_by(15, true);
+        app.move_oplog_selection_by(15, true);
         render_app_text_at(&app, 120, 18);
-        let first = app.activity.list_first_visible.get();
+        let first = app.oplog.list_first_visible.get();
         assert!(first > 0);
         let list = snapshot_region(&app, RegionKind::OpsList);
 
@@ -24356,16 +24368,16 @@ mod tests {
         );
         render_app_text_at(&app, 120, 18);
 
-        assert_eq!(app.activity.selected, first + 1);
-        assert_eq!(app.activity.list_first_visible.get(), first);
-        assert_eq!(app.activity.focus, ActivityFocus::List);
+        assert_eq!(app.oplog.selected, first + 1);
+        assert_eq!(app.oplog.list_first_visible.get(), first);
+        assert_eq!(app.oplog.focus, OplogFocus::List);
     }
 
     #[test]
     fn oplog_details_collapse_and_layout_controls_follow_shared_ops_rules() {
         let mut app = test_app();
-        app.ops.select(OpsDestination::Oplog);
-        app.activity.entries = sample_activity_entries(3);
+        app.ops.select_destination(OpsDestination::Oplog);
+        app.oplog.entries = sample_oplog_entries(3);
 
         let narrow = render_app_text_at(&app, 55, 22);
         assert!(narrow.contains("Journal"), "{narrow}");
@@ -24386,7 +24398,7 @@ mod tests {
                 > old_ratio
         );
         app.handle_key(key(KeyCode::Char('d')));
-        assert!(!app.activity.details_visible);
+        assert!(!app.oplog.details_visible);
         render_app_text_at(&app, 120, 30);
         assert!(app.geometry.region(RegionKind::OpsDetails).is_none());
     }
@@ -24411,13 +24423,13 @@ mod tests {
             app.handle_key(key(KeyCode::Char(character)));
         }
         assert_eq!(app.mode, InteractionMode::OplogFilter);
-        assert_eq!(app.activity.query, "failed invocation");
-        assert!(app.activity.applied_query.text.is_empty());
+        assert_eq!(app.oplog.query, "failed invocation");
+        assert!(app.oplog.applied_query.text.is_empty());
 
         app.handle_key(key(KeyCode::Enter));
 
         assert_eq!(app.mode, InteractionMode::Normal);
-        assert_eq!(app.activity.applied_query.text, "failed invocation");
+        assert_eq!(app.oplog.applied_query.text, "failed invocation");
         assert!(
             app.ops
                 .current_oplog()
@@ -24452,7 +24464,7 @@ mod tests {
         assert_cursor(&dataset);
 
         let mut oplog = test_app();
-        oplog.ops.select(OpsDestination::Oplog);
+        oplog.ops.select_destination(OpsDestination::Oplog);
         oplog.handle_key(key(KeyCode::Char('f')));
         assert_cursor(&oplog);
     }
@@ -24460,34 +24472,34 @@ mod tests {
     #[test]
     fn escape_discards_the_oplog_search_draft() {
         let mut app = test_app();
-        app.ops.select(OpsDestination::Oplog);
-        app.activity.applied_query.text = "applied".to_string();
-        app.activity.query = "applied".to_string();
-        app.activity.input_kind = ActivityInputKind::Server;
+        app.ops.select_destination(OpsDestination::Oplog);
+        app.oplog.applied_query.text = "applied".to_string();
+        app.oplog.query = "applied".to_string();
+        app.oplog.input_kind = OplogInputKind::Server;
 
         app.handle_key(key(KeyCode::Char('!')));
         assert_eq!(app.mode, InteractionMode::OplogFilter);
-        assert_eq!(app.activity.query, "applied!");
+        assert_eq!(app.oplog.query, "applied!");
 
         app.handle_key(key(KeyCode::Esc));
         assert_eq!(app.mode, InteractionMode::Normal);
-        assert_eq!(app.activity.query, "applied");
+        assert_eq!(app.oplog.query, "applied");
     }
 
     #[test]
     fn oplog_plain_text_filters_only_the_loaded_entries_by_default() {
         let mut app = test_app();
-        app.ops.select(OpsDestination::Oplog);
-        app.activity.entries = sample_activity_entries(3);
+        app.ops.select_destination(OpsDestination::Oplog);
+        app.oplog.entries = sample_oplog_entries(3);
 
         for character in "cart-01".chars() {
             app.handle_key(key(KeyCode::Char(character)));
         }
 
-        assert_eq!(app.activity.input_kind, ActivityInputKind::Loaded);
-        assert_eq!(app.activity.loaded_filter, "cart-01");
-        assert!(app.activity.applied_query.text.is_empty());
-        assert_eq!(app.activity_visible_len(), 1);
+        assert_eq!(app.oplog.input_kind, OplogInputKind::Loaded);
+        assert_eq!(app.oplog.loaded_filter, "cart-01");
+        assert!(app.oplog.applied_query.text.is_empty());
+        assert_eq!(app.oplog_visible_len(), 1);
         let frame = render_app_text_at(&app, 120, 28);
         assert!(frame.contains("Matches 1/3 loaded"), "{frame}");
         assert!(frame.contains("loaded only"), "{frame}");
@@ -24496,18 +24508,18 @@ mod tests {
     #[test]
     fn oplog_identity_density_adapts_to_single_and_multi_agent_scopes() {
         let mut app = test_app();
-        app.ops.select(OpsDestination::Oplog);
-        app.activity.details_visible = false;
+        app.ops.select_destination(OpsDestination::Oplog);
+        app.oplog.details_visible = false;
         let long_id =
             "CheckoutAgent(\"tenant-with-a-very-long-prefix/order-with-a-distinct-tail-9472\")";
-        let mut first = sample_activity_entries(1).remove(0);
+        let mut first = sample_oplog_entries(1).remove(0);
         first.component = "checkout".to_string();
         first.agent_id = long_id.to_string();
-        app.activity.agents = vec![ActivityAgent {
+        app.oplog.agents = vec![OplogAgent {
             component: first.component.clone(),
             agent_id: first.agent_id.clone(),
         }];
-        app.activity.entries = vec![first.clone()];
+        app.oplog.entries = vec![first.clone()];
 
         let single = render_app_text_at(&app, 140, 24);
         assert!(!single.contains(long_id), "{single}");
@@ -24518,11 +24530,11 @@ mod tests {
             "CheckoutAgent(\"tenant-with-a-very-long-prefix/order-with-a-distinct-tail-1188\")"
                 .to_string();
         second.presentation.index = 2;
-        app.activity.agents.push(ActivityAgent {
+        app.oplog.agents.push(OplogAgent {
             component: second.component.clone(),
             agent_id: second.agent_id.clone(),
         });
-        app.activity.entries.push(second);
+        app.oplog.entries.push(second);
 
         let multi = render_app_text_at(&app, 140, 24);
         assert!(multi.contains("2 Agents"), "{multi}");
@@ -24534,8 +24546,8 @@ mod tests {
     #[test]
     fn oplog_loaded_map_moves_the_visible_selection() {
         let mut app = test_app();
-        app.ops.select(OpsDestination::Oplog);
-        app.activity.entries = sample_activity_entries(12);
+        app.ops.select_destination(OpsDestination::Oplog);
+        app.oplog.entries = sample_oplog_entries(12);
 
         render_app_text_at(&app, 120, 24);
         let map = snapshot_region(&app, RegionKind::OplogMap);
@@ -24548,8 +24560,8 @@ mod tests {
             None,
         );
 
-        assert_eq!(app.activity.selected, 11);
-        assert_eq!(app.activity.focus, ActivityFocus::List);
+        assert_eq!(app.oplog.selected, 11);
+        assert_eq!(app.oplog.focus, OplogFocus::List);
     }
 
     #[test]
@@ -24565,13 +24577,13 @@ mod tests {
         let mut app = test_app();
         let dropped = Arc::new(AtomicBool::new(false));
         let guard = DropFlag(dropped.clone());
-        app.activity.task = Some(tokio::spawn(async move {
+        app.oplog.task = Some(tokio::spawn(async move {
             let _guard = guard;
             std::future::pending::<()>().await;
         }));
-        app.activity.loading = true;
+        app.oplog.loading = true;
 
-        app.stop_activity();
+        app.stop_oplog();
         tokio::time::timeout(Duration::from_secs(1), async {
             while !dropped.load(Ordering::SeqCst) {
                 tokio::task::yield_now().await;
@@ -24580,8 +24592,8 @@ mod tests {
         .await
         .expect("aborted query task should be dropped");
 
-        assert!(!app.activity.loading);
-        assert!(app.activity.stopped);
+        assert!(!app.oplog.loading);
+        assert!(app.oplog.stopped);
     }
 
     #[test]
@@ -25086,7 +25098,7 @@ mod tests {
         app.handle_key(key(KeyCode::Enter));
 
         let frame = render_app_text(&app);
-        assert_eq!(app.ops.active(), OpsDestination::Oplog);
+        assert_eq!(app.ops.active_destination(), OpsDestination::Oplog);
         assert!(frame.contains("View  [Grouped] Entries"), "{frame}");
         assert!(frame.contains("Oplog has no Agent scope"), "{frame}");
         assert!(!frame.contains("[ Commands ]"), "{frame}");
@@ -26487,7 +26499,7 @@ mod tests {
     fn deployment_history_navigation_and_responsive_rendering_are_stable() {
         let mut app = test_app();
         app.active_workspace = Workspace::Ops;
-        app.ops.select(OpsDestination::Deployments);
+        app.ops.select_destination(OpsDestination::Deployments);
         app.deployments.history = (1..=15)
             .rev()
             .map(|revision| crate::tui::ops::deployments::DeploymentRecord {
@@ -26655,8 +26667,8 @@ mod tests {
     }
 
     fn test_app() -> TuiApp {
-        let mut ops = OpsApp::default();
-        ops.select(OpsDestination::Agents);
+        let mut ops = OpsWorkspace::default();
+        ops.select_destination(OpsDestination::Agents);
         TuiApp {
             should_quit: false,
             active_workspace: Workspace::Ops,
@@ -26690,8 +26702,8 @@ mod tests {
             deployments: DeploymentsState::default(),
             metrics: MetricsState::default(),
             metrics_range_form: None,
-            activity: ActivityState::default(),
-            resources: ResourcesState::default(),
+            oplog: OplogState::default(),
+            configuration: ConfigurationState::default(),
             stream: StreamState::default(),
             ssh: SshState::default(),
             next_command_id: 1,
@@ -27017,11 +27029,11 @@ environments:
         ]
     }
 
-    fn sample_activity_entries(count: usize) -> Vec<activity::ActivityEntry> {
+    fn sample_oplog_entries(count: usize) -> Vec<oplog::OplogEntry> {
         (0..count)
             .map(|offset| {
                 let index = offset as u64 + 1;
-                activity::ActivityEntry {
+                oplog::OplogEntry {
                     component: "cart".to_string(),
                     agent_id: format!("CartAgent(\"cart-{offset:02}\")"),
                     presentation: crate::model::agent::oplog::OplogEntryPresentation {

@@ -14,7 +14,9 @@
 
 - [x] Add typed `OpsDestination` and per-destination route stacks.
 - [x] Add horizontal scrollable Ops tab bar and direct leader navigation.
-- [ ] Introduce `OpsApp` and delegate render/input/help/actions from the shell.
+- [x] Reserve `App` for `TuiApp`, align page modules with destinations, and use
+  `mod.rs` for directory-backed TUI modules.
+- [ ] Introduce `OpsWorkspace` and delegate render/input/help/actions from the shell.
 - [x] Introduce a typed `OpsEvent` boundary before moving page update loops out
   of the shell; do not create a second route or focus model during extraction.
 - [~] Add shared async, collection, details, time-range, and chart state.

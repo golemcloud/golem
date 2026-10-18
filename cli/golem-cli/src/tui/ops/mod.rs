@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub(super) mod activity;
+pub(super) mod configuration;
 pub(super) mod deployments;
 pub(super) mod event;
 pub(super) mod metrics;
+pub(super) mod oplog;
 pub(super) mod overview;
-pub(super) mod resources;
 pub(super) mod ssh;
 pub(super) mod stream;
 
@@ -119,29 +119,29 @@ pub(super) enum OpsRoute {
 }
 
 #[derive(Debug)]
-pub(super) struct OpsApp {
-    active: OpsDestination,
+pub(super) struct OpsWorkspace {
+    active_destination: OpsDestination,
     tab_offset: std::cell::Cell<usize>,
     routes: [Vec<OpsRoute>; OpsDestination::ALL.len()],
 }
 
-impl Default for OpsApp {
+impl Default for OpsWorkspace {
     fn default() -> Self {
         Self {
-            active: OpsDestination::Overview,
+            active_destination: OpsDestination::Overview,
             tab_offset: std::cell::Cell::new(0),
             routes: std::array::from_fn(|_| vec![OpsRoute::Root]),
         }
     }
 }
 
-impl OpsApp {
-    pub(super) fn active(&self) -> OpsDestination {
-        self.active
+impl OpsWorkspace {
+    pub(super) fn active_destination(&self) -> OpsDestination {
+        self.active_destination
     }
 
-    pub(super) fn select(&mut self, destination: OpsDestination) {
-        self.active = destination;
+    pub(super) fn select_destination(&mut self, destination: OpsDestination) {
+        self.active_destination = destination;
     }
 
     pub(super) fn tab_offset(&self) -> usize {
@@ -154,21 +154,23 @@ impl OpsApp {
     }
 
     pub(super) fn select_next(&mut self) -> OpsDestination {
-        self.active = self.active.next();
-        self.active
+        self.active_destination = self.active_destination.next();
+        self.active_destination
     }
 
     pub(super) fn select_previous(&mut self) -> OpsDestination {
-        self.active = self.active.previous();
-        self.active
+        self.active_destination = self.active_destination.previous();
+        self.active_destination
     }
 
-    pub(super) fn route(&self, destination: OpsDestination) -> &[OpsRoute] {
+    pub(super) fn route_stack(&self, destination: OpsDestination) -> &[OpsRoute] {
         &self.routes[destination.index()]
     }
 
     pub(super) fn current_route(&self) -> &OpsRoute {
-        self.route(self.active).last().unwrap_or(&OpsRoute::Root)
+        self.route_stack(self.active_destination)
+            .last()
+            .unwrap_or(&OpsRoute::Root)
     }
 
     pub(super) fn current_agent(&self) -> Option<&AgentIdentity> {
@@ -200,12 +202,12 @@ impl OpsApp {
     }
 
     pub(super) fn open_agent(&mut self, agent: AgentIdentity) {
-        self.active = OpsDestination::Agents;
+        self.active_destination = OpsDestination::Agents;
         self.routes[OpsDestination::Agents.index()].push(OpsRoute::Agent(agent));
     }
 
     pub(super) fn open_ssh(&mut self, agent: AgentIdentity) {
-        self.active = OpsDestination::Agents;
+        self.active_destination = OpsDestination::Agents;
         let routes = &mut self.routes[OpsDestination::Agents.index()];
         if matches!(routes.last(), Some(OpsRoute::Ssh(current)) if current == &agent) {
             return;
@@ -217,7 +219,7 @@ impl OpsApp {
     }
 
     pub(super) fn open_overview_issues(&mut self) {
-        self.active = OpsDestination::Overview;
+        self.active_destination = OpsDestination::Overview;
         let routes = &mut self.routes[OpsDestination::Overview.index()];
         if !matches!(routes.last(), Some(OpsRoute::OverviewIssues)) {
             routes.push(OpsRoute::OverviewIssues);
@@ -225,17 +227,17 @@ impl OpsApp {
     }
 
     pub(super) fn open_metrics_panel(&mut self, panel_id: String) {
-        self.active = OpsDestination::Metrics;
+        self.active_destination = OpsDestination::Metrics;
         self.routes[OpsDestination::Metrics.index()].push(OpsRoute::MetricsPanel(panel_id));
     }
 
     pub(super) fn open_oplog(&mut self, route: OplogRoute) {
-        self.active = OpsDestination::Oplog;
+        self.active_destination = OpsDestination::Oplog;
         self.routes[OpsDestination::Oplog.index()].push(OpsRoute::Oplog(route));
     }
 
     pub(super) fn open_stream(&mut self, agent: AgentIdentity) {
-        self.active = OpsDestination::Stream;
+        self.active_destination = OpsDestination::Stream;
         let routes = &mut self.routes[OpsDestination::Stream.index()];
         if let Some(OpsRoute::Stream(current)) = routes.last_mut() {
             *current = agent;
@@ -245,7 +247,7 @@ impl OpsApp {
     }
 
     pub(super) fn open_deployment_history(&mut self) {
-        self.active = OpsDestination::Deployments;
+        self.active_destination = OpsDestination::Deployments;
         let routes = &mut self.routes[OpsDestination::Deployments.index()];
         if !matches!(routes.last(), Some(OpsRoute::DeploymentHistory)) {
             routes.push(OpsRoute::DeploymentHistory);
@@ -253,13 +255,13 @@ impl OpsApp {
     }
 
     pub(super) fn open_deployment_revision(&mut self, revision: u64) {
-        self.active = OpsDestination::Deployments;
+        self.active_destination = OpsDestination::Deployments;
         self.routes[OpsDestination::Deployments.index()]
             .push(OpsRoute::DeploymentRevision(revision));
     }
 
     pub(super) fn open_deployment_compare(&mut self, base_revision: u64, target_revision: u64) {
-        self.active = OpsDestination::Deployments;
+        self.active_destination = OpsDestination::Deployments;
         self.routes[OpsDestination::Deployments.index()].push(OpsRoute::DeploymentCompare(
             DeploymentCompareRoute {
                 base_revision,
@@ -277,7 +279,7 @@ impl OpsApp {
     }
 
     pub(super) fn pop_route(&mut self) -> bool {
-        let route = &mut self.routes[self.active.index()];
+        let route = &mut self.routes[self.active_destination.index()];
         if route.len() <= 1 {
             return false;
         }
@@ -289,11 +291,11 @@ impl OpsApp {
         let route = &mut self.routes[destination.index()];
         let target_len = depth.saturating_add(1).min(route.len());
         if target_len == route.len() {
-            self.active = destination;
+            self.active_destination = destination;
             return false;
         }
         route.truncate(target_len.max(1));
-        self.active = destination;
+        self.active_destination = destination;
         true
     }
 
@@ -322,15 +324,15 @@ mod tests {
 
     #[test]
     fn routes_are_retained_per_destination_and_reset_together() {
-        let mut app = super::OpsApp::default();
+        let mut app = super::OpsWorkspace::default();
         app.open_agent(super::AgentIdentity {
             component: "component".to_string(),
             agent_id: "agent".to_string(),
         });
-        app.select(super::OpsDestination::Metrics);
+        app.select_destination(super::OpsDestination::Metrics);
         assert_eq!(app.current_route(), &super::OpsRoute::Root);
 
-        app.select(super::OpsDestination::Agents);
+        app.select_destination(super::OpsDestination::Agents);
         assert!(matches!(app.current_route(), super::OpsRoute::Agent(_)));
 
         app.open_stream(super::AgentIdentity {
@@ -338,7 +340,7 @@ mod tests {
             agent_id: "agent".to_string(),
         });
         assert!(matches!(app.current_route(), super::OpsRoute::Stream(_)));
-        app.select(super::OpsDestination::Agents);
+        app.select_destination(super::OpsDestination::Agents);
         assert!(matches!(app.current_route(), super::OpsRoute::Agent(_)));
 
         app.open_metrics_panel("invocation-rate".to_string());
@@ -346,7 +348,7 @@ mod tests {
             app.current_route(),
             &super::OpsRoute::MetricsPanel("invocation-rate".to_string())
         );
-        app.select(super::OpsDestination::Agents);
+        app.select_destination(super::OpsDestination::Agents);
         assert!(matches!(app.current_route(), super::OpsRoute::Agent(_)));
 
         let agent = super::AgentIdentity {
@@ -360,7 +362,7 @@ mod tests {
             to_unix_nanos: None,
         });
         assert!(matches!(app.current_route(), super::OpsRoute::Oplog(_)));
-        app.select(super::OpsDestination::Metrics);
+        app.select_destination(super::OpsDestination::Metrics);
         assert_eq!(
             app.current_route(),
             &super::OpsRoute::MetricsPanel("invocation-rate".to_string())
@@ -371,7 +373,7 @@ mod tests {
 
     #[test]
     fn deployment_routes_preserve_history_revision_and_directional_compare() {
-        let mut app = super::OpsApp::default();
+        let mut app = super::OpsWorkspace::default();
         app.open_deployment_history();
         assert_eq!(app.current_route(), &super::OpsRoute::DeploymentHistory);
 
@@ -403,17 +405,17 @@ mod tests {
 
     #[test]
     fn overview_issue_route_is_retained_without_adding_destinations() {
-        let mut app = super::OpsApp::default();
+        let mut app = super::OpsWorkspace::default();
         app.open_overview_issues();
         assert_eq!(app.current_route(), &super::OpsRoute::OverviewIssues);
-        app.select(super::OpsDestination::Agents);
-        app.select(super::OpsDestination::Overview);
+        app.select_destination(super::OpsDestination::Agents);
+        app.select_destination(super::OpsDestination::Overview);
         assert_eq!(app.current_route(), &super::OpsRoute::OverviewIssues);
     }
 
     #[test]
     fn ssh_is_an_agent_route_and_does_not_add_an_ops_destination() {
-        let mut app = super::OpsApp::default();
+        let mut app = super::OpsWorkspace::default();
         let agent = super::AgentIdentity {
             component: "component".to_string(),
             agent_id: "Agent(\"long-id\")".to_string(),
@@ -423,7 +425,7 @@ mod tests {
         app.open_ssh(agent.clone());
 
         assert_eq!(super::OpsDestination::ALL.len(), 7);
-        assert_eq!(app.active(), super::OpsDestination::Agents);
+        assert_eq!(app.active_destination(), super::OpsDestination::Agents);
         assert_eq!(app.current_agent(), Some(&agent));
         assert_eq!(app.current_route(), &super::OpsRoute::Ssh(agent));
         assert!(app.pop_route());
@@ -432,7 +434,7 @@ mod tests {
 
     #[test]
     fn route_depth_navigation_keeps_the_target_ancestor() {
-        let mut app = super::OpsApp::default();
+        let mut app = super::OpsWorkspace::default();
         app.open_deployment_history();
         app.open_deployment_revision(8);
         app.open_deployment_compare(7, 8);

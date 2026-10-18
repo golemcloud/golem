@@ -21,11 +21,11 @@ use crate::model::local_observability::{
     LocalMetricSample, LocalMetricSamplesResponse, LocalMetricSeries, LocalMetricSource,
     LocalMetricTemporality, LocalMetricTimeRange,
 };
-use crate::tui::ops::activity::{ActivityAgentProgress, ActivityEntry};
+use crate::tui::ops::configuration::{ConfigurationField, ConfigurationFocus, ConfigurationRow};
 use crate::tui::ops::deployments::{
     DeploymentEntity, DeploymentEntityKind, DeploymentRecord, DeploymentRevisionDetails,
 };
-use crate::tui::ops::resources::{ResourceField, ResourceFocus, ResourceRow};
+use crate::tui::ops::oplog::{OplogAgentProgress, OplogEntry};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
@@ -82,8 +82,8 @@ fn render_fixture_buffer(
 }
 
 fn preview_app(case_id: &str) -> TuiApp {
-    let mut ops = OpsApp::default();
-    ops.select(match case_id {
+    let mut ops = OpsWorkspace::default();
+    ops.select_destination(match case_id {
         "ops-overview" => OpsDestination::Overview,
         "ops-agents" | "ops-agent-detail" | "ops-ssh" => OpsDestination::Agents,
         "ops-oplog" | "ops-oplog-entries" => OpsDestination::Oplog,
@@ -126,8 +126,8 @@ fn preview_app(case_id: &str) -> TuiApp {
         deployments: DeploymentsState::default(),
         metrics: MetricsState::default(),
         metrics_range_form: None,
-        activity: ActivityState::default(),
-        resources: ResourcesState::default(),
+        oplog: OplogState::default(),
+        configuration: ConfigurationState::default(),
         stream: StreamState::default(),
         ssh: SshState::default(),
         next_command_id: 1,
@@ -238,12 +238,12 @@ fn preview_app(case_id: &str) -> TuiApp {
         "ops-ssh" => populate_ssh(&mut app),
         "ops-oplog" => {
             populate_oplog(&mut app);
-            app.activity.selected = 3;
+            app.oplog.selected = 3;
         }
         "ops-oplog-entries" => {
             populate_oplog(&mut app);
-            app.activity.representation = ActivityRepresentation::Entries;
-            app.activity.selected = 1;
+            app.oplog.representation = OplogRepresentation::Entries;
+            app.oplog.selected = 1;
         }
         "ops-stream" => populate_stream(&mut app),
         "ops-metrics-dashboard" => populate_metrics_dashboard(&mut app),
@@ -338,17 +338,17 @@ fn populate_oplog(app: &mut TuiApp) {
         from_unix_nanos: None,
         to_unix_nanos: None,
     });
-    app.activity.agents = vec![
-        ActivityAgent {
+    app.oplog.agents = vec![
+        OplogAgent {
             component: checkout.component.clone(),
             agent_id: checkout.agent_id.clone(),
         },
-        ActivityAgent {
+        OplogAgent {
             component: orders.component.clone(),
             agent_id: orders.agent_id.clone(),
         },
     ];
-    app.activity.entries = vec![
+    app.oplog.entries = vec![
         preview_oplog_entry(&checkout, 1846, "AgentInvocationFinished", None),
         preview_oplog_entry(&checkout, 1845, "End", Some(1843)),
         preview_oplog_entry(&checkout, 1844, "Log", None),
@@ -358,11 +358,11 @@ fn populate_oplog(app: &mut TuiApp) {
         preview_oplog_entry(&orders, 917, "AgentInvocationStarted", None),
         preview_oplog_entry(&orders, 916, "AgentInvocationStarted", None),
     ];
-    app.activity.progress = vec![
+    app.oplog.progress = vec![
         preview_oplog_progress(&checkout, 1844, true),
         preview_oplog_progress(&orders, 918, false),
     ];
-    app.activity.paused = true;
+    app.oplog.paused = true;
 }
 
 fn preview_oplog_entry(
@@ -370,8 +370,8 @@ fn preview_oplog_entry(
     index: u64,
     kind: &str,
     group: Option<u64>,
-) -> ActivityEntry {
-    ActivityEntry {
+) -> OplogEntry {
+    OplogEntry {
         component: agent.component.clone(),
         agent_id: agent.agent_id.clone(),
         presentation: OplogEntryPresentation {
@@ -425,9 +425,9 @@ fn preview_oplog_progress(
     agent: &AgentIdentity,
     last_index: u64,
     scan_limit_reached: bool,
-) -> ActivityAgentProgress {
-    ActivityAgentProgress {
-        agent: ActivityAgent {
+) -> OplogAgentProgress {
+    OplogAgentProgress {
+        agent: OplogAgent {
             component: agent.component.clone(),
             agent_id: agent.agent_id.clone(),
         },
@@ -900,36 +900,36 @@ fn populate_deployments(app: &mut TuiApp) {
 
 fn populate_configuration(app: &mut TuiApp) {
     let context_id = TuiContextId::new(1);
-    let (generation, scope, kind) = app.resources.begin_load(context_id);
-    app.resources.finish(
+    let (generation, scope, kind) = app.configuration.begin_load(context_id);
+    app.configuration.finish(
         generation,
         context_id,
-        Ok(ResourcesRefreshPayload {
+        Ok(ConfigurationRefreshPayload {
             scope,
             kind,
             rows: vec![
-                ResourceRow {
+                ConfigurationRow {
                     name: "/payments/provider-token".into(),
                     summary: "revision 7 · metadata only".into(),
                     fields: vec![
-                        ResourceField {
+                        ConfigurationField {
                             label: "Revision".into(),
                             value: "7".into(),
                         },
-                        ResourceField {
+                        ConfigurationField {
                             label: "Created".into(),
                             value: "2026-09-23T10:14:00Z".into(),
                         },
-                        ResourceField {
+                        ConfigurationField {
                             label: "Value".into(),
                             value: "masked; not requested by the TUI".into(),
                         },
                     ],
                 },
-                ResourceRow {
+                ConfigurationRow {
                     name: "/shipping/webhook-secret".into(),
                     summary: "revision 3 · metadata only".into(),
-                    fields: vec![ResourceField {
+                    fields: vec![ConfigurationField {
                         label: "Revision".into(),
                         value: "3".into(),
                     }],
@@ -937,6 +937,6 @@ fn populate_configuration(app: &mut TuiApp) {
             ],
         }),
     );
-    app.resources.cycle_focus(true);
-    debug_assert_eq!(app.resources.focus(), ResourceFocus::Items);
+    app.configuration.cycle_focus(true);
+    debug_assert_eq!(app.configuration.focus(), ConfigurationFocus::Items);
 }

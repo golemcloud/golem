@@ -1,5 +1,17 @@
 # Progress
 
+## 2026-10-18: TUI Module And Navigation Vocabulary
+
+- Reserved `App` for the root `TuiApp` controller and renamed the nested Ops
+  controller to `OpsWorkspace`.
+- Defined workspace, Dev view, Ops destination, Ops route, and state as distinct
+  architecture terms. Made destination accessors explicit at call sites.
+- Renamed the legacy `activity` page module and state to `oplog`, and the legacy
+  `resources` page module and state to `configuration`. Kept server domain names
+  such as `ResourcesClient` unchanged.
+- Moved the directory-backed TUI application module from `app.rs` to
+  `app/mod.rs`; all TUI modules with child directories now use `mod.rs`.
+
 ## 2026-10-18: Ops Shell, Navigation, And Deployment Explorer
 
 - Reduced the shell to one decorated `app/environment/server` context row.
@@ -274,7 +286,7 @@ status and routing cockpit.
   conflated with destination-ready acceptance.
 
 Still open in this slice: exceptional/nested-route preview fixtures, final
-browser and terminal visual acceptance, and the larger `OpsApp` ownership
+browser and terminal visual acceptance, and the larger `OpsWorkspace` ownership
 cleanup.
 
 ## 2026-10-09: Explicit Agent Scope Handoffs
@@ -296,7 +308,7 @@ cleanup.
   root Oplog behavior.
 
 Still open in this slice: the remaining destination/state previews, final
-terminal visual acceptance, and the larger `OpsApp` ownership cleanup.
+terminal visual acceptance, and the larger `OpsWorkspace` ownership cleanup.
 
 ## 2026-10-09: Preset And Absolute Metrics Ranges
 
@@ -314,7 +326,7 @@ terminal visual acceptance, and the larger `OpsApp` ownership cleanup.
 
 Still open after this checkpoint: explicit single/included-Agent handoff
 actions, the remaining destination/state previews, final terminal visual
-acceptance, and the larger `OpsApp` ownership cleanup.
+acceptance, and the larger `OpsWorkspace` ownership cleanup.
 
 ## 2026-10-09: Metric Bucket To Oplog Handoff
 

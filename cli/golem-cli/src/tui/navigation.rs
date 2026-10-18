@@ -21,7 +21,7 @@ pub(super) enum Workspace {
 impl Workspace {
     pub(super) const ALL: [Self; 2] = [Self::Dev, Self::Ops];
 
-    pub(super) fn title(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::Dev => "Dev",
             Self::Ops => "Ops",
@@ -47,7 +47,7 @@ pub(super) enum DevView {
 impl DevView {
     pub(super) const ALL: [Self; 3] = [Self::BuildDeploy, Self::Server, Self::Repl];
 
-    pub(super) fn title(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::BuildDeploy => "Build & Deploy",
             Self::Repl => "REPL",

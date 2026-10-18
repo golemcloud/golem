@@ -17,16 +17,32 @@ animation ticks, and refresh timers.
 
 ## Application State
 
-`TuiApp` owns shell, Dev, overlay, Job, and context state plus one `OpsApp`.
-`OpsApp` currently owns the stable destination, tab viewport, and typed route
-stacks. One `OpsEvent` boundary now groups Ops timers, provider completions,
-Stream traffic, and SSH results below the runtime event. Its payload contracts
-live in the Ops module and retain context and request generations. Page state
-still lives in focused modules held by `TuiApp`; the next low-level extraction
-moves page input, update, render, help, and geometry behind that boundary
-without changing their contracts.
+`TuiApp` owns shell, Dev, overlay, Job, and context state plus one
+`OpsWorkspace`. `App` is reserved for the complete TUI controller; it does not
+name a nested workspace or a deployed Golem application. `OpsWorkspace`
+currently owns the stable destination, tab viewport, and typed route stacks.
+One `OpsEvent` boundary now groups Ops timers, provider completions, Stream
+traffic, and SSH results below the runtime event. Its payload contracts live in
+the Ops module and retain context and request generations. Page state still
+lives in focused modules held by `TuiApp`; the next low-level extraction moves
+page input, update, render, help, and geometry behind that boundary without
+changing their contracts.
 
-The target `OpsApp` boundary owns:
+Navigation vocabulary has one meaning per term:
+
+- a workspace is the top-level Dev or Ops mode;
+- a Dev view is a composable panel, so multiple views can be visible;
+- an Ops destination is a stable navigation root;
+- an Ops route is a nested location inside one destination;
+- a state type owns retained page or session data.
+
+Ops page module names match their destination names. In particular, `oplog`
+owns the Oplog explorer and `configuration` owns the Configuration inventory;
+domain API names such as `ResourcesClient` keep their server meaning. Every
+directory-backed Rust module uses its directory's `mod.rs`, including `tui/app`
+and `tui/ops`.
+
+The target `OpsWorkspace` boundary owns:
 
 - active stable destination and horizontal tab viewport;
 - a route stack and session state for each destination;
@@ -35,8 +51,9 @@ The target `OpsApp` boundary owns:
 - reusable collection, details, time-range, notice, and chart state.
 
 The shell delegates Ops input, rendering, actions, help, and geometry to
-`OpsApp`; it does not branch on every Ops page. Page modules own their state,
-update logic, focus order, render tree, hit regions, and contextual actions.
+`OpsWorkspace`; it does not branch on every Ops page. Page modules own their
+state, update logic, focus order, render tree, hit regions, and contextual
+actions.
 
 ## Reusable Ops Primitives
 

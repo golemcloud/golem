@@ -32,13 +32,13 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(in crate::tui) enum ResourceScope {
+pub(in crate::tui) enum ConfigurationScope {
     Environment,
     Account,
     Server,
 }
 
-impl ResourceScope {
+impl ConfigurationScope {
     pub(in crate::tui) const ALL: [Self; 3] = [Self::Environment, Self::Account, Self::Server];
 
     pub(in crate::tui) const fn label(self) -> &'static str {
@@ -66,7 +66,7 @@ impl ResourceScope {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(in crate::tui) enum ResourceKind {
+pub(in crate::tui) enum ConfigurationKind {
     Secrets,
     RetryPolicies,
     ResourceDefinitions,
@@ -94,7 +94,7 @@ pub(in crate::tui) enum ResourceKind {
     Observability,
 }
 
-impl ResourceKind {
+impl ConfigurationKind {
     const ENVIRONMENT: [Self; 8] = [
         Self::Secrets,
         Self::RetryPolicies,
@@ -127,15 +127,15 @@ impl ResourceKind {
         Self::Observability,
     ];
 
-    pub(in crate::tui) const fn for_scope(scope: ResourceScope) -> &'static [Self] {
+    pub(in crate::tui) const fn for_scope(scope: ConfigurationScope) -> &'static [Self] {
         match scope {
-            ResourceScope::Environment => &Self::ENVIRONMENT,
-            ResourceScope::Account => &Self::ACCOUNT,
-            ResourceScope::Server => &Self::SERVER,
+            ConfigurationScope::Environment => &Self::ENVIRONMENT,
+            ConfigurationScope::Account => &Self::ACCOUNT,
+            ConfigurationScope::Server => &Self::SERVER,
         }
     }
 
-    pub(in crate::tui) const fn scope(self) -> ResourceScope {
+    pub(in crate::tui) const fn scope(self) -> ConfigurationScope {
         match self {
             Self::Secrets
             | Self::RetryPolicies
@@ -144,7 +144,7 @@ impl ResourceKind {
             | Self::SecuritySchemes
             | Self::PluginGrants
             | Self::ToolGrants
-            | Self::MiddlewareGrants => ResourceScope::Environment,
+            | Self::MiddlewareGrants => ConfigurationScope::Environment,
             Self::Identity
             | Self::CurrentUsage
             | Self::UsageHistory
@@ -155,13 +155,13 @@ impl ResourceKind {
             | Self::Plugins
             | Self::ToolReleases
             | Self::MiddlewareReleases
-            | Self::Cards => ResourceScope::Account,
+            | Self::Cards => ConfigurationScope::Account,
             Self::Manifest
             | Self::SessionOverrides
             | Self::EndpointPorts
             | Self::StoragePaths
             | Self::Memory
-            | Self::Observability => ResourceScope::Server,
+            | Self::Observability => ConfigurationScope::Server,
         }
     }
 
@@ -197,14 +197,14 @@ impl ResourceKind {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(in crate::tui) enum ResourceFocus {
+pub(in crate::tui) enum ConfigurationFocus {
     #[default]
     Kinds,
     Items,
     Details,
 }
 
-impl ResourceFocus {
+impl ConfigurationFocus {
     const fn next(self) -> Self {
         match self {
             Self::Kinds => Self::Items,
@@ -223,23 +223,23 @@ impl ResourceFocus {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(in crate::tui) struct ResourceField {
+pub(in crate::tui) struct ConfigurationField {
     pub(in crate::tui) label: String,
     pub(in crate::tui) value: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(in crate::tui) struct ResourceRow {
+pub(in crate::tui) struct ConfigurationRow {
     pub(in crate::tui) name: String,
     pub(in crate::tui) summary: String,
-    pub(in crate::tui) fields: Vec<ResourceField>,
+    pub(in crate::tui) fields: Vec<ConfigurationField>,
 }
 
-impl ResourceRow {
+impl ConfigurationRow {
     fn new(
         name: impl Into<String>,
         summary: impl Into<String>,
-        fields: Vec<ResourceField>,
+        fields: Vec<ConfigurationField>,
     ) -> Self {
         Self {
             name: name.into(),
@@ -255,23 +255,23 @@ impl ResourceRow {
 }
 
 #[derive(Clone, Debug)]
-pub(in crate::tui) struct ResourcesRefreshPayload {
-    pub(in crate::tui) scope: ResourceScope,
-    pub(in crate::tui) kind: ResourceKind,
-    pub(in crate::tui) rows: Vec<ResourceRow>,
+pub(in crate::tui) struct ConfigurationRefreshPayload {
+    pub(in crate::tui) scope: ConfigurationScope,
+    pub(in crate::tui) kind: ConfigurationKind,
+    pub(in crate::tui) rows: Vec<ConfigurationRow>,
 }
 
 #[derive(Clone, Debug, Default)]
-struct ResourceKindCache {
-    rows: Vec<ResourceRow>,
+struct ConfigurationKindCache {
+    rows: Vec<ConfigurationRow>,
     error: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
-struct ResourceScopeState {
+struct ConfigurationScopeState {
     selected_kind: usize,
     selected_row: usize,
-    focus: ResourceFocus,
+    focus: ConfigurationFocus,
     details_scroll: Cell<u16>,
     kind_first_visible: Cell<usize>,
     kind_viewport_height: Cell<u16>,
@@ -279,49 +279,49 @@ struct ResourceScopeState {
     row_viewport_height: Cell<u16>,
     details_content_height: Cell<usize>,
     details_viewport_height: Cell<u16>,
-    cache: BTreeMap<ResourceKind, ResourceKindCache>,
+    cache: BTreeMap<ConfigurationKind, ConfigurationKindCache>,
 }
 
-pub(in crate::tui) struct ResourcesState {
+pub(in crate::tui) struct ConfigurationState {
     pub(in crate::tui) generation: u64,
     pub(in crate::tui) context_id: Option<super::super::context_executor::TuiContextId>,
-    pub(in crate::tui) loading: Option<ResourceKind>,
-    pub(in crate::tui) scope: ResourceScope,
-    scopes: BTreeMap<ResourceScope, ResourceScopeState>,
+    pub(in crate::tui) loading: Option<ConfigurationKind>,
+    pub(in crate::tui) scope: ConfigurationScope,
+    scopes: BTreeMap<ConfigurationScope, ConfigurationScopeState>,
 }
 
-impl Default for ResourcesState {
+impl Default for ConfigurationState {
     fn default() -> Self {
         Self {
             generation: 0,
             context_id: None,
             loading: None,
-            scope: ResourceScope::Environment,
-            scopes: ResourceScope::ALL
+            scope: ConfigurationScope::Environment,
+            scopes: ConfigurationScope::ALL
                 .into_iter()
-                .map(|scope| (scope, ResourceScopeState::default()))
+                .map(|scope| (scope, ConfigurationScopeState::default()))
                 .collect(),
         }
     }
 }
 
-impl ResourcesState {
+impl ConfigurationState {
     pub(in crate::tui) fn invalidate(&mut self) {
         let generation = self.generation.saturating_add(1);
         *self = Self::default();
         self.generation = generation;
     }
 
-    fn current(&self) -> &ResourceScopeState {
+    fn current(&self) -> &ConfigurationScopeState {
         &self.scopes[&self.scope]
     }
 
-    fn current_mut(&mut self) -> &mut ResourceScopeState {
+    fn current_mut(&mut self) -> &mut ConfigurationScopeState {
         self.scopes.get_mut(&self.scope).expect("initialized scope")
     }
 
-    pub(in crate::tui) fn selected_kind(&self) -> ResourceKind {
-        let kinds = ResourceKind::for_scope(self.scope);
+    pub(in crate::tui) fn selected_kind(&self) -> ConfigurationKind {
+        let kinds = ConfigurationKind::for_scope(self.scope);
         kinds[self.current().selected_kind.min(kinds.len() - 1)]
     }
 
@@ -333,7 +333,7 @@ impl ResourcesState {
         self.current().selected_row
     }
 
-    pub(in crate::tui) fn focus(&self) -> ResourceFocus {
+    pub(in crate::tui) fn focus(&self) -> ConfigurationFocus {
         self.current().focus
     }
 
@@ -350,8 +350,9 @@ impl ResourcesState {
         let scope = self.scope;
         let state = self.current_mut();
         let previous = state.selected_kind;
-        state.focus = ResourceFocus::Kinds;
-        state.selected_kind = index.min(ResourceKind::for_scope(scope).len().saturating_sub(1));
+        state.focus = ConfigurationFocus::Kinds;
+        state.selected_kind =
+            index.min(ConfigurationKind::for_scope(scope).len().saturating_sub(1));
         if state.selected_kind != previous {
             state.selected_row = 0;
             state.row_first_visible.set(0);
@@ -368,16 +369,16 @@ impl ResourcesState {
             .get(&kind)
             .map(|cache| cache.rows.len())
             .unwrap_or(0);
-        state.focus = ResourceFocus::Items;
+        state.focus = ConfigurationFocus::Items;
         state.selected_row = index.min(count.saturating_sub(1));
         state.details_scroll.set(0);
     }
 
     pub(in crate::tui) fn focus_details(&mut self) {
-        self.current_mut().focus = ResourceFocus::Details;
+        self.current_mut().focus = ConfigurationFocus::Details;
     }
 
-    pub(in crate::tui) fn visible_rows(&self) -> &[ResourceRow] {
+    pub(in crate::tui) fn visible_rows(&self) -> &[ConfigurationRow] {
         self.current()
             .cache
             .get(&self.selected_kind())
@@ -389,14 +390,14 @@ impl ResourcesState {
         self.kind_error(self.selected_kind())
     }
 
-    pub(in crate::tui) fn kind_error(&self, kind: ResourceKind) -> Option<&str> {
+    pub(in crate::tui) fn kind_error(&self, kind: ConfigurationKind) -> Option<&str> {
         self.current()
             .cache
             .get(&kind)
             .and_then(|cache| cache.error.as_deref())
     }
 
-    pub(in crate::tui) fn kind_count(&self, kind: ResourceKind) -> Option<usize> {
+    pub(in crate::tui) fn kind_count(&self, kind: ConfigurationKind) -> Option<usize> {
         self.current()
             .cache
             .get(&kind)
@@ -404,11 +405,11 @@ impl ResourcesState {
             .map(|cache| cache.rows.len())
     }
 
-    pub(in crate::tui) fn is_loaded(&self, kind: ResourceKind) -> bool {
+    pub(in crate::tui) fn is_loaded(&self, kind: ConfigurationKind) -> bool {
         self.current().cache.contains_key(&kind)
     }
 
-    pub(in crate::tui) fn select_scope(&mut self, scope: ResourceScope) {
+    pub(in crate::tui) fn select_scope(&mut self, scope: ConfigurationScope) {
         self.scope = scope;
         self.loading = None;
     }
@@ -418,9 +419,9 @@ impl ResourcesState {
         let kind = self.selected_kind();
         let state = self.current_mut();
         match state.focus {
-            ResourceFocus::Kinds => {
+            ConfigurationFocus::Kinds => {
                 let old = state.selected_kind;
-                let last = ResourceKind::for_scope(scope).len().saturating_sub(1);
+                let last = ConfigurationKind::for_scope(scope).len().saturating_sub(1);
                 state.selected_kind = if down {
                     state.selected_kind.saturating_add(1).min(last)
                 } else {
@@ -430,7 +431,7 @@ impl ResourcesState {
                 state.details_scroll.set(0);
                 old != state.selected_kind
             }
-            ResourceFocus::Items => {
+            ConfigurationFocus::Items => {
                 let last = state
                     .cache
                     .get(&kind)
@@ -444,7 +445,7 @@ impl ResourcesState {
                 state.details_scroll.set(0);
                 false
             }
-            ResourceFocus::Details => {
+            ConfigurationFocus::Details => {
                 let max = state
                     .details_content_height
                     .get()
@@ -534,7 +535,7 @@ impl ResourcesState {
     pub(in crate::tui) fn begin_load(
         &mut self,
         context_id: super::super::context_executor::TuiContextId,
-    ) -> (u64, ResourceScope, ResourceKind) {
+    ) -> (u64, ConfigurationScope, ConfigurationKind) {
         self.generation = self.generation.saturating_add(1);
         self.context_id = Some(context_id);
         let kind = self.selected_kind();
@@ -547,7 +548,7 @@ impl ResourcesState {
         &mut self,
         generation: u64,
         context_id: super::super::context_executor::TuiContextId,
-        result: anyhow::Result<ResourcesRefreshPayload>,
+        result: anyhow::Result<ConfigurationRefreshPayload>,
     ) {
         if generation != self.generation || Some(context_id) != self.context_id {
             return;
@@ -559,7 +560,7 @@ impl ResourcesState {
                 let len = payload.rows.len();
                 state.cache.insert(
                     payload.kind,
-                    ResourceKindCache {
+                    ConfigurationKindCache {
                         rows: payload.rows,
                         error: None,
                     },
@@ -571,7 +572,7 @@ impl ResourcesState {
                 if let Some(kind) = expected {
                     self.current_mut().cache.insert(
                         kind,
-                        ResourceKindCache {
+                        ConfigurationKindCache {
                             rows: Vec::new(),
                             error: Some(error.to_string()),
                         },
@@ -595,14 +596,14 @@ pub(in crate::tui) struct ServerResourceSnapshot {
 pub(in crate::tui) async fn load(
     context: Arc<Context>,
     environment_reference: Option<&EnvironmentReference>,
-    scope: ResourceScope,
-    kind: ResourceKind,
+    scope: ConfigurationScope,
+    kind: ConfigurationKind,
     server: ServerResourceSnapshot,
     refresh: bool,
-) -> anyhow::Result<ResourcesRefreshPayload> {
+) -> anyhow::Result<ConfigurationRefreshPayload> {
     debug_assert_eq!(kind.scope(), scope);
     let rows = match scope {
-        ResourceScope::Environment => {
+        ConfigurationScope::Environment => {
             let environment = context
                 .environment_handler()
                 .resolve_opt_environment_reference_read_only(
@@ -612,25 +613,25 @@ pub(in crate::tui) async fn load(
                 .await?;
             load_environment_kind(&context, &environment, kind, refresh).await?
         }
-        ResourceScope::Account => load_account_kind(&context, kind).await?,
-        ResourceScope::Server if kind == ResourceKind::Observability => {
+        ConfigurationScope::Account => load_account_kind(&context, kind).await?,
+        ConfigurationScope::Server if kind == ConfigurationKind::Observability => {
             load_server_observability(&context).await?
         }
-        ResourceScope::Server => load_server_kind(&context, kind, &server),
+        ConfigurationScope::Server => load_server_kind(&context, kind, &server),
     };
-    Ok(ResourcesRefreshPayload { scope, kind, rows })
+    Ok(ConfigurationRefreshPayload { scope, kind, rows })
 }
 
 async fn load_environment_kind(
     context: &Arc<Context>,
     environment: &ResolvedEnvironmentIdentity,
-    kind: ResourceKind,
+    kind: ConfigurationKind,
     refresh: bool,
-) -> anyhow::Result<Vec<ResourceRow>> {
+) -> anyhow::Result<Vec<ConfigurationRow>> {
     let clients = context.golem_clients().await?;
     let environment_id = &environment.environment_id.0;
     let rows = match kind {
-        ResourceKind::Secrets => clients
+        ConfigurationKind::Secrets => clients
             .agent_secrets
             .list_environment_agent_secrets(environment_id, false)
             .await
@@ -638,7 +639,7 @@ async fn load_environment_kind(
             .values
             .into_iter()
             .map(|secret| {
-                ResourceRow::new(
+                ConfigurationRow::new(
                     secret.path.to_string(),
                     format!("revision {}", secret.revision),
                     vec![
@@ -650,7 +651,7 @@ async fn load_environment_kind(
                 )
             })
             .collect(),
-        ResourceKind::RetryPolicies => clients
+        ConfigurationKind::RetryPolicies => clients
             .retry_policies
             .list_environment_retry_policies(environment_id)
             .await
@@ -658,7 +659,7 @@ async fn load_environment_kind(
             .values
             .into_iter()
             .map(|policy| {
-                ResourceRow::new(
+                ConfigurationRow::new(
                     policy.name,
                     format!(
                         "priority {} · revision {}",
@@ -674,7 +675,7 @@ async fn load_environment_kind(
                 )
             })
             .collect(),
-        ResourceKind::ResourceDefinitions => clients
+        ConfigurationKind::ResourceDefinitions => clients
             .resources
             .list_environment_resources(environment_id)
             .await
@@ -682,7 +683,7 @@ async fn load_environment_kind(
             .values
             .into_iter()
             .map(|resource| {
-                ResourceRow::new(
+                ConfigurationRow::new(
                     resource.name.0.clone(),
                     format!("{} · revision {}", resource.units, resource.revision),
                     vec![
@@ -696,7 +697,7 @@ async fn load_environment_kind(
                 )
             })
             .collect(),
-        ResourceKind::Domains => clients
+        ConfigurationKind::Domains => clients
             .api_domain
             .list_environment_domain_registrations(environment_id)
             .await
@@ -704,14 +705,14 @@ async fn load_environment_kind(
             .values
             .into_iter()
             .map(|domain| {
-                ResourceRow::new(
+                ConfigurationRow::new(
                     domain.domain.0.clone(),
                     domain.id.to_string(),
                     vec![field("Domain", domain.domain), field("ID", domain.id)],
                 )
             })
             .collect(),
-        ResourceKind::SecuritySchemes => clients
+        ConfigurationKind::SecuritySchemes => clients
             .api_security
             .list_environment_security_schemes(environment_id)
             .await
@@ -719,7 +720,7 @@ async fn load_environment_kind(
             .values
             .into_iter()
             .map(|scheme| {
-                ResourceRow::new(
+                ConfigurationRow::new(
                     scheme.name.0.clone(),
                     format!("{:?} · revision {}", scheme.provider_type, scheme.revision),
                     vec![
@@ -734,7 +735,7 @@ async fn load_environment_kind(
                 )
             })
             .collect(),
-        ResourceKind::PluginGrants => {
+        ConfigurationKind::PluginGrants => {
             if refresh {
                 context
                     .caches()
@@ -748,7 +749,7 @@ async fn load_environment_kind(
                 .await?
                 .into_values()
                 .map(|grant| {
-                    ResourceRow::new(
+                    ConfigurationRow::new(
                         format!("{}@{}", grant.plugin.name, grant.plugin.version),
                         grant.plugin.description.clone(),
                         vec![
@@ -762,7 +763,7 @@ async fn load_environment_kind(
                 })
                 .collect()
         }
-        ResourceKind::ToolGrants => clients
+        ConfigurationKind::ToolGrants => clients
             .environment_tool_grants
             .list_environment_tool_grants(environment_id)
             .await
@@ -772,7 +773,7 @@ async fn load_environment_kind(
             .map(|details| {
                 let grant = details.grant;
                 let release = details.release;
-                ResourceRow::new(
+                ConfigurationRow::new(
                     format!("{}@{}", release.name, release.version),
                     format!("{:?}", grant.lifecycle),
                     vec![
@@ -789,7 +790,7 @@ async fn load_environment_kind(
                 )
             })
             .collect(),
-        ResourceKind::MiddlewareGrants => clients
+        ConfigurationKind::MiddlewareGrants => clients
             .environment_tool_middleware_grants
             .list_environment_tool_middleware_grants(environment_id)
             .await
@@ -799,7 +800,7 @@ async fn load_environment_kind(
             .map(|details| {
                 let grant = details.grant;
                 let release = details.release;
-                ResourceRow::new(
+                ConfigurationRow::new(
                     format!("{}@{}", release.name, release.version),
                     format!("{:?}", grant.lifecycle),
                     vec![
@@ -816,25 +817,25 @@ async fn load_environment_kind(
                 )
             })
             .collect(),
-        _ => unreachable!("resource kind is scoped before loading"),
+        _ => unreachable!("configuration kind is scoped before loading"),
     };
     Ok(rows)
 }
 
 async fn load_account_kind(
     context: &Arc<Context>,
-    kind: ResourceKind,
-) -> anyhow::Result<Vec<ResourceRow>> {
+    kind: ConfigurationKind,
+) -> anyhow::Result<Vec<ConfigurationRow>> {
     let clients = context.golem_clients().await?;
     let account_id = *clients.account_id();
     let rows = match kind {
-        ResourceKind::Identity => {
+        ConfigurationKind::Identity => {
             let account = clients
                 .account
                 .get_account(&account_id.0)
                 .await
                 .map_service_error()?;
-            vec![ResourceRow::new(
+            vec![ConfigurationRow::new(
                 account.name.clone(),
                 account.email.to_string(),
                 vec![
@@ -856,7 +857,7 @@ async fn load_account_kind(
                 ],
             )]
         }
-        ResourceKind::CurrentUsage => {
+        ConfigurationKind::CurrentUsage => {
             let usage = clients
                 .account
                 .get_account_usage(&account_id.0, None)
@@ -864,7 +865,7 @@ async fn load_account_kind(
                 .map_service_error()?;
             vec![usage_row(usage)]
         }
-        ResourceKind::UsageHistory => clients
+        ConfigurationKind::UsageHistory => clients
             .account
             .get_account_usage_history(&account_id.0, Some(12))
             .await
@@ -872,7 +873,7 @@ async fn load_account_kind(
             .into_iter()
             .map(usage_row)
             .collect(),
-        ResourceKind::Limits => {
+        ConfigurationKind::Limits => {
             let storage = clients
                 .account
                 .get_account_storage_override(&account_id.0)
@@ -894,9 +895,9 @@ async fn load_account_kind(
                 memory_limit_row("Monthly memory", monthly_memory),
             ]
         }
-        ResourceKind::OwnedShares | ResourceKind::ReceivedShares => {
+        ConfigurationKind::OwnedShares | ConfigurationKind::ReceivedShares => {
             use golem_client::api::PermissionSharesClient;
-            let shares = if kind == ResourceKind::OwnedShares {
+            let shares = if kind == ConfigurationKind::OwnedShares {
                 clients
                     .permission_shares
                     .list_owned_permission_shares(&account_id.0)
@@ -914,7 +915,7 @@ async fn load_account_kind(
             shares
                 .into_iter()
                 .map(|share| {
-                    ResourceRow::new(
+                    ConfigurationRow::new(
                         share.name.0.clone(),
                         format!("revision {}", share.revision),
                         vec![
@@ -931,7 +932,7 @@ async fn load_account_kind(
                 })
                 .collect()
         }
-        ResourceKind::ApiTokens => clients
+        ConfigurationKind::ApiTokens => clients
             .account
             .list_account_tokens(&account_id.0)
             .await
@@ -939,7 +940,7 @@ async fn load_account_kind(
             .values
             .into_iter()
             .map(|token| {
-                ResourceRow::new(
+                ConfigurationRow::new(
                     token.id.to_string(),
                     format!("expires {}", token.expires_at),
                     vec![
@@ -951,7 +952,7 @@ async fn load_account_kind(
                 )
             })
             .collect(),
-        ResourceKind::Plugins => clients
+        ConfigurationKind::Plugins => clients
             .plugin
             .list_account_plugins(&account_id.0)
             .await
@@ -959,7 +960,7 @@ async fn load_account_kind(
             .values
             .into_iter()
             .map(|plugin| {
-                ResourceRow::new(
+                ConfigurationRow::new(
                     format!("{}@{}", plugin.name, plugin.version),
                     plugin.description.clone(),
                     vec![
@@ -970,7 +971,7 @@ async fn load_account_kind(
                 )
             })
             .collect(),
-        ResourceKind::ToolReleases => clients
+        ConfigurationKind::ToolReleases => clients
             .tool_releases
             .list_account_tool_releases(&account_id.0)
             .await
@@ -978,7 +979,7 @@ async fn load_account_kind(
             .values
             .into_iter()
             .map(|release| {
-                ResourceRow::new(
+                ConfigurationRow::new(
                     format!("{}@{}", release.name, release.version),
                     format!("{:?} · {:?}", release.lifecycle, release.origin),
                     vec![
@@ -994,7 +995,7 @@ async fn load_account_kind(
                 )
             })
             .collect(),
-        ResourceKind::MiddlewareReleases => clients
+        ConfigurationKind::MiddlewareReleases => clients
             .tool_middleware_releases
             .list_account_tool_middleware_releases(&account_id.0)
             .await
@@ -1002,7 +1003,7 @@ async fn load_account_kind(
             .values
             .into_iter()
             .map(|release| {
-                ResourceRow::new(
+                ConfigurationRow::new(
                     format!("{}@{}", release.name, release.version),
                     format!("{:?} · {:?}", release.lifecycle, release.origin),
                     vec![
@@ -1018,7 +1019,7 @@ async fn load_account_kind(
                 )
             })
             .collect(),
-        ResourceKind::Cards => clients
+        ConfigurationKind::Cards => clients
             .card
             .list_account_cards(
                 &account_id.0,
@@ -1032,14 +1033,14 @@ async fn load_account_kind(
             .into_iter()
             .map(stored_card_row)
             .collect(),
-        _ => unreachable!("resource kind is scoped before loading"),
+        _ => unreachable!("configuration kind is scoped before loading"),
     };
     Ok(rows)
 }
 
-fn stored_card_row(card: StoredCard) -> ResourceRow {
+fn stored_card_row(card: StoredCard) -> ConfigurationRow {
     match card {
-        StoredCard::Concrete(card) => ResourceRow::new(
+        StoredCard::Concrete(card) => ConfigurationRow::new(
             card.card_id.to_string(),
             if card.system_card {
                 "system concrete card"
@@ -1064,7 +1065,7 @@ fn stored_card_row(card: StoredCard) -> ResourceRow {
                 debug_field("Upper deny", card.upper_negative),
             ],
         ),
-        StoredCard::Polymorphic(card) => ResourceRow::new(
+        StoredCard::Polymorphic(card) => ConfigurationRow::new(
             card.card_id.to_string(),
             if card.system_card {
                 "system polymorphic card"
@@ -1093,18 +1094,18 @@ fn stored_card_row(card: StoredCard) -> ResourceRow {
 
 fn load_server_kind(
     context: &Context,
-    kind: ResourceKind,
+    kind: ConfigurationKind,
     runtime: &ServerResourceSnapshot,
-) -> Vec<ResourceRow> {
+) -> Vec<ConfigurationRow> {
     let local = context.manifest_local_server();
     match kind {
-        ResourceKind::Manifest => match (context.uses_local_server(), local) {
+        ConfigurationKind::Manifest => match (context.uses_local_server(), local) {
             (false, _) => {
-                vec![ResourceRow::unavailable(
+                vec![ConfigurationRow::unavailable(
                     "The selected target is external and has no localServer manifest settings",
                 )]
             }
-            (true, None) => vec![ResourceRow::new(
+            (true, None) => vec![ConfigurationRow::new(
                 "Built-in local defaults",
                 "no localServer section; defaults apply",
                 vec![
@@ -1117,7 +1118,7 @@ fn load_server_kind(
                 ],
             )],
             (true, Some(server)) => {
-                vec![ResourceRow::new(
+                vec![ConfigurationRow::new(
                     "Resolved localServer",
                     "manifest values after path resolution",
                     vec![
@@ -1143,13 +1144,13 @@ fn load_server_kind(
                 )]
             }
         },
-        ResourceKind::SessionOverrides => {
+        ConfigurationKind::SessionOverrides => {
             if runtime.command.is_none() {
-                vec![ResourceRow::unavailable(
+                vec![ConfigurationRow::unavailable(
                     "No nested local server session has been started by this TUI",
                 )]
             } else {
-                vec![ResourceRow::new(
+                vec![ConfigurationRow::new(
                     "Nested server session",
                     runtime.status.clone(),
                     vec![
@@ -1166,7 +1167,7 @@ fn load_server_kind(
                 )]
             }
         }
-        ResourceKind::EndpointPorts => vec![ResourceRow::new(
+        ConfigurationKind::EndpointPorts => vec![ConfigurationRow::new(
             context.selected_server_description(),
             context.worker_service_url().to_string(),
             vec![
@@ -1193,13 +1194,13 @@ fn load_server_kind(
                 ),
             ],
         )],
-        ResourceKind::StoragePaths => match (context.uses_local_server(), local) {
+        ConfigurationKind::StoragePaths => match (context.uses_local_server(), local) {
             (false, _) => {
-                vec![ResourceRow::unavailable(
+                vec![ConfigurationRow::unavailable(
                     "Process-local paths are unavailable for an external server",
                 )]
             }
-            (true, None) => vec![ResourceRow::new(
+            (true, None) => vec![ConfigurationRow::new(
                 "Local storage defaults",
                 "server-managed defaults",
                 vec![
@@ -1209,7 +1210,7 @@ fn load_server_kind(
                 ],
             )],
             (true, Some(server)) => {
-                vec![ResourceRow::new(
+                vec![ConfigurationRow::new(
                     "Local storage",
                     optional_path(server.data_dir.as_deref(), "default"),
                     vec![
@@ -1229,19 +1230,19 @@ fn load_server_kind(
                 )]
             }
         },
-        ResourceKind::Memory => match (context.uses_local_server(), local) {
+        ConfigurationKind::Memory => match (context.uses_local_server(), local) {
             (false, _) => {
-                vec![ResourceRow::unavailable(
+                vec![ConfigurationRow::unavailable(
                     "Process-local memory settings are unavailable for an external server",
                 )]
             }
-            (true, None) => vec![ResourceRow::new(
+            (true, None) => vec![ConfigurationRow::new(
                 "System memory",
                 "automatic",
                 vec![field("Override", "automatic")],
             )],
             (true, Some(server)) => {
-                vec![ResourceRow::new(
+                vec![ConfigurationRow::new(
                     "System memory",
                     optional_copy(server.system_memory_override, "automatic"),
                     vec![field(
@@ -1251,14 +1252,14 @@ fn load_server_kind(
                 )]
             }
         },
-        ResourceKind::Observability => unreachable!("observability is loaded asynchronously"),
-        _ => unreachable!("resource kind is scoped before loading"),
+        ConfigurationKind::Observability => unreachable!("observability is loaded asynchronously"),
+        _ => unreachable!("configuration kind is scoped before loading"),
     }
 }
 
-async fn load_server_observability(context: &Context) -> anyhow::Result<Vec<ResourceRow>> {
+async fn load_server_observability(context: &Context) -> anyhow::Result<Vec<ConfigurationRow>> {
     if !context.uses_local_server() {
-        return Ok(vec![ResourceRow::unavailable(
+        return Ok(vec![ConfigurationRow::unavailable(
             "Local observability capability is only available on the built-in local server",
         )]);
     }
@@ -1267,7 +1268,7 @@ async fn load_server_observability(context: &Context) -> anyhow::Result<Vec<Reso
         .and_then(|server| server.observability)
         .unwrap_or(false);
     if !configured {
-        return Ok(vec![ResourceRow::new(
+        return Ok(vec![ConfigurationRow::new(
             "Local observability",
             "disabled in localServer",
             vec![
@@ -1281,11 +1282,11 @@ async fn load_server_observability(context: &Context) -> anyhow::Result<Vec<Reso
         context.worker_service_url().clone(),
     );
     let Some(capability) = client.capability().await? else {
-        return Ok(vec![ResourceRow::unavailable(
+        return Ok(vec![ConfigurationRow::unavailable(
             "The connected server does not expose local observability capability",
         )]);
     };
-    Ok(vec![ResourceRow::new(
+    Ok(vec![ConfigurationRow::new(
         "Local observability",
         format!("{:?}", capability.status),
         vec![
@@ -1323,9 +1324,9 @@ async fn load_server_observability(context: &Context) -> anyhow::Result<Vec<Reso
     )])
 }
 
-fn usage_row(usage: golem_common::model::account_usage::AccountUsage) -> ResourceRow {
+fn usage_row(usage: golem_common::model::account_usage::AccountUsage) -> ConfigurationRow {
     let value = usage.usage;
-    ResourceRow::new(
+    ConfigurationRow::new(
         value.period.to_string(),
         format!("as of {}", value.as_of),
         vec![
@@ -1345,8 +1346,8 @@ fn usage_row(usage: golem_common::model::account_usage::AccountUsage) -> Resourc
     )
 }
 
-fn storage_limit_row(name: &str, limit: StorageLimit) -> ResourceRow {
-    ResourceRow::new(
+fn storage_limit_row(name: &str, limit: StorageLimit) -> ConfigurationRow {
+    ConfigurationRow::new(
         name,
         format!("effective {}", limit.effective_value),
         limit_fields(
@@ -1359,8 +1360,8 @@ fn storage_limit_row(name: &str, limit: StorageLimit) -> ResourceRow {
     )
 }
 
-fn memory_limit_row(name: &str, limit: MemoryLimit) -> ResourceRow {
-    ResourceRow::new(
+fn memory_limit_row(name: &str, limit: MemoryLimit) -> ConfigurationRow {
+    ConfigurationRow::new(
         name,
         format!("effective {}", limit.effective_value),
         limit_fields(
@@ -1379,7 +1380,7 @@ fn limit_fields(
     override_value: Option<u64>,
     ceiling: u64,
     configurable: bool,
-) -> Vec<ResourceField> {
+) -> Vec<ConfigurationField> {
     vec![
         field("Effective", effective),
         field("Plan default", plan_default),
@@ -1394,14 +1395,14 @@ fn limit_fields(
     ]
 }
 
-fn field(label: impl Into<String>, value: impl ToString) -> ResourceField {
-    ResourceField {
+fn field(label: impl Into<String>, value: impl ToString) -> ConfigurationField {
+    ConfigurationField {
         label: label.into(),
         value: value.to_string(),
     }
 }
 
-fn debug_field(label: impl Into<String>, value: impl Debug) -> ResourceField {
+fn debug_field(label: impl Into<String>, value: impl Debug) -> ConfigurationField {
     field(label, format!("{value:?}"))
 }
 
@@ -1458,20 +1459,20 @@ mod tests {
     #[test]
     fn catalogs_are_scoped_and_have_stable_order() {
         assert_eq!(
-            ResourceKind::for_scope(ResourceScope::Environment)[0],
-            ResourceKind::Secrets
+            ConfigurationKind::for_scope(ConfigurationScope::Environment)[0],
+            ConfigurationKind::Secrets
         );
         assert_eq!(
-            ResourceKind::for_scope(ResourceScope::Account)[0],
-            ResourceKind::Identity
+            ConfigurationKind::for_scope(ConfigurationScope::Account)[0],
+            ConfigurationKind::Identity
         );
         assert_eq!(
-            ResourceKind::for_scope(ResourceScope::Server)[0],
-            ResourceKind::Manifest
+            ConfigurationKind::for_scope(ConfigurationScope::Server)[0],
+            ConfigurationKind::Manifest
         );
-        for scope in ResourceScope::ALL {
+        for scope in ConfigurationScope::ALL {
             assert!(
-                ResourceKind::for_scope(scope)
+                ConfigurationKind::for_scope(scope)
                     .iter()
                     .all(|kind| kind.scope() == scope)
             );
@@ -1480,32 +1481,32 @@ mod tests {
 
     #[test]
     fn scope_navigation_remembers_kind_and_focus() {
-        let mut state = ResourcesState::default();
+        let mut state = ConfigurationState::default();
         state.move_selection(true);
         state.cycle_focus(true);
-        assert_eq!(state.selected_kind(), ResourceKind::RetryPolicies);
-        assert_eq!(state.focus(), ResourceFocus::Items);
+        assert_eq!(state.selected_kind(), ConfigurationKind::RetryPolicies);
+        assert_eq!(state.focus(), ConfigurationFocus::Items);
 
-        state.select_scope(ResourceScope::Account);
-        assert_eq!(state.selected_kind(), ResourceKind::Identity);
-        assert_eq!(state.focus(), ResourceFocus::Kinds);
-        state.select_scope(ResourceScope::Environment);
-        assert_eq!(state.selected_kind(), ResourceKind::RetryPolicies);
-        assert_eq!(state.focus(), ResourceFocus::Items);
+        state.select_scope(ConfigurationScope::Account);
+        assert_eq!(state.selected_kind(), ConfigurationKind::Identity);
+        assert_eq!(state.focus(), ConfigurationFocus::Kinds);
+        state.select_scope(ConfigurationScope::Environment);
+        assert_eq!(state.selected_kind(), ConfigurationKind::RetryPolicies);
+        assert_eq!(state.focus(), ConfigurationFocus::Items);
     }
 
     #[test]
     fn finishing_a_kind_load_only_populates_that_kind() {
-        let mut state = ResourcesState::default();
+        let mut state = ConfigurationState::default();
         let context_id = TuiContextId::new(7);
         let (generation, scope, kind) = state.begin_load(context_id);
         state.finish(
             generation,
             context_id,
-            Ok(ResourcesRefreshPayload {
+            Ok(ConfigurationRefreshPayload {
                 scope,
                 kind,
-                rows: vec![ResourceRow::new(
+                rows: vec![ConfigurationRow::new(
                     "/payments/token",
                     "revision 7",
                     vec![field("Value", "Masked")],
@@ -1513,33 +1514,33 @@ mod tests {
             }),
         );
 
-        assert_eq!(state.kind_count(ResourceKind::Secrets), Some(1));
-        assert!(!state.is_loaded(ResourceKind::RetryPolicies));
+        assert_eq!(state.kind_count(ConfigurationKind::Secrets), Some(1));
+        assert!(!state.is_loaded(ConfigurationKind::RetryPolicies));
         assert_eq!(state.visible_rows()[0].fields[0].value, "Masked");
     }
 
     #[test]
     fn stale_load_does_not_replace_current_scope() {
-        let mut state = ResourcesState::default();
+        let mut state = ConfigurationState::default();
         let context_id = TuiContextId::new(7);
         let (generation, scope, kind) = state.begin_load(context_id);
-        state.select_scope(ResourceScope::Account);
+        state.select_scope(ConfigurationScope::Account);
         state.generation = state.generation.saturating_add(1);
         state.finish(
             generation,
             context_id,
-            Ok(ResourcesRefreshPayload {
+            Ok(ConfigurationRefreshPayload {
                 scope,
                 kind,
-                rows: vec![ResourceRow::new("stale", "", Vec::new())],
+                rows: vec![ConfigurationRow::new("stale", "", Vec::new())],
             }),
         );
-        assert!(!state.is_loaded(ResourceKind::Identity));
+        assert!(!state.is_loaded(ConfigurationKind::Identity));
     }
 
     #[test]
     fn rapidly_opening_another_kind_ignores_the_older_result() {
-        let mut state = ResourcesState::default();
+        let mut state = ConfigurationState::default();
         let context_id = TuiContextId::new(7);
         let (old_generation, old_scope, old_kind) = state.begin_load(context_id);
         state.move_selection(true);
@@ -1548,29 +1549,29 @@ mod tests {
         state.finish(
             old_generation,
             context_id,
-            Ok(ResourcesRefreshPayload {
+            Ok(ConfigurationRefreshPayload {
                 scope: old_scope,
                 kind: old_kind,
-                rows: vec![ResourceRow::new("stale", "", Vec::new())],
+                rows: vec![ConfigurationRow::new("stale", "", Vec::new())],
             }),
         );
         state.finish(
             generation,
             context_id,
-            Ok(ResourcesRefreshPayload {
+            Ok(ConfigurationRefreshPayload {
                 scope,
                 kind,
-                rows: vec![ResourceRow::new("current", "", Vec::new())],
+                rows: vec![ConfigurationRow::new("current", "", Vec::new())],
             }),
         );
 
-        assert!(!state.is_loaded(ResourceKind::Secrets));
+        assert!(!state.is_loaded(ConfigurationKind::Secrets));
         assert_eq!(state.visible_rows()[0].name, "current");
     }
 
     #[test]
     fn unavailable_rows_explain_why() {
-        let row = ResourceRow::unavailable("external server");
+        let row = ConfigurationRow::unavailable("external server");
         assert_eq!(row.name, "Unavailable");
         assert_eq!(row.fields[0].label, "Reason");
         assert_eq!(row.fields[0].value, "external server");

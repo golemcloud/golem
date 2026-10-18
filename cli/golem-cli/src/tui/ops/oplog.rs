@@ -30,12 +30,12 @@ pub(in crate::tui) const ENTRIES_PER_AGENT: u64 = 100;
 const MAX_CONCURRENCY: usize = 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::tui) enum ActivityRepresentation {
+pub(in crate::tui) enum OplogRepresentation {
     Grouped,
     Entries,
 }
 
-impl ActivityRepresentation {
+impl OplogRepresentation {
     pub(in crate::tui) fn next(self) -> Self {
         match self {
             Self::Grouped => Self::Entries,
@@ -52,24 +52,24 @@ impl ActivityRepresentation {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::tui) enum ActivityOrder {
+pub(in crate::tui) enum OplogOrder {
     Newest,
     Oldest,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::tui) enum ActivityFocus {
+pub(in crate::tui) enum OplogFocus {
     List,
     Details,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::tui) enum ActivityInputKind {
+pub(in crate::tui) enum OplogInputKind {
     Loaded,
     Server,
 }
 
-impl ActivityOrder {
+impl OplogOrder {
     pub(in crate::tui) fn toggle(self) -> Self {
         match self {
             Self::Newest => Self::Oldest,
@@ -79,33 +79,33 @@ impl ActivityOrder {
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(in crate::tui) struct ActivityAgent {
+pub(in crate::tui) struct OplogAgent {
     pub(in crate::tui) component: String,
     pub(in crate::tui) agent_id: String,
 }
 
 #[derive(Clone, Debug)]
-pub(in crate::tui) struct ActivityEntry {
+pub(in crate::tui) struct OplogEntry {
     pub(in crate::tui) component: String,
     pub(in crate::tui) agent_id: String,
     pub(in crate::tui) presentation: OplogEntryPresentation,
 }
 
 #[derive(Clone, Debug, Default)]
-pub(in crate::tui) struct ActivityQuery {
+pub(in crate::tui) struct OplogQuery {
     pub(in crate::tui) text: String,
     pub(in crate::tui) from: Option<DateTime<Utc>>,
     pub(in crate::tui) to: Option<DateTime<Utc>>,
 }
 
-impl ActivityQuery {
+impl OplogQuery {
     pub(in crate::tui) fn active(&self) -> bool {
         !self.text.trim().is_empty() || self.from.is_some() || self.to.is_some()
     }
 }
 
 #[derive(Clone, Debug)]
-pub(in crate::tui) enum ActivityLoadPosition {
+pub(in crate::tui) enum OplogLoadPosition {
     Latest,
     Around(u64),
     Before(u64),
@@ -113,14 +113,14 @@ pub(in crate::tui) enum ActivityLoadPosition {
 }
 
 #[derive(Clone, Debug)]
-pub(in crate::tui) struct ActivityAgentRequest {
-    pub(in crate::tui) agent: ActivityAgent,
-    pub(in crate::tui) position: ActivityLoadPosition,
+pub(in crate::tui) struct OplogAgentRequest {
+    pub(in crate::tui) agent: OplogAgent,
+    pub(in crate::tui) position: OplogLoadPosition,
 }
 
 #[derive(Clone, Debug)]
-pub(in crate::tui) struct ActivityAgentProgress {
-    pub(in crate::tui) agent: ActivityAgent,
+pub(in crate::tui) struct OplogAgentProgress {
+    pub(in crate::tui) agent: OplogAgent,
     pub(in crate::tui) next: Option<OplogCursor>,
     pub(in crate::tui) scanned_through_index: Option<u64>,
     pub(in crate::tui) last_index: u64,
@@ -130,7 +130,7 @@ pub(in crate::tui) struct ActivityAgentProgress {
 }
 
 #[derive(Clone, Debug)]
-pub(in crate::tui) struct ActivityGroup {
+pub(in crate::tui) struct OplogGroup {
     pub(in crate::tui) component: String,
     pub(in crate::tui) agent_id: String,
     pub(in crate::tui) group: Option<crate::model::agent::oplog::OplogEntryGroupKey>,
@@ -142,12 +142,12 @@ pub(in crate::tui) struct ActivityGroup {
     pub(in crate::tui) depth: usize,
     pub(in crate::tui) category: OplogEntryCategory,
     pub(in crate::tui) summary: String,
-    pub(in crate::tui) status: ActivityGroupStatus,
+    pub(in crate::tui) status: OplogGroupStatus,
     pub(in crate::tui) context_only: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::tui) enum ActivityGroupStatus {
+pub(in crate::tui) enum OplogGroupStatus {
     Complete,
     Open,
     Orphan,
@@ -155,7 +155,7 @@ pub(in crate::tui) enum ActivityGroupStatus {
     Single,
 }
 
-impl ActivityGroupStatus {
+impl OplogGroupStatus {
     pub(in crate::tui) fn label(self) -> Option<&'static str> {
         match self {
             Self::Complete | Self::Single => None,
@@ -167,61 +167,61 @@ impl ActivityGroupStatus {
 }
 
 #[derive(Clone, Debug)]
-pub(in crate::tui) struct ActivityFailure {
+pub(in crate::tui) struct OplogFailure {
     pub(in crate::tui) agent_id: String,
     pub(in crate::tui) message: String,
 }
 
 #[derive(Clone, Debug)]
-pub(in crate::tui) struct ActivityRefreshPayload {
+pub(in crate::tui) struct OplogRefreshPayload {
     pub(in crate::tui) append: bool,
-    pub(in crate::tui) agents: Vec<ActivityAgent>,
-    pub(in crate::tui) entries: Vec<ActivityEntry>,
-    pub(in crate::tui) progress: Vec<ActivityAgentProgress>,
-    pub(in crate::tui) failures: Vec<ActivityFailure>,
+    pub(in crate::tui) agents: Vec<OplogAgent>,
+    pub(in crate::tui) entries: Vec<OplogEntry>,
+    pub(in crate::tui) progress: Vec<OplogAgentProgress>,
+    pub(in crate::tui) failures: Vec<OplogFailure>,
 }
 
-pub(in crate::tui) struct ActivityState {
+pub(in crate::tui) struct OplogState {
     pub(in crate::tui) generation: u64,
     pub(in crate::tui) context_id: Option<super::super::context_executor::TuiContextId>,
     pub(in crate::tui) loading: bool,
     pub(in crate::tui) task: Option<tokio::task::JoinHandle<()>>,
-    pub(in crate::tui) representation: ActivityRepresentation,
-    pub(in crate::tui) order: ActivityOrder,
-    pub(in crate::tui) input_kind: ActivityInputKind,
+    pub(in crate::tui) representation: OplogRepresentation,
+    pub(in crate::tui) order: OplogOrder,
+    pub(in crate::tui) input_kind: OplogInputKind,
     pub(in crate::tui) query: String,
-    pub(in crate::tui) applied_query: ActivityQuery,
+    pub(in crate::tui) applied_query: OplogQuery,
     pub(in crate::tui) loaded_filter: String,
-    pub(in crate::tui) agents: Vec<ActivityAgent>,
-    pub(in crate::tui) entries: Vec<ActivityEntry>,
-    pub(in crate::tui) progress: Vec<ActivityAgentProgress>,
-    pub(in crate::tui) failures: Vec<ActivityFailure>,
+    pub(in crate::tui) agents: Vec<OplogAgent>,
+    pub(in crate::tui) entries: Vec<OplogEntry>,
+    pub(in crate::tui) progress: Vec<OplogAgentProgress>,
+    pub(in crate::tui) failures: Vec<OplogFailure>,
     pub(in crate::tui) selected: usize,
     pub(in crate::tui) details_visible: bool,
-    pub(in crate::tui) focus: ActivityFocus,
+    pub(in crate::tui) focus: OplogFocus,
     pub(in crate::tui) details_scroll: usize,
     pub(in crate::tui) details_content_height: Cell<usize>,
     pub(in crate::tui) details_viewport_height: Cell<usize>,
     pub(in crate::tui) list_first_visible: Cell<usize>,
     pub(in crate::tui) list_viewport_height: Cell<u16>,
-    pub(in crate::tui) pending_focus: Option<(ActivityAgent, u64)>,
+    pub(in crate::tui) pending_focus: Option<(OplogAgent, u64)>,
     pub(in crate::tui) paused: bool,
     pub(in crate::tui) stopped: bool,
     pub(in crate::tui) error: Option<String>,
 }
 
-impl Default for ActivityState {
+impl Default for OplogState {
     fn default() -> Self {
         Self {
             generation: 0,
             context_id: None,
             loading: false,
             task: None,
-            representation: ActivityRepresentation::Grouped,
-            order: ActivityOrder::Newest,
-            input_kind: ActivityInputKind::Loaded,
+            representation: OplogRepresentation::Grouped,
+            order: OplogOrder::Newest,
+            input_kind: OplogInputKind::Loaded,
             query: String::new(),
-            applied_query: ActivityQuery::default(),
+            applied_query: OplogQuery::default(),
             loaded_filter: String::new(),
             agents: Vec::new(),
             entries: Vec::new(),
@@ -229,7 +229,7 @@ impl Default for ActivityState {
             failures: Vec::new(),
             selected: 0,
             details_visible: true,
-            focus: ActivityFocus::List,
+            focus: OplogFocus::List,
             details_scroll: 0,
             details_content_height: Cell::new(0),
             details_viewport_height: Cell::new(0),
@@ -243,7 +243,7 @@ impl Default for ActivityState {
     }
 }
 
-impl ActivityState {
+impl OplogState {
     pub(in crate::tui) fn reveal_selection(&self, count: usize) {
         if count == 0 {
             self.list_first_visible.set(0);
@@ -269,7 +269,7 @@ impl ActivityState {
     }
 }
 
-impl Drop for ActivityState {
+impl Drop for OplogState {
     fn drop(&mut self) {
         if let Some(task) = self.task.take() {
             task.abort();
@@ -279,10 +279,10 @@ impl Drop for ActivityState {
 
 pub(in crate::tui) async fn load(
     context: Arc<Context>,
-    requests: Vec<ActivityAgentRequest>,
-    query: ActivityQuery,
+    requests: Vec<OplogAgentRequest>,
+    query: OplogQuery,
     append: bool,
-) -> anyhow::Result<ActivityRefreshPayload> {
+) -> anyhow::Result<OplogRefreshPayload> {
     anyhow::ensure!(
         requests.len() <= HARD_AGENT_LIMIT,
         "Oplog is limited to {HARD_AGENT_LIMIT} Agents; narrow the scope or include fewer Agents"
@@ -298,14 +298,14 @@ pub(in crate::tui) async fn load(
             let component = ComponentName(request.agent.component.clone());
             let agent_id = RawAgentId(request.agent.agent_id.clone());
             let result = match request.position {
-                ActivityLoadPosition::Latest => context
+                OplogLoadPosition::Latest => context
                     .agent_handler()
                     .oplog_snapshot(&component, &agent_id, ENTRIES_PER_AGENT, None)
                     .await
                     .map(|entries| {
                         let oldest = entries.iter().map(|entry| entry.index).min();
                         let last_index = entries.iter().map(|entry| entry.index).max().unwrap_or(0);
-                        let progress = ActivityAgentProgress {
+                        let progress = OplogAgentProgress {
                             agent: request.agent.clone(),
                             next: None,
                             scanned_through_index: None,
@@ -316,7 +316,7 @@ pub(in crate::tui) async fn load(
                         };
                         (entries, progress)
                     }),
-                ActivityLoadPosition::Around(index) => {
+                OplogLoadPosition::Around(index) => {
                     let from = index.saturating_sub(ENTRIES_PER_AGENT / 2).max(1);
                     context
                         .agent_handler()
@@ -329,7 +329,7 @@ pub(in crate::tui) async fn load(
                                 .map(|entry| entry.index)
                                 .max()
                                 .unwrap_or(index);
-                            let progress = ActivityAgentProgress {
+                            let progress = OplogAgentProgress {
                                 agent: request.agent.clone(),
                                 next: None,
                                 scanned_through_index: None,
@@ -341,7 +341,7 @@ pub(in crate::tui) async fn load(
                             (entries, progress)
                         })
                 }
-                ActivityLoadPosition::Before(end) => {
+                OplogLoadPosition::Before(end) => {
                     let from = end.saturating_sub(ENTRIES_PER_AGENT).max(1);
                     let count = end.saturating_sub(from);
                     context
@@ -350,7 +350,7 @@ pub(in crate::tui) async fn load(
                         .await
                         .map(|entries| {
                             let oldest = entries.iter().map(|entry| entry.index).min();
-                            let progress = ActivityAgentProgress {
+                            let progress = OplogAgentProgress {
                                 agent: request.agent.clone(),
                                 next: None,
                                 scanned_through_index: None,
@@ -362,7 +362,7 @@ pub(in crate::tui) async fn load(
                             (entries, progress)
                         })
                 }
-                ActivityLoadPosition::Search(cursor) => context
+                OplogLoadPosition::Search(cursor) => context
                     .agent_handler()
                     .oplog_search_batch(
                         &component,
@@ -378,7 +378,7 @@ pub(in crate::tui) async fn load(
                         let has_more = page.next.is_some();
                         let oldest_loaded_index =
                             page.entries.iter().map(|entry| entry.index).min();
-                        let progress = ActivityAgentProgress {
+                        let progress = OplogAgentProgress {
                             agent: request.agent.clone(),
                             next: page.next,
                             scanned_through_index: page.scanned_through_index,
@@ -403,14 +403,14 @@ pub(in crate::tui) async fn load(
     for (agent, result) in results {
         match result {
             Ok((agent_entries, agent_progress)) => {
-                entries.extend(agent_entries.into_iter().map(|entry| ActivityEntry {
+                entries.extend(agent_entries.into_iter().map(|entry| OplogEntry {
                     component: agent.component.clone(),
                     agent_id: agent.agent_id.clone(),
                     presentation: entry.into(),
                 }));
                 progress.push(agent_progress);
             }
-            Err(error) => failures.push(ActivityFailure {
+            Err(error) => failures.push(OplogFailure {
                 agent_id: agent.agent_id,
                 message: format!("{error:#}"),
             }),
@@ -424,7 +424,7 @@ pub(in crate::tui) async fn load(
             .then_with(|| left.agent_id.cmp(&right.agent_id))
             .then_with(|| right.presentation.index.cmp(&left.presentation.index))
     });
-    Ok(ActivityRefreshPayload {
+    Ok(OplogRefreshPayload {
         append,
         agents,
         entries,
@@ -434,16 +434,16 @@ pub(in crate::tui) async fn load(
 }
 
 pub(in crate::tui) fn filtered_entries<'a>(
-    entries: &'a [ActivityEntry],
+    entries: &'a [OplogEntry],
     loaded_filter: &str,
-) -> Vec<&'a ActivityEntry> {
+) -> Vec<&'a OplogEntry> {
     entries
         .iter()
         .filter(|entry| entry_matches_loaded_filter(entry, loaded_filter))
         .collect()
 }
 
-fn entry_matches_loaded_filter(entry: &ActivityEntry, loaded_filter: &str) -> bool {
+fn entry_matches_loaded_filter(entry: &OplogEntry, loaded_filter: &str) -> bool {
     let filter = loaded_filter.trim().to_lowercase();
     filter.is_empty()
         || entry.component.to_lowercase().contains(&filter)
@@ -452,10 +452,10 @@ fn entry_matches_loaded_filter(entry: &ActivityEntry, loaded_filter: &str) -> bo
 }
 
 pub(in crate::tui) fn grouped_entries(
-    entries: &[ActivityEntry],
+    entries: &[OplogEntry],
     loaded_filter: &str,
     allow_inference: bool,
-) -> Vec<ActivityGroup> {
+) -> Vec<OplogGroup> {
     #[derive(Clone, Debug, Eq, Hash, PartialEq)]
     enum Key {
         Group(String, String, OplogEntryGroupKey),
@@ -468,7 +468,7 @@ pub(in crate::tui) fn grouped_entries(
         parent: Option<Key>,
     }
 
-    let mut by_agent = HashMap::<(String, String), Vec<&ActivityEntry>>::new();
+    let mut by_agent = HashMap::<(String, String), Vec<&OplogEntry>>::new();
     for entry in entries {
         by_agent
             .entry((entry.component.clone(), entry.agent_id.clone()))
@@ -550,7 +550,7 @@ pub(in crate::tui) fn grouped_entries(
     let mut positions = HashMap::<Key, usize>::new();
     let mut parents = HashMap::<Key, Key>::new();
     let mut matching = HashMap::<Key, bool>::new();
-    let mut groups = Vec::<ActivityGroup>::new();
+    let mut groups = Vec::<OplogGroup>::new();
     for entry in entries {
         let assignment = assignments
             .get(&(
@@ -607,7 +607,7 @@ pub(in crate::tui) fn grouped_entries(
                 .and_then(OplogEntryGroupKey::start_index)
                 .unwrap_or(entry.presentation.index);
             positions.insert(key, groups.len());
-            groups.push(ActivityGroup {
+            groups.push(OplogGroup {
                 component: entry.component.clone(),
                 agent_id: entry.agent_id.clone(),
                 group: assigned_group,
@@ -619,7 +619,7 @@ pub(in crate::tui) fn grouped_entries(
                 depth: 0,
                 category: entry.presentation.category(),
                 summary: entry.presentation.summary(),
-                status: ActivityGroupStatus::Single,
+                status: OplogGroupStatus::Single,
                 context_only: false,
             });
         }
@@ -701,9 +701,9 @@ fn group_status(
     entry_count: usize,
     allow_inference: bool,
     explicitly_grouped: bool,
-) -> ActivityGroupStatus {
+) -> OplogGroupStatus {
     if !allow_inference && !explicitly_grouped {
-        return ActivityGroupStatus::Single;
+        return OplogGroupStatus::Single;
     }
     let has = |kind: &str| kinds.iter().any(|candidate| candidate == kind);
     let has_start = has("Start")
@@ -719,11 +719,11 @@ fn group_status(
         || has("CommittedRemoteTransaction")
         || has("RolledBackRemoteTransaction");
     match (has_start, has_terminal) {
-        (true, true) => ActivityGroupStatus::Complete,
-        (true, false) => ActivityGroupStatus::Open,
-        (false, true) => ActivityGroupStatus::Orphan,
-        (false, false) if entry_count > 1 || explicitly_grouped => ActivityGroupStatus::Partial,
-        (false, false) => ActivityGroupStatus::Single,
+        (true, true) => OplogGroupStatus::Complete,
+        (true, false) => OplogGroupStatus::Open,
+        (false, true) => OplogGroupStatus::Orphan,
+        (false, false) if entry_count > 1 || explicitly_grouped => OplogGroupStatus::Partial,
+        (false, false) => OplogGroupStatus::Single,
     }
 }
 
@@ -740,8 +740,8 @@ mod tests {
         index: u64,
         kind: &str,
         group: Option<u64>,
-    ) -> ActivityEntry {
-        ActivityEntry {
+    ) -> OplogEntry {
+        OplogEntry {
             component: component.to_string(),
             agent_id: agent_id.to_string(),
             presentation: OplogEntryPresentation {
@@ -794,15 +794,21 @@ mod tests {
             true,
         );
 
-        assert!(groups.iter().any(|group| {
-            group.first_index == 5 && group.status == ActivityGroupStatus::Complete
-        }));
-        assert!(groups.iter().any(|group| {
-            group.first_index == 4 && group.status == ActivityGroupStatus::Complete
-        }));
-        assert!(groups.iter().any(|group| {
-            group.first_index == 3 && group.status == ActivityGroupStatus::Orphan
-        }));
+        assert!(
+            groups.iter().any(|group| {
+                group.first_index == 5 && group.status == OplogGroupStatus::Complete
+            })
+        );
+        assert!(
+            groups.iter().any(|group| {
+                group.first_index == 4 && group.status == OplogGroupStatus::Complete
+            })
+        );
+        assert!(
+            groups.iter().any(|group| {
+                group.first_index == 3 && group.status == OplogGroupStatus::Orphan
+            })
+        );
     }
 
     #[test]
@@ -820,7 +826,7 @@ mod tests {
         assert!(
             groups
                 .iter()
-                .all(|group| group.status == ActivityGroupStatus::Single)
+                .all(|group| group.status == OplogGroupStatus::Single)
         );
     }
 

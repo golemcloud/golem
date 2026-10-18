@@ -12,11 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::activity::ActivityRefreshPayload;
+use super::configuration::ConfigurationRefreshPayload;
 use super::deployments::DeploymentsPayload;
 use super::metrics::MetricsRefreshPayload;
+use super::oplog::OplogRefreshPayload;
 use super::overview::OverviewObservability;
-use super::resources::ResourcesRefreshPayload;
 use super::stream::StreamMessage;
 use crate::command_handler::{
     EmbeddedSshResult, SshCompletionCandidate, SshEditorServices, SshSession,
@@ -70,13 +70,13 @@ pub(in crate::tui) enum OpsEvent {
         generation: u64,
         result: TuiContextTaskResult<MetricsRefreshPayload>,
     },
-    ActivityRefreshFinished {
+    OplogRefreshFinished {
         generation: u64,
-        result: TuiContextTaskResult<ActivityRefreshPayload>,
+        result: TuiContextTaskResult<OplogRefreshPayload>,
     },
-    ResourcesRefreshFinished {
+    ConfigurationRefreshFinished {
         generation: u64,
-        result: TuiContextTaskResult<ResourcesRefreshPayload>,
+        result: TuiContextTaskResult<ConfigurationRefreshPayload>,
     },
     StreamMessage {
         generation: u64,
