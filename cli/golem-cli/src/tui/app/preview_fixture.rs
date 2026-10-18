@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::command_handler::{SshCompletionCandidate, SshEditorServices};
 use crate::model::agent::oplog::{OplogEntryGroupKey, OplogEntryPresentation};
 use crate::model::local_observability::{
     LocalMetricDashboardPanel, LocalMetricDashboardPanelKind, LocalMetricDashboardResponse,
@@ -21,7 +22,9 @@ use crate::model::local_observability::{
     LocalMetricTemporality, LocalMetricTimeRange,
 };
 use crate::tui::ops::activity::{ActivityAgentProgress, ActivityEntry};
-use crate::tui::ops::deployments::DeploymentRecord;
+use crate::tui::ops::deployments::{
+    DeploymentEntity, DeploymentEntityKind, DeploymentRecord, DeploymentRevisionDetails,
+};
 use crate::tui::ops::resources::{ResourceField, ResourceFocus, ResourceRow};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -258,6 +261,7 @@ fn populate_ssh(app: &mut TuiApp) {
     app.ops.open_ssh(target.clone());
     app.ssh.target = Some(target);
     app.ssh.status = SshStatus::Ready;
+    app.ssh.editor = Some(SshEditorServices::offline());
     app.ssh.push(
         SshLineKind::Status,
         "Connected with the Agent's bound `bash` tool".into(),
@@ -271,8 +275,24 @@ fn populate_ssh(app: &mut TuiApp) {
         .push(SshLineKind::Stdout, "./config/app.toml".into());
     app.ssh.push(SshLineKind::Stdout, "./data/orders.db".into());
     app.ssh.push(SshLineKind::Status, "exit 0 · 34ms".into());
-    app.ssh.input = "tail -n 20 logs/agent.log".into();
+    app.ssh.input = "tail -n 20 logs/ag".into();
     app.ssh.cursor = app.ssh.input.len();
+    app.ssh.completion.candidates = vec![
+        SshCompletionCandidate {
+            value: "logs/agent.log".into(),
+            kind: SshCompletionKind::File,
+            start: 11,
+            end: app.ssh.input.len(),
+            append_space: true,
+        },
+        SshCompletionCandidate {
+            value: "logs/agent-errors.log".into(),
+            kind: SshCompletionKind::File,
+            start: 11,
+            end: app.ssh.input.len(),
+            append_space: true,
+        },
+    ];
     app.mode.replace(InteractionMode::SshInput);
 }
 
@@ -836,6 +856,46 @@ fn populate_deployments(app: &mut TuiApp) {
             hash: format!("d933d8d24db984b94aa{revision:02}"),
         })
         .collect();
+    app.deployments.details.insert(
+        12,
+        DeploymentRevisionDetails {
+            revision: 12,
+            hash: "d933d8d24db984b94aa12".into(),
+            entities: vec![
+                DeploymentEntity {
+                    kind: DeploymentEntityKind::Component,
+                    name: "checkout".into(),
+                    detail: "revision 7 · 9bc4…c810".into(),
+                    fingerprint: "sha256:9bc4c810".into(),
+                },
+                DeploymentEntity {
+                    kind: DeploymentEntityKind::Component,
+                    name: "orders".into(),
+                    detail: "revision 4 · 0d17…2f91".into(),
+                    fingerprint: "sha256:0d172f91".into(),
+                },
+                DeploymentEntity {
+                    kind: DeploymentEntityKind::AgentType,
+                    name: "CheckoutAgent".into(),
+                    detail: "checkout · component revision 7".into(),
+                    fingerprint: "{\"type\":\"CheckoutAgent\",\"revision\":7}".into(),
+                },
+                DeploymentEntity {
+                    kind: DeploymentEntityKind::McpImport,
+                    name: "Import 0".into(),
+                    detail: "sha256:177ade".into(),
+                    fingerprint: "sha256:177ade".into(),
+                },
+                DeploymentEntity {
+                    kind: DeploymentEntityKind::ToolCompatibility,
+                    name: "Mode".into(),
+                    detail: "strict".into(),
+                    fingerprint: "strict".into(),
+                },
+            ],
+        },
+    );
+    app.ops.open_deployment_revision(12);
 }
 
 fn populate_configuration(app: &mut TuiApp) {

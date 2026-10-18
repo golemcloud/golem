@@ -197,6 +197,10 @@ pub(in crate::tui) struct DeploymentsState {
     pub(in crate::tui) selected_entity: usize,
     pub(in crate::tui) explorer_focus: DeploymentExplorerFocus,
     pub(in crate::tui) table_first_visible: Cell<usize>,
+    pub(in crate::tui) kind_first_visible: Cell<usize>,
+    pub(in crate::tui) kind_viewport_height: Cell<u16>,
+    pub(in crate::tui) entity_first_visible: Cell<usize>,
+    pub(in crate::tui) entity_viewport_height: Cell<u16>,
     pub(in crate::tui) scroll: usize,
     pub(in crate::tui) content_height: Cell<usize>,
     pub(in crate::tui) viewport_height: Cell<usize>,
@@ -218,6 +222,10 @@ impl Default for DeploymentsState {
             selected_entity: 0,
             explorer_focus: DeploymentExplorerFocus::default(),
             table_first_visible: Cell::new(0),
+            kind_first_visible: Cell::new(0),
+            kind_viewport_height: Cell::new(0),
+            entity_first_visible: Cell::new(0),
+            entity_viewport_height: Cell::new(0),
             scroll: 0,
             content_height: Cell::new(0),
             viewport_height: Cell::new(0),
@@ -277,6 +285,8 @@ impl DeploymentsState {
                     .min(DeploymentEntityKind::ALL.len().saturating_sub(1));
                 self.selected_entity = 0;
                 self.table_first_visible.set(0);
+                self.kind_first_visible.set(0);
+                self.entity_first_visible.set(0);
                 self.scroll = 0;
                 self.error = None;
             }
@@ -297,6 +307,10 @@ impl DeploymentsState {
         self.selected_entity = 0;
         self.explorer_focus = DeploymentExplorerFocus::default();
         self.table_first_visible.set(0);
+        self.kind_first_visible.set(0);
+        self.kind_viewport_height.set(0);
+        self.entity_first_visible.set(0);
+        self.entity_viewport_height.set(0);
         self.scroll = 0;
         self.content_height.set(0);
         self.viewport_height.set(0);
@@ -366,6 +380,7 @@ impl DeploymentsState {
                     self.selected_kind.saturating_sub(1)
                 };
                 self.selected_entity = 0;
+                self.entity_first_visible.set(0);
                 self.scroll = 0;
             }
             DeploymentExplorerFocus::Entries => {

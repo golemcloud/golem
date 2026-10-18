@@ -27,7 +27,9 @@ pub(crate) mod terminal_screen;
 mod visual;
 mod widgets;
 
-use crate::command_handler::{EmbeddedSshResult, SshSession};
+use crate::command_handler::{
+    EmbeddedSshResult, SshCompletionCandidate, SshEditorServices, SshSession,
+};
 use app::{AgentRefreshPayload, ContextSwitchResult, OpsEnvironmentSnapshot};
 use context_executor::TuiContextTaskResult;
 use crossterm::event::Event;
@@ -99,7 +101,13 @@ enum TuiEvent {
     },
     SshConnected {
         generation: u64,
-        result: TuiContextTaskResult<SshSession>,
+        result: TuiContextTaskResult<(SshSession, SshEditorServices)>,
+    },
+    SshCompletionFinished {
+        generation: u64,
+        line: String,
+        cursor: usize,
+        candidates: Vec<SshCompletionCandidate>,
     },
     SshCommandFinished {
         generation: u64,

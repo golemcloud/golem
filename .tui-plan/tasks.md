@@ -15,6 +15,8 @@
 - [x] Add typed `OpsDestination` and per-destination route stacks.
 - [x] Add horizontal scrollable Ops tab bar and direct leader navigation.
 - [ ] Introduce `OpsApp` and delegate render/input/help/actions from the shell.
+- [ ] Introduce a typed `OpsEvent` boundary before moving page update loops out
+  of the shell; do not create a second route or focus model during extraction.
 - [~] Add shared async, collection, details, time-range, and chart state.
 - [ ] Migrate Agents and metadata caching to the new boundary.
 - [ ] Derive help and palette visibility from exact route/focus.
@@ -71,8 +73,8 @@
 - [x] Add one exact-Agent SSH route under Agents without adding an Ops tab.
 - [x] Add native input, visible cursor, local history, semantic transcript,
   scrolling, context-generation checks, and direct command-palette entry.
-- [ ] Add native completion and shell-token highlighting after terminal visual
-  acceptance; do not embed Reedline or a nested CLI to obtain them.
+- [x] Add native completion, persistent shared history, multiline editing, and
+  shell-token highlighting without embedding Reedline or a nested CLI.
 - [x] Add explicit `ctrl+c` cancellation backed by the invocation key, with a
   visible warning and lookup key when an already-running command cannot stop.
 
@@ -80,6 +82,8 @@
 
 - [x] Add current deployment and recent revision landing.
 - [x] Add full history, revision details, and typed compare.
+- [x] Rebuild revision details as resizable Categories, Entries, and Details;
+  retain zero-count categories and selected-change detail in compare.
 - [x] Add Environment configuration kinds with typed masked projections.
 - [x] Add full Account catalogue with typed projections.
 - [x] Add resolved/observed Server configuration and capability kinds.
@@ -101,6 +105,13 @@
 - [x] Replace the query-heavy Overview dashboard with a cheap status and
   quick-jump cockpit.
 - [x] Apply one hierarchy and continuous pane chrome across Ops destinations.
+- [x] Move related investigation actions out of pane-title decoration into one
+  reusable in-pane Related row.
+- [x] Persist right/bottom placement, both ratios, and promoted main pane per
+  multi-pane Ops view.
+- [x] Add the Agent action chooser for Details, Oplog, Metrics, Stream, and SSH.
+- [ ] Add typed, pointer-addressable breadcrumbs with middle elision for long
+  AgentIDs and deep deployment routes.
 - [x] Make Agent, Metrics, Oplog, and Stream scope handoffs visible in-page.
 - [x] Rebuild Oplog as a navigable master/details journal and forensic viewer.
 - [x] Bring row selection, pane scrolling, split resizing, and scrollbar

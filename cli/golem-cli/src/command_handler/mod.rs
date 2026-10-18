@@ -15,7 +15,10 @@
 use self::resource_definition::ResourceDefinitionCommandHandler;
 use self::retry_policy::RetryPolicyCommandHandler;
 use self::secret::SecretCommandHandler;
-pub(crate) use self::ssh::{EmbeddedSshResult, SshCommandHandler, SshSession};
+pub(crate) use self::ssh::{
+    EmbeddedSshResult, SshCommandHandler, SshCompletionCandidate, SshCompletionKind,
+    SshEditorServices, SshPaint, SshSession,
+};
 use self::tool::ToolCommandHandler;
 use crate::command::agent_type::AgentTypeSubcommand;
 #[cfg(feature = "server-commands")]

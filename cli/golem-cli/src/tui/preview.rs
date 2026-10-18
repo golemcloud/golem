@@ -586,13 +586,13 @@ mod tests {
     fn destination_fixtures_contain_meaningful_ready_state() {
         for (case_id, expected) in [
             ("ops-agent-detail", "Agent type metadata"),
-            ("ops-ssh", "tail -n 20 logs/agent.log"),
+            ("ops-ssh", "logs/agent.log"),
             ("ops-oplog", "payment provider timed out"),
             ("ops-oplog-entries", "Exact oplog entry"),
             ("ops-stream", "payment authorization started"),
             ("ops-metrics-dashboard", "Invocation rate"),
             ("ops-metrics-explore", "golem.agent.invocations"),
-            ("ops-deployments", "demo-12"),
+            ("ops-deployments", "Categories"),
             ("ops-configuration", "/payments/provider-token"),
         ] {
             let case = CASES.iter().find(|case| case.id == case_id).unwrap();

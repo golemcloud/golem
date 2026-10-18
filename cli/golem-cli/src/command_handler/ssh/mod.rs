@@ -30,6 +30,7 @@ mod look;
 mod progress;
 mod syntax;
 
+pub(crate) use self::completion::{Candidate as SshCompletionCandidate, Kind as SshCompletionKind};
 use self::completion::{Completions, Fetch};
 pub(crate) use self::contract::NOT_RUN_EXIT;
 use self::contract::{
@@ -40,6 +41,7 @@ use self::contract::{
     runs_nothing, strip_cursor_reports, time_limit, tools_listing,
 };
 use self::editor::{PLAIN_CONTINUATION, SshPrompt};
+pub(crate) use self::highlight::Paint as SshPaint;
 use self::history::{SessionHistory, history_file};
 use self::look::{Loader, Palette, Readiness, shown, shown_message};
 use self::progress::Ticker;
@@ -64,8 +66,9 @@ use golem_common::schema::tool::Tool;
 use golem_schema::tool::argv::{self, ParsedToolArguments};
 use reedline::{Color, Reedline, Signal};
 use std::io::{IsTerminal, Write};
-use std::sync::Arc;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, BufReader, Lines, Stdin};
@@ -97,6 +100,71 @@ pub(crate) struct SshSession {
     /// Set while the agent is known to be busy, when a helper script would only wait behind
     /// what it is doing and be given up on.
     busy: Arc<AtomicBool>,
+}
+
+/// Frontend-neutral editing services for one connected SSH session.
+///
+/// The standalone prompt and the TUI keep ownership of their own editor state. This object owns
+/// only the shared shell knowledge: persistent history, syntax classification and cached remote
+/// completion data.
+#[derive(Clone)]
+pub(crate) struct SshEditorServices {
+    completions: Completions,
+    history: Arc<Mutex<SessionHistory>>,
+}
+
+impl SshEditorServices {
+    fn new(completions: Completions, history: SessionHistory) -> Self {
+        Self {
+            completions,
+            history: Arc::new(Mutex::new(history)),
+        }
+    }
+
+    pub(crate) fn complete(&self, line: &str, cursor: usize) -> Vec<SshCompletionCandidate> {
+        self.completions.complete(line, cursor)
+    }
+
+    pub(crate) fn paints(&self, line: &str) -> Vec<(SshPaint, Range<usize>)> {
+        let commands = self.completions.commands();
+        highlight::paints(line, commands.as_deref())
+    }
+
+    pub(crate) fn is_complete(&self, line: &str) -> bool {
+        syntax::is_complete(line)
+    }
+
+    pub(crate) fn history(&self) -> Vec<String> {
+        self.history
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries()
+    }
+
+    pub(crate) fn record_history(&self, line: &str) {
+        self.history
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .record(line);
+    }
+
+    pub(crate) fn command_finished(&self, cwd: &str) {
+        self.completions.command_finished(cwd);
+    }
+
+    #[cfg(any(test, feature = "tui-preview"))]
+    pub(crate) fn offline() -> Self {
+        struct OfflineFetcher;
+        impl Fetch for OfflineFetcher {
+            fn run(&self, _cwd: &str, _script: &str) -> Option<String> {
+                None
+            }
+        }
+        Self::new(
+            Completions::new(Arc::new(OfflineFetcher), ""),
+            SessionHistory::in_memory(),
+        )
+    }
 }
 
 impl SshSession {
@@ -289,6 +357,23 @@ impl SshCommandHandler {
     ) -> anyhow::Result<SshSession> {
         self.ctx.silence_app_context_init().await;
         self.connect_session(agent, tool, cwd, timeout).await
+    }
+
+    pub(crate) async fn editor_services(&self, session: &SshSession) -> SshEditorServices {
+        let completions = Completions::new(Arc::new(self.fetcher(session)), &session.cwd);
+        if let Ok(tools) = self
+            .ctx
+            .tool_handler()
+            .registered_tools(&session.owner)
+            .await
+        {
+            completions.set_tools(
+                tools
+                    .iter()
+                    .filter_map(|tool| tool.commands.nodes.first().map(|root| root.name.clone())),
+            );
+        }
+        SshEditorServices::new(completions, self.history(session))
     }
 
     async fn connect_session(

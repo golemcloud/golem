@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::command_handler::{EmbeddedSshResult, SshSession};
+use crate::command_handler::{
+    EmbeddedSshResult, SshCompletionCandidate, SshEditorServices, SshSession,
+};
 use crate::tui::context_executor::TuiContextId;
 use crate::tui::ops::AgentIdentity;
 use std::cell::Cell;
@@ -62,6 +64,7 @@ pub(crate) struct SshLine {
 pub(crate) struct SshState {
     pub(crate) target: Option<AgentIdentity>,
     pub(crate) session: Option<SshSession>,
+    pub(crate) editor: Option<SshEditorServices>,
     pub(crate) status: SshStatus,
     pub(crate) generation: u64,
     pub(crate) context_id: Option<TuiContextId>,
@@ -69,6 +72,7 @@ pub(crate) struct SshState {
     pub(crate) cursor: usize,
     pub(crate) history: Vec<String>,
     pub(crate) history_cursor: Option<usize>,
+    pub(crate) completion: SshCompletionState,
     pub(crate) lines: Vec<SshLine>,
     transcript_bytes: usize,
     pub(crate) scroll: usize,
@@ -78,11 +82,21 @@ pub(crate) struct SshState {
     pub(crate) cancel: Option<oneshot::Sender<()>>,
 }
 
+#[derive(Default)]
+pub(crate) struct SshCompletionState {
+    pub(crate) generation: u64,
+    pub(crate) pending: bool,
+    pub(crate) candidates: Vec<SshCompletionCandidate>,
+    pub(crate) selected: usize,
+    request: Option<(String, usize)>,
+}
+
 impl Default for SshState {
     fn default() -> Self {
         Self {
             target: None,
             session: None,
+            editor: None,
             status: SshStatus::Disconnected,
             generation: 0,
             context_id: None,
@@ -90,6 +104,7 @@ impl Default for SshState {
             cursor: 0,
             history: Vec::new(),
             history_cursor: None,
+            completion: SshCompletionState::default(),
             lines: Vec::new(),
             transcript_bytes: 0,
             scroll: 0,
@@ -114,11 +129,13 @@ impl SshState {
         self.generation = self.generation.wrapping_add(1);
         self.target = Some(target);
         self.session = None;
+        self.editor = None;
         self.status = SshStatus::Connecting;
         self.context_id = None;
         self.input.clear();
         self.cursor = 0;
         self.history_cursor = None;
+        self.completion = SshCompletionState::default();
         self.lines.clear();
         self.transcript_bytes = 0;
         self.scroll = 0;
@@ -127,11 +144,18 @@ impl SshState {
         self.generation
     }
 
-    pub(crate) fn connected(&mut self, context_id: TuiContextId, session: SshSession) {
+    pub(crate) fn connected(
+        &mut self,
+        context_id: TuiContextId,
+        session: SshSession,
+        editor: SshEditorServices,
+    ) {
         let agent = session.agent().to_string();
         let tool = session.tool().to_string();
+        self.history = editor.history();
         self.context_id = Some(context_id);
         self.session = Some(session);
+        self.editor = Some(editor);
         self.status = SshStatus::Ready;
         self.error = None;
         self.push(
@@ -142,6 +166,7 @@ impl SshState {
 
     pub(crate) fn failed(&mut self, message: String) {
         self.session = None;
+        self.editor = None;
         self.status = SshStatus::Failed;
         self.error = Some(message.clone());
         self.push(SshLineKind::Error, message);
@@ -156,8 +181,14 @@ impl SshState {
         self.status = SshStatus::Running;
         self.cancel = Some(cancel);
         self.error = None;
-        self.history.push(script.clone());
+        if let Some(editor) = &self.editor {
+            editor.record_history(&script);
+            self.history = editor.history();
+        } else {
+            self.history.push(script.clone());
+        }
         self.history_cursor = None;
+        self.clear_completion();
         self.push(SshLineKind::Command, script);
         Some(session)
     }
@@ -168,6 +199,9 @@ impl SshState {
         session: SshSession,
         result: EmbeddedSshResult,
     ) {
+        if let Some(editor) = &self.editor {
+            editor.command_finished(session.cwd());
+        }
         self.cancel = None;
         self.context_id = Some(context_id);
         self.session = Some(session);
@@ -249,6 +283,94 @@ impl SshState {
             .is_some_and(|cancel| cancel.send(()).is_ok())
     }
 
+    pub(crate) fn input_is_complete(&self) -> bool {
+        self.editor
+            .as_ref()
+            .is_none_or(|editor| editor.is_complete(&self.input))
+    }
+
+    pub(crate) fn begin_completion(&mut self) -> Option<(u64, String, usize, SshEditorServices)> {
+        let editor = self.editor.clone()?;
+        self.completion.generation = self.completion.generation.wrapping_add(1);
+        self.completion.pending = true;
+        self.completion.candidates.clear();
+        self.completion.selected = 0;
+        self.completion.request = Some((self.input.clone(), self.cursor));
+        Some((
+            self.completion.generation,
+            self.input.clone(),
+            self.cursor,
+            editor,
+        ))
+    }
+
+    pub(crate) fn finish_completion(
+        &mut self,
+        generation: u64,
+        line: String,
+        cursor: usize,
+        candidates: Vec<SshCompletionCandidate>,
+    ) {
+        if generation != self.completion.generation
+            || self.completion.request.as_ref() != Some(&(line.clone(), cursor))
+            || self.input != line
+            || self.cursor != cursor
+        {
+            return;
+        }
+        self.completion.pending = false;
+        self.completion.candidates = candidates;
+        self.completion.selected = 0;
+    }
+
+    pub(crate) fn clear_completion(&mut self) {
+        self.completion.generation = self.completion.generation.wrapping_add(1);
+        self.completion.pending = false;
+        self.completion.candidates.clear();
+        self.completion.selected = 0;
+        self.completion.request = None;
+    }
+
+    pub(crate) fn select_completion(&mut self, next: bool) {
+        let count = self.completion.candidates.len();
+        if count == 0 {
+            return;
+        }
+        self.completion.selected = if next {
+            (self.completion.selected + 1) % count
+        } else {
+            (self.completion.selected + count - 1) % count
+        };
+    }
+
+    pub(crate) fn apply_completion(&mut self) -> bool {
+        let Some(candidate) = self
+            .completion
+            .candidates
+            .get(self.completion.selected)
+            .cloned()
+        else {
+            return false;
+        };
+        if candidate.start > candidate.end
+            || candidate.end > self.input.len()
+            || !self.input.is_char_boundary(candidate.start)
+            || !self.input.is_char_boundary(candidate.end)
+        {
+            self.clear_completion();
+            return false;
+        }
+        let mut replacement = candidate.value;
+        if candidate.append_space {
+            replacement.push(' ');
+        }
+        self.input
+            .replace_range(candidate.start..candidate.end, &replacement);
+        self.cursor = candidate.start + replacement.len();
+        self.clear_completion();
+        true
+    }
+
     pub(crate) fn push(&mut self, kind: SshLineKind, text: String) {
         let text = truncate_utf8(text, MAX_LINE_BYTES);
         self.transcript_bytes = self.transcript_bytes.saturating_add(text.len());
@@ -316,6 +438,7 @@ fn elapsed_label(elapsed: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::{MAX_LINE_BYTES, SshLineKind, SshState, SshStatus, elapsed_label};
+    use crate::command_handler::{SshCompletionCandidate, SshCompletionKind};
     use crate::tui::ops::AgentIdentity;
     use std::time::Duration;
     use test_r::test;
@@ -366,5 +489,24 @@ mod tests {
         assert!(state.cancel_command());
         assert!(cancelled.await.is_ok());
         assert!(!state.cancel_command());
+    }
+
+    #[test]
+    fn selected_completion_replaces_only_the_requested_word() {
+        let mut state = SshState::default();
+        state.input = "echo alp suffix".to_string();
+        state.cursor = "echo alp".len();
+        state.completion.candidates = vec![SshCompletionCandidate {
+            value: "alpha".to_string(),
+            kind: SshCompletionKind::File,
+            start: "echo ".len(),
+            end: "echo alp".len(),
+            append_space: false,
+        }];
+
+        assert!(state.apply_completion());
+        assert_eq!(state.input, "echo alpha suffix");
+        assert_eq!(state.cursor, "echo alpha".len());
+        assert!(state.completion.candidates.is_empty());
     }
 }

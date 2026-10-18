@@ -43,15 +43,16 @@ The permanent destinations are:
   `ctrl+x v n/p` moves to the next or previous destination.
 - The first Ops visit opens Overview. Later workspace switches restore the
   active destination and its session state.
-- Each destination owns an in-tab route stack. Breadcrumbs expose depth;
-  returning restores collection selection and scroll.
+- Each destination owns an in-tab route stack. Typed breadcrumbs expose depth;
+  returning restores collection selection and scroll. When a breadcrumb cannot
+  fit, the middle is elided before the current subject or root is removed.
 - Merely selecting an Agent never silently retargets another destination.
   `Open selected Agent in …` is an explicit scope handoff.
-- Agent, Oplog, Metrics, Stream, and Agent SSH expose related destinations as compact
-  links in the owning page-title row. A visible unavailable link is explanatory,
-  not clickable. Exact-Agent links use the selected row or series; set links
-  retain the explicit scope. Metrics-to-Oplog also retains the inspected sample
-  or bucket correlation.
+- Agent, Oplog, Metrics, Stream, and Agent SSH expose related destinations in a
+  compact in-pane `Related` row below the route title. A visible unavailable
+  link is explanatory, not clickable. Exact-Agent links use the selected row or
+  series; set links retain the explicit scope. Metrics-to-Oplog also retains the
+  inspected sample or bucket correlation.
 - Opening a Stream link only navigates. It does not connect and cannot silently
   retarget a different active Stream session.
 - Context changes keep the active destination but return it to its root, clear
@@ -83,8 +84,10 @@ must not query a Metrics dashboard, enumerate Agents, or fetch full deployment
 revision composition.
 
 A stable quick-jump directory opens Agents, Oplog, Stream, Metrics,
-Deployments, Configuration, nested Server/collector details, and actionable
-Issues. Metrics opens the Agent dashboard at environment scope and 15 minutes;
+Deployments, Configuration, and actionable Issues. Server and collector status
+stay compact in the Overview status block and link to Metrics when action is
+needed; they do not introduce a parallel destination hierarchy. Metrics opens
+the Agent dashboard at environment scope and 15 minutes;
 other destinations retain their own explicit scope contracts. Oplog and Stream
 may therefore open unscoped and explain that the user must choose an Agent in
 Agents. The Overview never presents loaded Agent rows as a total Agent count.
@@ -98,18 +101,27 @@ Agents. The Overview never presents loaded Agent rows as a total Agent count.
   is no ambiguous All Fields mode and no fuzzy row matching.
 - Details render the syntax-colored AgentID, typed Agent metadata, then Agent
   Type metadata. JSON is highlighted and scrollable.
-- Enter opens a full Agent route. Explicit actions hand one Agent or the
-  included set to Oplog, Stream, or Metrics. SSH requires exactly one Agent and
-  opens beneath that Agent route rather than adding a permanent Ops tab.
+- Enter opens a compact action chooser for Details, Oplog, Metrics, Stream, and
+  SSH. Explicit actions hand one Agent or the included set to the owning view.
+  SSH requires exactly one Agent and opens beneath Agents rather than adding a
+  permanent Ops tab. Opening Stream never starts its connection.
 - Agent SSH uses the bound `bash` tool and the selected TUI context. It retains
   cwd, command history, transcript, and connection state while other Ops
   destinations are visited. Input and output are rendered natively; Reedline,
   PTY escape sequences, and a nested `golem ssh` process are not embedded.
-- `enter` submits one command, `ctrl+c` requests invocation cancellation,
-  up/down recall local history, page keys and the mouse wheel scroll output,
-  `esc` returns TUI control, and the cursor is always visible while input owns
-  typing. If a command has already started and cannot stop, the transcript says
-  so and retains its lookup key.
+- SSH and the standalone command share persistent per-Agent history, shell
+  syntax classification, and cached remote completion data through a
+  frontend-neutral service. The TUI remains its own editor. It does not embed
+  Reedline.
+- `enter` runs complete input and inserts a continuation line for input that is
+  certainly incomplete. `ctrl+enter` runs immediately. Input shows at most four
+  rows and keeps the cursor visible. Tab requests completion explicitly; remote
+  command/path helpers are durable Agent calls and the help must say so.
+  Up/down selects a completion or recalls history, word editing uses the
+  documented modified keys, and page keys or the mouse wheel scroll output.
+  `ctrl+x` returns control to the TUI. `ctrl+c` requests invocation
+  cancellation. If a command has already started and cannot stop, the
+  transcript says so and retains its lookup key.
 - Agent Type metadata is cached by environment, component revision, and Agent
   Type and invalidated by context or deployment revision changes.
 
@@ -214,8 +226,11 @@ Agents. The Overview never presents loaded Agent rows as a total Agent count.
 - Landing shows the current deployment and recent revisions with Open All
   History.
 - Route hierarchy is current deployment → history → revision → compare.
-- Revision details contain components, Agent Types, HTTP and MCP deployments,
-  remote/published tools, and middleware.
+- Revision details use resizable Categories, Entries, and Details panes. The
+  category dictionary always includes Components, Agent Types, HTTP and MCP
+  deployments, MCP imports, remote and published tools, remote, published, and
+  universal middleware, environment and Agent middleware bindings, and tool
+  compatibility, including categories whose count is zero.
 - Compare defaults to selected revision versus its predecessor and renders
   typed added, changed, and removed sections with base/target selectors.
 - The API does not expose revision creation time; the TUI does not invent it.

@@ -26,7 +26,9 @@ use crate::agent_id_display::{
 use crate::app::context::ApplicationContext;
 use crate::auth::AuthPresenter;
 use crate::command::GolemCliGlobalFlags;
-use crate::command_handler::{AgentStreamItem, Handlers, SshCommandHandler};
+use crate::command_handler::{
+    AgentStreamItem, Handlers, SshCommandHandler, SshCompletionKind, SshEditorServices, SshPaint,
+};
 use crate::config::Config;
 use crate::context::Context;
 use crate::log::Output;
@@ -82,12 +84,12 @@ use crate::tui::widgets::{
     CommandRow, ContextHeader, ContextPair, ControlChoice, ControlGroup, ControlStrip,
     CursorCollectionState, DecisionTableRow, FieldRow, FooterStatusCluster, FooterStatusItem,
     HelpRow, JsonDocument, KeyHint, NavigationRow, Notice, NoticeKind, OverlayFrame, PaneChrome,
-    PaneEnding, PaneFocus, PaneHeader, PaneHeaderAction, PaneHeaderActions, PaneHeaderStatus,
-    PaneLayout, PaneScrollbarSlot, PaneStatusTone, PaneTable, PaneTableCell, PaneTableCellSpan,
-    PaneTableColumn, PaneTableState, ReviewFieldRow, ScrollableDocument, SearchInput,
-    SectionHeading, SelectableRow, ShortcutRow, StatusKind, StatusMarker, WorkspaceItem,
-    WorkspaceSelector, fit, pane_table_virtual_width, render_scrollbar, responsive_table_columns,
-    shortcut_line, wrap_styled_line,
+    PaneFocus, PaneHeaderStatus, PaneLayout, PaneScrollbarSlot, PaneStatusTone, PaneTable,
+    PaneTableCell, PaneTableCellSpan, PaneTableColumn, PaneTableState, RelatedAction,
+    RelatedActions, ReviewFieldRow, ScrollableDocument, SearchInput, SectionHeading, SelectableRow,
+    ShortcutRow, StatusKind, StatusMarker, WorkspaceItem, WorkspaceSelector, fit,
+    pane_table_virtual_width, render_scrollbar, responsive_table_columns, shortcut_line,
+    wrap_styled_line,
 };
 use crossterm::event::{
     Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
@@ -105,7 +107,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, ScrollbarState, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, ScrollbarState, Wrap};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cell::Cell;
@@ -749,6 +751,14 @@ impl TuiApp {
             TuiEvent::SshConnected { generation, result } => {
                 self.finish_ssh_connect(generation, result)
             }
+            TuiEvent::SshCompletionFinished {
+                generation,
+                line,
+                cursor,
+                candidates,
+            } => self
+                .ssh
+                .finish_completion(generation, line, cursor, candidates),
             TuiEvent::SshCommandFinished { generation, result } => {
                 self.finish_ssh_command(generation, result)
             }
@@ -991,28 +1001,66 @@ impl TuiApp {
                     && self.ops.active() == OpsDestination::Deployments
                     && matches!(self.ops.current_route(), OpsRoute::DeploymentRevision(_)) =>
             {
-                self.deployments.scroll_up(10)
+                if self.deployments.explorer_focus == DeploymentExplorerFocus::Details {
+                    self.deployments.scroll_up(10);
+                } else if let OpsRoute::DeploymentRevision(revision) = self.ops.current_route() {
+                    for _ in 0..10 {
+                        self.deployments.move_explorer_selection(false, *revision);
+                    }
+                }
             }
             KeyCode::PageDown
                 if self.active_workspace == Workspace::Ops
                     && self.ops.active() == OpsDestination::Deployments
                     && matches!(self.ops.current_route(), OpsRoute::DeploymentRevision(_)) =>
             {
-                self.deployments.scroll_down(10)
+                if self.deployments.explorer_focus == DeploymentExplorerFocus::Details {
+                    self.deployments.scroll_down(10);
+                } else if let OpsRoute::DeploymentRevision(revision) = self.ops.current_route() {
+                    for _ in 0..10 {
+                        self.deployments.move_explorer_selection(true, *revision);
+                    }
+                }
             }
             KeyCode::Home
                 if self.active_workspace == Workspace::Ops
                     && self.ops.active() == OpsDestination::Deployments
                     && matches!(self.ops.current_route(), OpsRoute::DeploymentRevision(_)) =>
             {
-                self.deployments.scroll = 0
+                match self.deployments.explorer_focus {
+                    DeploymentExplorerFocus::Kinds => {
+                        self.deployments.selected_kind = 0;
+                        self.deployments.selected_entity = 0;
+                    }
+                    DeploymentExplorerFocus::Entries => {
+                        self.deployments.selected_entity = 0;
+                    }
+                    DeploymentExplorerFocus::Details => self.deployments.scroll = 0,
+                }
             }
             KeyCode::End
                 if self.active_workspace == Workspace::Ops
                     && self.ops.active() == OpsDestination::Deployments
                     && matches!(self.ops.current_route(), OpsRoute::DeploymentRevision(_)) =>
             {
-                self.deployments.scroll_to_end()
+                match self.deployments.explorer_focus {
+                    DeploymentExplorerFocus::Kinds => {
+                        self.deployments.selected_kind = deployments::DeploymentEntityKind::ALL
+                            .len()
+                            .saturating_sub(1);
+                        self.deployments.selected_entity = 0;
+                    }
+                    DeploymentExplorerFocus::Entries => {
+                        if let OpsRoute::DeploymentRevision(revision) = self.ops.current_route() {
+                            self.deployments.selected_entity = self
+                                .deployments
+                                .entities_for(*revision)
+                                .count()
+                                .saturating_sub(1);
+                        }
+                    }
+                    DeploymentExplorerFocus::Details => self.deployments.scroll_to_end(),
+                }
             }
             KeyCode::Up
                 if self.active_workspace == Workspace::Ops
@@ -2133,6 +2181,38 @@ impl TuiApp {
                 self.stream.scroll_from_end = max.saturating_sub(start);
                 self.stream.follow = self.stream.scroll_from_end == 0;
             }
+            ScrollbarTarget::DeploymentKinds => {
+                let count = deployments::DeploymentEntityKind::ALL.len();
+                self.deployments.explorer_focus = DeploymentExplorerFocus::Kinds;
+                self.deployments.selected_kind =
+                    scrollbar_value_from_pointer(area, y, count.saturating_sub(1));
+                self.deployments.selected_entity = 0;
+                self.deployments.entity_first_visible.set(0);
+                self.deployments.scroll = 0;
+            }
+            ScrollbarTarget::DeploymentEntries => {
+                let count = match self.ops.current_route() {
+                    OpsRoute::DeploymentRevision(revision) => {
+                        self.deployments.entities_for(*revision).count()
+                    }
+                    _ => 0,
+                };
+                if count > 0 {
+                    self.deployments.explorer_focus = DeploymentExplorerFocus::Entries;
+                    self.deployments.selected_entity =
+                        scrollbar_value_from_pointer(area, y, count.saturating_sub(1));
+                    self.deployments.scroll = 0;
+                }
+            }
+            ScrollbarTarget::DeploymentDetails => {
+                self.deployments.explorer_focus = DeploymentExplorerFocus::Details;
+                let max = self
+                    .deployments
+                    .content_height
+                    .get()
+                    .saturating_sub(self.deployments.viewport_height.get());
+                self.deployments.scroll = scrollbar_value_from_pointer(area, y, max);
+            }
             ScrollbarTarget::MetricsDashboard => {
                 let count = self
                     .metrics
@@ -2255,6 +2335,36 @@ impl TuiApp {
             Some(RegionKind::OpsList) if self.ops_activity_focused() => {
                 self.activity.focus = ActivityFocus::List;
                 self.move_activity_selection_by(amount, !up);
+            }
+            Some(RegionKind::DeploymentKinds)
+                if matches!(self.ops.current_route(), OpsRoute::DeploymentRevision(_)) =>
+            {
+                self.deployments.explorer_focus = DeploymentExplorerFocus::Kinds;
+                if let OpsRoute::DeploymentRevision(revision) = self.ops.current_route() {
+                    for _ in 0..amount {
+                        self.deployments.move_explorer_selection(!up, *revision);
+                    }
+                }
+            }
+            Some(RegionKind::DeploymentEntries)
+                if matches!(self.ops.current_route(), OpsRoute::DeploymentRevision(_)) =>
+            {
+                self.deployments.explorer_focus = DeploymentExplorerFocus::Entries;
+                if let OpsRoute::DeploymentRevision(revision) = self.ops.current_route() {
+                    for _ in 0..amount {
+                        self.deployments.move_explorer_selection(!up, *revision);
+                    }
+                }
+            }
+            Some(RegionKind::DeploymentDetails)
+                if matches!(self.ops.current_route(), OpsRoute::DeploymentRevision(_)) =>
+            {
+                self.deployments.explorer_focus = DeploymentExplorerFocus::Details;
+                if up {
+                    self.deployments.scroll_up(amount);
+                } else {
+                    self.deployments.scroll_down(amount);
+                }
             }
             Some(RegionKind::OpsList) if self.ops_agents_focused() => {
                 self.agents.focus = AgentOverviewFocus::List;
@@ -2551,9 +2661,11 @@ impl TuiApp {
                 if let Some(area) = self.geometry.region(RegionKind::DeploymentKinds) {
                     self.deployments.selected_kind = y
                         .saturating_sub(area.y)
+                        .saturating_add(self.deployments.kind_first_visible.get() as u16)
                         .min(deployments::DeploymentEntityKind::ALL.len() as u16 - 1)
                         as usize;
                     self.deployments.selected_entity = 0;
+                    self.deployments.entity_first_visible.set(0);
                     self.deployments.scroll = 0;
                     self.deployments.explorer_focus = DeploymentExplorerFocus::Kinds;
                 }
@@ -2563,8 +2675,11 @@ impl TuiApp {
                     && let Some(area) = self.geometry.region(RegionKind::DeploymentEntries)
                 {
                     let count = self.deployments.entities_for(*revision).count();
-                    self.deployments.selected_entity =
-                        (y.saturating_sub(area.y) as usize).min(count.saturating_sub(1));
+                    self.deployments.selected_entity = (y
+                        .saturating_sub(area.y)
+                        .saturating_add(self.deployments.entity_first_visible.get() as u16)
+                        as usize)
+                        .min(count.saturating_sub(1));
                     self.deployments.scroll = 0;
                     self.deployments.explorer_focus = DeploymentExplorerFocus::Entries;
                 }
@@ -4156,9 +4271,11 @@ impl TuiApp {
             move |launch_context| async move {
                 let handler = SshCommandHandler::new(launch_context.into_context());
                 let tool = ToolName::try_from("bash").map_err(anyhow::Error::msg)?;
-                handler
+                let session = handler
                     .connect_embedded(RawAgentId(target.agent_id), tool, None, None)
-                    .await
+                    .await?;
+                let editor = handler.editor_services(&session).await;
+                Ok((session, editor))
             },
             move |result| TuiEvent::SshConnected { generation, result },
         );
@@ -4167,15 +4284,15 @@ impl TuiApp {
     fn finish_ssh_connect(
         &mut self,
         generation: u64,
-        result: TuiContextTaskResult<crate::command_handler::SshSession>,
+        result: TuiContextTaskResult<(crate::command_handler::SshSession, SshEditorServices)>,
     ) {
         if generation != self.ssh.generation {
             return;
         }
         let (context_id, result, logs) = result.into_parts();
         match result {
-            Ok(session) => {
-                self.ssh.connected(context_id, session);
+            Ok((session, editor)) => {
+                self.ssh.connected(context_id, session, editor);
                 if matches!(self.ops.current_route(), OpsRoute::Ssh(_)) {
                     self.mode.replace(InteractionMode::SshInput);
                 }
@@ -4188,11 +4305,10 @@ impl TuiApp {
         if self.ssh.status != SshStatus::Ready {
             return;
         }
-        let script = self.ssh.input.trim().to_string();
-        if script.is_empty() {
+        if self.ssh.input.trim().is_empty() {
             return;
         }
-        self.ssh.input.clear();
+        let script = std::mem::take(&mut self.ssh.input);
         self.ssh.cursor = 0;
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let Some(mut session) = self.ssh.begin_command(script.clone(), cancel_tx) else {
@@ -4240,6 +4356,26 @@ impl TuiApp {
         }
     }
 
+    fn request_ssh_completion(&mut self, event_tx: Option<&TuiEventSender>) {
+        let Some((generation, line, cursor, editor)) = self.ssh.begin_completion() else {
+            return;
+        };
+        let Some(event_tx) = event_tx else {
+            self.ssh.clear_completion();
+            return;
+        };
+        let sender = event_tx.control();
+        tokio::task::spawn_blocking(move || {
+            let candidates = editor.complete(&line, cursor);
+            let _ = sender.blocking_send(TuiEvent::SshCompletionFinished {
+                generation,
+                line,
+                cursor,
+                candidates,
+            });
+        });
+    }
+
     fn handle_ssh_input_key(&mut self, key: KeyEvent, event_tx: Option<&TuiEventSender>) {
         if key.code == KeyCode::Char('c')
             && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -4248,30 +4384,112 @@ impl TuiApp {
             self.ssh.cancel_command();
             return;
         }
-        if self.handle_modified_shortcut(key, event_tx) {
+        if key.code == KeyCode::Char('x') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.open_leader();
+            return;
+        }
+        if key.code == KeyCode::Char('p') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.open_palette(self.palette.scope);
+            return;
+        }
+        if key.code == KeyCode::Char('h') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.open_help();
+            return;
+        }
+        if key.code == KeyCode::Char('q') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.request_quit();
             return;
         }
         match key.code {
             KeyCode::Esc => self.mode.replace(InteractionMode::Normal),
-            KeyCode::Enter => self.submit_ssh_command(event_tx),
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.submit_ssh_command(event_tx)
+            }
+            KeyCode::Enter if self.ssh.apply_completion() => {}
+            KeyCode::Enter if self.ssh.input_is_complete() => self.submit_ssh_command(event_tx),
+            KeyCode::Enter => {
+                self.ssh.clear_completion();
+                self.ssh.input.insert(self.ssh.cursor, '\n');
+                self.ssh.cursor += 1;
+                self.ssh.history_cursor = None;
+            }
+            KeyCode::Tab if self.ssh.completion.pending => {}
+            KeyCode::Tab if self.ssh.completion.candidates.is_empty() => {
+                self.request_ssh_completion(event_tx)
+            }
+            KeyCode::Tab => {
+                self.ssh.apply_completion();
+            }
+            KeyCode::BackTab if !self.ssh.completion.candidates.is_empty() => {
+                self.ssh.select_completion(false)
+            }
+            KeyCode::Left if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.ssh.clear_completion();
+                self.ssh.cursor = previous_word_boundary(&self.ssh.input, self.ssh.cursor)
+            }
+            KeyCode::Right if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.ssh.clear_completion();
+                self.ssh.cursor = next_word_boundary(&self.ssh.input, self.ssh.cursor)
+            }
             KeyCode::Left => {
+                self.ssh.clear_completion();
                 self.ssh.cursor = previous_char_boundary(&self.ssh.input, self.ssh.cursor)
             }
             KeyCode::Right => {
+                self.ssh.clear_completion();
                 self.ssh.cursor = next_char_boundary(&self.ssh.input, self.ssh.cursor)
             }
-            KeyCode::Home => self.ssh.cursor = 0,
-            KeyCode::End => self.ssh.cursor = self.ssh.input.len(),
+            KeyCode::Home | KeyCode::Char('a')
+                if key.code == KeyCode::Home || key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.ssh.clear_completion();
+                self.ssh.cursor = current_line_start(&self.ssh.input, self.ssh.cursor);
+            }
+            KeyCode::End | KeyCode::Char('e')
+                if key.code == KeyCode::End || key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.ssh.clear_completion();
+                self.ssh.cursor = current_line_end(&self.ssh.input, self.ssh.cursor);
+            }
             KeyCode::Backspace => {
+                self.ssh.clear_completion();
                 let previous = previous_char_boundary(&self.ssh.input, self.ssh.cursor);
                 self.ssh.input.drain(previous..self.ssh.cursor);
                 self.ssh.cursor = previous;
             }
             KeyCode::Delete => {
+                self.ssh.clear_completion();
                 let next = next_char_boundary(&self.ssh.input, self.ssh.cursor);
                 self.ssh.input.drain(self.ssh.cursor..next);
             }
+            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.ssh.clear_completion();
+                let previous = previous_word_boundary(&self.ssh.input, self.ssh.cursor);
+                self.ssh.input.drain(previous..self.ssh.cursor);
+                self.ssh.cursor = previous;
+                self.ssh.history_cursor = None;
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.ssh.clear_completion();
+                let start = current_line_start(&self.ssh.input, self.ssh.cursor);
+                self.ssh.input.drain(start..self.ssh.cursor);
+                self.ssh.cursor = start;
+                self.ssh.history_cursor = None;
+            }
+            KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.ssh.clear_completion();
+                let end = current_line_end(&self.ssh.input, self.ssh.cursor);
+                self.ssh.input.drain(self.ssh.cursor..end);
+                self.ssh.history_cursor = None;
+            }
+            KeyCode::Up if !self.ssh.completion.candidates.is_empty() => {
+                self.ssh.select_completion(false)
+            }
+            KeyCode::Down if !self.ssh.completion.candidates.is_empty() => {
+                self.ssh.select_completion(true)
+            }
             KeyCode::Up => {
+                self.ssh.clear_completion();
                 let next = self.ssh.history_cursor.map_or_else(
                     || self.ssh.history.len().checked_sub(1),
                     |cursor| cursor.checked_sub(1),
@@ -4283,6 +4501,7 @@ impl TuiApp {
                 }
             }
             KeyCode::Down => {
+                self.ssh.clear_completion();
                 if let Some(cursor) = self.ssh.history_cursor {
                     if cursor + 1 < self.ssh.history.len() {
                         self.ssh.history_cursor = Some(cursor + 1);
@@ -4299,6 +4518,7 @@ impl TuiApp {
             KeyCode::Char(character)
                 if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
             {
+                self.ssh.clear_completion();
                 self.ssh.input.insert(self.ssh.cursor, character);
                 self.ssh.cursor += character.len_utf8();
                 self.ssh.history_cursor = None;
@@ -8560,6 +8780,56 @@ fn next_char_boundary(value: &str, cursor: usize) -> usize {
         .unwrap_or(cursor)
 }
 
+fn previous_word_boundary(value: &str, cursor: usize) -> usize {
+    let mut index = cursor.min(value.len());
+    while index > 0 {
+        let previous = previous_char_boundary(value, index);
+        if !value[previous..index].chars().all(char::is_whitespace) {
+            break;
+        }
+        index = previous;
+    }
+    while index > 0 {
+        let previous = previous_char_boundary(value, index);
+        if value[previous..index].chars().all(char::is_whitespace) {
+            break;
+        }
+        index = previous;
+    }
+    index
+}
+
+fn next_word_boundary(value: &str, cursor: usize) -> usize {
+    let mut index = cursor.min(value.len());
+    while index < value.len() {
+        let next = next_char_boundary(value, index);
+        if value[index..next].chars().all(char::is_whitespace) {
+            break;
+        }
+        index = next;
+    }
+    while index < value.len() {
+        let next = next_char_boundary(value, index);
+        if !value[index..next].chars().all(char::is_whitespace) {
+            break;
+        }
+        index = next;
+    }
+    index
+}
+
+fn current_line_start(value: &str, cursor: usize) -> usize {
+    value[..cursor.min(value.len())]
+        .rfind('\n')
+        .map_or(0, |line_break| line_break + 1)
+}
+
+fn current_line_end(value: &str, cursor: usize) -> usize {
+    value[cursor.min(value.len())..]
+        .find('\n')
+        .map_or(value.len(), |line_break| cursor + line_break)
+}
+
 impl CommandFormValues {
     fn command_options(&self) -> CommandOptions {
         CommandOptions {
@@ -11095,32 +11365,33 @@ fn render_ops_tabs(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum RelatedTarget {
+    Destination(OpsDestination),
+    AgentSsh,
+}
+
 fn render_ops_related_links(
     frame: &mut Frame<'_>,
     area: Rect,
     app: &TuiApp,
-    links: &[(OpsDestination, &str, bool)],
-    reserved_left: u16,
-    reserved_right: u16,
+    links: &[(RelatedTarget, &str, bool)],
 ) {
     let actions = links
         .iter()
-        .map(|(_, label, available)| PaneHeaderAction {
+        .map(|(_, label, available)| RelatedAction {
             label,
             available: *available,
         })
         .collect::<Vec<_>>();
-    let regions = PaneHeaderActions { actions: &actions }.render(
-        frame,
-        area,
-        reserved_left,
-        reserved_right,
-        &theme(),
-    );
-    for ((destination, _, _), region) in links.iter().zip(regions) {
+    let regions = RelatedActions { actions: &actions }.render(frame, area, &theme());
+    for ((target, _, _), region) in links.iter().zip(regions) {
         if let Some(region) = region {
-            app.geometry
-                .add_region(RegionKind::OpsLink(*destination), region);
+            let kind = match target {
+                RelatedTarget::Destination(destination) => RegionKind::OpsLink(*destination),
+                RelatedTarget::AgentSsh => RegionKind::AgentSsh,
+            };
+            app.geometry.add_region(kind, region);
         }
     }
 }
@@ -11543,25 +11814,34 @@ fn render_ops_stream(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     chrome.render_header(frame, area, &title, PaneFocus::Active, &theme());
     let target_available = target.is_some();
     let related_links = [
-        (OpsDestination::Agents, "Agent", target_available),
-        (OpsDestination::Oplog, "Oplog", target_available),
-        (OpsDestination::Metrics, "Metrics", target_available),
+        (
+            RelatedTarget::Destination(OpsDestination::Agents),
+            "Agent",
+            target_available,
+        ),
+        (
+            RelatedTarget::Destination(OpsDestination::Oplog),
+            "Oplog",
+            target_available,
+        ),
+        (
+            RelatedTarget::Destination(OpsDestination::Metrics),
+            "Metrics",
+            target_available,
+        ),
     ];
-    render_ops_related_links(
-        frame,
-        area,
-        app,
-        &related_links,
-        (UnicodeWidthStr::width(title.as_str()) as u16).saturating_add(6),
-        0,
-    );
     let outer_body = chrome.body_area(area);
-    let [status_row, body] = Layout::default()
+    let [status_row, related_row, body] = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(status_height), Constraint::Min(0)])
+        .constraints([
+            Constraint::Length(status_height),
+            Constraint::Length(1),
+            Constraint::Min(0),
+        ])
         .areas(outer_body);
     let status = chrome.content_area(status_row);
     frame.render_widget(Paragraph::new(status_lines).style(surface_style()), status);
+    render_ops_related_links(frame, related_row, app, &related_links);
 
     let pane_layout = PaneLayout::horizontal(body, &[1]);
     let content_length = app.stream.events.len().max(1);
@@ -11754,9 +12034,10 @@ fn render_ops_activity(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let chrome = PaneChrome { area };
     chrome.render_header(frame, area, "Oplog", PaneFocus::Active, &theme());
     let outer_body = chrome.body_area(area);
-    let [controls_row, query_row, map_row, body] = Layout::default()
+    let [related_row, controls_row, query_row, map_row, body] = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
+            Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(1),
@@ -11829,26 +12110,23 @@ fn render_ops_activity(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let oplog_scope = app.ops_handoff_scope();
     let selected_agent = app.related_exact_agent().is_some();
     let related_links = [
-        (OpsDestination::Agents, "Agent", selected_agent),
         (
-            OpsDestination::Metrics,
+            RelatedTarget::Destination(OpsDestination::Agents),
+            "Agent",
+            selected_agent,
+        ),
+        (
+            RelatedTarget::Destination(OpsDestination::Metrics),
             "Metrics",
             !oplog_scope.is_empty() && oplog_scope.len() <= activity::HARD_AGENT_LIMIT,
         ),
         (
-            OpsDestination::Stream,
+            RelatedTarget::Destination(OpsDestination::Stream),
             "Stream",
             app.related_stream_available(),
         ),
     ];
-    render_ops_related_links(
-        frame,
-        area,
-        app,
-        &related_links,
-        12,
-        u16::from(load_label.is_some()).saturating_mul(18),
-    );
+    render_ops_related_links(frame, related_row, app, &related_links);
     let scan_progress = app
         .activity
         .progress
@@ -12668,31 +12946,32 @@ fn render_ops_metrics(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     }
     let exact_agent = app.related_exact_agent().is_some();
     let related_links = [
-        (OpsDestination::Agents, "Agent", exact_agent),
         (
-            OpsDestination::Oplog,
+            RelatedTarget::Destination(OpsDestination::Agents),
+            "Agent",
+            exact_agent,
+        ),
+        (
+            RelatedTarget::Destination(OpsDestination::Oplog),
             "Oplog",
             app.metric_sample_oplog_target().is_ok(),
         ),
         (
-            OpsDestination::Stream,
+            RelatedTarget::Destination(OpsDestination::Stream),
             "Stream",
             app.related_stream_available(),
         ),
     ];
-    render_ops_related_links(
-        frame,
-        area,
-        app,
-        &related_links,
-        14,
-        u16::from(app.metrics.loading).saturating_mul(16),
-    );
     let outer_body = chrome.body_area(area);
-    let [controls_row, body] = Layout::default()
+    let [related_row, controls_row, body] = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(1)])
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+        ])
         .areas(outer_body);
+    render_ops_related_links(frame, related_row, app, &related_links);
     let controls = chrome.content_area(controls_row);
     let mode_choices = [
         ControlChoice {
@@ -14103,7 +14382,10 @@ fn render_ops_agent_overview(
         .agents
         .iter()
         .find(|agent| agent.identity() == *identity);
-    let title = format!("Agents / {}", identity.agent_id);
+    let title = format!(
+        "Agents / {}",
+        fit_middle(&identity.agent_id, area.width.saturating_sub(16) as usize)
+    );
     let lines = build_ops_agent_details_lines(
         agent,
         app.agents.included.len(),
@@ -14111,50 +14393,33 @@ fn render_ops_agent_overview(
         app.agents.metadata_error.as_deref(),
         area.width,
     );
-    render_ops_document(frame, area, app, &title, lines);
     let links = [
-        PaneHeaderAction {
-            label: "Oplog",
-            available: true,
-        },
-        PaneHeaderAction {
-            label: "Metrics",
-            available: true,
-        },
-        PaneHeaderAction {
-            label: "Stream",
-            available: app.related_stream_available(),
-        },
-        PaneHeaderAction {
-            label: "SSH",
-            available: true,
-        },
+        (
+            RelatedTarget::Destination(OpsDestination::Oplog),
+            "Oplog",
+            true,
+        ),
+        (
+            RelatedTarget::Destination(OpsDestination::Metrics),
+            "Metrics",
+            true,
+        ),
+        (
+            RelatedTarget::Destination(OpsDestination::Stream),
+            "Stream",
+            app.related_stream_available(),
+        ),
+        (RelatedTarget::AgentSsh, "SSH", true),
     ];
-    let regions = PaneHeaderActions { actions: &links }.render(
-        frame,
-        area,
-        (UnicodeWidthStr::width(title.as_str()) as u16).saturating_add(6),
-        0,
-        &theme(),
-    );
-    for (kind, region) in [
-        RegionKind::OpsLink(OpsDestination::Oplog),
-        RegionKind::OpsLink(OpsDestination::Metrics),
-        RegionKind::OpsLink(OpsDestination::Stream),
-        RegionKind::AgentSsh,
-    ]
-    .into_iter()
-    .zip(regions)
-    {
-        if let Some(region) = region {
-            app.geometry.add_region(kind, region);
-        }
-    }
+    render_ops_document(frame, area, app, &title, lines, &links);
 }
 
 fn render_ops_ssh(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, identity: &AgentIdentity) {
     let chrome = PaneChrome { area };
-    let title = format!("Agents / SSH / {}", identity.agent_id);
+    let title = format!(
+        "Agents / {} / SSH",
+        fit_middle(&identity.agent_id, area.width.saturating_sub(22) as usize)
+    );
     chrome.render_header(frame, area, &title, PaneFocus::Active, &theme());
     PaneHeaderStatus {
         label: app.ssh.status.label(),
@@ -14168,12 +14433,13 @@ fn render_ops_ssh(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, identity: &Ag
     .render(frame, area, &theme());
 
     let outer_body = chrome.body_area(area);
+    let input_height = app.ssh.input.split('\n').count().clamp(1, 4) as u16;
     let [context_row, output_body, input_row] = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),
             Constraint::Min(1),
-            Constraint::Length(1),
+            Constraint::Length(input_height),
         ])
         .areas(outer_body);
     let context = chrome.content_area(context_row);
@@ -14268,21 +14534,53 @@ fn render_ops_ssh(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, identity: &Ag
     let input = chrome.content_area(input_row);
     app.geometry
         .add_region(RegionKind::AgentSshInput, input_row);
-    let editor = TextEditState {
-        draft: app.ssh.input.clone(),
-        cursor: app.ssh.cursor,
-    };
-    let value_width = input.width.saturating_sub(4) as usize;
-    let (visible, cursor_column) = editor.viewport(value_width);
     let active = app.mode == InteractionMode::SshInput && app.ssh.status == SshStatus::Ready;
-    let marker = if app.ssh.status == SshStatus::Running {
-        "◌ "
-    } else {
-        "❯ "
-    };
+    render_ssh_editor(frame, input, app, active);
+    render_ssh_completions(frame, output, app);
+    chrome.render_body_boundary(frame, outer_body, &theme());
+}
+
+fn render_ssh_editor(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, active: bool) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    frame.render_widget(Clear, area);
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
+        Block::default().style(surface_style().bg(theme().input_background)),
+        area,
+    );
+    let [markers, text] = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Length(2), Constraint::Min(0)])
+        .areas(area);
+    let input = if app.ssh.input.is_empty() && !active {
+        "enter to type"
+    } else {
+        app.ssh.input.as_str()
+    };
+    let cursor = app.ssh.cursor.min(app.ssh.input.len());
+    let cursor_line = app.ssh.input[..cursor]
+        .bytes()
+        .filter(|byte| *byte == b'\n')
+        .count();
+    let visible_start = cursor_line.saturating_sub(area.height.saturating_sub(1) as usize);
+    let line_start = current_line_start(&app.ssh.input, cursor);
+    let cursor_column = UnicodeWidthStr::width(&app.ssh.input[line_start..cursor]);
+    let horizontal = cursor_column.saturating_sub(text.width.saturating_sub(1) as usize);
+    let marker_lines = input
+        .split('\n')
+        .enumerate()
+        .map(|(index, _)| {
+            let marker = if index == 0 {
+                if app.ssh.status == SshStatus::Running {
+                    "◌ "
+                } else {
+                    "❯ "
+                }
+            } else {
+                "· "
+            };
+            Line::from(Span::styled(
                 marker,
                 Style::default()
                     .fg(if active {
@@ -14291,36 +14589,141 @@ fn render_ops_ssh(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, identity: &Ag
                         theme().text_muted
                     })
                     .bg(theme().input_background),
-            ),
-            Span::styled(
-                if visible.is_empty() && !active {
-                    "enter to type".to_string()
-                } else {
-                    visible
-                },
-                Style::default()
-                    .fg(if active {
-                        theme().input_text
-                    } else {
-                        theme().text_faint
-                    })
-                    .bg(theme().input_background),
-            ),
-        ]))
-        .style(surface_style().bg(theme().input_background)),
-        input,
+            ))
+        })
+        .collect::<Vec<_>>();
+    let input_lines = input
+        .split('\n')
+        .map(|line| ssh_input_line(line, app.ssh.editor.as_ref(), active))
+        .collect::<Vec<_>>();
+    frame.render_widget(
+        Paragraph::new(marker_lines)
+            .style(surface_style().bg(theme().input_background))
+            .scroll((visible_start as u16, 0)),
+        markers,
     );
-    if active && input.width > 2 && input.height > 0 {
+    frame.render_widget(
+        Paragraph::new(input_lines)
+            .style(surface_style().bg(theme().input_background))
+            .scroll((visible_start as u16, horizontal as u16)),
+        text,
+    );
+    if active && text.width > 0 {
         frame.set_cursor_position(Position::new(
-            input
-                .x
-                .saturating_add(2)
-                .saturating_add(cursor_column as u16)
-                .min(input.right().saturating_sub(1)),
-            input.y,
+            text.x
+                .saturating_add(cursor_column.saturating_sub(horizontal) as u16)
+                .min(text.right().saturating_sub(1)),
+            text.y
+                .saturating_add(cursor_line.saturating_sub(visible_start) as u16)
+                .min(text.bottom().saturating_sub(1)),
         ));
     }
-    chrome.render_body_boundary(frame, outer_body, &theme());
+}
+
+fn ssh_input_line(line: &str, editor: Option<&SshEditorServices>, active: bool) -> Line<'static> {
+    let base_color = if active {
+        theme().input_text
+    } else {
+        theme().text_faint
+    };
+    let base = Style::default().fg(base_color).bg(theme().input_background);
+    let Some(editor) = editor else {
+        return Line::from(Span::styled(line.to_string(), base));
+    };
+    Line::from(
+        editor
+            .paints(line)
+            .into_iter()
+            .map(|(paint, range)| {
+                let color = match paint {
+                    SshPaint::Plain => base_color,
+                    SshPaint::Command => theme().success,
+                    SshPaint::UnknownCommand => theme().error,
+                    SshPaint::Reserved => theme().accent_hover,
+                    SshPaint::Quoted => theme().info,
+                    SshPaint::Expansion => theme().accent,
+                    SshPaint::Operator | SshPaint::Redirect => theme().marker,
+                    SshPaint::Comment => theme().text_muted,
+                    SshPaint::Heredoc => theme().text_secondary,
+                };
+                Span::styled(line[range].to_string(), base.fg(color))
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn render_ssh_completions(frame: &mut Frame<'_>, output: Rect, app: &TuiApp) {
+    let completion = &app.ssh.completion;
+    if !completion.pending && completion.candidates.is_empty()
+        || output.width < 12
+        || output.height < 3
+    {
+        return;
+    }
+    let visible = completion.candidates.len().clamp(1, 5);
+    let height = (visible as u16 + 2).min(output.height);
+    let width = output.width.min(64);
+    let area = Rect::new(
+        output.x,
+        output.bottom().saturating_sub(height),
+        width,
+        height,
+    );
+    frame.render_widget(Clear, area);
+    let lines = if completion.pending {
+        vec![Notice::animated_loading(
+            "Fetching Agent completions",
+            spinner_symbol(0),
+            &theme(),
+        )]
+    } else {
+        let start = completion
+            .selected
+            .saturating_sub(visible.saturating_sub(1));
+        completion
+            .candidates
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(visible)
+            .map(|(index, candidate)| {
+                let selected = index == completion.selected;
+                Line::from(vec![
+                    Span::styled(
+                        if selected { "▌ " } else { "  " },
+                        Style::default().fg(if selected {
+                            theme().accent_hover
+                        } else {
+                            theme().text_faint
+                        }),
+                    ),
+                    Span::styled(
+                        fit(&candidate.value, width.saturating_sub(16) as usize),
+                        Style::default().fg(theme().text),
+                    ),
+                    Span::styled(
+                        format!("  {}", completion_kind_label(candidate.kind)),
+                        Style::default().fg(theme().text_muted),
+                    ),
+                ])
+            })
+            .collect()
+    };
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Completions ")
+                    .style(Style::default().bg(theme().overlay_background)),
+            )
+            .style(Style::default().bg(theme().overlay_background)),
+        area,
+    );
+}
+
+fn completion_kind_label(kind: SshCompletionKind) -> &'static str {
+    kind.label()
 }
 
 fn render_ops_deployments(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
@@ -14546,9 +14949,6 @@ fn render_deployment_revision_kinds(
         &theme(),
     );
     let body = chrome.body_area(area);
-    let content = chrome.content_area(body);
-    app.geometry
-        .add_region(RegionKind::DeploymentKinds, content);
     let lines = deployments::DeploymentEntityKind::ALL
         .iter()
         .enumerate()
@@ -14561,11 +14961,22 @@ fn render_deployment_revision_kinds(
             metric_selection_line(
                 format!("{}  {count}", kind.label()),
                 index == app.deployments.selected_kind,
-                content.width,
+                body.width.saturating_sub(2),
             )
         })
         .collect::<Vec<_>>();
-    frame.render_widget(Paragraph::new(lines).style(surface_style()), content);
+    render_ops_selection_list(
+        frame,
+        body,
+        chrome,
+        app,
+        &lines,
+        app.deployments.selected_kind,
+        &app.deployments.kind_first_visible,
+        &app.deployments.kind_viewport_height,
+        RegionKind::DeploymentKinds,
+        ScrollbarTarget::DeploymentKinds,
+    );
     chrome.render_body_boundary(frame, body, &theme());
 }
 
@@ -14589,9 +15000,6 @@ fn render_deployment_revision_entries(
         &theme(),
     );
     let body = chrome.body_area(area);
-    let content = chrome.content_area(body);
-    app.geometry
-        .add_region(RegionKind::DeploymentEntries, content);
     let entities = details
         .entities
         .iter()
@@ -14613,12 +15021,23 @@ fn render_deployment_revision_entries(
                 metric_selection_line(
                     entity.name.clone(),
                     index == app.deployments.selected_entity,
-                    content.width,
+                    body.width.saturating_sub(2),
                 )
             })
             .collect()
     };
-    frame.render_widget(Paragraph::new(lines).style(surface_style()), content);
+    render_ops_selection_list(
+        frame,
+        body,
+        chrome,
+        app,
+        &lines,
+        app.deployments.selected_entity,
+        &app.deployments.entity_first_visible,
+        &app.deployments.entity_viewport_height,
+        RegionKind::DeploymentEntries,
+        ScrollbarTarget::DeploymentEntries,
+    );
     chrome.render_body_boundary(frame, body, &theme());
 }
 
@@ -14699,7 +15118,7 @@ fn render_deployment_revision_details(
     .render(frame, region, &theme());
     if let Some(slot) = region.scrollbar {
         app.geometry.add_region(
-            RegionKind::Scrollbar(ScrollbarTarget::OpsDocument),
+            RegionKind::Scrollbar(ScrollbarTarget::DeploymentDetails),
             slot.area,
         );
     }
@@ -14998,18 +15417,16 @@ fn render_ops_document(
     app: &TuiApp,
     title: &str,
     lines: Vec<Line<'static>>,
+    links: &[(RelatedTarget, &str, bool)],
 ) {
-    let [header, body] = Layout::default()
+    let chrome = PaneChrome { area };
+    chrome.render_header(frame, area, title, PaneFocus::Active, &theme());
+    let outer_body = chrome.body_area(area);
+    let [related, body] = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(1), Constraint::Min(1)])
-        .areas(area);
-    PaneHeader {
-        title,
-        focus: PaneFocus::Active,
-        left_connector: Some("├"),
-        ending: PaneEnding::Top,
-    }
-    .render(frame, header, &theme());
+        .areas(outer_body);
+    render_ops_related_links(frame, related, app, links);
     let pane_layout = PaneLayout::horizontal(body, &[1]);
     let Some(region) = pane_layout.regions(&[lines.len()]).into_iter().next() else {
         return;
@@ -15029,7 +15446,7 @@ fn render_ops_document(
             slot.area,
         );
     }
-    pane_layout.render_body_boundaries(frame, &[region], &theme());
+    chrome.render_body_boundary(frame, outer_body, &theme());
 }
 
 fn render_ops_agents_overview(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
@@ -15037,14 +15454,18 @@ fn render_ops_agents_overview(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let list_pane = app.geometry.region(RegionKind::OpsList).unwrap_or(area);
     let details_pane = app.geometry.region(RegionKind::OpsDetails);
     let divider = app.geometry.region(RegionKind::OpsDetailsSplit);
-    let [list_header, list_body] = Layout::default()
+    let [list_header, list_related, list_body] = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(1)])
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+        ])
         .areas(list_pane);
     chrome.render_header(
         frame,
         list_pane,
-        "Agents · Overview",
+        "Agents / Overview",
         if app.agents.focus == AgentOverviewFocus::List || details_pane.is_none() {
             PaneFocus::Active
         } else {
@@ -15055,10 +15476,14 @@ fn render_ops_agents_overview(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let details_parts = details_pane.map(|pane| {
         Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Min(1)])
-            .areas::<2>(pane)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(1),
+            ])
+            .areas::<3>(pane)
     });
-    if let Some([details_header, _]) = details_parts {
+    if let Some([details_header, _, _]) = details_parts {
         let details_pane = details_pane.expect("details parts require a details pane");
         chrome.render_header(
             frame,
@@ -15107,18 +15532,26 @@ fn render_ops_agents_overview(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let scope = app.agent_handoff_scope();
     let scope_available = !scope.is_empty() && scope.len() <= activity::HARD_AGENT_LIMIT;
     let links = [
-        (OpsDestination::Oplog, "Oplog", scope_available),
-        (OpsDestination::Metrics, "Metrics", scope_available),
         (
-            OpsDestination::Stream,
+            RelatedTarget::Destination(OpsDestination::Oplog),
+            "Oplog",
+            scope_available,
+        ),
+        (
+            RelatedTarget::Destination(OpsDestination::Metrics),
+            "Metrics",
+            scope_available,
+        ),
+        (
+            RelatedTarget::Destination(OpsDestination::Stream),
             "Stream",
             app.related_stream_available(),
         ),
     ];
-    if let Some([details_header, _]) = details_parts {
-        render_ops_related_links(frame, details_header, app, &links, 12, 0);
+    if let Some([_, details_related, _]) = details_parts {
+        render_ops_related_links(frame, details_related, app, &links);
     } else {
-        render_ops_related_links(frame, list_header, app, &links, 22, 18);
+        render_ops_related_links(frame, list_related, app, &links);
     }
 
     let filtered = app.filtered_agents();
@@ -15201,7 +15634,7 @@ fn render_ops_agents_overview(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let table_height = table_content_height
         .saturating_add(stale_result_notice)
         .saturating_add(query_height);
-    let details_body = details_parts.map(|[_, body]| body);
+    let details_body = details_parts.map(|[_, _, body]| body);
     let details_width = details_body.map_or(0, |body| chrome.content_area(body).width);
     let selected_agent = app.agents.selected_agent(&filtered);
     let mut details_lines = build_ops_agent_details_lines(
@@ -15783,8 +16216,12 @@ fn render_shell_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         ];
         let deployment_revision = [
             KeyHint {
-                key: "↑/↓ / pgup/pgdn",
-                label: "Scroll",
+                key: "tab / shift+tab",
+                label: "Focus pane",
+            },
+            KeyHint {
+                key: "↑/↓",
+                label: "Select / scroll",
             },
             KeyHint {
                 key: "enter",
@@ -15797,6 +16234,28 @@ fn render_shell_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             KeyHint {
                 key: "ctrl+r",
                 label: "Refresh",
+            },
+        ];
+        let ssh = [
+            KeyHint {
+                key: "enter",
+                label: "Run / continue",
+            },
+            KeyHint {
+                key: "ctrl+enter",
+                label: "Run now",
+            },
+            KeyHint {
+                key: "tab",
+                label: "Complete (durable helper)",
+            },
+            KeyHint {
+                key: "alt+←/→",
+                label: "Move by word",
+            },
+            KeyHint {
+                key: "ctrl+x",
+                label: "TUI menu",
             },
         ];
         let deployment_compare = [
@@ -15892,6 +16351,8 @@ fn render_shell_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             } else {
                 dev.as_slice()
             }
+        } else if matches!(app.ops.current_route(), OpsRoute::Ssh(_)) {
+            ssh.as_slice()
         } else if app.ops.active() == OpsDestination::Deployments {
             match app.ops.current_route() {
                 OpsRoute::DeploymentRevision(_) => deployment_revision.as_slice(),
@@ -16391,6 +16852,46 @@ fn help_lines(app: &TuiApp, width: usize) -> Vec<Line<'static>> {
             width,
             "esc",
             "Return from scrollback to the prior input owner",
+        );
+    } else if matches!(app.ops.current_route(), OpsRoute::Ssh(_)) {
+        push_section_break(&mut lines, width, "Agent SSH");
+        push_raw_help(
+            &mut lines,
+            width,
+            "enter",
+            "Run complete input or continue a multiline command",
+        );
+        push_raw_help(&mut lines, width, "ctrl+enter", "Run the current input now");
+        push_raw_help(
+            &mut lines,
+            width,
+            "tab",
+            "Fetch and apply completion choices",
+        );
+        push_raw_help(
+            &mut lines,
+            width,
+            "up / down",
+            "Select completion or command history",
+        );
+        push_raw_help(&mut lines, width, "alt+left / alt+right", "Move by word");
+        push_raw_help(&mut lines, width, "ctrl+w", "Delete the previous word");
+        push_raw_help(&mut lines, width, "ctrl+a / ctrl+e", "Start / end of line");
+        push_raw_help(
+            &mut lines,
+            width,
+            "ctrl+u / ctrl+k",
+            "Delete to start / end of line",
+        );
+        push_raw_help(&mut lines, width, "ctrl+c", "Cancel the running command");
+        push_raw_help(&mut lines, width, "ctrl+x", "Return control to the TUI");
+        lines.push(Line::default());
+        lines.push(
+            Notice {
+                kind: NoticeKind::Warning,
+                message: "Tab completion runs bounded helper commands on the Agent; those calls are durable and appear in its oplog",
+            }
+            .line(&theme()),
         );
     } else if app.ops.active() == OpsDestination::Overview {
         push_section_break(&mut lines, width, "Overview");
@@ -19665,7 +20166,7 @@ mod tests {
                 .is_some_and(|line| line.contains("app sample-app · env local · server local")),
             "{frame}"
         );
-        assert!(frame.contains("Agents · Overview"), "{frame}");
+        assert!(frame.contains("Agents / Overview"), "{frame}");
         assert!(!frame.contains(" Build "), "{frame}");
         assert!(!frame.contains(" Deploy "), "{frame}");
     }
@@ -22345,7 +22846,7 @@ mod tests {
         let frame = render_app_text_at(&app, 120, 30);
 
         assert!(frame.contains("[ Ops ]"), "{frame}");
-        assert!(frame.contains("Agents · Overview"), "{frame}");
+        assert!(frame.contains("Agents / Overview"), "{frame}");
         assert!(
             frame.contains("app sample-app · env local · server local"),
             "{frame}"
@@ -25998,7 +26499,10 @@ mod tests {
         let (frame, cursor) = render_app_text_and_cursor(&app);
 
         assert_eq!(app.ssh.input, "echo hello");
-        assert!(frame.contains("Agents / SSH"), "{frame}");
+        assert!(
+            frame.contains("Agents / Agent(\"a-long-identifier\") / SSH"),
+            "{frame}"
+        );
         assert!(frame.contains("echo hello"), "{frame}");
         assert_ne!((cursor.x, cursor.y), (0, 0));
 
@@ -26073,6 +26577,7 @@ mod tests {
             repl: ReplState::default(),
             pending_repl_restart: None,
             agents: AgentsState::default(),
+            agent_actions: None,
             ops_environment: OpsEnvironmentState::default(),
             overview: OverviewState::default(),
             deployments: DeploymentsState::default(),

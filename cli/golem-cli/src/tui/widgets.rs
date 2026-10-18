@@ -1164,20 +1164,6 @@ pub(super) enum PaneFocus {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(dead_code)]
-pub(super) enum PaneEnding {
-    Top,
-    Stacked,
-}
-
-pub(super) struct PaneHeader<'a> {
-    pub title: &'a str,
-    pub focus: PaneFocus,
-    pub left_connector: Option<&'a str>,
-    pub ending: PaneEnding,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct PaneChrome {
     pub area: Rect,
 }
@@ -1562,43 +1548,6 @@ impl PaneRegion {
 #[allow(dead_code)]
 fn rect_contains(area: Rect, x: u16, y: u16) -> bool {
     x >= area.x && x < area.right() && y >= area.y && y < area.bottom()
-}
-
-impl PaneHeader<'_> {
-    pub fn render(self, frame: &mut Frame<'_>, area: Rect, visual: &TuiVisualStyle) {
-        if area.width == 0 || area.height == 0 {
-            return;
-        }
-        let surface = Style::default().fg(visual.text).bg(visual.surface);
-        let rule = surface.fg(visual.border_subtle);
-        let title_style = match self.focus {
-            PaneFocus::Active => surface.fg(visual.accent_hover).add_modifier(Modifier::BOLD),
-            PaneFocus::Idle => surface.fg(visual.text_muted),
-        };
-        let label = match self.focus {
-            PaneFocus::Active => format!("[ {} ]", self.title),
-            PaneFocus::Idle => format!("( {} )", self.title),
-        };
-        let prefix = self
-            .left_connector
-            .map_or_else(|| "─".to_string(), |connector| format!("{connector}─"));
-        let ending = match self.ending {
-            PaneEnding::Top => "┐",
-            PaneEnding::Stacked => "┤",
-        };
-        let used = prefix.chars().count() + label.chars().count() + 1;
-        let fill = (area.width as usize).saturating_sub(used);
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(prefix, rule),
-                Span::styled(label, title_style),
-                Span::styled("─".repeat(fill), rule),
-                Span::styled(ending, rule),
-            ]))
-            .style(surface),
-            area,
-        );
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2246,44 +2195,33 @@ pub(super) struct PaneHeaderStatus<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct PaneHeaderAction<'a> {
+pub(super) struct RelatedAction<'a> {
     pub label: &'a str,
     pub available: bool,
 }
 
-pub(super) struct PaneHeaderActions<'a> {
-    pub actions: &'a [PaneHeaderAction<'a>],
+pub(super) struct RelatedActions<'a> {
+    pub actions: &'a [RelatedAction<'a>],
 }
 
-impl PaneHeaderActions<'_> {
+impl RelatedActions<'_> {
     pub fn render(
         self,
         frame: &mut Frame<'_>,
         area: Rect,
-        reserved_left: u16,
-        reserved_right: u16,
         visual: &TuiVisualStyle,
     ) -> Vec<Option<Rect>> {
         let mut regions = vec![None; self.actions.len()];
-        if area.height == 0
-            || area.width
-                <= reserved_left
-                    .saturating_add(reserved_right)
-                    .saturating_add(8)
-        {
+        if area.height == 0 || area.width < 10 {
             return regions;
         }
-        let available_width = area
-            .width
-            .saturating_sub(reserved_left)
-            .saturating_sub(reserved_right)
-            .saturating_sub(2) as usize;
-        let prefix = "open  ";
+        let available_width = area.width.saturating_sub(2) as usize;
+        let prefix = "Related  ";
         let mut used = UnicodeWidthStr::width(prefix);
         let mut visible = 0;
         for action in self.actions {
             let separator = usize::from(visible > 0) * 2;
-            let width = UnicodeWidthStr::width(action.label);
+            let width = UnicodeWidthStr::width(action.label).saturating_add(4);
             if used.saturating_add(separator).saturating_add(width) > available_width {
                 break;
             }
@@ -2294,11 +2232,7 @@ impl PaneHeaderActions<'_> {
             return regions;
         }
         let target = Rect {
-            x: area
-                .right()
-                .saturating_sub(reserved_right)
-                .saturating_sub(used as u16)
-                .saturating_sub(1),
+            x: area.x.saturating_add(1),
             width: used as u16,
             height: 1,
             ..area
@@ -2316,13 +2250,14 @@ impl PaneHeaderActions<'_> {
                 ));
                 column = column.saturating_add(2);
             }
-            let width = UnicodeWidthStr::width(action.label) as u16;
+            let label = format!("( {} )", action.label);
+            let width = UnicodeWidthStr::width(label.as_str()) as u16;
             let action_area = Rect::new(target.x.saturating_add(column), target.y, width, 1);
             if action.available {
                 regions[index] = Some(action_area);
             }
             spans.push(Span::styled(
-                action.label.to_string(),
+                label,
                 Style::default()
                     .fg(if action.available {
                         visual.accent_hover
@@ -2959,33 +2894,6 @@ mod tests {
     }
 
     #[test]
-    fn pane_focus_is_visible_without_color_and_owns_its_ending() {
-        let visual = TuiVisualStyle::production();
-        let buffer = render(40, 2, |frame| {
-            PaneHeader {
-                title: "Active",
-                focus: PaneFocus::Active,
-                left_connector: Some("├"),
-                ending: PaneEnding::Top,
-            }
-            .render(frame, Rect::new(0, 0, 40, 1), &visual);
-            PaneHeader {
-                title: "Idle",
-                focus: PaneFocus::Idle,
-                left_connector: Some("├"),
-                ending: PaneEnding::Stacked,
-            }
-            .render(frame, Rect::new(0, 1, 40, 1), &visual);
-        });
-        let text = text(&buffer);
-        assert!(text.contains("[ Active ]"));
-        assert!(text.contains("( Idle )"));
-        assert_eq!(buffer[(39, 0)].symbol(), "┐");
-        assert_eq!(buffer[(39, 1)].symbol(), "┤");
-        assert_eq!(buffer[(0, 0)].fg, buffer[(39, 0)].fg);
-    }
-
-    #[test]
     fn pane_layout_owns_one_or_more_pane_geometry_and_body_boundaries() {
         let visual = TuiVisualStyle::production();
         let single = PaneLayout::horizontal(Rect::new(0, 0, 80, 1), &[1]);
@@ -3436,31 +3344,30 @@ mod tests {
     }
 
     #[test]
-    fn pane_header_actions_expose_only_visible_available_hit_regions() {
+    fn related_actions_expose_only_visible_available_hit_regions() {
         let visual = TuiVisualStyle::production();
         let actions = [
-            PaneHeaderAction {
+            RelatedAction {
                 label: "Agent",
                 available: true,
             },
-            PaneHeaderAction {
+            RelatedAction {
                 label: "Oplog",
                 available: false,
             },
-            PaneHeaderAction {
+            RelatedAction {
                 label: "Metrics",
                 available: true,
             },
         ];
         let mut regions = Vec::new();
         let buffer = render(48, 1, |frame| {
-            regions =
-                PaneHeaderActions { actions: &actions }.render(frame, frame.area(), 12, 0, &visual);
+            regions = RelatedActions { actions: &actions }.render(frame, frame.area(), &visual);
         });
         let rendered = text(&buffer);
 
         assert!(
-            rendered.contains("open  Agent  Oplog  Metrics"),
+            rendered.contains("Related  ( Agent )  ( Oplog )  ( Metrics )"),
             "{rendered}"
         );
         assert!(regions[0].is_some());

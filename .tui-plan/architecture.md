@@ -18,7 +18,12 @@ animation ticks, and refresh timers.
 ## Application State
 
 `TuiApp` owns shell, Dev, overlay, Job, and context state plus one `OpsApp`.
-`OpsApp` owns:
+`OpsApp` currently owns the stable destination, tab viewport, and typed route
+stacks. Page state still lives in focused modules held by `TuiApp`; the next
+low-level extraction introduces one `OpsEvent` boundary, then moves page input,
+update, render, help, and geometry without changing their contracts.
+
+The target `OpsApp` boundary owns:
 
 - active stable destination and horizontal tab viewport;
 - a route stack and session state for each destination;
@@ -43,6 +48,13 @@ update logic, focus order, render tree, hit regions, and contextual actions.
   expansion route.
 - `OpsRoute`: typed Overview, Agent, Agent SSH, Oplog, Stream, Metrics,
   Deployment, and Configuration routes; breadcrumbs derive from the route.
+
+Every multi-pane Ops route uses `OpsPaneLayoutState`. Placement, the main split,
+the subview split, and the promoted main pane are stored independently per
+view. A compact terminal shows the focused pane. A normal terminal composes the
+same main/subview tree on the right or bottom and draws both split receivers.
+Related investigation actions use one in-pane row; they do not compete with
+route titles or status decoration.
 
 Only placement and ratios are preferences. Scope, filters, route depth,
 buffers, cursors, and query text are session data. A context change resets the
@@ -126,10 +138,12 @@ The `log` module exposes purpose-specific capabilities: contextual capture,
 deferred command messages, raw stdout/stderr reservations, and process-output
 lifecycle. Callers do not select an arbitrary output sink across those
 boundaries. SSH connection, contract validation, submission, remembered cwd,
-and Agent-fingerprint state live in a shared session engine. The standalone
-adapter retains Reedline and process-terminal ownership; the Agent-scoped TUI
-route owns native editing, history, semantic rendering, cursor, scrolling, and
-context generations. Neither terminal runtime is nested inside the other.
+and Agent-fingerprint state live in a shared session engine. A second
+frontend-neutral service owns persistent history, shell syntax classification,
+and the cached remote completion view. The standalone adapter retains Reedline
+and process-terminal ownership; the Agent-scoped TUI route owns native editor
+state, semantic rendering, cursor, completion request generations, scrolling,
+and context generations. Neither terminal runtime is nested inside the other.
 
 The OTLP exporter attaches the exact source index to every metric point emitted
 from an oplog entry. Exact one-Agent samples jump directly; aggregate points

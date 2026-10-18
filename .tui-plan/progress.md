@@ -1,5 +1,43 @@
 # Progress
 
+## 2026-10-18: Ops Shell, Navigation, And Deployment Explorer
+
+- Reduced the shell to one decorated `app/environment/server` context row.
+  Destination tabs, route titles, controls, related links, and subview titles
+  now live inside the continuous Ops frame and use one selected/unselected
+  grammar.
+- Made right/bottom placement, both split ratios, and the promoted main pane
+  independent preferences for each multi-pane Ops view. Compact layouts keep
+  the focused pane usable instead of inventing another navigation model.
+- Added an explicit Agent action chooser for Details, Oplog, Metrics, Stream,
+  and SSH. Stream navigation remains passive. Esc closes an editor or modal
+  before it unwinds exactly one route.
+- Rebuilt deployment revision inspection as Categories, Entries, and Details.
+  All deployment-summary categories remain visible at zero count, and compare
+  retains a selected-change detail block.
+- Moved related investigation links from crowded title lines into a reusable
+  in-pane `Related` row.
+
+## 2026-10-18: Shared Native SSH Editor Services
+
+- Added a frontend-neutral SSH editor service around the existing shell lexer,
+  remote completion cache, and per-Agent persistent history. Reedline remains
+  the standalone terminal adapter; the TUI owns its native editor state.
+- Added explicit asynchronous Tab completion with stale-result rejection,
+  typed completion kinds, bounded overlay results, and a warning that remote
+  helper calls are durable and appear in the Agent oplog.
+- Added shell-token highlighting, persistent history recall, multiline input
+  with a four-row viewport, completion selection, word editing, and distinct
+  Enter/continue versus Ctrl+Enter/run behavior.
+- Kept the TUI shortcut boundary explicit while SSH owns input: Ctrl+X returns
+  to the TUI menu, and only the documented global modified shortcuts bypass
+  the editor.
+
+The implementation needs the reduced-debug focused test run after the Cargo
+artifact cleanup. Typed breadcrumb hit targets and the larger `OpsEvent` shell
+delegation remain architecture follow-ups and are tracked below rather than
+being presented as complete.
+
 ## 2026-10-16: Native Agent SSH Checkpoint
 
 - Split SSH's reusable connection, bound-tool validation, submission, cwd, and
