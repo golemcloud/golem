@@ -1,5 +1,18 @@
 # Progress
 
+## 2026-10-18: Ops Ownership And Application Module Boundaries
+
+- Moved the complete Agents page state and its retained Agent Type metadata
+  cache under `OpsWorkspace`. Moved the shared environment summary there too.
+- Added a dedicated `ops/agents.rs` module for Agent collection, query,
+  selection, paging, details, refresh, and metadata projection state.
+- Separated runtime orchestration, rendering, and tests. `app/mod.rs` now owns
+  the controller, `app/render/mod.rs` owns shell, Dev, and overlay rendering,
+  `app/render/ops.rs` owns Ops rendering, and `app/tests.rs` owns the application
+  behavior suite.
+- Preserved shell-owned provider execution and async completion translation as
+  the next delegation boundary.
+
 ## 2026-10-18: First Ops Page Delegation
 
 - Moved Overview route-local keyboard and pointer decisions behind
@@ -15,9 +28,8 @@
 
 - Moved Overview, Deployments, Metrics, Oplog, Configuration, Stream, and SSH
   state under `OpsWorkspace` without adding another route or focus model.
-- Kept Agents and the shared environment summary in `TuiApp` as explicit next
-  migrations because their provider and metadata-cache boundaries still cross
-  the shell.
+- Kept Agents and the shared environment summary in `TuiApp` for this
+  checkpoint; the later ownership checkpoint moved both into `OpsWorkspace`.
 - Preserved the existing event, input, rendering, help, and hit-geometry
   behavior. Those dispatch paths remain the next delegation slice.
 

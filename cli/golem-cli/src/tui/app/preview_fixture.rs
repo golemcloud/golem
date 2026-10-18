@@ -26,6 +26,7 @@ use crate::tui::ops::deployments::{
     DeploymentEntity, DeploymentEntityKind, DeploymentRecord, DeploymentRevisionDetails,
 };
 use crate::tui::ops::oplog::{OplogAgentProgress, OplogEntry};
+use golem_common::model::AgentStatus;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
@@ -119,9 +120,7 @@ fn preview_app(case_id: &str) -> TuiApp {
         pending_server_restart: None,
         repl: ReplState::default(),
         pending_repl_restart: None,
-        agents: AgentsState::default(),
         agent_actions: None,
-        ops_environment: OpsEnvironmentState::default(),
         metrics_range_form: None,
         next_command_id: 1,
         selected_target: SelectedTarget {
@@ -158,7 +157,7 @@ fn preview_app(case_id: &str) -> TuiApp {
         preferences_path: PathBuf::from("/tmp/golem-tui-preview-preferences.json"),
         preferences_error: None,
     };
-    app.agents.agents = vec![
+    app.ops.agents.agents = vec![
         AgentListItem {
             agent_id: "checkout(cart-17)".into(),
             component: Some("checkout".into()),
@@ -196,7 +195,10 @@ fn preview_app(case_id: &str) -> TuiApp {
             }),
         },
     ];
-    app.agents.included.insert(app.agents.agents[0].identity());
+    app.ops
+        .agents
+        .included
+        .insert(app.ops.agents.agents[0].identity());
     if case_id == "ops-overview" {
         let now = SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -215,7 +217,7 @@ fn preview_app(case_id: &str) -> TuiApp {
             last_service_sample_unix_nanos: Some(now.saturating_sub(2_000_000_000)),
             last_agent_ingest_unix_nanos: Some(now.saturating_sub(4_000_000_000)),
         };
-        app.ops_environment.snapshot = Some(preview_environment_snapshot());
+        app.ops.environment.snapshot = Some(preview_environment_snapshot());
         app.ops.overview.observability.value = Some(OverviewObservability {
             capability: Some(capability),
         });
@@ -249,7 +251,7 @@ fn preview_app(case_id: &str) -> TuiApp {
 }
 
 fn populate_ssh(app: &mut TuiApp) {
-    let target = app.agents.agents[0].identity();
+    let target = app.ops.agents.agents[0].identity();
     app.ops.open_agent(target.clone());
     app.ops.open_ssh(target.clone());
     app.ops.ssh.target = Some(target);
@@ -305,7 +307,7 @@ fn preview_environment_snapshot() -> OpsEnvironmentSnapshot {
 }
 
 fn populate_agent_detail(app: &mut TuiApp) {
-    app.agents.agent_types.insert(
+    app.ops.agents.agent_types.insert(
         ("checkout".into(), "CheckoutAgent".into()),
         serde_json::json!({
             "agentType": "CheckoutAgent",
@@ -318,7 +320,7 @@ fn populate_agent_detail(app: &mut TuiApp) {
             "methods": ["addItem", "checkout", "abandon"]
         }),
     );
-    app.ops.open_agent(app.agents.agents[0].identity());
+    app.ops.open_agent(app.ops.agents.agents[0].identity());
 }
 
 fn populate_oplog(app: &mut TuiApp) {
@@ -845,7 +847,7 @@ fn preview_now() -> i64 {
 }
 
 fn populate_deployments(app: &mut TuiApp) {
-    app.ops_environment.snapshot = Some(preview_environment_snapshot());
+    app.ops.environment.snapshot = Some(preview_environment_snapshot());
     app.ops.deployments.history = (1..=12)
         .rev()
         .map(|revision| DeploymentRecord {

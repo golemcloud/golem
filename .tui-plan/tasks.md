@@ -25,7 +25,8 @@
 - [x] Introduce a typed `OpsEvent` boundary before moving page update loops out
   of the shell; do not create a second route or focus model during extraction.
 - [~] Add shared async, collection, details, time-range, and chart state.
-- [ ] Migrate Agents and metadata caching to the new boundary.
+- [x] Move Agents retained state and metadata caching under `OpsWorkspace`;
+  keep provider execution at the shell edge until typed update delegation.
 - [ ] Derive help and palette visibility from exact route/focus.
 
 ## Metrics backend

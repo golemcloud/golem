@@ -24,11 +24,13 @@ currently owns the stable destination, tab viewport, and typed route stacks.
 One `OpsEvent` boundary now groups Ops timers, provider completions, Stream
 traffic, and SSH results below the runtime event. Its payload contracts live in
 the Ops module and retain context and request generations. `OpsWorkspace` owns
-the existing modular Overview, Deployments, Metrics, Oplog, Configuration,
-Stream, and SSH page states. Agents and the shared environment summary remain
-in `TuiApp` until their provider and cache boundaries are extracted. The next
-low-level extraction moves page input, update, render, help, and geometry behind
-the workspace boundary without changing their contracts.
+the existing modular Overview, Agents, Deployments, Metrics, Oplog,
+Configuration, Stream, and SSH page states, plus the shared environment
+summary. The Agents module owns its collection, query, selection, paging,
+details, refresh, and metadata-cache state. The shell still executes its typed
+providers and translates their completions. The next low-level extraction moves
+page input, update, help, and geometry behind the workspace boundary without
+changing their contracts.
 
 Navigation vocabulary has one meaning per term:
 
@@ -42,7 +44,10 @@ Ops page module names match their destination names. In particular, `oplog`
 owns the Oplog explorer and `configuration` owns the Configuration inventory;
 domain API names such as `ResourcesClient` keep their server meaning. Every
 directory-backed Rust module uses its directory's `mod.rs`, including `tui/app`
-and `tui/ops`.
+and `tui/app/render`. The root application module contains runtime state and
+event orchestration. Its test suite lives in `app/tests.rs`; shell, Dev, and
+overlay rendering live in `app/render/mod.rs`; Ops rendering lives in
+`app/render/ops.rs` until each page can accept a frontend-neutral view model.
 
 The target `OpsWorkspace` boundary owns:
 

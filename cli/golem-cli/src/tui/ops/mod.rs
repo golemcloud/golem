@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(super) mod agents;
 pub(super) mod configuration;
 pub(super) mod deployments;
 pub(super) mod event;
@@ -122,6 +123,8 @@ pub(super) struct OpsWorkspace {
     active_destination: OpsDestination,
     tab_offset: std::cell::Cell<usize>,
     routes: [Vec<OpsRoute>; OpsDestination::ALL.len()],
+    pub(in crate::tui) agents: agents::AgentsState,
+    pub(in crate::tui) environment: EnvironmentSummaryState,
     pub(in crate::tui) overview: overview::OverviewState,
     pub(in crate::tui) deployments: deployments::DeploymentsState,
     pub(in crate::tui) metrics: metrics::MetricsState,
@@ -137,6 +140,8 @@ impl Default for OpsWorkspace {
             active_destination: OpsDestination::Overview,
             tab_offset: std::cell::Cell::new(0),
             routes: std::array::from_fn(|_| vec![OpsRoute::Root]),
+            agents: agents::AgentsState::default(),
+            environment: EnvironmentSummaryState::default(),
             overview: overview::OverviewState::default(),
             deployments: deployments::DeploymentsState::default(),
             metrics: metrics::MetricsState::default(),
@@ -146,6 +151,15 @@ impl Default for OpsWorkspace {
             ssh: ssh::SshState::default(),
         }
     }
+}
+
+#[derive(Default)]
+pub(in crate::tui) struct EnvironmentSummaryState {
+    pub(in crate::tui) generation: u64,
+    pub(in crate::tui) context_id: Option<crate::tui::context_executor::TuiContextId>,
+    pub(in crate::tui) loading: bool,
+    pub(in crate::tui) snapshot: Option<event::OpsEnvironmentSnapshot>,
+    pub(in crate::tui) error: Option<String>,
 }
 
 impl OpsWorkspace {
