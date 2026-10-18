@@ -1120,7 +1120,6 @@ fn wrap_cell(text: &str, width: u16) -> Vec<String> {
 
 #[derive(Clone, Copy)]
 pub(super) struct ContextPair<'a> {
-    pub label: &'a str,
     pub value: &'a str,
 }
 
@@ -1131,6 +1130,12 @@ pub(super) struct ContextHeader<'a> {
 impl ContextHeader<'_> {
     pub fn render(self, frame: &mut Frame<'_>, area: Rect, visual: &TuiVisualStyle) {
         let surface = Style::default().fg(visual.text).bg(visual.surface);
+        let context = self
+            .pairs
+            .iter()
+            .map(|pair| pair.value)
+            .collect::<Vec<_>>()
+            .join("/");
         let mut spans = vec![
             Span::styled("┌", surface.fg(visual.border_subtle)),
             Span::styled(
@@ -1141,47 +1146,10 @@ impl ContextHeader<'_> {
                     .add_modifier(Modifier::BOLD),
             ),
         ];
-        let full_width = 8 + self
-            .pairs
-            .iter()
-            .enumerate()
-            .map(|(index, pair)| {
-                usize::from(index > 0)
-                    + 3
-                    + UnicodeWidthStr::width(pair.label)
-                    + UnicodeWidthStr::width(pair.value)
-            })
-            .sum::<usize>();
-        if full_width > area.width as usize {
-            let compact = match self.pairs {
-                [app, environment, server, ..] => {
-                    format!("{}/{}/{}", app.value, environment.value, server.value)
-                }
-                [app, environment] => format!("{}/{}", app.value, environment.value),
-                [pair] => pair.value.to_string(),
-                [] => String::new(),
-            };
-            if !compact.is_empty() {
-                spans.push(Span::styled("· ", surface.fg(visual.border_subtle)));
-                spans.push(Span::styled(
-                    fit(&compact, area.width.saturating_sub(10) as usize),
-                    surface.fg(visual.text).add_modifier(Modifier::BOLD),
-                ));
-            }
-            frame.render_widget(Paragraph::new(Line::from(spans)).style(surface), area);
-            return;
-        }
-        for (index, pair) in self.pairs.iter().enumerate() {
+        if !context.is_empty() {
+            spans.push(Span::styled("· ", surface.fg(visual.border_subtle)));
             spans.push(Span::styled(
-                if index == 0 { "· " } else { " · " },
-                surface.fg(visual.border_subtle),
-            ));
-            spans.push(Span::styled(
-                format!("{} ", pair.label),
-                surface.fg(visual.text_muted),
-            ));
-            spans.push(Span::styled(
-                pair.value.to_string(),
+                fit(&context, area.width.saturating_sub(10) as usize),
                 surface.fg(visual.text).add_modifier(Modifier::BOLD),
             ));
         }
@@ -1196,8 +1164,8 @@ pub(super) enum PaneFocus {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(dead_code)]
 pub(super) enum PaneEnding {
-    Continue,
     Top,
     Stacked,
 }
@@ -1254,26 +1222,29 @@ impl PaneChrome {
         focus: PaneFocus,
         visual: &TuiVisualStyle,
     ) {
-        let ending = if pane.right() < self.area.right() {
-            PaneEnding::Continue
-        } else if pane.y > self.area.y {
-            PaneEnding::Stacked
-        } else {
-            PaneEnding::Top
-        };
-        PaneHeader {
-            title,
-            focus,
-            left_connector: (pane.x == self.area.x).then_some("├"),
-            ending,
+        if pane.width == 0 || pane.height == 0 {
+            return;
         }
-        .render(
-            frame,
+        let surface = Style::default().fg(visual.text).bg(visual.surface);
+        let title_style = match focus {
+            PaneFocus::Active => surface.fg(visual.accent_hover).add_modifier(Modifier::BOLD),
+            PaneFocus::Idle => surface.fg(visual.text_muted),
+        };
+        let prefix = if pane.x == self.area.x { "│ " } else { " " };
+        let label = match focus {
+            PaneFocus::Active => format!("[ {title} ]"),
+            PaneFocus::Idle => format!("( {title} )"),
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(prefix, surface.fg(visual.border_subtle)),
+                Span::styled(label, title_style),
+            ]))
+            .style(surface),
             Rect {
                 height: pane.height.min(1),
                 ..pane
             },
-            visual,
         );
     }
 
@@ -1314,6 +1285,20 @@ impl PaneChrome {
                     .set_style(style);
             }
         }
+        for divider in &horizontal {
+            for x in divider.x..divider.right() {
+                let symbol = if x == self.area.x {
+                    "├"
+                } else if x.saturating_add(1) == self.area.right() {
+                    "┤"
+                } else {
+                    "─"
+                };
+                frame.buffer_mut()[(x, divider.y)]
+                    .set_symbol(symbol)
+                    .set_style(style);
+            }
+        }
 
         let grip_style = Style::default().fg(visual.accent).bg(visual.surface);
         for divider in &vertical {
@@ -1323,6 +1308,16 @@ impl PaneChrome {
                 let cell = &mut frame.buffer_mut()[(divider.x, y)];
                 if cell.symbol() == "│" {
                     cell.set_symbol("┃").set_style(grip_style);
+                }
+            }
+        }
+        for divider in &horizontal {
+            let center = divider.x.saturating_add(divider.width / 2);
+            let start = center.saturating_sub(1).max(divider.x.saturating_add(1));
+            for x in start..start.saturating_add(3).min(divider.right()) {
+                let cell = &mut frame.buffer_mut()[(x, divider.y)];
+                if cell.symbol() == "─" {
+                    cell.set_symbol("━").set_style(grip_style);
                 }
             }
         }
@@ -1588,7 +1583,6 @@ impl PaneHeader<'_> {
             .left_connector
             .map_or_else(|| "─".to_string(), |connector| format!("{connector}─"));
         let ending = match self.ending {
-            PaneEnding::Continue => "─",
             PaneEnding::Top => "┐",
             PaneEnding::Stacked => "┤",
         };
@@ -3217,14 +3211,8 @@ mod tests {
         let buffer = render(72, 2, |frame| {
             ContextHeader {
                 pairs: &[
-                    ContextPair {
-                        label: "app",
-                        value: "example",
-                    },
-                    ContextPair {
-                        label: "env",
-                        value: "local",
-                    },
+                    ContextPair { value: "example" },
+                    ContextPair { value: "local" },
                 ],
             }
             .render(frame, Rect::new(0, 0, 72, 1), &visual);
@@ -3246,7 +3234,7 @@ mod tests {
             .render(frame, Rect::new(0, 1, 72, 1), &visual);
         });
         let text = text(&buffer);
-        assert!(text.contains("┌ GOLEM · app example · env local"));
+        assert!(text.contains("┌ GOLEM · example/local"));
         assert!(text.contains("├─[ 1 Home ]──( 2 Dev )"));
         assert_eq!(buffer[(50, 1)].symbol(), "┴");
         assert_eq!(buffer[(71, 1)].symbol(), "┘");
@@ -3259,17 +3247,10 @@ mod tests {
             ContextHeader {
                 pairs: &[
                     ContextPair {
-                        label: "app",
                         value: "preview-app",
                     },
-                    ContextPair {
-                        label: "env",
-                        value: "local",
-                    },
-                    ContextPair {
-                        label: "server",
-                        value: "local",
-                    },
+                    ContextPair { value: "local" },
+                    ContextPair { value: "local" },
                 ],
             }
             .render(frame, Rect::new(0, 0, 50, 1), &visual);

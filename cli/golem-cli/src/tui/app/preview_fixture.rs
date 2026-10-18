@@ -117,6 +117,7 @@ fn preview_app(case_id: &str) -> TuiApp {
         repl: ReplState::default(),
         pending_repl_restart: None,
         agents: AgentsState::default(),
+        agent_actions: None,
         ops_environment: OpsEnvironmentState::default(),
         overview: OverviewState::default(),
         deployments: DeploymentsState::default(),

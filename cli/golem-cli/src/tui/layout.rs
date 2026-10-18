@@ -60,6 +60,77 @@ pub(super) enum DragTarget {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub(super) enum OpsLayoutId {
+    Overview,
+    Agents,
+    Oplog,
+    Stream,
+    MetricsDashboard,
+    MetricsExplore,
+    Deployments,
+    DeploymentHistory,
+    DeploymentRevision,
+    DeploymentCompare,
+    Configuration,
+}
+
+impl OpsLayoutId {
+    pub(super) const ALL: [Self; 11] = [
+        Self::Overview,
+        Self::Agents,
+        Self::Oplog,
+        Self::Stream,
+        Self::MetricsDashboard,
+        Self::MetricsExplore,
+        Self::Deployments,
+        Self::DeploymentHistory,
+        Self::DeploymentRevision,
+        Self::DeploymentCompare,
+        Self::Configuration,
+    ];
+
+    pub(super) const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub(super) const fn key(self) -> &'static str {
+        match self {
+            Self::Overview => "overview",
+            Self::Agents => "agents",
+            Self::Oplog => "oplog",
+            Self::Stream => "stream",
+            Self::MetricsDashboard => "metricsDashboard",
+            Self::MetricsExplore => "metricsExplore",
+            Self::Deployments => "deployments",
+            Self::DeploymentHistory => "deploymentHistory",
+            Self::DeploymentRevision => "deploymentRevision",
+            Self::DeploymentCompare => "deploymentCompare",
+            Self::Configuration => "configuration",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct OpsPaneLayoutState {
+    pub(super) placement: PanePlacement,
+    pub(super) primary_ratio: u16,
+    pub(super) secondary_ratio: u16,
+    pub(super) primary_index: u8,
+}
+
+impl Default for OpsPaneLayoutState {
+    fn default() -> Self {
+        Self {
+            placement: PanePlacement::Right,
+            primary_ratio: 60,
+            secondary_ratio: 50,
+            primary_index: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ScrollbarTarget {
     Dev(DevView),
     OpsList,
@@ -81,8 +152,7 @@ pub(super) struct TuiLayoutState {
     pub(super) dev_placement: PanePlacement,
     pub(super) dev_primary_ratio: u16,
     pub(super) dev_secondary_ratio: u16,
-    pub(super) ops_details_placement: PanePlacement,
-    pub(super) ops_details_ratio: u16,
+    ops_panes: [OpsPaneLayoutState; OpsLayoutId::ALL.len()],
     pub(super) dragging: Option<DragTarget>,
     pub(super) drag_origin: Option<(u16, u16)>,
     pub(super) drag_moved: bool,
@@ -95,8 +165,7 @@ impl Default for TuiLayoutState {
             dev_placement: PanePlacement::Right,
             dev_primary_ratio: 62,
             dev_secondary_ratio: 50,
-            ops_details_placement: PanePlacement::Right,
-            ops_details_ratio: 60,
+            ops_panes: [OpsPaneLayoutState::default(); OpsLayoutId::ALL.len()],
             dragging: None,
             drag_origin: None,
             drag_moved: false,
@@ -105,6 +174,18 @@ impl Default for TuiLayoutState {
 }
 
 impl TuiLayoutState {
+    pub(super) fn ops_panes(&self, id: OpsLayoutId) -> OpsPaneLayoutState {
+        self.ops_panes[id.index()]
+    }
+
+    pub(super) fn ops_panes_mut(&mut self, id: OpsLayoutId) -> &mut OpsPaneLayoutState {
+        &mut self.ops_panes[id.index()]
+    }
+
+    pub(super) fn set_ops_panes(&mut self, id: OpsLayoutId, state: OpsPaneLayoutState) {
+        self.ops_panes[id.index()] = state;
+    }
+
     pub(super) fn dev_is_visible(&self, view: DevView) -> bool {
         self.dev_visible[view.index()]
     }
@@ -150,6 +231,9 @@ pub(super) enum RegionKind {
     ResourceKinds,
     ResourceItems,
     ResourceDetails,
+    DeploymentKinds,
+    DeploymentEntries,
+    DeploymentDetails,
     OpsControl { group: usize, choice: usize },
     OpsLink(OpsDestination),
     AgentSsh,
@@ -291,6 +375,7 @@ pub(super) struct LayoutInput {
     pub(super) context_picker_selected: usize,
     pub(super) context_picker_prefix_height: usize,
     pub(super) ops_details_visible: bool,
+    pub(super) ops_layout_id: OpsLayoutId,
     pub(super) dev_session_status_widths: [u16; 2],
     pub(super) layout: TuiLayoutState,
 }
@@ -493,11 +578,12 @@ pub(super) fn dev_split_regions(area: Rect, input: &LayoutInput) -> Option<(Rect
 }
 
 fn add_ops_regions(area: Rect, input: &LayoutInput, regions: &mut Vec<Region>) {
+    let pane_state = input.layout.ops_panes(input.ops_layout_id);
     let (list, divider, details) = ops_pane_regions(
         area,
         input.ops_details_visible,
-        input.layout.ops_details_placement,
-        input.layout.ops_details_ratio,
+        pane_state.placement,
+        pane_state.primary_ratio,
     );
     regions.push(Region {
         kind: RegionKind::OpsList,
@@ -515,6 +601,38 @@ fn add_ops_regions(area: Rect, input: &LayoutInput, regions: &mut Vec<Region>) {
             area: divider,
         });
     }
+}
+
+pub(super) fn ops_main_subview_layout(
+    area: Rect,
+    pane_count: usize,
+    state: OpsPaneLayoutState,
+) -> (Vec<Rect>, Vec<Rect>) {
+    if pane_count == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    if pane_count == 1 || area.width == 0 || area.height == 0 {
+        return (vec![area], Vec::new());
+    }
+
+    let primary_ratio = clamp_ops_details_ratio(area, state.placement, state.primary_ratio);
+    let (primary, primary_divider, subviews) = split_area(area, state.placement, primary_ratio);
+    let mut panes = vec![primary];
+    let mut dividers = vec![primary_divider];
+    let subview_count = pane_count - 1;
+    if subview_count == 1 {
+        panes.push(subviews);
+        return (panes, dividers);
+    }
+
+    let secondary_ratio =
+        clamp_ops_secondary_ratio(subviews, state.placement, state.secondary_ratio);
+    let secondary_placement = state.placement.flipped();
+    let (first, secondary_divider, second) =
+        split_area(subviews, secondary_placement, secondary_ratio);
+    panes.extend([first, second]);
+    dividers.push(secondary_divider);
+    (panes, dividers)
 }
 
 pub(super) fn ops_pane_regions(
@@ -580,6 +698,19 @@ pub(super) fn clamp_ops_details_ratio(area: Rect, placement: PanePlacement, rati
         ratio,
         first,
         second,
+    )
+}
+
+pub(super) fn clamp_ops_secondary_ratio(area: Rect, placement: PanePlacement, ratio: u16) -> u16 {
+    let (total, minimum) = match placement {
+        PanePlacement::Right => (area.height, OPS_DETAILS_MIN_HEIGHT),
+        PanePlacement::Bottom => (area.width, OPS_DETAILS_MIN_WIDTH),
+    };
+    clamp_ratio_for_min(
+        total.saturating_sub(u16::from(placement == PanePlacement::Bottom)),
+        ratio,
+        minimum,
+        minimum,
     )
 }
 
@@ -908,6 +1039,7 @@ mod tests {
             context_picker_selected: 0,
             context_picker_prefix_height: 2,
             ops_details_visible: true,
+            ops_layout_id: OpsLayoutId::Agents,
             dev_session_status_widths: [0, 0],
             layout: TuiLayoutState::default(),
         }
@@ -1028,7 +1160,7 @@ mod tests {
         for placement in [PanePlacement::Right, PanePlacement::Bottom] {
             let mut input = input();
             input.active_workspace = Workspace::Ops;
-            input.layout.ops_details_placement = placement;
+            input.layout.ops_panes_mut(OpsLayoutId::Agents).placement = placement;
             let snapshot = compute(input);
             let list = snapshot.region(RegionKind::OpsList).unwrap();
             let details = snapshot.region(RegionKind::OpsDetails).unwrap();
@@ -1045,6 +1177,65 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ops_main_and_subviews_support_both_placements() {
+        let area = Rect::new(3, 4, 120, 30);
+        for placement in [PanePlacement::Right, PanePlacement::Bottom] {
+            let (panes, dividers) = ops_main_subview_layout(
+                area,
+                3,
+                OpsPaneLayoutState {
+                    placement,
+                    ..OpsPaneLayoutState::default()
+                },
+            );
+            assert_eq!(panes.len(), 3);
+            assert_eq!(dividers.len(), 2);
+            assert!(panes.iter().all(|pane| pane.width > 0 && pane.height > 0));
+            assert!(panes.iter().enumerate().all(|(index, pane)| {
+                panes
+                    .iter()
+                    .skip(index + 1)
+                    .all(|other| !contains(*pane, other.x, other.y))
+            }));
+            match placement {
+                PanePlacement::Right => {
+                    assert!(panes[0].x < panes[1].x);
+                    assert_eq!(panes[1].x, panes[2].x);
+                    assert!(panes[1].y < panes[2].y);
+                }
+                PanePlacement::Bottom => {
+                    assert!(panes[0].y < panes[1].y);
+                    assert_eq!(panes[1].y, panes[2].y);
+                    assert!(panes[1].x < panes[2].x);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ops_layouts_retain_independent_state() {
+        let mut layout = TuiLayoutState::default();
+        layout.ops_panes_mut(OpsLayoutId::MetricsExplore).placement = PanePlacement::Bottom;
+        layout
+            .ops_panes_mut(OpsLayoutId::Configuration)
+            .primary_ratio = 71;
+
+        assert_eq!(
+            layout.ops_panes(OpsLayoutId::MetricsExplore).placement,
+            PanePlacement::Bottom
+        );
+        assert_eq!(
+            layout.ops_panes(OpsLayoutId::Configuration).placement,
+            PanePlacement::Right
+        );
+        assert_eq!(
+            layout.ops_panes(OpsLayoutId::Configuration).primary_ratio,
+            71
+        );
+        assert_eq!(layout.ops_panes(OpsLayoutId::Agents).primary_ratio, 60);
     }
 
     #[test]

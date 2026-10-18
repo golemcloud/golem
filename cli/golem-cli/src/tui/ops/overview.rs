@@ -26,14 +26,13 @@ pub(in crate::tui) enum OverviewItem {
     Metrics,
     Deployments,
     Configuration,
-    ServerCollector,
     Issues,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::tui) enum OverviewIssueTarget {
     Deployments,
-    ServerCollector,
+    Metrics,
     Stream,
     Agents,
     Configuration,
@@ -47,14 +46,13 @@ pub(in crate::tui) struct OverviewIssue {
 }
 
 impl OverviewItem {
-    pub(in crate::tui) const ALL: [Self; 8] = [
+    pub(in crate::tui) const ALL: [Self; 7] = [
         Self::Agents,
         Self::Oplog,
         Self::Stream,
         Self::Metrics,
         Self::Deployments,
         Self::Configuration,
-        Self::ServerCollector,
         Self::Issues,
     ];
 
@@ -66,7 +64,6 @@ impl OverviewItem {
             Self::Metrics => "Metrics",
             Self::Deployments => "Deployments",
             Self::Configuration => "Configuration",
-            Self::ServerCollector => "Server & collector",
             Self::Issues => "Issues",
         }
     }
@@ -79,7 +76,6 @@ impl OverviewItem {
             Self::Metrics => "Open curated dashboards or metric Explore",
             Self::Deployments => "Inspect revisions, composition, and compare",
             Self::Configuration => "Browse environment, account, and server data",
-            Self::ServerCollector => "Inspect the local process and telemetry receiver",
             Self::Issues => "Review current actionable diagnostics",
         }
     }

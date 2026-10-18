@@ -47,6 +47,7 @@ pub(in crate::tui) enum DeploymentEntityKind {
     AgentType,
     HttpApi,
     Mcp,
+    McpImport,
     RemoteTool,
     PublishedTool,
     RemoteMiddleware,
@@ -54,15 +55,33 @@ pub(in crate::tui) enum DeploymentEntityKind {
     UniversalMiddleware,
     EnvironmentMiddlewareBinding,
     AgentMiddlewareBinding,
+    ToolCompatibility,
 }
 
 impl DeploymentEntityKind {
+    pub(in crate::tui) const ALL: [Self; 13] = [
+        Self::Component,
+        Self::AgentType,
+        Self::HttpApi,
+        Self::Mcp,
+        Self::McpImport,
+        Self::RemoteTool,
+        Self::PublishedTool,
+        Self::RemoteMiddleware,
+        Self::PublishedMiddleware,
+        Self::UniversalMiddleware,
+        Self::EnvironmentMiddlewareBinding,
+        Self::AgentMiddlewareBinding,
+        Self::ToolCompatibility,
+    ];
+
     pub(in crate::tui) fn label(self) -> &'static str {
         match self {
             Self::Component => "Components",
             Self::AgentType => "Agent Types",
             Self::HttpApi => "HTTP deployments",
             Self::Mcp => "MCP deployments",
+            Self::McpImport => "MCP imports",
             Self::RemoteTool => "Remote tools",
             Self::PublishedTool => "Published tools",
             Self::RemoteMiddleware => "Remote middleware",
@@ -70,6 +89,7 @@ impl DeploymentEntityKind {
             Self::UniversalMiddleware => "Universal middleware",
             Self::EnvironmentMiddlewareBinding => "Environment middleware bindings",
             Self::AgentMiddlewareBinding => "Agent middleware bindings",
+            Self::ToolCompatibility => "Tool compatibility",
         }
     }
 
@@ -79,6 +99,7 @@ impl DeploymentEntityKind {
             Self::AgentType => "Agent Type",
             Self::HttpApi => "HTTP deployment",
             Self::Mcp => "MCP deployment",
+            Self::McpImport => "MCP import",
             Self::RemoteTool => "Remote tool",
             Self::PublishedTool => "Published tool",
             Self::RemoteMiddleware => "Remote middleware",
@@ -86,6 +107,7 @@ impl DeploymentEntityKind {
             Self::UniversalMiddleware => "Universal middleware",
             Self::EnvironmentMiddlewareBinding => "Environment binding",
             Self::AgentMiddlewareBinding => "Agent binding",
+            Self::ToolCompatibility => "Compatibility mode",
         }
     }
 }
@@ -95,7 +117,7 @@ pub(in crate::tui) struct DeploymentEntity {
     pub(in crate::tui) kind: DeploymentEntityKind,
     pub(in crate::tui) name: String,
     pub(in crate::tui) detail: String,
-    fingerprint: String,
+    pub(in crate::tui) fingerprint: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -131,6 +153,32 @@ pub(in crate::tui) struct DeploymentChange {
     pub(in crate::tui) after: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(in crate::tui) enum DeploymentExplorerFocus {
+    Kinds,
+    #[default]
+    Entries,
+    Details,
+}
+
+impl DeploymentExplorerFocus {
+    pub(in crate::tui) const fn next(self) -> Self {
+        match self {
+            Self::Kinds => Self::Entries,
+            Self::Entries => Self::Details,
+            Self::Details => Self::Kinds,
+        }
+    }
+
+    pub(in crate::tui) const fn previous(self) -> Self {
+        match self {
+            Self::Kinds => Self::Details,
+            Self::Entries => Self::Kinds,
+            Self::Details => Self::Entries,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(in crate::tui) enum DeploymentsPayload {
     History(Vec<DeploymentRecord>),
@@ -145,6 +193,9 @@ pub(in crate::tui) struct DeploymentsState {
     pub(in crate::tui) selected: usize,
     pub(in crate::tui) details: BTreeMap<u64, DeploymentRevisionDetails>,
     pub(in crate::tui) selected_change: usize,
+    pub(in crate::tui) selected_kind: usize,
+    pub(in crate::tui) selected_entity: usize,
+    pub(in crate::tui) explorer_focus: DeploymentExplorerFocus,
     pub(in crate::tui) table_first_visible: Cell<usize>,
     pub(in crate::tui) scroll: usize,
     pub(in crate::tui) content_height: Cell<usize>,
@@ -163,6 +214,9 @@ impl Default for DeploymentsState {
             selected: 0,
             details: BTreeMap::new(),
             selected_change: 0,
+            selected_kind: 0,
+            selected_entity: 0,
+            explorer_focus: DeploymentExplorerFocus::default(),
             table_first_visible: Cell::new(0),
             scroll: 0,
             content_height: Cell::new(0),
@@ -218,6 +272,10 @@ impl DeploymentsState {
                     self.details.insert(detail.revision, detail);
                 }
                 self.selected_change = 0;
+                self.selected_kind = self
+                    .selected_kind
+                    .min(DeploymentEntityKind::ALL.len().saturating_sub(1));
+                self.selected_entity = 0;
                 self.table_first_visible.set(0);
                 self.scroll = 0;
                 self.error = None;
@@ -235,6 +293,9 @@ impl DeploymentsState {
         self.selected = 0;
         self.details.clear();
         self.selected_change = 0;
+        self.selected_kind = 0;
+        self.selected_entity = 0;
+        self.explorer_focus = DeploymentExplorerFocus::default();
         self.table_first_visible.set(0);
         self.scroll = 0;
         self.content_height.set(0);
@@ -274,6 +335,58 @@ impl DeploymentsState {
             self.details.get(&base)?,
             self.details.get(&target)?,
         ))
+    }
+
+    pub(in crate::tui) fn selected_kind(&self) -> DeploymentEntityKind {
+        DeploymentEntityKind::ALL[self
+            .selected_kind
+            .min(DeploymentEntityKind::ALL.len().saturating_sub(1))]
+    }
+
+    pub(in crate::tui) fn entities_for(
+        &self,
+        revision: u64,
+    ) -> impl Iterator<Item = &DeploymentEntity> {
+        let kind = self.selected_kind();
+        self.details
+            .get(&revision)
+            .into_iter()
+            .flat_map(|details| details.entities.iter())
+            .filter(move |entity| entity.kind == kind)
+    }
+
+    pub(in crate::tui) fn move_explorer_selection(&mut self, down: bool, revision: u64) {
+        match self.explorer_focus {
+            DeploymentExplorerFocus::Kinds => {
+                self.selected_kind = if down {
+                    self.selected_kind
+                        .saturating_add(1)
+                        .min(DeploymentEntityKind::ALL.len().saturating_sub(1))
+                } else {
+                    self.selected_kind.saturating_sub(1)
+                };
+                self.selected_entity = 0;
+                self.scroll = 0;
+            }
+            DeploymentExplorerFocus::Entries => {
+                let count = self.entities_for(revision).count();
+                self.selected_entity = if down {
+                    self.selected_entity
+                        .saturating_add(1)
+                        .min(count.saturating_sub(1))
+                } else {
+                    self.selected_entity.saturating_sub(1)
+                };
+                self.scroll = 0;
+            }
+            DeploymentExplorerFocus::Details => {
+                if down {
+                    self.scroll_down(1);
+                } else {
+                    self.scroll_up(1);
+                }
+            }
+        }
     }
 
     pub(in crate::tui) fn scroll_up(&mut self, amount: usize) {
@@ -347,6 +460,8 @@ fn project_revision(
     agent_types: Vec<DeployedRegisteredAgentType>,
 ) -> DeploymentRevisionDetails {
     let mut entities = Vec::new();
+    let compatibility = serde_json::to_string(&summary.tool_compatibility_mode)
+        .unwrap_or_else(|_| "unavailable".to_string());
     for component in summary.components {
         entities.push(DeploymentEntity {
             kind: DeploymentEntityKind::Component,
@@ -382,6 +497,14 @@ fn project_revision(
             name: deployment.domain.0,
             detail: format!("revision {} · {}", deployment.revision, deployment.id),
             fingerprint: deployment.hash.to_string(),
+        });
+    }
+    for import in summary.mcp_imports {
+        entities.push(DeploymentEntity {
+            kind: DeploymentEntityKind::McpImport,
+            name: format!("Import {}", import.index),
+            detail: import.hash.to_string(),
+            fingerprint: import.hash.to_string(),
         });
     }
     for tool in summary.remote_tools {
@@ -455,6 +578,12 @@ fn project_revision(
             });
         }
     }
+    entities.push(DeploymentEntity {
+        kind: DeploymentEntityKind::ToolCompatibility,
+        name: "Mode".to_string(),
+        detail: compatibility.clone(),
+        fingerprint: compatibility,
+    });
     entities.sort_by(|left, right| {
         left.kind
             .cmp(&right.kind)
@@ -605,5 +734,40 @@ mod tests {
 
         assert!(state.loading);
         assert_eq!(state.history[0].revision, 8);
+    }
+
+    #[test]
+    fn revision_explorer_keeps_all_categories_and_scopes_entry_selection() {
+        let mut state = DeploymentsState::default();
+        state.details.insert(
+            4,
+            DeploymentRevisionDetails {
+                revision: 4,
+                hash: "four".to_string(),
+                entities: vec![
+                    entity("component-a", "first", "a"),
+                    entity("component-b", "second", "b"),
+                    DeploymentEntity {
+                        kind: DeploymentEntityKind::McpImport,
+                        name: "import-a".to_string(),
+                        detail: "import".to_string(),
+                        fingerprint: "c".to_string(),
+                    },
+                ],
+            },
+        );
+
+        assert_eq!(DeploymentEntityKind::ALL.len(), 13);
+        assert_eq!(state.entities_for(4).count(), 2);
+        state.move_explorer_selection(true, 4);
+        assert_eq!(state.selected_entity, 1);
+
+        state.explorer_focus = super::DeploymentExplorerFocus::Kinds;
+        for _ in 0..4 {
+            state.move_explorer_selection(true, 4);
+        }
+        assert_eq!(state.selected_kind(), DeploymentEntityKind::McpImport);
+        assert_eq!(state.selected_entity, 0);
+        assert_eq!(state.entities_for(4).count(), 1);
     }
 }

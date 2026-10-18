@@ -56,7 +56,9 @@ use crate::tui::ops::activity::{
     ActivityLoadPosition, ActivityOrder, ActivityRefreshPayload, ActivityRepresentation,
     ActivityState,
 };
-use crate::tui::ops::deployments::{self, DeploymentChangeKind, DeploymentsState, RECENT_LIMIT};
+use crate::tui::ops::deployments::{
+    self, DeploymentChangeKind, DeploymentExplorerFocus, DeploymentsState, RECENT_LIMIT,
+};
 use crate::tui::ops::metrics::{
     self, MAX_EXPLORE_SERIES, MetricsFocus, MetricsLoad, MetricsMode, MetricsQuery, MetricsRange,
     MetricsRefreshPayload, MetricsState,
@@ -575,6 +577,7 @@ struct TuiApp {
     repl: ReplState,
     pending_repl_restart: Option<ReplFormValues>,
     agents: AgentsState,
+    agent_actions: Option<AgentActionsState>,
     ops_environment: OpsEnvironmentState,
     overview: OverviewState,
     deployments: DeploymentsState,
@@ -646,6 +649,7 @@ impl TuiApp {
             repl: ReplState::default(),
             pending_repl_restart: None,
             agents,
+            agent_actions: None,
             ops_environment: OpsEnvironmentState::default(),
             overview: OverviewState::default(),
             deployments: DeploymentsState::default(),
@@ -835,6 +839,7 @@ impl TuiApp {
                 self.handle_agent_dataset_filter_key(key, event_tx)
             }
             InteractionMode::AgentColumns => self.handle_agent_columns_key(key),
+            InteractionMode::AgentActions => self.handle_agent_actions_key(key, event_tx),
             InteractionMode::OplogFilter => self.handle_oplog_filter_key(key, event_tx),
             InteractionMode::MetricsRange => self.handle_metrics_range_key(key, event_tx),
             InteractionMode::TerminalInput => self.handle_terminal_input_key(key),
@@ -968,14 +973,18 @@ impl TuiApp {
                     && self.ops.active() == OpsDestination::Deployments
                     && matches!(self.ops.current_route(), OpsRoute::DeploymentRevision(_)) =>
             {
-                self.deployments.scroll_up(1)
+                if let OpsRoute::DeploymentRevision(revision) = self.ops.current_route() {
+                    self.deployments.move_explorer_selection(false, *revision);
+                }
             }
             KeyCode::Down
                 if self.active_workspace == Workspace::Ops
                     && self.ops.active() == OpsDestination::Deployments
                     && matches!(self.ops.current_route(), OpsRoute::DeploymentRevision(_)) =>
             {
-                self.deployments.scroll_down(1)
+                if let OpsRoute::DeploymentRevision(revision) = self.ops.current_route() {
+                    self.deployments.move_explorer_selection(true, *revision);
+                }
             }
             KeyCode::PageUp
                 if self.active_workspace == Workspace::Ops
@@ -1163,29 +1172,6 @@ impl TuiApp {
                 self.resources.select_scope(self.resources.scope.next());
                 self.refresh_resources(event_tx, false);
             }
-            KeyCode::Esc if self.agent_details_focused() => {
-                self.agents.focus = AgentOverviewFocus::List
-            }
-            KeyCode::Esc if self.activity_details_focused() => {
-                self.activity.focus = ActivityFocus::List
-            }
-            KeyCode::Esc
-                if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Oplog
-                    && !self.activity.loaded_filter.is_empty()
-                    && self.activity.input_kind == ActivityInputKind::Loaded =>
-            {
-                self.activity.loaded_filter.clear();
-                self.activity.selected = 0;
-                self.activity.list_first_visible.set(0);
-            }
-            KeyCode::Esc
-                if self.active_workspace == Workspace::Ops
-                    && self.ops.active() == OpsDestination::Oplog
-                    && self.activity.query != self.activity.applied_query.text =>
-            {
-                self.activity.query = self.activity.applied_query.text.clone();
-            }
             KeyCode::Esc if self.active_workspace == Workspace::Ops => {
                 if self.ops.pop_route() {
                     match self.ops.active() {
@@ -1262,7 +1248,7 @@ impl TuiApp {
                 self.scroll_terminal_bottom();
                 self.mode.push(InteractionMode::TerminalScrollback);
             }
-            KeyCode::Enter if self.agent_list_focused() => self.open_selected_agent(),
+            KeyCode::Enter if self.agent_list_focused() => self.open_selected_agent_actions(),
             KeyCode::Up if self.ops_document_focused() => self.scroll_agent_details_up(1),
             KeyCode::Down if self.ops_document_focused() => self.scroll_agent_details_down(1),
             KeyCode::PageUp if self.ops_document_focused() => self.scroll_agent_details_up(10),
@@ -2561,6 +2547,31 @@ impl TuiApp {
             {
                 self.select_deployment_at_row(y)
             }
+            Some(RegionKind::DeploymentKinds) => {
+                if let Some(area) = self.geometry.region(RegionKind::DeploymentKinds) {
+                    self.deployments.selected_kind = y
+                        .saturating_sub(area.y)
+                        .min(deployments::DeploymentEntityKind::ALL.len() as u16 - 1)
+                        as usize;
+                    self.deployments.selected_entity = 0;
+                    self.deployments.scroll = 0;
+                    self.deployments.explorer_focus = DeploymentExplorerFocus::Kinds;
+                }
+            }
+            Some(RegionKind::DeploymentEntries) => {
+                if let OpsRoute::DeploymentRevision(revision) = self.ops.current_route()
+                    && let Some(area) = self.geometry.region(RegionKind::DeploymentEntries)
+                {
+                    let count = self.deployments.entities_for(*revision).count();
+                    self.deployments.selected_entity =
+                        (y.saturating_sub(area.y) as usize).min(count.saturating_sub(1));
+                    self.deployments.scroll = 0;
+                    self.deployments.explorer_focus = DeploymentExplorerFocus::Entries;
+                }
+            }
+            Some(RegionKind::DeploymentDetails) => {
+                self.deployments.explorer_focus = DeploymentExplorerFocus::Details
+            }
             Some(RegionKind::OpsDetails) if self.ops_agents_focused() => {
                 self.agents.focus = AgentOverviewFocus::Details
             }
@@ -2697,14 +2708,12 @@ impl TuiApp {
                 let area = self
                     .ops_details_layout_area()
                     .unwrap_or(snapshot.workspace_body);
-                let ratio = layout::ops_details_ratio_from_pointer(
-                    area,
-                    self.layout.ops_details_placement,
-                    x,
-                    y,
-                );
-                self.layout.ops_details_ratio =
-                    layout::clamp_ops_details_ratio(area, self.layout.ops_details_placement, ratio);
+                let layout_id = self.ops_layout_id();
+                let pane_layout = self.layout.ops_panes(layout_id);
+                let ratio =
+                    layout::ops_details_ratio_from_pointer(area, pane_layout.placement, x, y);
+                self.layout.ops_panes_mut(layout_id).primary_ratio =
+                    layout::clamp_ops_details_ratio(area, pane_layout.placement, ratio);
             }
         }
     }
@@ -3352,6 +3361,12 @@ impl TuiApp {
             Workspace::Ops if self.ops.active() == OpsDestination::Configuration => {
                 self.resources.cycle_focus(true)
             }
+            Workspace::Ops
+                if self.ops.active() == OpsDestination::Deployments
+                    && matches!(self.ops.current_route(), OpsRoute::DeploymentRevision(_)) =>
+            {
+                self.deployments.explorer_focus = self.deployments.explorer_focus.next()
+            }
             Workspace::Ops => self.cycle_ops_pane_focus(),
         }
     }
@@ -3376,18 +3391,70 @@ impl TuiApp {
             Workspace::Ops if self.ops.active() == OpsDestination::Configuration => {
                 self.resources.cycle_focus(false)
             }
+            Workspace::Ops
+                if self.ops.active() == OpsDestination::Deployments
+                    && matches!(self.ops.current_route(), OpsRoute::DeploymentRevision(_)) =>
+            {
+                self.deployments.explorer_focus = self.deployments.explorer_focus.previous()
+            }
             Workspace::Ops => self.cycle_ops_pane_focus(),
         }
     }
 
-    fn open_selected_agent(&mut self) {
+    fn open_selected_agent_actions(&mut self) {
         let identity = self
             .filtered_agents()
             .get(self.agents.selected)
             .map(|agent| agent.identity());
         if let Some(identity) = identity {
-            self.ops.open_agent(identity);
-            self.agents.details_scroll = 0;
+            self.agent_actions = Some(AgentActionsState {
+                identity,
+                selected: 0,
+            });
+            self.mode.push(InteractionMode::AgentActions);
+        }
+    }
+
+    fn handle_agent_actions_key(&mut self, key: KeyEvent, event_tx: Option<&TuiEventSender>) {
+        let Some(actions) = self.agent_actions.as_mut() else {
+            self.close_transient_mode();
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.agent_actions = None;
+                self.close_transient_mode();
+            }
+            KeyCode::Up | KeyCode::BackTab => {
+                actions.selected =
+                    (actions.selected + AgentAction::ALL.len() - 1) % AgentAction::ALL.len();
+            }
+            KeyCode::Down | KeyCode::Tab => {
+                actions.selected = (actions.selected + 1) % AgentAction::ALL.len();
+            }
+            KeyCode::Enter => {
+                let action = AgentAction::ALL[actions.selected];
+                let identity = actions.identity.clone();
+                self.agent_actions = None;
+                self.close_transient_mode();
+                match action {
+                    AgentAction::Details => {
+                        self.ops.open_agent(identity);
+                        self.agents.details_scroll = 0;
+                    }
+                    AgentAction::Oplog => self.open_scope_in_oplog(vec![identity], event_tx),
+                    AgentAction::Metrics => self.open_scope_in_metrics(vec![identity], event_tx),
+                    AgentAction::Stream => {
+                        self.active_workspace = Workspace::Ops;
+                        self.ops.open_stream(identity);
+                    }
+                    AgentAction::Ssh => {
+                        self.ops.open_agent(identity.clone());
+                        self.open_agent_ssh(event_tx);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -3402,7 +3469,9 @@ impl TuiApp {
             KeyCode::Char('f') => match self.active_workspace {
                 Workspace::Dev => self.layout.dev_placement = self.layout.dev_placement.flipped(),
                 Workspace::Ops => {
-                    self.layout.ops_details_placement = self.layout.ops_details_placement.flipped()
+                    let layout_id = self.ops_layout_id();
+                    let placement = self.layout.ops_panes(layout_id).placement;
+                    self.layout.ops_panes_mut(layout_id).placement = placement.flipped();
                 }
             },
             KeyCode::Char('b') if self.active_workspace == Workspace::Dev => {
@@ -3416,6 +3485,9 @@ impl TuiApp {
             }
             KeyCode::Char('m') if self.active_workspace == Workspace::Dev => {
                 self.make_focused_dev_view_primary()
+            }
+            KeyCode::Char('m') if self.active_workspace == Workspace::Ops => {
+                self.make_focused_ops_pane_primary()
             }
             KeyCode::Char('d') if self.active_workspace == Workspace::Ops => {
                 match self.ops.active() {
@@ -3538,6 +3610,29 @@ impl TuiApp {
         self.dev_primary = self.dev_focus;
     }
 
+    fn make_focused_ops_pane_primary(&mut self) {
+        let primary_index = match self.ops_layout_id() {
+            layout::OpsLayoutId::MetricsExplore => match self.metrics.focus {
+                MetricsFocus::Chart => 0,
+                MetricsFocus::Families => 1,
+                MetricsFocus::Series => 2,
+            },
+            layout::OpsLayoutId::Configuration => match self.resources.focus() {
+                resources::ResourceFocus::Items => 0,
+                resources::ResourceFocus::Kinds => 1,
+                resources::ResourceFocus::Details => 2,
+            },
+            layout::OpsLayoutId::DeploymentRevision => match self.deployments.explorer_focus {
+                DeploymentExplorerFocus::Entries => 0,
+                DeploymentExplorerFocus::Kinds => 1,
+                DeploymentExplorerFocus::Details => 2,
+            },
+            _ => return,
+        };
+        let layout_id = self.ops_layout_id();
+        self.layout.ops_panes_mut(layout_id).primary_index = primary_index;
+    }
+
     fn move_layout_divider(&mut self, direction: KeyCode, cells: u16) {
         let Some(workspace_area) = self.geometry.workspace_body() else {
             return;
@@ -3545,11 +3640,13 @@ impl TuiApp {
         match self.active_workspace {
             Workspace::Ops if self.agent_details_open() || self.activity_details_open() => {
                 let area = self.ops_details_layout_area().unwrap_or(workspace_area);
-                let placement = self.layout.ops_details_placement;
+                let layout_id = self.ops_layout_id();
+                let pane_layout = self.layout.ops_panes(layout_id);
+                let placement = pane_layout.placement;
                 let delta = physical_ratio_delta(area, placement, direction, cells);
                 if delta != 0 {
-                    let requested = apply_ratio_delta(self.layout.ops_details_ratio, delta);
-                    self.layout.ops_details_ratio =
+                    let requested = apply_ratio_delta(pane_layout.primary_ratio, delta);
+                    self.layout.ops_panes_mut(layout_id).primary_ratio =
                         layout::clamp_ops_details_ratio(area, placement, requested);
                 }
             }
@@ -3576,6 +3673,34 @@ impl TuiApp {
                         self.layout.dev_secondary_ratio =
                             layout::clamp_dev_secondary_ratio(area, placement, requested);
                     }
+                }
+            }
+            Workspace::Ops
+                if matches!(
+                    self.ops_layout_id(),
+                    layout::OpsLayoutId::MetricsExplore
+                        | layout::OpsLayoutId::DeploymentRevision
+                        | layout::OpsLayoutId::Configuration
+                ) =>
+            {
+                let layout_id = self.ops_layout_id();
+                let pane_layout = self.layout.ops_panes(layout_id);
+                let primary_delta =
+                    physical_ratio_delta(workspace_area, pane_layout.placement, direction, cells);
+                if primary_delta != 0 {
+                    self.layout.ops_panes_mut(layout_id).primary_ratio =
+                        apply_ratio_delta(pane_layout.primary_ratio, primary_delta);
+                    return;
+                }
+                let secondary_delta = physical_ratio_delta(
+                    workspace_area,
+                    pane_layout.placement.flipped(),
+                    direction,
+                    cells,
+                );
+                if secondary_delta != 0 {
+                    self.layout.ops_panes_mut(layout_id).secondary_ratio =
+                        apply_ratio_delta(pane_layout.secondary_ratio, secondary_delta);
                 }
             }
             Workspace::Ops => {}
@@ -4838,10 +4963,6 @@ impl TuiApp {
             OverviewItem::Configuration => {
                 self.select_ops_destination(OpsDestination::Configuration, event_tx)
             }
-            OverviewItem::ServerCollector => {
-                self.ops.open_overview_server();
-                self.refresh_overview_observability(event_tx, false);
-            }
             OverviewItem::Issues => {
                 if !self.overview_issues().is_empty() {
                     self.overview.selected_issue = self
@@ -4877,7 +4998,7 @@ impl TuiApp {
                 self.ops.open_deployment_history();
                 self.refresh_deployments(event_tx);
             }
-            OverviewIssueTarget::ServerCollector => self.ops.open_overview_server(),
+            OverviewIssueTarget::Metrics => self.open_overview_metrics(event_tx),
             OverviewIssueTarget::Stream => {
                 self.select_ops_destination(OpsDestination::Stream, event_tx)
             }
@@ -4915,7 +5036,7 @@ impl TuiApp {
             issues.push(OverviewIssue {
                 title: "Collector is unreachable".to_string(),
                 detail: error.clone(),
-                target: OverviewIssueTarget::ServerCollector,
+                target: OverviewIssueTarget::Metrics,
             });
         } else if let Some(snapshot) = &self.overview.observability.value {
             match &snapshot.capability {
@@ -4925,7 +5046,7 @@ impl TuiApp {
                         detail:
                             "The selected target does not expose the local observability capability"
                                 .to_string(),
-                        target: OverviewIssueTarget::ServerCollector,
+                        target: OverviewIssueTarget::Metrics,
                     });
                 }
                 None => {}
@@ -4939,7 +5060,7 @@ impl TuiApp {
                             .message
                             .clone()
                             .unwrap_or_else(|| "No collector diagnostic was provided".to_string()),
-                        target: OverviewIssueTarget::ServerCollector,
+                        target: OverviewIssueTarget::Metrics,
                     });
                 }
                 Some(capability) if capability.discarded_points > 0 => {
@@ -4949,7 +5070,7 @@ impl TuiApp {
                             "{} points were discarded by local retention",
                             capability.discarded_points
                         ),
-                        target: OverviewIssueTarget::ServerCollector,
+                        target: OverviewIssueTarget::Metrics,
                     });
                 }
                 Some(_) => {}
@@ -5727,12 +5848,43 @@ impl TuiApp {
             || (self.ops_activity_focused() && self.activity.details_visible)
     }
 
+    fn ops_layout_id(&self) -> layout::OpsLayoutId {
+        match (self.ops.active(), self.ops.current_route()) {
+            (OpsDestination::Overview, _) => layout::OpsLayoutId::Overview,
+            (OpsDestination::Agents, _) => layout::OpsLayoutId::Agents,
+            (OpsDestination::Oplog, _) => layout::OpsLayoutId::Oplog,
+            (OpsDestination::Stream, _) => layout::OpsLayoutId::Stream,
+            (OpsDestination::Metrics, OpsRoute::Root)
+                if self.metrics.mode == MetricsMode::Explore =>
+            {
+                layout::OpsLayoutId::MetricsExplore
+            }
+            (OpsDestination::Metrics, _) => layout::OpsLayoutId::MetricsDashboard,
+            (OpsDestination::Deployments, OpsRoute::DeploymentHistory) => {
+                layout::OpsLayoutId::DeploymentHistory
+            }
+            (OpsDestination::Deployments, OpsRoute::DeploymentRevision(_)) => {
+                layout::OpsLayoutId::DeploymentRevision
+            }
+            (OpsDestination::Deployments, OpsRoute::DeploymentCompare(_)) => {
+                layout::OpsLayoutId::DeploymentCompare
+            }
+            (OpsDestination::Deployments, _) => layout::OpsLayoutId::Deployments,
+            (OpsDestination::Configuration, _) => layout::OpsLayoutId::Configuration,
+        }
+    }
+
+    fn ops_pane_layout(&self) -> layout::OpsPaneLayoutState {
+        self.layout.ops_panes(self.ops_layout_id())
+    }
+
     fn agent_details_open(&self) -> bool {
+        let pane_layout = self.ops_pane_layout();
         self.agents_focused()
             && self.agents.detail_visible
-            && self.agent_details_layout_area().is_none_or(|area| {
-                layout::ops_details_visible(area, true, self.layout.ops_details_placement)
-            })
+            && self
+                .agent_details_layout_area()
+                .is_none_or(|area| layout::ops_details_visible(area, true, pane_layout.placement))
     }
 
     fn activity_details_open(&self) -> bool {
@@ -7410,6 +7562,7 @@ impl TuiApp {
             context_picker_selected: self.context_switcher.selected,
             context_picker_prefix_height: context_picker_prefix_height(&self.context_switcher),
             ops_details_visible: self.ops_details_requested(),
+            ops_layout_id: self.ops_layout_id(),
             dev_session_status_widths: footer_session_status_widths(self, cols),
             layout: self.layout.clone(),
         });
@@ -8114,6 +8267,41 @@ enum QuitChoice {
     #[default]
     Return,
     ForceQuit,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AgentAction {
+    Details,
+    Oplog,
+    Metrics,
+    Stream,
+    Ssh,
+}
+
+impl AgentAction {
+    const ALL: [Self; 5] = [
+        Self::Details,
+        Self::Oplog,
+        Self::Metrics,
+        Self::Stream,
+        Self::Ssh,
+    ];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Details => "Details",
+            Self::Oplog => "Oplog",
+            Self::Metrics => "Metrics",
+            Self::Stream => "Stream",
+            Self::Ssh => "SSH",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct AgentActionsState {
+    identity: AgentIdentity,
+    selected: usize,
 }
 
 impl QuitChoice {
@@ -9779,13 +9967,22 @@ struct TuiPreferences {
     dev_placement: String,
     dev_primary_ratio: u16,
     dev_secondary_ratio: u16,
-    ops_details_placement: String,
-    ops_details_ratio: u16,
+    ops_panes: Vec<OpsPanePreference>,
     agent_columns: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct OpsPanePreference {
+    view: String,
+    placement: String,
+    primary_ratio: u16,
+    secondary_ratio: u16,
+    primary_index: u8,
+}
+
 impl TuiPreferences {
-    const VERSION: u32 = 1;
+    const VERSION: u32 = 2;
 
     fn from_state(layout: &TuiLayoutState, table: &PaneTableState) -> Self {
         Self {
@@ -9793,8 +9990,19 @@ impl TuiPreferences {
             dev_placement: layout.dev_placement.label().to_string(),
             dev_primary_ratio: layout.dev_primary_ratio,
             dev_secondary_ratio: layout.dev_secondary_ratio,
-            ops_details_placement: layout.ops_details_placement.label().to_string(),
-            ops_details_ratio: layout.ops_details_ratio,
+            ops_panes: layout::OpsLayoutId::ALL
+                .into_iter()
+                .map(|id| {
+                    let state = layout.ops_panes(id);
+                    OpsPanePreference {
+                        view: id.key().to_string(),
+                        placement: state.placement.label().to_string(),
+                        primary_ratio: state.primary_ratio,
+                        secondary_ratio: state.secondary_ratio,
+                        primary_index: state.primary_index,
+                    }
+                })
+                .collect(),
             agent_columns: table.visible_columns().to_vec(),
         }
     }
@@ -9807,9 +10015,21 @@ impl TuiPreferences {
             placement_from_preference(&self.dev_placement).unwrap_or(layout::PanePlacement::Right);
         layout.dev_primary_ratio = self.dev_primary_ratio.min(100);
         layout.dev_secondary_ratio = self.dev_secondary_ratio.min(100);
-        layout.ops_details_placement = placement_from_preference(&self.ops_details_placement)
-            .unwrap_or(layout::PanePlacement::Right);
-        layout.ops_details_ratio = self.ops_details_ratio.min(100);
+        for id in layout::OpsLayoutId::ALL {
+            let Some(preference) = self.ops_panes.iter().find(|item| item.view == id.key()) else {
+                continue;
+            };
+            layout.set_ops_panes(
+                id,
+                layout::OpsPaneLayoutState {
+                    placement: placement_from_preference(&preference.placement)
+                        .unwrap_or(layout::PanePlacement::Right),
+                    primary_ratio: preference.primary_ratio.min(100),
+                    secondary_ratio: preference.secondary_ratio.min(100),
+                    primary_index: preference.primary_index.min(2),
+                },
+            );
+        }
         table.restore_visible_columns(&AGENT_COLUMNS, &self.agent_columns);
     }
 }
@@ -10274,20 +10494,6 @@ impl TuiContextInfo {
         }
     }
 
-    fn stable_id(&self) -> String {
-        format!("{}/{}/{}", self.application, self.environment, self.server)
-    }
-
-    fn provenance(&self) -> &'static str {
-        if self.application != "no application manifest" && self.dev_eligible {
-            "manifest application environment"
-        } else if self.uses_local_server {
-            "built-in local target"
-        } else {
-            "selected remote or profile target"
-        }
-    }
-
     fn capability(&self, view: DevView) -> Result<(), &'static str> {
         match view {
             DevView::BuildDeploy if !self.dev_eligible => {
@@ -10725,6 +10931,7 @@ fn render_tree(frame: &mut Frame<'_>, app: &TuiApp) {
         context_picker_selected: app.context_switcher.selected,
         context_picker_prefix_height: context_picker_prefix_height(&app.context_switcher),
         ops_details_visible: app.ops_details_requested(),
+        ops_layout_id: app.ops_layout_id(),
         dev_session_status_widths: footer_session_status_widths(app, frame.area().width),
         layout: app.layout.clone(),
     });
@@ -10749,6 +10956,7 @@ fn render_tree(frame: &mut Frame<'_>, app: &TuiApp) {
         InteractionMode::AgentFilter => {}
         InteractionMode::AgentDatasetFilter => render_agent_dataset_filter(frame, app),
         InteractionMode::AgentColumns => render_agent_columns(frame, app),
+        InteractionMode::AgentActions => render_agent_actions(frame, app),
         InteractionMode::OplogFilter => {}
         InteractionMode::MetricsRange => render_metrics_range_form(frame, app),
         InteractionMode::CommandForm => render_command_form(frame, app),
@@ -10797,7 +11005,7 @@ fn render_ops_tabs(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let surface = surface_style();
     frame.render_widget(Paragraph::new("").style(surface), area);
     frame.render_widget(
-        Paragraph::new(Span::styled("├─", surface.fg(visual.border_subtle))),
+        Paragraph::new(Span::styled("│ ", surface.fg(visual.border_subtle))),
         Rect {
             width: area.width.min(2),
             ..area
@@ -10811,7 +11019,7 @@ fn render_ops_tabs(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let active = app.ops.active().index();
     let widths = OpsDestination::ALL
         .iter()
-        .map(|destination| destination.label().chars().count() + 2)
+        .map(|destination| destination.label().chars().count() + 4)
         .collect::<Vec<_>>();
     let mut start = app.ops.tab_offset().min(active);
     while start < active {
@@ -10853,16 +11061,16 @@ fn render_ops_tabs(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     for (visible_index, destination) in OpsDestination::ALL[start..end].iter().enumerate() {
         if visible_index > 0 && x < area.right() {
             frame.render_widget(
-                Paragraph::new(Span::styled("·", surface.fg(visual.border_subtle))),
+                Paragraph::new(Span::styled(" ", surface.fg(visual.border_subtle))),
                 Rect::new(x, area.y, 1, 1),
             );
             x = x.saturating_add(1);
         }
         let selected = *destination == app.ops.active();
         let label = if selected {
-            format!("[{}]", destination.label())
+            format!("[ {} ]", destination.label())
         } else {
-            format!(" {} ", destination.label())
+            format!("( {} )", destination.label())
         };
         let width = (label.chars().count() as u16).min(area.right().saturating_sub(x));
         if width == 0 {
@@ -10930,31 +11138,27 @@ fn render_ops_control_strip(
     }
 }
 
-fn adaptive_ops_pane_layout(area: Rect, horizontal_at: u16, weights: &[u32]) -> PaneLayout {
-    if area.width == 0 || area.height == 0 {
+fn ops_main_subview_pane_layout(
+    area: Rect,
+    state: layout::OpsPaneLayoutState,
+    focused: usize,
+) -> PaneLayout {
+    if area.width < layout::SHELL_COMPACT_WIDTH || area.height < layout::SHELL_COMPACT_HEIGHT {
+        let mut panes = vec![Rect::default(); 3];
+        panes[focused.min(2)] = area;
         return PaneLayout {
-            panes: vec![area; weights.len()],
+            panes,
             dividers: Vec::new(),
         };
     }
-    if area.width >= horizontal_at {
-        PaneLayout::horizontal(area, weights)
-    } else {
-        let total = weights.iter().copied().sum::<u32>().max(1);
-        let panes = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints(
-                weights
-                    .iter()
-                    .map(|weight| Constraint::Ratio((*weight).max(1), total)),
-            )
-            .split(area)
-            .to_vec();
-        PaneLayout {
-            panes,
-            dividers: Vec::new(),
-        }
-    }
+    let (physical, dividers) = layout::ops_main_subview_layout(area, 3, state);
+    let primary = state.primary_index.min(2) as usize;
+    let mut panes = vec![Rect::default(); 3];
+    panes[primary] = physical[0];
+    let mut subviews = (0..3).filter(|index| *index != primary);
+    panes[subviews.next().expect("three panes have two subviews")] = physical[1];
+    panes[subviews.next().expect("three panes have two subviews")] = physical[2];
+    PaneLayout { panes, dividers }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -11012,7 +11216,6 @@ fn selection_window_start(
 
 fn render_ops_overview(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     match app.ops.current_route() {
-        OpsRoute::OverviewServer => render_overview_server(frame, area, app),
         OpsRoute::OverviewIssues => render_overview_issues(frame, area, app),
         _ => render_overview_cockpit(frame, area, app),
     }
@@ -11213,78 +11416,6 @@ fn overview_status_line(
     Line::from(spans)
 }
 
-fn render_overview_server(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
-    let mut lines = vec![
-        overview_value_line("Nested server", app.server.run.status.title()),
-        overview_value_line(
-            "Connected endpoint",
-            app.selected_target.context.stable_id(),
-        ),
-        overview_value_line("Context", app.selected_target.context.provenance()),
-    ];
-    if let Some(ports) = &app.server.run.bound_ports {
-        lines.push(overview_value_line(
-            "Observed ports",
-            format!(
-                "router {} · request {} · MCP {}",
-                ports.router_port, ports.custom_request_port, ports.mcp_port
-            ),
-        ));
-    }
-    lines.push(Line::default());
-    let state = &app.overview.observability;
-    if state.loading && state.value.is_none() {
-        lines.extend(overview_loading_lines(
-            "Checking local observability capability",
-        ));
-    } else if let Some(error) = &state.error {
-        lines.push(overview_error_line(error));
-    } else if let Some(capability) = state
-        .value
-        .as_ref()
-        .and_then(|snapshot| snapshot.capability.as_ref())
-    {
-        for (label, value) in [
-            ("Collector", format!("{:?}", capability.status)),
-            (
-                "Message",
-                capability
-                    .message
-                    .clone()
-                    .unwrap_or_else(|| "none".to_string()),
-            ),
-            (
-                "Exporter",
-                format!(
-                    "{} {}",
-                    capability.exporter_name, capability.exporter_version
-                ),
-            ),
-            (
-                "Sample interval",
-                format!("{} seconds", capability.sample_interval_seconds),
-            ),
-            ("Freshness", overview_capability_freshness(capability)),
-            (
-                "Retention",
-                format!(
-                    "{} days · {}",
-                    capability.retention_days,
-                    overview_bytes(capability.retention_bytes)
-                ),
-            ),
-            ("Discarded points", capability.discarded_points.to_string()),
-        ] {
-            lines.push(overview_value_line(label, value));
-        }
-    } else {
-        lines.push(overview_warning_line(
-            "The selected target does not expose local observability",
-        ));
-    }
-    render_ops_document(frame, area, app, "Overview / Server & collector", lines);
-}
-
 fn render_overview_issues(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let chrome = PaneChrome { area };
     chrome.render_header(
@@ -11361,68 +11492,11 @@ fn render_overview_issues(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     chrome.render_body_boundary(frame, body, &theme());
 }
 
-fn overview_loading_lines(message: impl Into<String>) -> Vec<Line<'static>> {
-    vec![Line::from(Span::styled(
-        format!("◌ {}…", message.into()),
-        Style::default().fg(theme().info),
-    ))]
-}
-
-fn overview_value_line(label: impl Into<String>, value: impl Into<String>) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(
-            format!("{}  ", label.into()),
-            Style::default().fg(theme().text_muted),
-        ),
-        Span::styled(value.into(), Style::default().fg(theme().text)),
-    ])
-}
-
 fn overview_muted_line(value: impl Into<String>) -> Line<'static> {
     Line::from(Span::styled(
         value.into(),
         Style::default().fg(theme().text_muted),
     ))
-}
-
-fn overview_warning_line(value: impl Into<String>) -> Line<'static> {
-    Line::from(Span::styled(
-        value.into(),
-        Style::default().fg(theme().marker),
-    ))
-}
-
-fn overview_error_line(value: impl Into<String>) -> Line<'static> {
-    Line::from(Span::styled(
-        value.into(),
-        Style::default().fg(theme().error),
-    ))
-}
-
-fn overview_capability_freshness(
-    capability: &crate::model::local_observability::LocalObservabilityCapability,
-) -> String {
-    let service = capability
-        .last_service_sample_unix_nanos
-        .map(metric_freshness_label)
-        .unwrap_or_else(|| "no Server samples".to_string());
-    let agent = capability
-        .last_agent_ingest_unix_nanos
-        .map(metric_freshness_label)
-        .unwrap_or_else(|| "no Agent samples".to_string());
-    format!("Server {service} · Agent {agent}")
-}
-
-fn overview_bytes(bytes: u64) -> String {
-    const GIB: u64 = 1024 * 1024 * 1024;
-    const MIB: u64 = 1024 * 1024;
-    if bytes >= GIB && bytes.is_multiple_of(GIB) {
-        format!("{} GiB", bytes / GIB)
-    } else if bytes >= MIB && bytes.is_multiple_of(MIB) {
-        format!("{} MiB", bytes / MIB)
-    } else {
-        format!("{bytes} bytes")
-    }
 }
 
 fn render_ops_stream(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
@@ -12013,11 +12087,12 @@ fn render_activity_map(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
 }
 
 fn render_activity_explorer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, chrome: PaneChrome) {
+    let pane_state = app.ops_pane_layout();
     let (list_pane, divider, details_pane) = layout::ops_pane_regions(
         area,
         app.activity.details_visible,
-        app.layout.ops_details_placement,
-        app.layout.ops_details_ratio,
+        pane_state.placement,
+        pane_state.primary_ratio,
     );
     app.geometry.remove_region(RegionKind::OpsDetails);
     app.geometry.remove_region(RegionKind::OpsDetailsSplit);
@@ -12734,10 +12809,15 @@ fn render_ops_metrics(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         return;
     }
 
-    let pane_layout = adaptive_ops_pane_layout(body, 100, &[31, 31, 38]);
-    render_metrics_families(frame, pane_layout.panes[0], chrome, app);
-    render_metrics_series(frame, pane_layout.panes[1], chrome, app);
-    render_metrics_chart(frame, pane_layout.panes[2], chrome, app);
+    let focus = match app.metrics.focus {
+        MetricsFocus::Chart => 0,
+        MetricsFocus::Families => 1,
+        MetricsFocus::Series => 2,
+    };
+    let pane_layout = ops_main_subview_pane_layout(body, app.ops_pane_layout(), focus);
+    render_metrics_chart(frame, pane_layout.panes[0], chrome, app);
+    render_metrics_families(frame, pane_layout.panes[1], chrome, app);
+    render_metrics_series(frame, pane_layout.panes[2], chrome, app);
     chrome.render_dividers(frame, &pane_layout.dividers, &theme());
     chrome.render_body_boundary(frame, outer_body, &theme());
 }
@@ -13727,9 +13807,14 @@ fn render_ops_resources(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     }];
     render_ops_control_strip(frame, controls, app, &groups, None);
 
-    let pane_layout = adaptive_ops_pane_layout(body, 96, &[28, 36, 36]);
-    render_resource_kinds(frame, pane_layout.panes[0], chrome, app);
-    render_resource_rows(frame, pane_layout.panes[1], chrome, app);
+    let focus = match app.resources.focus() {
+        resources::ResourceFocus::Items => 0,
+        resources::ResourceFocus::Kinds => 1,
+        resources::ResourceFocus::Details => 2,
+    };
+    let pane_layout = ops_main_subview_pane_layout(body, app.ops_pane_layout(), focus);
+    render_resource_rows(frame, pane_layout.panes[0], chrome, app);
+    render_resource_kinds(frame, pane_layout.panes[1], chrome, app);
     render_resource_detail(frame, pane_layout.panes[2], chrome, app);
     chrome.render_dividers(frame, &pane_layout.dividers, &theme());
     chrome.render_body_boundary(frame, outer_body, &theme());
@@ -14373,17 +14458,20 @@ fn render_ops_deployment_history(
 
 fn render_ops_deployment_revision(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, revision: u64) {
     let title = format!("Deployments / Revision {revision}");
-    let mut lines = Vec::new();
-    if let Some(error) = &app.deployments.error {
-        lines.push(
-            Notice {
-                kind: NoticeKind::Error,
-                message: error,
-            }
-            .line(&theme()),
-        );
-    }
+    let chrome = PaneChrome { area };
+    chrome.render_header(frame, area, &title, PaneFocus::Active, &theme());
+    let outer_body = chrome.body_area(area);
     let Some(details) = app.deployments.details.get(&revision) else {
+        let mut lines = Vec::new();
+        if let Some(error) = &app.deployments.error {
+            lines.push(
+                Notice {
+                    kind: NoticeKind::Error,
+                    message: error,
+                }
+                .line(&theme()),
+            );
+        }
         if app.deployments.loading {
             lines.push(Notice::animated_loading(
                 "Loading revision details",
@@ -14399,74 +14487,207 @@ fn render_ops_deployment_revision(frame: &mut Frame<'_>, area: Rect, app: &TuiAp
                 .line(&theme()),
             );
         }
-        render_deployment_document(frame, area, app, &title, lines);
+        frame.render_widget(
+            Paragraph::new(lines).style(surface_style()),
+            chrome.content_area(outer_body),
+        );
+        chrome.render_body_boundary(frame, outer_body, &theme());
         return;
     };
-    lines.push(
-        FieldRow {
-            label: "Hash",
-            value: &details.hash,
-            label_width: 8,
-        }
-        .line(&theme()),
-    );
-    let mut previous_kind = None;
-    for entity in &details.entities {
-        if previous_kind != Some(entity.kind) {
-            lines.push(Line::default());
-            lines.push(
-                SectionHeading {
-                    title: entity.kind.label(),
-                    detail: None,
-                }
-                .line(&theme()),
-            );
-            previous_kind = Some(entity.kind);
-        }
-        lines.push(
-            FieldRow {
-                label: &entity.name,
-                value: &entity.detail,
-                label_width: 28,
-            }
-            .line(&theme()),
-        );
-    }
-    if details.entities.is_empty() {
-        lines.push(
-            Notice {
-                kind: NoticeKind::Empty,
-                message: "This revision contains no deployable entities",
-            }
-            .line(&theme()),
-        );
-    }
-    render_deployment_document(frame, area, app, &title, lines);
-}
-
-fn render_deployment_document(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    app: &TuiApp,
-    title: &str,
-    lines: Vec<Line<'static>>,
-) {
-    let [header, body] = Layout::default()
+    let [summary_row, body] = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(1), Constraint::Min(1)])
-        .areas(area);
-    PaneHeader {
-        title,
-        focus: PaneFocus::Active,
-        left_connector: Some("├"),
-        ending: PaneEnding::Top,
-    }
-    .render(frame, header, &theme());
-    app.geometry.add_region(RegionKind::OpsList, body);
-    let pane_layout = PaneLayout::horizontal(body, &[1]);
-    let Some(region) = pane_layout.regions(&[lines.len()]).into_iter().next() else {
-        return;
+        .areas(outer_body);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("Hash  ", Style::default().fg(theme().text_muted)),
+            Span::styled(
+                details.hash.clone(),
+                Style::default().fg(theme().text_secondary),
+            ),
+            Span::styled(
+                "  ·  enter compare with predecessor",
+                Style::default().fg(theme().text_muted),
+            ),
+        ]))
+        .style(surface_style()),
+        chrome.content_area(summary_row),
+    );
+
+    let focus = match app.deployments.explorer_focus {
+        DeploymentExplorerFocus::Entries => 0,
+        DeploymentExplorerFocus::Kinds => 1,
+        DeploymentExplorerFocus::Details => 2,
     };
+    let pane_layout = ops_main_subview_pane_layout(body, app.ops_pane_layout(), focus);
+    render_deployment_revision_entries(frame, pane_layout.panes[0], chrome, app, details);
+    render_deployment_revision_kinds(frame, pane_layout.panes[1], chrome, app, details);
+    render_deployment_revision_details(frame, pane_layout.panes[2], chrome, app, details);
+    chrome.render_dividers(frame, &pane_layout.dividers, &theme());
+    chrome.render_body_boundary(frame, outer_body, &theme());
+}
+
+fn render_deployment_revision_kinds(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    chrome: PaneChrome,
+    app: &TuiApp,
+    details: &deployments::DeploymentRevisionDetails,
+) {
+    chrome.render_header(
+        frame,
+        area,
+        "Categories",
+        if app.deployments.explorer_focus == DeploymentExplorerFocus::Kinds {
+            PaneFocus::Active
+        } else {
+            PaneFocus::Idle
+        },
+        &theme(),
+    );
+    let body = chrome.body_area(area);
+    let content = chrome.content_area(body);
+    app.geometry
+        .add_region(RegionKind::DeploymentKinds, content);
+    let lines = deployments::DeploymentEntityKind::ALL
+        .iter()
+        .enumerate()
+        .map(|(index, kind)| {
+            let count = details
+                .entities
+                .iter()
+                .filter(|entity| entity.kind == *kind)
+                .count();
+            metric_selection_line(
+                format!("{}  {count}", kind.label()),
+                index == app.deployments.selected_kind,
+                content.width,
+            )
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(lines).style(surface_style()), content);
+    chrome.render_body_boundary(frame, body, &theme());
+}
+
+fn render_deployment_revision_entries(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    chrome: PaneChrome,
+    app: &TuiApp,
+    details: &deployments::DeploymentRevisionDetails,
+) {
+    let kind = app.deployments.selected_kind();
+    chrome.render_header(
+        frame,
+        area,
+        kind.label(),
+        if app.deployments.explorer_focus == DeploymentExplorerFocus::Entries {
+            PaneFocus::Active
+        } else {
+            PaneFocus::Idle
+        },
+        &theme(),
+    );
+    let body = chrome.body_area(area);
+    let content = chrome.content_area(body);
+    app.geometry
+        .add_region(RegionKind::DeploymentEntries, content);
+    let entities = details
+        .entities
+        .iter()
+        .filter(|entity| entity.kind == kind)
+        .collect::<Vec<_>>();
+    let lines = if entities.is_empty() {
+        vec![
+            Notice {
+                kind: NoticeKind::Empty,
+                message: "No entries in this category for this revision",
+            }
+            .line(&theme()),
+        ]
+    } else {
+        entities
+            .iter()
+            .enumerate()
+            .map(|(index, entity)| {
+                metric_selection_line(
+                    entity.name.clone(),
+                    index == app.deployments.selected_entity,
+                    content.width,
+                )
+            })
+            .collect()
+    };
+    frame.render_widget(Paragraph::new(lines).style(surface_style()), content);
+    chrome.render_body_boundary(frame, body, &theme());
+}
+
+fn render_deployment_revision_details(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    chrome: PaneChrome,
+    app: &TuiApp,
+    details: &deployments::DeploymentRevisionDetails,
+) {
+    chrome.render_header(
+        frame,
+        area,
+        "Details",
+        if app.deployments.explorer_focus == DeploymentExplorerFocus::Details {
+            PaneFocus::Active
+        } else {
+            PaneFocus::Idle
+        },
+        &theme(),
+    );
+    let body = chrome.body_area(area);
+    let kind = app.deployments.selected_kind();
+    let entity = details
+        .entities
+        .iter()
+        .filter(|entity| entity.kind == kind)
+        .nth(app.deployments.selected_entity);
+    let lines = entity.map_or_else(
+        || {
+            vec![
+                Notice {
+                    kind: NoticeKind::Empty,
+                    message: "Select an entry to inspect its stored revision data",
+                }
+                .line(&theme()),
+            ]
+        },
+        |entity| {
+            vec![
+                FieldRow {
+                    label: "Type",
+                    value: entity.kind.item_label(),
+                    label_width: 12,
+                }
+                .line(&theme()),
+                FieldRow {
+                    label: "Name",
+                    value: &entity.name,
+                    label_width: 12,
+                }
+                .line(&theme()),
+                FieldRow {
+                    label: "Summary",
+                    value: &entity.detail,
+                    label_width: 12,
+                }
+                .line(&theme()),
+                Line::default(),
+                Line::from(Span::styled(
+                    entity.fingerprint.clone(),
+                    Style::default().fg(theme().text_secondary),
+                )),
+            ]
+        },
+    );
+    let region = chrome.region(body, lines.len());
+    app.geometry
+        .add_region(RegionKind::DeploymentDetails, region.content_area);
     app.deployments.content_height.set(lines.len());
     app.deployments
         .viewport_height
@@ -14482,7 +14703,7 @@ fn render_deployment_document(
             slot.area,
         );
     }
-    pane_layout.render_body_boundaries(frame, &[region], &theme());
+    chrome.render_body_boundary(frame, body, &theme());
 }
 
 fn render_ops_deployment_compare(
@@ -14631,9 +14852,14 @@ fn render_ops_deployment_compare(
         })
         .collect::<Vec<_>>();
     let tones = owned_tones.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    let detail_height = if table_body.height >= 8 { 5 } else { 0 };
+    let [changes_body, detail_body] = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(detail_height)])
+        .areas(table_body);
     render_deployment_table(
         frame,
-        table_body,
+        changes_body,
         app,
         &DEPLOYMENT_CHANGE_COLUMNS,
         &rows,
@@ -14642,6 +14868,48 @@ fn render_ops_deployment_compare(
             .selected_change
             .min(changes.len().saturating_sub(1)),
     );
+    if detail_body.height > 0
+        && let Some(change) = changes.get(
+            app.deployments
+                .selected_change
+                .min(changes.len().saturating_sub(1)),
+        )
+    {
+        let before = change
+            .before
+            .as_deref()
+            .unwrap_or("unavailable in base revision");
+        let after = change
+            .after
+            .as_deref()
+            .unwrap_or("unavailable in target revision");
+        frame.render_widget(
+            Paragraph::new(vec![
+                SectionHeading {
+                    title: "Selected change",
+                    detail: Some(change.name.as_str()),
+                }
+                .line(&theme()),
+                FieldRow {
+                    label: "Before",
+                    value: before,
+                    label_width: 10,
+                }
+                .line(&theme()),
+                FieldRow {
+                    label: "After",
+                    value: after,
+                    label_width: 10,
+                }
+                .line(&theme()),
+            ])
+            .style(surface_style())
+            .wrap(Wrap { trim: false }),
+            chrome.content_area(detail_body),
+        );
+        app.geometry
+            .add_region(RegionKind::DeploymentDetails, detail_body);
+    }
     chrome.render_body_boundary(frame, outer_body, &theme());
 }
 
@@ -15227,15 +15495,12 @@ fn render_shell_header(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     ContextHeader {
         pairs: &[
             ContextPair {
-                label: "app",
                 value: &app.selected_target.context.application,
             },
             ContextPair {
-                label: "env",
                 value: &app.selected_target.context.environment,
             },
             ContextPair {
-                label: "server",
                 value: &app.selected_target.context.server,
             },
         ],
@@ -15853,6 +16118,7 @@ fn render_dev_workspace(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         context_picker_selected: app.context_switcher.selected,
         context_picker_prefix_height: context_picker_prefix_height(&app.context_switcher),
         ops_details_visible: false,
+        ops_layout_id: app.ops_layout_id(),
         dev_session_status_widths: [0, 0],
         layout: app.layout.clone(),
     };
@@ -16136,9 +16402,6 @@ fn help_lines(app: &TuiApp, width: usize) -> Vec<Line<'static>> {
                 "enter / click",
                 "Open owning destination",
             );
-            push_raw_help(&mut lines, width, "esc", "Return to Overview");
-        } else if matches!(app.ops.current_route(), OpsRoute::OverviewServer) {
-            push_raw_help(&mut lines, width, "ctrl+r", "Refresh Overview status");
             push_raw_help(&mut lines, width, "esc", "Return to Overview");
         } else {
             push_raw_help(&mut lines, width, "up / down", "Select a destination");
@@ -17949,6 +18212,80 @@ fn render_quit_blocked(frame: &mut Frame<'_>, app: &TuiApp) {
     let area = content_popup_rect(frame.area(), 58, lines.len() as u16 + 4);
     OverlayFrame {
         title: Some("Quit with active work"),
+    }
+    .render_aligned(frame, area, lines, Alignment::Left, &theme());
+}
+
+fn render_agent_actions(frame: &mut Frame<'_>, app: &TuiApp) {
+    let Some(state) = app.agent_actions.as_ref() else {
+        return;
+    };
+    let area = content_popup_rect(frame.area(), 52, 12);
+    let content = OverlayFrame::content_area(area);
+    let identity = format!("{}/{}", state.identity.component, state.identity.agent_id);
+    let mut lines = vec![
+        Line::from(Span::styled(
+            fit_middle(&identity, content.width as usize),
+            Style::default()
+                .fg(theme().text_secondary)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .alignment(Alignment::Center),
+        Line::default(),
+    ];
+    lines.extend(
+        AgentAction::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(index, action)| {
+                let selected = index == state.selected;
+                Line::from(vec![
+                    Span::styled(
+                        if selected { "▌ " } else { "  " },
+                        Style::default().fg(if selected {
+                            theme().accent
+                        } else {
+                            theme().text_muted
+                        }),
+                    ),
+                    Span::styled(
+                        action.label(),
+                        Style::default()
+                            .fg(if selected {
+                                theme().text
+                            } else {
+                                theme().text_secondary
+                            })
+                            .bg(if selected {
+                                theme().table_selected_even_background
+                            } else {
+                                theme().surface
+                            }),
+                    ),
+                ])
+            }),
+    );
+    lines.push(Line::default());
+    lines.push(shortcut_line(
+        &[
+            KeyHint {
+                key: "↑/↓",
+                label: "Choose",
+            },
+            KeyHint {
+                key: "enter",
+                label: "Open",
+            },
+            KeyHint {
+                key: "esc",
+                label: "Close",
+            },
+        ],
+        &theme(),
+        Alignment::Center,
+    ));
+    OverlayFrame {
+        title: Some("Agent actions"),
     }
     .render_aligned(frame, area, lines, Alignment::Left, &theme());
 }
@@ -20149,8 +20486,12 @@ mod tests {
         app.layout.dev_placement = layout::PanePlacement::Bottom;
         app.layout.dev_primary_ratio = 63;
         app.layout.dev_secondary_ratio = 41;
-        app.layout.ops_details_placement = layout::PanePlacement::Bottom;
-        app.layout.ops_details_ratio = 57;
+        app.layout
+            .ops_panes_mut(layout::OpsLayoutId::Agents)
+            .placement = layout::PanePlacement::Bottom;
+        app.layout
+            .ops_panes_mut(layout::OpsLayoutId::Agents)
+            .primary_ratio = 57;
         app.agents
             .table
             .set_column_visible(&AGENT_COLUMNS, "pending", true);
@@ -21801,11 +22142,19 @@ mod tests {
         assert_eq!(app.agents.focus, AgentOverviewFocus::Details);
         assert!(app.agents.details_scroll > 0);
 
-        let old_ratio = app.layout.ops_details_ratio;
+        let old_ratio = app
+            .layout
+            .ops_panes(layout::OpsLayoutId::Agents)
+            .primary_ratio;
         app.handle_key(modified_key(KeyCode::Char('x'), KeyModifiers::CONTROL));
         app.handle_key(key(KeyCode::Char('l')));
         app.handle_key(key(KeyCode::Right));
-        assert!(app.layout.ops_details_ratio > old_ratio);
+        assert!(
+            app.layout
+                .ops_panes(layout::OpsLayoutId::Agents)
+                .primary_ratio
+                > old_ratio
+        );
     }
 
     #[test]
@@ -21817,13 +22166,21 @@ mod tests {
         app.handle_key(key(KeyCode::Char('c')));
         assert_eq!(app.mode, InteractionMode::AgentFilter);
 
-        let old_ratio = app.layout.ops_details_ratio;
+        let old_ratio = app
+            .layout
+            .ops_panes(layout::OpsLayoutId::Agents)
+            .primary_ratio;
         app.handle_key(modified_key(KeyCode::Char('x'), KeyModifiers::CONTROL));
         app.handle_key(key(KeyCode::Char('l')));
         app.handle_key(key(KeyCode::Right));
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.mode, InteractionMode::AgentFilter);
-        assert!(app.layout.ops_details_ratio > old_ratio);
+        assert!(
+            app.layout
+                .ops_panes(layout::OpsLayoutId::Agents)
+                .primary_ratio
+                > old_ratio
+        );
 
         app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.mode, InteractionMode::Normal);
@@ -22062,19 +22419,11 @@ mod tests {
     }
 
     #[test]
-    fn overview_server_and_issue_routes_are_retained_and_actionable() {
+    fn overview_issues_link_to_the_owning_destination() {
         let mut app = test_app();
         app.ops.select(OpsDestination::Overview);
-        app.overview.selected_item = 6;
-        app.handle_key(key(KeyCode::Enter));
-        assert_eq!(app.ops.current_route(), &OpsRoute::OverviewServer);
-        let frame = render_app_text_at(&app, 80, 20);
-        assert!(frame.contains("Overview / Server & collector"), "{frame}");
-
-        app.handle_key(key(KeyCode::Esc));
-        assert_eq!(app.ops.current_route(), &OpsRoute::Root);
         app.overview.observability.value = Some(OverviewObservability { capability: None });
-        app.overview.selected_item = 7;
+        app.overview.selected_item = 6;
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.ops.current_route(), &OpsRoute::OverviewIssues);
         let frame = render_app_text_at(&app, 80, 20);
@@ -22084,7 +22433,7 @@ mod tests {
         );
 
         app.handle_key(key(KeyCode::Enter));
-        assert_eq!(app.ops.current_route(), &OpsRoute::OverviewServer);
+        assert_eq!(app.ops.active(), OpsDestination::Metrics);
     }
 
     #[test]
@@ -23422,10 +23771,18 @@ mod tests {
         assert!(app.geometry.region(RegionKind::OpsDetailsSplit).is_none());
 
         render_app_text_at(&app, 120, 30);
-        let old_ratio = app.layout.ops_details_ratio;
+        let old_ratio = app
+            .layout
+            .ops_panes(layout::OpsLayoutId::Oplog)
+            .primary_ratio;
         app.mode.replace(InteractionMode::Layout);
         app.handle_key(key(KeyCode::Right));
-        assert!(app.layout.ops_details_ratio > old_ratio);
+        assert!(
+            app.layout
+                .ops_panes(layout::OpsLayoutId::Oplog)
+                .primary_ratio
+                > old_ratio
+        );
         app.handle_key(key(KeyCode::Char('d')));
         assert!(!app.activity.details_visible);
         render_app_text_at(&app, 120, 30);
