@@ -80,16 +80,16 @@ use crate::tui::terminal_screen::TerminalScreen;
 use crate::tui::visual::active_style;
 use crate::tui::visual::{TuiVisualStyle, with_style};
 use crate::tui::widgets::{
-    ActionButton, CellPolicy, CellTone, CollectionQueryBar, ColumnChooserState, CommandMarker,
-    CommandRow, ContextHeader, ContextPair, ControlChoice, ControlGroup, ControlStrip,
-    CursorCollectionState, DecisionTableRow, FieldRow, FooterStatusCluster, FooterStatusItem,
-    HelpRow, JsonDocument, KeyHint, NavigationRow, Notice, NoticeKind, OverlayFrame, PaneChrome,
-    PaneFocus, PaneHeaderStatus, PaneLayout, PaneScrollbarSlot, PaneStatusTone, PaneTable,
-    PaneTableCell, PaneTableCellSpan, PaneTableColumn, PaneTableState, RelatedAction,
-    RelatedActions, ReviewFieldRow, ScrollableDocument, SearchInput, SectionHeading, SelectableRow,
-    ShortcutRow, StatusKind, StatusMarker, WorkspaceItem, WorkspaceSelector, fit,
-    pane_table_virtual_width, render_scrollbar, responsive_table_columns, shortcut_line,
-    wrap_styled_line,
+    ActionButton, BreadcrumbBar, BreadcrumbItem, CellPolicy, CellTone, CollectionQueryBar,
+    ColumnChooserState, CommandMarker, CommandRow, ContextHeader, ContextPair, ControlChoice,
+    ControlGroup, ControlStrip, CursorCollectionState, DecisionTableRow, FieldRow,
+    FooterStatusCluster, FooterStatusItem, HelpRow, JsonDocument, KeyHint, NavigationRow, Notice,
+    NoticeKind, OverlayFrame, PaneChrome, PaneFocus, PaneHeaderStatus, PaneLayout,
+    PaneScrollbarSlot, PaneStatusTone, PaneTable, PaneTableCell, PaneTableCellSpan,
+    PaneTableColumn, PaneTableState, RelatedAction, RelatedActions, ReviewFieldRow,
+    ScrollableDocument, SearchInput, SectionHeading, SelectableRow, ShortcutRow, StatusKind,
+    StatusMarker, WorkspaceItem, WorkspaceSelector, fit, pane_table_virtual_width,
+    render_scrollbar, responsive_table_columns, shortcut_line, wrap_styled_line,
 };
 use crossterm::event::{
     Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
@@ -1222,20 +1222,7 @@ impl TuiApp {
             }
             KeyCode::Esc if self.active_workspace == Workspace::Ops => {
                 if self.ops.pop_route() {
-                    match self.ops.active() {
-                        OpsDestination::Oplog => {
-                            self.invalidate_activity();
-                            self.refresh_activity(event_tx);
-                        }
-                        OpsDestination::Deployments => {
-                            let visible = self.deployment_history_visible_len();
-                            self.deployments.selected =
-                                self.deployments.selected.min(visible.saturating_sub(1));
-                            self.deployments.table_first_visible.set(0);
-                            self.deployments.scroll = 0;
-                        }
-                        _ => {}
-                    }
+                    self.finish_ops_route_unwind(event_tx);
                 }
             }
             KeyCode::Enter
@@ -2589,6 +2576,9 @@ impl TuiApp {
             }
             Some(RegionKind::OpsLink(destination)) => {
                 self.open_related_destination(destination, event_tx)
+            }
+            Some(RegionKind::OpsBreadcrumb { destination, depth }) => {
+                self.navigate_ops_breadcrumb(destination, depth, event_tx)
             }
             Some(RegionKind::AgentSsh) => self.open_agent_ssh(event_tx),
             Some(RegionKind::AgentSshInput) if self.ssh.status == SshStatus::Ready => {
@@ -4090,6 +4080,36 @@ impl TuiApp {
             OpsDestination::Overview
             | OpsDestination::Deployments
             | OpsDestination::Configuration => {}
+        }
+    }
+
+    fn navigate_ops_breadcrumb(
+        &mut self,
+        destination: OpsDestination,
+        depth: usize,
+        event_tx: Option<&TuiEventSender>,
+    ) {
+        self.active_workspace = Workspace::Ops;
+        self.restore_default_mode();
+        if self.ops.truncate_route(destination, depth) {
+            self.finish_ops_route_unwind(event_tx);
+        }
+    }
+
+    fn finish_ops_route_unwind(&mut self, event_tx: Option<&TuiEventSender>) {
+        match self.ops.active() {
+            OpsDestination::Oplog => {
+                self.invalidate_activity();
+                self.refresh_activity(event_tx);
+            }
+            OpsDestination::Deployments => {
+                let visible = self.deployment_history_visible_len();
+                self.deployments.selected =
+                    self.deployments.selected.min(visible.saturating_sub(1));
+                self.deployments.table_first_visible.set(0);
+                self.deployments.scroll = 0;
+            }
+            _ => {}
         }
     }
 
@@ -11365,6 +11385,73 @@ fn render_ops_tabs(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     }
 }
 
+fn render_ops_route_header(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let destination = app.ops.active();
+    let route = app.ops.route(destination);
+    let mut labels = Vec::with_capacity(route.len());
+    for (depth, entry) in route.iter().enumerate() {
+        let label = if depth == 0 {
+            destination.label().to_string()
+        } else {
+            ops_route_breadcrumb_label(app, entry)
+        };
+        labels.push(label);
+    }
+    let items = labels
+        .iter()
+        .enumerate()
+        .map(|(index, label)| BreadcrumbItem {
+            label,
+            current: index + 1 == labels.len(),
+        })
+        .collect::<Vec<_>>();
+    let regions = BreadcrumbBar { items: &items }.render(frame, area, &theme());
+    for (depth, region) in regions.into_iter().enumerate() {
+        if let Some(region) = region {
+            app.geometry
+                .add_region(RegionKind::OpsBreadcrumb { destination, depth }, region);
+        }
+    }
+}
+
+fn ops_route_breadcrumb_label(app: &TuiApp, route: &OpsRoute) -> String {
+    match route {
+        OpsRoute::Root => app.ops.active().label().to_string(),
+        OpsRoute::OverviewIssues => "Issues".to_string(),
+        OpsRoute::Agent(identity) => identity.agent_id.clone(),
+        OpsRoute::Ssh(_) => "SSH".to_string(),
+        OpsRoute::Oplog(route) => {
+            let scope = match route.agents.as_slice() {
+                [] => "Environment".to_string(),
+                [agent] => agent.agent_id.clone(),
+                agents => format!("{} Agents", agents.len()),
+            };
+            route
+                .focus
+                .as_ref()
+                .map_or(scope.clone(), |entry| format!("{scope} · #{}", entry.index))
+        }
+        OpsRoute::Stream(identity) => identity.agent_id.clone(),
+        OpsRoute::MetricsPanel(panel_id) => app
+            .metrics
+            .dashboard
+            .as_ref()
+            .and_then(|dashboard| {
+                dashboard
+                    .panels
+                    .iter()
+                    .find(|panel| panel.id.as_str() == panel_id.as_str())
+            })
+            .map(|panel| panel.title.clone())
+            .unwrap_or_else(|| panel_id.clone()),
+        OpsRoute::DeploymentHistory => "History".to_string(),
+        OpsRoute::DeploymentRevision(revision) => format!("Revision {revision}"),
+        OpsRoute::DeploymentCompare(route) => {
+            format!("r{} → r{}", route.base_revision, route.target_revision)
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum RelatedTarget {
     Destination(OpsDestination),
@@ -11689,13 +11776,7 @@ fn overview_status_line(
 
 fn render_overview_issues(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let chrome = PaneChrome { area };
-    chrome.render_header(
-        frame,
-        area,
-        "Overview / Issues",
-        PaneFocus::Active,
-        &theme(),
-    );
+    render_ops_route_header(frame, area, app);
     let body = chrome.body_area(area);
     let content = chrome.content_area(body);
     let issues = app.overview_issues();
@@ -11776,10 +11857,6 @@ fn render_ops_stream(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         .ops
         .current_stream()
         .or_else(|| app.stream.target.as_ref());
-    let title = target.map_or_else(
-        || "Stream".to_string(),
-        |target| format!("Stream / {}", target.agent_id),
-    );
     let mut status_lines = vec![stream_status_line(app, target, area.width as usize)];
     if let StreamStatus::Reconnecting {
         attempt,
@@ -11811,7 +11888,7 @@ fn render_ops_stream(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let status_height = status_lines
         .len()
         .min(area.height.saturating_sub(1) as usize) as u16;
-    chrome.render_header(frame, area, &title, PaneFocus::Active, &theme());
+    render_ops_route_header(frame, area, app);
     let target_available = target.is_some();
     let related_links = [
         (
@@ -12032,7 +12109,7 @@ fn format_bytes(bytes: usize) -> String {
 
 fn render_ops_activity(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let chrome = PaneChrome { area };
-    chrome.render_header(frame, area, "Oplog", PaneFocus::Active, &theme());
+    render_ops_route_header(frame, area, app);
     let outer_body = chrome.body_area(area);
     let [related_row, controls_row, query_row, map_row, body] = Layout::default()
         .direction(Direction::Vertical)
@@ -13108,10 +13185,7 @@ fn render_ops_metric_panel_route(frame: &mut Frame<'_>, area: Rect, app: &TuiApp
         .dashboard
         .as_ref()
         .and_then(|dashboard| dashboard.panels.iter().find(|panel| panel.id == panel_id));
-    let title = panel
-        .map(|panel| format!("Metrics / {}", panel.title))
-        .unwrap_or_else(|| "Metrics / unavailable panel".to_string());
-    chrome.render_header(frame, area, &title, PaneFocus::Active, &theme());
+    render_ops_route_header(frame, area, app);
     let outer_body = chrome.body_area(area);
     let body = chrome.content_area(outer_body);
     let Some(panel) = panel else {
@@ -14382,10 +14456,6 @@ fn render_ops_agent_overview(
         .agents
         .iter()
         .find(|agent| agent.identity() == *identity);
-    let title = format!(
-        "Agents / {}",
-        fit_middle(&identity.agent_id, area.width.saturating_sub(16) as usize)
-    );
     let lines = build_ops_agent_details_lines(
         agent,
         app.agents.included.len(),
@@ -14411,16 +14481,12 @@ fn render_ops_agent_overview(
         ),
         (RelatedTarget::AgentSsh, "SSH", true),
     ];
-    render_ops_document(frame, area, app, &title, lines, &links);
+    render_ops_document(frame, area, app, lines, &links);
 }
 
 fn render_ops_ssh(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, identity: &AgentIdentity) {
     let chrome = PaneChrome { area };
-    let title = format!(
-        "Agents / {} / SSH",
-        fit_middle(&identity.agent_id, area.width.saturating_sub(22) as usize)
-    );
-    chrome.render_header(frame, area, &title, PaneFocus::Active, &theme());
+    render_ops_route_header(frame, area, app);
     PaneHeaderStatus {
         label: app.ssh.status.label(),
         tone: match app.ssh.status {
@@ -14792,12 +14858,7 @@ fn render_ops_deployment_history(
         ));
     }
 
-    let title = if recent_only {
-        "Deployments / Current & recent"
-    } else {
-        "Deployments / All History"
-    };
-    chrome.render_header(frame, area, title, PaneFocus::Active, &theme());
+    render_ops_route_header(frame, area, app);
     let outer_body = chrome.body_area(area);
     let status_height = lines.len().min(outer_body.height as usize) as u16;
     let [status_row, table_body] = Layout::default()
@@ -14860,9 +14921,8 @@ fn render_ops_deployment_history(
 }
 
 fn render_ops_deployment_revision(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, revision: u64) {
-    let title = format!("Deployments / Revision {revision}");
     let chrome = PaneChrome { area };
-    chrome.render_header(frame, area, &title, PaneFocus::Active, &theme());
+    render_ops_route_header(frame, area, app);
     let outer_body = chrome.body_area(area);
     let Some(details) = app.deployments.details.get(&revision) else {
         let mut lines = Vec::new();
@@ -15134,13 +15194,7 @@ fn render_ops_deployment_compare(
     focus: DeploymentCompareFocus,
 ) {
     let chrome = PaneChrome { area };
-    chrome.render_header(
-        frame,
-        area,
-        "Deployments / Compare",
-        PaneFocus::Active,
-        &theme(),
-    );
+    render_ops_route_header(frame, area, app);
     let outer_body = chrome.body_area(area);
     let [selector_row, table_body] = Layout::default()
         .direction(Direction::Vertical)
@@ -15415,12 +15469,11 @@ fn render_ops_document(
     frame: &mut Frame<'_>,
     area: Rect,
     app: &TuiApp,
-    title: &str,
     lines: Vec<Line<'static>>,
     links: &[(RelatedTarget, &str, bool)],
 ) {
     let chrome = PaneChrome { area };
-    chrome.render_header(frame, area, title, PaneFocus::Active, &theme());
+    render_ops_route_header(frame, area, app);
     let outer_body = chrome.body_area(area);
     let [related, body] = Layout::default()
         .direction(Direction::Vertical)
@@ -20852,6 +20905,53 @@ mod tests {
             None,
         );
         assert_eq!(app.ops.active(), OpsDestination::Metrics);
+    }
+
+    #[test]
+    fn ops_breadcrumbs_render_route_depth_and_click_back_to_ancestors() {
+        let mut app = test_app();
+        let agent = AgentIdentity {
+            component: "component".to_string(),
+            agent_id: "Agent(\"breadcrumb-target\")".to_string(),
+        };
+        app.ops.open_agent(agent.clone());
+        app.ops.open_ssh(agent);
+
+        let frame = render_app_text_at(&app, 100, 24);
+        assert!(
+            frame.contains("Agents / Agent(\"breadcrumb-target\") / SSH"),
+            "{frame}"
+        );
+        let agent_crumb = snapshot_region(
+            &app,
+            RegionKind::OpsBreadcrumb {
+                destination: OpsDestination::Agents,
+                depth: 1,
+            },
+        );
+        app.handle_mouse(
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                agent_crumb.x,
+                agent_crumb.y,
+            ),
+            None,
+        );
+        assert!(matches!(app.ops.current_route(), OpsRoute::Agent(_)));
+
+        render_app_text_at(&app, 100, 24);
+        let root = snapshot_region(
+            &app,
+            RegionKind::OpsBreadcrumb {
+                destination: OpsDestination::Agents,
+                depth: 0,
+            },
+        );
+        app.handle_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), root.x, root.y),
+            None,
+        );
+        assert_eq!(app.ops.current_route(), &OpsRoute::Root);
     }
 
     #[test]

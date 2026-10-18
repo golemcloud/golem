@@ -110,7 +110,7 @@
 - [x] Persist right/bottom placement, both ratios, and promoted main pane per
   multi-pane Ops view.
 - [x] Add the Agent action chooser for Details, Oplog, Metrics, Stream, and SSH.
-- [ ] Add typed, pointer-addressable breadcrumbs with middle elision for long
+- [x] Add typed, pointer-addressable breadcrumbs with middle elision for long
   AgentIDs and deep deployment routes.
 - [x] Make Agent, Metrics, Oplog, and Stream scope handoffs visible in-page.
 - [x] Rebuild Oplog as a navigable master/details journal and forensic viewer.

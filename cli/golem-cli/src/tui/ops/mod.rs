@@ -205,7 +205,14 @@ impl OpsApp {
 
     pub(super) fn open_ssh(&mut self, agent: AgentIdentity) {
         self.active = OpsDestination::Agents;
-        self.routes[OpsDestination::Agents.index()].push(OpsRoute::Ssh(agent));
+        let routes = &mut self.routes[OpsDestination::Agents.index()];
+        if matches!(routes.last(), Some(OpsRoute::Ssh(current)) if current == &agent) {
+            return;
+        }
+        if !matches!(routes.last(), Some(OpsRoute::Agent(current)) if current == &agent) {
+            routes.push(OpsRoute::Agent(agent.clone()));
+        }
+        routes.push(OpsRoute::Ssh(agent));
     }
 
     pub(super) fn open_overview_issues(&mut self) {
@@ -274,6 +281,18 @@ impl OpsApp {
             return false;
         }
         route.pop();
+        true
+    }
+
+    pub(super) fn truncate_route(&mut self, destination: OpsDestination, depth: usize) -> bool {
+        let route = &mut self.routes[destination.index()];
+        let target_len = depth.saturating_add(1).min(route.len());
+        if target_len == route.len() {
+            self.active = destination;
+            return false;
+        }
+        route.truncate(target_len.max(1));
+        self.active = destination;
         true
     }
 
@@ -408,5 +427,17 @@ mod tests {
         assert_eq!(app.current_route(), &super::OpsRoute::Ssh(agent));
         assert!(app.pop_route());
         assert!(matches!(app.current_route(), super::OpsRoute::Agent(_)));
+    }
+
+    #[test]
+    fn route_depth_navigation_keeps_the_target_ancestor() {
+        let mut app = super::OpsApp::default();
+        app.open_deployment_history();
+        app.open_deployment_revision(8);
+        app.open_deployment_compare(7, 8);
+
+        assert!(app.truncate_route(super::OpsDestination::Deployments, 1));
+        assert_eq!(app.current_route(), &super::OpsRoute::DeploymentHistory);
+        assert!(!app.truncate_route(super::OpsDestination::Deployments, 1));
     }
 }

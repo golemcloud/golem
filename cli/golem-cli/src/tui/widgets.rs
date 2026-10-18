@@ -2204,6 +2204,147 @@ pub(super) struct RelatedActions<'a> {
     pub actions: &'a [RelatedAction<'a>],
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct BreadcrumbItem<'a> {
+    pub label: &'a str,
+    pub current: bool,
+}
+
+pub(super) struct BreadcrumbBar<'a> {
+    pub items: &'a [BreadcrumbItem<'a>],
+}
+
+impl BreadcrumbBar<'_> {
+    pub fn render(
+        self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        visual: &TuiVisualStyle,
+    ) -> Vec<Option<Rect>> {
+        let mut regions = vec![None; self.items.len()];
+        if area.width == 0 || area.height == 0 || self.items.is_empty() {
+            return regions;
+        }
+        let surface = Style::default().fg(visual.text).bg(visual.surface);
+        let prefix = "│ ";
+        let wrapper_width = 4usize;
+        let separator_width = self.items.len().saturating_sub(1) * 3;
+        let fixed_width = UnicodeWidthStr::width(prefix) + wrapper_width + separator_width;
+        let available = area.width as usize;
+        if available <= fixed_width || available.saturating_sub(fixed_width) < self.items.len() {
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(prefix, surface.fg(visual.border_subtle)),
+                    Span::styled(
+                        fit(
+                            "[ … ]",
+                            available.saturating_sub(UnicodeWidthStr::width(prefix)),
+                        ),
+                        surface.fg(visual.text_muted),
+                    ),
+                ]))
+                .style(surface),
+                Rect {
+                    height: area.height.min(1),
+                    ..area
+                },
+            );
+            return regions;
+        }
+
+        let label_budget = available - fixed_width;
+        let full_widths = self
+            .items
+            .iter()
+            .map(|item| UnicodeWidthStr::width(item.label))
+            .collect::<Vec<_>>();
+        let mut widths = full_widths.clone();
+        while widths.iter().sum::<usize>() > label_budget {
+            let Some(index) = (0..widths.len())
+                .filter(|index| widths[*index] > 1)
+                .max_by_key(|index| (usize::from(*index != 0), widths[*index]))
+            else {
+                break;
+            };
+            widths[index] -= 1;
+        }
+
+        let mut spans = vec![
+            Span::styled(prefix, surface.fg(visual.border_subtle)),
+            Span::styled("[ ", surface.fg(visual.border_subtle)),
+        ];
+        let mut column = (UnicodeWidthStr::width(prefix) + 2) as u16;
+        for (index, item) in self.items.iter().enumerate() {
+            if index > 0 {
+                spans.push(Span::styled(" / ", surface.fg(visual.border_subtle)));
+                column = column.saturating_add(3);
+            }
+            let label = middle_ellipsis(item.label, widths[index]);
+            let label_width = UnicodeWidthStr::width(label.as_str()) as u16;
+            let style = if item.current {
+                surface.fg(visual.accent_hover).add_modifier(Modifier::BOLD)
+            } else {
+                surface.fg(visual.text_secondary)
+            };
+            spans.push(Span::styled(label, style));
+            if label_width > 0 {
+                regions[index] = Some(Rect::new(
+                    area.x.saturating_add(column),
+                    area.y,
+                    label_width.min(area.width.saturating_sub(column)),
+                    1,
+                ));
+            }
+            column = column.saturating_add(label_width);
+        }
+        spans.push(Span::styled(" ]", surface.fg(visual.border_subtle)));
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)).style(surface),
+            Rect {
+                height: area.height.min(1),
+                ..area
+            },
+        );
+        regions
+    }
+}
+
+fn middle_ellipsis(value: &str, width: usize) -> String {
+    if UnicodeWidthStr::width(value) <= width {
+        return value.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    if width == 1 {
+        return "…".to_string();
+    }
+    let left_width = (width - 1) / 2;
+    let right_width = width - 1 - left_width;
+    let mut left = String::new();
+    let mut used = 0usize;
+    for character in value.chars() {
+        let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
+        if used.saturating_add(character_width) > left_width {
+            break;
+        }
+        left.push(character);
+        used = used.saturating_add(character_width);
+    }
+    let mut right = Vec::new();
+    used = 0;
+    for character in value.chars().rev() {
+        let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
+        if used.saturating_add(character_width) > right_width {
+            break;
+        }
+        right.push(character);
+        used = used.saturating_add(character_width);
+    }
+    right.reverse();
+    format!("{left}…{}", right.into_iter().collect::<String>())
+}
+
 impl RelatedActions<'_> {
     pub fn render(
         self,
@@ -3373,6 +3514,41 @@ mod tests {
         assert!(regions[0].is_some());
         assert!(regions[1].is_none());
         assert!(regions[2].is_some());
+    }
+
+    #[test]
+    fn breadcrumbs_keep_root_and_current_while_middle_eliding_long_subjects() {
+        let visual = TuiVisualStyle::production();
+        let items = [
+            BreadcrumbItem {
+                label: "Agents",
+                current: false,
+            },
+            BreadcrumbItem {
+                label: "Agent(\"a-very-long-identifier\")",
+                current: false,
+            },
+            BreadcrumbItem {
+                label: "SSH",
+                current: true,
+            },
+        ];
+        let mut regions = Vec::new();
+        let buffer = render(38, 1, |frame| {
+            regions = BreadcrumbBar { items: &items }.render(frame, frame.area(), &visual);
+        });
+        let rendered = text(&buffer);
+
+        assert!(rendered.contains("Agents"), "{rendered}");
+        assert!(rendered.contains('…'), "{rendered}");
+        assert!(rendered.contains("SSH"), "{rendered}");
+        assert!(regions.iter().all(Option::is_some));
+
+        let tiny = render(1, 1, |frame| {
+            let regions = BreadcrumbBar { items: &items }.render(frame, frame.area(), &visual);
+            assert!(regions.iter().all(Option::is_none));
+        });
+        assert_eq!(tiny.area.width, 1);
     }
 
     #[test]

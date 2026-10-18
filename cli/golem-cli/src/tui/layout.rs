@@ -237,8 +237,15 @@ pub(super) enum RegionKind {
     DeploymentKinds,
     DeploymentEntries,
     DeploymentDetails,
-    OpsControl { group: usize, choice: usize },
+    OpsControl {
+        group: usize,
+        choice: usize,
+    },
     OpsLink(OpsDestination),
+    OpsBreadcrumb {
+        destination: OpsDestination,
+        depth: usize,
+    },
     AgentSsh,
     AgentSshInput,
     Scrollbar(ScrollbarTarget),

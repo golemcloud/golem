@@ -33,10 +33,21 @@
   to the TUI menu, and only the documented global modified shortcuts bypass
   the editor.
 
-The implementation needs the reduced-debug focused test run after the Cargo
-artifact cleanup. Typed breadcrumb hit targets and the larger `OpsEvent` shell
-delegation remain architecture follow-ups and are tracked below rather than
-being presented as complete.
+The reduced-debug focused test run is complete after the Cargo artifact
+cleanup. The larger `OpsEvent` shell delegation remains an architecture
+follow-up and is tracked below rather than being presented as complete.
+
+## 2026-10-18: Typed Ops Breadcrumbs
+
+- Derived one breadcrumb path from each destination's existing typed route
+  stack, without adding a second hierarchy or focus model.
+- Added pointer targets for every visible route depth. Clicking an ancestor
+  uses the same Oplog and Deployment unwind cleanup as Esc.
+- Kept the root and current route visible, middle-elided long AgentIDs and
+  nested subjects, and degraded safely on terminals too narrow for every
+  segment.
+- Made direct Agent SSH navigation materialize the Agent ancestor before the
+  SSH route, so keyboard and pointer back-navigation have the same path.
 
 ## 2026-10-16: Native Agent SSH Checkpoint
 

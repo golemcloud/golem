@@ -49,6 +49,12 @@ update logic, focus order, render tree, hit regions, and contextual actions.
 - `OpsRoute`: typed Overview, Agent, Agent SSH, Oplog, Stream, Metrics,
   Deployment, and Configuration routes; breadcrumbs derive from the route.
 
+The route stack is also the breadcrumb model. Each rendered segment carries
+its destination and stack depth; pointer navigation truncates that stack and
+uses the same page cleanup as Esc. Long labels are middle-elided without
+dropping the root or current segment. Agent SSH always materializes the Agent
+route below it, including when opened directly from the Agent collection.
+
 Every multi-pane Ops route uses `OpsPaneLayoutState`. Placement, the main split,
 the subview split, and the promoted main pane are stored independently per
 view. A compact terminal shows the focused pane. A normal terminal composes the
