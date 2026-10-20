@@ -41,7 +41,9 @@ use crate::model::app_raw::{BuiltinServer, Server};
 use crate::model::environment::{EnvironmentReference, EnvironmentResolveMode};
 use crate::model::masking::Masked;
 use crate::tui::TuiEvent;
-use crate::tui::context_executor::{TuiContextExecutor, TuiContextId, TuiContextTaskResult};
+#[cfg(any(test, feature = "tui-preview"))]
+use crate::tui::context_executor::TuiContextId;
+use crate::tui::context_executor::{TuiContextExecutor, TuiContextTaskResult};
 use crate::tui::input::encode_key_for_pty;
 use crate::tui::interaction::{InteractionMode, ModeStack};
 use crate::tui::layout::{
