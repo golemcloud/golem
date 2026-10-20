@@ -43,7 +43,8 @@ use crate::durable_host::concurrent::{
 };
 use crate::durable_host::durability::{ClassifiedHostError, HostFailureKind};
 use crate::durable_host::durable_session::{
-    DurableByteInputProducer, DurableInputEndpoint, DurableInputProducer, StreamSession,
+    DurableByteInputProducer, DurableInputEndpoint, DurableInputProducer, DurableToolStdinProducer,
+    StreamSession,
 };
 use crate::durable_host::durable_stream::SessionError;
 use crate::durable_host::entity::{
@@ -101,7 +102,9 @@ use golem_common::model::application::ApplicationName;
 use golem_common::model::card::owner::ToolOwnerPattern;
 use golem_common::model::card::{ToolArgPattern, ToolIdentifier, ToolInvocationValue};
 use golem_common::model::component::ComponentName;
-use golem_common::model::durable_stream::{DurableStreamHandle, SessionStreamRole};
+use golem_common::model::durable_stream::{
+    DurableStreamHandle, SessionStreamRole, StreamCancelReason,
+};
 use golem_common::model::entity::{
     AgentEntity, EntityCallMode, EntityInvocationDescriptor, EntityInvocationPlanReference,
     InvocationExecutionMode, NamedToolErrorSchema, ToolInputDecodeFailure,
@@ -146,9 +149,10 @@ use golem_service_base::error::worker_executor::{
 };
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context as TaskContext, Poll};
 use tokio::sync::{Notify, mpsc, oneshot};
 use wasmtime::component::{
@@ -265,6 +269,33 @@ impl ToolStdinEntry {
             input: input::NativeAttachmentInput::new(self.consumer, ctx)?,
             tasks,
         })
+    }
+}
+
+/// The stdin that a tool call starts with.
+enum ToolCallStdin {
+    /// Bytes that arrive through an attachment: a guest's stream or a guest's writer.
+    Attachment(Resource<ToolStdinEntry>),
+    /// The durable stdin of a call that a client started. See [`ToolBodyStdin::Durable`].
+    Durable(Box<DurableInputEndpoint>),
+}
+
+/// The stdin that the body of a tool call reads.
+enum ToolBodyStdin {
+    Attachment(ToolStdinEntry),
+    /// The durable stdin of a call that a client started, read by a component body itself.
+    /// What the body's guest takes is its own recorded observation, so a replay hands it over
+    /// at the same place among the body's other recorded calls. There is no attachment for it:
+    /// nothing buffers it ahead of the body, and no host task reads it for the body.
+    Durable(Box<DurableInputEndpoint>),
+}
+
+impl ToolBodyStdin {
+    fn controller(&self) -> Option<AttachmentController> {
+        match self {
+            Self::Attachment(stdin) => Some(stdin.controller()),
+            Self::Durable(_) => None,
+        }
     }
 }
 
@@ -437,6 +468,8 @@ impl<D> StreamConsumer<D> for UnderlyingToolStdinStreamConsumer {
 struct ToolStdinStreamPumpTask<Ctx> {
     producer: AttachmentProducer,
     items: mpsc::UnboundedReceiver<ToolStdinStreamItem>,
+    /// The reason of a cancel by the producer of a client's stdin, set before the source ends.
+    source_cancel: Option<Arc<OnceLock<StreamCancelReason>>>,
     _ctx: std::marker::PhantomData<fn() -> Ctx>,
 }
 
@@ -462,7 +495,17 @@ impl<Ctx: WorkerCtx, U: Send + 'static> AccessorTask<U, HasSelf<DurableWorkerCtx
                 return Ok(());
             }
         }
-        let _ = self.producer.finish();
+        // A tool's stdin has a failure item, so a client's cancel reaches the tool as
+        // `cancelled`. Every other end of the source is a clean end.
+        let cancelled = matches!(
+            self.source_cancel.as_ref().and_then(|reason| reason.get()),
+            Some(StreamCancelReason::Cancelled)
+        );
+        let _ = if cancelled {
+            self.producer.fail(ByteStreamFailure::Cancelled)
+        } else {
+            self.producer.finish()
+        };
         Ok(())
     }
 }
@@ -1243,7 +1286,7 @@ fn caller_tool_owner(
 }
 
 struct PreparedToolCall {
-    stdin: Option<Resource<ToolStdinEntry>>,
+    stdin: Option<ToolCallStdin>,
     permit: LiveAuthorizationPermit,
     operation: operation::ProvisionalOwnerToolOperation,
     plan: EntityInvocationPlanReference,
@@ -1253,7 +1296,7 @@ enum ToolCallPreparation {
     Ready(PreparedToolCall),
     Rejected {
         request: Box<HostRequestGolemToolInvocationRejected>,
-        stdin: Option<Resource<ToolStdinEntry>>,
+        stdin: Option<ToolCallStdin>,
     },
 }
 
@@ -1266,7 +1309,7 @@ enum ToolAttachmentCounterparty {
 struct AcceptedToolCall {
     durability: EntityInvocationDurability,
     operation: operation::OwnerToolOperation,
-    stdin: Option<Resource<ToolStdinEntry>>,
+    stdin: Option<ToolCallStdin>,
     deferred_admission_inserted: bool,
     incapable_lane_ticket: Option<crate::worker::owner_lane::OwnerInvocationTicket>,
     attachment_counterparty: ToolAttachmentCounterparty,
@@ -1275,7 +1318,7 @@ struct AcceptedToolCall {
 enum ToolCallDispatch {
     Rejected {
         response: Box<ToolInvokeResponse>,
-        stdin: Option<Resource<ToolStdinEntry>>,
+        stdin: Option<ToolCallStdin>,
     },
     Accepted(Box<AcceptedToolCall>),
 }
@@ -1465,7 +1508,7 @@ fn rejected_tool_call(
     has_stderr: bool,
     call_mode: EntityCallMode,
     error: SerializableToolRpcError,
-    stdin: Option<Resource<ToolStdinEntry>>,
+    stdin: Option<ToolCallStdin>,
 ) -> ToolCallPreparation {
     ToolCallPreparation::Rejected {
         request: Box::new(HostRequestGolemToolInvocationRejected {
@@ -1574,7 +1617,7 @@ async fn prepare_tool_call<U, Ctx>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     attempt: ToolInvocationAttempt,
     command_path: Vec<String>,
-    stdin: Option<Resource<ToolStdinEntry>>,
+    stdin: Option<ToolCallStdin>,
     stdout_requested: bool,
     stderr_requested: bool,
     call_mode: EntityCallMode,
@@ -2140,7 +2183,7 @@ struct ToolSidecarInvocation {
     position: crate::durable_host::entity::ResolvedEntityInvocationPosition,
     command_path: Vec<String>,
     input: ModelTypedSchemaValue,
-    stdin: Option<ToolStdinEntry>,
+    stdin: Option<ToolBodyStdin>,
     stdout: Option<ToolOutputWriterEntry>,
     stderr: Option<ToolOutputWriterEntry>,
     principal: Principal,
@@ -2336,18 +2379,29 @@ async fn invoke_tool_sidecar<Ctx: WorkerCtx>(
     prepare_guest_call(&mut store, &display_name).await;
     let stdin = stdin
         .map(|stdin| -> anyhow::Result<_> {
-            if stdin.controller().observer().identity().is_some() {
-                let input = input::AttachmentInputProducer::new(
-                    stdin.consumer,
-                    |ctx: &mut Ctx| ctx.durable_ctx_mut(),
-                    store.data().durable_ctx(),
-                )?;
-                Ok(StreamReader::new(store.as_context_mut(), input)?)
-            } else {
-                Ok(StreamReader::new(
+            match stdin {
+                ToolBodyStdin::Attachment(stdin)
+                    if stdin.controller().observer().identity().is_some() =>
+                {
+                    let input = input::AttachmentInputProducer::new(
+                        stdin.consumer,
+                        |ctx: &mut Ctx| ctx.durable_ctx_mut(),
+                        store.data().durable_ctx(),
+                    )?;
+                    Ok(StreamReader::new(store.as_context_mut(), input)?)
+                }
+                ToolBodyStdin::Attachment(stdin) => Ok(StreamReader::new(
                     store.as_context_mut(),
                     stdin.into_stream_producer(),
-                )?)
+                )?),
+                ToolBodyStdin::Durable(endpoint) => {
+                    let runtime_teardown =
+                        store.data().durable_ctx().stream_runtime_teardown_probe();
+                    Ok(StreamReader::new(
+                        store.as_context_mut(),
+                        DurableToolStdinProducer::new(*endpoint, runtime_teardown),
+                    )?)
+                }
             }
         })
         .transpose()
@@ -2535,12 +2589,18 @@ async fn invoke_tool_sidecar<Ctx: WorkerCtx>(
                 0,
                 &error,
                 store.data().get_current_retry_point().await,
-                store.data().current_in_atomic_region(),
-                store.data().current_atomic_region_had_side_effects(),
                 store.data().agent_mode(),
             )
             .as_trap_type::<Ctx>()
             .expect("a failed tool guest call must classify as a trap");
+            if let crate::model::TrapType::Interrupt(kind) = &trap
+                && !replaying_completed
+                && !local_cancellation_selected
+            {
+                let _ = operation
+                    .select_failure(operation::OwnerFailureWinner::Lifecycle(*kind))
+                    .await;
+            }
             let output_failure = guest_trap_output_failure(
                 &operation,
                 trap.clone(),
@@ -2697,11 +2757,14 @@ async fn invoke_native_tool<Ctx: WorkerCtx>(
     );
     let stdin = match invocation
         .stdin
-        .map(|stdin| {
-            retained
+        .map(|stdin| match stdin {
+            ToolBodyStdin::Attachment(stdin) => retained
                 .context_mut()
                 .shared
-                .with_ctx(|ctx| stdin.into_native(ctx, spawner.clone()))
+                .with_ctx(|ctx| stdin.into_native(ctx, spawner.clone())),
+            ToolBodyStdin::Durable(_) => Err(anyhow::anyhow!(
+                "native tool body was given a durable stdin without its attachment"
+            )),
         })
         .transpose()
     {
@@ -2970,7 +3033,7 @@ async fn complete_owner_attachment_terminals<U: Send + 'static, Ctx: WorkerCtx>(
         let setup = (|| {
             let recording = worker.runtime_append_tasks().register().ok_or(
                 WorkerExecutorError::Interrupted {
-                    kind: InterruptKind::Jump,
+                    kind: InterruptKind::Restart,
                 },
             )?;
             prepare_access_terminal_effect(
@@ -3208,7 +3271,7 @@ async fn execute_recorded_skipped_tool_call<U, Ctx>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     durability: EntityInvocationDurability,
     operation: operation::OwnerToolOperation,
-    stdin: Option<Resource<ToolStdinEntry>>,
+    stdin: Option<ToolCallStdin>,
     stdout: Option<Resource<ToolOutputEntry>>,
     stderr: Option<Resource<ToolOutputEntry>>,
     recorded: RecordedEntityTerminal,
@@ -3234,7 +3297,10 @@ where
     let failure = skipped_attachment_failure(&terminal);
     let endpoints = accessor.with(|mut access| -> anyhow::Result<_> {
         let ctx = access.get();
-        let stdin = stdin.map(|stdin| ctx.table().delete(stdin)).transpose()?;
+        let stdin = match stdin {
+            Some(ToolCallStdin::Attachment(stdin)) => Some(ctx.table().delete(stdin)?),
+            Some(ToolCallStdin::Durable(_)) | None => None,
+        };
         let stdout = stdout
             .map(|stdout| ctx.table().delete(stdout).map(ToolOutputEntry::into_writer))
             .transpose()?;
@@ -3734,7 +3800,7 @@ where
             let replay = accessor.with(|mut access| access.get().state.replay_state.clone());
             let (terminal_index, _) = replay
                 .visible_terminal_record(start)
-                .await
+                .await?
                 .ok_or_else(|| anyhow!("recorded tool terminal has no visible End"))?;
             operation.install_recorded_admission_refusal(refusal, terminal_index);
         }
@@ -3778,7 +3844,16 @@ where
         deferred_admission,
     ) = accessor.with(|mut access| -> anyhow::Result<_> {
         let ctx = access.get();
-        let stdin = stdin.map(|stdin| ctx.table().delete(stdin)).transpose()?;
+        let stdin = stdin
+            .map(|stdin| -> anyhow::Result<_> {
+                Ok(match stdin {
+                    ToolCallStdin::Attachment(stdin) => {
+                        ToolBodyStdin::Attachment(ctx.table().delete(stdin)?)
+                    }
+                    ToolCallStdin::Durable(endpoint) => ToolBodyStdin::Durable(endpoint),
+                })
+            })
+            .transpose()?;
         let stdout = stdout
             .map(|stdout| ctx.table().delete(stdout))
             .transpose()?;
@@ -3810,7 +3885,7 @@ where
             ctx.owner_execution.deferred_tool_admission(),
         ))
     })?;
-    let stdin_controller = stdin.as_ref().map(ToolStdinEntry::controller);
+    let stdin_controller = stdin.as_ref().and_then(ToolBodyStdin::controller);
     let stdout_controller = stdout.as_ref().map(ToolOutputWriterEntry::controller);
     let stderr_controller = stderr.as_ref().map(ToolOutputWriterEntry::controller);
     let stdout_completion_only = stdout
@@ -4616,7 +4691,7 @@ async fn dispatch_tool_attempt<U, Ctx>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     attempt: ToolInvocationAttempt,
     command_path: Vec<String>,
-    stdin: Option<Resource<ToolStdinEntry>>,
+    stdin: Option<ToolCallStdin>,
     has_stdout: bool,
     has_stderr: bool,
     call_mode: EntityCallMode,
@@ -4757,7 +4832,7 @@ where
         accessor,
         attempt,
         command_path,
-        stdin,
+        stdin.map(ToolCallStdin::Attachment),
         has_stdout,
         has_stderr,
         call_mode,
@@ -5073,6 +5148,18 @@ pub(crate) async fn invoke_external_tool<Ctx: WorkerCtx>(
     .await
 }
 
+fn native_output_runtime_teardown_probe(
+    runtime_teardown: Arc<dyn Fn() -> bool + Send + Sync + 'static>,
+    owner_operations: Weak<operation::OwnerToolOperations>,
+) -> Arc<dyn Fn() -> bool + Send + Sync + 'static> {
+    Arc::new(move || {
+        runtime_teardown()
+            || owner_operations
+                .upgrade()
+                .is_some_and(|owner| owner.selected_owner_failure().is_some())
+    })
+}
+
 struct NativeToolTask {
     activation: Arc<ToolActivationSnapshot>,
     tool_name: ToolName,
@@ -5141,29 +5228,18 @@ impl<Ctx: WorkerCtx> AccessorTask<Ctx, HasSelf<DurableWorkerCtx<Ctx>>> for Nativ
                 "native tool byte streams disagree with its accepted session",
             ));
         }
-        let stdin = if let Some(stdin) = input.stdin {
-            let endpoint = stdin
-                .take_host_endpoint::<DurableInputEndpoint>()
-                .map_err(wasmtime::Error::msg)?;
-            let reader = accessor.with(|mut access| {
-                let ctx = access.get();
-                let producer = DurableByteInputProducer(
-                    DurableInputProducer::new(endpoint).with_drop_cleanup(
-                        ctx.state
-                            .dropped_call_event_sender()
-                            .expect("dropped-call event sender is always available"),
-                        ctx.stream_runtime_teardown_probe(),
-                    ),
-                );
-                StreamReader::new(&mut access, producer)
-            })?;
-            Some(
-                create_native_underlying_stdin(accessor, reader)
-                    .map_err(wasmtime::Error::from_anyhow)?,
-            )
-        } else {
-            None
-        };
+        // The durable stdin goes to the body as it is. A component body reads it itself, so
+        // its reads are the body's recorded observations. A native body gets an attachment fed
+        // from it once the call is accepted and its activation is known.
+        let stdin = input
+            .stdin
+            .map(|stdin| {
+                stdin
+                    .take_host_endpoint::<DurableInputEndpoint>()
+                    .map(|endpoint| ToolCallStdin::Durable(Box::new(endpoint)))
+                    .map_err(wasmtime::Error::msg)
+            })
+            .transpose()?;
         let create_output = |handle: Option<DurableStreamHandle>| -> wasmtime::Result<_> {
             let Some((_, streams)) = &session else {
                 return Ok((None, None));
@@ -5175,15 +5251,23 @@ impl<Ctx: WorkerCtx> AccessorTask<Ctx, HasSelf<DurableWorkerCtx<Ctx>>> for Nativ
                 create_output_attachment(accessor, false).map_err(wasmtime::Error::from_anyhow)?;
             let endpoint = accessor.with(|mut access| -> wasmtime::Result<_> {
                 let capacity = access.get().live_stream_event_capacity();
-                let runtime_teardown = access.get().stream_runtime_teardown_probe();
+                let runtime_teardown = native_output_runtime_teardown_probe(
+                    access.get().stream_runtime_teardown_probe(),
+                    Arc::downgrade(&access.get().owner_execution.tool_operations()),
+                );
+                let interrupt = access.get().create_interrupt_signal();
                 let runtime_source = access
                     .get()
                     .runtime_suspension
                     .as_ref()
                     .map(|runtime| runtime.source());
-                let (sink, stream) =
-                    accounted_byte_output_stream_pair(capacity, runtime_teardown, runtime_source)
-                        .map_err(wasmtime::Error::msg)?;
+                let (sink, stream) = accounted_byte_output_stream_pair(
+                    capacity,
+                    runtime_teardown,
+                    runtime_source,
+                    interrupt,
+                )
+                .map_err(wasmtime::Error::msg)?;
                 let reader = StreamReader::new(&mut access, consumer.into_raw_stream_producer())?;
                 reader.pipe(&mut access, sink)?;
                 stream
@@ -5213,7 +5297,6 @@ impl<Ctx: WorkerCtx> AccessorTask<Ctx, HasSelf<DurableWorkerCtx<Ctx>>> for Nativ
                 Ok::<_, anyhow::Error>((target, parent, attempt_ordinal, key_context))
             })
             .map_err(wasmtime::Error::from_anyhow)?;
-        let stdin_rep = stdin.as_ref().map(Resource::rep);
         let stdout_rep = stdout.as_ref().map(Resource::rep);
         let stderr_rep = stderr.as_ref().map(Resource::rep);
         let execute = async {
@@ -5238,7 +5321,7 @@ impl<Ctx: WorkerCtx> AccessorTask<Ctx, HasSelf<DurableWorkerCtx<Ctx>>> for Nativ
             )
             .await
             .map_err(|error| {
-                cleanup_failed_tool_dispatch(accessor, stdin_rep, stdout_rep, stderr_rep, error)
+                cleanup_failed_tool_dispatch(accessor, None, stdout_rep, stderr_rep, error)
             })?;
             let response = match dispatch {
                 ToolCallDispatch::Rejected { response, stdin } => {
@@ -5248,6 +5331,25 @@ impl<Ctx: WorkerCtx> AccessorTask<Ctx, HasSelf<DurableWorkerCtx<Ctx>>> for Nativ
                     *response
                 }
                 ToolCallDispatch::Accepted(mut accepted) => {
+                    // A native body reads an attachment, not a durable input: the host pumps
+                    // the durable stdin into one for it. A component body reads the durable
+                    // stdin itself.
+                    let native_body = matches!(
+                        accepted.durability.scope().activation().source(),
+                        golem_common::model::entity::EntityActivationSource::Host { .. }
+                    );
+                    accepted.stdin = match accepted.stdin.take() {
+                        Some(ToolCallStdin::Durable(endpoint)) if native_body => {
+                            let attachment = create_native_underlying_stdin(accessor, *endpoint)
+                                .map_err(|error| {
+                                    cleanup_failed_tool_dispatch(
+                                        accessor, None, stdout_rep, stderr_rep, error,
+                                    )
+                                })?;
+                            Some(ToolCallStdin::Attachment(attachment))
+                        }
+                        stdin => stdin,
+                    };
                     register_tool_admission(accessor, &mut accepted)?;
                     execute_accepted_tool_call(accessor, *accepted, stdout, stderr, None, None)
                         .await?
@@ -5376,6 +5478,7 @@ pub(crate) async fn settle_tool_children<Ctx: WorkerCtx>(
 
     let execution = store.data().durable_ctx().owner_execution.clone();
     let operations = execution.tool_operations();
+    let entity_cancellation = store.data().durable_ctx().entity_cancellation();
     let primary = store
         .data()
         .durable_ctx()
@@ -5404,6 +5507,12 @@ pub(crate) async fn settle_tool_children<Ctx: WorkerCtx>(
             // A secondary task error must not strand a registered failure continuation,
             // even while election still waits for another terminal selection to settle.
             Err(_) if operations.has_owner_failure() => {}
+            // Cancelling an entity interrupts its guest; its accepted children still have to
+            // resolve their own cancellation inside this Store before the parent settles.
+            Err(_)
+                if entity_cancellation
+                    .as_ref()
+                    .is_some_and(|cancellation| cancellation.is_cancelled()) => {}
             Err(error) => return Err(WorkerExecutorError::runtime(error.to_string())),
         }
     }
@@ -5466,7 +5575,7 @@ where
                 accepted.durability.scope().invocation_id().start_index(),
             )
         });
-        replay.has_visible_scope_descendant(start).await
+        replay.has_visible_scope_descendant(start).await?
     } else {
         false
     };
@@ -5509,14 +5618,18 @@ where
 
 fn close_stdin<U, Ctx>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
-    stdin: Option<Resource<ToolStdinEntry>>,
+    stdin: Option<ToolCallStdin>,
 ) -> anyhow::Result<()>
 where
     U: Send + 'static,
     Ctx: WorkerCtx,
 {
-    if let Some(stdin) = stdin {
-        accessor.with(|mut access| access.get().table().delete(stdin).map(|_| ()))?;
+    match stdin {
+        Some(ToolCallStdin::Attachment(stdin)) => {
+            accessor.with(|mut access| access.get().table().delete(stdin).map(|_| ()))?;
+        }
+        // The end of the call's session cancels the durable stdin that nobody read.
+        Some(ToolCallStdin::Durable(_)) | None => {}
     }
     Ok(())
 }
@@ -5583,7 +5696,12 @@ where
 {
     cleanup_tool_endpoints(
         error,
-        || close_stdin(accessor, stdin.map(Resource::new_own)),
+        || {
+            close_stdin(
+                accessor,
+                stdin.map(|rep| ToolCallStdin::Attachment(Resource::new_own(rep))),
+            )
+        },
         || reject_output(accessor, stdout.map(Resource::new_own)),
         || reject_output(accessor, stderr.map(Resource::new_own)),
     )
@@ -5622,21 +5740,36 @@ where
         access.spawn(ToolStdinStreamPumpTask::<Ctx> {
             producer,
             items: received,
+            source_cancel: None,
             _ctx: std::marker::PhantomData,
         });
         Ok(stdin)
     })
 }
 
-fn create_native_underlying_stdin<U, Ctx>(
-    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
-    source: StreamReader<u8>,
+/// Feeds the durable stdin of a call that a client started into an attachment for a native
+/// body. The host reads the durable input; dropping the reader cancels it for the client.
+fn create_native_underlying_stdin<Ctx>(
+    accessor: &Accessor<Ctx, HasSelf<DurableWorkerCtx<Ctx>>>,
+    endpoint: DurableInputEndpoint,
 ) -> anyhow::Result<Resource<ToolStdinEntry>>
 where
-    U: Send + 'static,
     Ctx: WorkerCtx,
 {
     accessor.with(|mut access| {
+        let source_cancel = Arc::new(OnceLock::new());
+        let ctx = access.get();
+        let producer = DurableByteInputProducer(
+            DurableInputProducer::new(endpoint)
+                .with_drop_cleanup(
+                    ctx.state
+                        .dropped_call_event_sender()
+                        .expect("dropped-call event sender is always available"),
+                    ctx.stream_runtime_teardown_probe(),
+                )
+                .with_producer_cancel_observer(source_cancel.clone()),
+        );
+        let source = StreamReader::new(&mut access, producer)?;
         let ctx = access.get();
         let memory = AttachmentMemory::for_store(
             ctx.public_state.worker().active_agents(),
@@ -5663,6 +5796,7 @@ where
         access.spawn(ToolStdinStreamPumpTask::<Ctx> {
             producer,
             items: received,
+            source_cancel: Some(source_cancel),
             _ctx: std::marker::PhantomData,
         });
         Ok(stdin)
@@ -6523,6 +6657,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
             access.spawn(ToolStdinStreamPumpTask::<Ctx> {
                 producer,
                 items: received,
+                source_cancel: None,
                 _ctx: std::marker::PhantomData,
             });
             Ok(stdin)
@@ -6747,7 +6882,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostUnderlyingToolWithStore<U> for ToolC
             accessor,
             attempt,
             command_path,
-            stdin,
+            stdin.map(ToolCallStdin::Attachment),
             stdout_requested,
             stderr_requested,
             EntityCallMode::Asynchronous,
@@ -7070,19 +7205,26 @@ mod tests {
         WitRegisteredTool, await_native_entity_body, caller_tool_owner,
         classify_tool_discovery_error, cleanup_tool_endpoints, first_output_limit_error,
         guest_body_accepts_admission_rejection, materialize_output_writer, merge_discovered_tools,
-        native_output_handles, option_args, output_limit_error, publish_output_completions,
-        recorded_tool_body_is_skipped, resolve_tool_command, select_native_body_result,
-        terminal_tool_discovery_error, validate_declared_tool_error, validate_declared_tool_result,
-        validate_native_tool_output, validate_stream_attachments,
+        native_output_handles, native_output_runtime_teardown_probe, option_args,
+        output_limit_error, publish_output_completions, recorded_tool_body_is_skipped,
+        resolve_tool_command, select_native_body_result, terminal_tool_discovery_error,
+        validate_declared_tool_error, validate_declared_tool_result, validate_native_tool_output,
+        validate_stream_attachments,
     };
     use crate::durable_host::durability::{ClassifiedHostError, HostFailureKind};
     use crate::durable_host::entity::RecordedEntityTerminal;
+    use crate::durable_host::stream_bus::{LiveStreamEventPayload, LiveStreamReceiveError};
+    use crate::durable_host::stream_transport::{
+        LiveStreamEndpoint, accounted_byte_output_stream_pair,
+    };
     use crate::durable_host::tool::attachment::{
         AttachmentMemory, AttachmentRead, ToolAttachmentModeMetadata, attachment_pair,
     };
+    use crate::durable_host::tool::operation::{OwnerFailureWinner, OwnerToolOperations};
 
     use crate::preview2::golem::tool::host::{ByteStreamCloseCause, ByteStreamFailure};
     use crate::services::environment_state::ToolDiscoveryError;
+    use futures::FutureExt;
     use golem_common::model::account::{AccountEmail, AccountId};
     use golem_common::model::agent::AgentTypeName;
     use golem_common::model::application::ApplicationName;
@@ -7121,10 +7263,10 @@ mod tests {
         SchemaValue, TypeId, TypedSchemaValue,
     };
     use golem_schema::schema::SchemaValueStream;
-    use golem_service_base::error::worker_executor::WorkerExecutorError;
+    use golem_service_base::error::worker_executor::{InterruptKind, WorkerExecutorError};
     use std::collections::BTreeMap;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::task::Poll;
     use test_r::test;
     use test_r::timeout;
@@ -7148,6 +7290,114 @@ mod tests {
             "not an underlying capability",
             "a failed forged lookup must not consume or replace the actual table entry"
         );
+    }
+
+    #[test]
+    #[timeout("5s")]
+    async fn native_output_owner_failure_aborts_without_publishing_end() {
+        let owner = OwnerToolOperations::new();
+        let primary_teardown = Arc::new(|| false);
+        let runtime_teardown =
+            native_output_runtime_teardown_probe(primary_teardown.clone(), Arc::downgrade(&owner));
+        assert!(!runtime_teardown());
+        let (sink, stream) = accounted_byte_output_stream_pair(
+            4,
+            runtime_teardown.clone(),
+            None,
+            Box::pin(std::future::pending()),
+        )
+        .unwrap();
+        let endpoint = stream.take_host_endpoint::<LiveStreamEndpoint>().unwrap();
+        let lifecycle = endpoint.lifecycle();
+        let mut primary = endpoint.activate();
+
+        assert!(
+            owner
+                .select_owner_failure(OwnerFailureWinner::Lifecycle(InterruptKind::Restart))
+                .await
+        );
+        assert!(!primary_teardown());
+        assert!(runtime_teardown());
+        drop(sink);
+
+        lifecycle.cancelled().await;
+        assert!(lifecycle.is_aborted());
+        assert!(matches!(
+            primary.recv().now_or_never(),
+            None | Some(Err(LiveStreamReceiveError::Closed))
+        ));
+    }
+
+    #[test]
+    #[timeout("5s")]
+    async fn native_output_unfenced_eof_preserves_bytes_and_end() {
+        let owner = OwnerToolOperations::new();
+        let runtime_teardown =
+            native_output_runtime_teardown_probe(Arc::new(|| false), Arc::downgrade(&owner));
+        assert!(!runtime_teardown());
+        let (producer, consumer, _) = attachment_pair(8, AttachmentMemory::inert());
+        assert!(producer.configure_live());
+        producer.write(vec![17, 255]).await.unwrap();
+        producer.finish().unwrap();
+
+        let mut config = Config::new();
+        config.concurrency_support(true);
+        let engine = Engine::new(&config).unwrap();
+        let mut store = Store::new(&engine, ());
+        let reader = StreamReader::new(&mut store, consumer.into_raw_stream_producer()).unwrap();
+        let (sink, stream) = accounted_byte_output_stream_pair(
+            4,
+            runtime_teardown,
+            None,
+            Box::pin(std::future::pending()),
+        )
+        .unwrap();
+        let endpoint = stream.take_host_endpoint::<LiveStreamEndpoint>().unwrap();
+        let lifecycle = endpoint.lifecycle();
+        let mut primary = endpoint.activate();
+        let bytes = store
+            .run_concurrent(async move |accessor| -> wasmtime::Result<Vec<u8>> {
+                accessor.with(|mut store| reader.pipe(&mut store, sink))?;
+                let mut bytes = Vec::new();
+                loop {
+                    let event = primary.recv().await.unwrap();
+                    assert_eq!(event.offset, bytes.len() as u64);
+                    match event.payload {
+                        LiveStreamEventPayload::Item(SchemaValue::U8(byte)) => bytes.push(byte),
+                        LiveStreamEventPayload::End => break,
+                        other => panic!("unexpected native output event: {other:?}"),
+                    }
+                }
+                Ok(bytes)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes, vec![17, 255]);
+        assert!(!lifecycle.is_aborted());
+        assert!(owner.selected_owner_failure().is_none());
+    }
+
+    #[test]
+    fn native_output_teardown_probe_preserves_primary_without_retaining_owner() {
+        let owner = OwnerToolOperations::new();
+        let weak_owner = Arc::downgrade(&owner);
+        let primary_teardown = Arc::new(AtomicBool::new(false));
+        let primary_flag = primary_teardown.clone();
+        let runtime_teardown = native_output_runtime_teardown_probe(
+            Arc::new(move || primary_flag.load(Ordering::Acquire)),
+            weak_owner.clone(),
+        );
+        assert_eq!(Arc::strong_count(&owner), 1);
+        assert!(!runtime_teardown());
+        assert_eq!(Arc::strong_count(&owner), 1);
+
+        drop(owner);
+        assert!(weak_owner.upgrade().is_none());
+        assert!(!runtime_teardown());
+        primary_teardown.store(true, Ordering::Release);
+        assert!(runtime_teardown());
+        assert!(weak_owner.upgrade().is_none());
     }
 
     #[test]

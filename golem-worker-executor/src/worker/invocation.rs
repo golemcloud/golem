@@ -26,8 +26,10 @@ use crate::preview2::exports::golem::api1_5_0::save_snapshot as save_snapshot_ex
 use crate::preview2::oplog_processor_plugin::exports::golem::api1_5_0::oplog_processor as oplog_processor_exports;
 use crate::preview2::{golem_agent, golem_api_1_x};
 use crate::services::HasWorker;
+use crate::services::oplog::UnreadableOplog;
 use crate::workerctx::{PublicWorkerIo, WorkerCtx};
 use futures::FutureExt;
+use golem_common::model::AgentId;
 use golem_common::model::agent::{AgentMode, ParsedAgentId};
 use golem_common::model::component_metadata::{AgentMethodStreamMetadata, ComponentMetadata};
 use golem_common::model::oplog::AgentError as OplogAgentError;
@@ -322,6 +324,8 @@ pub(crate) async fn materialize_streaming_result<Ctx: WorkerCtx>(
             interrupt_kind,
         });
     }
+    let _usage = store.data().durable_ctx().begin_guest_resource_usage();
+    store.data().durable_ctx().activate_live_resource_usage();
     let component = store.data().component_metadata();
     let agent_id = store.data().parsed_agent_id();
     let agent_type = agent_id
@@ -390,7 +394,12 @@ pub(crate) async fn materialize_streaming_result<Ctx: WorkerCtx>(
         None => future.await,
     };
     let interrupted = store.data().durable_ctx().is_interrupting();
-    let output = match classify_guest_call_settlement(materialized, None, interrupted) {
+    let output = match classify_guest_call_settlement(
+        store.data().agent_id(),
+        materialized,
+        None,
+        interrupted,
+    ) {
         Ok(Ok(result)) => result?,
         Ok(Err(interrupt_kind)) => {
             return Ok(InvokeResult::Interrupted {
@@ -447,9 +456,6 @@ async fn apply_invocation_deadline<Ctx: WorkerCtx>(
             interrupt_kind: InterruptKind::Interrupt(_),
         }) => {
             let retry_from = store.data().get_current_retry_point().await;
-            let in_atomic_region = store.data().current_in_atomic_region();
-            let atomic_region_had_side_effects =
-                store.data().current_atomic_region_had_side_effects();
             Ok(InvokeResult::Failed {
                 consumed_fuel,
                 timed_out: true,
@@ -460,8 +466,6 @@ async fn apply_invocation_deadline<Ctx: WorkerCtx>(
                         .expect("an exceeded deadline always has a configured duration")
                 )),
                 retry_from,
-                in_atomic_region,
-                atomic_region_had_side_effects,
                 semantic_trap_retry_override: None,
             })
         }
@@ -519,7 +523,39 @@ fn is_guest_semantic_trap(error: &wasmtime::Error) -> bool {
     error.downcast_ref::<wasmtime::WasmBacktrace>().is_some()
 }
 
+/// The interruption that unwound a guest execution, when `error` is one. The epoch deadline
+/// callback traps with a bare `InterruptKind`; a durable host call that observed the worker's
+/// interrupt signal, or the fencing of its entity bodies, fails with
+/// `WorkerExecutorError::Interrupted`. Both are the root cause of the trap that Wasmtime reports.
+pub(crate) fn interrupt_kind_in(error: &wasmtime::Error) -> Option<InterruptKind> {
+    let root_cause = error.root_cause();
+    if let Some(kind) = root_cause.downcast_ref::<InterruptKind>() {
+        return Some(*kind);
+    }
+    match root_cause.downcast_ref::<WorkerExecutorError>() {
+        Some(WorkerExecutorError::Interrupted { kind }) => Some(*kind),
+        _ => None,
+    }
+}
+
+/// The oplog that a host call could not read, in the chain of `error`, with the agent it belongs
+/// to: either already a `WorkerExecutorError`, or the read failure itself. The error is
+/// `OplogFailed` for good, or `RecoveryRequired` when a later read can pass.
+fn unreadable_oplog_in(error: &wasmtime::Error) -> Option<(AgentId, WorkerExecutorError)> {
+    error
+        .chain()
+        .find_map(|cause| match cause.downcast_ref::<WorkerExecutorError>() {
+            Some(error @ WorkerExecutorError::OplogFailed { agent_id, .. }) => {
+                Some((agent_id.clone(), error.clone()))
+            }
+            _ => cause
+                .downcast_ref::<UnreadableOplog>()
+                .map(|error| (error.agent_id.clone(), error.clone().into())),
+        })
+}
+
 fn classify_guest_call_settlement<R>(
+    own_agent_id: &AgentId,
     result: wasmtime::Result<R>,
     tail_timeout: Option<(std::time::Duration, usize)>,
     interrupted: bool,
@@ -532,14 +568,19 @@ fn classify_guest_call_settlement<R>(
         ));
     }
     result.map_err(|error| {
-        if interrupted
-            || error.root_cause().downcast_ref::<InterruptKind>().is_some()
-            || matches!(
-                error.root_cause().downcast_ref::<WorkerExecutorError>(),
-                Some(WorkerExecutorError::Interrupted { .. })
-            )
-        {
+        if interrupted || interrupt_kind_in(&error).is_some() {
             GuestCallSettlementError::Interrupted(error)
+        } else if let Some((agent_id, unreadable)) = unreadable_oplog_in(&error) {
+            // The oplog of this agent is a failure of the agent. The oplog of another agent that
+            // failed for good fails only the call that read it, as a trap that the retry policy
+            // of this agent handles; when a later read can pass, this agent recovers and retries.
+            if agent_id == *own_agent_id
+                || !matches!(unreadable, WorkerExecutorError::OplogFailed { .. })
+            {
+                GuestCallSettlementError::Infrastructure(unreadable)
+            } else {
+                GuestCallSettlementError::Trap(error)
+            }
         } else if let Some(recovery_failure) = error
             .chain()
             .find_map(|cause| cause.downcast_ref::<DurableRecoveryFailure>())
@@ -675,7 +716,7 @@ pub(crate) async fn run_guest_call_settled<Ctx: WorkerCtx, R>(
     } else {
         None
     };
-    classify_guest_call_settlement(result, tail_timeout, interrupted)
+    classify_guest_call_settlement(store.data().agent_id(), result, tail_timeout, interrupted)
 }
 
 /// Dispatches a single lowered invocation to the matching typed guest export
@@ -695,7 +736,7 @@ async fn dispatch_call<Ctx: WorkerCtx>(
             principal,
         } => {
             let guest = load_agent_guest(store, instance)?;
-            prepare_guest_call(store, display_name).await;
+            let _usage = prepare_metered_guest_call(store, display_name, false).await?;
             let result = run_guest_call_settled(store, async |accessor| {
                 guest
                     .call_initialize(accessor, agent_type, input, principal)
@@ -727,7 +768,7 @@ async fn dispatch_call<Ctx: WorkerCtx>(
             expected_output,
         } => {
             let guest = load_agent_guest(store, instance)?;
-            prepare_guest_call(store, display_name).await;
+            let _usage = prepare_metered_guest_call(store, display_name, false).await?;
             let result = if expected_output.uses_streams() {
                 let result = store
                     .as_context_mut()
@@ -739,7 +780,7 @@ async fn dispatch_call<Ctx: WorkerCtx>(
                     .await;
                 let interrupted = store.data().durable_ctx().is_interrupting()
                     || store.data().durable_ctx().invocation_deadline_exceeded();
-                classify_guest_call_settlement(result, None, interrupted)
+                classify_guest_call_settlement(store.data().agent_id(), result, None, interrupted)
             } else {
                 run_guest_call_settled(store, async |accessor| {
                     guest
@@ -772,7 +813,7 @@ async fn dispatch_call<Ctx: WorkerCtx>(
         }
         PreparedCall::SaveSnapshot => {
             let guest = load_save_snapshot_guest(store, instance)?;
-            prepare_guest_call(store, display_name).await;
+            let _usage = prepare_metered_guest_call(store, display_name, false).await?;
             let result =
                 run_guest_call_settled(store, async |accessor| guest.call_save(accessor).await)
                     .await;
@@ -795,7 +836,7 @@ async fn dispatch_call<Ctx: WorkerCtx>(
         }
         PreparedCall::LoadSnapshot { snapshot } => {
             let guest = load_load_snapshot_guest(store, instance)?;
-            prepare_guest_call(store, display_name).await;
+            let _usage = prepare_metered_guest_call(store, display_name, true).await?;
             let result = run_guest_call_settled(store, async |accessor| {
                 guest.call_load(accessor, snapshot).await
             })
@@ -825,7 +866,7 @@ async fn dispatch_call<Ctx: WorkerCtx>(
             entries,
         } => {
             let guest = load_oplog_processor_guest(store, instance)?;
-            prepare_guest_call(store, display_name).await;
+            let _usage = prepare_metered_guest_call(store, display_name, false).await?;
             let result = run_guest_call_settled(store, async |accessor| {
                 guest
                     .call_process(
@@ -868,6 +909,8 @@ async fn dispatch_call<Ctx: WorkerCtx>(
             stderr,
             principal,
         } => {
+            let _usage = store.data().durable_ctx().begin_guest_resource_usage();
+            store.data().durable_ctx().activate_live_resource_usage();
             prepare_guest_call(store, display_name).await;
             let result = crate::durable_host::tool::invoke_external_tool(
                 store,
@@ -890,15 +933,10 @@ async fn dispatch_call<Ctx: WorkerCtx>(
                 }),
                 Ok(Err(error)) => {
                     let retry_from = store.data().get_current_retry_point().await;
-                    let in_atomic_region = store.data().current_in_atomic_region();
-                    let atomic_region_had_side_effects =
-                        store.data().current_atomic_region_had_side_effects();
                     Ok(InvokeResult::from_error::<Ctx>(
                         consumed_fuel,
                         &error,
                         retry_from,
-                        in_atomic_region,
-                        atomic_region_had_side_effects,
                         store.data().agent_mode(),
                     ))
                 }
@@ -931,6 +969,44 @@ pub(crate) async fn prepare_guest_call<Ctx: WorkerCtx>(
     }
 }
 
+/// Rearms enabled resource enforcement before entering an agent guest call.
+async fn prepare_metered_guest_call<Ctx: WorkerCtx>(
+    store: &mut StoreContextMut<'_, Ctx>,
+    display_name: &str,
+    reconstruction: bool,
+) -> Result<Option<crate::services::linear_memory::GuestResourceUsageGuard>, WorkerExecutorError> {
+    let usage = (!reconstruction).then(|| store.data().durable_ctx().begin_guest_resource_usage());
+    rearm_fuel_check(store);
+    let current_level = store.get_fuel().unwrap_or(0);
+    let agent_mode = store.data().agent_mode();
+    if let Err(error) = store.data_mut().ensure_fuel(current_level) {
+        return Err(resource_capacity_error(agent_mode, error));
+    }
+    prepare_guest_call(store, display_name).await;
+    if !reconstruction {
+        store.data().durable_ctx().activate_live_resource_usage();
+    }
+    Ok(usage)
+}
+
+pub(crate) fn resource_capacity_error(
+    agent_mode: AgentMode,
+    error: OplogAgentError,
+) -> WorkerExecutorError {
+    match (agent_mode, &error) {
+        (
+            AgentMode::Durable,
+            OplogAgentError::EphemeralFuelExhausted(_) | OplogAgentError::EphemeralCannotSuspend(_),
+        ) => WorkerExecutorError::Interrupted {
+            kind: InterruptKind::Suspend(golem_common::model::Timestamp::now_utc()),
+        },
+        _ => WorkerExecutorError::InvocationFailed {
+            error,
+            stderr: String::new(),
+        },
+    }
+}
+
 pub(crate) fn rearm_fuel_check<T>(store: &mut StoreContextMut<'_, T>) {
     store.set_epoch_deadline(0);
 }
@@ -943,8 +1019,6 @@ pub(crate) async fn invoke_result_from_trap<Ctx: WorkerCtx>(
     err: wasmtime::Error,
 ) -> Result<InvokeResult, WorkerExecutorError> {
     let retry_from = store.data().get_current_retry_point().await;
-    let in_atomic_region = store.data().current_in_atomic_region();
-    let atomic_region_had_side_effects = store.data().current_atomic_region_had_side_effects();
     let agent_mode = store.data().agent_mode();
     let err: anyhow::Error = err.into();
     if let Some(error) = replay_divergence_from_trap(&err, store.data().is_live()) {
@@ -954,8 +1028,6 @@ pub(crate) async fn invoke_result_from_trap<Ctx: WorkerCtx>(
         consumed_fuel,
         &err,
         retry_from,
-        in_atomic_region,
-        atomic_region_had_side_effects,
         agent_mode,
     ))
 }
@@ -1000,8 +1072,6 @@ fn invoke_result_from_agent_error<Ctx: WorkerCtx>(
         timed_out: false,
         error: OplogAgentError::InternalError(agent_error.to_string()),
         retry_from: OplogIndex::INITIAL,
-        in_atomic_region: false,
-        atomic_region_had_side_effects: false,
         semantic_trap_retry_override: None,
     })
 }
@@ -1213,13 +1283,6 @@ pub enum InvokeResult {
         /// that a restored snapshot disagrees with recorded execution.
         timed_out: bool,
         retry_from: OplogIndex,
-        /// Whether the trapping call was inside an atomic region (membership). Round-tripped via
-        /// `as_trap_type` into `TrapType::Error` so the post-trap recovery decision uses the call's
-        /// own region rather than "any region currently active".
-        in_atomic_region: bool,
-        /// Whether the trapping call's atomic region had recorded side effects. Round-tripped into
-        /// the persisted `OplogEntry::Error.inside_atomic_region`.
-        atomic_region_had_side_effects: bool,
         /// Ephemeral semantic-retry override extracted from the failing
         /// `anyhow::Error` chain. Round-tripped via `as_trap_type` so the
         /// post-trap recovery path can honour it.
@@ -1249,16 +1312,12 @@ impl InvokeResult {
             TrapType::Error {
                 error,
                 retry_from,
-                in_atomic_region,
-                atomic_region_had_side_effects,
                 semantic_trap_retry_override,
             } => Self::Failed {
                 consumed_fuel,
                 timed_out: false,
                 error,
                 retry_from,
-                in_atomic_region,
-                atomic_region_had_side_effects,
                 semantic_trap_retry_override,
             },
         }
@@ -1268,17 +1327,9 @@ impl InvokeResult {
         consumed_fuel: u64,
         error: &anyhow::Error,
         fallback_retry_from: OplogIndex,
-        fallback_in_atomic_region: bool,
-        fallback_atomic_region_had_side_effects: bool,
         agent_mode: AgentMode,
     ) -> Self {
-        match TrapType::from_error::<Ctx>(
-            error,
-            fallback_retry_from,
-            fallback_in_atomic_region,
-            fallback_atomic_region_had_side_effects,
-            agent_mode,
-        ) {
+        match TrapType::from_error::<Ctx>(error, fallback_retry_from, agent_mode) {
             TrapType::Interrupt(kind) => InvokeResult::Interrupted {
                 consumed_fuel,
                 interrupt_kind: kind,
@@ -1287,16 +1338,12 @@ impl InvokeResult {
             TrapType::Error {
                 error,
                 retry_from,
-                in_atomic_region,
-                atomic_region_had_side_effects,
                 semantic_trap_retry_override,
             } => InvokeResult::Failed {
                 consumed_fuel,
                 timed_out: false,
                 error,
                 retry_from,
-                in_atomic_region,
-                atomic_region_had_side_effects,
                 semantic_trap_retry_override,
             },
         }
@@ -1331,15 +1378,11 @@ impl InvokeResult {
             InvokeResult::Failed {
                 error,
                 retry_from,
-                in_atomic_region,
-                atomic_region_had_side_effects,
                 semantic_trap_retry_override,
                 ..
             } => Some(TrapType::Error {
                 error: error.clone(),
                 retry_from: *retry_from,
-                in_atomic_region: *in_atomic_region,
-                atomic_region_had_side_effects: *atomic_region_had_side_effects,
                 semantic_trap_retry_override: semantic_trap_retry_override.clone(),
             }),
             InvokeResult::Interrupted { interrupt_kind, .. } => {
@@ -1888,8 +1931,6 @@ mod tests {
                 error,
                 timed_out,
                 retry_from: OplogIndex::INITIAL,
-                in_atomic_region: false,
-                atomic_region_had_side_effects: false,
                 semantic_trap_retry_override: None,
             };
             assert_eq!(
@@ -1909,7 +1950,7 @@ mod tests {
 
     #[test]
     fn unexpected_oplog_trap_is_propagated_during_replay_only() {
-        let divergence = WorkerExecutorError::unexpected_oplog_entry("End", "NoOp");
+        let divergence = WorkerExecutorError::unexpected_oplog_entry("End", "Start");
         let error = anyhow::Error::new(divergence.clone()).context("guest call failed");
 
         assert_eq!(replay_divergence_from_trap(&error, false), Some(divergence));
@@ -1975,6 +2016,54 @@ mod tests {
 
     const AGENT_TYPE: &str = "test-agent";
     const METHOD_NAME: &str = "do-work";
+
+    #[test]
+    fn unavailable_capacity_error_is_not_converted_to_quota_suspension() {
+        for mode in [AgentMode::Durable, AgentMode::Ephemeral] {
+            let unavailable = OplogAgentError::Unknown(
+                crate::services::resource_limits::MonthlyResourceCapacityError::UNAVAILABLE_REASON
+                    .to_string(),
+            );
+            let error = resource_capacity_error(mode, unavailable.clone());
+            assert_eq!(
+                error,
+                WorkerExecutorError::InvocationFailed {
+                    error: unavailable,
+                    stderr: String::new(),
+                },
+                "unavailable capacity must remain an infrastructure failure for {mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compute_exhaustion_maps_to_suspend_or_invocation_failure_by_agent_mode() {
+        let durable = resource_capacity_error(
+            AgentMode::Durable,
+            OplogAgentError::EphemeralCannotSuspend(
+                golem_common::model::oplog::EphemeralCannotSuspendError {
+                    reason: "fuel exhausted".to_string(),
+                },
+            ),
+        );
+        assert!(matches!(
+            durable,
+            WorkerExecutorError::Interrupted {
+                kind: InterruptKind::Suspend(_)
+            }
+        ));
+
+        let ephemeral = resource_capacity_error(
+            AgentMode::Ephemeral,
+            OplogAgentError::EphemeralFuelExhausted(
+                golem_common::model::oplog::EphemeralFuelExhaustedError { overdraft_limit: 0 },
+            ),
+        );
+        assert!(matches!(
+            ephemeral,
+            WorkerExecutorError::InvocationFailed { .. }
+        ));
+    }
 
     #[test]
     async fn live_streaming_response_is_published_exactly_once() {
@@ -2460,6 +2549,7 @@ mod tests {
     fn wrapped_replay_jump_settles_as_interruption() {
         assert!(matches!(
             classify_guest_call_settlement::<()>(
+                &own_agent_id(),
                 Err(wasmtime::Error::from_anyhow(
                     anyhow::Error::new(WorkerExecutorError::Interrupted {
                         kind: InterruptKind::Jump,
@@ -2473,9 +2563,98 @@ mod tests {
         ));
     }
 
+    /// The agent whose guest calls the tests settle.
+    fn own_agent_id() -> AgentId {
+        AgentId {
+            component_id: golem_common::model::component::ComponentId(uuid::Uuid::nil()),
+            agent_id: "own".to_string(),
+        }
+    }
+
+    /// A host call whose oplog read failed fails the agent, not the guest call: the read failure,
+    /// raw or already a `WorkerExecutorError`, settles as an unreadable oplog of the agent.
+    #[test]
+    fn an_unreadable_oplog_settles_as_infrastructure() {
+        let unreadable = UnreadableOplog {
+            agent_id: own_agent_id(),
+            error: crate::services::oplog::OplogReadError::Gap {
+                start: OplogIndex::INITIAL,
+                end: OplogIndex::from_u64(2),
+            },
+        };
+        let expected = WorkerExecutorError::from(unreadable.clone());
+        for error in [
+            wasmtime::Error::from_anyhow(
+                anyhow::Error::from(unreadable.clone()).context("host call"),
+            ),
+            wasmtime::Error::from_anyhow(
+                anyhow::Error::from(expected.clone()).context("host call"),
+            ),
+        ] {
+            match classify_guest_call_settlement::<()>(&own_agent_id(), Err(error), None, false) {
+                Err(GuestCallSettlementError::Infrastructure(error)) => {
+                    assert_eq!(error, expected)
+                }
+                Err(_) => panic!("an unreadable oplog did not settle as infrastructure"),
+                Ok(()) => panic!("an unreadable oplog settled"),
+            }
+        }
+    }
+
+    /// The oplog of another agent that a host call could not read fails only the call, as a trap,
+    /// when it failed for good, and recovers this agent when a later read can pass. Neither fails
+    /// this agent with the cause of the other.
+    #[test]
+    fn an_unreadable_oplog_of_another_agent_fails_only_the_call() {
+        let other = AgentId {
+            component_id: golem_common::model::component::ComponentId(uuid::Uuid::nil()),
+            agent_id: "other".to_string(),
+        };
+        let unreadable = |error| UnreadableOplog {
+            agent_id: other.clone(),
+            error,
+        };
+        let corrupt = unreadable(crate::services::oplog::OplogReadError::Gap {
+            start: OplogIndex::INITIAL,
+            end: OplogIndex::from_u64(2),
+        });
+        for error in [
+            anyhow::Error::from(corrupt.clone()),
+            anyhow::Error::from(WorkerExecutorError::from(corrupt)),
+        ] {
+            assert!(matches!(
+                classify_guest_call_settlement::<()>(
+                    &own_agent_id(),
+                    Err(wasmtime::Error::from_anyhow(error.context("host call"))),
+                    None,
+                    false,
+                ),
+                Err(GuestCallSettlementError::Trap(_))
+            ));
+        }
+        let unavailable = unreadable(crate::services::oplog::OplogReadError::source_unavailable(
+            crate::services::oplog::OplogReadSource::Archive(1),
+            "outage",
+        ));
+        assert!(matches!(
+            classify_guest_call_settlement::<()>(
+                &own_agent_id(),
+                Err(wasmtime::Error::from_anyhow(
+                    anyhow::Error::from(unavailable).context("host call")
+                )),
+                None,
+                false,
+            ),
+            Err(GuestCallSettlementError::Infrastructure(
+                WorkerExecutorError::RecoveryRequired { .. }
+            ))
+        ));
+    }
+
     #[test]
     fn guest_trap_and_settlement_failures_keep_distinct_provenance() {
         let guest_trap = classify_guest_call_settlement(
+            &own_agent_id(),
             Ok::<_, wasmtime::Error>(Err::<(), _>(wasmtime::Error::msg("guest trapped"))),
             None,
             false,
@@ -2485,6 +2664,7 @@ mod tests {
 
         assert!(matches!(
             classify_guest_call_settlement::<()>(
+                &own_agent_id(),
                 Err(wasmtime::Error::from_anyhow(
                     wasmtime::Trap::UnreachableCodeReached.into(),
                 )),
@@ -2495,6 +2675,7 @@ mod tests {
         ));
         assert!(matches!(
             classify_guest_call_settlement::<()>(
+                &own_agent_id(),
                 Err(wasmtime::Error::from_anyhow(
                     GolemSpecificWasmTrap::WorkerOutOfMemory.into(),
                 )),
@@ -2505,6 +2686,7 @@ mod tests {
         ));
         assert!(matches!(
             classify_guest_call_settlement::<()>(
+                &own_agent_id(),
                 Err(wasmtime::Error::from_anyhow(
                     wasmtime::Trap::AsyncDeadlock.into(),
                 )),
@@ -2515,6 +2697,7 @@ mod tests {
         ));
         assert!(matches!(
             classify_guest_call_settlement::<()>(
+                &own_agent_id(),
                 Err(wasmtime::Error::msg("host task failed")),
                 None,
                 false,
@@ -2523,6 +2706,7 @@ mod tests {
         ));
         assert!(matches!(
             classify_guest_call_settlement::<()>(
+                &own_agent_id(),
                 Err(wasmtime::Error::msg("interrupted")),
                 None,
                 true,
@@ -2531,6 +2715,7 @@ mod tests {
         ));
         assert!(matches!(
             classify_guest_call_settlement::<()>(
+                &own_agent_id(),
                 Err(wasmtime::Error::from_anyhow(
                     InterruptKind::Suspend(golem_common::model::Timestamp::now_utc()).into(),
                 )),
@@ -2577,7 +2762,7 @@ mod tests {
                 "the reproducer must exercise Wasmtime's attached backtrace context"
             );
             let Err(GuestCallSettlementError::Infrastructure(classified)) =
-                classify_guest_call_settlement::<()>(Err(error), None, false)
+                classify_guest_call_settlement::<()>(&own_agent_id(), Err(error), None, false)
             else {
                 panic!("host failure must remain infrastructure");
             };
@@ -2598,10 +2783,10 @@ mod tests {
             )),
             DurableCallTrapContext {
                 retry_from: OplogIndex::from_u64(17),
-                in_atomic_region: false,
             },
         );
         let result = classify_guest_call_settlement::<()>(
+            &own_agent_id(),
             Err(wasmtime::Error::from_anyhow(error)),
             None,
             false,
@@ -2621,6 +2806,7 @@ mod tests {
     #[test]
     fn bare_recovery_required_preserves_its_retry_point() {
         let result = classify_guest_call_settlement::<()>(
+            &own_agent_id(),
             Err(wasmtime::Error::from_anyhow(anyhow::Error::new(
                 WorkerExecutorError::recovery_required_from(
                     "completed prefix payload unavailable",
@@ -2649,6 +2835,7 @@ mod tests {
         let inner = anyhow::anyhow!("payload 123 is missing")
             .context("failed to download incoming body chunk payload");
         let result = classify_guest_call_settlement::<()>(
+            &own_agent_id(),
             Err(wasmtime::Error::from_anyhow(anyhow::Error::new(
                 DurableRecoveryFailure::new(DurableRecoveryFailureKind::Permanent, inner),
             ))),
@@ -2670,6 +2857,7 @@ mod tests {
     #[test]
     fn settlement_timeout_is_infrastructure_even_after_root_return() {
         let result = classify_guest_call_settlement(
+            &own_agent_id(),
             Ok(()),
             Some((std::time::Duration::from_secs(2), 1)),
             false,

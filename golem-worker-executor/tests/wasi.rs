@@ -26,7 +26,7 @@ use golem_common::model::worker::{
     AgentConfigEntryDto, AgentFileSystemNode, AgentFileSystemNodeKind, RevertToOplogIndex,
     RevertWorkerTarget,
 };
-use golem_common::model::{AgentStatus, IdempotencyKey, OplogIndex, RetryConfig};
+use golem_common::model::{AgentStatus, IdempotencyKey, OplogIndex};
 use golem_common::schema::SchemaValue;
 use golem_common::schema::schema_value::ResultValuePayload;
 #[cfg(target_os = "linux")]
@@ -111,6 +111,7 @@ fn schema_string_list(result: SchemaValue) -> Vec<String> {
         .collect()
 }
 
+#[cfg(target_os = "linux")]
 fn schema_u64_list(result: SchemaValue) -> Vec<u64> {
     let SchemaValue::List { elements } = result else {
         panic!("expected list, got {result:?}")
@@ -4578,8 +4579,8 @@ async fn interrupt_while_parked_in_p3_sleep(
 /// but the peer never sends any bytes) must deliver the interrupt promptly: the parked durable
 /// receive task races the worker's interrupt signal, abandons its open chunk child and parent
 /// durable calls (both `Start`s stay incomplete for replay) and unwinds the event loop
-/// cooperatively, closing the socket. After resume, the retained invocation replays: the guest
-/// reconnects live and completes against the now-responding server.
+/// cooperatively, closing the socket. After resume, the retained invocation reports connection
+/// loss; only a new guest call opens another connection.
 #[test]
 #[tracing::instrument]
 #[timeout("2m")]
@@ -4589,21 +4590,34 @@ async fn interrupt_while_parked_in_p3_tcp_receive(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
+    use anyhow::Context as _;
     use golem_common::data_value;
+    use golem_common::model::oplog::{
+        PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
+    };
+    use std::collections::HashSet;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides::agent_sockets_enabled(),
+    )
+    .await?;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let (connected_tx, mut connected_rx) = tokio::sync::mpsc::unbounded_channel();
     let (closed_tx, mut closed_rx) = tokio::sync::mpsc::unbounded_channel();
+    let accepted_connections = Arc::new(AtomicUsize::new(0));
+    let server_accepted_connections = accepted_connections.clone();
 
     let tcp_server = spawn(
         async move {
             let mut first = true;
             while let Ok((mut stream, _)) = listener.accept().await {
+                server_accepted_connections.fetch_add(1, Ordering::SeqCst);
                 let is_first = first;
                 first = false;
                 let connected_tx = connected_tx.clone();
@@ -4633,16 +4647,48 @@ async fn interrupt_while_parked_in_p3_tcp_receive(
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
+    let before_invocation = executor
+        .get_oplog(&worker_id, OplogIndex::INITIAL)
+        .await?
+        .last()
+        .map(|entry| entry.oplog_index)
+        .unwrap_or(OplogIndex::INITIAL);
 
+    let key = IdempotencyKey::fresh();
+    let invocation_key = key.clone();
+    let method_counts = |oplog: &[PublicOplogEntryWithIndex]| {
+        let mut current_is_method = false;
+        let mut admitted = 0;
+        let mut finished = 0;
+        for entry in oplog
+            .iter()
+            .filter(|entry| entry.oplog_index > before_invocation)
+        {
+            match &entry.entry {
+                PublicOplogEntry::AgentInvocationStarted(start) => {
+                    current_is_method = matches!(&start.invocation,
+                        PublicAgentInvocation::AgentMethodInvocation(method)
+                        if method.idempotency_key == key && method.method_name == "tcp_collect_p3");
+                    admitted += usize::from(current_is_method);
+                }
+                PublicOplogEntry::AgentInvocationFinished(_) if current_is_method => {
+                    finished += 1;
+                }
+                _ => {}
+            }
+        }
+        (admitted, finished)
+    };
     let executor_clone = executor.clone();
     let component_clone = component.clone();
     let agent_id_clone = agent_id.clone();
     let fiber = spawn(
         async move {
             executor_clone
-                .invoke_and_await_agent(
+                .invoke_and_await_agent_with_key(
                     &component_clone,
                     &agent_id_clone,
+                    &invocation_key,
                     "tcp_collect_p3",
                     data_value!(port),
                 )
@@ -4651,16 +4697,85 @@ async fn interrupt_while_parked_in_p3_tcp_receive(
         .in_current_span(),
     );
 
-    // Wait until the guest has connected, then give it a moment to enter the parked receive
-    // wait before interrupting.
+    // The accepted connection alone does not prove that the guest reached the receive wait.
+    // Wait for the receive parent and chunk Starts, and require both to remain open while the
+    // retained invocation has no Finished entry.
     tokio::time::timeout(Duration::from_secs(30), connected_rx.recv())
-        .await?
+        .await
+        .context("P3 TCP initial connection acceptance")?
         .ok_or_else(|| anyhow!("tcp server stopped before the guest connected"))?;
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    let mut pending_summary = String::from("no oplog sample");
+    let (receive_start, chunk_start) = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            executor.commit_oplog(&worker_id).await?;
+            let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+            let terminal_starts = oplog
+                .iter()
+                .filter_map(|entry| match &entry.entry {
+                    PublicOplogEntry::End(end) => Some(end.start_index),
+                    PublicOplogEntry::Cancelled(cancelled) => Some(cancelled.start_index),
+                    _ => None,
+                })
+                .collect::<HashSet<_>>();
+            let receive_starts = oplog
+                .iter()
+                .filter_map(|entry| match &entry.entry {
+                    PublicOplogEntry::Start(start)
+                        if entry.oplog_index > before_invocation
+                            && start.function_name == "sockets::types::tcp-socket::receive" =>
+                    {
+                        Some(entry.oplog_index)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let chunk_starts = oplog
+                .iter()
+                .filter_map(|entry| match &entry.entry {
+                    PublicOplogEntry::Start(start)
+                        if entry.oplog_index > before_invocation
+                            && start.function_name
+                                == "sockets::types::tcp-socket::receive-chunk" =>
+                    {
+                        Some(entry.oplog_index)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let (admitted, finished) = method_counts(&oplog);
+            let open_names = oplog.iter().filter_map(|entry| match &entry.entry {
+                PublicOplogEntry::Start(start) if !terminal_starts.contains(&entry.oplog_index) => {
+                    Some(start.function_name.chars().take(100).collect::<String>())
+                }
+                _ => None,
+            }).take(6).collect::<Vec<_>>();
+            pending_summary = format!(
+                "method Started/Finished={admitted}/{finished}, receive Starts={}, chunk Starts={}, open names={open_names:?}",
+                receive_starts.len(), chunk_starts.len(),
+            );
+            if receive_starts.len() == 1
+                && chunk_starts.len() == 1
+                && !terminal_starts.contains(&receive_starts[0])
+                && !terminal_starts.contains(&chunk_starts[0])
+                && admitted == 1
+                && finished == 0
+            {
+                break Ok::<_, anyhow::Error>((receive_starts[0], chunk_starts[0]));
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .with_context(|| format!("P3 TCP open receive parent and chunk Starts with one unfinished invocation: {pending_summary}"))??;
+    assert_eq!(accepted_connections.load(Ordering::SeqCst), 1);
+    let committed_prefix = executor.stored_oplog(&worker_id).await;
 
-    executor.interrupt(&worker_id).await?;
+    executor
+        .interrupt(&worker_id)
+        .await
+        .context("P3 TCP interrupt request")?;
 
-    let result = fiber.await?;
+    let result = fiber.await.context("P3 TCP interrupted invocation join")?;
     assert!(result.is_err());
     let err_msg = format!("{}", result.err().unwrap());
     assert!(
@@ -4674,33 +4789,316 @@ async fn interrupt_while_parked_in_p3_tcp_receive(
             AgentStatus::Interrupted,
             Duration::from_secs(10),
         )
-        .await?;
+        .await
+        .context("P3 TCP Interrupted status after stop")?;
 
     assert!(
         tokio::time::timeout(Duration::from_secs(10), closed_rx.recv())
-            .await?
+            .await
+            .context("P3 TCP physical socket closure after interrupt")?
             .unwrap_or(false),
         "interrupting the worker must close the in-flight TCP connection"
     );
+    let before_resume = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    for (function_name, interrupted_start) in [
+        ("sockets::types::tcp-socket::receive", receive_start),
+        ("sockets::types::tcp-socket::receive-chunk", chunk_start),
+    ] {
+        assert!(
+            before_resume.iter().all(|entry| !matches!(
+                &entry.entry,
+                PublicOplogEntry::End(end) if end.start_index == interrupted_start
+            )),
+            "the captured {function_name} Start must have no End before resume"
+        );
+        assert!(
+            before_resume.iter().all(|entry| !matches!(
+                &entry.entry,
+                PublicOplogEntry::Cancelled(cancelled)
+                    if cancelled.start_index == interrupted_start
+            )),
+            "the captured {function_name} Start must have no Cancelled terminal before resume"
+        );
+    }
+    assert_eq!(
+        method_counts(&before_resume).1,
+        0,
+        "the interrupted retained invocation must remain unfinished before resume"
+    );
 
-    // Resuming replays the worker; the retained invocation reconnects live and completes
-    // against the now-responding server.
-    executor.resume(&worker_id, false).await?;
+    // The original call settles with typed loss, without another peer connection or new Start.
+    executor
+        .resume(&worker_id, false)
+        .await
+        .context("P3 TCP resume request")?;
     executor
         .wait_for_status(&worker_id, AgentStatus::Idle, Duration::from_secs(30))
-        .await?;
+        .await
+        .context("P3 TCP retained invocation reaches Idle after resume")?;
+    let after_resume = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let raw_after_resume = executor.stored_oplog(&worker_id).await;
+    assert!(raw_after_resume.len() >= committed_prefix.len());
+    assert_eq!(
+        &raw_after_resume[..committed_prefix.len()],
+        committed_prefix.as_slice()
+    );
+    assert!(
+        !after_resume
+            .iter()
+            .any(|entry| entry.oplog_index > before_invocation
+                && matches!(entry.entry, PublicOplogEntry::Jump(_)))
+    );
+    let (admitted, finished) = method_counts(&after_resume);
+    assert_eq!(
+        (admitted, finished),
+        (1, 1),
+        "resume must finish the retained invocation exactly once before the fresh call"
+    );
+    let recovered = executor
+        .invoke_and_await_agent_with_key(
+            &component,
+            &agent_id,
+            &key,
+            "tcp_collect_p3",
+            data_value!(port),
+        )
+        .await?
+        .into_typed::<Result<String, String>>()?;
+    assert_eq!(recovered, Err("ErrorCode::ConnectionBroken".to_string()));
+    for (function_name, interrupted_start) in [
+        ("sockets::types::tcp-socket::receive", receive_start),
+        ("sockets::types::tcp-socket::receive-chunk", chunk_start),
+    ] {
+        let starts = after_resume
+            .iter()
+            .filter_map(|entry| match &entry.entry {
+                PublicOplogEntry::Start(start)
+                    if entry.oplog_index > before_invocation
+                        && start.function_name == function_name =>
+                {
+                    Some(entry.oplog_index)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            starts,
+            vec![interrupted_start],
+            "{function_name} keeps its original Start"
+        );
+        assert_eq!(
+            after_resume
+                .iter()
+                .filter(|entry| matches!(
+                    &entry.entry, PublicOplogEntry::End(end) if end.start_index == interrupted_start
+                ))
+                .count(),
+            1,
+            "{function_name} has one terminal under the original Start"
+        );
+        assert!(!after_resume.iter().any(|entry| matches!(
+            &entry.entry, PublicOplogEntry::Cancelled(cancelled) if cancelled.start_index == interrupted_start
+        )));
+    }
+    assert_eq!(
+        accepted_connections.load(Ordering::SeqCst),
+        1,
+        "replay of the completed connect must not open another external connection"
+    );
 
     let result2 = executor
         .invoke_and_await_agent(&component, &agent_id, "tcp_collect_p3", data_value!(port))
-        .await?
+        .await
+        .context("P3 TCP fresh liveness invocation")?
         .into_typed::<Result<String, String>>()?;
     assert_eq!(result2, Ok("hello".to_string()));
+    assert_eq!(
+        accepted_connections.load(Ordering::SeqCst),
+        2,
+        "only the fresh liveness invocation may open the second connection"
+    );
+
+    executor.simulated_crash(&worker_id).await?;
+    let result3 = executor
+        .invoke_and_await_agent(&component, &agent_id, "tcp_collect_p3", data_value!(port))
+        .await?
+        .into_typed::<Result<String, String>>()?;
+    assert_eq!(result3, Ok("hello".to_string()));
+    assert_eq!(
+        accepted_connections.load(Ordering::SeqCst),
+        3,
+        "replaying completed receive results must not open extra connections"
+    );
 
     executor.check_oplog_is_queryable(&worker_id).await?;
 
     drop(executor);
     tcp_server.abort();
 
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn incomplete_p3_udp_receive_repairs_original_start_and_replays_completed_datagram(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_common::data_value;
+    use golem_common::model::oplog::PublicOplogEntry;
+
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides::agent_sockets_enabled(),
+    )
+    .await?;
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let ready_port = peer.local_addr()?.port();
+    let reservation = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let address = reservation.local_addr()?;
+    let port = address.port();
+    drop(reservation);
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .store()
+        .await?;
+    let agent_id = agent_id!("Networking", "incomplete-p3-udp-receive");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    let key = IdempotencyKey::fresh();
+    let invocation = spawn({
+        let executor = executor.clone();
+        let component = component.clone();
+        let agent_id = agent_id.clone();
+        let key = key.clone();
+        async move {
+            executor
+                .invoke_and_await_agent_with_key(
+                    &component,
+                    &agent_id,
+                    &key,
+                    "udp_receive_p3",
+                    data_value!(port, ready_port),
+                )
+                .await
+        }
+    });
+    let mut buffer = [0; 32];
+    let (len, source) =
+        tokio::time::timeout(Duration::from_secs(30), peer.recv_from(&mut buffer)).await??;
+    assert_eq!(&buffer[..len], b"ready");
+    assert_eq!(source, address);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    executor.interrupt(&worker_id).await?;
+    let interrupted = invocation
+        .await?
+        .expect_err("pending receive must be interrupted");
+    assert!(
+        interrupted
+            .to_string()
+            .contains("Interrupted via the Golem API")
+    );
+    executor
+        .wait_for_status(
+            &worker_id,
+            AgentStatus::Interrupted,
+            Duration::from_secs(10),
+        )
+        .await?;
+    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let receive_start = oplog
+        .iter()
+        .find_map(|entry| match &entry.entry {
+            PublicOplogEntry::Start(start)
+                if start.function_name == "sockets::types::udp-socket::receive" =>
+            {
+                Some(entry.oplog_index)
+            }
+            _ => None,
+        })
+        .expect("receive must retain its original Start");
+    assert!(!oplog.iter().any(|entry| matches!(&entry.entry, PublicOplogEntry::End(end) if end.start_index == receive_start)));
+
+    executor.resume(&worker_id, false).await?;
+    // Reconstruction rebinds the socket and repairs the original receive with the next datagram.
+    let recovered = tokio::time::timeout(Duration::from_secs(30), async {
+        let result = executor.invoke_and_await_agent_with_key(
+            &component,
+            &agent_id,
+            &key,
+            "udp_receive_p3",
+            data_value!(port, ready_port),
+        );
+        tokio::pin!(result);
+        let mut interval = tokio::time::interval(Duration::from_millis(10));
+        loop {
+            tokio::select! {
+                result = &mut result => break result,
+                _ = interval.tick() => { peer.send_to(b"later", address).await?; }
+            }
+        }
+    })
+    .await??
+    .into_typed::<Result<String, String>>()?;
+    assert_eq!(recovered, Ok("later".to_string()));
+    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    assert_eq!(oplog.iter().filter(|entry| matches!(&entry.entry, PublicOplogEntry::End(end) if end.start_index == receive_start)).count(), 1);
+    assert_eq!(oplog.iter().filter(|entry| matches!(&entry.entry, PublicOplogEntry::Start(start) if start.function_name == "sockets::types::udp-socket::receive")).count(), 1);
+
+    for payload in ["fresh", "after-restart"] {
+        if payload == "after-restart" {
+            executor.simulated_crash(&worker_id).await?;
+            let replayed = executor
+                .invoke_and_await_agent_with_key(
+                    &component,
+                    &agent_id,
+                    &key,
+                    "udp_receive_p3",
+                    data_value!(port, ready_port),
+                )
+                .await?
+                .into_typed::<Result<String, String>>()?;
+            assert_eq!(replayed, Ok("later".to_string()));
+        }
+        let (result, sent) = tokio::join!(
+            executor.invoke_and_await_agent(
+                &component,
+                &agent_id,
+                "udp_receive_p3",
+                data_value!(port, ready_port)
+            ),
+            async {
+                let (len, source) =
+                    tokio::time::timeout(Duration::from_secs(30), peer.recv_from(&mut buffer))
+                        .await??;
+                assert_eq!(&buffer[..len], b"ready");
+                assert_eq!(source, address);
+                peer.send_to(payload.as_bytes(), source).await
+            }
+        );
+        sent?;
+        assert_eq!(
+            result?.into_typed::<Result<String, String>>()?,
+            Ok(payload.to_string())
+        );
+    }
+    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    assert_eq!(oplog.iter().filter(|entry| matches!(&entry.entry, PublicOplogEntry::Start(start) if start.function_name == "sockets::types::udp-socket::receive")).count(), 3);
+    assert_eq!(oplog.iter().filter(|entry| matches!(&entry.entry, PublicOplogEntry::Start(start) if start.function_name == "sockets::types::udp-socket::send")).count(), 3);
+    assert_eq!(oplog.iter().filter(|entry| matches!(&entry.entry, PublicOplogEntry::End(end) if end.start_index == receive_start)).count(), 1);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), peer.recv_from(&mut buffer))
+            .await
+            .is_err(),
+        "completed replay must not send another readiness datagram"
+    );
+    executor.check_oplog_is_queryable(&worker_id).await?;
     Ok(())
 }
 
@@ -5325,61 +5723,6 @@ async fn sleep_and_awaiting_parallel_responses(
 
 #[test]
 #[tracing::instrument]
-#[timeout("4m")]
-async fn jump_with_in_flight_durable_call_fails(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    use golem_common::{agent_id, data_value};
-
-    let context = TestContext::new(last_unique_id);
-    let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 1,
-                min_delay: Duration::from_millis(10),
-                max_delay: Duration::from_millis(10),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-        })),
-        ..Default::default()
-    };
-    let executor = start_with_overrides(deps, &context, overrides).await?;
-
-    let (port, server) = simulated_slow_request_server(Duration::from_secs(2)).await;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .with_env("Clock", vec![("PORT".to_string(), port.to_string())])
-        .store()
-        .await?;
-    let agent_id = agent_id!("Clock", "jump-during-request");
-    executor
-        .start_agent(&component.id, agent_id.clone())
-        .await?;
-
-    let result = executor
-        .invoke_and_await_agent(&component, &agent_id, "jump_during_request", data_value!())
-        .await;
-
-    drop(executor);
-    server.abort();
-
-    assert!(result.is_err());
-    let err = format!("{}", result.unwrap_err());
-    assert!(
-        err.contains("durable host calls are still in flight"),
-        "Unexpected error: {err}"
-    );
-
-    Ok(())
-}
-
-#[test]
-#[tracing::instrument]
 async fn sleep_below_threshold_between_http_responses(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
@@ -5804,7 +6147,9 @@ async fn p3_wait_for_cancel_after_internal_end_replays(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     use golem_common::data_value;
-    use golem_common::model::oplog::PublicOplogEntry;
+    use golem_common::model::oplog::{
+        HostRequest, HostRequestMonotonicClockDuration, PublicOplogEntry,
+    };
     use golem_worker_executor_test_utils::ReplayAdmissionStage;
 
     let context = TestContext::new(last_unique_id);
@@ -5821,21 +6166,33 @@ async fn p3_wait_for_cancel_after_internal_end_replays(
         .invoke_and_await_agent(&component, &agent_id, "healthcheck", data_value!())
         .await?;
     let boundary = executor.oplog_max_index(&worker).await?;
-    let mut read = executor.gate_next_replay_access_admission(
+    // Each wait starts in its own host task, so the waits reach their gates in any order. The
+    // test lets one wait at a time pass its `Start` and tells the waits apart by their requests.
+    let mut first_start = executor.gate_next_replay_access_admission(
         &worker,
-        "monotonic-clock::now",
-        ReplayAdmissionStage::AfterHostInternalTerminal,
+        "monotonic-clock::wait-for",
+        ReplayAdmissionStage::BeforeLiveStart,
+    );
+    let mut second_start = executor.gate_next_replay_access_admission(
+        &worker,
+        "monotonic-clock::wait-for",
+        ReplayAdmissionStage::BeforeLiveStart,
     );
     let mut first_read = executor.gate_next_replay_access_admission(
         &worker,
         "monotonic-clock::now",
         ReplayAdmissionStage::BeforeDeferredStart,
     );
-    let mut winning_read = executor.gate_next_replay_access_admission(
+    let mut second_read = executor.gate_next_replay_access_admission(
         &worker,
         "monotonic-clock::now",
         ReplayAdmissionStage::BeforeDeferredStart,
     );
+    let long_wait: HostRequest = HostRequestMonotonicClockDuration {
+        duration_in_nanos: 60_000_000_000,
+    }
+    .into();
+    let long_wait = long_wait.into_typed_schema_value()?;
     let invocation = executor.invoke_and_await_agent(
         &component,
         &agent_id,
@@ -5843,9 +6200,37 @@ async fn p3_wait_for_cancel_after_internal_end_replays(
         data_value!(vec![60u64, 0u64]),
     );
     let coordinate = async {
+        tokio::join!(first_start.entered(), second_start.entered());
+        first_start.release();
         first_read.entered().await;
-        first_read.release();
-        winning_read.entered().await;
+        executor.commit_oplog(&worker).await?;
+        let first_is_long = executor
+            .get_oplog(&worker, boundary.next())
+            .await?
+            .iter()
+            .find_map(|entry| match &entry.entry {
+                PublicOplogEntry::Start(start)
+                    if start.function_name.ends_with("monotonic-clock::wait-for") =>
+                {
+                    Some(start.request.as_ref() == Some(&long_wait))
+                }
+                _ => None,
+            })
+            .expect("the first wait's Start");
+        second_start.release();
+        second_read.entered().await;
+        let (long_read, short_read) = if first_is_long {
+            (first_read, second_read)
+        } else {
+            (second_read, first_read)
+        };
+        // Hold the long wait after the End of its clock read, so the short wait cancels it there.
+        let mut read = executor.gate_next_replay_access_admission(
+            &worker,
+            "monotonic-clock::now",
+            ReplayAdmissionStage::AfterHostInternalTerminal,
+        );
+        long_read.release();
         read.entered().await;
         executor.commit_oplog(&worker).await?;
         let entries = executor.get_oplog(&worker, boundary.next()).await?;
@@ -5866,14 +6251,14 @@ async fn p3_wait_for_cancel_after_internal_end_replays(
         assert!(entries.iter().any(
             |entry| matches!(&entry.entry, PublicOplogEntry::End(end) if end.start_index == clock.0)
         ));
-        winning_read.release();
-        anyhow::Ok(clock)
+        short_read.release();
+        anyhow::Ok((clock, read))
     };
     let (result, clock) = tokio::time::timeout(Duration::from_secs(10), async {
         tokio::join!(invocation, coordinate)
     })
     .await?;
-    let clock = clock?;
+    let (clock, read) = clock?;
     assert_eq!(result?.into_typed::<u64>()?, 0);
     let entries = executor.get_oplog(&worker, boundary.next()).await?;
     assert!(entries.iter().any(|entry| matches!(&entry.entry, PublicOplogEntry::Cancelled(cancelled) if cancelled.start_index == clock.1)));
@@ -6952,7 +7337,12 @@ async fn ip_address_resolve(
     use golem_common::{agent_id, data_value};
 
     let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides::agent_sockets_enabled(),
+    )
+    .await?;
 
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
@@ -6970,7 +7360,12 @@ async fn ip_address_resolve(
         .ok_or_else(|| anyhow!("expected return value"))?;
 
     drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides::agent_sockets_enabled(),
+    )
+    .await?;
 
     // If the recovery succeeds, that means that the replayed IP address resolution produced the same result as expected
 
@@ -7007,7 +7402,12 @@ async fn p3_ip_address_resolve(
     use golem_common::data_value;
 
     let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides::agent_sockets_enabled(),
+    )
+    .await?;
 
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
@@ -7030,7 +7430,12 @@ async fn p3_ip_address_resolve(
         .ok_or_else(|| anyhow!("expected return value"))?;
 
     drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides::agent_sockets_enabled(),
+    )
+    .await?;
 
     // If the recovery succeeds, the replayed P3 DNS resolution produced the same recorded result
 
@@ -7092,7 +7497,12 @@ async fn p3_ip_address_resolve_permanent_failure_is_guest_visible_without_retry(
     use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
 
     let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides::agent_sockets_enabled(),
+    )
+    .await?;
 
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)

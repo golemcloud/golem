@@ -1,8 +1,10 @@
 # Bash acceptance evidence
 
-Version 0.2.0 changes the contract to `run(cwd, script, timeout)`: a call stops its script at a
-time limit (600 s by default, at most 3600 s) with TERM, then KILL, and exit code 124, and the
-shell gains GNU's `timeout` command. The artifact rows below are for 0.2.0.
+Version 0.3.0 changes the contract to `run(cwd, script, timeout, stdin)`: `stdin` is an optional
+stream that is not the script's input, and a caller that cancels it stops the script with INT,
+then KILL, and exit code 130. Version 0.2.0 changed it to `run(cwd, script, timeout)`: a call
+stops its script at a time limit (600 s by default, at most 3600 s) with TERM, then KILL, and exit
+code 124, and the shell gains GNU's `timeout` command. The artifact rows below are for 0.2.0.
 
 Verified on 2026-10-01 on the `builtin-bash-tool` branch with the fork revisions and the artifact
 below. The real-server scenarios were run on 2026-10-02 on Golem `0f4bd0e4e` with that artifact,
@@ -28,10 +30,8 @@ Optional Rust argument encoding remains a separate requirement for the full 1.6 
 | Artifact size | 23,346,707 bytes (22.27 MiB) |
 | Artifact SHA-256 | `1cc1f740f94e448d5beeb29b8350eced6256e015fdb7dea0e9717f8af5a3ca5e` |
 
-`cargo make build-bash-tool` built the component in the pinned container the README describes
-(Build and verify), wrote it to `builtin-tools/bash.wasm` and passed
-`wasm-tools validate --features all`. The build is reproducible: rebuilding from any checkout gives
-the same SHA-256. The standalone workspace has
+`cargo make build-bash-tool` built the component, wrote it to `builtin-tools/bash.wasm` and
+passed `wasm-tools validate --features all`. The standalone workspace has
 a committed lockfile and immutable Brush/Coreutils git pins, with no local fork overrides.
 
 ## Results

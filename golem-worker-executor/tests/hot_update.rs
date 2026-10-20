@@ -555,6 +555,10 @@ async fn automatic_update_promotes_snapshot_from_previous_revision(
         .await?;
     assert_eq!(initial.into_typed::<u32>()?, 0);
 
+    // Invocation completion does not wait for its queued automatic snapshot.
+    let invocation_start = last_start_of(&executor, &worker_id, "loaded_snapshot_revision").await?;
+    wait_for_snapshot_after(&executor, &worker_id, invocation_start).await?;
+
     let snapshots_before_update = executor
         .get_oplog(&worker_id, OplogIndex::INITIAL)
         .await?
@@ -1005,7 +1009,8 @@ impl golem_worker_executor::services::card::CardService for SaveHookCardService 
         &self,
         card: golem_common::model::card::StoredCard,
         provenance: golem_common::model::card::CardManagedByRuntimeDerived,
-    ) -> Result<golem_common::model::card::StoredCard, WorkerExecutorError> {
+    ) -> Result<golem_worker_executor::services::card::RuntimeCardCreation, WorkerExecutorError>
+    {
         golem_worker_executor_test_utils::TestCardService
             .create_runtime_card(card, provenance)
             .await
@@ -3559,7 +3564,7 @@ async fn assert_promoted_automatic_snapshot_load_failure_retries_required_baseli
     let expected_error = match failure {
         AutomaticSnapshotLoadFailure::InvalidEntry => {
             // Context initialization reads the snapshot boundary once before recovery loads it.
-            executor.return_no_op_after_oplog_reads(&worker_id, snapshot_index, 1);
+            executor.return_non_snapshot_after_oplog_reads(&worker_id, snapshot_index, 1);
             "Expected Snapshot entry"
         }
         AutomaticSnapshotLoadFailure::PayloadDownload => {
@@ -6023,7 +6028,7 @@ impl BlobStorageBackend for FlakyInitialFileStorage {
         op_label: &'static str,
         namespace: BlobStorageNamespace,
         path: &NormalizedBlobPath<'_>,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<Option<u64>> {
         self.inner
             .delete_dir(target_label, op_label, namespace, path)
             .await
@@ -6414,7 +6419,7 @@ async fn assert_manual_snapshot_load_failure_fails_the_start_and_keeps_the_basel
         ManualSnapshotLoadFailure::InvalidEntry => {
             // The start reads the update entry for its filesystem baseline, and context
             // initialization reads the snapshot boundary, before recovery loads it.
-            executor.return_no_op_after_oplog_reads(&worker_id, snapshot_index, 2);
+            executor.return_non_snapshot_after_oplog_reads(&worker_id, snapshot_index, 2);
             "Expected Snapshot entry"
         }
         ManualSnapshotLoadFailure::PayloadDownload => {

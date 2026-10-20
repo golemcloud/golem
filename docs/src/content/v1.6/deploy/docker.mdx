@@ -1,38 +1,64 @@
+import { Callout } from "nextra/components"
+
 # Deploy using Docker
 
-To get started we recommend using the Docker Compose file from the [Golem Docker examples](https://github.com/golemcloud/golem/tree/main/docker-examples). You will need to have [Docker](https://docs.docker.com/get-docker/) and [Docker Compose](https://docs.docker.com/compose/install/) installed on your system.
+To try Golem with Docker, use the [PostgreSQL example](https://github.com/golemcloud/golem/tree/main/docker-examples/published-postgres). You need Docker Engine and Docker Compose v2. The example uses the published `v1.6.0` images, including the Envoy router. All Golem images must use the same version. The release provides Linux amd64 and arm64 images; amd64 needs an x86-64-v3 CPU.
 
-Once you have Docker Compose installed, you can make use of docker-compose file in Golem repository to spin up Golem.
+<Callout type="warning">
+  This is a development example, not a production deployment. For a production deployment, see the [production checklist](/v1.6/deploy/production-checklist) and the [fixed cluster with Docker Compose](/v1.6/deploy/vm#fixed-cluster-with-docker-compose).
+</Callout>
+
+## Start the published images
+
+Download the Compose file and its environment file from the `v1.6.0` release revision:
 
 ```bash filename="Terminal" copy
-# Download an example docker-compose file along with .env file that has a few common configurations
-curl -O https://raw.githubusercontent.com/golemcloud/golem/main/docker-examples/published-postgres/compose.yaml -O  https://raw.githubusercontent.com/golemcloud/golem/main/docker-examples/published-postgres/.env
+GOLEM_REVISION=v1.6.0
+BASE=https://raw.githubusercontent.com/golemcloud/golem
+EXAMPLE="$BASE/$GOLEM_REVISION/docker-examples/published-postgres"
+curl -fLO "$EXAMPLE/compose.yaml"
+curl -fLO "$EXAMPLE/.env"
 
-# Start Golem with backend storage as PostgreSQL and Redis
-docker compose -f compose.yaml up
+docker compose config --quiet
+docker compose pull
+docker compose up -d --no-build
+docker compose ps
 ```
 
-You may need to modify it to suit your needs.
+The Docker image tag includes the `v`: `GOLEM_IMAGES_VERSION=v1.6.0`. The Compose file also has build definitions for development from source, but the commands above pull the release images and do not build them. Do not combine a router from another revision with these service images. For a controlled deployment, pin upstream images such as PostgreSQL and Redis to verified versions or digests too.
 
-The Golem images run as uid and gid 65534. The example mounts its blob storage volume at `/data/blob_storage`, which belongs to that user in the images. If you replace a named volume with a bind mount, give the host directory to uid 65534 first. See [User and Permissions](/v1.6/deploy#user-and-permissions).
+The [`distributed-etcd` example](https://github.com/golemcloud/golem/tree/main/docker-examples/distributed-etcd) runs the shard manager in etcd mode instead. Its README describes the leader and standby checks.
 
-### Troubleshooting
+## Local access and security
 
-- If you are running into any port conflicts you can modify the [.env](https://github.com/golemcloud/golem/blob/main/docker-examples/.env) file that was downloaded as part of the above curl command.
-- It has come to our note that, in some cases, the docker compose result in the following error:
+The example has known account tokens and database credentials, disables login, and serves plain HTTP. The Compose file binds every published port to `127.0.0.1`. PostgreSQL, Redis, internal HTTP ports, and gRPC ports are not published. Other containers on the Compose network can still reach the services; do not attach untrusted containers to it.
 
-```bash
-error getting credentials - err: exec: "docker-credential-desktop": executable file not found in $PATH, out: `
+- The management [REST API](/v1.6/rest-api) uses port `9881` with the host `localhost`. The router selects the management API by `GOLEM_ROUTER_MANAGEMENT_HOST`; other hosts go to deployed HTTP/MCP endpoints. Host routing is not an access-control boundary.
+- The direct HTTP gateway uses port `9006`; the direct MCP listener uses port `9007`. They are also loopback-only.
+- Use the downloaded `.env` to inspect port settings. Change host-side ports in `compose.yaml` if local ports conflict; keep container ports and their service configuration consistent.
+
+Before **any remote exposure**, replace both account tokens in `.env` with distinct securely generated tokens and replace the database password in **every** matching Compose environment setting. Do not commit real credentials or print resolved `docker compose config` output: it includes credentials. Protect `.env` and restrict access to the Docker daemon and data volumes. Changing bootstrap tokens or PostgreSQL initialization variables does not rotate credentials already stored in existing volumes; use a fresh development stack or explicitly rotate stored credentials.
+
+Terminate TLS at a trusted reverse proxy before sending credentials or application traffic over a network. Preserve the intended host when proxying to the router. Restrict management access to a private network, VPN, or authenticated administrative proxy, with firewall rules that deny public access. Do not publish the database, Redis, internal service ports, or the direct gateway/MCP listeners to bypass these controls. Configure deployment authentication and appropriate CORS origins; CORS does not restrict non-browser clients. Replacing credentials alone does not make this example production-ready.
+
+## Storage and lifecycle
+
+Golem images run as uid and gid `65534`. The example mounts a shared named blob volume at `/data/blob_storage`, which belongs to that user in the images. If you use a bind mount, give the host directory to uid `65534` first. See [User and Permissions](/v1.6/deploy#user-and-permissions).
+
+The example disables the default plan's per-agent disk limit because it uses temporary agent filesystems. Finite disk limits need `ManagedXfs`; see [Plans](/v1.6/deploy/cluster#plans).
+
+```bash filename="Terminal" copy
+# Inspect startup failures locally; logs can contain sensitive application data.
+docker compose logs --tail=100
+
+# Stop the stack but keep its data.
+docker compose down
 ```
 
-In this situation, the best possible solution is to rename `credsStore` to `credStore` in the `.docker/config.json` file.
+`docker compose down --volumes` permanently deletes this development stack's data. Back up data before removing volumes. To upgrade, change the image version for every Golem service together, pull the images, and recreate the containers.
 
-- If you still face issues, try the sqlite version of the docker-compose file:
+## Troubleshooting
 
-```bash
-docker compose -f docker-compose-sqlite.yaml up
-```
-
-### Accessing Golem APIs
-
-[Golem APIs](/v1.6/rest-api) are exposed on port 9881 by default. [HTTP gateway](/v1.6/operate/architecture#the-gateway) endpoint is exposed under port 9006.
+- If Compose tries to build an image, check the image tag and run `docker compose pull` first. The Dockerfiles package prebuilt Linux binaries; they do not compile Rust.
+- If Docker reports a missing `docker-credential-desktop`, repair or install the credential helper configured in your Docker client configuration. Do not work around it by disabling credential storage or renaming configuration keys.
+- Use `docker compose ps` and service logs to diagnose database health checks or startup failures. This recipe provides no SQLite fallback Compose file.

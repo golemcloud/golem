@@ -1,4 +1,5 @@
-import { Callout, Tabs } from "nextra/components"
+import { Callout } from "nextra/components"
+import { Tabs } from "@/components/tabs"
 
 # External Durable Streams
 
@@ -8,9 +9,9 @@ This page covers streams hosted outside the agent invocation protocol. For opera
 
 ## Read and write
 
-All five SDKs support JSON-message streams and byte streams. JSON appends are batches of complete logical values. Byte streams expose a sequence of bytes; HTTP batch and append boundaries are not preserved. In the examples, `url` identifies an already-created, open `application/json` stream; constructing an SDK reader or writer does not create the provider stream.
+All six SDKs support JSON-message streams and byte streams. JSON appends are batches of complete logical values. Byte streams expose a sequence of bytes; HTTP batch and append boundaries are not preserved. In the examples, `url` identifies an already-created, open `application/json` stream; constructing an SDK reader or writer does not create the provider stream.
 
-<Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit"]} storageKey="nextra-tabs-language-sdk">
+<Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
   <Tabs.Tab>
 ```typescript
 import { z } from 'zod';
@@ -108,6 +109,33 @@ for ;; {
 
 Use `byte_reader` and `byte_writer` for bytes. `retry_pending()` retries the retained request exactly; `close()` consumes a sequence for a close-only append.
   </Tabs.Tab>
+  <Tabs.Tab>
+```go
+import (
+    "log/slog"
+
+    "github.com/golemcloud/golem/sdks/go/golem"
+    "github.com/golemcloud/golem/sdks/go/golem/durablestreams"
+)
+
+writer := golem.Must(durablestreams.NewWriter(url, "application/json", durablestreams.WriteOptions{}))
+golem.Must(durablestreams.AppendJSON(writer, []string{"first", "second"}, true))
+
+reader := durablestreams.ReadJSON[string](url, durablestreams.ReadOptions{
+    Checkpoint: durablestreams.Start,
+})
+for {
+    value, ok, err := reader.Next()
+    golem.Must0(err)
+    if !ok {
+        break
+    }
+    slog.Info(value)
+}
+```
+
+Use `durablestreams.ReadBytes` and `writer.AppendBytes` for bytes. `reader.Checkpoint()` returns the last fully drained checkpoint. A writer retains an uncertain append; call `writer.RetryPending()` before new data, and `writer.Close()` for a close-only append.
+  </Tabs.Tab>
 </Tabs>
 
 ## Checkpoints and offsets
@@ -119,7 +147,7 @@ A checkpoint contains a server-generated `offset` and optional transport `cursor
 - The SDK starts in catch-up mode, advances to the returned checkpoint only after the entire batch is consumed, then switches to long polling or SSE at the tail.
 - A pending or partially consumed batch does not promote its checkpoint. A still-live reader may retain the batch, but cancellation or close can discard it, and cancellation need not immediately abort the underlying HTTP request.
 
-Rust and MoonBit expose the last fully drained checkpoint. TypeScript, Effect, and Scala high-level readers do not expose it; restart those readers from an application-supplied offset. An Effect stream is a reusable description, and each execution creates a new reader from its options. During ordinary durable-agent recovery, Golem reconstructs progress by replay; do not snapshot native resource handles.
+Rust, MoonBit, and Go expose the last fully drained checkpoint. TypeScript, Effect, and Scala high-level readers do not expose it; restart those readers from an application-supplied offset. An Effect stream is a reusable description, and each execution creates a new reader from its options. During ordinary durable-agent recovery, Golem reconstructs progress by replay; do not snapshot native resource handles.
 
 ## Producer identity and idempotency
 
@@ -128,6 +156,72 @@ A writer is identified by `(producer ID, epoch)` and sends a monotonically incre
 For exactly-once retry deduplication, the remote service must atomically retain producer state with appended data and retain that state throughout the retry window. If a response is lost, retry the **same producer ID, epoch, sequence, payload, and close flag**. SDKs retain that uncertain request; TypeScript resolves it before another append, while the other SDKs require explicit pending-request recovery before different data.
 
 Golem records each completed host attempt and replays its result, but exactly-once external publication still depends on provider persistence and deduplication retention. With Golem idempotence disabled, recovery of an interrupted append can fail closed rather than risk changing the request.
+
+### Recover an uncertain append
+
+Suppose a non-closing append failed with a transient error after its retry budget was exhausted. Keep the same writer: the service may already have committed the data. After resolving the transient condition, retry the retained request before sending the next message. The following uses the same writer APIs as above, but assumes the earlier append did not request closure. Run it inside the writer's existing method or resource scope; do not recreate the writer or append the original payload again.
+
+<Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
+  <Tabs.Tab>
+```typescript
+// Acknowledges the retained request without allocating a new sequence.
+await writer.retryPending();
+await writer.append(['next']);
+```
+
+`retryPending()` returns `undefined` if nothing is pending. Although `append` also resolves pending work automatically, calling `append` again with the original data is not a retry: after recovery it publishes that data under a new sequence.
+  </Tabs.Tab>
+  <Tabs.Tab>
+```typescript
+if (yield* writer.hasPending) {
+  yield* writer.retryPending;
+}
+yield* writer.append(['next']);
+```
+
+Run this inside `Effect.gen` while the writer's acquisition scope is still open. Both pending checks and recovery are Effect values, not method calls.
+  </Tabs.Tab>
+  <Tabs.Tab>
+```rust
+if writer.has_pending() {
+    writer.retry_pending().await?;
+}
+writer.append_json(&["next"], false).await?;
+```
+  </Tabs.Tab>
+  <Tabs.Tab>
+```scala
+import scala.concurrent.Future
+
+val recovered =
+  if (writer.hasPending) writer.retryPending().map(_ => ())
+  else Future.successful(())
+
+recovered.flatMap(_ => writer.append(Vector("next")))
+```
+  </Tabs.Tab>
+  <Tabs.Tab>
+```moonbit
+if writer.has_pending() {
+  ignore(writer.retry_pending())
+}
+ignore(writer.append(["next"]))
+```
+  </Tabs.Tab>
+  <Tabs.Tab>
+```go
+if writer.HasPending() {
+    if _, err := writer.RetryPending(); err != nil {
+        return err
+    }
+}
+_, err := durablestreams.AppendJSON(writer, []string{"next"}, false)
+return err
+```
+  </Tabs.Tab>
+</Tabs>
+
+If recovery fails, propagate the error and do not send new data. Do not retry producer-safety errors as transient failures or switch producer identity to bypass them. A pending append-and-close needs only recovery: once acknowledged, the stream is closed, so there is no next append. Dropping or releasing a writer does not prove that its pending data was never published.
 
 ## Append and close
 
@@ -157,7 +251,7 @@ The common error kinds are:
 | Producer safety | `sequence-conflict`, `fenced`, `producer-diverged` | Reconcile producer ownership and retained state |
 | Transient | `timeout`, `transport`, `rate-limited`, `unavailable` | Retry with bounded exponential delay and honor `retry-after` |
 
-SDK defaults retry only transient failures. One HTTP attempt's timeout is separate from each SDK's retry limit; retry-count and wall-clock-budget policies differ by SDK. An error is never EOF; only a batch marked closed ends a reader normally.
+SDK defaults retry only transient failures. Every SDK retries a failed read or append 8 times after the first attempt by default. The delay starts at 100 ms and doubles up to 30 s; a longer `retry-after` wins. One HTTP attempt's timeout is separate from the retry count, and a successful response resets the count. An error is never EOF; only a batch marked closed ends a reader normally.
 
 Stream retention and expiry are controlled by the external service, not Golem. An expired or deleted URL typically reports `gone` or `not-found`; `gone` can also mean a checkpoint precedes retained data. There is no separate guest-side keepalive guarantee, although provider-defined reads or writes may refresh a sliding TTL. Persist only provider-supported checkpoints and follow that provider's expiry policy.
 
@@ -174,7 +268,7 @@ Every SDK accepts an optional string-valued Golem secret handle for bearer authe
 | Progress | Provider offsets/cursors managed by the guest client | Golem session checkpoints and attachment journals |
 | Producer identity | Explicit ID, epoch, and sequence | Managed for agent-to-agent SDK streams; external session writers supply producer tuples |
 | Best for | Shared logs and ingress/egress services whose lifecycle belongs to another service | Typed agent input/output and streams owned by one invocation, including output after method return |
-| Operations | Guest SDK plus provider lifecycle | [Operator session API](/v1.6/operate/durable_streams) and method stream SDK types |
+| Operations | Guest SDK plus provider lifecycle | [HTTP session API](/v1.6/invoke/making-custom-apis/durable-streams) and method stream SDK types |
 
 Use an external stream when the URL and retention lifecycle belong to another service. Use a method stream when the producer or consumer is part of a typed Golem invocation. Bridging between them is valid, but preserve backpressure and cancellation and do not assume their offsets are interchangeable.
 

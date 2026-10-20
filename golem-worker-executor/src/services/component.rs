@@ -542,7 +542,10 @@ fn registry_error(
         (RegistryServiceError::LimitExceeded(_), _) => {
             refused(ComponentServiceRefusal::LimitExceeded)
         }
-        (RegistryServiceError::AlreadyExists(_), _) => refused(ComponentServiceRefusal::Other),
+        (
+            RegistryServiceError::AlreadyExists(_) | RegistryServiceError::RuntimeCardRevoked(_),
+            _,
+        ) => refused(ComponentServiceRefusal::Other),
     }
 }
 
@@ -649,6 +652,7 @@ mod tests {
         async fn get_resource_limits(
             &self,
             _account_id: golem_common::model::account::AccountId,
+            _metering: golem_service_base::clients::registry::ResourceUsageMetering,
         ) -> Result<ResourceLimits, RegistryServiceError> {
             unimplemented!()
         }

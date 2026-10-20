@@ -1,4 +1,5 @@
-import {Callout, Tabs} from "nextra/components"
+import { Callout } from "nextra/components"
+import { Tabs } from "@/components/tabs"
 
 # Observability
 
@@ -14,7 +15,7 @@ components:
     templates: ts
     plugins:
       - name: golem-otlp-exporter
-        version: 1.5.0
+        version: 1.5.8
         parameters:
           endpoint: "http://localhost:4318"
           signals: "traces,logs,metrics"

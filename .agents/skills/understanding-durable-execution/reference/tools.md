@@ -93,6 +93,17 @@ or wallet cache in agent status. Each event carries its physical-prefix receipt 
 delivery, including deferral to retained Starts. Revision metadata preparation runs independently
 of delivery; Root installs initial files and metadata when it receives the update. Stale handles
 cannot publish into the replacement generation.
+
+Physical projections and Store-local preparations use `WalletCards`, a persistent ordered map of
+shared immutable card payloads. Cloning a retained prefix shares the tree; a membership edit copies
+only its search path, not the other cards. Unchanged-membership audits share the same tree. Pins
+validate all recorded IDs before removing excluded membership; they do not rebuild the retained
+subset. For N distinct installations with every prefix retained, card payload storage is O(N) and
+membership-node storage is O(N log N), rather than a full wallet per event. This bounds wallet-copy
+amplification, not total replay memory: retained events, pin ID lists and independent entity
+baselines still occupy their own storage. Receipts remain distinct physical-prefix evidence and
+retire at the existing delivery, invocation and entity-settlement boundaries.
+
 Config reads classify a key as local or secret only after durable-call resolution, including an
 incomplete call's live continuation. Classification captured before preparation can miss a new
 secret-hold requirement when an update changes the key's source.
@@ -110,8 +121,8 @@ latest canonical snapshot. Each outstanding entity retains a wallet-prefix recei
 its first committed body entry or Start, before trailing hints. Before that boundary exists, its
 claim-time prefix allows pre-Start body work to run without waiting for itself. Delivered events
 advance the local generation; later physical read-ahead cannot change the retained seed. Store
-construction uses this evidence, not the cursor's latest prefix. This does not record otherwise
-unrecorded wallet observations.
+construction uses this evidence, not the cursor's latest prefix. Guest wallet reads are recorded
+separately, as described below.
 Primary pins resolve definitions at their own physical index, even when a sibling consumed the
 install. Retained Starts preserve pending preparation; cancellation lets the next boundary help
 finish it. Completed bodies remain historical through validation; incomplete bodies adopt canonical
@@ -131,10 +142,20 @@ once; subsequent live commits cannot be overwritten by historical projection. Ta
 publication retires the generation for ordinary reconstruction rather than folding old history
 over live state. Live revocation and expiry checks remain part of authority synchronization.
 
-Wallet observation recording is unchanged. Adjacent unrecorded wallet reads can still diverge
-after reconstruction when a wallet event falls between the reads; canonical live ownership does
-not supply that missing historical observation association. Do not substitute current live state
-for recorded inputs or weaken replay checks to hide this limit.
+Card events are hints positioned after the entry that precedes them, so replay can apply an event
+before a guest read that observed the wallet without it. Guest wallet reads are therefore recorded
+(`permissions/mod.rs`): `self-wallet` is a `ReadLocal` call whose `End` (`PermissionWallet`)
+holds every listed `StoredCard` and the lent `ScopeCard` when it was listed, and `self-version`
+records its `PermissionWalletVersion` token. Replay of a completed read returns the recorded view
+and reads neither the wallet nor the card registry. A read whose `Start` has no committed `End`
+was never observed by the guest; repair completes it live at its own `Start`, after the live
+transition, against the canonical live wallet. A crash after a committed `End` replays the
+recorded view. The authorization decisions of `inspect-card`, `derive`, `derive-from-wallet`,
+`derive-scope` and `install-card` are recorded in the same way, in `ReadLocal` decision calls
+that hold the outcome and the wallet data it used (see "Card authorization decisions" in
+`SKILL.md`). Do not substitute current live state for recorded inputs or weaken replay checks.
+Tests: the `wallet_reads_survive_reconstruction` and `card_decisions_survive_reconstruction` cases
+in `tests/scope_cards.rs`.
 
 ### Structural tool authorization
 
@@ -196,7 +217,7 @@ validates the frozen projection against its binding and runs it through the exec
 transport.
 
 The remote `tools/call` is a `WriteRemote` durable call. It consumes the ordinary derived
-idempotency-key position, including normal atomic-region semantics. The encoded remote response is
+idempotency key derived from its own `Start`. The encoded remote response is
 committed before projection, stdout publication, or best-effort 401 authorization feedback.
 Consequently completed replay is offline: it decodes and projects the recorded response without
 MCP, registry credential lookup, or transport use.
@@ -208,7 +229,7 @@ select that attachment terminal from its durable response before finishing the w
 Because MCP `-32602` is ambiguous, projection performs a separate durable `ReadRemote` presence
 observation after the committed call. It forces refresh of the exact admitted deployment/import
 source. A crash or quota suspension can repair this read without resending the committed call;
-ordinary atomic rollback can still roll back both. Observed absence maps to `InvalidToolName`;
+completed calls remain recorded. Observed absence maps to `InvalidToolName`;
 presence or a missing observation maps to `InvalidInput`. MCP `isError` response content projects
 to a custom tool error. Fixed discovery exact-rehydrates the recorded deployment revision, whereas
 dynamic invocation uses the exact source and projection frozen at admission.
@@ -302,20 +323,16 @@ Its terminal is an ordinary `End` (success) or `Cancelled` (cancellation); a tra
 with `parent_start_index` pointing at its enclosing scope — normally that entity `Start`
 (`durable_host/concurrent/call.rs`).
 
-`OwnerExecution` (`worker/instance.rs`) is "the durable execution stream shared by every Store
+`OwnerExecution` (`worker/instance/mod.rs`) is "the durable execution stream shared by every Store
 belonging to one owner": entity Stores clone the primary's `ReplayState`, which shares the cursor
 rather than opening a second cursor over the same oplog, and `HostedInstance::invoke_scoped` runs
 one entity export and then destroys the body `Store`.
 
-Admission reserves the caller's ordinary physical/atomic logical position on both live and replay
-and derives an entity seed from the active caller key. `EntityInvocationRequest` records the
-caller's `assume_idempotence`; `EntityInvocationScope` installs this policy and seed in the body
-context. A child admitted under a logical caller uses its own counter starting at `INITIAL` so
-atomic rollback can move physical Starts without changing child keys. This counter is Store-local
-derivation state, not a copied or shared atomic lease. Every derived-key call consumes its slot on
-completed replay too, including `generate_idempotency_key` before its live-only closure.
+Admission derives an entity seed from the active caller key and the call's physical `Start`.
+`EntityInvocationScope` installs the seed in the body context. Reconstruction
+retains call identity rather than assigning new positions to completed calls.
 
-Tests: `tool_discovery::dynamic_tool_crash_obeys_caller_atomic_and_non_idempotent_policy` and
+Tests: tool-discovery crash recovery and
 `tool_streaming::entity_generated_key_replay_reserves_position_for_incomplete_http_retry` use real
 reconstruction and count upstream effects as well as attempts.
 
@@ -370,6 +387,11 @@ failed join but does not authorize primary completion. Wakeups use the original 
 channel, and host waits subscribe before checking the settled-failure latch so a late subscriber
 cannot miss completion. None of this invents entity terminals or changes oplog recovery.
 
+Trap selection retains a host-classified `TrapType::Interrupt` with its exact interruption kind.
+The native host adapter still reports that trap to the operation owner. A previously selected
+lifecycle failure wins instead; a later lifecycle candidate cannot overwrite the selected trap.
+Closing admission during ordinary unload alone elects neither candidate.
+
 ### Native bodies
 
 Native tools use the same owner-oplog entity boundary with a retained worker context instead of
@@ -389,7 +411,7 @@ cancellation source: the handle reports false and its cancellation future stays 
 
 A tool body is not a plain host call whose result can be replayed from its `End`. The entity
 `Store` attaches to the **owner's** `AgentFilesystem` generation
-(`OwnerRuntimeResources::filesystem_generation_handle`, `worker/instance.rs`), so every file the
+(`OwnerRuntimeResources::filesystem_generation_handle`, `worker/instance/mod.rs`), so every file the
 body reads or writes is the agent's own state. Replaying the agent must therefore rebuild those
 filesystem effects, which only re-running the body does; the recorded terminal is then used to
 *validate* the reconstruction and to hand the recorded result to the owner. External effects made
@@ -443,7 +465,7 @@ An admission refusal records its exact demand in `SerializableToolOperationTermi
 of the returned tool error. The demand is a typed Start claim, a validated recorded-entry index,
 a positional request, a session input read, or an attachment disposal. Replay prefers recorded
 effects and reproduces a refusal only at the missing demand. Start probing and claiming share the
-cursor lock. Consumed NoOp markers reproduce refusal after the marker, not before consuming it.
+cursor lock. Positional demands reproduce refusal at their recorded observation boundary.
 Input tasks capture the session binding, read ordinal and observation class before spawning;
 recorded consumer observations bypass missing-source admission. Concurrent missing demands wait
 on the operation's existing watch channel without retaining the Store or cursor.
@@ -462,8 +484,9 @@ not byte bodies. `AttachmentInputProducer` records consumed payloads through
 actual consumption; host pipe reads commit their observation before handing bytes to transport.
 The host boundary is the adapter take, not the downstream tool's later consumption. Direct component
 stdin uses the same producer adapter. `NativeAttachmentInput` records at the host return boundary.
-The raw session bridge retains its existing durable-stream journal rather than adding attachment
-read payloads. A plain
+The stdin of an external call has no attachment when the body is a component: the body reads the
+durable session input itself, and its guest reads are consumer journal records with the body as
+their observation parent (see the `SessionJournal` paragraphs under Fences and admission). A plain
 `AttachmentConsumer::read_next` or `AttachmentWriter` does not itself journal bytes or operations.
 
 Replay serves historical reads from their payloads and validates regenerated producer arguments
@@ -524,18 +547,13 @@ match its exact class, attempt, attribution and replay position. Hydrating an or
 not establish a surviving boundary: a zero-cancelled guest preparation can transfer to a host pipe
 without consuming a value ordinal. Both paths retain the ordinary observation receipt and cleanup.
 
-Before constructing any Store, `RunningWorker::create_instance` normalizes incomplete atomic
-regions against a fixed committed horizon and the effective snapshot/skipped prefix. It preserves
-the earliest unmatched Begin and deletes the complete suffix, moving the boundary backward across
-crossing atomic regions whose Ends would otherwise disappear. It commits one Jump and restarts
-initialization to reload status and snapshot selection. No entity body claims history before this
-cut. Entity admission only classifies the surviving Start as completed or incomplete.
-
-Ownership is not causal isolation: raw stdout can influence sibling work before the producer's
-atomic region completes. That sibling's records must disappear with the abandoned suffix too.
-Transaction commits within the suffix may execute again; rollback does not undo external effects.
-Existing durable RPC and peer idempotency contracts still apply. Recovery/lifecycle markers alone
-do not trigger another Jump, but stream data and completion markers do count as new attempt work.
+Entity admission classifies a recorded `Start` as completed or incomplete without changing
+history. Recovery repairs an eligible incomplete call at that `Start` and preserves completed
+sibling work. A nonresumable handle reports typed loss instead of silently replaying unsafe
+session traffic. Application code explicitly opens and initializes a new session; loss does not
+prove an earlier write was undelivered. SDK sagas compensate and loop in guest code, retaining
+earlier attempts and compensations. External operator revert/fork uses validated cuts and does
+not undo effects at a remote peer.
 
 `AcceptedToolCall::attachment_counterparty` separates two attachment protocols. A guest
 counterparty shares the body's causal lane: filesystem-capable guest tools retain EOF stdin
@@ -545,6 +563,23 @@ are independent of the guest lane, so stdin and stdout are configured live and E
 skipped; entity-slot registration, owner-lane acquisition and handoff are unchanged. This avoids
 deadlocking a filesystem-capable body behind a session stream whose progress does not use its
 lane.
+
+The stdin of a `SessionJournal` call has no attachment when the body is a component.
+`NativeToolTask::run` passes the `DurableInputEndpoint` on (`ToolCallStdin::Durable`), and
+`invoke_tool_sidecar` builds the body's stdin reader on it in the body's Store
+(`ToolBodyStdin::Durable`, `DurableToolStdinProducer`). What the body's guest takes is its own
+recorded guest observation, so stdin keeps its place among the body's other recorded calls in a
+replay; `streams.md` has the rules of that reader. There is no host task, no buffer, no
+attachment memory charge and no attachment metadata for this stdin, and `stdin_controller` is
+`None`. A body that forwards this stdin to another tool is read by the host there, with host
+records. A native body (`EntityActivationSource::Host`) keeps the attachment: after acceptance,
+`create_native_underlying_stdin` starts the host task that reads the durable input and fills it.
+That task's reader cancels the input when it is dropped, and a cancel that the client sends
+reaches the tool as `cancelled`, not as a clean end. The records of a component body's reads keep
+the session's attribution, so the scope projection in `has_visible_scope_descendant` does not see
+them; the cursor's decoded `stream_observations` do, and an incomplete body with a recorded read
+of this stdin is run as a started body, not through the empty-scope shortcut of
+`enter_incomplete_live_repair_before_body_access`.
 
 ### Scheduling
 

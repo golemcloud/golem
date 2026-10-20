@@ -12,11 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::{HashMap, HashSet};
 use wasmtime::component::Resource;
 
 use crate::durable_host::authorization::targets::tcp_target;
-use crate::durable_host::{DurabilityHost, DurableWorkerCtx};
+use crate::durable_host::concurrent::ResolvedCall;
+use crate::durable_host::{DurabilityHost, DurableCallSession, DurableWorkerCtx, NotCancellable};
 use crate::workerctx::WorkerCtx;
+use golem_common::SafeDisplay;
+use golem_common::model::oplog::host_functions::SocketsTcpConnectPermissionCheck;
+use golem_common::model::oplog::{
+    DurableFunctionType, HostRequestSocketsTcpConnectPermissionCheck, HostResponsePermissionCheck,
+};
 use wasmtime_wasi::p2::SocketError;
 use wasmtime_wasi::p2::bindings::sockets::network::ErrorCode;
 use wasmtime_wasi::p2::bindings::sockets::tcp::{
@@ -24,6 +31,44 @@ use wasmtime_wasi::p2::bindings::sockets::tcp::{
     OutputStream, Pollable, ShutdownType, TcpSocket,
 };
 use wasmtime_wasi::sockets::WasiSocketsView as _;
+
+/// Native P2 connects re-execute during reconstruction. Their recorded-ready polls must
+/// drive the new connect future before the guest calls synchronous `finish_connect`.
+#[derive(Default)]
+pub(crate) struct TcpConnectReplay {
+    connecting: HashSet<u32>,
+    pollable_sockets: HashMap<u32, u32>,
+}
+
+impl TcpConnectReplay {
+    fn started(&mut self, socket: u32) {
+        self.connecting.insert(socket);
+    }
+
+    fn finished(&mut self, socket: u32) {
+        self.connecting.remove(&socket);
+    }
+
+    fn subscribed(&mut self, socket: u32, pollable: u32) {
+        self.pollable_sockets.insert(pollable, socket);
+    }
+
+    pub(crate) fn needs_readiness(&self, pollable: u32) -> bool {
+        self.pollable_sockets
+            .get(&pollable)
+            .is_some_and(|socket| self.connecting.contains(socket))
+    }
+
+    pub(crate) fn drop_pollable(&mut self, pollable: u32) {
+        self.pollable_sockets.remove(&pollable);
+    }
+
+    fn drop_socket(&mut self, socket: u32) {
+        self.connecting.remove(&socket);
+        // Native resource deletion rejects a socket with live pollable children.
+        // Each successful child drop has already removed its association.
+    }
+}
 
 impl<Ctx: WorkerCtx> HostTcpSocket for DurableWorkerCtx<Ctx> {
     async fn start_bind(
@@ -48,16 +93,13 @@ impl<Ctx: WorkerCtx> HostTcpSocket for DurableWorkerCtx<Ctx> {
         network: Resource<Network>,
         remote_address: IpSocketAddress,
     ) -> Result<(), SocketError> {
-        if self.state.is_live() {
-            let target = ip_socket_target(&remote_address).ok_or(ErrorCode::AccessDenied)?;
-            match self.authorize_live_permission(&target).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(_)) | Err(_) => return Err(ErrorCode::AccessDenied.into()),
-            }
-        }
+        authorize_connect(self, &remote_address).await?;
         self.observe_function_call("sockets::tcp", "start_connect");
+        let rep = self_.rep();
         let mut view = self.as_wasi_view();
-        HostTcpSocket::start_connect(&mut view.sockets(), self_, network, remote_address).await
+        HostTcpSocket::start_connect(&mut view.sockets(), self_, network, remote_address).await?;
+        self.state.tcp_connect_replay.started(rep);
+        Ok(())
     }
 
     fn finish_connect(
@@ -65,7 +107,16 @@ impl<Ctx: WorkerCtx> HostTcpSocket for DurableWorkerCtx<Ctx> {
         self_: Resource<TcpSocket>,
     ) -> Result<(Resource<InputStream>, Resource<OutputStream>), SocketError> {
         self.observe_function_call("sockets::tcp", "finish_connect");
-        HostTcpSocket::finish_connect(&mut self.as_wasi_view().sockets(), self_)
+        let rep = self_.rep();
+        let result = HostTcpSocket::finish_connect(&mut self.as_wasi_view().sockets(), self_);
+        if !matches!(&result, Err(error) if error.downcast_ref() == Some(&ErrorCode::WouldBlock)) {
+            self.state.tcp_connect_replay.finished(rep);
+        }
+        if let Ok((input, output)) = &result {
+            self.state.open_tcp_input_streams.insert(input.rep());
+            self.state.open_tcp_output_streams.insert(output.rep());
+        }
+        result
     }
 
     fn start_listen(&mut self, self_: Resource<TcpSocket>) -> Result<(), SocketError> {
@@ -90,7 +141,10 @@ impl<Ctx: WorkerCtx> HostTcpSocket for DurableWorkerCtx<Ctx> {
         SocketError,
     > {
         self.observe_function_call("sockets::tcp", "accept");
-        HostTcpSocket::accept(&mut self.as_wasi_view().sockets(), self_)
+        let result = HostTcpSocket::accept(&mut self.as_wasi_view().sockets(), self_)?;
+        self.state.open_tcp_input_streams.insert(result.1.rep());
+        self.state.open_tcp_output_streams.insert(result.2.rep());
+        Ok(result)
     }
 
     fn local_address(
@@ -227,7 +281,12 @@ impl<Ctx: WorkerCtx> HostTcpSocket for DurableWorkerCtx<Ctx> {
 
     fn subscribe(&mut self, self_: Resource<TcpSocket>) -> wasmtime::Result<Resource<Pollable>> {
         self.observe_function_call("sockets::tcp", "subscribe");
-        HostTcpSocket::subscribe(&mut self.as_wasi_view().sockets(), self_)
+        let rep = self_.rep();
+        let pollable = HostTcpSocket::subscribe(&mut self.as_wasi_view().sockets(), self_)?;
+        self.state
+            .tcp_connect_replay
+            .subscribed(rep, pollable.rep());
+        Ok(pollable)
     }
 
     fn shutdown(
@@ -241,11 +300,66 @@ impl<Ctx: WorkerCtx> HostTcpSocket for DurableWorkerCtx<Ctx> {
 
     fn drop(&mut self, rep: Resource<TcpSocket>) -> wasmtime::Result<()> {
         self.observe_function_call("sockets::tcp", "drop");
-        HostTcpSocket::drop(&mut self.as_wasi_view().sockets(), rep)
+        let socket = rep.rep();
+        HostTcpSocket::drop(&mut self.as_wasi_view().sockets(), rep)?;
+        self.state.tcp_connect_replay.drop_socket(socket);
+        Ok(())
     }
 }
 
 impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {}
+
+/// Checks the permission of a connect in a durable call, so that replay returns the recorded
+/// decision instead of checking again. An address that has no permission target is denied. A
+/// denied check records the denial in its `Start`, so the recovery of an incomplete denied check
+/// denies the connect too; an incomplete check without a denial was allowed.
+async fn authorize_connect<Ctx: WorkerCtx>(
+    ctx: &mut DurableWorkerCtx<Ctx>,
+    remote_address: &IpSocketAddress,
+) -> Result<(), SocketError> {
+    let begun = DurableCallSession::<SocketsTcpConnectPermissionCheck, NotCancellable>::begin(
+        ctx,
+        DurableFunctionType::ReadLocal,
+    )
+    .await
+    .map_err(SocketError::trap)?;
+    let request = HostRequestSocketsTcpConnectPermissionCheck {
+        address: std::net::SocketAddr::from(*remote_address).to_string(),
+    };
+    let response = 'resp: {
+        let handle = match begun.resolve(ctx).await.map_err(SocketError::trap)? {
+            ResolvedCall::Live(begun) => {
+                let denial = match ip_socket_target(remote_address) {
+                    Some(target) => ctx
+                        .authorize_live_permission(&target)
+                        .await
+                        .map_err(SocketError::trap)?
+                        .err()
+                        .map(|error| error.to_safe_string()),
+                    None => Some("the address has no permission target".to_string()),
+                };
+                if let Some(denial) = denial {
+                    break 'resp begun
+                        .start_live_denied(ctx, request, denial)
+                        .await
+                        .map_err(|error| SocketError::trap(wasmtime::Error::from_anyhow(error)))?;
+                }
+                begun
+                    .start_live(ctx, request)
+                    .await
+                    .map_err(SocketError::trap)?
+            }
+            ResolvedCall::Replay(handle) => handle,
+        };
+        handle
+            .run(ctx, async |_| -> wasmtime::Result<_> {
+                Ok(HostResponsePermissionCheck { result: Ok(()) })
+            })
+            .await
+            .map_err(SocketError::trap)?
+    };
+    response.result.map_err(|_| ErrorCode::AccessDenied.into())
+}
 
 fn ip_socket_target(
     address: &IpSocketAddress,
@@ -260,5 +374,56 @@ fn ip_socket_target(
             .ok()
         }
         IpSocketAddress::Ipv6(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TcpConnectReplay;
+    use test_r::test;
+
+    #[test]
+    fn connect_poll_classification_tracks_operation_not_subscription_time() {
+        let mut replay = TcpConnectReplay::default();
+        replay.subscribed(1, 10);
+        assert!(!replay.needs_readiness(10));
+        replay.started(1);
+        assert!(replay.needs_readiness(10));
+        replay.subscribed(1, 11);
+        assert!(replay.needs_readiness(11));
+        replay.subscribed(2, 20);
+        assert!(!replay.needs_readiness(20));
+        assert!(!replay.needs_readiness(99));
+        replay.finished(1);
+        assert!(!replay.needs_readiness(10));
+        assert!(!replay.needs_readiness(11));
+    }
+
+    #[test]
+    fn dropped_connect_pollable_does_not_classify_a_recycled_rep() {
+        let mut replay = TcpConnectReplay::default();
+        replay.started(1);
+        replay.subscribed(1, 10);
+        replay.subscribed(1, 11);
+        replay.drop_pollable(10);
+        assert!(!replay.needs_readiness(10));
+        assert!(replay.needs_readiness(11));
+        replay.subscribed(2, 10);
+        assert!(!replay.needs_readiness(10));
+    }
+
+    #[test]
+    fn dropped_connect_socket_does_not_classify_a_recycled_rep() {
+        let mut replay = TcpConnectReplay::default();
+        replay.started(1);
+        replay.subscribed(1, 10);
+        replay.drop_pollable(10);
+        replay.drop_socket(1);
+        assert!(!replay.connecting.contains(&1));
+        assert!(!replay.needs_readiness(10));
+        replay.started(1);
+        assert!(!replay.needs_readiness(10));
+        replay.subscribed(1, 11);
+        assert!(replay.needs_readiness(11));
     }
 }

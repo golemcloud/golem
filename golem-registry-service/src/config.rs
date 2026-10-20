@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use crate::services::domain_registration::DomainRegistrationConfig;
-use anyhow::Context;
 use golem_common::config::DbConfig;
 use golem_common::config::{ConfigLoader, DbSqliteConfig};
 use golem_common::model::Empty;
@@ -26,6 +25,7 @@ use golem_common::{SafeDisplay, grpc_uri};
 use golem_service_base::config::BlobStorageConfig;
 use golem_service_base::grpc::client::GrpcClientConfig;
 use golem_service_base::grpc::server::GrpcServerTlsConfig;
+use golem_service_base::http_server::HttpServerConfig;
 use http::Uri;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -36,7 +36,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use uuid::uuid;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuiltinArtifactSource {
     pub url: String,
     #[serde(default)]
@@ -47,81 +47,98 @@ pub struct BuiltinArtifactSource {
 #[serde(default)]
 pub struct BuiltinArtifactsConfig {
     pub cache_dir: Option<PathBuf>,
-    /// Per-artifact source overrides. Production defaults come from the embedded release lock.
+    /// Per-artifact source overrides. Defaults use the release manifest or local inventory.
     pub source_overrides: BTreeMap<String, BuiltinArtifactSource>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ResolvedBuiltinArtifact {
+    Url(BuiltinArtifactSource),
+    #[cfg(feature = "embed-builtin-artifacts")]
+    Embedded(&'static [u8]),
+}
+
 impl BuiltinArtifactsConfig {
-    pub fn resolved_artifacts(&self) -> anyhow::Result<BTreeMap<String, BuiltinArtifactSource>> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Lock {
-            schema_version: u32,
-            repository: String,
-            artifacts: BTreeMap<String, LockEntry>,
+    pub(crate) fn resolved_artifacts(
+        &self,
+    ) -> anyhow::Result<BTreeMap<String, ResolvedBuiltinArtifact>> {
+        #[cfg(feature = "embed-builtin-artifacts")]
+        {
+            let defaults: &[(&str, &'static [u8])] =
+                &include!(concat!(env!("OUT_DIR"), "/builtin-artifacts.rs"));
+            let mut artifacts: BTreeMap<_, _> = defaults
+                .iter()
+                .copied()
+                .map(|(id, bytes)| (id.to_string(), ResolvedBuiltinArtifact::Embedded(bytes)))
+                .collect();
+            artifacts.extend(
+                self.source_overrides
+                    .iter()
+                    .map(|(id, source)| (id.clone(), ResolvedBuiltinArtifact::Url(source.clone()))),
+            );
+            Ok(artifacts)
         }
+        #[cfg(not(feature = "embed-builtin-artifacts"))]
+        self.resolved_artifacts_from_manifest(include_str!(concat!(
+            env!("OUT_DIR"),
+            "/builtin-artifacts.release.json"
+        )))
+    }
 
-        #[derive(Deserialize)]
-        struct LockEntry {
-            component: String,
-            version: String,
-            sha256: String,
+    #[cfg(any(not(feature = "embed-builtin-artifacts"), test))]
+    fn resolved_artifacts_from_manifest(
+        &self,
+        manifest: &str,
+    ) -> anyhow::Result<BTreeMap<String, ResolvedBuiltinArtifact>> {
+        if manifest.is_empty() {
+            let inventory = crate::builtin_manifest::inventory()?;
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .expect("registry crate has a source checkout parent");
+            let mut artifacts = inventory
+                .into_iter()
+                .map(|(id, entry)| {
+                    let path = root.join(entry.path);
+                    let url = url::Url::from_file_path(&path).map_err(|_| {
+                        anyhow::anyhow!("invalid built-in artifact path '{}'", path.display())
+                    })?;
+                    Ok((
+                        id,
+                        ResolvedBuiltinArtifact::Url(BuiltinArtifactSource {
+                            url: url.into(),
+                            sha256: None,
+                        }),
+                    ))
+                })
+                .collect::<anyhow::Result<BTreeMap<_, _>>>()?;
+            artifacts.extend(
+                self.source_overrides
+                    .iter()
+                    .map(|(id, source)| (id.clone(), ResolvedBuiltinArtifact::Url(source.clone()))),
+            );
+            return Ok(artifacts);
         }
-
-        let lock: Lock = serde_json::from_str(include_str!("../../builtin-artifacts.lock.json"))
-            .context("failed to parse builtin-artifacts.lock.json")?;
-        anyhow::ensure!(
-            lock.schema_version == 1,
-            "unsupported built-in artifact lock schema version {}",
-            lock.schema_version
-        );
-        anyhow::ensure!(
-            lock.repository == "golemcloud/golem-builtins",
-            "unsupported built-in artifact repository '{}'",
-            lock.repository
-        );
-
-        let mut artifacts = lock
-            .artifacts
+        let mut artifacts: BTreeMap<_, _> = crate::builtin_manifest::parse_manifest(manifest)?
             .into_iter()
             .map(|(artifact_id, entry)| {
-                anyhow::ensure!(
-                    valid_artifact_id(&artifact_id),
-                    "invalid built-in artifact ID '{artifact_id}'"
-                );
-                anyhow::ensure!(
-                    valid_component_name(&entry.component),
-                    "invalid built-in artifact component '{}'",
-                    entry.component
-                );
-                semver::Version::parse(&entry.version).with_context(|| {
-                    format!(
-                        "invalid version '{}' for built-in artifact '{artifact_id}'",
-                        entry.version
-                    )
-                })?;
-                anyhow::ensure!(
-                    entry.sha256.len() == 64
-                        && entry
-                            .sha256
-                            .bytes()
-                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
-                    "invalid SHA-256 for built-in artifact '{artifact_id}'"
-                );
                 let url = format!(
-                    "https://github.com/{}/releases/download/{}-v{}/{}.wasm",
-                    lock.repository, entry.component, entry.version, entry.component
+                    "https://github.com/golemcloud/golem-builtins/releases/download/{}-v{}/{}.wasm",
+                    entry.component, entry.version, entry.component
                 );
-                Ok((
+                (
                     artifact_id,
-                    BuiltinArtifactSource {
+                    ResolvedBuiltinArtifact::Url(BuiltinArtifactSource {
                         url,
                         sha256: Some(entry.sha256),
-                    },
-                ))
+                    }),
+                )
             })
-            .collect::<anyhow::Result<BTreeMap<_, _>>>()?;
-        artifacts.extend(self.source_overrides.clone());
+            .collect();
+        artifacts.extend(
+            self.source_overrides
+                .iter()
+                .map(|(id, source)| (id.clone(), ResolvedBuiltinArtifact::Url(source.clone()))),
+        );
         Ok(artifacts)
     }
 
@@ -142,18 +159,6 @@ impl BuiltinArtifactsConfig {
             }
         }
     }
-}
-
-fn valid_artifact_id(value: &str) -> bool {
-    let mut bytes = value.bytes();
-    matches!(bytes.next(), Some(b'a'..=b'z'))
-        && bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
-}
-
-fn valid_component_name(value: &str) -> bool {
-    let mut bytes = value.bytes();
-    matches!(bytes.next(), Some(b'a'..=b'z'))
-        && bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -261,10 +266,17 @@ pub struct RegistryServiceConfig {
     #[serde(default)]
     pub deployment_events: DeploymentEventsConfig,
     #[serde(default)]
+    pub resource_grants: ResourceGrantsConfig,
+    #[serde(default)]
     pub security_scheme: SecuritySchemeConfig,
     pub mcp_oauth: golem_mcp_import::oauth::Limits,
     #[serde(default)]
     pub mcp_import: McpImportResolverConfig,
+    /// HTTP/2 settings of the API port.
+    #[serde(default)]
+    pub http_server: HttpServerConfig,
+    #[serde(default)]
+    pub body_limits: RequestBodyLimits,
 }
 
 impl RegistryServiceConfig {
@@ -280,6 +292,7 @@ impl RegistryServiceConfig {
         self.blob_storage.validate()?;
         self.mcp_oauth.validate()?;
         self.mcp_import.validate()?;
+        self.http_server.validate().map_err(anyhow::Error::msg)?;
         Ok(())
     }
 }
@@ -313,6 +326,12 @@ impl SafeDisplay for RegistryServiceConfig {
             &mut result,
             "{}",
             self.blob_storage.to_safe_string_indented()
+        );
+
+        let _ = writeln!(
+            &mut result,
+            "resource grant cleanup interval: {:?}",
+            self.resource_grants.cleanup_interval
         );
 
         let _ = writeln!(&mut result, "CORS origin regex: {}", self.cors_origin_regex);
@@ -373,6 +392,13 @@ impl SafeDisplay for RegistryServiceConfig {
         );
         let _ = writeln!(&mut result, "MCP OAuth limits: {:?}", self.mcp_oauth);
         let _ = writeln!(&mut result, "MCP import resolver: {:?}", self.mcp_import);
+        let _ = writeln!(&mut result, "HTTP server:");
+        let _ = writeln!(
+            &mut result,
+            "{}",
+            self.http_server.to_safe_string_indented()
+        );
+        let _ = writeln!(&mut result, "request body limits: {:?}", self.body_limits);
 
         result
     }
@@ -442,18 +468,20 @@ impl Default for RegistryServiceConfig {
                 worker_connection_limit: 100,
                 storage_limit: 500000000,
                 blob_storage_limit: default_unlimited(),
-                monthly_gas_limit: 1000000000000000000,
                 monthly_upload_limit: 1000000000,
-                max_memory_per_worker: 1024 * 1024 * 1024, // 1 GB
-                max_memory_per_worker_ceiling: default_unlimited(),
-                max_memory_per_worker_user_configurable: false,
-                monthly_memory_gb_seconds: default_unlimited(),
-                monthly_memory_gb_seconds_ceiling: default_unlimited(),
-                monthly_memory_gb_seconds_user_configurable: false,
+                monthly_compute_gcu: 0,
+                monthly_memory_gb_seconds: 0,
+                monthly_durable_storage_gb_month: 0,
+                monthly_ephemeral_storage_gb_month: 0,
+                overage_eligible: false,
+                max_memory_per_agent: 1024 * 1024 * 1024, // 1 GB
+                max_memory_per_agent_ceiling: default_unlimited(),
+                max_memory_per_agent_user_configurable: false,
                 max_table_elements_per_worker: 16_384,
-                max_disk_space_per_worker: 1024 * 1024 * 1024, // 1 GB
-                max_disk_space_per_worker_ceiling: None,       // tracks the limit above
-                max_disk_space_per_worker_user_configurable: false,
+                max_storage_per_agent_enabled: false,
+                max_storage_per_agent: default_unlimited(),
+                max_storage_per_agent_ceiling: None,
+                max_storage_per_agent_user_configurable: false,
                 per_invocation_http_call_limit: 1_000_000_000_000_000_000,
                 per_invocation_rpc_call_limit: 1_000_000_000_000_000_000,
                 monthly_http_call_limit: 1_000_000_000_000_000_000,
@@ -487,9 +515,37 @@ impl Default for RegistryServiceConfig {
             builtin_plugins: BuiltinPluginsConfig::default(),
             builtin_artifacts: BuiltinArtifactsConfig::default(),
             deployment_events: DeploymentEventsConfig::default(),
+            resource_grants: ResourceGrantsConfig::default(),
             security_scheme: SecuritySchemeConfig::default(),
             mcp_oauth: golem_mcp_import::oauth::Limits::default(),
             mcp_import: McpImportResolverConfig::default(),
+            http_server: HttpServerConfig::default(),
+            body_limits: RequestBodyLimits::default(),
+        }
+    }
+}
+
+/// Largest request bodies, in bytes, on the API port. A larger body gets
+/// `413 Payload Too Large`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RequestBodyLimits {
+    /// Requests other than uploads.
+    pub api: usize,
+    /// `multipart/form-data` requests: component and plugin uploads, with their initial file
+    /// archives, and initial agent file uploads.
+    pub upload: usize,
+}
+
+impl Default for RequestBodyLimits {
+    fn default() -> Self {
+        Self {
+            api: 32 * 1024 * 1024,
+            // A component upload holds the WASM, which the plan limits to its component
+            // storage (500 MB in the default plan) and monthly upload (1 GB), and the initial
+            // file archive, at most `component_file_upload.max_uncompressed_archive_size`
+            // (1 GiB) plus the archive overhead.
+            upload: 2 * 1024 * 1024 * 1024,
         }
     }
 }
@@ -706,6 +762,9 @@ impl Default for ComponentCompilationConfig {
 pub struct ComponentCompilationEnabledConfig {
     pub host: String,
     pub port: u16,
+    /// Total budget for cache-warming admission, including connection and retries.
+    #[serde(with = "humantime_serde")]
+    pub enqueue_timeout: Duration,
     #[serde(flatten)]
     pub client_config: GrpcClientConfig,
 }
@@ -715,6 +774,7 @@ impl SafeDisplay for ComponentCompilationEnabledConfig {
         let mut result = String::new();
         let _ = writeln!(&mut result, "host: {}", self.host);
         let _ = writeln!(&mut result, "port: {}", self.port);
+        let _ = writeln!(&mut result, "enqueue timeout: {:?}", self.enqueue_timeout);
         let _ = writeln!(&mut result, "{}", self.client_config.to_safe_string());
         result
     }
@@ -725,6 +785,7 @@ impl Default for ComponentCompilationEnabledConfig {
         Self {
             host: "localhost".to_string(),
             port: 9091,
+            enqueue_timeout: Duration::from_secs(1),
             client_config: GrpcClientConfig::default(),
         }
     }
@@ -786,6 +847,20 @@ impl Default for DeploymentEventsConfig {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ResourceGrantsConfig {
+    #[serde(with = "humantime_serde")]
+    pub cleanup_interval: std::time::Duration,
+}
+
+impl Default for ResourceGrantsConfig {
+    fn default() -> Self {
+        Self {
+            cleanup_interval: std::time::Duration::from_secs(60),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PrecreatedPlan {
     pub plan_id: PlanId,
     pub plan_name: PlanName,
@@ -795,30 +870,30 @@ pub struct PrecreatedPlan {
     pub worker_connection_limit: u64,
     pub storage_limit: u64,
     pub blob_storage_limit: u64,
-    pub monthly_gas_limit: u64,
     pub monthly_upload_limit: u64,
-    pub max_memory_per_worker: u64,
-    #[serde(default = "default_unlimited")]
-    pub max_memory_per_worker_ceiling: u64,
-    #[serde(default)]
-    pub max_memory_per_worker_user_configurable: bool,
-    #[serde(default = "default_unlimited")]
+    pub monthly_compute_gcu: u64,
     pub monthly_memory_gb_seconds: u64,
+    pub monthly_durable_storage_gb_month: u64,
+    pub monthly_ephemeral_storage_gb_month: u64,
+    pub overage_eligible: bool,
+    pub max_memory_per_agent: u64,
     #[serde(default = "default_unlimited")]
-    pub monthly_memory_gb_seconds_ceiling: u64,
+    pub max_memory_per_agent_ceiling: u64,
     #[serde(default)]
-    pub monthly_memory_gb_seconds_user_configurable: bool,
+    pub max_memory_per_agent_user_configurable: bool,
     #[serde(default = "default_max_table_elements_per_worker")]
     pub max_table_elements_per_worker: u64,
-    #[serde(default = "default_max_disk_space_per_worker")]
-    pub max_disk_space_per_worker: u64,
-    /// Upper bound a user may raise `max_disk_space_per_worker` to. Left unset it
-    /// tracks `max_disk_space_per_worker`; see
-    /// [`PrecreatedPlan::resolved_max_disk_space_per_worker_ceiling`].
     #[serde(default)]
-    pub max_disk_space_per_worker_ceiling: Option<u64>,
+    pub max_storage_per_agent_enabled: bool,
+    #[serde(default = "default_unlimited")]
+    pub max_storage_per_agent: u64,
+    /// Upper bound a user may raise `max_storage_per_agent` to. Left unset it
+    /// tracks `max_storage_per_agent`; see
+    /// [`PrecreatedPlan::resolved_max_storage_per_agent_ceiling`].
     #[serde(default)]
-    pub max_disk_space_per_worker_user_configurable: bool,
+    pub max_storage_per_agent_ceiling: Option<u64>,
+    #[serde(default)]
+    pub max_storage_per_agent_user_configurable: bool,
     #[serde(default = "default_unlimited")]
     pub per_invocation_http_call_limit: u64,
     #[serde(default = "default_unlimited")]
@@ -834,24 +909,18 @@ pub struct PrecreatedPlan {
 }
 
 impl PrecreatedPlan {
-    /// The ceiling this plan's effective per-agent disk limit is clamped to.
+    /// The ceiling for this plan's per-agent storage overrides.
     ///
-    /// An unset ceiling tracks `max_disk_space_per_worker` rather than falling back to a
-    /// fixed constant: a deployment that raises the per-agent disk limit without also
-    /// declaring a ceiling would otherwise have its own configured limit clamped straight
-    /// back down, silently and below what it asked for.
-    pub fn resolved_max_disk_space_per_worker_ceiling(&self) -> u64 {
-        self.max_disk_space_per_worker_ceiling
-            .unwrap_or(self.max_disk_space_per_worker)
+    /// An unset ceiling tracks `max_storage_per_agent` rather than falling back to a
+    /// fixed constant, keeping the plan default and its implicit override range coherent.
+    pub fn resolved_max_storage_per_agent_ceiling(&self) -> u64 {
+        self.max_storage_per_agent_ceiling
+            .unwrap_or(self.max_storage_per_agent)
     }
 }
 
 fn default_max_table_elements_per_worker() -> u64 {
     16_384
-}
-
-fn default_max_disk_space_per_worker() -> u64 {
-    1024 * 1024 * 1024 // 1 GB
 }
 
 fn default_unlimited() -> u64 {
@@ -882,8 +951,8 @@ mod tests {
     use test_r::test;
 
     use crate::config::{
-        BuiltinArtifactsConfig, ComponentFileUploadConfig, RegistryServiceConfig,
-        make_config_loader,
+        BuiltinArtifactSource, BuiltinArtifactsConfig, ComponentFileUploadConfig,
+        RegistryServiceConfig, ResolvedBuiltinArtifact, make_config_loader,
     };
 
     #[test]
@@ -894,6 +963,24 @@ mod tests {
         };
 
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn precreated_plan_exposes_only_current_monthly_compute_amount() {
+        let config = RegistryServiceConfig::default();
+        let plan = config.initial_plans.get("default").unwrap();
+        let serialized = serde_json::to_value(plan).unwrap();
+        assert_eq!(
+            serialized.get("monthly_compute_gcu"),
+            Some(&serde_json::json!(0))
+        );
+        assert!(serialized.get("monthly_gas_limit").is_none());
+        let decoded: crate::config::PrecreatedPlan = serde_json::from_value(serialized).unwrap();
+        assert_eq!(decoded.monthly_compute_gcu, plan.monthly_compute_gcu);
+        assert_eq!(
+            decoded.monthly_memory_gb_seconds,
+            plan.monthly_memory_gb_seconds
+        );
     }
 
     #[test]
@@ -944,21 +1031,58 @@ mod tests {
 
     #[test]
     pub fn config_is_loadable() {
-        make_config_loader()
-            .load()
-            .expect("Failed to load config")
-            .validate()
-            .expect("Invalid config");
+        let config = make_config_loader().load().expect("Failed to load config");
+        config.validate().expect("Invalid config");
+        let plan = config
+            .initial_plans
+            .get("default")
+            .expect("default plan must exist");
+        assert_eq!(plan.monthly_compute_gcu, 0);
+        assert_eq!(plan.monthly_memory_gb_seconds, 0);
+        assert_eq!(plan.monthly_durable_storage_gb_month, 0);
+        assert_eq!(plan.monthly_ephemeral_storage_gb_month, 0);
+        assert!(!plan.overage_eligible);
     }
 
     #[test]
-    pub fn builtin_artifact_defaults_are_pinned() {
+    pub fn builtin_artifact_defaults_follow_embedded_manifest() {
         let config = BuiltinArtifactsConfig::default();
         assert!(config.source_overrides.is_empty());
         let artifacts = config.resolved_artifacts().unwrap();
         assert_eq!(artifacts.len(), 8);
         assert!(artifacts.contains_key("python"));
         for (artifact_id, source) in artifacts {
+            #[cfg(feature = "embed-builtin-artifacts")]
+            assert!(
+                matches!(source, ResolvedBuiltinArtifact::Embedded(_)),
+                "local-install defaults must not depend on external files or downloads: {artifact_id}"
+            );
+            #[cfg(not(feature = "embed-builtin-artifacts"))]
+            let ResolvedBuiltinArtifact::Url(source) = source;
+            #[cfg(feature = "embed-builtin-artifacts")]
+            let source = match source {
+                ResolvedBuiltinArtifact::Url(source) => source,
+                ResolvedBuiltinArtifact::Embedded(bytes) => {
+                    assert!(!bytes.is_empty());
+                    continue;
+                }
+            };
+            if include_str!(concat!(env!("OUT_DIR"), "/builtin-artifacts.release.json")).is_empty()
+            {
+                let path = url::Url::parse(&source.url)
+                    .unwrap()
+                    .to_file_path()
+                    .unwrap();
+                assert!(
+                    path.starts_with(
+                        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                            .parent()
+                            .unwrap()
+                    )
+                );
+                assert!(source.sha256.is_none());
+                continue;
+            }
             assert!(
                 source
                     .url
@@ -990,11 +1114,89 @@ mod tests {
 
         let artifacts = config.resolved_artifacts().unwrap();
         assert_eq!(artifacts.len(), 8);
-        assert_eq!(artifacts["javascript_tools"].url, override_source.url);
-        assert_eq!(artifacts["javascript_tools"].sha256, None);
-        assert!(artifacts["git_tool"].sha256.is_some());
-        assert!(artifacts["typescript_tools"].sha256.is_some());
-        assert!(artifacts["web_fetch"].sha256.is_some());
+        assert_eq!(
+            artifacts["javascript_tools"],
+            ResolvedBuiltinArtifact::Url(override_source)
+        );
+        let defaults = BuiltinArtifactsConfig::default()
+            .resolved_artifacts()
+            .unwrap();
+        for id in ["git_tool", "typescript_tools", "web_fetch"] {
+            assert_eq!(artifacts[id], defaults[id]);
+        }
+    }
+
+    #[test]
+    fn builtin_artifact_release_manifest_is_strict() {
+        let config = BuiltinArtifactsConfig::default();
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/builtin-artifacts.release.json")).unwrap();
+        manifest["artifacts"]["python"]["sha256"] = serde_json::json!("ab".repeat(32));
+        let sources = config
+            .resolved_artifacts_from_manifest(&manifest.to_string())
+            .unwrap();
+        assert_eq!(sources["python"], ResolvedBuiltinArtifact::Url(BuiltinArtifactSource {
+            url: "https://github.com/golemcloud/golem-builtins/releases/download/python-v1.2.3/python.wasm".into(),
+            sha256: Some("ab".repeat(32)),
+        }));
+        for (pointer, invalid) in [
+            ("/schemaVersion", serde_json::json!(2)),
+            ("/repository", serde_json::json!("other/repo")),
+            (
+                "/artifacts/python/component",
+                serde_json::json!("../python"),
+            ),
+            ("/artifacts/python/component", serde_json::json!("bash")),
+            ("/artifacts/python/version", serde_json::json!("latest")),
+            (
+                "/artifacts/python/sha256",
+                serde_json::json!("AB".repeat(32)),
+            ),
+        ] {
+            let mut invalid_manifest = manifest.clone();
+            *invalid_manifest.pointer_mut(pointer).unwrap() = invalid;
+            assert!(
+                config
+                    .resolved_artifacts_from_manifest(&invalid_manifest.to_string())
+                    .is_err()
+            );
+        }
+        let mut incomplete = manifest.clone();
+        incomplete["artifacts"]
+            .as_object_mut()
+            .unwrap()
+            .remove("bash");
+        assert!(
+            config
+                .resolved_artifacts_from_manifest(&incomplete.to_string())
+                .is_err()
+        );
+        let mut extra = manifest.clone();
+        extra["artifacts"]["unknown"] = manifest["artifacts"]["python"].clone();
+        assert!(
+            config
+                .resolved_artifacts_from_manifest(&extra.to_string())
+                .is_err()
+        );
+        assert!(config.resolved_artifacts_from_manifest("not json").is_err());
+        let mut overrides = config;
+        overrides.source_overrides.insert(
+            "python".to_string(),
+            crate::config::BuiltinArtifactSource {
+                url: "file:///replacement.wasm".to_string(),
+                sha256: None,
+            },
+        );
+        let sources = overrides
+            .resolved_artifacts_from_manifest(&manifest.to_string())
+            .unwrap();
+        assert_eq!(
+            sources["python"],
+            ResolvedBuiltinArtifact::Url(BuiltinArtifactSource {
+                url: "file:///replacement.wasm".into(),
+                sha256: None,
+            })
+        );
     }
 
     #[test]
@@ -1166,20 +1368,19 @@ mod tests {
         assert!(result.is_err());
     }
 
-    /// A plan that raises the per-agent disk limit without declaring a ceiling must not
-    /// have its own configured limit clamped back down.
+    /// An omitted ceiling follows the configured per-agent storage default.
     #[test]
-    pub fn unset_ceiling_tracks_the_configured_disk_limit() {
+    pub fn unset_ceiling_tracks_the_configured_storage_limit() {
         let mut plan = RegistryServiceConfig::default()
             .initial_plans
             .remove("default")
             .expect("default plan must exist");
 
-        plan.max_disk_space_per_worker = 10 * 1024 * 1024 * 1024;
-        plan.max_disk_space_per_worker_ceiling = None;
+        plan.max_storage_per_agent = 10 * 1024 * 1024 * 1024;
+        plan.max_storage_per_agent_ceiling = None;
 
         assert_eq!(
-            plan.resolved_max_disk_space_per_worker_ceiling(),
+            plan.resolved_max_storage_per_agent_ceiling(),
             10 * 1024 * 1024 * 1024
         );
     }
@@ -1192,30 +1393,28 @@ mod tests {
             .remove("default")
             .expect("default plan must exist");
 
-        plan.max_disk_space_per_worker = 10 * 1024 * 1024 * 1024;
-        plan.max_disk_space_per_worker_ceiling = Some(2 * 1024 * 1024 * 1024);
+        plan.max_storage_per_agent = 10 * 1024 * 1024 * 1024;
+        plan.max_storage_per_agent_ceiling = Some(2 * 1024 * 1024 * 1024);
 
         assert_eq!(
-            plan.resolved_max_disk_space_per_worker_ceiling(),
+            plan.resolved_max_storage_per_agent_ceiling(),
             2 * 1024 * 1024 * 1024
         );
     }
 
     #[test]
-    pub fn memory_plan_fields_default_to_unlimited() {
+    pub fn oss_monthly_plan_amounts_default_to_zero() {
         let plan = RegistryServiceConfig::default()
             .initial_plans
             .remove("default")
             .expect("default plan must exist");
 
-        assert_eq!(
-            plan.max_memory_per_worker_ceiling,
-            1_000_000_000_000_000_000
-        );
-        assert_eq!(plan.monthly_memory_gb_seconds, 1_000_000_000_000_000_000);
-        assert_eq!(
-            plan.monthly_memory_gb_seconds_ceiling,
-            1_000_000_000_000_000_000
-        );
+        assert_eq!(plan.max_memory_per_agent_ceiling, 1_000_000_000_000_000_000);
+        assert_eq!(plan.monthly_compute_gcu, 0);
+        assert_eq!(plan.monthly_memory_gb_seconds, 0);
+        assert_eq!(plan.monthly_durable_storage_gb_month, 0);
+        assert_eq!(plan.monthly_ephemeral_storage_gb_month, 0);
+        assert!(!plan.max_storage_per_agent_enabled);
+        assert_eq!(plan.max_storage_per_agent, 1_000_000_000_000_000_000);
     }
 }

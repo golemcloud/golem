@@ -568,7 +568,8 @@ mod tests {
         assert!(text.contains("Metrics"));
         assert!(text.contains("Deployments"));
         assert!(text.contains("Configuration"));
-        assert!(text.contains("Server & collector"));
+        assert!(text.contains("Local server"));
+        assert!(text.contains("Collector"));
         assert!(text.contains("Issues"));
     }
 

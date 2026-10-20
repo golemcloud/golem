@@ -14,8 +14,6 @@ pub trait WebsocketTest {
     fn probe_both_policies(&self) -> (bool, String);
     fn receive_is_closed(&self) -> bool;
     fn live_disconnect_is_not_session_lost(&self) -> bool;
-    fn non_idempotent_report_connect(&self, url: String);
-    fn atomic_report_connect(&self, url: String) -> String;
     async fn probe_report_loss(&self) -> (bool, bool, bool, bool);
     async fn discard_report_loss(&self, cancel: PromiseId) -> bool;
     fn drop_persisted(&self);
@@ -55,6 +53,11 @@ pub trait WebsocketTest {
     -> Result<String, String>;
     fn receive_with_timeout_test(&self, url: String, timeout_ms: u64) -> Option<String>;
     async fn async_bidi_test(&self, url: String) -> Result<String, String>;
+    async fn receive_lock_contention(
+        &self,
+        url: String,
+        timeout_ms: u64,
+    ) -> Result<(String, Option<String>), String>;
     fn connect_result(&self, url: String) -> Result<(), String>;
 
     fn poll_for_message(&self, url: String, timeout_ms: u64) -> Result<String, String>;
@@ -64,6 +67,81 @@ pub trait WebsocketTest {
         timeout_ms: u64,
         max_timeouts: u32,
     ) -> Result<String, String>;
+}
+
+#[agent_definition(ephemeral)]
+pub trait EphemeralWebsocketTest {
+    fn new(name: String) -> Self;
+    fn connect_and_receive_first(&self, url: String) -> String;
+    fn receive_with_timeout_test(&self, url: String, timeout_ms: u64) -> Option<String>;
+    async fn receive_lock_contention(
+        &self,
+        url: String,
+        timeout_ms: u64,
+    ) -> Result<(String, Option<String>), String>;
+}
+
+async fn receive_lock_contention(
+    url: &str,
+    timeout_ms: u64,
+) -> Result<(String, Option<String>), String> {
+    use futures_concurrency::future::Join;
+
+    let ws =
+        WebsocketConnection::connect(url, None, None).map_err(|e| format!("Connect: {e:?}"))?;
+    let reader_ready = golem_rust::create_promise();
+    let timed = async {
+        golem_rust::await_promise(&reader_ready).await;
+        ws.receive_with_timeout(timeout_ms).await
+    };
+    let (first, second) = (ws.receive(), timed).join().await;
+    let text = |message: WebSocketMessage| match message {
+        WebSocketMessage::Text(text) => text,
+        WebSocketMessage::Binary(bytes) => format!("{} bytes", bytes.len()),
+    };
+    Ok((
+        text(first.map_err(|e| format!("First receive: {e:?}"))?),
+        second
+            .map_err(|e| format!("Timed receive: {e:?}"))?
+            .map(text),
+    ))
+}
+
+pub struct EphemeralWebsocketTestImpl;
+
+#[agent_implementation]
+impl EphemeralWebsocketTest for EphemeralWebsocketTestImpl {
+    fn new(_name: String) -> Self {
+        Self
+    }
+
+    fn connect_and_receive_first(&self, url: String) -> String {
+        let ws = WebsocketConnection::connect(&url, None, None).expect("connect failed");
+        match ws.blocking_receive().expect("receive failed") {
+            WebSocketMessage::Text(t) => t,
+            WebSocketMessage::Binary(b) => format!("{} bytes", b.len()),
+        }
+    }
+
+    fn receive_with_timeout_test(&self, url: String, timeout_ms: u64) -> Option<String> {
+        let ws = WebsocketConnection::connect(&url, None, None).expect("connect failed");
+        match ws
+            .blocking_receive_with_timeout(timeout_ms)
+            .expect("receive failed")
+        {
+            Some(WebSocketMessage::Text(t)) => Some(t),
+            Some(WebSocketMessage::Binary(b)) => Some(format!("{} bytes", b.len())),
+            None => None,
+        }
+    }
+
+    async fn receive_lock_contention(
+        &self,
+        url: String,
+        timeout_ms: u64,
+    ) -> Result<(String, Option<String>), String> {
+        receive_lock_contention(&url, timeout_ms).await
+    }
 }
 
 pub struct WebsocketTestImpl {
@@ -351,33 +429,6 @@ impl WebsocketTest for WebsocketTestImpl {
         golem_rust::create_promise()
     }
 
-    fn non_idempotent_report_connect(&self, url: String) {
-        let _guard = golem_rust::use_idempotence_mode(false);
-        let _ws = WebsocketConnection::connect(
-            &url,
-            None,
-            Some(WebSocketReconstructionPolicy::ReportConnectionLoss),
-        )
-        .expect("connect failed");
-    }
-
-    fn atomic_report_connect(&self, url: String) -> String {
-        let _guard = golem_rust::use_idempotence_mode(false);
-        golem_rust::atomically(|| {
-            let ws = WebsocketConnection::connect(
-                &url,
-                None,
-                Some(WebSocketReconstructionPolicy::ReportConnectionLoss),
-            )
-            .expect("connect failed");
-            let WebSocketMessage::Text(first) = ws.blocking_receive().expect("receive failed")
-            else {
-                panic!("expected text greeting");
-            };
-            first
-        })
-    }
-
     fn replay_reconnect_roundtrip(
         &self,
         url: String,
@@ -432,6 +483,14 @@ impl WebsocketTest for WebsocketTestImpl {
             Some(WebSocketMessage::Binary(b)) => Some(format!("{} bytes", b.len())),
             None => None,
         }
+    }
+
+    async fn receive_lock_contention(
+        &self,
+        url: String,
+        timeout_ms: u64,
+    ) -> Result<(String, Option<String>), String> {
+        receive_lock_contention(&url, timeout_ms).await
     }
 
     async fn async_bidi_test(&self, url: String) -> Result<String, String> {

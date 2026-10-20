@@ -12,6 +12,10 @@ type = "LocalFileSystem"
 [blob_storage.config]
 root = "../data/blob_storage"
 
+[body_limits]
+api = 33554432
+upload = 2147483648
+
 [builtin_artifacts.source_overrides]
 
 [builtin_plugins]
@@ -24,10 +28,13 @@ type = "Enabled"
 
 [component_compilation.config]
 connect_timeout = "10s"
+connection_pool_size = 4
+enqueue_timeout = "1s"
 host = "localhost"
 http2_keep_alive_interval = "10s"
 http2_keep_alive_timeout = "10s"
 http2_keep_alive_while_idle = true
+max_connection_age = "1m"
 max_message_size = 33554432
 port = 9091
 
@@ -76,6 +83,14 @@ type = "Disabled"
 
 [grpc.tls.config]
 
+[http_server]
+http2_adaptive_window = false
+http2_initial_connection_window_size = 1048576
+http2_initial_stream_window_size = 1048576
+http2_max_header_list_size = 65536
+http2_max_local_error_reset_streams = 1024
+http2_max_pending_accept_reset_streams = 20
+
 [initial_accounts.builtin_plugin_owner]
 email = "builtin-plugin-owner@golem.cloud"
 id = "adb2694f-cd9f-425d-905d-ca2888c9c5de"
@@ -112,20 +127,22 @@ blob_storage_limit = 1000000000000000000
 component_limit = 100
 env_limit = 40
 max_concurrent_agents_per_executor = 1000000000000000000
-max_disk_space_per_worker = 1073741824
-max_disk_space_per_worker_user_configurable = false
-max_memory_per_worker = 1073741824
-max_memory_per_worker_ceiling = 1000000000000000000
-max_memory_per_worker_user_configurable = false
+max_memory_per_agent = 1073741824
+max_memory_per_agent_ceiling = 1000000000000000000
+max_memory_per_agent_user_configurable = false
+max_storage_per_agent = 1000000000000000000
+max_storage_per_agent_enabled = false
+max_storage_per_agent_user_configurable = false
 max_table_elements_per_worker = 16384
-monthly_gas_limit = 1000000000000000000
+monthly_compute_gcu = 0
+monthly_durable_storage_gb_month = 0
+monthly_ephemeral_storage_gb_month = 0
 monthly_http_call_limit = 1000000000000000000
-monthly_memory_gb_seconds = 1000000000000000000
-monthly_memory_gb_seconds_ceiling = 1000000000000000000
-monthly_memory_gb_seconds_user_configurable = false
+monthly_memory_gb_seconds = 0
 monthly_rpc_call_limit = 1000000000000000000
 monthly_upload_limit = 1000000000
 oplog_writes_per_second = 1000000000000000000
+overage_eligible = false
 per_invocation_http_call_limit = 1000000000000000000
 per_invocation_rpc_call_limit = 1000000000000000000
 plan_id = "157dc684-00eb-496d-941c-da8fd1d15c63"
@@ -188,6 +205,9 @@ document_bytes = 1048576
 request_bytes = 65536
 timeout = "20s"
 
+[resource_grants]
+cleanup_interval = "1m"
+
 [security_scheme]
 strict_issuer_url_validation = true
 
@@ -241,4 +261,3 @@ pretty = false
 span_events_active = false
 span_events_full = false
 without_time = false
-

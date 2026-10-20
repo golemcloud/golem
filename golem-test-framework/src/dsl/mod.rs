@@ -506,6 +506,8 @@ pub trait TestDsl {
         from: OplogIndex,
     ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>>;
 
+    async fn get_oplog_last_index(&self, agent_id: &AgentId) -> anyhow::Result<u64>;
+
     async fn search_oplog(
         &self,
         agent_id: &AgentId,
@@ -1272,7 +1274,8 @@ pub fn worker_error_message(error: &WorkerExecutorError) -> String {
             component_id, component_revision, reason
         ),
         error @ (WorkerExecutorError::ComponentServiceUnavailable { .. }
-        | WorkerExecutorError::ComponentServiceRefused { .. }) => error.to_string(),
+        | WorkerExecutorError::ComponentServiceRefused { .. }
+        | WorkerExecutorError::OplogFailed { .. }) => error.to_string(),
         WorkerExecutorError::ComponentParseFailed {
             component_id,
             component_revision,

@@ -42,7 +42,8 @@ use golem_common::schema::find_host_managed_type;
 use golem_common::schema::graph::{SchemaGraph, SchemaTypeDef};
 use golem_common::schema::multimodal::multimodal_variant_cases;
 use golem_common::schema::schema_type::{
-    BinaryRestrictions, NamedFieldType, SchemaType, TextRestrictions, VariantCaseType,
+    BinaryRestrictions, NamedFieldType, PermissionCardSpec, SchemaType, TextRestrictions,
+    VariantCaseType,
 };
 use golem_common::schema::schema_value::SchemaValue;
 use golem_common::schema::unstructured::{
@@ -64,7 +65,7 @@ mod type_name;
 mod wire;
 
 pub use config::RustBridgeGeneratorConfig;
-pub use type_name::RustTypeName;
+pub use type_name::{RustRemappedType, RustTypeName};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RustBridgeMode {
@@ -88,6 +89,7 @@ struct GuestMethodNames {
     schedule_cancelable_name: Ident,
     internal_name: Ident,
     scheduled_time_param: Ident,
+    scope_card_param: Ident,
     param_names: Vec<String>,
 }
 
@@ -331,6 +333,10 @@ impl RustBridgeGenerator {
                     RustTypeName::Derived(Self::guest_client_struct_name_string(
                         &agent_type.type_name.0,
                     )),
+                    RustTypeName::Derived(format!(
+                        "{}WithScopeCard",
+                        Self::guest_client_struct_name_string(&agent_type.type_name.0)
+                    )),
                     RustTypeName::Derived("languages".to_string()),
                     RustTypeName::Derived("mimetypes".to_string()),
                 ]
@@ -339,6 +345,7 @@ impl RustBridgeGenerator {
                 TypeNaming::new_with_reserved_names(&agent_type, same_language, reserved_names)?
             }
         };
+        validate_remapped_types(&type_naming)?;
 
         Ok(Self {
             target_path: target_path.to_path_buf(),
@@ -386,9 +393,9 @@ impl RustBridgeGenerator {
                     "dep:reqwest",
                     "dep:reqwest-middleware",
                     "dep:serde_json",
-                    "dep:uuid",
+                    "uuid/v4",
                 ]);
-                doc["features"]["serde"] = string_array(&["dep:serde"]);
+                doc["features"]["serde"] = string_array(&["dep:serde", "uuid/serde"]);
 
                 doc["dependencies"]["chrono"] = optional_dep("0.4", &[]);
                 doc["dependencies"]["golem-client"] =
@@ -399,7 +406,7 @@ impl RustBridgeGenerator {
                 doc["dependencies"]["reqwest-middleware"] = optional_dep("0.5", &[]);
                 doc["dependencies"]["serde"] = optional_dep("1", &["derive", "std"]);
                 doc["dependencies"]["serde_json"] = optional_dep("1", &[]);
-                doc["dependencies"]["uuid"] = optional_dep("1.18.1", &["v4"]);
+                doc["dependencies"]["uuid"] = dep("1.18.1", &[]);
             }
             RustBridgeMode::GuestWasmRpc => {
                 let sdk_dependency = if self.testing {
@@ -846,8 +853,19 @@ impl RustBridgeGenerator {
         let new_phantom_with_config_method_name = (!local_configs.is_empty())
             .then(|| Self::ident_from_name(impl_names.fresh("new_phantom_with_config")));
         let create_method_name = Self::ident_from_name(impl_names.fresh("__create"));
+        let with_scope_card_method_name =
+            Self::ident_from_name(impl_names.fresh("with_scope_card"));
+        let set_default_scope_card_method_name =
+            Self::ident_from_name(impl_names.fresh("set_default_scope_card"));
+        let clear_default_scope_card_method_name =
+            Self::ident_from_name(impl_names.fresh("clear_default_scope_card"));
+        let scoped_client_struct_name = Ident::new(
+            &format!("{client_struct_name}WithScopeCard"),
+            Span::call_site(),
+        );
 
         let mut methods = Vec::new();
+        let mut scoped_methods = Vec::new();
         for (method, names) in self
             .agent_type
             .methods
@@ -856,6 +874,12 @@ impl RustBridgeGenerator {
             .zip(guest_method_names.iter())
         {
             methods.extend(self.guest_methods(method, names)?);
+            scoped_methods.push(self.guest_await_method_via(
+                method,
+                names,
+                quote! { self.client },
+                quote! { Some(self.scope_card) },
+            )?);
         }
 
         let mut create_signature_names = ParameterNaming::new();
@@ -1018,6 +1042,7 @@ impl RustBridgeGenerator {
             #[derive(Debug)]
             pub struct #client_struct_name {
                 wasm_rpc: golem_rust::golem_agentic::golem::agent::host::WasmRpc,
+                __golem_default_scope_card: golem_rust::permissions::__DefaultScopeCard,
             }
 
             impl #client_struct_name {
@@ -1045,10 +1070,60 @@ impl RustBridgeGenerator {
                         #agent_config_param,
                     );
 
-                    Ok(Self { wasm_rpc })
+                    Ok(Self {
+                        wasm_rpc,
+                        __golem_default_scope_card: ::core::default::Default::default(),
+                    })
+                }
+
+                /// Returns a view of this client whose awaited method calls lend
+                /// `scope_card` to the callee for the duration of each invocation.
+                ///
+                /// The card is borrowed, never consumed. Trigger and scheduled
+                /// invocations do not accept a scope card.
+                pub fn #with_scope_card_method_name<'a>(
+                    &'a self,
+                    scope_card: &'a golem_rust::permissions::ScopeCard,
+                ) -> #scoped_client_struct_name<'a> {
+                    #scoped_client_struct_name {
+                        client: self,
+                        scope_card,
+                    }
+                }
+
+                /// Lends `scope_card` to the callee of every awaited method call
+                /// of this client that does not use its own scope card.
+                ///
+                /// A scope card is valid only during the invocation that derived it.
+                /// Clear the default, or drop the client, before that invocation ends;
+                /// a later awaited call with the retired default fails with `denied`.
+                ///
+                /// The default is a weak borrow: it does not keep the scope card alive, and an
+                /// awaited call panics once the scope card is dropped.
+                pub fn #set_default_scope_card_method_name(
+                    &mut self,
+                    scope_card: &golem_rust::permissions::ScopeCard,
+                ) {
+                    self.__golem_default_scope_card.set(scope_card);
+                }
+
+                /// Stops lending the client's default scope card.
+                pub fn #clear_default_scope_card_method_name(&mut self) {
+                    self.__golem_default_scope_card.clear();
                 }
 
                 #(#methods)*
+            }
+
+            /// A view of an agent client whose awaited method calls lend a
+            /// scope card to the callee.
+            pub struct #scoped_client_struct_name<'a> {
+                client: &'a #client_struct_name,
+                scope_card: &'a golem_rust::permissions::ScopeCard,
+            }
+
+            impl<'a> #scoped_client_struct_name<'a> {
+                #(#scoped_methods)*
             }
 
             #stream_factories
@@ -1079,6 +1154,7 @@ impl RustBridgeGenerator {
             let json = serde_json::to_value(&item)?;
             let label = match self.type_naming.type_name_for_type(&item) {
                 Some(RustTypeName::Derived(name)) => name.to_snake_case(),
+                Some(RustTypeName::Remapped(RustRemappedType::Uuid)) => "uuid".to_string(),
                 _ => json["kind"]
                     .as_str()
                     .ok_or_else(|| anyhow!("Missing schema kind"))?
@@ -1676,6 +1752,9 @@ impl RustBridgeGenerator {
                 let scheduled_time_param = Self::ident_from_name(
                     signature_names.fresh(self.to_rust_ident("__golem_bridge_scheduled_time")),
                 );
+                let scope_card_param = Self::ident_from_name(
+                    signature_names.fresh(self.to_rust_ident("__golem_bridge_scope_card")),
+                );
                 Ok(GuestMethodNames {
                     await_name,
                     trigger_name,
@@ -1683,6 +1762,7 @@ impl RustBridgeGenerator {
                     schedule_cancelable_name,
                     internal_name,
                     scheduled_time_param,
+                    scope_card_param,
                     param_names,
                 })
             })
@@ -1714,6 +1794,18 @@ impl RustBridgeGenerator {
         method: &AgentMethodSchema,
         names: &GuestMethodNames,
     ) -> anyhow::Result<TokenStream> {
+        self.guest_await_method_via(method, names, quote! { self }, quote! { None })
+    }
+
+    /// Generates the awaited method, which calls the internal method on
+    /// `client` and lends it `scope_card`.
+    fn guest_await_method_via(
+        &mut self,
+        method: &AgentMethodSchema,
+        names: &GuestMethodNames,
+        client: TokenStream,
+        scope_card: TokenStream,
+    ) -> anyhow::Result<TokenStream> {
         let name = &names.await_name;
         let internal_name = &names.internal_name;
         let return_type = self.output_return_type(&method.output_schema)?;
@@ -1726,26 +1818,26 @@ impl RustBridgeGenerator {
         match return_type {
             Some(return_type) if ephemeral => Ok(quote! {
                 pub async fn #name(&self, #(#param_defs),*) -> Result<crate::__golem_bridge_runtime::EphemeralInvocationResult<#return_type>, crate::__golem_bridge_runtime::ClientError> {
-                    let (metadata, result) = self.#internal_name(#(#param_refs),*).await?;
+                    let (metadata, result) = #client.#internal_name(#(#param_refs,)* #scope_card).await?;
                     let value = result.ok_or_else(|| crate::__golem_bridge_runtime::ClientError::MissingResult { method: #name_lit.to_string() })?;
                     Ok(crate::__golem_bridge_runtime::EphemeralInvocationResult { metadata, value })
                 }
             }),
             Some(return_type) => Ok(quote! {
                 pub async fn #name(&self, #(#param_defs),*) -> Result<#return_type, crate::__golem_bridge_runtime::ClientError> {
-                    let result = self.#internal_name(#(#param_refs),*).await?;
+                    let result = #client.#internal_name(#(#param_refs,)* #scope_card).await?;
                     result.ok_or_else(|| crate::__golem_bridge_runtime::ClientError::MissingResult { method: #name_lit.to_string() })
                 }
             }),
             None if ephemeral => Ok(quote! {
                 pub async fn #name(&self, #(#param_defs),*) -> Result<crate::__golem_bridge_runtime::EphemeralInvocationResult<()>, crate::__golem_bridge_runtime::ClientError> {
-                    let (metadata, _) = self.#internal_name(#(#param_refs),*).await?;
+                    let (metadata, _) = #client.#internal_name(#(#param_refs,)* #scope_card).await?;
                     Ok(crate::__golem_bridge_runtime::EphemeralInvocationResult { metadata, value: () })
                 }
             }),
             None => Ok(quote! {
                 pub async fn #name(&self, #(#param_defs),*) -> Result<(), crate::__golem_bridge_runtime::ClientError> {
-                    let _result = self.#internal_name(#(#param_refs),*).await?;
+                    let _result = #client.#internal_name(#(#param_refs,)* #scope_card).await?;
                     Ok(())
                 }
             }),
@@ -1855,6 +1947,7 @@ impl RustBridgeGenerator {
     ) -> anyhow::Result<TokenStream> {
         let name_lit = method.name.as_str();
         let name = &names.internal_name;
+        let scope_card_param = &names.scope_card_param;
         let param_defs =
             self.input_param_defs_with_ident_names(&method.input_schema, &names.param_names)?;
         let return_type = self.output_return_type(&method.output_schema)?;
@@ -1865,9 +1958,10 @@ impl RustBridgeGenerator {
             Some(return_type) if ephemeral => {
                 let decode_body = self.guest_output_wire(&method.output_schema)?;
                 Ok(quote! {
-                    async fn #name(&self, #(#param_defs),*) -> Result<(golem_rust::golem_agentic::golem::agent::host::InvocationMetadata, Option<#return_type>), crate::__golem_bridge_runtime::ClientError> {
+                    async fn #name(&self, #(#param_defs,)* #scope_card_param: Option<&golem_rust::permissions::ScopeCard>) -> Result<(golem_rust::golem_agentic::golem::agent::host::InvocationMetadata, Option<#return_type>), crate::__golem_bridge_runtime::ClientError> {
+                        let #scope_card_param = self.__golem_default_scope_card.resolve(#scope_card_param);
                         let method_parameters = #params_wire;
-                        let invocation = self.wasm_rpc.async_invoke_and_await(#name_lit, method_parameters, None);
+                        let invocation = golem_rust::permissions::__async_invoke_and_await(&self.wasm_rpc, #name_lit, method_parameters, #scope_card_param.as_ref());
                         let metadata = invocation.metadata;
                         let response = invocation.future.get().await
                             .map_err(|__e| crate::__golem_bridge_runtime::ClientError::RpcFailed { message: format!("{__e:?}") })?;
@@ -1886,9 +1980,10 @@ impl RustBridgeGenerator {
             Some(return_type) => {
                 let decode_body = self.guest_output_wire(&method.output_schema)?;
                 Ok(quote! {
-                    async fn #name(&self, #(#param_defs),*) -> Result<Option<#return_type>, crate::__golem_bridge_runtime::ClientError> {
+                    async fn #name(&self, #(#param_defs,)* #scope_card_param: Option<&golem_rust::permissions::ScopeCard>) -> Result<Option<#return_type>, crate::__golem_bridge_runtime::ClientError> {
+                        let #scope_card_param = self.__golem_default_scope_card.resolve(#scope_card_param);
                         let method_parameters = #params_wire;
-                        let rpc_result_future = self.wasm_rpc.async_invoke_and_await(#name_lit, method_parameters, None).future;
+                        let rpc_result_future = golem_rust::permissions::__async_invoke_and_await(&self.wasm_rpc, #name_lit, method_parameters, #scope_card_param.as_ref()).future;
                         let response = rpc_result_future.get().await
                             .map_err(|__e| crate::__golem_bridge_runtime::ClientError::RpcFailed { message: format!("{__e:?}") })?;
                         match response {
@@ -1904,9 +1999,10 @@ impl RustBridgeGenerator {
                 })
             }
             None if ephemeral => Ok(quote! {
-                async fn #name(&self, #(#param_defs),*) -> Result<(golem_rust::golem_agentic::golem::agent::host::InvocationMetadata, Option<()>), crate::__golem_bridge_runtime::ClientError> {
-                    let method_parameters = #params_wire;
-                    let invocation = self.wasm_rpc.async_invoke_and_await(#name_lit, method_parameters, None);
+                async fn #name(&self, #(#param_defs,)* #scope_card_param: Option<&golem_rust::permissions::ScopeCard>) -> Result<(golem_rust::golem_agentic::golem::agent::host::InvocationMetadata, Option<()>), crate::__golem_bridge_runtime::ClientError> {
+                    let #scope_card_param = self.__golem_default_scope_card.resolve(#scope_card_param);
+                        let method_parameters = #params_wire;
+                    let invocation = golem_rust::permissions::__async_invoke_and_await(&self.wasm_rpc, #name_lit, method_parameters, #scope_card_param.as_ref());
                     let metadata = invocation.metadata;
                     let _response = invocation.future.get().await
                         .map_err(|__e| crate::__golem_bridge_runtime::ClientError::RpcFailed { message: format!("{__e:?}") })?;
@@ -1914,9 +2010,10 @@ impl RustBridgeGenerator {
                 }
             }),
             None => Ok(quote! {
-                async fn #name(&self, #(#param_defs),*) -> Result<Option<()>, crate::__golem_bridge_runtime::ClientError> {
-                    let method_parameters = #params_wire;
-                    let rpc_result_future = self.wasm_rpc.async_invoke_and_await(#name_lit, method_parameters, None).future;
+                async fn #name(&self, #(#param_defs,)* #scope_card_param: Option<&golem_rust::permissions::ScopeCard>) -> Result<Option<()>, crate::__golem_bridge_runtime::ClientError> {
+                    let #scope_card_param = self.__golem_default_scope_card.resolve(#scope_card_param);
+                        let method_parameters = #params_wire;
+                    let rpc_result_future = golem_rust::permissions::__async_invoke_and_await(&self.wasm_rpc, #name_lit, method_parameters, #scope_card_param.as_ref()).future;
                     let _response = rpc_result_future.get().await
                         .map_err(|__e| crate::__golem_bridge_runtime::ClientError::RpcFailed { message: format!("{__e:?}") })?;
                     Ok(Some(()))
@@ -2664,7 +2761,7 @@ impl RustBridgeGenerator {
 
         for (typ, name) in &types {
             let RustTypeName::Derived(name_str) = name else {
-                bail!("Remapped type names are not supported yet");
+                continue;
             };
             let name_ident = Ident::new(name_str, Span::call_site());
             let resolved = self.resolve_ref_owned(typ);
@@ -2741,7 +2838,7 @@ impl RustBridgeGenerator {
         let mut defs = Vec::new();
         for (typ, name) in &types {
             let RustTypeName::Derived(name_str) = name else {
-                bail!("Remapped type names are not supported yet");
+                continue;
             };
             let name_ident = Ident::new(name_str, Span::call_site());
             let resolved = self.resolve_ref_owned(typ);
@@ -3263,6 +3360,54 @@ impl RustBridgeGenerator {
         self.emit_encode_expr_mode(val, typ, box_recursive, depth, true)
     }
 
+    fn uuid_type_tokens(&self) -> TokenStream {
+        match self.mode {
+            RustBridgeMode::ExternalRest => quote! { uuid::Uuid },
+            RustBridgeMode::GuestWasmRpc => quote! { golem_rust::Uuid },
+        }
+    }
+
+    fn remapped_type_tokens(&self, remapped: &RustRemappedType) -> TokenStream {
+        match remapped {
+            RustRemappedType::Uuid => self.uuid_type_tokens(),
+        }
+    }
+
+    /// The `uuid.Uuid` builtin travels as its schema record of two `u64` halves.
+    fn remapped_encode_expr(remapped: &RustRemappedType, val: &TokenStream) -> TokenStream {
+        match remapped {
+            RustRemappedType::Uuid => quote! {{
+                let (__high, __low) = (#val).as_u64_pair();
+                Ok(crate::__golem_bridge_runtime::schema::SchemaValue::Record {
+                    fields: vec![
+                        crate::__golem_bridge_runtime::schema::SchemaValue::U64(__high),
+                        crate::__golem_bridge_runtime::schema::SchemaValue::U64(__low),
+                    ],
+                })
+            }},
+        }
+    }
+
+    fn remapped_decode_expr(&self, remapped: &RustRemappedType, val: &TokenStream) -> TokenStream {
+        match remapped {
+            RustRemappedType::Uuid => {
+                let uuid = self.uuid_type_tokens();
+                quote! {
+                    match #val {
+                        crate::__golem_bridge_runtime::schema::SchemaValue::Record { fields } => match fields.as_slice() {
+                            [
+                                crate::__golem_bridge_runtime::schema::SchemaValue::U64(__high),
+                                crate::__golem_bridge_runtime::schema::SchemaValue::U64(__low),
+                            ] => Ok(#uuid::from_u64_pair(*__high, *__low)),
+                            __other => Err(format!("Expected uuid record of two u64 halves, got {:?}", __other)),
+                        },
+                        __other => Err(format!("Expected uuid record value, got {:?}", __other)),
+                    }
+                }
+            }
+        }
+    }
+
     fn emit_encode_expr_mode(
         &mut self,
         val: TokenStream,
@@ -3271,10 +3416,13 @@ impl RustBridgeGenerator {
         depth: usize,
         streaming: bool,
     ) -> anyhow::Result<TokenStream> {
-        let inner = if let Some(name) = self.type_naming.type_name_for_type(typ).cloned() {
-            let RustTypeName::Derived(n) = name else {
-                bail!("Remapped type names are not supported yet");
-            };
+        let inner = if let Some(RustTypeName::Remapped(remapped)) =
+            self.type_naming.type_name_for_type(typ).cloned()
+        {
+            Self::remapped_encode_expr(&remapped, &val)
+        } else if let Some(RustTypeName::Derived(n)) =
+            self.type_naming.type_name_for_type(typ).cloned()
+        {
             let encode_fn = Ident::new(
                 &if streaming {
                     format!("encode_streaming_{n}")
@@ -3335,10 +3483,13 @@ impl RustBridgeGenerator {
         depth: usize,
         streaming: bool,
     ) -> anyhow::Result<TokenStream> {
-        let inner = if let Some(name) = self.type_naming.type_name_for_type(typ).cloned() {
-            let RustTypeName::Derived(n) = name else {
-                bail!("Remapped type names are not supported yet");
-            };
+        let inner = if let Some(RustTypeName::Remapped(remapped)) =
+            self.type_naming.type_name_for_type(typ).cloned()
+        {
+            self.remapped_decode_expr(&remapped, &val)
+        } else if let Some(RustTypeName::Derived(n)) =
+            self.type_naming.type_name_for_type(typ).cloned()
+        {
             let decode_fn = Ident::new(
                 &if streaming {
                     format!("decode_streaming_{n}")
@@ -3607,8 +3758,11 @@ impl RustBridgeGenerator {
             SchemaType::QuotaToken { .. } if self.mode == RustBridgeMode::GuestWasmRpc => {
                 quote! { Ok(<golem_rust::quota::QuotaToken as golem_rust::IntoSchema>::to_value(&#val)) }
             }
-            SchemaType::PermissionCard { .. } if self.mode == RustBridgeMode::GuestWasmRpc => {
-                quote! { Ok(<golem_rust::schema::wit::GuestPermissionCardHandle as golem_rust::IntoSchema>::to_value(&#val)) }
+            SchemaType::PermissionCard { spec, .. }
+                if self.mode == RustBridgeMode::GuestWasmRpc =>
+            {
+                let card = permission_card_type(spec);
+                quote! { Ok(<#card as golem_rust::IntoSchema>::to_value(&#val)) }
             }
             SchemaType::Ref { .. }
             | SchemaType::Record { .. }
@@ -3933,9 +4087,12 @@ impl RustBridgeGenerator {
                 <golem_rust::quota::QuotaToken as golem_rust::FromSchema>::from_value(&#val)
                     .map_err(|__error| __error.to_string())
             },
-            SchemaType::PermissionCard { .. } if self.mode == RustBridgeMode::GuestWasmRpc => {
+            SchemaType::PermissionCard { spec, .. }
+                if self.mode == RustBridgeMode::GuestWasmRpc =>
+            {
+                let card = permission_card_type(spec);
                 quote! {
-                    <golem_rust::schema::wit::GuestPermissionCardHandle as golem_rust::FromSchema>::from_value(&#val)
+                    <#card as golem_rust::FromSchema>::from_value(&#val)
                         .map_err(|__error| __error.to_string())
                 }
             }
@@ -4010,8 +4167,9 @@ impl RustBridgeGenerator {
         box_recursive: bool,
     ) -> anyhow::Result<TokenStream> {
         if let Some(name) = self.type_naming.type_name_for_type(typ).cloned() {
-            let RustTypeName::Derived(n) = name else {
-                bail!("Remapped type names are not supported yet");
+            let n = match name {
+                RustTypeName::Remapped(remapped) => return Ok(self.remapped_type_tokens(&remapped)),
+                RustTypeName::Derived(n) => n,
             };
             let ident = Ident::new(&n, Span::call_site());
             if box_recursive && self.type_naming.is_recursive_ref(typ) {
@@ -4102,10 +4260,7 @@ impl RustBridgeGenerator {
             )),
             SchemaType::Path { .. } => Ok(quote! { String }),
             SchemaType::Url { .. } => Ok(quote! { String }),
-            SchemaType::Uuid { .. } => Ok(match self.mode {
-                RustBridgeMode::ExternalRest => quote! { uuid::Uuid },
-                RustBridgeMode::GuestWasmRpc => quote! { golem_rust::Uuid },
-            }),
+            SchemaType::Uuid { .. } => Ok(self.uuid_type_tokens()),
             SchemaType::Datetime { .. } => Ok(quote! { String }),
             SchemaType::Duration { .. } => Ok(quote! { i64 }),
             SchemaType::Secret { .. } if self.mode == RustBridgeMode::GuestWasmRpc => {
@@ -4114,8 +4269,10 @@ impl RustBridgeGenerator {
             SchemaType::QuotaToken { .. } if self.mode == RustBridgeMode::GuestWasmRpc => {
                 Ok(quote! { golem_rust::quota::QuotaToken })
             }
-            SchemaType::PermissionCard { .. } if self.mode == RustBridgeMode::GuestWasmRpc => {
-                Ok(quote! { golem_rust::schema::wit::GuestPermissionCardHandle })
+            SchemaType::PermissionCard { spec, .. }
+                if self.mode == RustBridgeMode::GuestWasmRpc =>
+            {
+                Ok(permission_card_type(spec))
             }
             SchemaType::Ref { .. }
             | SchemaType::Variant { .. }
@@ -4424,6 +4581,40 @@ impl RustBridgeGenerator {
     }
 }
 
+/// A remapped name replaces the generated definition, so its codecs assume the
+/// exact schema body of the builtin it stands for.
+fn validate_remapped_types(type_naming: &TypeNaming<RustTypeName>) -> anyhow::Result<()> {
+    for (typ, name) in type_naming.types() {
+        let RustTypeName::Remapped(RustRemappedType::Uuid) = name else {
+            continue;
+        };
+        let SchemaType::Ref { id, .. } = typ else {
+            bail!("Remapped uuid type is not a reference: {typ:?}");
+        };
+        let body = type_naming
+            .graph()
+            .lookup(id)
+            .map(|def| &def.body)
+            .ok_or_else(|| anyhow!("Missing definition for {}", id.0))?;
+        let is_uuid_record = matches!(
+            body,
+            SchemaType::Record { fields, .. }
+                if fields.len() == 2
+                    && fields[0].name == "high-bits"
+                    && matches!(fields[0].body, SchemaType::U64 { .. })
+                    && fields[1].name == "low-bits"
+                    && matches!(fields[1].body, SchemaType::U64 { .. })
+        );
+        if !is_uuid_record {
+            bail!(
+                "Type {} must be a record of the u64 fields high-bits and low-bits, got {body:?}",
+                id.0
+            );
+        }
+    }
+    Ok(())
+}
+
 // TODO: use published version when available
 enum GolemDependencySource {
     Path(std::path::PathBuf),
@@ -4443,6 +4634,16 @@ impl GolemDependencySource {
                 features,
             )),
         }
+    }
+}
+
+/// The `golem_rust::permissions` card type of a permission-card parameter or
+/// result: a template card for `polymorphic: true`, a concrete card otherwise.
+fn permission_card_type(spec: &PermissionCardSpec) -> TokenStream {
+    if spec.polymorphic {
+        quote! { golem_rust::permissions::PolymorphicPermissionCard }
+    } else {
+        quote! { golem_rust::permissions::PermissionCard }
     }
 }
 
@@ -4591,7 +4792,9 @@ mod tests {
         }
         assert!(cargo_toml.contains("[features]"));
         assert!(cargo_toml.contains("default = [\"client\"]"));
-        assert!(cargo_toml.contains("serde = [\"dep:serde\"]"));
+        assert!(cargo_toml.contains("serde = [\"dep:serde\", \"uuid/serde\"]"));
+        assert!(cargo_toml.contains("uuid = \"1.18.1\""));
+        assert!(cargo_toml.contains("\"uuid/v4\""));
         assert!(cargo_toml.contains("optional = true"));
         assert!(!cargo_toml.contains("golem-rust"));
 

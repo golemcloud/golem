@@ -10,6 +10,9 @@ tracing_file_name_with_port = true
 drop_when_full = 0.25
 ttl = "8h"
 
+[agent_sockets]
+enabled = false
+
 [agent_status_checkpoint]
 enabled = true
 min_oplog_delta = 1000
@@ -186,8 +189,11 @@ fuel_to_borrow = 10000
 invocation_result_broadcast_capacity = 100000
 live_stream_event_broadcast_capacity = 32
 max_active_agents = 1024
+max_concurrent_oplog_entry_reads = 4
 max_concurrent_streams = 1024
+max_inline_oplog_entry_size = 1048576
 max_invocation_context_stack_depth = 1024
+max_oplog_query_page_bytes = 8388608
 max_oplog_query_pages_size = 100
 max_oplog_search_scan_size = 10000
 max_tool_attachment_bytes = 16777216
@@ -250,10 +256,12 @@ page_size = 128
 
 [public_worker_api]
 connect_timeout = "10s"
+connection_pool_size = 4
 host = "localhost"
 http2_keep_alive_interval = "10s"
 http2_keep_alive_timeout = "10s"
 http2_keep_alive_while_idle = true
+max_connection_age = "1m"
 max_message_size = 33554432
 port = 9007
 
@@ -290,10 +298,12 @@ max_entry_age = "2h"
 
 [registry_service]
 connect_timeout = "10s"
+connection_pool_size = 4
 host = "localhost"
 http2_keep_alive_interval = "10s"
 http2_keep_alive_timeout = "10s"
 http2_keep_alive_while_idle = true
+max_connection_age = "1m"
 max_message_size = 52428800
 port = 8080
 request_timeout = "30s"
@@ -357,10 +367,12 @@ multiplier = 3.0
 
 [shard_manager]
 connect_timeout = "10s"
+connection_pool_size = 4
 host = "localhost"
 http2_keep_alive_interval = "10s"
 http2_keep_alive_timeout = "10s"
 http2_keep_alive_while_idle = true
+max_connection_age = "1m"
 max_message_size = 33554432
 port = 9002
 
@@ -442,7 +454,6 @@ span_events_active = false
 span_events_full = false
 without_time = false
 
-
 ## Generated from example config: with redis indexed_storage and s3 blob storage
 # bind_address = "0.0.0.0"
 # http_port = 8082
@@ -454,6 +465,9 @@ without_time = false
 # [active_agents]
 # drop_when_full = 0.25
 # ttl = "8h"
+#
+# [agent_sockets]
+# enabled = false
 #
 # [agent_status_checkpoint]
 # enabled = true
@@ -633,8 +647,11 @@ without_time = false
 # invocation_result_broadcast_capacity = 100000
 # live_stream_event_broadcast_capacity = 32
 # max_active_agents = 1024
+# max_concurrent_oplog_entry_reads = 4
 # max_concurrent_streams = 1024
+# max_inline_oplog_entry_size = 1048576
 # max_invocation_context_stack_depth = 1024
+# max_oplog_query_page_bytes = 8388608
 # max_oplog_query_pages_size = 100
 # max_oplog_search_scan_size = 10000
 # max_tool_attachment_bytes = 16777216
@@ -697,10 +714,12 @@ without_time = false
 #
 # [public_worker_api]
 # connect_timeout = "10s"
+# connection_pool_size = 4
 # host = "localhost"
 # http2_keep_alive_interval = "10s"
 # http2_keep_alive_timeout = "10s"
 # http2_keep_alive_while_idle = true
+# max_connection_age = "1m"
 # max_message_size = 33554432
 # port = 9007
 #
@@ -737,10 +756,12 @@ without_time = false
 #
 # [registry_service]
 # connect_timeout = "10s"
+# connection_pool_size = 4
 # host = "localhost"
 # http2_keep_alive_interval = "10s"
 # http2_keep_alive_timeout = "10s"
 # http2_keep_alive_while_idle = true
+# max_connection_age = "1m"
 # max_message_size = 52428800
 # port = 8080
 # request_timeout = "30s"
@@ -804,10 +825,12 @@ without_time = false
 #
 # [shard_manager]
 # connect_timeout = "10s"
+# connection_pool_size = 4
 # host = "localhost"
 # http2_keep_alive_interval = "10s"
 # http2_keep_alive_timeout = "10s"
 # http2_keep_alive_while_idle = true
+# max_connection_age = "1m"
 # max_message_size = 33554432
 # port = 9002
 #
@@ -900,6 +923,9 @@ without_time = false
 # [active_agents]
 # drop_when_full = 0.25
 # ttl = "8h"
+#
+# [agent_sockets]
+# enabled = false
 #
 # [agent_status_checkpoint]
 # enabled = true
@@ -1078,8 +1104,11 @@ without_time = false
 # invocation_result_broadcast_capacity = 100000
 # live_stream_event_broadcast_capacity = 32
 # max_active_agents = 1024
+# max_concurrent_oplog_entry_reads = 4
 # max_concurrent_streams = 1024
+# max_inline_oplog_entry_size = 1048576
 # max_invocation_context_stack_depth = 1024
+# max_oplog_query_page_bytes = 8388608
 # max_oplog_query_pages_size = 100
 # max_tool_attachment_bytes = 16777216
 # tail_work_settle_timeout = "30s"
@@ -1141,10 +1170,12 @@ without_time = false
 #
 # [public_worker_api]
 # connect_timeout = "10s"
+# connection_pool_size = 4
 # host = "localhost"
 # http2_keep_alive_interval = "10s"
 # http2_keep_alive_timeout = "10s"
 # http2_keep_alive_while_idle = true
+# max_connection_age = "1m"
 # max_message_size = 33554432
 # port = 9007
 #
@@ -1181,10 +1212,12 @@ without_time = false
 #
 # [registry_service]
 # connect_timeout = "10s"
+# connection_pool_size = 4
 # host = "localhost"
 # http2_keep_alive_interval = "10s"
 # http2_keep_alive_timeout = "10s"
 # http2_keep_alive_while_idle = true
+# max_connection_age = "1m"
 # max_message_size = 52428800
 # port = 8080
 # request_timeout = "30s"
@@ -1248,10 +1281,12 @@ without_time = false
 #
 # [shard_manager]
 # connect_timeout = "10s"
+# connection_pool_size = 4
 # host = "localhost"
 # http2_keep_alive_interval = "10s"
 # http2_keep_alive_timeout = "10s"
 # http2_keep_alive_while_idle = true
+# max_connection_age = "1m"
 # max_message_size = 33554432
 # port = 9002
 #
@@ -1344,6 +1379,9 @@ without_time = false
 # [active_agents]
 # drop_when_full = 0.25
 # ttl = "8h"
+#
+# [agent_sockets]
+# enabled = false
 #
 # [agent_status_checkpoint]
 # enabled = true
@@ -1492,8 +1530,11 @@ without_time = false
 # invocation_result_broadcast_capacity = 100000
 # live_stream_event_broadcast_capacity = 32
 # max_active_agents = 1024
+# max_concurrent_oplog_entry_reads = 4
 # max_concurrent_streams = 1024
+# max_inline_oplog_entry_size = 1048576
 # max_invocation_context_stack_depth = 1024
+# max_oplog_query_page_bytes = 8388608
 # max_oplog_query_pages_size = 100
 # max_oplog_search_scan_size = 10000
 # max_tool_attachment_bytes = 16777216
@@ -1556,10 +1597,12 @@ without_time = false
 #
 # [public_worker_api]
 # connect_timeout = "10s"
+# connection_pool_size = 4
 # host = "localhost"
 # http2_keep_alive_interval = "10s"
 # http2_keep_alive_timeout = "10s"
 # http2_keep_alive_while_idle = true
+# max_connection_age = "1m"
 # max_message_size = 33554432
 # port = 9007
 #
@@ -1596,10 +1639,12 @@ without_time = false
 #
 # [registry_service]
 # connect_timeout = "10s"
+# connection_pool_size = 4
 # host = "localhost"
 # http2_keep_alive_interval = "10s"
 # http2_keep_alive_timeout = "10s"
 # http2_keep_alive_while_idle = true
+# max_connection_age = "1m"
 # max_message_size = 52428800
 # port = 8080
 # request_timeout = "30s"
@@ -1663,10 +1708,12 @@ without_time = false
 #
 # [shard_manager]
 # connect_timeout = "10s"
+# connection_pool_size = 4
 # host = "localhost"
 # http2_keep_alive_interval = "10s"
 # http2_keep_alive_timeout = "10s"
 # http2_keep_alive_while_idle = true
+# max_connection_age = "1m"
 # max_message_size = 33554432
 # port = 9002
 #

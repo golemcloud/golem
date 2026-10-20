@@ -53,7 +53,7 @@ use golem_common::model::deployment::{CurrentDeployment, DeploymentCreation, Dep
 use golem_common::model::environment::{
     Environment, EnvironmentCreation, EnvironmentId, EnvironmentName,
 };
-use golem_common::model::oplog::PublicOplogEntryWithIndex;
+use golem_common::model::oplog::{PublicOplogEntryWithIndex, PublicOplogPageEntry};
 use golem_common::model::optional_field_update::OptionalFieldUpdate;
 use golem_common::model::tool::ToolName;
 use golem_common::model::worker::{
@@ -658,7 +658,7 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
                 .await
                 .map_err(|e| anyhow!("get_oplog failed for agent {agent_id}: {e}"))?;
 
-            result.extend(response.entries);
+            result.extend(full_oplog_entries(&client, agent_id, response.entries).await?);
             match response.next {
                 None => break,
                 Some(next_cursor) => cursor = Some(next_cursor),
@@ -666,6 +666,27 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
         }
 
         Ok(result)
+    }
+
+    async fn get_oplog_last_index(&self, agent_id: &AgentId) -> anyhow::Result<u64> {
+        let client = self
+            .deps
+            .worker_service()
+            .worker_http_client(&self.token)
+            .await;
+
+        let response = client
+            .get_oplog(
+                &agent_id.component_id.0,
+                &agent_id.agent_id,
+                Some(OplogIndex::INITIAL.as_u64()),
+                1,
+                None,
+            )
+            .await
+            .map_err(|e| anyhow!("get_oplog failed for agent {agent_id}: {e}"))?;
+
+        Ok(response.last_index)
     }
 
     async fn search_oplog(
@@ -700,7 +721,7 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
                     anyhow!("search_oplog failed for agent {agent_id}, query={query}: {e}")
                 })?;
 
-            result.extend(response.entries);
+            result.extend(full_oplog_entries(&client, agent_id, response.entries).await?);
             match response.next {
                 None => break,
                 Some(next_cursor) => cursor = Some(next_cursor),
@@ -1148,8 +1169,13 @@ struct HttpWorkerLogEventStream {
 /// Gives the URL of the WebSocket that streams the events of the agent. The agent name is one
 /// segment of the path, so the function percent-encodes it.
 fn worker_connect_url(base_url: &url::Url, agent_id: &AgentId) -> String {
+    let scheme = if base_url.scheme() == "https" {
+        "wss"
+    } else {
+        "ws"
+    };
     format!(
-        "ws://{}:{}/v1/components/{}/workers/{}/connect",
+        "{scheme}://{}:{}/v1/components/{}/workers/{}/connect",
         base_url.host().unwrap(),
         base_url.port_or_known_default().unwrap(),
         agent_id.component_id.0,
@@ -1162,6 +1188,7 @@ impl HttpWorkerLogEventStream {
         let url = worker_connect_url(&client.context.base_url, agent_id);
 
         let mut connection_request = url
+            .as_str()
             .into_client_request()
             .context("Failed to create request")?;
 
@@ -1177,7 +1204,11 @@ impl HttpWorkerLogEventStream {
             connection_request,
             None,
             false,
-            Some(Connector::Plain),
+            if url.starts_with("ws://") {
+                Some(Connector::Plain)
+            } else {
+                None
+            },
         )
         .await?;
         let (mut write, read) = stream.split();
@@ -1234,6 +1265,37 @@ impl WorkerLogEventStream for HttpWorkerLogEventStream {
     }
 }
 
+/// Reads each entry that an oplog page omitted in full. Tests then see the full oplog, like
+/// `golem agent oplog` without `--omit-payloads`.
+async fn full_oplog_entries(
+    client: &impl WorkerClient,
+    agent_id: &AgentId,
+    page_entries: Vec<PublicOplogPageEntry>,
+) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
+    let mut result = Vec::with_capacity(page_entries.len());
+    for page_entry in page_entries {
+        match page_entry {
+            PublicOplogPageEntry::Included(entry) => result.push(entry),
+            PublicOplogPageEntry::Omitted(omitted) => result.push(
+                client
+                    .get_oplog_entry(
+                        &agent_id.component_id.0,
+                        &agent_id.agent_id,
+                        omitted.oplog_index.as_u64(),
+                        Some(omitted.component_revision.into()),
+                    )
+                    .await
+                    .map_err(|e| {
+                        anyhow!(
+                            "get_oplog_entry failed for agent {agent_id}, oplog index {}: {e}",
+                            omitted.oplog_index
+                        )
+                    })?,
+            ),
+        }
+    }
+    Ok(result)
+}
 #[cfg(test)]
 mod tests {
     use super::worker_connect_url;
@@ -1256,6 +1318,25 @@ mod tests {
             ),
             format!(
                 "ws://localhost:9005/v1/components/{}/workers/counter%28%22a%2Fb%3Fc%23d%25e%22%29/connect",
+                Uuid::nil()
+            )
+        );
+    }
+
+    #[test]
+    fn the_connect_url_uses_wss_for_an_https_gateway() {
+        let agent_id = AgentId {
+            component_id: ComponentId(Uuid::nil()),
+            agent_id: "counter".to_string(),
+        };
+
+        assert_eq!(
+            worker_connect_url(
+                &url::Url::parse("https://release.dev-api.golem.cloud").unwrap(),
+                &agent_id
+            ),
+            format!(
+                "wss://release.dev-api.golem.cloud:443/v1/components/{}/workers/counter/connect",
                 Uuid::nil()
             )
         );

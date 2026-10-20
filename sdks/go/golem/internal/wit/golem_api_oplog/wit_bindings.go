@@ -10,6 +10,7 @@
 //     golem:durability@1.6.0
 //     golem:quota@1.5.0
 //     golem:secrets@0.1.0
+//     golem:permissions@0.1.0
 //     wasi:filesystem@0.3.0
 //     wasi:sockets@0.3.0
 //     wasi:random@0.3.0
@@ -21,7 +22,6 @@
 //     golem:websocket@1.5.0
 //     wasi:http@0.3.0
 //     golem:agent-guest
-//     golem:permissions@0.1.0
 //     wasi:io@0.2.6
 //     wasi:clocks@0.2.6
 //     wasi:filesystem@0.2.6
@@ -187,16 +187,6 @@ const (
 	WrappedFunctionTypeReadRemote uint8 = 2
 	// The side-effect manipulates external state (for example an RPC call)
 	WrappedFunctionTypeWriteRemote uint8 = 3
-	// The side-effect manipulates external state through multiple invoked functions (for example
-	// a HTTP request where reading the response involves multiple host function calls)
-	//
-	// On the first invocation of the batch, the parameter should be `None` - this triggers
-	// writing a scope `Start` entry in the oplog. Followup invocations should contain this
-	// entry's index as the parameter so their host-call `Start` entries can point back to the
-	// scope. In batched remote writes it is the caller's responsibility to manually write the
-	// matching scope `End` entry (using `end_function`) when the operation is completed.
-	WrappedFunctionTypeWriteRemoteBatched     uint8 = 4
-	WrappedFunctionTypeWriteRemoteTransaction uint8 = 5
 )
 
 type WrappedFunctionType struct {
@@ -206,19 +196,6 @@ type WrappedFunctionType struct {
 
 func (self WrappedFunctionType) Tag() uint8 {
 	return self.tag
-}
-
-func (self WrappedFunctionType) WriteRemoteBatched() witTypes.Option[uint64] {
-	if self.tag != WrappedFunctionTypeWriteRemoteBatched {
-		panic("tag mismatch")
-	}
-	return self.value.(witTypes.Option[uint64])
-}
-func (self WrappedFunctionType) WriteRemoteTransaction() witTypes.Option[uint64] {
-	if self.tag != WrappedFunctionTypeWriteRemoteTransaction {
-		panic("tag mismatch")
-	}
-	return self.value.(witTypes.Option[uint64])
 }
 
 func MakeWrappedFunctionTypeReadLocal() WrappedFunctionType {
@@ -232,12 +209,6 @@ func MakeWrappedFunctionTypeReadRemote() WrappedFunctionType {
 }
 func MakeWrappedFunctionTypeWriteRemote() WrappedFunctionType {
 	return WrappedFunctionType{WrappedFunctionTypeWriteRemote, nil}
-}
-func MakeWrappedFunctionTypeWriteRemoteBatched(value witTypes.Option[uint64]) WrappedFunctionType {
-	return WrappedFunctionType{WrappedFunctionTypeWriteRemoteBatched, value}
-}
-func MakeWrappedFunctionTypeWriteRemoteTransaction(value witTypes.Option[uint64]) WrappedFunctionType {
-	return WrappedFunctionType{WrappedFunctionTypeWriteRemoteTransaction, value}
 }
 
 type PluginInstallationDescription struct {
@@ -337,6 +308,9 @@ type SpanStarted struct {
 // and blobstore operations — surfaces as a generic `typed-schema-value`
 // tree, identified by `function-name`; there are no per-interface named WIT
 // variants for the payload shapes.
+//
+// `denial` is the reason the host denied the call before it ran. A denied
+// call never runs its operation, and its `end` holds the denied response.
 type StartParameters struct {
 	Timestamp           wasi_clocks_0_3_0_system_clock.Instant
 	ParentStartIndex    witTypes.Option[uint64]
@@ -346,6 +320,7 @@ type StartParameters struct {
 	Request             witTypes.Option[golem_core_types.TypedSchemaValue]
 	DurableFunctionType WrappedFunctionType
 	SpanStarted         witTypes.Option[SpanStarted]
+	Denial              witTypes.Option[string]
 }
 
 // A compact close records the outcome but no error-message payload. Consumers
@@ -474,11 +449,10 @@ const (
 type OplogErrorKind = uint8
 
 type ErrorParameters struct {
-	Timestamp          wasi_clocks_0_3_0_system_clock.Instant
-	Kind               OplogErrorKind
-	Error              string
-	RetryFrom          uint64
-	InsideAtomicRegion bool
+	Timestamp wasi_clocks_0_3_0_system_clock.Instant
+	Kind      OplogErrorKind
+	Error     string
+	RetryFrom uint64
 	// Persistent retry policy state, if a semantic retry policy is active.
 	RetryPolicyState witTypes.Option[RetryPolicyState]
 }
@@ -638,11 +612,6 @@ type ToolAttachmentControlParameters struct {
 type DurableStreamRecordParameters struct {
 	Timestamp wasi_clocks_0_3_0_system_clock.Instant
 	Record    golem_core_types.TypedSchemaValue
-}
-
-type EndAtomicRegionParameters struct {
-	Timestamp  wasi_clocks_0_3_0_system_clock.Instant
-	BeginIndex uint64
 }
 
 type AgentInitializationParameters struct {
@@ -1304,6 +1273,7 @@ type RawStartParameters struct {
 	Request             witTypes.Option[OplogPayload]
 	DurableFunctionType WrappedFunctionType
 	SpanStarted         witTypes.Option[SpanStarted]
+	Denial              witTypes.Option[string]
 }
 
 type RawEndParameters struct {
@@ -1454,11 +1424,10 @@ type RawAgentInvocationFinishedParameters struct {
 }
 
 type RawErrorParameters struct {
-	Timestamp          wasi_clocks_0_3_0_system_clock.Instant
-	Kind               OplogErrorKind
-	Error              WorkerError
-	RetryFrom          uint64
-	InsideAtomicRegion bool
+	Timestamp wasi_clocks_0_3_0_system_clock.Instant
+	Kind      OplogErrorKind
+	Error     WorkerError
+	RetryFrom uint64
 	// Persistent retry policy state, if a semantic retry policy is active.
 	RetryPolicyState witTypes.Option[RetryPolicyState]
 }
@@ -1581,7 +1550,7 @@ type RawDeactivatePluginParameters struct {
 type RawBeginRemoteTransactionParameters struct {
 	Timestamp          wasi_clocks_0_3_0_system_clock.Instant
 	TransactionId      string
-	OriginalBeginIndex witTypes.Option[uint64]
+	OriginalBeginIndex uint64
 }
 
 type RawSnapshotParameters struct {
@@ -1622,106 +1591,96 @@ const (
 	OplogEntryError uint8 = 7
 	// A previously failed startup or replay completed successfully.
 	OplogEntryRecoverySucceeded uint8 = 8
-	// Marker entry added when get-oplog-index is called from the agent, to make the jumping behavior
-	// more predictable.
-	OplogEntryNoOp uint8 = 9
 	// The agent needs to recover up to the given target oplog index and continue running from
 	// the source oplog index from there
 	// `jump` is an oplog region representing that from the end of that region we want to go back to the start and
 	// ignore all recorded operations in between.
-	OplogEntryJump uint8 = 10
+	OplogEntryJump uint8 = 9
 	// Indicates that the agent has been interrupted at this point.
 	// Only used to recompute the agent's (cached) status, has no effect on execution.
-	OplogEntryInterrupted uint8 = 11
+	OplogEntryInterrupted uint8 = 10
 	// Indicates that the agent has been exited using WASI's exit function.
-	OplogEntryExited uint8 = 12
-	// Begins an atomic region. All oplog entries after `BeginAtomicRegion` are to be ignored during
-	// recovery except if there is a corresponding `EndAtomicRegion` entry.
-	OplogEntryBeginAtomicRegion uint8 = 13
-	// Ends an atomic region. All oplog entries between the corresponding `BeginAtomicRegion` and this
-	// entry are to be considered during recovery, and the begin/end markers can be removed during oplog
-	// compaction.
-	OplogEntryEndAtomicRegion uint8 = 14
+	OplogEntryExited uint8 = 11
 	// An invocation request arrived while the agent was busy
-	OplogEntryPendingAgentInvocation uint8 = 15
+	OplogEntryPendingAgentInvocation uint8 = 12
 	// An update request arrived and will be applied as soon the agent restarts
-	OplogEntryPendingUpdate uint8 = 16
+	OplogEntryPendingUpdate uint8 = 13
 	// An update was successfully applied
-	OplogEntrySuccessfulUpdate uint8 = 17
+	OplogEntrySuccessfulUpdate uint8 = 14
 	// An update failed to be applied
-	OplogEntryFailedUpdate uint8 = 18
+	OplogEntryFailedUpdate uint8 = 15
 	// Increased total linear memory size
-	OplogEntryGrowMemory uint8 = 19
+	OplogEntryGrowMemory uint8 = 16
 	// Created a resource instance
-	OplogEntryCreateResource uint8 = 20
+	OplogEntryCreateResource uint8 = 17
 	// Dropped a resource instance
-	OplogEntryDropResource uint8 = 21
+	OplogEntryDropResource uint8 = 18
 	// The agent emitted a log message
-	OplogEntryLog uint8 = 22
+	OplogEntryLog uint8 = 19
 	// The agent has been restarted, forgetting all its history
-	OplogEntryRestart uint8 = 23
+	OplogEntryRestart uint8 = 20
 	// An unfinished durable invocation was admitted to resume
-	OplogEntryResumed uint8 = 24
+	OplogEntryResumed uint8 = 21
 	// Activates a plugin
-	OplogEntryActivatePlugin uint8 = 25
+	OplogEntryActivatePlugin uint8 = 22
 	// Deactivates a plugin
-	OplogEntryDeactivatePlugin uint8 = 26
+	OplogEntryDeactivatePlugin uint8 = 23
 	// Revert an agent to a previous state
-	OplogEntryRevert uint8 = 27
+	OplogEntryRevert uint8 = 24
 	// Cancel a pending invocation
-	OplogEntryCancelPendingInvocation uint8 = 28
+	OplogEntryCancelPendingInvocation uint8 = 25
 	// Begins a transaction operation
-	OplogEntryBeginRemoteTransaction uint8 = 29
+	OplogEntryBeginRemoteTransaction uint8 = 26
 	// Pre-Commit of the transaction, indicating that the transaction will be committed
-	OplogEntryPreCommitRemoteTransaction uint8 = 30
+	OplogEntryPreCommitRemoteTransaction uint8 = 27
 	// Pre-Rollback of the transaction, indicating that the transaction will be rolled back
-	OplogEntryPreRollbackRemoteTransaction uint8 = 31
+	OplogEntryPreRollbackRemoteTransaction uint8 = 28
 	// Committed transaction operation, indicating that the transaction was committed
-	OplogEntryCommittedRemoteTransaction uint8 = 32
+	OplogEntryCommittedRemoteTransaction uint8 = 29
 	// Rolled back transaction operation, indicating that the transaction was rolled back
-	OplogEntryRolledBackRemoteTransaction uint8 = 33
+	OplogEntryRolledBackRemoteTransaction uint8 = 30
 	// A snapshot of the agent's state
-	OplogEntrySnapshot uint8 = 34
+	OplogEntrySnapshot uint8 = 31
 	// Checkpoint for oplog processor plugin delivery tracking
-	OplogEntryOplogProcessorCheckpoint uint8 = 35
+	OplogEntryOplogProcessorCheckpoint uint8 = 32
 	// Sets or overwrites a named retry policy
-	OplogEntrySetRetryPolicy uint8 = 36
+	OplogEntrySetRetryPolicy uint8 = 33
 	// Removes a named retry policy by name
-	OplogEntryRemoveRetryPolicy uint8 = 37
+	OplogEntryRemoveRetryPolicy uint8 = 34
 	// Durable queue entry for pending permission-card work
-	OplogEntryCardEventQueued uint8 = 38
+	OplogEntryCardEventQueued uint8 = 35
 	// Records successful installation of a permission card into the agent wallet
-	OplogEntryCardInstalled uint8 = 39
+	OplogEntryCardInstalled uint8 = 36
 	// Records failed installation of a permission card into the agent wallet
-	OplogEntryCardInstallFailed uint8 = 40
+	OplogEntryCardInstallFailed uint8 = 37
 	// Records that a permission card used by the agent has been revoked
-	OplogEntryCardRevoked uint8 = 41
+	OplogEntryCardRevoked uint8 = 38
 	// Records that a permission card used by the agent has expired
-	OplogEntryCardExpired uint8 = 42
+	OplogEntryCardExpired uint8 = 39
 	// A durably recorded frame of a host-owned stream (e.g. an outgoing HTTP request body),
 	// attached to the durable host call identified by its start entry's index
-	OplogEntryHostStreamFrame       uint8 = 43
-	OplogEntryToolAttachmentRead    uint8 = 44
-	OplogEntryToolAttachmentControl uint8 = 45
+	OplogEntryHostStreamFrame       uint8 = 40
+	OplogEntryToolAttachmentRead    uint8 = 41
+	OplogEntryToolAttachmentControl uint8 = 42
 	// Registers a durable stream before exposing its handle
-	OplogEntryStreamRegistered uint8 = 46
+	OplogEntryStreamRegistered uint8 = 43
 	// Records committed durable stream values or a packed-u8 batch
-	OplogEntryStreamItems uint8 = 47
+	OplogEntryStreamItems uint8 = 44
 	// Records a durable stream end terminal
-	OplogEntryStreamEnd uint8 = 48
+	OplogEntryStreamEnd uint8 = 45
 	// Records a durable stream cancellation terminal
-	OplogEntryStreamCancel uint8 = 49
+	OplogEntryStreamCancel uint8 = 46
 	// Records durable Stream Session state and consumer-journal facts
-	OplogEntryStreamSession uint8 = 50
+	OplogEntryStreamSession uint8 = 47
 	// The successful completion of the durable host call started by the matching `start`
 	// was persisted, but its response was never delivered to the agent (the agent dropped
 	// the completion future after the `end` was recorded)
-	OplogEntryCompletionDiscarded uint8 = 51
+	OplogEntryCompletionDiscarded uint8 = 48
 	// The successful completion of the durable host call started by the matching `start`
 	// was delivered to the agent at this point in the recorded execution
-	OplogEntryCompletionDelivered uint8 = 52
+	OplogEntryCompletionDelivered uint8 = 49
 	// The store holds the named filesystem snapshot; the `snapshot` entry with the same name is usable
-	OplogEntrySnapshotConfirmed uint8 = 53
+	OplogEntrySnapshotConfirmed uint8 = 50
 )
 
 type OplogEntry struct {
@@ -1787,12 +1746,6 @@ func (self OplogEntry) RecoverySucceeded() Timestamp {
 	}
 	return self.value.(Timestamp)
 }
-func (self OplogEntry) NoOp() Timestamp {
-	if self.tag != OplogEntryNoOp {
-		panic("tag mismatch")
-	}
-	return self.value.(Timestamp)
-}
 func (self OplogEntry) Jump() JumpParameters {
 	if self.tag != OplogEntryJump {
 		panic("tag mismatch")
@@ -1810,18 +1763,6 @@ func (self OplogEntry) Exited() Timestamp {
 		panic("tag mismatch")
 	}
 	return self.value.(Timestamp)
-}
-func (self OplogEntry) BeginAtomicRegion() Timestamp {
-	if self.tag != OplogEntryBeginAtomicRegion {
-		panic("tag mismatch")
-	}
-	return self.value.(Timestamp)
-}
-func (self OplogEntry) EndAtomicRegion() EndAtomicRegionParameters {
-	if self.tag != OplogEntryEndAtomicRegion {
-		panic("tag mismatch")
-	}
-	return self.value.(EndAtomicRegionParameters)
 }
 func (self OplogEntry) PendingAgentInvocation() RawPendingAgentInvocationParameters {
 	if self.tag != OplogEntryPendingAgentInvocation {
@@ -2085,9 +2026,6 @@ func MakeOplogEntryError(value RawErrorParameters) OplogEntry {
 func MakeOplogEntryRecoverySucceeded(value Timestamp) OplogEntry {
 	return OplogEntry{OplogEntryRecoverySucceeded, value}
 }
-func MakeOplogEntryNoOp(value Timestamp) OplogEntry {
-	return OplogEntry{OplogEntryNoOp, value}
-}
 func MakeOplogEntryJump(value JumpParameters) OplogEntry {
 	return OplogEntry{OplogEntryJump, value}
 }
@@ -2096,12 +2034,6 @@ func MakeOplogEntryInterrupted(value Timestamp) OplogEntry {
 }
 func MakeOplogEntryExited(value Timestamp) OplogEntry {
 	return OplogEntry{OplogEntryExited, value}
-}
-func MakeOplogEntryBeginAtomicRegion(value Timestamp) OplogEntry {
-	return OplogEntry{OplogEntryBeginAtomicRegion, value}
-}
-func MakeOplogEntryEndAtomicRegion(value EndAtomicRegionParameters) OplogEntry {
-	return OplogEntry{OplogEntryEndAtomicRegion, value}
 }
 func MakeOplogEntryPendingAgentInvocation(value RawPendingAgentInvocationParameters) OplogEntry {
 	return OplogEntry{OplogEntryPendingAgentInvocation, value}
@@ -2241,106 +2173,96 @@ const (
 	PublicOplogEntryError uint8 = 7
 	// A previously failed startup or replay completed successfully.
 	PublicOplogEntryRecoverySucceeded uint8 = 8
-	// Marker entry added when get-oplog-index is called from the agent, to make the jumping behavior
-	// more predictable.
-	PublicOplogEntryNoOp uint8 = 9
 	// The agent needs to recover up to the given target oplog index and continue running from
 	// the source oplog index from there
 	// `jump` is an oplog region representing that from the end of that region we want to go back to the start and
 	// ignore all recorded operations in between.
-	PublicOplogEntryJump uint8 = 10
+	PublicOplogEntryJump uint8 = 9
 	// Indicates that the agent has been interrupted at this point.
 	// Only used to recompute the agent's (cached) status, has no effect on execution.
-	PublicOplogEntryInterrupted uint8 = 11
+	PublicOplogEntryInterrupted uint8 = 10
 	// Indicates that the agent has been exited using WASI's exit function.
-	PublicOplogEntryExited uint8 = 12
-	// Begins an atomic region. All oplog entries after `BeginAtomicRegion` are to be ignored during
-	// recovery except if there is a corresponding `EndAtomicRegion` entry.
-	PublicOplogEntryBeginAtomicRegion uint8 = 13
-	// Ends an atomic region. All oplog entries between the corresponding `BeginAtomicRegion` and this
-	// entry are to be considered during recovery, and the begin/end markers can be removed during oplog
-	// compaction.
-	PublicOplogEntryEndAtomicRegion uint8 = 14
+	PublicOplogEntryExited uint8 = 11
 	// An invocation request arrived while the agent was busy
-	PublicOplogEntryPendingAgentInvocation uint8 = 15
+	PublicOplogEntryPendingAgentInvocation uint8 = 12
 	// An update request arrived and will be applied as soon the agent restarts
-	PublicOplogEntryPendingUpdate uint8 = 16
+	PublicOplogEntryPendingUpdate uint8 = 13
 	// An update was successfully applied
-	PublicOplogEntrySuccessfulUpdate uint8 = 17
+	PublicOplogEntrySuccessfulUpdate uint8 = 14
 	// An update failed to be applied
-	PublicOplogEntryFailedUpdate uint8 = 18
+	PublicOplogEntryFailedUpdate uint8 = 15
 	// Increased total linear memory size
-	PublicOplogEntryGrowMemory uint8 = 19
+	PublicOplogEntryGrowMemory uint8 = 16
 	// Created a resource instance
-	PublicOplogEntryCreateResource uint8 = 20
+	PublicOplogEntryCreateResource uint8 = 17
 	// Dropped a resource instance
-	PublicOplogEntryDropResource uint8 = 21
+	PublicOplogEntryDropResource uint8 = 18
 	// The agent emitted a log message
-	PublicOplogEntryLog uint8 = 22
+	PublicOplogEntryLog uint8 = 19
 	// The agent's has been restarted, forgetting all its history
-	PublicOplogEntryRestart uint8 = 23
+	PublicOplogEntryRestart uint8 = 20
 	// An unfinished durable invocation was admitted to resume
-	PublicOplogEntryResumed uint8 = 24
+	PublicOplogEntryResumed uint8 = 21
 	// Activates a plugin
-	PublicOplogEntryActivatePlugin uint8 = 25
+	PublicOplogEntryActivatePlugin uint8 = 22
 	// Deactivates a plugin
-	PublicOplogEntryDeactivatePlugin uint8 = 26
+	PublicOplogEntryDeactivatePlugin uint8 = 23
 	// Revert an agent to a previous state
-	PublicOplogEntryRevert uint8 = 27
+	PublicOplogEntryRevert uint8 = 24
 	// Cancel a pending invocation
-	PublicOplogEntryCancelPendingInvocation uint8 = 28
+	PublicOplogEntryCancelPendingInvocation uint8 = 25
 	// Begins a transaction operation
-	PublicOplogEntryBeginRemoteTransaction uint8 = 29
+	PublicOplogEntryBeginRemoteTransaction uint8 = 26
 	// Pre-Commit of the transaction, indicating that the transaction will be committed
-	PublicOplogEntryPreCommitRemoteTransaction uint8 = 30
+	PublicOplogEntryPreCommitRemoteTransaction uint8 = 27
 	// Pre-Rollback of the transaction, indicating that the transaction will be rolled back
-	PublicOplogEntryPreRollbackRemoteTransaction uint8 = 31
+	PublicOplogEntryPreRollbackRemoteTransaction uint8 = 28
 	// Committed transaction operation, indicating that the transaction was committed
-	PublicOplogEntryCommittedRemoteTransaction uint8 = 32
+	PublicOplogEntryCommittedRemoteTransaction uint8 = 29
 	// Rolled back transaction operation, indicating that the transaction was rolled back
-	PublicOplogEntryRolledBackRemoteTransaction uint8 = 33
+	PublicOplogEntryRolledBackRemoteTransaction uint8 = 30
 	// A snapshot of the worker's state
-	PublicOplogEntrySnapshot uint8 = 34
+	PublicOplogEntrySnapshot uint8 = 31
 	// Checkpoint for oplog processor plugin delivery tracking
-	PublicOplogEntryOplogProcessorCheckpoint uint8 = 35
+	PublicOplogEntryOplogProcessorCheckpoint uint8 = 32
 	// Sets or overwrites a named retry policy
-	PublicOplogEntrySetRetryPolicy uint8 = 36
+	PublicOplogEntrySetRetryPolicy uint8 = 33
 	// Removes a named retry policy by name
-	PublicOplogEntryRemoveRetryPolicy uint8 = 37
+	PublicOplogEntryRemoveRetryPolicy uint8 = 34
 	// Durable queue entry for pending permission-card work
-	PublicOplogEntryCardEventQueued uint8 = 38
+	PublicOplogEntryCardEventQueued uint8 = 35
 	// Records successful installation of a permission card into the agent wallet
-	PublicOplogEntryCardInstalled uint8 = 39
+	PublicOplogEntryCardInstalled uint8 = 36
 	// Records failed installation of a permission card into the agent wallet
-	PublicOplogEntryCardInstallFailed uint8 = 40
+	PublicOplogEntryCardInstallFailed uint8 = 37
 	// Records that a permission card used by the agent has been revoked
-	PublicOplogEntryCardRevoked uint8 = 41
+	PublicOplogEntryCardRevoked uint8 = 38
 	// Records that a permission card used by the agent has expired
-	PublicOplogEntryCardExpired uint8 = 42
+	PublicOplogEntryCardExpired uint8 = 39
 	// A durably recorded frame of a host-owned stream (e.g. an outgoing HTTP request body),
 	// attached to the durable host call identified by its start entry's index
-	PublicOplogEntryHostStreamFrame       uint8 = 43
-	PublicOplogEntryToolAttachmentRead    uint8 = 44
-	PublicOplogEntryToolAttachmentControl uint8 = 45
+	PublicOplogEntryHostStreamFrame       uint8 = 40
+	PublicOplogEntryToolAttachmentRead    uint8 = 41
+	PublicOplogEntryToolAttachmentControl uint8 = 42
 	// Registers a durable stream before exposing its handle
-	PublicOplogEntryStreamRegistered uint8 = 46
+	PublicOplogEntryStreamRegistered uint8 = 43
 	// Records committed durable stream values or a packed-u8 batch
-	PublicOplogEntryStreamItems uint8 = 47
+	PublicOplogEntryStreamItems uint8 = 44
 	// Records a durable stream end terminal
-	PublicOplogEntryStreamEnd uint8 = 48
+	PublicOplogEntryStreamEnd uint8 = 45
 	// Records a durable stream cancellation terminal
-	PublicOplogEntryStreamCancel uint8 = 49
+	PublicOplogEntryStreamCancel uint8 = 46
 	// Records durable Stream Session state and consumer-journal facts
-	PublicOplogEntryStreamSession uint8 = 50
+	PublicOplogEntryStreamSession uint8 = 47
 	// The successful completion of the durable host call started by the matching `start`
 	// was persisted, but its response was never delivered to the agent (the agent dropped
 	// the completion future after the `end` was recorded)
-	PublicOplogEntryCompletionDiscarded uint8 = 51
+	PublicOplogEntryCompletionDiscarded uint8 = 48
 	// The successful completion of the durable host call started by the matching `start`
 	// was delivered to the agent at this point in the recorded execution
-	PublicOplogEntryCompletionDelivered uint8 = 52
+	PublicOplogEntryCompletionDelivered uint8 = 49
 	// The store holds the named filesystem snapshot; the `snapshot` entry with the same name is usable
-	PublicOplogEntrySnapshotConfirmed uint8 = 53
+	PublicOplogEntrySnapshotConfirmed uint8 = 50
 )
 
 type PublicOplogEntry struct {
@@ -2406,12 +2328,6 @@ func (self PublicOplogEntry) RecoverySucceeded() Timestamp {
 	}
 	return self.value.(Timestamp)
 }
-func (self PublicOplogEntry) NoOp() Timestamp {
-	if self.tag != PublicOplogEntryNoOp {
-		panic("tag mismatch")
-	}
-	return self.value.(Timestamp)
-}
 func (self PublicOplogEntry) Jump() JumpParameters {
 	if self.tag != PublicOplogEntryJump {
 		panic("tag mismatch")
@@ -2429,18 +2345,6 @@ func (self PublicOplogEntry) Exited() Timestamp {
 		panic("tag mismatch")
 	}
 	return self.value.(Timestamp)
-}
-func (self PublicOplogEntry) BeginAtomicRegion() Timestamp {
-	if self.tag != PublicOplogEntryBeginAtomicRegion {
-		panic("tag mismatch")
-	}
-	return self.value.(Timestamp)
-}
-func (self PublicOplogEntry) EndAtomicRegion() EndAtomicRegionParameters {
-	if self.tag != PublicOplogEntryEndAtomicRegion {
-		panic("tag mismatch")
-	}
-	return self.value.(EndAtomicRegionParameters)
 }
 func (self PublicOplogEntry) PendingAgentInvocation() PendingAgentInvocationParameters {
 	if self.tag != PublicOplogEntryPendingAgentInvocation {
@@ -2704,9 +2608,6 @@ func MakePublicOplogEntryError(value ErrorParameters) PublicOplogEntry {
 func MakePublicOplogEntryRecoverySucceeded(value Timestamp) PublicOplogEntry {
 	return PublicOplogEntry{PublicOplogEntryRecoverySucceeded, value}
 }
-func MakePublicOplogEntryNoOp(value Timestamp) PublicOplogEntry {
-	return PublicOplogEntry{PublicOplogEntryNoOp, value}
-}
 func MakePublicOplogEntryJump(value JumpParameters) PublicOplogEntry {
 	return PublicOplogEntry{PublicOplogEntryJump, value}
 }
@@ -2715,12 +2616,6 @@ func MakePublicOplogEntryInterrupted(value Timestamp) PublicOplogEntry {
 }
 func MakePublicOplogEntryExited(value Timestamp) PublicOplogEntry {
 	return PublicOplogEntry{PublicOplogEntryExited, value}
-}
-func MakePublicOplogEntryBeginAtomicRegion(value Timestamp) PublicOplogEntry {
-	return PublicOplogEntry{PublicOplogEntryBeginAtomicRegion, value}
-}
-func MakePublicOplogEntryEndAtomicRegion(value EndAtomicRegionParameters) PublicOplogEntry {
-	return PublicOplogEntry{PublicOplogEntryEndAtomicRegion, value}
 }
 func MakePublicOplogEntryPendingAgentInvocation(value PendingAgentInvocationParameters) PublicOplogEntry {
 	return PublicOplogEntry{PublicOplogEntryPendingAgentInvocation, value}
@@ -2966,9 +2861,9 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 	pinner.Pin(utf8)
 	slice738 := entries
 	length740 := uint32(len(slice738))
-	result739 := witRuntime.Allocate(pinner, uintptr(length740*(184+16*4)), 8)
+	result739 := witRuntime.Allocate(pinner, uintptr(length740*(176+18*4)), 8)
 	for index, element := range slice738 {
-		base := unsafe.Add(result739, index*(184+16*4))
+		base := unsafe.Add(result739, index*(176+18*4))
 		*(*int64)(unsafe.Add(unsafe.Pointer(base), 0)) = int64((element).F0)
 
 		switch (element).F1.Tag() {
@@ -3573,59 +3468,25 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 				*(*int8)(unsafe.Add(unsafe.Pointer(base), (120 + 4*4))) = int8(int32(3))
 
-			case WrappedFunctionTypeWriteRemoteBatched:
-				payload := (payload).DurableFunctionType.WriteRemoteBatched()
-				*(*int8)(unsafe.Add(unsafe.Pointer(base), (120 + 4*4))) = int8(int32(4))
-
-				switch payload.Tag() {
-				case witTypes.OptionNone:
-					*(*int8)(unsafe.Add(unsafe.Pointer(base), (128 + 4*4))) = int8(int32(0))
-
-				case witTypes.OptionSome:
-					payload := payload.Some()
-					*(*int8)(unsafe.Add(unsafe.Pointer(base), (128 + 4*4))) = int8(int32(1))
-					*(*int64)(unsafe.Add(unsafe.Pointer(base), (136 + 4*4))) = int64(payload)
-
-				default:
-					panic("unreachable")
-				}
-
-			case WrappedFunctionTypeWriteRemoteTransaction:
-				payload := (payload).DurableFunctionType.WriteRemoteTransaction()
-				*(*int8)(unsafe.Add(unsafe.Pointer(base), (120 + 4*4))) = int8(int32(5))
-
-				switch payload.Tag() {
-				case witTypes.OptionNone:
-					*(*int8)(unsafe.Add(unsafe.Pointer(base), (128 + 4*4))) = int8(int32(0))
-
-				case witTypes.OptionSome:
-					payload := payload.Some()
-					*(*int8)(unsafe.Add(unsafe.Pointer(base), (128 + 4*4))) = int8(int32(1))
-					*(*int64)(unsafe.Add(unsafe.Pointer(base), (136 + 4*4))) = int64(payload)
-
-				default:
-					panic("unreachable")
-				}
-
 			default:
 				panic("unreachable")
 			}
 
 			switch (payload).SpanStarted.Tag() {
 			case witTypes.OptionNone:
-				*(*int8)(unsafe.Add(unsafe.Pointer(base), (144 + 4*4))) = int8(int32(0))
+				*(*int8)(unsafe.Add(unsafe.Pointer(base), (128 + 4*4))) = int8(int32(0))
 
 			case witTypes.OptionSome:
 				payload := (payload).SpanStarted.Some()
-				*(*int8)(unsafe.Add(unsafe.Pointer(base), (144 + 4*4))) = int8(int32(1))
+				*(*int8)(unsafe.Add(unsafe.Pointer(base), (128 + 4*4))) = int8(int32(1))
 				utf848 := unsafe.Pointer(unsafe.StringData((payload).SpanId))
 				pinner.Pin(utf848)
-				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (152 + 5*4))) = uint32(uint32(len((payload).SpanId)))
-				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (152 + 4*4))) = uint32(uintptr(uintptr(utf848)))
+				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (136 + 5*4))) = uint32(uint32(len((payload).SpanId)))
+				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (136 + 4*4))) = uint32(uintptr(uintptr(utf848)))
 				utf849 := unsafe.Pointer(unsafe.StringData((payload).TraceId))
 				pinner.Pin(utf849)
-				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (152 + 7*4))) = uint32(uint32(len((payload).TraceId)))
-				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (152 + 6*4))) = uint32(uintptr(uintptr(utf849)))
+				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (136 + 7*4))) = uint32(uint32(len((payload).TraceId)))
+				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (136 + 6*4))) = uint32(uintptr(uintptr(utf849)))
 				slice51 := (payload).TraceStates
 				length53 := uint32(len(slice51))
 				result52 := witRuntime.Allocate(pinner, uintptr(length53*(2*4)), 4)
@@ -3638,20 +3499,20 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 				}
 
-				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (152 + 9*4))) = uint32(length53)
-				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (152 + 8*4))) = uint32(uintptr(uintptr(result52)))
+				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (136 + 9*4))) = uint32(length53)
+				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (136 + 8*4))) = uint32(uintptr(uintptr(result52)))
 
 				switch (payload).ParentSpanId.Tag() {
 				case witTypes.OptionNone:
-					*(*int8)(unsafe.Add(unsafe.Pointer(base), (152 + 10*4))) = int8(int32(0))
+					*(*int8)(unsafe.Add(unsafe.Pointer(base), (136 + 10*4))) = int8(int32(0))
 
 				case witTypes.OptionSome:
 					payload := (payload).ParentSpanId.Some()
-					*(*int8)(unsafe.Add(unsafe.Pointer(base), (152 + 10*4))) = int8(int32(1))
+					*(*int8)(unsafe.Add(unsafe.Pointer(base), (136 + 10*4))) = int8(int32(1))
 					utf854 := unsafe.Pointer(unsafe.StringData(payload))
 					pinner.Pin(utf854)
-					*(*uint32)(unsafe.Add(unsafe.Pointer(base), (152 + 12*4))) = uint32(uint32(len(payload)))
-					*(*uint32)(unsafe.Add(unsafe.Pointer(base), (152 + 11*4))) = uint32(uintptr(uintptr(utf854)))
+					*(*uint32)(unsafe.Add(unsafe.Pointer(base), (136 + 12*4))) = uint32(uint32(len(payload)))
+					*(*uint32)(unsafe.Add(unsafe.Pointer(base), (136 + 11*4))) = uint32(uintptr(uintptr(utf854)))
 
 				default:
 					panic("unreachable")
@@ -3686,10 +3547,10 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 				}
 
-				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (152 + 14*4))) = uint32(length63)
-				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (152 + 13*4))) = uint32(uintptr(uintptr(result62)))
-				*(*int64)(unsafe.Add(unsafe.Pointer(base), (160 + 14*4))) = ((payload).StartedAt).Seconds
-				*(*int32)(unsafe.Add(unsafe.Pointer(base), (168 + 14*4))) = int32(((payload).StartedAt).Nanoseconds)
+				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (136 + 14*4))) = uint32(length63)
+				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (136 + 13*4))) = uint32(uintptr(uintptr(result62)))
+				*(*int64)(unsafe.Add(unsafe.Pointer(base), (144 + 14*4))) = ((payload).StartedAt).Seconds
+				*(*int32)(unsafe.Add(unsafe.Pointer(base), (152 + 14*4))) = int32(((payload).StartedAt).Nanoseconds)
 				slice66 := (payload).Attributes
 				length68 := uint32(len(slice66))
 				result67 := witRuntime.Allocate(pinner, uintptr(length68*(5*4)), 4)
@@ -3715,9 +3576,25 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 				}
 
-				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (176 + 15*4))) = uint32(length68)
-				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (176 + 14*4))) = uint32(uintptr(uintptr(result67)))
-				*(*int8)(unsafe.Add(unsafe.Pointer(base), (176 + 16*4))) = int8(int32((payload).Kind))
+				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (160 + 15*4))) = uint32(length68)
+				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (160 + 14*4))) = uint32(uintptr(uintptr(result67)))
+				*(*int8)(unsafe.Add(unsafe.Pointer(base), (160 + 16*4))) = int8(int32((payload).Kind))
+
+			default:
+				panic("unreachable")
+			}
+
+			switch (payload).Denial.Tag() {
+			case witTypes.OptionNone:
+				*(*int8)(unsafe.Add(unsafe.Pointer(base), (168 + 16*4))) = int8(int32(0))
+
+			case witTypes.OptionSome:
+				payload := (payload).Denial.Some()
+				*(*int8)(unsafe.Add(unsafe.Pointer(base), (168 + 16*4))) = int8(int32(1))
+				utf869 := unsafe.Pointer(unsafe.StringData(payload))
+				pinner.Pin(utf869)
+				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (168 + 18*4))) = uint32(uint32(len(payload)))
+				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (168 + 17*4))) = uint32(uintptr(uintptr(utf869)))
 
 			default:
 				panic("unreachable")
@@ -3742,20 +3619,20 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 				case OplogPayloadInline:
 					payload := payload.Inline()
 					*(*int8)(unsafe.Add(unsafe.Pointer(base), 48)) = int8(int32(0))
-					data69 := unsafe.Pointer(unsafe.SliceData(payload))
-					pinner.Pin(data69)
+					data70 := unsafe.Pointer(unsafe.SliceData(payload))
+					pinner.Pin(data70)
 					*(*uint32)(unsafe.Add(unsafe.Pointer(base), (56 + 1*4))) = uint32(uint32(len(payload)))
-					*(*uint32)(unsafe.Add(unsafe.Pointer(base), 56)) = uint32(uintptr(uintptr(data69)))
+					*(*uint32)(unsafe.Add(unsafe.Pointer(base), 56)) = uint32(uintptr(uintptr(data70)))
 
 				case OplogPayloadExternal:
 					payload := payload.External()
 					*(*int8)(unsafe.Add(unsafe.Pointer(base), 48)) = int8(int32(1))
 					*(*int64)(unsafe.Add(unsafe.Pointer(base), 56)) = int64(((payload).PayloadId).HighBits)
 					*(*int64)(unsafe.Add(unsafe.Pointer(base), 64)) = int64(((payload).PayloadId).LowBits)
-					data70 := unsafe.Pointer(unsafe.SliceData((payload).Md5Hash))
-					pinner.Pin(data70)
+					data71 := unsafe.Pointer(unsafe.SliceData((payload).Md5Hash))
+					pinner.Pin(data71)
 					*(*uint32)(unsafe.Add(unsafe.Pointer(base), (72 + 1*4))) = uint32(uint32(len((payload).Md5Hash)))
-					*(*uint32)(unsafe.Add(unsafe.Pointer(base), 72)) = uint32(uintptr(uintptr(data70)))
+					*(*uint32)(unsafe.Add(unsafe.Pointer(base), 72)) = uint32(uintptr(uintptr(data71)))
 
 				default:
 					panic("unreachable")
@@ -3764,13 +3641,13 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 			default:
 				panic("unreachable")
 			}
-			var result71 int32
+			var result72 int32
 			if (payload).ForcedCommit {
-				result71 = 1
+				result72 = 1
 			} else {
-				result71 = 0
+				result72 = 0
 			}
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), (72 + 2*4))) = int8(result71)
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), (72 + 2*4))) = int8(result72)
 
 			switch (payload).SpanFinished.Tag() {
 			case witTypes.OptionNone:
@@ -3779,10 +3656,10 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 			case witTypes.OptionSome:
 				payload := (payload).SpanFinished.Some()
 				*(*int8)(unsafe.Add(unsafe.Pointer(base), (80 + 2*4))) = int8(int32(1))
-				utf872 := unsafe.Pointer(unsafe.StringData((payload).SpanId))
-				pinner.Pin(utf872)
+				utf873 := unsafe.Pointer(unsafe.StringData((payload).SpanId))
+				pinner.Pin(utf873)
 				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (88 + 3*4))) = uint32(uint32(len((payload).SpanId)))
-				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (88 + 2*4))) = uint32(uintptr(uintptr(utf872)))
+				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (88 + 2*4))) = uint32(uintptr(uintptr(utf873)))
 				*(*int64)(unsafe.Add(unsafe.Pointer(base), (88 + 4*4))) = ((payload).FinishedAt).Seconds
 				*(*int32)(unsafe.Add(unsafe.Pointer(base), (96 + 4*4))) = int32(((payload).FinishedAt).Nanoseconds)
 				*(*int8)(unsafe.Add(unsafe.Pointer(base), (104 + 4*4))) = int8(int32((payload).Outcome))
@@ -3798,28 +3675,28 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 			case witTypes.OptionSome:
 				payload := (payload).SpanAttributes.Some()
 				*(*int8)(unsafe.Add(unsafe.Pointer(base), (112 + 4*4))) = int8(int32(1))
-				utf873 := unsafe.Pointer(unsafe.StringData((payload).SpanId))
-				pinner.Pin(utf873)
+				utf874 := unsafe.Pointer(unsafe.StringData((payload).SpanId))
+				pinner.Pin(utf874)
 				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (112 + 6*4))) = uint32(uint32(len((payload).SpanId)))
-				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (112 + 5*4))) = uint32(uintptr(uintptr(utf873)))
-				slice76 := (payload).Attributes
-				length78 := uint32(len(slice76))
-				result77 := witRuntime.Allocate(pinner, uintptr(length78*(5*4)), 4)
-				for index, element := range slice76 {
-					base := unsafe.Add(result77, index*(5*4))
-					utf874 := unsafe.Pointer(unsafe.StringData((element).Key))
-					pinner.Pin(utf874)
+				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (112 + 5*4))) = uint32(uintptr(uintptr(utf874)))
+				slice77 := (payload).Attributes
+				length79 := uint32(len(slice77))
+				result78 := witRuntime.Allocate(pinner, uintptr(length79*(5*4)), 4)
+				for index, element := range slice77 {
+					base := unsafe.Add(result78, index*(5*4))
+					utf875 := unsafe.Pointer(unsafe.StringData((element).Key))
+					pinner.Pin(utf875)
 					*(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)) = uint32(uint32(len((element).Key)))
-					*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0)) = uint32(uintptr(uintptr(utf874)))
+					*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0)) = uint32(uintptr(uintptr(utf875)))
 
 					switch (element).Value.Tag() {
 					case golem_api_context.AttributeValueString:
 						payload := (element).Value.String()
 						*(*int8)(unsafe.Add(unsafe.Pointer(base), (2 * 4))) = int8(int32(0))
-						utf875 := unsafe.Pointer(unsafe.StringData(payload))
-						pinner.Pin(utf875)
+						utf876 := unsafe.Pointer(unsafe.StringData(payload))
+						pinner.Pin(utf876)
 						*(*uint32)(unsafe.Add(unsafe.Pointer(base), (4 * 4))) = uint32(uint32(len(payload)))
-						*(*uint32)(unsafe.Add(unsafe.Pointer(base), (3 * 4))) = uint32(uintptr(uintptr(utf875)))
+						*(*uint32)(unsafe.Add(unsafe.Pointer(base), (3 * 4))) = uint32(uintptr(uintptr(utf876)))
 
 					default:
 						panic("unreachable")
@@ -3827,8 +3704,8 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 				}
 
-				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (112 + 8*4))) = uint32(length78)
-				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (112 + 7*4))) = uint32(uintptr(uintptr(result77)))
+				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (112 + 8*4))) = uint32(length79)
+				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (112 + 7*4))) = uint32(uintptr(uintptr(result78)))
 
 			default:
 				panic("unreachable")
@@ -3853,20 +3730,20 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 				case OplogPayloadInline:
 					payload := payload.Inline()
 					*(*int8)(unsafe.Add(unsafe.Pointer(base), 48)) = int8(int32(0))
-					data79 := unsafe.Pointer(unsafe.SliceData(payload))
-					pinner.Pin(data79)
+					data80 := unsafe.Pointer(unsafe.SliceData(payload))
+					pinner.Pin(data80)
 					*(*uint32)(unsafe.Add(unsafe.Pointer(base), (56 + 1*4))) = uint32(uint32(len(payload)))
-					*(*uint32)(unsafe.Add(unsafe.Pointer(base), 56)) = uint32(uintptr(uintptr(data79)))
+					*(*uint32)(unsafe.Add(unsafe.Pointer(base), 56)) = uint32(uintptr(uintptr(data80)))
 
 				case OplogPayloadExternal:
 					payload := payload.External()
 					*(*int8)(unsafe.Add(unsafe.Pointer(base), 48)) = int8(int32(1))
 					*(*int64)(unsafe.Add(unsafe.Pointer(base), 56)) = int64(((payload).PayloadId).HighBits)
 					*(*int64)(unsafe.Add(unsafe.Pointer(base), 64)) = int64(((payload).PayloadId).LowBits)
-					data80 := unsafe.Pointer(unsafe.SliceData((payload).Md5Hash))
-					pinner.Pin(data80)
+					data81 := unsafe.Pointer(unsafe.SliceData((payload).Md5Hash))
+					pinner.Pin(data81)
 					*(*uint32)(unsafe.Add(unsafe.Pointer(base), (72 + 1*4))) = uint32(uint32(len((payload).Md5Hash)))
-					*(*uint32)(unsafe.Add(unsafe.Pointer(base), 72)) = uint32(uintptr(uintptr(data80)))
+					*(*uint32)(unsafe.Add(unsafe.Pointer(base), 72)) = uint32(uintptr(uintptr(data81)))
 
 				default:
 					panic("unreachable")
@@ -3883,10 +3760,10 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 			case witTypes.OptionSome:
 				payload := (payload).SpanFinished.Some()
 				*(*int8)(unsafe.Add(unsafe.Pointer(base), (72 + 2*4))) = int8(int32(1))
-				utf881 := unsafe.Pointer(unsafe.StringData((payload).SpanId))
-				pinner.Pin(utf881)
+				utf882 := unsafe.Pointer(unsafe.StringData((payload).SpanId))
+				pinner.Pin(utf882)
 				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (80 + 3*4))) = uint32(uint32(len((payload).SpanId)))
-				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (80 + 2*4))) = uint32(uintptr(uintptr(utf881)))
+				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (80 + 2*4))) = uint32(uintptr(uintptr(utf882)))
 				*(*int64)(unsafe.Add(unsafe.Pointer(base), (80 + 4*4))) = ((payload).FinishedAt).Seconds
 				*(*int32)(unsafe.Add(unsafe.Pointer(base), (88 + 4*4))) = int32(((payload).FinishedAt).Nanoseconds)
 				*(*int8)(unsafe.Add(unsafe.Pointer(base), (96 + 4*4))) = int8(int32((payload).Outcome))
@@ -3900,65 +3777,65 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(4))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
-			utf882 := unsafe.Pointer(unsafe.StringData((payload).IdempotencyKey))
-			pinner.Pin(utf882)
+			utf883 := unsafe.Pointer(unsafe.StringData((payload).IdempotencyKey))
+			pinner.Pin(utf883)
 			*(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 1*4))) = uint32(uint32(len((payload).IdempotencyKey)))
-			*(*uint32)(unsafe.Add(unsafe.Pointer(base), 32)) = uint32(uintptr(uintptr(utf882)))
+			*(*uint32)(unsafe.Add(unsafe.Pointer(base), 32)) = uint32(uintptr(uintptr(utf883)))
 
 			switch (payload).Payload.Tag() {
 			case OplogPayloadInline:
 				payload := (payload).Payload.Inline()
 				*(*int8)(unsafe.Add(unsafe.Pointer(base), (32 + 2*4))) = int8(int32(0))
-				data83 := unsafe.Pointer(unsafe.SliceData(payload))
-				pinner.Pin(data83)
+				data84 := unsafe.Pointer(unsafe.SliceData(payload))
+				pinner.Pin(data84)
 				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 3*4))) = uint32(uint32(len(payload)))
-				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 2*4))) = uint32(uintptr(uintptr(data83)))
+				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 2*4))) = uint32(uintptr(uintptr(data84)))
 
 			case OplogPayloadExternal:
 				payload := (payload).Payload.External()
 				*(*int8)(unsafe.Add(unsafe.Pointer(base), (32 + 2*4))) = int8(int32(1))
 				*(*int64)(unsafe.Add(unsafe.Pointer(base), (40 + 2*4))) = int64(((payload).PayloadId).HighBits)
 				*(*int64)(unsafe.Add(unsafe.Pointer(base), (48 + 2*4))) = int64(((payload).PayloadId).LowBits)
-				data84 := unsafe.Pointer(unsafe.SliceData((payload).Md5Hash))
-				pinner.Pin(data84)
+				data85 := unsafe.Pointer(unsafe.SliceData((payload).Md5Hash))
+				pinner.Pin(data85)
 				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (56 + 3*4))) = uint32(uint32(len((payload).Md5Hash)))
-				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (56 + 2*4))) = uint32(uintptr(uintptr(data84)))
+				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (56 + 2*4))) = uint32(uintptr(uintptr(data85)))
 
 			default:
 				panic("unreachable")
 			}
-			utf885 := unsafe.Pointer(unsafe.StringData((payload).TraceId))
-			pinner.Pin(utf885)
+			utf886 := unsafe.Pointer(unsafe.StringData((payload).TraceId))
+			pinner.Pin(utf886)
 			*(*uint32)(unsafe.Add(unsafe.Pointer(base), (56 + 5*4))) = uint32(uint32(len((payload).TraceId)))
-			*(*uint32)(unsafe.Add(unsafe.Pointer(base), (56 + 4*4))) = uint32(uintptr(uintptr(utf885)))
-			slice87 := (payload).TraceStates
-			length89 := uint32(len(slice87))
-			result88 := witRuntime.Allocate(pinner, uintptr(length89*(2*4)), 4)
-			for index, element := range slice87 {
-				base := unsafe.Add(result88, index*(2*4))
-				utf886 := unsafe.Pointer(unsafe.StringData(element))
-				pinner.Pin(utf886)
+			*(*uint32)(unsafe.Add(unsafe.Pointer(base), (56 + 4*4))) = uint32(uintptr(uintptr(utf886)))
+			slice88 := (payload).TraceStates
+			length90 := uint32(len(slice88))
+			result89 := witRuntime.Allocate(pinner, uintptr(length90*(2*4)), 4)
+			for index, element := range slice88 {
+				base := unsafe.Add(result89, index*(2*4))
+				utf887 := unsafe.Pointer(unsafe.StringData(element))
+				pinner.Pin(utf887)
 				*(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)) = uint32(uint32(len(element)))
-				*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0)) = uint32(uintptr(uintptr(utf886)))
+				*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0)) = uint32(uintptr(uintptr(utf887)))
 
 			}
 
-			*(*uint32)(unsafe.Add(unsafe.Pointer(base), (56 + 7*4))) = uint32(length89)
-			*(*uint32)(unsafe.Add(unsafe.Pointer(base), (56 + 6*4))) = uint32(uintptr(uintptr(result88)))
-			slice99 := (payload).InvocationContext
-			length101 := uint32(len(slice99))
-			result100 := witRuntime.Allocate(pinner, uintptr(length101*(56+6*4)), 8)
-			for index, element := range slice99 {
-				base := unsafe.Add(result100, index*(56+6*4))
+			*(*uint32)(unsafe.Add(unsafe.Pointer(base), (56 + 7*4))) = uint32(length90)
+			*(*uint32)(unsafe.Add(unsafe.Pointer(base), (56 + 6*4))) = uint32(uintptr(uintptr(result89)))
+			slice100 := (payload).InvocationContext
+			length102 := uint32(len(slice100))
+			result101 := witRuntime.Allocate(pinner, uintptr(length102*(56+6*4)), 8)
+			for index, element := range slice100 {
+				base := unsafe.Add(result101, index*(56+6*4))
 
 				switch element.Tag() {
 				case SpanDataLocalSpan:
 					payload := element.LocalSpan()
 					*(*int8)(unsafe.Add(unsafe.Pointer(base), 0)) = int8(int32(0))
-					utf890 := unsafe.Pointer(unsafe.StringData((payload).SpanId))
-					pinner.Pin(utf890)
+					utf891 := unsafe.Pointer(unsafe.StringData((payload).SpanId))
+					pinner.Pin(utf891)
 					*(*uint32)(unsafe.Add(unsafe.Pointer(base), (8 + 1*4))) = uint32(uint32(len((payload).SpanId)))
-					*(*uint32)(unsafe.Add(unsafe.Pointer(base), 8)) = uint32(uintptr(uintptr(utf890)))
+					*(*uint32)(unsafe.Add(unsafe.Pointer(base), 8)) = uint32(uintptr(uintptr(utf891)))
 					*(*int64)(unsafe.Add(unsafe.Pointer(base), (8 + 2*4))) = ((payload).Start).Seconds
 					*(*int32)(unsafe.Add(unsafe.Pointer(base), (16 + 2*4))) = int32(((payload).Start).Nanoseconds)
 
@@ -3969,10 +3846,10 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 					case witTypes.OptionSome:
 						payload := (payload).Parent.Some()
 						*(*int8)(unsafe.Add(unsafe.Pointer(base), (24 + 2*4))) = int8(int32(1))
-						utf891 := unsafe.Pointer(unsafe.StringData(payload))
-						pinner.Pin(utf891)
+						utf892 := unsafe.Pointer(unsafe.StringData(payload))
+						pinner.Pin(utf892)
 						*(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 4*4))) = uint32(uint32(len(payload)))
-						*(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 3*4))) = uint32(uintptr(uintptr(utf891)))
+						*(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 3*4))) = uint32(uintptr(uintptr(utf892)))
 
 					default:
 						panic("unreachable")
@@ -3990,24 +3867,24 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 					default:
 						panic("unreachable")
 					}
-					slice94 := (payload).Attributes
-					length96 := uint32(len(slice94))
-					result95 := witRuntime.Allocate(pinner, uintptr(length96*(5*4)), 4)
-					for index, element := range slice94 {
-						base := unsafe.Add(result95, index*(5*4))
-						utf892 := unsafe.Pointer(unsafe.StringData((element).Key))
-						pinner.Pin(utf892)
+					slice95 := (payload).Attributes
+					length97 := uint32(len(slice95))
+					result96 := witRuntime.Allocate(pinner, uintptr(length97*(5*4)), 4)
+					for index, element := range slice95 {
+						base := unsafe.Add(result96, index*(5*4))
+						utf893 := unsafe.Pointer(unsafe.StringData((element).Key))
+						pinner.Pin(utf893)
 						*(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)) = uint32(uint32(len((element).Key)))
-						*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0)) = uint32(uintptr(uintptr(utf892)))
+						*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0)) = uint32(uintptr(uintptr(utf893)))
 
 						switch (element).Value.Tag() {
 						case golem_api_context.AttributeValueString:
 							payload := (element).Value.String()
 							*(*int8)(unsafe.Add(unsafe.Pointer(base), (2 * 4))) = int8(int32(0))
-							utf893 := unsafe.Pointer(unsafe.StringData(payload))
-							pinner.Pin(utf893)
+							utf894 := unsafe.Pointer(unsafe.StringData(payload))
+							pinner.Pin(utf894)
 							*(*uint32)(unsafe.Add(unsafe.Pointer(base), (4 * 4))) = uint32(uint32(len(payload)))
-							*(*uint32)(unsafe.Add(unsafe.Pointer(base), (3 * 4))) = uint32(uintptr(uintptr(utf893)))
+							*(*uint32)(unsafe.Add(unsafe.Pointer(base), (3 * 4))) = uint32(uintptr(uintptr(utf894)))
 
 						default:
 							panic("unreachable")
@@ -4015,23 +3892,23 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 					}
 
-					*(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 5*4))) = uint32(length96)
-					*(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 4*4))) = uint32(uintptr(uintptr(result95)))
-					var result97 int32
+					*(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 5*4))) = uint32(length97)
+					*(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 4*4))) = uint32(uintptr(uintptr(result96)))
+					var result98 int32
 					if (payload).Inherited {
-						result97 = 1
+						result98 = 1
 					} else {
-						result97 = 0
+						result98 = 0
 					}
-					*(*int8)(unsafe.Add(unsafe.Pointer(base), (48 + 6*4))) = int8(result97)
+					*(*int8)(unsafe.Add(unsafe.Pointer(base), (48 + 6*4))) = int8(result98)
 
 				case SpanDataExternalSpan:
 					payload := element.ExternalSpan()
 					*(*int8)(unsafe.Add(unsafe.Pointer(base), 0)) = int8(int32(1))
-					utf898 := unsafe.Pointer(unsafe.StringData((payload).SpanId))
-					pinner.Pin(utf898)
+					utf899 := unsafe.Pointer(unsafe.StringData((payload).SpanId))
+					pinner.Pin(utf899)
 					*(*uint32)(unsafe.Add(unsafe.Pointer(base), (8 + 1*4))) = uint32(uint32(len((payload).SpanId)))
-					*(*uint32)(unsafe.Add(unsafe.Pointer(base), 8)) = uint32(uintptr(uintptr(utf898)))
+					*(*uint32)(unsafe.Add(unsafe.Pointer(base), 8)) = uint32(uintptr(uintptr(utf899)))
 
 				default:
 					panic("unreachable")
@@ -4039,25 +3916,25 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 			}
 
-			*(*uint32)(unsafe.Add(unsafe.Pointer(base), (56 + 9*4))) = uint32(length101)
-			*(*uint32)(unsafe.Add(unsafe.Pointer(base), (56 + 8*4))) = uint32(uintptr(uintptr(result100)))
-			data102 := unsafe.Pointer(unsafe.SliceData((((payload).WalletPin).WalletToken).WalletIdHash))
-			pinner.Pin(data102)
+			*(*uint32)(unsafe.Add(unsafe.Pointer(base), (56 + 9*4))) = uint32(length102)
+			*(*uint32)(unsafe.Add(unsafe.Pointer(base), (56 + 8*4))) = uint32(uintptr(uintptr(result101)))
+			data103 := unsafe.Pointer(unsafe.SliceData((((payload).WalletPin).WalletToken).WalletIdHash))
+			pinner.Pin(data103)
 			*(*uint32)(unsafe.Add(unsafe.Pointer(base), (56 + 11*4))) = uint32(uint32(len((((payload).WalletPin).WalletToken).WalletIdHash)))
-			*(*uint32)(unsafe.Add(unsafe.Pointer(base), (56 + 10*4))) = uint32(uintptr(uintptr(data102)))
+			*(*uint32)(unsafe.Add(unsafe.Pointer(base), (56 + 10*4))) = uint32(uintptr(uintptr(data103)))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), (56 + 12*4))) = int64((((payload).WalletPin).WalletToken).Generation)
-			slice103 := ((payload).WalletPin).PinnedCardIds
-			length105 := uint32(len(slice103))
-			result104 := witRuntime.Allocate(pinner, uintptr(length105*16), 8)
-			for index, element := range slice103 {
-				base := unsafe.Add(result104, index*16)
+			slice104 := ((payload).WalletPin).PinnedCardIds
+			length106 := uint32(len(slice104))
+			result105 := witRuntime.Allocate(pinner, uintptr(length106*16), 8)
+			for index, element := range slice104 {
+				base := unsafe.Add(result105, index*16)
 				*(*int64)(unsafe.Add(unsafe.Pointer(base), 0)) = int64(((element).Uuid).HighBits)
 				*(*int64)(unsafe.Add(unsafe.Pointer(base), 8)) = int64(((element).Uuid).LowBits)
 
 			}
 
-			*(*uint32)(unsafe.Add(unsafe.Pointer(base), (64 + 13*4))) = uint32(length105)
-			*(*uint32)(unsafe.Add(unsafe.Pointer(base), (64 + 12*4))) = uint32(uintptr(uintptr(result104)))
+			*(*uint32)(unsafe.Add(unsafe.Pointer(base), (64 + 13*4))) = uint32(length106)
+			*(*uint32)(unsafe.Add(unsafe.Pointer(base), (64 + 12*4))) = uint32(uintptr(uintptr(result105)))
 
 			switch ((payload).WalletPin).ScopeCardId.Tag() {
 			case witTypes.OptionNone:
@@ -4083,20 +3960,20 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 			case OplogPayloadInline:
 				payload := (payload).Result.Inline()
 				*(*int8)(unsafe.Add(unsafe.Pointer(base), 32)) = int8(int32(0))
-				data106 := unsafe.Pointer(unsafe.SliceData(payload))
-				pinner.Pin(data106)
+				data107 := unsafe.Pointer(unsafe.SliceData(payload))
+				pinner.Pin(data107)
 				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 1*4))) = uint32(uint32(len(payload)))
-				*(*uint32)(unsafe.Add(unsafe.Pointer(base), 40)) = uint32(uintptr(uintptr(data106)))
+				*(*uint32)(unsafe.Add(unsafe.Pointer(base), 40)) = uint32(uintptr(uintptr(data107)))
 
 			case OplogPayloadExternal:
 				payload := (payload).Result.External()
 				*(*int8)(unsafe.Add(unsafe.Pointer(base), 32)) = int8(int32(1))
 				*(*int64)(unsafe.Add(unsafe.Pointer(base), 40)) = int64(((payload).PayloadId).HighBits)
 				*(*int64)(unsafe.Add(unsafe.Pointer(base), 48)) = int64(((payload).PayloadId).LowBits)
-				data107 := unsafe.Pointer(unsafe.SliceData((payload).Md5Hash))
-				pinner.Pin(data107)
+				data108 := unsafe.Pointer(unsafe.SliceData((payload).Md5Hash))
+				pinner.Pin(data108)
 				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (56 + 1*4))) = uint32(uint32(len((payload).Md5Hash)))
-				*(*uint32)(unsafe.Add(unsafe.Pointer(base), 56)) = uint32(uintptr(uintptr(data107)))
+				*(*uint32)(unsafe.Add(unsafe.Pointer(base), 56)) = uint32(uintptr(uintptr(data108)))
 
 			default:
 				panic("unreachable")
@@ -4109,10 +3986,10 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 			case witTypes.OptionSome:
 				payload := (payload).MethodName.Some()
 				*(*int8)(unsafe.Add(unsafe.Pointer(base), (56 + 2*4))) = int8(int32(1))
-				utf8108 := unsafe.Pointer(unsafe.StringData(payload))
-				pinner.Pin(utf8108)
+				utf8109 := unsafe.Pointer(unsafe.StringData(payload))
+				pinner.Pin(utf8109)
 				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (56 + 4*4))) = uint32(uint32(len(payload)))
-				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (56 + 3*4))) = uint32(uintptr(uintptr(utf8108)))
+				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (56 + 3*4))) = uint32(uintptr(uintptr(utf8109)))
 
 			default:
 				panic("unreachable")
@@ -4137,18 +4014,18 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 			case WorkerErrorUnknown:
 				payload := (payload).Error.Unknown()
 				*(*int8)(unsafe.Add(unsafe.Pointer(base), 40)) = int8(int32(0))
-				utf8109 := unsafe.Pointer(unsafe.StringData(payload))
-				pinner.Pin(utf8109)
-				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 1*4))) = uint32(uint32(len(payload)))
-				*(*uint32)(unsafe.Add(unsafe.Pointer(base), 48)) = uint32(uintptr(uintptr(utf8109)))
-
-			case WorkerErrorInvalidRequest:
-				payload := (payload).Error.InvalidRequest()
-				*(*int8)(unsafe.Add(unsafe.Pointer(base), 40)) = int8(int32(1))
 				utf8110 := unsafe.Pointer(unsafe.StringData(payload))
 				pinner.Pin(utf8110)
 				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 1*4))) = uint32(uint32(len(payload)))
 				*(*uint32)(unsafe.Add(unsafe.Pointer(base), 48)) = uint32(uintptr(uintptr(utf8110)))
+
+			case WorkerErrorInvalidRequest:
+				payload := (payload).Error.InvalidRequest()
+				*(*int8)(unsafe.Add(unsafe.Pointer(base), 40)) = int8(int32(1))
+				utf8111 := unsafe.Pointer(unsafe.StringData(payload))
+				pinner.Pin(utf8111)
+				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 1*4))) = uint32(uint32(len(payload)))
+				*(*uint32)(unsafe.Add(unsafe.Pointer(base), 48)) = uint32(uintptr(uintptr(utf8111)))
 
 			case WorkerErrorStackOverflow:
 
@@ -4165,34 +4042,34 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 			case WorkerErrorInternalError:
 				payload := (payload).Error.InternalError()
 				*(*int8)(unsafe.Add(unsafe.Pointer(base), 40)) = int8(int32(5))
-				utf8111 := unsafe.Pointer(unsafe.StringData(payload))
-				pinner.Pin(utf8111)
-				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 1*4))) = uint32(uint32(len(payload)))
-				*(*uint32)(unsafe.Add(unsafe.Pointer(base), 48)) = uint32(uintptr(uintptr(utf8111)))
-
-			case WorkerErrorDeterministicTrap:
-				payload := (payload).Error.DeterministicTrap()
-				*(*int8)(unsafe.Add(unsafe.Pointer(base), 40)) = int8(int32(6))
 				utf8112 := unsafe.Pointer(unsafe.StringData(payload))
 				pinner.Pin(utf8112)
 				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 1*4))) = uint32(uint32(len(payload)))
 				*(*uint32)(unsafe.Add(unsafe.Pointer(base), 48)) = uint32(uintptr(uintptr(utf8112)))
 
-			case WorkerErrorTransientError:
-				payload := (payload).Error.TransientError()
-				*(*int8)(unsafe.Add(unsafe.Pointer(base), 40)) = int8(int32(7))
+			case WorkerErrorDeterministicTrap:
+				payload := (payload).Error.DeterministicTrap()
+				*(*int8)(unsafe.Add(unsafe.Pointer(base), 40)) = int8(int32(6))
 				utf8113 := unsafe.Pointer(unsafe.StringData(payload))
 				pinner.Pin(utf8113)
 				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 1*4))) = uint32(uint32(len(payload)))
 				*(*uint32)(unsafe.Add(unsafe.Pointer(base), 48)) = uint32(uintptr(uintptr(utf8113)))
 
-			case WorkerErrorPermanentError:
-				payload := (payload).Error.PermanentError()
-				*(*int8)(unsafe.Add(unsafe.Pointer(base), 40)) = int8(int32(8))
+			case WorkerErrorTransientError:
+				payload := (payload).Error.TransientError()
+				*(*int8)(unsafe.Add(unsafe.Pointer(base), 40)) = int8(int32(7))
 				utf8114 := unsafe.Pointer(unsafe.StringData(payload))
 				pinner.Pin(utf8114)
 				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 1*4))) = uint32(uint32(len(payload)))
 				*(*uint32)(unsafe.Add(unsafe.Pointer(base), 48)) = uint32(uintptr(uintptr(utf8114)))
+
+			case WorkerErrorPermanentError:
+				payload := (payload).Error.PermanentError()
+				*(*int8)(unsafe.Add(unsafe.Pointer(base), 40)) = int8(int32(8))
+				utf8115 := unsafe.Pointer(unsafe.StringData(payload))
+				pinner.Pin(utf8115)
+				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 1*4))) = uint32(uint32(len(payload)))
+				*(*uint32)(unsafe.Add(unsafe.Pointer(base), 48)) = uint32(uintptr(uintptr(utf8115)))
 
 			case WorkerErrorExceededTableLimit:
 
@@ -4211,10 +4088,10 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 				*(*int8)(unsafe.Add(unsafe.Pointer(base), 40)) = int8(int32(12))
 				*(*int64)(unsafe.Add(unsafe.Pointer(base), 48)) = int64((((payload).EnvironmentId).Uuid).HighBits)
 				*(*int64)(unsafe.Add(unsafe.Pointer(base), 56)) = int64((((payload).EnvironmentId).Uuid).LowBits)
-				utf8115 := unsafe.Pointer(unsafe.StringData((payload).ResourceName))
-				pinner.Pin(utf8115)
+				utf8116 := unsafe.Pointer(unsafe.StringData((payload).ResourceName))
+				pinner.Pin(utf8116)
 				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (64 + 1*4))) = uint32(uint32(len((payload).ResourceName)))
-				*(*uint32)(unsafe.Add(unsafe.Pointer(base), 64)) = uint32(uintptr(uintptr(utf8115)))
+				*(*uint32)(unsafe.Add(unsafe.Pointer(base), 64)) = uint32(uintptr(uintptr(utf8116)))
 
 			case WorkerErrorEphemeralSleepTooLong:
 				payload := (payload).Error.EphemeralSleepTooLong()
@@ -4230,42 +4107,35 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 			case WorkerErrorEphemeralCannotSuspend:
 				payload := (payload).Error.EphemeralCannotSuspend()
 				*(*int8)(unsafe.Add(unsafe.Pointer(base), 40)) = int8(int32(15))
-				utf8116 := unsafe.Pointer(unsafe.StringData((payload).Reason))
-				pinner.Pin(utf8116)
+				utf8117 := unsafe.Pointer(unsafe.StringData((payload).Reason))
+				pinner.Pin(utf8117)
 				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 1*4))) = uint32(uint32(len((payload).Reason)))
-				*(*uint32)(unsafe.Add(unsafe.Pointer(base), 48)) = uint32(uintptr(uintptr(utf8116)))
+				*(*uint32)(unsafe.Add(unsafe.Pointer(base), 48)) = uint32(uintptr(uintptr(utf8117)))
 
 			case WorkerErrorReadOnlyViolation:
 				payload := (payload).Error.ReadOnlyViolation()
 				*(*int8)(unsafe.Add(unsafe.Pointer(base), 40)) = int8(int32(16))
-				utf8117 := unsafe.Pointer(unsafe.StringData((payload).Method))
-				pinner.Pin(utf8117)
-				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 1*4))) = uint32(uint32(len((payload).Method)))
-				*(*uint32)(unsafe.Add(unsafe.Pointer(base), 48)) = uint32(uintptr(uintptr(utf8117)))
-				utf8118 := unsafe.Pointer(unsafe.StringData((payload).HostFunction))
+				utf8118 := unsafe.Pointer(unsafe.StringData((payload).Method))
 				pinner.Pin(utf8118)
+				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 1*4))) = uint32(uint32(len((payload).Method)))
+				*(*uint32)(unsafe.Add(unsafe.Pointer(base), 48)) = uint32(uintptr(uintptr(utf8118)))
+				utf8119 := unsafe.Pointer(unsafe.StringData((payload).HostFunction))
+				pinner.Pin(utf8119)
 				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 3*4))) = uint32(uint32(len((payload).HostFunction)))
-				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 2*4))) = uint32(uintptr(uintptr(utf8118)))
+				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 2*4))) = uint32(uintptr(uintptr(utf8119)))
 
 			default:
 				panic("unreachable")
 			}
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), (64 + 2*4))) = int64((payload).RetryFrom)
-			var result119 int32
-			if (payload).InsideAtomicRegion {
-				result119 = 1
-			} else {
-				result119 = 0
-			}
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), (72 + 2*4))) = int8(result119)
 
 			switch (payload).RetryPolicyState.Tag() {
 			case witTypes.OptionNone:
-				*(*int8)(unsafe.Add(unsafe.Pointer(base), (72 + 3*4))) = int8(int32(0))
+				*(*int8)(unsafe.Add(unsafe.Pointer(base), (72 + 2*4))) = int8(int32(0))
 
 			case witTypes.OptionSome:
 				payload := (payload).RetryPolicyState.Some()
-				*(*int8)(unsafe.Add(unsafe.Pointer(base), (72 + 3*4))) = int8(int32(1))
+				*(*int8)(unsafe.Add(unsafe.Pointer(base), (72 + 2*4))) = int8(int32(1))
 				slice121 := (payload).Nodes
 				length123 := uint32(len(slice121))
 				result122 := witRuntime.Allocate(pinner, uintptr(length123*16), 4)
@@ -4318,8 +4188,8 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 				}
 
-				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (72 + 5*4))) = uint32(length123)
-				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (72 + 4*4))) = uint32(uintptr(uintptr(result122)))
+				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (72 + 4*4))) = uint32(length123)
+				*(*uint32)(unsafe.Add(unsafe.Pointer(base), (72 + 3*4))) = uint32(uintptr(uintptr(result122)))
 
 			default:
 				panic("unreachable")
@@ -4331,15 +4201,9 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 
-		case OplogEntryNoOp:
-			payload := (element).F1.NoOp()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(9))
-			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
-			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
-
 		case OplogEntryJump:
 			payload := (element).F1.Jump()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(10))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(9))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)) = int64(((payload).Jump).Start)
@@ -4347,32 +4211,19 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 		case OplogEntryInterrupted:
 			payload := (element).F1.Interrupted()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(11))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(10))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 
 		case OplogEntryExited:
 			payload := (element).F1.Exited()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(12))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(11))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
-
-		case OplogEntryBeginAtomicRegion:
-			payload := (element).F1.BeginAtomicRegion()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(13))
-			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
-			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
-
-		case OplogEntryEndAtomicRegion:
-			payload := (element).F1.EndAtomicRegion()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(14))
-			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
-			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
-			*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)) = int64((payload).BeginIndex)
 
 		case OplogEntryPendingAgentInvocation:
 			payload := (element).F1.PendingAgentInvocation()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(15))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(12))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 			utf8124 := unsafe.Pointer(unsafe.StringData((payload).IdempotencyKey))
@@ -4519,7 +4370,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 		case OplogEntryPendingUpdate:
 			payload := (element).F1.PendingUpdate()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(16))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(13))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 
@@ -4621,7 +4472,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 		case OplogEntrySuccessfulUpdate:
 			payload := (element).F1.SuccessfulUpdate()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(17))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(14))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)) = int64((payload).TargetRevision)
@@ -4657,7 +4508,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 		case OplogEntryFailedUpdate:
 			payload := (element).F1.FailedUpdate()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(18))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(15))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)) = int64((payload).TargetRevision)
@@ -4709,14 +4560,14 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 		case OplogEntryGrowMemory:
 			payload := (element).F1.GrowMemory()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(19))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(16))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)) = int64((payload).Delta)
 
 		case OplogEntryCreateResource:
 			payload := (element).F1.CreateResource()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(20))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(17))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)) = int64((payload).Id)
@@ -4731,7 +4582,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 		case OplogEntryDropResource:
 			payload := (element).F1.DropResource()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(21))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(18))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)) = int64((payload).Id)
@@ -4746,7 +4597,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 		case OplogEntryLog:
 			payload := (element).F1.Log()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(22))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(19))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 			*(*int8)(unsafe.Add(unsafe.Pointer(base), 32)) = int8(int32((payload).Level))
@@ -4781,19 +4632,19 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 		case OplogEntryRestart:
 			payload := (element).F1.Restart()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(23))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(20))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 
 		case OplogEntryResumed:
 			payload := (element).F1.Resumed()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(24))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(21))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 
 		case OplogEntryActivatePlugin:
 			payload := (element).F1.ActivatePlugin()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(25))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(22))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)) = int64((((payload).PluginGrantId).Uuid).HighBits)
@@ -4801,7 +4652,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 		case OplogEntryDeactivatePlugin:
 			payload := (element).F1.DeactivatePlugin()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(26))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(23))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)) = int64((((payload).PluginGrantId).Uuid).HighBits)
@@ -4809,7 +4660,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 		case OplogEntryRevert:
 			payload := (element).F1.Revert()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(27))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(24))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)) = int64(((payload).DroppedRegion).Start)
@@ -4817,7 +4668,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 		case OplogEntryCancelPendingInvocation:
 			payload := (element).F1.CancelPendingInvocation()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(28))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(25))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 			utf8161 := unsafe.Pointer(unsafe.StringData((payload).IdempotencyKey))
@@ -4827,58 +4678,46 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 		case OplogEntryBeginRemoteTransaction:
 			payload := (element).F1.BeginRemoteTransaction()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(29))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(26))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 			utf8162 := unsafe.Pointer(unsafe.StringData((payload).TransactionId))
 			pinner.Pin(utf8162)
 			*(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 1*4))) = uint32(uint32(len((payload).TransactionId)))
 			*(*uint32)(unsafe.Add(unsafe.Pointer(base), 32)) = uint32(uintptr(uintptr(utf8162)))
-
-			switch (payload).OriginalBeginIndex.Tag() {
-			case witTypes.OptionNone:
-				*(*int8)(unsafe.Add(unsafe.Pointer(base), (32 + 2*4))) = int8(int32(0))
-
-			case witTypes.OptionSome:
-				payload := (payload).OriginalBeginIndex.Some()
-				*(*int8)(unsafe.Add(unsafe.Pointer(base), (32 + 2*4))) = int8(int32(1))
-				*(*int64)(unsafe.Add(unsafe.Pointer(base), (40 + 2*4))) = int64(payload)
-
-			default:
-				panic("unreachable")
-			}
+			*(*int64)(unsafe.Add(unsafe.Pointer(base), (32 + 2*4))) = int64((payload).OriginalBeginIndex)
 
 		case OplogEntryPreCommitRemoteTransaction:
 			payload := (element).F1.PreCommitRemoteTransaction()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(30))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(27))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)) = int64((payload).BeginIndex)
 
 		case OplogEntryPreRollbackRemoteTransaction:
 			payload := (element).F1.PreRollbackRemoteTransaction()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(31))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(28))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)) = int64((payload).BeginIndex)
 
 		case OplogEntryCommittedRemoteTransaction:
 			payload := (element).F1.CommittedRemoteTransaction()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(32))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(29))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)) = int64((payload).BeginIndex)
 
 		case OplogEntryRolledBackRemoteTransaction:
 			payload := (element).F1.RolledBackRemoteTransaction()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(33))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(30))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)) = int64((payload).BeginIndex)
 
 		case OplogEntrySnapshot:
 			payload := (element).F1.Snapshot()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(34))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(31))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 
@@ -4942,7 +4781,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 		case OplogEntryOplogProcessorCheckpoint:
 			payload := (element).F1.OplogProcessorCheckpoint()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(35))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(32))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)) = int64((((payload).PluginGrantId).Uuid).HighBits)
@@ -4959,7 +4798,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 		case OplogEntrySetRetryPolicy:
 			payload := (element).F1.SetRetryPolicy()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(36))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(33))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 			utf8172 := unsafe.Pointer(unsafe.StringData(((payload).Policy).Name))
@@ -5770,7 +5609,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 		case OplogEntryRemoveRetryPolicy:
 			payload := (element).F1.RemoveRetryPolicy()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(37))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(34))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 			utf8244 := unsafe.Pointer(unsafe.StringData((payload).Name))
@@ -5780,7 +5619,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 		case OplogEntryCardEventQueued:
 			payload := (element).F1.CardEventQueued()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(38))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(35))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 
@@ -5803,7 +5642,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 		case OplogEntryCardInstalled:
 			payload := (element).F1.CardInstalled()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(39))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(36))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 
@@ -5827,7 +5666,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 		case OplogEntryCardInstallFailed:
 			payload := (element).F1.CardInstallFailed()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(40))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(37))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)) = int64((payload).QueuedEventIndex)
@@ -5837,7 +5676,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 		case OplogEntryCardRevoked:
 			payload := (element).F1.CardRevoked()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(41))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(38))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)) = int64((payload).QueuedEventIndex)
@@ -5847,7 +5686,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 		case OplogEntryCardExpired:
 			payload := (element).F1.CardExpired()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(42))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(39))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)) = int64((((payload).CardId).Uuid).HighBits)
@@ -5856,7 +5695,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 		case OplogEntryHostStreamFrame:
 			payload := (element).F1.HostStreamFrame()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(43))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(40))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)) = int64((payload).ParentStartIndex)
@@ -5887,7 +5726,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 		case OplogEntryToolAttachmentRead:
 			payload := (element).F1.ToolAttachmentRead()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(44))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(41))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 
@@ -8382,7 +8221,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 		case OplogEntryToolAttachmentControl:
 			payload := (element).F1.ToolAttachmentControl()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(45))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(42))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 
@@ -13283,7 +13122,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 		case OplogEntryStreamRegistered:
 			payload := (element).F1.StreamRegistered()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(46))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(43))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 
@@ -13364,7 +13203,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 		case OplogEntryStreamItems:
 			payload := (element).F1.StreamItems()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(47))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(44))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 
@@ -13445,7 +13284,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 		case OplogEntryStreamEnd:
 			payload := (element).F1.StreamEnd()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(48))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(45))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 
@@ -13526,7 +13365,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 		case OplogEntryStreamCancel:
 			payload := (element).F1.StreamCancel()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(49))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(46))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 
@@ -13607,7 +13446,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 		case OplogEntryStreamSession:
 			payload := (element).F1.StreamSession()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(50))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(47))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 
@@ -13688,21 +13527,21 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 		case OplogEntryCompletionDiscarded:
 			payload := (element).F1.CompletionDiscarded()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(51))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(48))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)) = int64((payload).StartIndex)
 
 		case OplogEntryCompletionDelivered:
 			payload := (element).F1.CompletionDelivered()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(52))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(49))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)) = int64((payload).StartIndex)
 
 		case OplogEntrySnapshotConfirmed:
 			payload := (element).F1.SnapshotConfirmed()
-			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(53))
+			*(*int8)(unsafe.Add(unsafe.Pointer(base), 8)) = int8(int32(50))
 			*(*int64)(unsafe.Add(unsafe.Pointer(base), 16)) = ((payload).Timestamp).Seconds
 			*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)) = int32(((payload).Timestamp).Nanoseconds)
 			utf8737 := unsafe.Pointer(unsafe.StringData((payload).FilesystemSnapshot))
@@ -13722,7 +13561,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 	case 0:
 		result5744 := make([]PublicOplogEntry, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4))))
 		for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4)))); index++ {
-			base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 4)))), index*(152+22*4))
+			base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 4)))), index*(128+26*4))
 			var variant5743 PublicOplogEntry
 			switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))) {
 			case 0:
@@ -17658,125 +17497,107 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 				default:
 					panic("unreachable")
 				}
-				var variant1169 WrappedFunctionType
-				switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (88 + 10*4)))) {
+				var variant1167 WrappedFunctionType
+				switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (80 + 11*4)))) {
 				case 0:
 
-					variant1169 = MakeWrappedFunctionTypeReadLocal()
+					variant1167 = MakeWrappedFunctionTypeReadLocal()
 
 				case 1:
 
-					variant1169 = MakeWrappedFunctionTypeWriteLocal()
+					variant1167 = MakeWrappedFunctionTypeWriteLocal()
 
 				case 2:
 
-					variant1169 = MakeWrappedFunctionTypeReadRemote()
+					variant1167 = MakeWrappedFunctionTypeReadRemote()
 
 				case 3:
 
-					variant1169 = MakeWrappedFunctionTypeWriteRemote()
-
-				case 4:
-					var option1167 witTypes.Option[uint64]
-					switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (96 + 10*4)))) {
-					case 0:
-
-						option1167 = witTypes.None[uint64]()
-					case 1:
-
-						option1167 = witTypes.Some[uint64](uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), (104 + 10*4)))))
-					default:
-						panic("unreachable")
-					}
-
-					variant1169 = MakeWrappedFunctionTypeWriteRemoteBatched(option1167)
-
-				case 5:
-					var option1168 witTypes.Option[uint64]
-					switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (96 + 10*4)))) {
-					case 0:
-
-						option1168 = witTypes.None[uint64]()
-					case 1:
-
-						option1168 = witTypes.Some[uint64](uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), (104 + 10*4)))))
-					default:
-						panic("unreachable")
-					}
-
-					variant1169 = MakeWrappedFunctionTypeWriteRemoteTransaction(option1168)
+					variant1167 = MakeWrappedFunctionTypeWriteRemote()
 
 				default:
 					panic("unreachable")
 				}
-				var option1185 witTypes.Option[SpanStarted]
-				switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (112 + 10*4)))) {
+				var option1183 witTypes.Option[SpanStarted]
+				switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (80 + 12*4)))) {
 				case 0:
 
-					option1185 = witTypes.None[SpanStarted]()
+					option1183 = witTypes.None[SpanStarted]()
 				case 1:
-					value1170 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 10*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 11*4))))
-					value1171 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 12*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 13*4))))
-					result1173 := make([]string, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 15*4))))
-					for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 15*4)))); index++ {
-						base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 14*4))))), index*(2*4))
-						value1172 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
+					value1168 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (88 + 12*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (88 + 13*4))))
+					value1169 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (88 + 14*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (88 + 15*4))))
+					result1171 := make([]string, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (88 + 17*4))))
+					for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (88 + 17*4)))); index++ {
+						base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (88 + 16*4))))), index*(2*4))
+						value1170 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
 
-						result1173 = append(result1173, value1172)
+						result1171 = append(result1171, value1170)
 					}
 
-					var option1175 witTypes.Option[string]
-					switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 16*4)))) {
+					var option1173 witTypes.Option[string]
+					switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (88 + 18*4)))) {
 					case 0:
 
-						option1175 = witTypes.None[string]()
+						option1173 = witTypes.None[string]()
 					case 1:
-						value1174 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 17*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 18*4))))
+						value1172 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (88 + 19*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (88 + 20*4))))
 
-						option1175 = witTypes.Some[string](value1174)
+						option1173 = witTypes.Some[string](value1172)
 					default:
 						panic("unreachable")
 					}
-					result1180 := make([]SpanLink, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 20*4))))
-					for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 20*4)))); index++ {
-						base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 19*4))))), index*(6*4))
-						value1176 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
-						value1177 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (3 * 4))))
-						result1179 := make([]string, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (5 * 4))))
+					result1178 := make([]SpanLink, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (88 + 22*4))))
+					for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (88 + 22*4)))); index++ {
+						base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (88 + 21*4))))), index*(6*4))
+						value1174 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
+						value1175 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (3 * 4))))
+						result1177 := make([]string, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (5 * 4))))
 						for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (5 * 4)))); index++ {
 							base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (4 * 4))))), index*(2*4))
-							value1178 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
+							value1176 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
 
-							result1179 = append(result1179, value1178)
+							result1177 = append(result1177, value1176)
 						}
 
-						result1180 = append(result1180, SpanLink{TraceId: value1176, SpanId: value1177, TraceStates: result1179})
+						result1178 = append(result1178, SpanLink{TraceId: value1174, SpanId: value1175, TraceStates: result1177})
 					}
 
-					result1184 := make([]golem_api_context.Attribute, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (144 + 21*4))))
-					for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (144 + 21*4)))); index++ {
-						base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (144 + 20*4))))), index*(5*4))
-						value1181 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
-						var variant1183 golem_api_context.AttributeValue
+					result1182 := make([]golem_api_context.Attribute, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (112 + 23*4))))
+					for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (112 + 23*4)))); index++ {
+						base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (112 + 22*4))))), index*(5*4))
+						value1179 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
+						var variant1181 golem_api_context.AttributeValue
 						switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (2 * 4)))) {
 						case 0:
-							value1182 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (3 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (4 * 4))))
+							value1180 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (3 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (4 * 4))))
 
-							variant1183 = golem_api_context.MakeAttributeValueString(value1182)
+							variant1181 = golem_api_context.MakeAttributeValueString(value1180)
 
 						default:
 							panic("unreachable")
 						}
 
-						result1184 = append(result1184, golem_api_context.Attribute{Key: value1181, Value: variant1183})
+						result1182 = append(result1182, golem_api_context.Attribute{Key: value1179, Value: variant1181})
 					}
 
-					option1185 = witTypes.Some[SpanStarted](SpanStarted{SpanId: value1170, TraceId: value1171, TraceStates: result1173, ParentSpanId: option1175, Links: result1180, StartedAt: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), (128 + 20*4))), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), (136 + 20*4))))}, Attributes: result1184, Kind: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (144 + 22*4)))))})
+					option1183 = witTypes.Some[SpanStarted](SpanStarted{SpanId: value1168, TraceId: value1169, TraceStates: result1171, ParentSpanId: option1173, Links: result1178, StartedAt: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), (96 + 22*4))), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), (104 + 22*4))))}, Attributes: result1182, Kind: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (112 + 24*4)))))})
+				default:
+					panic("unreachable")
+				}
+				var option1185 witTypes.Option[string]
+				switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 24*4)))) {
+				case 0:
+
+					option1185 = witTypes.None[string]()
+				case 1:
+					value1184 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 25*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 26*4))))
+
+					option1185 = witTypes.Some[string](value1184)
 				default:
 					panic("unreachable")
 				}
 
-				variant5743 = MakePublicOplogEntryStart(StartParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, ParentStartIndex: option958, FunctionName: value959, InvocationId: option960, ObservationalOwner: option961, Request: option1166, DurableFunctionType: variant1169, SpanStarted: option1185})
+				variant5743 = MakePublicOplogEntryStart(StartParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, ParentStartIndex: option958, FunctionName: value959, InvocationId: option960, ObservationalOwner: option961, Request: option1166, DurableFunctionType: variant1167, SpanStarted: option1183, Denial: option1185})
 
 			case 2:
 				var option1390 witTypes.Option[golem_core_types.TypedSchemaValue]
@@ -35521,14 +35342,14 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 			case 7:
 				value3117 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 2*4))))
 				var option3120 witTypes.Option[RetryPolicyState]
-				switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 3*4)))) {
+				switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 2*4)))) {
 				case 0:
 
 					option3120 = witTypes.None[RetryPolicyState]()
 				case 1:
-					result3119 := make([]StateNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 5*4))))
-					for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 5*4)))); index++ {
-						base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 4*4))))), index*16)
+					result3119 := make([]StateNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 4*4))))
+					for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 4*4)))); index++ {
+						base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 3*4))))), index*16)
 						var variant3118 StateNode
 						switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))) {
 						case 0:
@@ -35567,7 +35388,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 					panic("unreachable")
 				}
 
-				variant5743 = MakePublicOplogEntryError(ErrorParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Kind: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24)))), Error: value3117, RetryFrom: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), (32 + 2*4)))), InsideAtomicRegion: (uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 2*4)))) != 0), RetryPolicyState: option3120})
+				variant5743 = MakePublicOplogEntryError(ErrorParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Kind: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24)))), Error: value3117, RetryFrom: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), (32 + 2*4)))), RetryPolicyState: option3120})
 
 			case 8:
 
@@ -35575,29 +35396,17 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 			case 9:
 
-				variant5743 = MakePublicOplogEntryNoOp(Timestamp{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}})
+				variant5743 = MakePublicOplogEntryJump(JumpParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Jump: OplogRegion{Start: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24))), End: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)))}})
 
 			case 10:
 
-				variant5743 = MakePublicOplogEntryJump(JumpParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Jump: OplogRegion{Start: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24))), End: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)))}})
+				variant5743 = MakePublicOplogEntryInterrupted(Timestamp{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}})
 
 			case 11:
 
-				variant5743 = MakePublicOplogEntryInterrupted(Timestamp{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}})
-
-			case 12:
-
 				variant5743 = MakePublicOplogEntryExited(Timestamp{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}})
 
-			case 13:
-
-				variant5743 = MakePublicOplogEntryBeginAtomicRegion(Timestamp{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}})
-
-			case 14:
-
-				variant5743 = MakePublicOplogEntryEndAtomicRegion(EndAtomicRegionParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, BeginIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24)))})
-
-			case 15:
+			case 12:
 				var variant3788 AgentInvocation
 				switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24))) {
 				case 0:
@@ -41608,7 +41417,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 				variant5743 = MakePublicOplogEntryPendingAgentInvocation(PendingAgentInvocationParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Invocation: variant3788})
 
-			case 16:
+			case 13:
 				var variant3793 UpdateDescription
 				switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 32))) {
 				case 0:
@@ -41643,7 +41452,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 				variant5743 = MakePublicOplogEntryPendingUpdate(PendingUpdateParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, TargetRevision: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24))), Description: variant3793, UpdateAttemptIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), (32 + 8*4))))})
 
-			case 17:
+			case 14:
 				result3799 := make([]PluginInstallationDescription, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 1*4))))
 				for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 1*4)))); index++ {
 					base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 40)))), index*(24+6*4))
@@ -41675,7 +41484,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 				variant5743 = MakePublicOplogEntrySuccessfulUpdate(SuccessfulUpdateParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, TargetRevision: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24))), NewComponentSize: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32))), NewActivePlugins: result3799, SnapshotAssistedDetails: option3800})
 
-			case 18:
+			case 15:
 				var option3802 witTypes.Option[string]
 				switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 32))) {
 				case 0:
@@ -41713,23 +41522,23 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 				variant5743 = MakePublicOplogEntryFailedUpdate(FailedUpdateParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, TargetRevision: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24))), Details: option3802, SnapshotAssistedDetails: option3803, UpdateAttemptIndex: option3804})
 
-			case 19:
+			case 16:
 
 				variant5743 = MakePublicOplogEntryGrowMemory(GrowMemoryParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Delta: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24)))})
 
-			case 20:
+			case 17:
 				value3805 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 32))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 1*4))))
 				value3806 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 2*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 3*4))))
 
 				variant5743 = MakePublicOplogEntryCreateResource(CreateResourceParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Id: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24))), Name: value3805, Owner: value3806})
 
-			case 21:
+			case 18:
 				value3807 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 32))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 1*4))))
 				value3808 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 2*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 3*4))))
 
 				variant5743 = MakePublicOplogEntryDropResource(DropResourceParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Id: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24))), Name: value3807, Owner: value3808})
 
-			case 22:
+			case 19:
 				value3809 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 2*4))))
 				value3810 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 3*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 4*4))))
 				var option3813 witTypes.Option[LogTraceContext]
@@ -41748,15 +41557,15 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 				variant5743 = MakePublicOplogEntryLog(LogParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Level: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24)))), Context: value3809, Message: value3810, TraceContext: option3813})
 
-			case 23:
+			case 20:
 
 				variant5743 = MakePublicOplogEntryRestart(Timestamp{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}})
 
-			case 24:
+			case 21:
 
 				variant5743 = MakePublicOplogEntryResumed(Timestamp{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}})
 
-			case 25:
+			case 22:
 				value3814 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 1*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 2*4))))
 				value3815 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 3*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 4*4))))
 				result3818 := make([]witTypes.Tuple2[string, string], 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 6*4))))
@@ -41770,7 +41579,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 				variant5743 = MakePublicOplogEntryActivatePlugin(ActivatePluginParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Plugin: PluginInstallationDescription{EnvironmentPluginGrantId: EnvironmentPluginGrantId{Uuid: golem_core_types.Uuid{HighBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24))), LowBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)))}}, PluginPriority: *(*int32)(unsafe.Add(unsafe.Pointer(base), 40)), PluginName: value3814, PluginVersion: value3815, Parameters: result3818}})
 
-			case 26:
+			case 23:
 				value3819 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 1*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 2*4))))
 				value3820 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 3*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 4*4))))
 				result3823 := make([]witTypes.Tuple2[string, string], 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 6*4))))
@@ -41784,37 +41593,37 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 				variant5743 = MakePublicOplogEntryDeactivatePlugin(DeactivatePluginParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Plugin: PluginInstallationDescription{EnvironmentPluginGrantId: EnvironmentPluginGrantId{Uuid: golem_core_types.Uuid{HighBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24))), LowBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)))}}, PluginPriority: *(*int32)(unsafe.Add(unsafe.Pointer(base), 40)), PluginName: value3819, PluginVersion: value3820, Parameters: result3823}})
 
-			case 27:
+			case 24:
 
 				variant5743 = MakePublicOplogEntryRevert(RevertParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, DroppedRegion: OplogRegion{Start: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24))), End: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)))}})
 
-			case 28:
+			case 25:
 				value3824 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4))))
 
 				variant5743 = MakePublicOplogEntryCancelPendingInvocation(CancelPendingInvocationParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, IdempotencyKey: value3824})
 
-			case 29:
+			case 26:
 				value3825 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4))))
 
 				variant5743 = MakePublicOplogEntryBeginRemoteTransaction(BeginRemoteTransactionParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, TransactionId: value3825})
 
-			case 30:
+			case 27:
 
 				variant5743 = MakePublicOplogEntryPreCommitRemoteTransaction(RemoteTransactionParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, BeginIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24)))})
 
-			case 31:
+			case 28:
 
 				variant5743 = MakePublicOplogEntryPreRollbackRemoteTransaction(RemoteTransactionParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, BeginIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24)))})
 
-			case 32:
+			case 29:
 
 				variant5743 = MakePublicOplogEntryCommittedRemoteTransaction(RemoteTransactionParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, BeginIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24)))})
 
-			case 33:
+			case 30:
 
 				variant5743 = MakePublicOplogEntryRolledBackRemoteTransaction(RemoteTransactionParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, BeginIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24)))})
 
-			case 34:
+			case 31:
 				value3826 := unsafe.Slice((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4))))
 				value3827 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 2*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 3*4))))
 				var option3829 witTypes.Option[string]
@@ -41832,7 +41641,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 				variant5743 = MakePublicOplogEntrySnapshot(SnapshotParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Data: SnapshotData{Data: value3826, MimeType: value3827}, FilesystemSnapshot: option3829})
 
-			case 35:
+			case 32:
 				value3830 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 1*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 2*4))))
 				value3831 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 3*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 4*4))))
 				result3834 := make([]witTypes.Tuple2[string, string], 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 6*4))))
@@ -41848,7 +41657,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 				variant5743 = MakePublicOplogEntryOplogProcessorCheckpoint(OplogProcessorCheckpointParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Plugin: PluginInstallationDescription{EnvironmentPluginGrantId: EnvironmentPluginGrantId{Uuid: golem_core_types.Uuid{HighBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24))), LowBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)))}}, PluginPriority: *(*int32)(unsafe.Add(unsafe.Pointer(base), 40)), PluginName: value3830, PluginVersion: value3831, Parameters: result3834}, TargetAgentId: golem_core_types.AgentId{ComponentId: golem_core_types.ComponentId{Uuid: golem_core_types.Uuid{HighBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), (48 + 6*4)))), LowBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), (56 + 6*4))))}}, AgentId: value3835}, ConfirmedUpTo: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), (64 + 8*4)))), SendingUpTo: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), (72 + 8*4)))), LastBatchStart: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), (80 + 8*4))))})
 
-			case 36:
+			case 33:
 				value3836 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4))))
 				result3867 := make([]golem_api_retry.PredicateNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 4*4))))
 				for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 4*4)))); index++ {
@@ -42363,12 +42172,12 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 				variant5743 = MakePublicOplogEntrySetRetryPolicy(SetRetryPolicyParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Policy: golem_api_retry.NamedRetryPolicy{Name: value3836, Priority: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), (24 + 2*4)))), Predicate: golem_api_retry.RetryPredicate{Nodes: result3867}, Policy: golem_api_retry.RetryPolicy{Nodes: result3900}}})
 
-			case 37:
+			case 34:
 				value3901 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4))))
 
 				variant5743 = MakePublicOplogEntryRemoveRetryPolicy(RemoveRetryPolicyParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Name: value3901})
 
-			case 38:
+			case 35:
 				var variant3902 QueuedCardEvent
 				switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24))) {
 				case 0:
@@ -42385,7 +42194,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 				variant5743 = MakePublicOplogEntryCardEventQueued(CardEventQueuedParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Event: variant3902})
 
-			case 39:
+			case 36:
 				var option3903 witTypes.Option[uint64]
 				switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24))) {
 				case 0:
@@ -42400,19 +42209,19 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 				variant5743 = MakePublicOplogEntryCardInstalled(CardInstalledParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, QueuedEventIndex: option3903, CardId: golem_core_types.CardId{Uuid: golem_core_types.Uuid{HighBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 40))), LowBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 48)))}}, WalletGeneration: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 56)))})
 
-			case 40:
+			case 37:
 
 				variant5743 = MakePublicOplogEntryCardInstallFailed(CardInstallFailedParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, QueuedEventIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24))), CardId: golem_core_types.CardId{Uuid: golem_core_types.Uuid{HighBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32))), LowBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 40)))}}, Reason: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 48))))})
 
-			case 41:
+			case 38:
 
 				variant5743 = MakePublicOplogEntryCardRevoked(CardRevokedParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, QueuedEventIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24))), CardId: golem_core_types.CardId{Uuid: golem_core_types.Uuid{HighBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32))), LowBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 40)))}}, WalletGeneration: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 48)))})
 
-			case 42:
+			case 39:
 
 				variant5743 = MakePublicOplogEntryCardExpired(CardExpiredParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, CardId: golem_core_types.CardId{Uuid: golem_core_types.Uuid{HighBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24))), LowBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)))}}, WalletGeneration: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 40)))})
 
-			case 43:
+			case 40:
 				result4079 := make([]golem_core_types.SchemaTypeNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 2*4))))
 				for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 2*4)))); index++ {
 					base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 1*4))))), index*(56+22*4))
@@ -44325,7 +44134,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 				variant5743 = MakePublicOplogEntryHostStreamFrame(HostStreamFrameParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, ParentStartIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24))), Kind: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 32)))), Payload: golem_core_types.TypedSchemaValue{Graph: golem_core_types.SchemaGraph{TypeNodes: result4079, Defs: result4083, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (32 + 5*4)))}, Value: golem_core_types.SchemaValueTree{ValueNodes: result4107, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (32 + 8*4)))}}})
 
-			case 44:
+			case 41:
 				result4283 := make([]golem_core_types.SchemaTypeNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4))))
 				for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4)))); index++ {
 					base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24)))), index*(56+22*4))
@@ -46251,7 +46060,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 				variant5743 = MakePublicOplogEntryToolAttachmentRead(ToolAttachmentReadParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Observation: golem_core_types.TypedSchemaValue{Graph: golem_core_types.SchemaGraph{TypeNodes: result4283, Defs: result4287, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (24 + 4*4)))}, Value: golem_core_types.SchemaValueTree{ValueNodes: result4311, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (24 + 7*4)))}}, Payload: option4313})
 
-			case 45:
+			case 42:
 				result4489 := make([]golem_core_types.SchemaTypeNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4))))
 				for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4)))); index++ {
 					base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24)))), index*(56+22*4))
@@ -50074,7 +49883,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 				variant5743 = MakePublicOplogEntryToolAttachmentControl(ToolAttachmentControlParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Attachment: golem_core_types.TypedSchemaValue{Graph: golem_core_types.SchemaGraph{TypeNodes: result4489, Defs: result4493, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (24 + 4*4)))}, Value: golem_core_types.SchemaValueTree{ValueNodes: result4517, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (24 + 7*4)))}}, Transition: golem_core_types.TypedSchemaValue{Graph: golem_core_types.SchemaGraph{TypeNodes: result4693, Defs: result4697, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (24 + 12*4)))}, Value: golem_core_types.SchemaValueTree{ValueNodes: result4721, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (24 + 15*4)))}}})
 
-			case 46:
+			case 43:
 				result4897 := make([]golem_core_types.SchemaTypeNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4))))
 				for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4)))); index++ {
 					base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24)))), index*(56+22*4))
@@ -51987,7 +51796,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 				variant5743 = MakePublicOplogEntryStreamRegistered(DurableStreamRecordParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Record: golem_core_types.TypedSchemaValue{Graph: golem_core_types.SchemaGraph{TypeNodes: result4897, Defs: result4901, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (24 + 4*4)))}, Value: golem_core_types.SchemaValueTree{ValueNodes: result4925, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (24 + 7*4)))}}})
 
-			case 47:
+			case 44:
 				result5101 := make([]golem_core_types.SchemaTypeNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4))))
 				for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4)))); index++ {
 					base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24)))), index*(56+22*4))
@@ -53900,7 +53709,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 				variant5743 = MakePublicOplogEntryStreamItems(DurableStreamRecordParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Record: golem_core_types.TypedSchemaValue{Graph: golem_core_types.SchemaGraph{TypeNodes: result5101, Defs: result5105, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (24 + 4*4)))}, Value: golem_core_types.SchemaValueTree{ValueNodes: result5129, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (24 + 7*4)))}}})
 
-			case 48:
+			case 45:
 				result5305 := make([]golem_core_types.SchemaTypeNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4))))
 				for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4)))); index++ {
 					base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24)))), index*(56+22*4))
@@ -55813,7 +55622,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 				variant5743 = MakePublicOplogEntryStreamEnd(DurableStreamRecordParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Record: golem_core_types.TypedSchemaValue{Graph: golem_core_types.SchemaGraph{TypeNodes: result5305, Defs: result5309, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (24 + 4*4)))}, Value: golem_core_types.SchemaValueTree{ValueNodes: result5333, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (24 + 7*4)))}}})
 
-			case 49:
+			case 46:
 				result5509 := make([]golem_core_types.SchemaTypeNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4))))
 				for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4)))); index++ {
 					base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24)))), index*(56+22*4))
@@ -57726,7 +57535,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 				variant5743 = MakePublicOplogEntryStreamCancel(DurableStreamRecordParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Record: golem_core_types.TypedSchemaValue{Graph: golem_core_types.SchemaGraph{TypeNodes: result5509, Defs: result5513, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (24 + 4*4)))}, Value: golem_core_types.SchemaValueTree{ValueNodes: result5537, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (24 + 7*4)))}}})
 
-			case 50:
+			case 47:
 				result5713 := make([]golem_core_types.SchemaTypeNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4))))
 				for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4)))); index++ {
 					base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24)))), index*(56+22*4))
@@ -59639,15 +59448,15 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 
 				variant5743 = MakePublicOplogEntryStreamSession(DurableStreamRecordParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Record: golem_core_types.TypedSchemaValue{Graph: golem_core_types.SchemaGraph{TypeNodes: result5713, Defs: result5717, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (24 + 4*4)))}, Value: golem_core_types.SchemaValueTree{ValueNodes: result5741, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (24 + 7*4)))}}})
 
-			case 51:
+			case 48:
 
 				variant5743 = MakePublicOplogEntryCompletionDiscarded(CompletionDiscardedParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, StartIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24)))})
 
-			case 52:
+			case 49:
 
 				variant5743 = MakePublicOplogEntryCompletionDelivered(CompletionDeliveredParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, StartIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24)))})
 
-			case 53:
+			case 50:
 				value5742 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4))))
 
 				variant5743 = MakePublicOplogEntrySnapshotConfirmed(SnapshotConfirmedParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, FilesystemSnapshot: value5742})
@@ -59706,7 +59515,7 @@ func (self *GetOplog) GetNext() witTypes.Result[witTypes.Option[[]PublicOplogEnt
 		case 1:
 			result5002 := make([]PublicOplogEntry, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4))))
 			for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4)))); index++ {
-				base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4))))), index*(152+22*4))
+				base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4))))), index*(128+26*4))
 				var variant5001 PublicOplogEntry
 				switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))) {
 				case 0:
@@ -63642,125 +63451,107 @@ func (self *GetOplog) GetNext() witTypes.Result[witTypes.Option[[]PublicOplogEnt
 					default:
 						panic("unreachable")
 					}
-					var variant427 WrappedFunctionType
-					switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (88 + 10*4)))) {
+					var variant425 WrappedFunctionType
+					switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (80 + 11*4)))) {
 					case 0:
 
-						variant427 = MakeWrappedFunctionTypeReadLocal()
+						variant425 = MakeWrappedFunctionTypeReadLocal()
 
 					case 1:
 
-						variant427 = MakeWrappedFunctionTypeWriteLocal()
+						variant425 = MakeWrappedFunctionTypeWriteLocal()
 
 					case 2:
 
-						variant427 = MakeWrappedFunctionTypeReadRemote()
+						variant425 = MakeWrappedFunctionTypeReadRemote()
 
 					case 3:
 
-						variant427 = MakeWrappedFunctionTypeWriteRemote()
-
-					case 4:
-						var option425 witTypes.Option[uint64]
-						switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (96 + 10*4)))) {
-						case 0:
-
-							option425 = witTypes.None[uint64]()
-						case 1:
-
-							option425 = witTypes.Some[uint64](uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), (104 + 10*4)))))
-						default:
-							panic("unreachable")
-						}
-
-						variant427 = MakeWrappedFunctionTypeWriteRemoteBatched(option425)
-
-					case 5:
-						var option426 witTypes.Option[uint64]
-						switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (96 + 10*4)))) {
-						case 0:
-
-							option426 = witTypes.None[uint64]()
-						case 1:
-
-							option426 = witTypes.Some[uint64](uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), (104 + 10*4)))))
-						default:
-							panic("unreachable")
-						}
-
-						variant427 = MakeWrappedFunctionTypeWriteRemoteTransaction(option426)
+						variant425 = MakeWrappedFunctionTypeWriteRemote()
 
 					default:
 						panic("unreachable")
 					}
-					var option443 witTypes.Option[SpanStarted]
-					switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (112 + 10*4)))) {
+					var option441 witTypes.Option[SpanStarted]
+					switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (80 + 12*4)))) {
 					case 0:
 
-						option443 = witTypes.None[SpanStarted]()
+						option441 = witTypes.None[SpanStarted]()
 					case 1:
-						value428 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 10*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 11*4))))
-						value429 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 12*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 13*4))))
-						result431 := make([]string, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 15*4))))
-						for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 15*4)))); index++ {
-							base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 14*4))))), index*(2*4))
-							value430 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
+						value426 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (88 + 12*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (88 + 13*4))))
+						value427 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (88 + 14*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (88 + 15*4))))
+						result429 := make([]string, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (88 + 17*4))))
+						for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (88 + 17*4)))); index++ {
+							base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (88 + 16*4))))), index*(2*4))
+							value428 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
 
-							result431 = append(result431, value430)
+							result429 = append(result429, value428)
 						}
 
-						var option433 witTypes.Option[string]
-						switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 16*4)))) {
+						var option431 witTypes.Option[string]
+						switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (88 + 18*4)))) {
 						case 0:
 
-							option433 = witTypes.None[string]()
+							option431 = witTypes.None[string]()
 						case 1:
-							value432 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 17*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 18*4))))
+							value430 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (88 + 19*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (88 + 20*4))))
 
-							option433 = witTypes.Some[string](value432)
+							option431 = witTypes.Some[string](value430)
 						default:
 							panic("unreachable")
 						}
-						result438 := make([]SpanLink, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 20*4))))
-						for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 20*4)))); index++ {
-							base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 19*4))))), index*(6*4))
-							value434 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
-							value435 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (3 * 4))))
-							result437 := make([]string, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (5 * 4))))
+						result436 := make([]SpanLink, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (88 + 22*4))))
+						for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (88 + 22*4)))); index++ {
+							base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (88 + 21*4))))), index*(6*4))
+							value432 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
+							value433 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (3 * 4))))
+							result435 := make([]string, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (5 * 4))))
 							for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (5 * 4)))); index++ {
 								base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (4 * 4))))), index*(2*4))
-								value436 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
+								value434 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
 
-								result437 = append(result437, value436)
+								result435 = append(result435, value434)
 							}
 
-							result438 = append(result438, SpanLink{TraceId: value434, SpanId: value435, TraceStates: result437})
+							result436 = append(result436, SpanLink{TraceId: value432, SpanId: value433, TraceStates: result435})
 						}
 
-						result442 := make([]golem_api_context.Attribute, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (144 + 21*4))))
-						for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (144 + 21*4)))); index++ {
-							base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (144 + 20*4))))), index*(5*4))
-							value439 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
-							var variant441 golem_api_context.AttributeValue
+						result440 := make([]golem_api_context.Attribute, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (112 + 23*4))))
+						for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (112 + 23*4)))); index++ {
+							base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (112 + 22*4))))), index*(5*4))
+							value437 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
+							var variant439 golem_api_context.AttributeValue
 							switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (2 * 4)))) {
 							case 0:
-								value440 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (3 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (4 * 4))))
+								value438 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (3 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (4 * 4))))
 
-								variant441 = golem_api_context.MakeAttributeValueString(value440)
+								variant439 = golem_api_context.MakeAttributeValueString(value438)
 
 							default:
 								panic("unreachable")
 							}
 
-							result442 = append(result442, golem_api_context.Attribute{Key: value439, Value: variant441})
+							result440 = append(result440, golem_api_context.Attribute{Key: value437, Value: variant439})
 						}
 
-						option443 = witTypes.Some[SpanStarted](SpanStarted{SpanId: value428, TraceId: value429, TraceStates: result431, ParentSpanId: option433, Links: result438, StartedAt: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), (128 + 20*4))), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), (136 + 20*4))))}, Attributes: result442, Kind: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (144 + 22*4)))))})
+						option441 = witTypes.Some[SpanStarted](SpanStarted{SpanId: value426, TraceId: value427, TraceStates: result429, ParentSpanId: option431, Links: result436, StartedAt: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), (96 + 22*4))), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), (104 + 22*4))))}, Attributes: result440, Kind: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (112 + 24*4)))))})
+					default:
+						panic("unreachable")
+					}
+					var option443 witTypes.Option[string]
+					switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 24*4)))) {
+					case 0:
+
+						option443 = witTypes.None[string]()
+					case 1:
+						value442 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 25*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 26*4))))
+
+						option443 = witTypes.Some[string](value442)
 					default:
 						panic("unreachable")
 					}
 
-					variant5001 = MakePublicOplogEntryStart(StartParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, ParentStartIndex: option216, FunctionName: value217, InvocationId: option218, ObservationalOwner: option219, Request: option424, DurableFunctionType: variant427, SpanStarted: option443})
+					variant5001 = MakePublicOplogEntryStart(StartParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, ParentStartIndex: option216, FunctionName: value217, InvocationId: option218, ObservationalOwner: option219, Request: option424, DurableFunctionType: variant425, SpanStarted: option441, Denial: option443})
 
 				case 2:
 					var option648 witTypes.Option[golem_core_types.TypedSchemaValue]
@@ -81505,14 +81296,14 @@ func (self *GetOplog) GetNext() witTypes.Result[witTypes.Option[[]PublicOplogEnt
 				case 7:
 					value2375 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 2*4))))
 					var option2378 witTypes.Option[RetryPolicyState]
-					switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 3*4)))) {
+					switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 2*4)))) {
 					case 0:
 
 						option2378 = witTypes.None[RetryPolicyState]()
 					case 1:
-						result2377 := make([]StateNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 5*4))))
-						for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 5*4)))); index++ {
-							base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 4*4))))), index*16)
+						result2377 := make([]StateNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 4*4))))
+						for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 4*4)))); index++ {
+							base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 3*4))))), index*16)
 							var variant2376 StateNode
 							switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))) {
 							case 0:
@@ -81551,7 +81342,7 @@ func (self *GetOplog) GetNext() witTypes.Result[witTypes.Option[[]PublicOplogEnt
 						panic("unreachable")
 					}
 
-					variant5001 = MakePublicOplogEntryError(ErrorParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Kind: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24)))), Error: value2375, RetryFrom: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), (32 + 2*4)))), InsideAtomicRegion: (uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 2*4)))) != 0), RetryPolicyState: option2378})
+					variant5001 = MakePublicOplogEntryError(ErrorParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Kind: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24)))), Error: value2375, RetryFrom: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), (32 + 2*4)))), RetryPolicyState: option2378})
 
 				case 8:
 
@@ -81559,29 +81350,17 @@ func (self *GetOplog) GetNext() witTypes.Result[witTypes.Option[[]PublicOplogEnt
 
 				case 9:
 
-					variant5001 = MakePublicOplogEntryNoOp(Timestamp{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}})
+					variant5001 = MakePublicOplogEntryJump(JumpParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Jump: OplogRegion{Start: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24))), End: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)))}})
 
 				case 10:
 
-					variant5001 = MakePublicOplogEntryJump(JumpParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Jump: OplogRegion{Start: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24))), End: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)))}})
+					variant5001 = MakePublicOplogEntryInterrupted(Timestamp{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}})
 
 				case 11:
 
-					variant5001 = MakePublicOplogEntryInterrupted(Timestamp{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}})
-
-				case 12:
-
 					variant5001 = MakePublicOplogEntryExited(Timestamp{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}})
 
-				case 13:
-
-					variant5001 = MakePublicOplogEntryBeginAtomicRegion(Timestamp{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}})
-
-				case 14:
-
-					variant5001 = MakePublicOplogEntryEndAtomicRegion(EndAtomicRegionParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, BeginIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24)))})
-
-				case 15:
+				case 12:
 					var variant3046 AgentInvocation
 					switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24))) {
 					case 0:
@@ -87592,7 +87371,7 @@ func (self *GetOplog) GetNext() witTypes.Result[witTypes.Option[[]PublicOplogEnt
 
 					variant5001 = MakePublicOplogEntryPendingAgentInvocation(PendingAgentInvocationParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Invocation: variant3046})
 
-				case 16:
+				case 13:
 					var variant3051 UpdateDescription
 					switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 32))) {
 					case 0:
@@ -87627,7 +87406,7 @@ func (self *GetOplog) GetNext() witTypes.Result[witTypes.Option[[]PublicOplogEnt
 
 					variant5001 = MakePublicOplogEntryPendingUpdate(PendingUpdateParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, TargetRevision: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24))), Description: variant3051, UpdateAttemptIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), (32 + 8*4))))})
 
-				case 17:
+				case 14:
 					result3057 := make([]PluginInstallationDescription, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 1*4))))
 					for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 1*4)))); index++ {
 						base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 40)))), index*(24+6*4))
@@ -87659,7 +87438,7 @@ func (self *GetOplog) GetNext() witTypes.Result[witTypes.Option[[]PublicOplogEnt
 
 					variant5001 = MakePublicOplogEntrySuccessfulUpdate(SuccessfulUpdateParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, TargetRevision: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24))), NewComponentSize: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32))), NewActivePlugins: result3057, SnapshotAssistedDetails: option3058})
 
-				case 18:
+				case 15:
 					var option3060 witTypes.Option[string]
 					switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 32))) {
 					case 0:
@@ -87697,23 +87476,23 @@ func (self *GetOplog) GetNext() witTypes.Result[witTypes.Option[[]PublicOplogEnt
 
 					variant5001 = MakePublicOplogEntryFailedUpdate(FailedUpdateParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, TargetRevision: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24))), Details: option3060, SnapshotAssistedDetails: option3061, UpdateAttemptIndex: option3062})
 
-				case 19:
+				case 16:
 
 					variant5001 = MakePublicOplogEntryGrowMemory(GrowMemoryParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Delta: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24)))})
 
-				case 20:
+				case 17:
 					value3063 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 32))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 1*4))))
 					value3064 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 2*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 3*4))))
 
 					variant5001 = MakePublicOplogEntryCreateResource(CreateResourceParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Id: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24))), Name: value3063, Owner: value3064})
 
-				case 21:
+				case 18:
 					value3065 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 32))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 1*4))))
 					value3066 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 2*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 3*4))))
 
 					variant5001 = MakePublicOplogEntryDropResource(DropResourceParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Id: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24))), Name: value3065, Owner: value3066})
 
-				case 22:
+				case 19:
 					value3067 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 2*4))))
 					value3068 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 3*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 4*4))))
 					var option3071 witTypes.Option[LogTraceContext]
@@ -87732,15 +87511,15 @@ func (self *GetOplog) GetNext() witTypes.Result[witTypes.Option[[]PublicOplogEnt
 
 					variant5001 = MakePublicOplogEntryLog(LogParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Level: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24)))), Context: value3067, Message: value3068, TraceContext: option3071})
 
-				case 23:
+				case 20:
 
 					variant5001 = MakePublicOplogEntryRestart(Timestamp{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}})
 
-				case 24:
+				case 21:
 
 					variant5001 = MakePublicOplogEntryResumed(Timestamp{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}})
 
-				case 25:
+				case 22:
 					value3072 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 1*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 2*4))))
 					value3073 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 3*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 4*4))))
 					result3076 := make([]witTypes.Tuple2[string, string], 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 6*4))))
@@ -87754,7 +87533,7 @@ func (self *GetOplog) GetNext() witTypes.Result[witTypes.Option[[]PublicOplogEnt
 
 					variant5001 = MakePublicOplogEntryActivatePlugin(ActivatePluginParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Plugin: PluginInstallationDescription{EnvironmentPluginGrantId: EnvironmentPluginGrantId{Uuid: golem_core_types.Uuid{HighBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24))), LowBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)))}}, PluginPriority: *(*int32)(unsafe.Add(unsafe.Pointer(base), 40)), PluginName: value3072, PluginVersion: value3073, Parameters: result3076}})
 
-				case 26:
+				case 23:
 					value3077 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 1*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 2*4))))
 					value3078 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 3*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 4*4))))
 					result3081 := make([]witTypes.Tuple2[string, string], 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 6*4))))
@@ -87768,37 +87547,37 @@ func (self *GetOplog) GetNext() witTypes.Result[witTypes.Option[[]PublicOplogEnt
 
 					variant5001 = MakePublicOplogEntryDeactivatePlugin(DeactivatePluginParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Plugin: PluginInstallationDescription{EnvironmentPluginGrantId: EnvironmentPluginGrantId{Uuid: golem_core_types.Uuid{HighBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24))), LowBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)))}}, PluginPriority: *(*int32)(unsafe.Add(unsafe.Pointer(base), 40)), PluginName: value3077, PluginVersion: value3078, Parameters: result3081}})
 
-				case 27:
+				case 24:
 
 					variant5001 = MakePublicOplogEntryRevert(RevertParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, DroppedRegion: OplogRegion{Start: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24))), End: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)))}})
 
-				case 28:
+				case 25:
 					value3082 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4))))
 
 					variant5001 = MakePublicOplogEntryCancelPendingInvocation(CancelPendingInvocationParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, IdempotencyKey: value3082})
 
-				case 29:
+				case 26:
 					value3083 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4))))
 
 					variant5001 = MakePublicOplogEntryBeginRemoteTransaction(BeginRemoteTransactionParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, TransactionId: value3083})
 
-				case 30:
+				case 27:
 
 					variant5001 = MakePublicOplogEntryPreCommitRemoteTransaction(RemoteTransactionParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, BeginIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24)))})
 
-				case 31:
+				case 28:
 
 					variant5001 = MakePublicOplogEntryPreRollbackRemoteTransaction(RemoteTransactionParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, BeginIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24)))})
 
-				case 32:
+				case 29:
 
 					variant5001 = MakePublicOplogEntryCommittedRemoteTransaction(RemoteTransactionParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, BeginIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24)))})
 
-				case 33:
+				case 30:
 
 					variant5001 = MakePublicOplogEntryRolledBackRemoteTransaction(RemoteTransactionParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, BeginIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24)))})
 
-				case 34:
+				case 31:
 					value3084 := unsafe.Slice((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4))))
 					value3085 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 2*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 3*4))))
 					var option3087 witTypes.Option[string]
@@ -87816,7 +87595,7 @@ func (self *GetOplog) GetNext() witTypes.Result[witTypes.Option[[]PublicOplogEnt
 
 					variant5001 = MakePublicOplogEntrySnapshot(SnapshotParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Data: SnapshotData{Data: value3084, MimeType: value3085}, FilesystemSnapshot: option3087})
 
-				case 35:
+				case 32:
 					value3088 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 1*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 2*4))))
 					value3089 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 3*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 4*4))))
 					result3092 := make([]witTypes.Tuple2[string, string], 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 6*4))))
@@ -87832,7 +87611,7 @@ func (self *GetOplog) GetNext() witTypes.Result[witTypes.Option[[]PublicOplogEnt
 
 					variant5001 = MakePublicOplogEntryOplogProcessorCheckpoint(OplogProcessorCheckpointParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Plugin: PluginInstallationDescription{EnvironmentPluginGrantId: EnvironmentPluginGrantId{Uuid: golem_core_types.Uuid{HighBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24))), LowBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)))}}, PluginPriority: *(*int32)(unsafe.Add(unsafe.Pointer(base), 40)), PluginName: value3088, PluginVersion: value3089, Parameters: result3092}, TargetAgentId: golem_core_types.AgentId{ComponentId: golem_core_types.ComponentId{Uuid: golem_core_types.Uuid{HighBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), (48 + 6*4)))), LowBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), (56 + 6*4))))}}, AgentId: value3093}, ConfirmedUpTo: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), (64 + 8*4)))), SendingUpTo: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), (72 + 8*4)))), LastBatchStart: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), (80 + 8*4))))})
 
-				case 36:
+				case 33:
 					value3094 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4))))
 					result3125 := make([]golem_api_retry.PredicateNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 4*4))))
 					for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 4*4)))); index++ {
@@ -88347,12 +88126,12 @@ func (self *GetOplog) GetNext() witTypes.Result[witTypes.Option[[]PublicOplogEnt
 
 					variant5001 = MakePublicOplogEntrySetRetryPolicy(SetRetryPolicyParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Policy: golem_api_retry.NamedRetryPolicy{Name: value3094, Priority: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), (24 + 2*4)))), Predicate: golem_api_retry.RetryPredicate{Nodes: result3125}, Policy: golem_api_retry.RetryPolicy{Nodes: result3158}}})
 
-				case 37:
+				case 34:
 					value3159 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4))))
 
 					variant5001 = MakePublicOplogEntryRemoveRetryPolicy(RemoveRetryPolicyParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Name: value3159})
 
-				case 38:
+				case 35:
 					var variant3160 QueuedCardEvent
 					switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24))) {
 					case 0:
@@ -88369,7 +88148,7 @@ func (self *GetOplog) GetNext() witTypes.Result[witTypes.Option[[]PublicOplogEnt
 
 					variant5001 = MakePublicOplogEntryCardEventQueued(CardEventQueuedParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Event: variant3160})
 
-				case 39:
+				case 36:
 					var option3161 witTypes.Option[uint64]
 					switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24))) {
 					case 0:
@@ -88384,19 +88163,19 @@ func (self *GetOplog) GetNext() witTypes.Result[witTypes.Option[[]PublicOplogEnt
 
 					variant5001 = MakePublicOplogEntryCardInstalled(CardInstalledParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, QueuedEventIndex: option3161, CardId: golem_core_types.CardId{Uuid: golem_core_types.Uuid{HighBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 40))), LowBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 48)))}}, WalletGeneration: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 56)))})
 
-				case 40:
+				case 37:
 
 					variant5001 = MakePublicOplogEntryCardInstallFailed(CardInstallFailedParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, QueuedEventIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24))), CardId: golem_core_types.CardId{Uuid: golem_core_types.Uuid{HighBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32))), LowBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 40)))}}, Reason: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 48))))})
 
-				case 41:
+				case 38:
 
 					variant5001 = MakePublicOplogEntryCardRevoked(CardRevokedParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, QueuedEventIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24))), CardId: golem_core_types.CardId{Uuid: golem_core_types.Uuid{HighBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32))), LowBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 40)))}}, WalletGeneration: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 48)))})
 
-				case 42:
+				case 39:
 
 					variant5001 = MakePublicOplogEntryCardExpired(CardExpiredParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, CardId: golem_core_types.CardId{Uuid: golem_core_types.Uuid{HighBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24))), LowBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)))}}, WalletGeneration: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 40)))})
 
-				case 43:
+				case 40:
 					result3337 := make([]golem_core_types.SchemaTypeNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 2*4))))
 					for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 2*4)))); index++ {
 						base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 1*4))))), index*(56+22*4))
@@ -90309,7 +90088,7 @@ func (self *GetOplog) GetNext() witTypes.Result[witTypes.Option[[]PublicOplogEnt
 
 					variant5001 = MakePublicOplogEntryHostStreamFrame(HostStreamFrameParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, ParentStartIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24))), Kind: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 32)))), Payload: golem_core_types.TypedSchemaValue{Graph: golem_core_types.SchemaGraph{TypeNodes: result3337, Defs: result3341, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (32 + 5*4)))}, Value: golem_core_types.SchemaValueTree{ValueNodes: result3365, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (32 + 8*4)))}}})
 
-				case 44:
+				case 41:
 					result3541 := make([]golem_core_types.SchemaTypeNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4))))
 					for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4)))); index++ {
 						base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24)))), index*(56+22*4))
@@ -92235,7 +92014,7 @@ func (self *GetOplog) GetNext() witTypes.Result[witTypes.Option[[]PublicOplogEnt
 
 					variant5001 = MakePublicOplogEntryToolAttachmentRead(ToolAttachmentReadParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Observation: golem_core_types.TypedSchemaValue{Graph: golem_core_types.SchemaGraph{TypeNodes: result3541, Defs: result3545, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (24 + 4*4)))}, Value: golem_core_types.SchemaValueTree{ValueNodes: result3569, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (24 + 7*4)))}}, Payload: option3571})
 
-				case 45:
+				case 42:
 					result3747 := make([]golem_core_types.SchemaTypeNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4))))
 					for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4)))); index++ {
 						base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24)))), index*(56+22*4))
@@ -96058,7 +95837,7 @@ func (self *GetOplog) GetNext() witTypes.Result[witTypes.Option[[]PublicOplogEnt
 
 					variant5001 = MakePublicOplogEntryToolAttachmentControl(ToolAttachmentControlParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Attachment: golem_core_types.TypedSchemaValue{Graph: golem_core_types.SchemaGraph{TypeNodes: result3747, Defs: result3751, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (24 + 4*4)))}, Value: golem_core_types.SchemaValueTree{ValueNodes: result3775, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (24 + 7*4)))}}, Transition: golem_core_types.TypedSchemaValue{Graph: golem_core_types.SchemaGraph{TypeNodes: result3951, Defs: result3955, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (24 + 12*4)))}, Value: golem_core_types.SchemaValueTree{ValueNodes: result3979, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (24 + 15*4)))}}})
 
-				case 46:
+				case 43:
 					result4155 := make([]golem_core_types.SchemaTypeNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4))))
 					for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4)))); index++ {
 						base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24)))), index*(56+22*4))
@@ -97971,7 +97750,7 @@ func (self *GetOplog) GetNext() witTypes.Result[witTypes.Option[[]PublicOplogEnt
 
 					variant5001 = MakePublicOplogEntryStreamRegistered(DurableStreamRecordParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Record: golem_core_types.TypedSchemaValue{Graph: golem_core_types.SchemaGraph{TypeNodes: result4155, Defs: result4159, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (24 + 4*4)))}, Value: golem_core_types.SchemaValueTree{ValueNodes: result4183, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (24 + 7*4)))}}})
 
-				case 47:
+				case 44:
 					result4359 := make([]golem_core_types.SchemaTypeNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4))))
 					for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4)))); index++ {
 						base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24)))), index*(56+22*4))
@@ -99884,7 +99663,7 @@ func (self *GetOplog) GetNext() witTypes.Result[witTypes.Option[[]PublicOplogEnt
 
 					variant5001 = MakePublicOplogEntryStreamItems(DurableStreamRecordParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Record: golem_core_types.TypedSchemaValue{Graph: golem_core_types.SchemaGraph{TypeNodes: result4359, Defs: result4363, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (24 + 4*4)))}, Value: golem_core_types.SchemaValueTree{ValueNodes: result4387, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (24 + 7*4)))}}})
 
-				case 48:
+				case 45:
 					result4563 := make([]golem_core_types.SchemaTypeNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4))))
 					for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4)))); index++ {
 						base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24)))), index*(56+22*4))
@@ -101797,7 +101576,7 @@ func (self *GetOplog) GetNext() witTypes.Result[witTypes.Option[[]PublicOplogEnt
 
 					variant5001 = MakePublicOplogEntryStreamEnd(DurableStreamRecordParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Record: golem_core_types.TypedSchemaValue{Graph: golem_core_types.SchemaGraph{TypeNodes: result4563, Defs: result4567, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (24 + 4*4)))}, Value: golem_core_types.SchemaValueTree{ValueNodes: result4591, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (24 + 7*4)))}}})
 
-				case 49:
+				case 46:
 					result4767 := make([]golem_core_types.SchemaTypeNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4))))
 					for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4)))); index++ {
 						base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24)))), index*(56+22*4))
@@ -103710,7 +103489,7 @@ func (self *GetOplog) GetNext() witTypes.Result[witTypes.Option[[]PublicOplogEnt
 
 					variant5001 = MakePublicOplogEntryStreamCancel(DurableStreamRecordParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Record: golem_core_types.TypedSchemaValue{Graph: golem_core_types.SchemaGraph{TypeNodes: result4767, Defs: result4771, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (24 + 4*4)))}, Value: golem_core_types.SchemaValueTree{ValueNodes: result4795, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (24 + 7*4)))}}})
 
-				case 50:
+				case 47:
 					result4971 := make([]golem_core_types.SchemaTypeNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4))))
 					for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4)))); index++ {
 						base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24)))), index*(56+22*4))
@@ -105623,15 +105402,15 @@ func (self *GetOplog) GetNext() witTypes.Result[witTypes.Option[[]PublicOplogEnt
 
 					variant5001 = MakePublicOplogEntryStreamSession(DurableStreamRecordParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, Record: golem_core_types.TypedSchemaValue{Graph: golem_core_types.SchemaGraph{TypeNodes: result4971, Defs: result4975, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (24 + 4*4)))}, Value: golem_core_types.SchemaValueTree{ValueNodes: result4999, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (24 + 7*4)))}}})
 
-				case 51:
+				case 48:
 
 					variant5001 = MakePublicOplogEntryCompletionDiscarded(CompletionDiscardedParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, StartIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24)))})
 
-				case 52:
+				case 49:
 
 					variant5001 = MakePublicOplogEntryCompletionDelivered(CompletionDeliveredParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, StartIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 24)))})
 
-				case 53:
+				case 50:
 					value5000 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 24))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (24 + 1*4))))
 
 					variant5001 = MakePublicOplogEntrySnapshotConfirmed(SnapshotConfirmedParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 8)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 16)))}, FilesystemSnapshot: value5000})
@@ -105710,7 +105489,7 @@ func (self *SearchOplog) GetNext() witTypes.Result[witTypes.Option[[]witTypes.Tu
 		case 1:
 			result5002 := make([]witTypes.Tuple2[uint64, PublicOplogEntry], 0, *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4))))
 			for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4)))); index++ {
-				base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4))))), index*(160+22*4))
+				base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4))))), index*(136+26*4))
 				var variant5001 PublicOplogEntry
 				switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 8))) {
 				case 0:
@@ -109646,125 +109425,107 @@ func (self *SearchOplog) GetNext() witTypes.Result[witTypes.Option[[]witTypes.Tu
 					default:
 						panic("unreachable")
 					}
-					var variant427 WrappedFunctionType
-					switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (96 + 10*4)))) {
+					var variant425 WrappedFunctionType
+					switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (88 + 11*4)))) {
 					case 0:
 
-						variant427 = MakeWrappedFunctionTypeReadLocal()
+						variant425 = MakeWrappedFunctionTypeReadLocal()
 
 					case 1:
 
-						variant427 = MakeWrappedFunctionTypeWriteLocal()
+						variant425 = MakeWrappedFunctionTypeWriteLocal()
 
 					case 2:
 
-						variant427 = MakeWrappedFunctionTypeReadRemote()
+						variant425 = MakeWrappedFunctionTypeReadRemote()
 
 					case 3:
 
-						variant427 = MakeWrappedFunctionTypeWriteRemote()
-
-					case 4:
-						var option425 witTypes.Option[uint64]
-						switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (104 + 10*4)))) {
-						case 0:
-
-							option425 = witTypes.None[uint64]()
-						case 1:
-
-							option425 = witTypes.Some[uint64](uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), (112 + 10*4)))))
-						default:
-							panic("unreachable")
-						}
-
-						variant427 = MakeWrappedFunctionTypeWriteRemoteBatched(option425)
-
-					case 5:
-						var option426 witTypes.Option[uint64]
-						switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (104 + 10*4)))) {
-						case 0:
-
-							option426 = witTypes.None[uint64]()
-						case 1:
-
-							option426 = witTypes.Some[uint64](uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), (112 + 10*4)))))
-						default:
-							panic("unreachable")
-						}
-
-						variant427 = MakeWrappedFunctionTypeWriteRemoteTransaction(option426)
+						variant425 = MakeWrappedFunctionTypeWriteRemote()
 
 					default:
 						panic("unreachable")
 					}
-					var option443 witTypes.Option[SpanStarted]
-					switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 10*4)))) {
+					var option441 witTypes.Option[SpanStarted]
+					switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (88 + 12*4)))) {
 					case 0:
 
-						option443 = witTypes.None[SpanStarted]()
+						option441 = witTypes.None[SpanStarted]()
 					case 1:
-						value428 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (128 + 10*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (128 + 11*4))))
-						value429 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (128 + 12*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (128 + 13*4))))
-						result431 := make([]string, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (128 + 15*4))))
-						for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (128 + 15*4)))); index++ {
-							base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (128 + 14*4))))), index*(2*4))
-							value430 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
+						value426 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (96 + 12*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (96 + 13*4))))
+						value427 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (96 + 14*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (96 + 15*4))))
+						result429 := make([]string, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (96 + 17*4))))
+						for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (96 + 17*4)))); index++ {
+							base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (96 + 16*4))))), index*(2*4))
+							value428 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
 
-							result431 = append(result431, value430)
+							result429 = append(result429, value428)
 						}
 
-						var option433 witTypes.Option[string]
-						switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (128 + 16*4)))) {
+						var option431 witTypes.Option[string]
+						switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (96 + 18*4)))) {
 						case 0:
 
-							option433 = witTypes.None[string]()
+							option431 = witTypes.None[string]()
 						case 1:
-							value432 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (128 + 17*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (128 + 18*4))))
+							value430 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (96 + 19*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (96 + 20*4))))
 
-							option433 = witTypes.Some[string](value432)
+							option431 = witTypes.Some[string](value430)
 						default:
 							panic("unreachable")
 						}
-						result438 := make([]SpanLink, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (128 + 20*4))))
-						for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (128 + 20*4)))); index++ {
-							base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (128 + 19*4))))), index*(6*4))
-							value434 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
-							value435 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (3 * 4))))
-							result437 := make([]string, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (5 * 4))))
+						result436 := make([]SpanLink, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (96 + 22*4))))
+						for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (96 + 22*4)))); index++ {
+							base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (96 + 21*4))))), index*(6*4))
+							value432 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
+							value433 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (3 * 4))))
+							result435 := make([]string, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (5 * 4))))
 							for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (5 * 4)))); index++ {
 								base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (4 * 4))))), index*(2*4))
-								value436 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
+								value434 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
 
-								result437 = append(result437, value436)
+								result435 = append(result435, value434)
 							}
 
-							result438 = append(result438, SpanLink{TraceId: value434, SpanId: value435, TraceStates: result437})
+							result436 = append(result436, SpanLink{TraceId: value432, SpanId: value433, TraceStates: result435})
 						}
 
-						result442 := make([]golem_api_context.Attribute, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (152 + 21*4))))
-						for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (152 + 21*4)))); index++ {
-							base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (152 + 20*4))))), index*(5*4))
-							value439 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
-							var variant441 golem_api_context.AttributeValue
+						result440 := make([]golem_api_context.Attribute, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 23*4))))
+						for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 23*4)))); index++ {
+							base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 22*4))))), index*(5*4))
+							value437 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
+							var variant439 golem_api_context.AttributeValue
 							switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (2 * 4)))) {
 							case 0:
-								value440 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (3 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (4 * 4))))
+								value438 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (3 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (4 * 4))))
 
-								variant441 = golem_api_context.MakeAttributeValueString(value440)
+								variant439 = golem_api_context.MakeAttributeValueString(value438)
 
 							default:
 								panic("unreachable")
 							}
 
-							result442 = append(result442, golem_api_context.Attribute{Key: value439, Value: variant441})
+							result440 = append(result440, golem_api_context.Attribute{Key: value437, Value: variant439})
 						}
 
-						option443 = witTypes.Some[SpanStarted](SpanStarted{SpanId: value428, TraceId: value429, TraceStates: result431, ParentSpanId: option433, Links: result438, StartedAt: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), (136 + 20*4))), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), (144 + 20*4))))}, Attributes: result442, Kind: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (152 + 22*4)))))})
+						option441 = witTypes.Some[SpanStarted](SpanStarted{SpanId: value426, TraceId: value427, TraceStates: result429, ParentSpanId: option431, Links: result436, StartedAt: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), (104 + 22*4))), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), (112 + 22*4))))}, Attributes: result440, Kind: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (120 + 24*4)))))})
+					default:
+						panic("unreachable")
+					}
+					var option443 witTypes.Option[string]
+					switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (128 + 24*4)))) {
+					case 0:
+
+						option443 = witTypes.None[string]()
+					case 1:
+						value442 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (128 + 25*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (128 + 26*4))))
+
+						option443 = witTypes.Some[string](value442)
 					default:
 						panic("unreachable")
 					}
 
-					variant5001 = MakePublicOplogEntryStart(StartParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, ParentStartIndex: option216, FunctionName: value217, InvocationId: option218, ObservationalOwner: option219, Request: option424, DurableFunctionType: variant427, SpanStarted: option443})
+					variant5001 = MakePublicOplogEntryStart(StartParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, ParentStartIndex: option216, FunctionName: value217, InvocationId: option218, ObservationalOwner: option219, Request: option424, DurableFunctionType: variant425, SpanStarted: option441, Denial: option443})
 
 				case 2:
 					var option648 witTypes.Option[golem_core_types.TypedSchemaValue]
@@ -127509,14 +127270,14 @@ func (self *SearchOplog) GetNext() witTypes.Result[witTypes.Option[[]witTypes.Tu
 				case 7:
 					value2375 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 1*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 2*4))))
 					var option2378 witTypes.Option[RetryPolicyState]
-					switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 3*4)))) {
+					switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 2*4)))) {
 					case 0:
 
 						option2378 = witTypes.None[RetryPolicyState]()
 					case 1:
-						result2377 := make([]StateNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 5*4))))
-						for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 5*4)))); index++ {
-							base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 4*4))))), index*16)
+						result2377 := make([]StateNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 4*4))))
+						for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 4*4)))); index++ {
+							base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 3*4))))), index*16)
 							var variant2376 StateNode
 							switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))) {
 							case 0:
@@ -127555,7 +127316,7 @@ func (self *SearchOplog) GetNext() witTypes.Result[witTypes.Option[[]witTypes.Tu
 						panic("unreachable")
 					}
 
-					variant5001 = MakePublicOplogEntryError(ErrorParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, Kind: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 32)))), Error: value2375, RetryFrom: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), (40 + 2*4)))), InsideAtomicRegion: (uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 2*4)))) != 0), RetryPolicyState: option2378})
+					variant5001 = MakePublicOplogEntryError(ErrorParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, Kind: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 32)))), Error: value2375, RetryFrom: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), (40 + 2*4)))), RetryPolicyState: option2378})
 
 				case 8:
 
@@ -127563,29 +127324,17 @@ func (self *SearchOplog) GetNext() witTypes.Result[witTypes.Option[[]witTypes.Tu
 
 				case 9:
 
-					variant5001 = MakePublicOplogEntryNoOp(Timestamp{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}})
+					variant5001 = MakePublicOplogEntryJump(JumpParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, Jump: OplogRegion{Start: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32))), End: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 40)))}})
 
 				case 10:
 
-					variant5001 = MakePublicOplogEntryJump(JumpParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, Jump: OplogRegion{Start: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32))), End: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 40)))}})
+					variant5001 = MakePublicOplogEntryInterrupted(Timestamp{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}})
 
 				case 11:
 
-					variant5001 = MakePublicOplogEntryInterrupted(Timestamp{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}})
-
-				case 12:
-
 					variant5001 = MakePublicOplogEntryExited(Timestamp{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}})
 
-				case 13:
-
-					variant5001 = MakePublicOplogEntryBeginAtomicRegion(Timestamp{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}})
-
-				case 14:
-
-					variant5001 = MakePublicOplogEntryEndAtomicRegion(EndAtomicRegionParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, BeginIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)))})
-
-				case 15:
+				case 12:
 					var variant3046 AgentInvocation
 					switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 32))) {
 					case 0:
@@ -133596,7 +133345,7 @@ func (self *SearchOplog) GetNext() witTypes.Result[witTypes.Option[[]witTypes.Tu
 
 					variant5001 = MakePublicOplogEntryPendingAgentInvocation(PendingAgentInvocationParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, Invocation: variant3046})
 
-				case 16:
+				case 13:
 					var variant3051 UpdateDescription
 					switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 40))) {
 					case 0:
@@ -133631,7 +133380,7 @@ func (self *SearchOplog) GetNext() witTypes.Result[witTypes.Option[[]witTypes.Tu
 
 					variant5001 = MakePublicOplogEntryPendingUpdate(PendingUpdateParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, TargetRevision: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32))), Description: variant3051, UpdateAttemptIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), (40 + 8*4))))})
 
-				case 17:
+				case 14:
 					result3057 := make([]PluginInstallationDescription, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 1*4))))
 					for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 1*4)))); index++ {
 						base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 48)))), index*(24+6*4))
@@ -133663,7 +133412,7 @@ func (self *SearchOplog) GetNext() witTypes.Result[witTypes.Option[[]witTypes.Tu
 
 					variant5001 = MakePublicOplogEntrySuccessfulUpdate(SuccessfulUpdateParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, TargetRevision: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32))), NewComponentSize: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 40))), NewActivePlugins: result3057, SnapshotAssistedDetails: option3058})
 
-				case 18:
+				case 15:
 					var option3060 witTypes.Option[string]
 					switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 40))) {
 					case 0:
@@ -133701,23 +133450,23 @@ func (self *SearchOplog) GetNext() witTypes.Result[witTypes.Option[[]witTypes.Tu
 
 					variant5001 = MakePublicOplogEntryFailedUpdate(FailedUpdateParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, TargetRevision: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32))), Details: option3060, SnapshotAssistedDetails: option3061, UpdateAttemptIndex: option3062})
 
-				case 19:
+				case 16:
 
 					variant5001 = MakePublicOplogEntryGrowMemory(GrowMemoryParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, Delta: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)))})
 
-				case 20:
+				case 17:
 					value3063 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 40))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 1*4))))
 					value3064 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 2*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 3*4))))
 
 					variant5001 = MakePublicOplogEntryCreateResource(CreateResourceParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, Id: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32))), Name: value3063, Owner: value3064})
 
-				case 21:
+				case 18:
 					value3065 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 40))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 1*4))))
 					value3066 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 2*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 3*4))))
 
 					variant5001 = MakePublicOplogEntryDropResource(DropResourceParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, Id: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32))), Name: value3065, Owner: value3066})
 
-				case 22:
+				case 19:
 					value3067 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 1*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 2*4))))
 					value3068 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 3*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 4*4))))
 					var option3071 witTypes.Option[LogTraceContext]
@@ -133736,15 +133485,15 @@ func (self *SearchOplog) GetNext() witTypes.Result[witTypes.Option[[]witTypes.Tu
 
 					variant5001 = MakePublicOplogEntryLog(LogParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, Level: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 32)))), Context: value3067, Message: value3068, TraceContext: option3071})
 
-				case 23:
+				case 20:
 
 					variant5001 = MakePublicOplogEntryRestart(Timestamp{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}})
 
-				case 24:
+				case 21:
 
 					variant5001 = MakePublicOplogEntryResumed(Timestamp{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}})
 
-				case 25:
+				case 22:
 					value3072 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 1*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 2*4))))
 					value3073 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 3*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 4*4))))
 					result3076 := make([]witTypes.Tuple2[string, string], 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 6*4))))
@@ -133758,7 +133507,7 @@ func (self *SearchOplog) GetNext() witTypes.Result[witTypes.Option[[]witTypes.Tu
 
 					variant5001 = MakePublicOplogEntryActivatePlugin(ActivatePluginParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, Plugin: PluginInstallationDescription{EnvironmentPluginGrantId: EnvironmentPluginGrantId{Uuid: golem_core_types.Uuid{HighBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32))), LowBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 40)))}}, PluginPriority: *(*int32)(unsafe.Add(unsafe.Pointer(base), 48)), PluginName: value3072, PluginVersion: value3073, Parameters: result3076}})
 
-				case 26:
+				case 23:
 					value3077 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 1*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 2*4))))
 					value3078 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 3*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 4*4))))
 					result3081 := make([]witTypes.Tuple2[string, string], 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 6*4))))
@@ -133772,37 +133521,37 @@ func (self *SearchOplog) GetNext() witTypes.Result[witTypes.Option[[]witTypes.Tu
 
 					variant5001 = MakePublicOplogEntryDeactivatePlugin(DeactivatePluginParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, Plugin: PluginInstallationDescription{EnvironmentPluginGrantId: EnvironmentPluginGrantId{Uuid: golem_core_types.Uuid{HighBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32))), LowBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 40)))}}, PluginPriority: *(*int32)(unsafe.Add(unsafe.Pointer(base), 48)), PluginName: value3077, PluginVersion: value3078, Parameters: result3081}})
 
-				case 27:
+				case 24:
 
 					variant5001 = MakePublicOplogEntryRevert(RevertParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, DroppedRegion: OplogRegion{Start: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32))), End: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 40)))}})
 
-				case 28:
+				case 25:
 					value3082 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 32))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 1*4))))
 
 					variant5001 = MakePublicOplogEntryCancelPendingInvocation(CancelPendingInvocationParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, IdempotencyKey: value3082})
 
-				case 29:
+				case 26:
 					value3083 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 32))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 1*4))))
 
 					variant5001 = MakePublicOplogEntryBeginRemoteTransaction(BeginRemoteTransactionParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, TransactionId: value3083})
 
-				case 30:
+				case 27:
 
 					variant5001 = MakePublicOplogEntryPreCommitRemoteTransaction(RemoteTransactionParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, BeginIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)))})
 
-				case 31:
+				case 28:
 
 					variant5001 = MakePublicOplogEntryPreRollbackRemoteTransaction(RemoteTransactionParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, BeginIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)))})
 
-				case 32:
+				case 29:
 
 					variant5001 = MakePublicOplogEntryCommittedRemoteTransaction(RemoteTransactionParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, BeginIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)))})
 
-				case 33:
+				case 30:
 
 					variant5001 = MakePublicOplogEntryRolledBackRemoteTransaction(RemoteTransactionParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, BeginIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)))})
 
-				case 34:
+				case 31:
 					value3084 := unsafe.Slice((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 32))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 1*4))))
 					value3085 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 2*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 3*4))))
 					var option3087 witTypes.Option[string]
@@ -133820,7 +133569,7 @@ func (self *SearchOplog) GetNext() witTypes.Result[witTypes.Option[[]witTypes.Tu
 
 					variant5001 = MakePublicOplogEntrySnapshot(SnapshotParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, Data: SnapshotData{Data: value3084, MimeType: value3085}, FilesystemSnapshot: option3087})
 
-				case 35:
+				case 32:
 					value3088 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 1*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 2*4))))
 					value3089 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 3*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 4*4))))
 					result3092 := make([]witTypes.Tuple2[string, string], 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (48 + 6*4))))
@@ -133836,7 +133585,7 @@ func (self *SearchOplog) GetNext() witTypes.Result[witTypes.Option[[]witTypes.Tu
 
 					variant5001 = MakePublicOplogEntryOplogProcessorCheckpoint(OplogProcessorCheckpointParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, Plugin: PluginInstallationDescription{EnvironmentPluginGrantId: EnvironmentPluginGrantId{Uuid: golem_core_types.Uuid{HighBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32))), LowBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 40)))}}, PluginPriority: *(*int32)(unsafe.Add(unsafe.Pointer(base), 48)), PluginName: value3088, PluginVersion: value3089, Parameters: result3092}, TargetAgentId: golem_core_types.AgentId{ComponentId: golem_core_types.ComponentId{Uuid: golem_core_types.Uuid{HighBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), (56 + 6*4)))), LowBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), (64 + 6*4))))}}, AgentId: value3093}, ConfirmedUpTo: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), (72 + 8*4)))), SendingUpTo: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), (80 + 8*4)))), LastBatchStart: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), (88 + 8*4))))})
 
-				case 36:
+				case 33:
 					value3094 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 32))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 1*4))))
 					result3125 := make([]golem_api_retry.PredicateNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 4*4))))
 					for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 4*4)))); index++ {
@@ -134351,12 +134100,12 @@ func (self *SearchOplog) GetNext() witTypes.Result[witTypes.Option[[]witTypes.Tu
 
 					variant5001 = MakePublicOplogEntrySetRetryPolicy(SetRetryPolicyParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, Policy: golem_api_retry.NamedRetryPolicy{Name: value3094, Priority: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), (32 + 2*4)))), Predicate: golem_api_retry.RetryPredicate{Nodes: result3125}, Policy: golem_api_retry.RetryPolicy{Nodes: result3158}}})
 
-				case 37:
+				case 34:
 					value3159 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 32))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 1*4))))
 
 					variant5001 = MakePublicOplogEntryRemoveRetryPolicy(RemoveRetryPolicyParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, Name: value3159})
 
-				case 38:
+				case 35:
 					var variant3160 QueuedCardEvent
 					switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 32))) {
 					case 0:
@@ -134373,7 +134122,7 @@ func (self *SearchOplog) GetNext() witTypes.Result[witTypes.Option[[]witTypes.Tu
 
 					variant5001 = MakePublicOplogEntryCardEventQueued(CardEventQueuedParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, Event: variant3160})
 
-				case 39:
+				case 36:
 					var option3161 witTypes.Option[uint64]
 					switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 32))) {
 					case 0:
@@ -134388,19 +134137,19 @@ func (self *SearchOplog) GetNext() witTypes.Result[witTypes.Option[[]witTypes.Tu
 
 					variant5001 = MakePublicOplogEntryCardInstalled(CardInstalledParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, QueuedEventIndex: option3161, CardId: golem_core_types.CardId{Uuid: golem_core_types.Uuid{HighBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 48))), LowBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 56)))}}, WalletGeneration: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 64)))})
 
-				case 40:
+				case 37:
 
 					variant5001 = MakePublicOplogEntryCardInstallFailed(CardInstallFailedParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, QueuedEventIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32))), CardId: golem_core_types.CardId{Uuid: golem_core_types.Uuid{HighBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 40))), LowBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 48)))}}, Reason: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 56))))})
 
-				case 41:
+				case 38:
 
 					variant5001 = MakePublicOplogEntryCardRevoked(CardRevokedParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, QueuedEventIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32))), CardId: golem_core_types.CardId{Uuid: golem_core_types.Uuid{HighBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 40))), LowBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 48)))}}, WalletGeneration: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 56)))})
 
-				case 42:
+				case 39:
 
 					variant5001 = MakePublicOplogEntryCardExpired(CardExpiredParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, CardId: golem_core_types.CardId{Uuid: golem_core_types.Uuid{HighBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32))), LowBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 40)))}}, WalletGeneration: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 48)))})
 
-				case 43:
+				case 40:
 					result3337 := make([]golem_core_types.SchemaTypeNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 2*4))))
 					for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 2*4)))); index++ {
 						base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (40 + 1*4))))), index*(56+22*4))
@@ -136313,7 +136062,7 @@ func (self *SearchOplog) GetNext() witTypes.Result[witTypes.Option[[]witTypes.Tu
 
 					variant5001 = MakePublicOplogEntryHostStreamFrame(HostStreamFrameParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, ParentStartIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32))), Kind: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 40)))), Payload: golem_core_types.TypedSchemaValue{Graph: golem_core_types.SchemaGraph{TypeNodes: result3337, Defs: result3341, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (40 + 5*4)))}, Value: golem_core_types.SchemaValueTree{ValueNodes: result3365, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (40 + 8*4)))}}})
 
-				case 44:
+				case 41:
 					result3541 := make([]golem_core_types.SchemaTypeNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 1*4))))
 					for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 1*4)))); index++ {
 						base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 32)))), index*(56+22*4))
@@ -138239,7 +137988,7 @@ func (self *SearchOplog) GetNext() witTypes.Result[witTypes.Option[[]witTypes.Tu
 
 					variant5001 = MakePublicOplogEntryToolAttachmentRead(ToolAttachmentReadParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, Observation: golem_core_types.TypedSchemaValue{Graph: golem_core_types.SchemaGraph{TypeNodes: result3541, Defs: result3545, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (32 + 4*4)))}, Value: golem_core_types.SchemaValueTree{ValueNodes: result3569, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (32 + 7*4)))}}, Payload: option3571})
 
-				case 45:
+				case 42:
 					result3747 := make([]golem_core_types.SchemaTypeNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 1*4))))
 					for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 1*4)))); index++ {
 						base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 32)))), index*(56+22*4))
@@ -142062,7 +141811,7 @@ func (self *SearchOplog) GetNext() witTypes.Result[witTypes.Option[[]witTypes.Tu
 
 					variant5001 = MakePublicOplogEntryToolAttachmentControl(ToolAttachmentControlParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, Attachment: golem_core_types.TypedSchemaValue{Graph: golem_core_types.SchemaGraph{TypeNodes: result3747, Defs: result3751, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (32 + 4*4)))}, Value: golem_core_types.SchemaValueTree{ValueNodes: result3775, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (32 + 7*4)))}}, Transition: golem_core_types.TypedSchemaValue{Graph: golem_core_types.SchemaGraph{TypeNodes: result3951, Defs: result3955, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (32 + 12*4)))}, Value: golem_core_types.SchemaValueTree{ValueNodes: result3979, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (32 + 15*4)))}}})
 
-				case 46:
+				case 43:
 					result4155 := make([]golem_core_types.SchemaTypeNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 1*4))))
 					for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 1*4)))); index++ {
 						base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 32)))), index*(56+22*4))
@@ -143975,7 +143724,7 @@ func (self *SearchOplog) GetNext() witTypes.Result[witTypes.Option[[]witTypes.Tu
 
 					variant5001 = MakePublicOplogEntryStreamRegistered(DurableStreamRecordParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, Record: golem_core_types.TypedSchemaValue{Graph: golem_core_types.SchemaGraph{TypeNodes: result4155, Defs: result4159, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (32 + 4*4)))}, Value: golem_core_types.SchemaValueTree{ValueNodes: result4183, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (32 + 7*4)))}}})
 
-				case 47:
+				case 44:
 					result4359 := make([]golem_core_types.SchemaTypeNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 1*4))))
 					for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 1*4)))); index++ {
 						base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 32)))), index*(56+22*4))
@@ -145888,7 +145637,7 @@ func (self *SearchOplog) GetNext() witTypes.Result[witTypes.Option[[]witTypes.Tu
 
 					variant5001 = MakePublicOplogEntryStreamItems(DurableStreamRecordParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, Record: golem_core_types.TypedSchemaValue{Graph: golem_core_types.SchemaGraph{TypeNodes: result4359, Defs: result4363, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (32 + 4*4)))}, Value: golem_core_types.SchemaValueTree{ValueNodes: result4387, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (32 + 7*4)))}}})
 
-				case 48:
+				case 45:
 					result4563 := make([]golem_core_types.SchemaTypeNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 1*4))))
 					for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 1*4)))); index++ {
 						base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 32)))), index*(56+22*4))
@@ -147801,7 +147550,7 @@ func (self *SearchOplog) GetNext() witTypes.Result[witTypes.Option[[]witTypes.Tu
 
 					variant5001 = MakePublicOplogEntryStreamEnd(DurableStreamRecordParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, Record: golem_core_types.TypedSchemaValue{Graph: golem_core_types.SchemaGraph{TypeNodes: result4563, Defs: result4567, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (32 + 4*4)))}, Value: golem_core_types.SchemaValueTree{ValueNodes: result4591, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (32 + 7*4)))}}})
 
-				case 49:
+				case 46:
 					result4767 := make([]golem_core_types.SchemaTypeNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 1*4))))
 					for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 1*4)))); index++ {
 						base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 32)))), index*(56+22*4))
@@ -149714,7 +149463,7 @@ func (self *SearchOplog) GetNext() witTypes.Result[witTypes.Option[[]witTypes.Tu
 
 					variant5001 = MakePublicOplogEntryStreamCancel(DurableStreamRecordParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, Record: golem_core_types.TypedSchemaValue{Graph: golem_core_types.SchemaGraph{TypeNodes: result4767, Defs: result4771, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (32 + 4*4)))}, Value: golem_core_types.SchemaValueTree{ValueNodes: result4795, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (32 + 7*4)))}}})
 
-				case 50:
+				case 47:
 					result4971 := make([]golem_core_types.SchemaTypeNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 1*4))))
 					for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 1*4)))); index++ {
 						base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 32)))), index*(56+22*4))
@@ -151627,15 +151376,15 @@ func (self *SearchOplog) GetNext() witTypes.Result[witTypes.Option[[]witTypes.Tu
 
 					variant5001 = MakePublicOplogEntryStreamSession(DurableStreamRecordParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, Record: golem_core_types.TypedSchemaValue{Graph: golem_core_types.SchemaGraph{TypeNodes: result4971, Defs: result4975, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (32 + 4*4)))}, Value: golem_core_types.SchemaValueTree{ValueNodes: result4999, Root: *(*int32)(unsafe.Add(unsafe.Pointer(base), (32 + 7*4)))}}})
 
-				case 51:
+				case 48:
 
 					variant5001 = MakePublicOplogEntryCompletionDiscarded(CompletionDiscardedParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, StartIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)))})
 
-				case 52:
+				case 49:
 
 					variant5001 = MakePublicOplogEntryCompletionDelivered(CompletionDeliveredParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, StartIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 32)))})
 
-				case 53:
+				case 50:
 					value5000 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 32))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (32 + 1*4))))
 
 					variant5001 = MakePublicOplogEntrySnapshotConfirmed(SnapshotConfirmedParameters{Timestamp: wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(base), 16)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(base), 24)))}, FilesystemSnapshot: value5000})

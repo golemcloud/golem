@@ -174,6 +174,7 @@ impl<U: 'static, Ctx: WorkerCtx> StreamProducer<U> for AttachmentInputProducer<U
                 let ctx = (self.getter)(store.data_mut());
                 let delivery = InputObservationDelivery {
                     replay: ctx.state.replay_state.clone(),
+                    guest_order: ctx.guest_read_order(),
                     activity: ctx.tail_work_tracker().activity(),
                     runtime_teardown: ctx.stream_runtime_teardown_probe(),
                     cleanup_sink: ctx
@@ -182,7 +183,6 @@ impl<U: 'static, Ctx: WorkerCtx> StreamProducer<U> for AttachmentInputProducer<U
                         .expect("worker cleanup queue"),
                     trap_context: DurableCallTrapContext {
                         retry_from: InFunctionRetryHost::current_retry_point(ctx),
-                        in_atomic_region: InFunctionRetryHost::in_atomic_region(ctx),
                     },
                     live_call_permit: LiveCallPermit::new(ctx.state.live_host_call_counter()),
                 };
@@ -325,7 +325,7 @@ impl<Ctx: WorkerCtx> PrepareAttachmentObservation<Ctx> {
                 )
                 .await?;
             if let Some((index, _)) = boundary {
-                let entry = self.oplog.read(index).await;
+                let entry = self.oplog.read(index).await?;
                 if read.observation != self.observation
                     || entry.entity_parent_start_index() != self.parent
                 {
@@ -550,6 +550,7 @@ impl NativeAttachmentInput {
                     capacity: self.controller.metadata().capacity_bytes,
                     delivery: InputObservationDelivery {
                         replay: ctx.state.replay_state.clone(),
+                        guest_order: None,
                         activity: ctx.tail_work_tracker().activity(),
                         runtime_teardown: ctx.stream_runtime_teardown_probe(),
                         cleanup_sink: ctx
@@ -558,7 +559,6 @@ impl NativeAttachmentInput {
                             .expect("worker cleanup queue"),
                         trap_context: DurableCallTrapContext {
                             retry_from: InFunctionRetryHost::current_retry_point(ctx),
-                            in_atomic_region: InFunctionRetryHost::in_atomic_region(ctx),
                         },
                         live_call_permit: LiveCallPermit::new(ctx.state.live_host_call_counter()),
                     },

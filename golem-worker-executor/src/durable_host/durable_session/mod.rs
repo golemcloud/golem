@@ -43,6 +43,7 @@ use crate::durable_host::stream_session::{
 use crate::durable_host::stream_transport::{LiveStreamEndpoint, SourceLifecycle};
 use crate::durable_host::tail_work::TailActivity;
 use crate::durable_host::{BeginReplayToLive, DurableWorkerCtx, DurableWorkerCtxView};
+use crate::preview2::golem::tool::host::ByteStreamFailure;
 use crate::services::oplog::{Oplog, OplogOps};
 use crate::services::rpc::Rpc;
 use crate::worker::suspension::{ExternalActivity, RuntimeSource, RuntimeStore};
@@ -75,9 +76,9 @@ use golem_common::base_model::durable_stream::{
 use golem_common::base_model::oplog::OplogEntry;
 use golem_common::model::Timestamp;
 use golem_common::model::entity::OwnerRuntime;
+use golem_common::model::oplog::OplogIndex;
 use golem_common::model::oplog::payload::OplogPayload;
 use golem_common::model::oplog::payload::types::SerializableToolAdmissionRefusal;
-use golem_common::model::oplog::{DurableFunctionType, OplogIndex};
 use golem_schema::proto::golem::schema::SchemaValue as ProtoSchemaValue;
 use golem_schema::schema::wit::{encode_value_with_streams, wire};
 use golem_schema::schema::{SchemaFingerprintV1, SchemaGraph, SchemaType, schema_fingerprint_v1};
@@ -144,7 +145,7 @@ pub struct StreamSession {
     input_schema: Option<Arc<DurableInputSchema>>,
     rpc: Option<Arc<dyn Rpc>>,
     consumer_journal: Option<Arc<dyn DurableStreamConsumerJournal>>,
-    auth_ctx: Option<AuthCtx>,
+    auth_ctx: Option<Arc<AuthCtx>>,
     runtime_source: Option<RuntimeSource>,
     require_root_attachment_before_production: bool,
     next_transport_stream_id: Arc<AtomicU64>,
@@ -560,7 +561,7 @@ impl StreamSession {
     }
 
     /// Preserves the original consumer authorization for routed source operations.
-    pub fn with_auth_ctx(mut self, auth_ctx: AuthCtx) -> Self {
+    pub fn with_auth_ctx(mut self, auth_ctx: Arc<AuthCtx>) -> Self {
         self.auth_ctx = Some(auth_ctx);
         self
     }
@@ -1301,7 +1302,7 @@ impl StreamSession {
                                 "durable initial attachment has no pending invocation".to_string()
                             })?
                         )
-                        .await,
+                        .await?,
                     OplogEntry::PendingAgentInvocation { idempotency_key, .. }
                         if idempotency_key == self.session_key.idempotency_key
                 ))
@@ -2033,7 +2034,7 @@ impl StreamSession {
                     error = %error,
                     "Rejecting durable input items"
                 );
-                return Err(SessionError::from(error.to_string()));
+                return Err(SessionError::from(error));
             }
         };
         let mut nested_mappings = Vec::with_capacity(nested_transport_ids.len());
@@ -2168,7 +2169,7 @@ impl StreamSession {
                     error = %error,
                     "Rejecting durable input end"
                 );
-                Err(SessionError::from(error.to_string()))
+                Err(SessionError::from(error))
             }
         }
     }
@@ -4992,13 +4993,12 @@ impl StreamSession {
                     bytes.push(value);
                     let flush_deadline = tokio::time::Instant::now() + PACKED_U8_OUTPUT_FLUSH_DELAY;
                     while bytes.len() < MAX_PACKED_U8_STREAM_ITEM_SIZE {
-                        let next = match tokio::time::timeout_at(flush_deadline, reader.next())
-                            .await
-                        {
-                            Ok(Ok(Some(next))) => next,
-                            Ok(Ok(None)) | Err(_) => break,
-                            Ok(Err(error)) => return Err(SessionError::from(error.to_string())),
-                        };
+                        let next =
+                            match tokio::time::timeout_at(flush_deadline, reader.next()).await {
+                                Ok(Ok(Some(next))) => next,
+                                Ok(Ok(None)) | Err(_) => break,
+                                Ok(Err(error)) => return Err(SessionError::from(error)),
+                            };
                         let expected_sequence = first_sequence
                             .checked_add(bytes.len() as u64)
                             .ok_or_else(|| "packed-u8 output sequence overflow".to_string())?;
@@ -5389,7 +5389,7 @@ impl StreamSession {
         let horizon = self.oplog.current_oplog_index().await;
         while covered < horizon {
             let count = (horizon.as_u64() - covered.as_u64()).min(1024);
-            for (index, entry) in self.oplog.read_exact(covered.next(), count).await {
+            for (index, entry) in self.oplog.read_exact(covered.next(), count).await? {
                 if self
                     .producer
                     .fork_lineage
@@ -6193,6 +6193,24 @@ type DurableReceiveFuture = BoxFuture<'static, Result<DurableInputRead, DurableR
 
 struct ReceiveGuard {
     _live_call: LiveCallPermit,
+    interrupt: Option<crate::durable_host::stream_transport::FrontendInterrupt>,
+}
+
+async fn await_first_durable_source<F: Future + Send>(
+    native: F,
+    guard: &mut Option<ReceiveGuard>,
+) -> Result<F::Output, InterruptKind>
+where
+    F::Output: Send,
+{
+    match guard.as_mut().and_then(|guard| guard.interrupt.as_mut()) {
+        Some(interrupt) => tokio::select! {
+            biased;
+            result = native => Ok(result),
+            kind = interrupt => Err(kind),
+        },
+        None => Ok(native.await),
+    }
 }
 
 struct DurableReadWait {
@@ -6249,12 +6267,17 @@ pub struct DurableInputProducer {
     dropping: bool,
     drop_event_sink: Option<mpsc::UnboundedSender<DropEvent>>,
     runtime_teardown: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Receives the reason of a cancel by the input's producer before the end is returned.
+    producer_cancel: Option<Arc<OnceLock<StreamCancelReason>>>,
+    /// See [`Self::with_pending_reads_past_a_completed_record`].
+    pending_past_a_completed_record: bool,
 }
 
 struct PrepareInputObservation {
     observation: PendingConsumerObservation,
     streams: StreamSession,
     replay: ReplayState,
+    guest_order: Option<super::replay_state::GuestReadOrder>,
     activity: TailActivity,
     result: oneshot::Sender<Result<StreamReadObserver, WorkerExecutorError>>,
     runtime_teardown: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -6322,6 +6345,7 @@ impl PrepareInputObservation {
         }
         InputObservationDelivery {
             replay: self.replay,
+            guest_order: self.guest_order,
             activity: self.activity,
             runtime_teardown: self.runtime_teardown,
             cleanup_sink: self.cleanup_sink,
@@ -6507,6 +6531,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> AccessorTask<U, HasSelf<DurableWorkerCtx
                 let ctx = access.get();
                 ReceiveGuard {
                     _live_call: LiveCallPermit::new(ctx.state.live_host_call_counter()),
+                    interrupt: Some(ctx.create_interrupt_signal()),
                 }
             }))
         };
@@ -6655,7 +6680,42 @@ impl DurableInputProducer {
             dropping: false,
             drop_event_sink: None,
             runtime_teardown: Arc::new(|| false),
+            producer_cancel: None,
+            pending_past_a_completed_record: false,
         }
+    }
+
+    /// Reports the reason of a cancel by the input's producer through `reason`. The reader still
+    /// reads the end of the input; a reader whose ABI has a failure item can read the reason
+    /// as one.
+    pub(crate) fn with_producer_cancel_observer(
+        mut self,
+        reason: Arc<OnceLock<StreamCancelReason>>,
+    ) -> Self {
+        self.producer_cancel = Some(reason);
+        self
+    }
+
+    /// Tells the producer when its Store is torn down, without cleanup on drop: a producer that
+    /// is dropped unread then cancels nothing.
+    pub(crate) fn with_runtime_teardown(
+        mut self,
+        runtime_teardown: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Self {
+        self.runtime_teardown = runtime_teardown;
+        self
+    }
+
+    /// Lets a read past the recorded consumer journal stay pending in the replay of a completed
+    /// entity body, where every other reader reports a divergence.
+    ///
+    /// A body may give up a read that never got anything. A record's position is reserved when
+    /// the reader takes the item, and the body's result is recorded after that, so a read
+    /// without a record got nothing in the first run. In the replay it waits until the body
+    /// gives it up again; a request to finish is answered as in the first run.
+    pub(crate) fn with_pending_reads_past_a_completed_record(mut self) -> Self {
+        self.pending_past_a_completed_record = true;
+        self
     }
 
     /// Installs cancellation cleanup to run when the guest drops unread input.
@@ -6714,8 +6774,12 @@ impl DurableInputProducer {
             ),
             CommittedProducerStreamEventPayload::Cancel {
                 role: StreamCancelRole::InputProducer | StreamCancelRole::OutputProducer,
+                reason,
                 ..
             } => {
+                if let Some(observer) = &self.producer_cancel {
+                    let _ = observer.set(reason);
+                }
                 self.finished = true;
                 Ok(DurableInputEvent::End)
             }
@@ -6855,7 +6919,7 @@ impl DurableInputEndpoint {
         let recorded_observation = self.observations.remove(&ordinal);
         let role = self.role;
         Box::pin(async move {
-            let _guard = guard;
+            let mut guard = guard;
             let reader_id = reader_id.await?;
             let guest = matches!(observation, StreamConsumerObservation::Guest { .. });
             if !guest
@@ -6892,12 +6956,14 @@ impl DurableInputEndpoint {
                         record_source_journal_lag(reader.as_mut(), source_after, true).await;
                     }
                     let result = match reader.as_mut() {
-                        Some(reader) => match suspension {
-                            Some(wait) if reader.source_wait_can_suspend() => {
-                                wait.wait(reader.next()).await?
+                        Some(reader) => {
+                            let can_suspend = reader.source_wait_can_suspend();
+                            let native = reader.next();
+                            match suspension {
+                                Some(wait) if can_suspend => wait.wait(native).await?,
+                                _ => await_first_durable_source(native, &mut guard).await?,
                             }
-                            _ => reader.next().await,
-                        },
+                        }
                         None => Ok(None),
                     };
                     result.map_err(SessionError::from)?
@@ -6921,14 +6987,7 @@ impl DurableInputEndpoint {
             let mut nested_mappings = Vec::new();
             let mut pending_observation = None;
             let mut guest_bytes = None;
-            let (introduced, introducing_index) = oneshot::channel::<Result<OplogIndex, String>>();
-            let introducing_index = async move {
-                introducing_index
-                    .await
-                    .map_err(|_| "parent stream item was not observed".to_string())?
-            }
-            .boxed()
-            .shared();
+            let mut introducing_index = None;
             if let Some(event) = &event {
                 let record = match &event.payload {
                     CommittedProducerStreamEventPayload::Value(bytes) => {
@@ -7119,10 +7178,24 @@ impl DurableInputEndpoint {
                     }),
                 };
                 if guest {
+                    // Only nested readers wait for the parent's oplog index.
+                    let introduced = (!nested_mappings.is_empty()).then(|| {
+                        let (introduced, index) = oneshot::channel::<Result<OplogIndex, String>>();
+                        introducing_index = Some(
+                            async move {
+                                index.await.map_err(|_| {
+                                    "parent stream item was not observed".to_string()
+                                })?
+                            }
+                            .boxed()
+                            .shared(),
+                        );
+                        introduced
+                    });
                     pending_observation = Some(PendingConsumerObservation {
                         record,
                         recorded: recorded_observation,
-                        introduced: Some(introduced),
+                        introduced,
                     });
                 } else if !journaled {
                     streams.append_record(None, record).await?;
@@ -7157,7 +7230,9 @@ impl DurableInputEndpoint {
             }
             for (position, mapping) in nested_mappings.into_iter().enumerate() {
                 streams.insert_mapping(mapping.clone())?;
-                let endpoint = if guest && !journaled {
+                let endpoint = if let Some(introducing_index) =
+                    introducing_index.as_ref().filter(|_| !journaled)
+                {
                     let introducing_index = introducing_index.clone();
                     DurableInputEndpoint {
                         reader: None,
@@ -7273,6 +7348,7 @@ impl DurableInputProducer {
                 observation,
                 streams: self.input.streams.clone(),
                 replay: ctx.state.replay_state.clone(),
+                guest_order: ctx.guest_read_order(),
                 activity: ctx.tail_work_tracker().activity(),
                 result,
                 runtime_teardown: self.runtime_teardown.clone(),
@@ -7282,7 +7358,6 @@ impl DurableInputProducer {
                     .expect("worker cleanup queue"),
                 trap_context: DurableCallTrapContext {
                     retry_from: InFunctionRetryHost::current_retry_point(ctx),
-                    in_atomic_region: InFunctionRetryHost::in_atomic_region(ctx),
                 },
                 live_call_permit: LiveCallPermit::new(ctx.state.live_host_call_counter()),
             };
@@ -7362,12 +7437,16 @@ impl DurableInputProducer {
             if self.input.opens_source() && self.live_admission.is_none() {
                 let ctx = store.data().durable_ctx();
                 if !ctx.is_live() {
+                    if self.pending_past_a_completed_record
+                        && ctx.rejects_live_continuation_at_replay_tail()
+                    {
+                        // Nothing wakes this read: the body gives it up, as it did when it
+                        // was recorded.
+                        return Poll::Pending;
+                    }
                     let observation = if guest {
                         StreamConsumerObservation::Guest {
-                            parent_start_index: ctx.child_parent_start_index(
-                                &DurableFunctionType::ReadLocal,
-                                OplogIndex::INITIAL,
-                            ),
+                            parent_start_index: ctx.entity_parent_start_index(),
                         }
                     } else {
                         StreamConsumerObservation::Host
@@ -7424,14 +7503,12 @@ impl DurableInputProducer {
             self.pending = Some(self.input.receive_observed(
                 Some(ReceiveGuard {
                     _live_call: live_call,
+                    interrupt: Some(ctx.create_interrupt_signal()),
                 }),
                 suspension,
                 if guest {
                     StreamConsumerObservation::Guest {
-                        parent_start_index: ctx.child_parent_start_index(
-                            &DurableFunctionType::ReadLocal,
-                            OplogIndex::INITIAL,
-                        ),
+                        parent_start_index: ctx.entity_parent_start_index(),
                     }
                 } else {
                     StreamConsumerObservation::Host
@@ -7459,8 +7536,11 @@ impl DurableInputProducer {
             Ok(DurableInputEvent::End) => {
                 return Poll::Ready(Ok(DurableInputItem::Terminal(StreamResult::Dropped)));
             }
+            // A consumer cancel that this read did not request (`finish` returned above), such
+            // as the end of the invocation that owns an unread input, ends the stream for the
+            // reader. Wasmtime accepts `Cancelled` only as the answer to `finish`.
             Ok(DurableInputEvent::Cancelled) => {
-                return Poll::Ready(Ok(DurableInputItem::Terminal(StreamResult::Cancelled)));
+                return Poll::Ready(Ok(DurableInputItem::Terminal(StreamResult::Dropped)));
             }
             Err(error) => {
                 self.finished = true;
@@ -7588,6 +7668,134 @@ impl<Ctx: WorkerCtx> StreamProducer<Ctx> for DurableByteInputProducer {
                 )))
             }
             DurableInputItem::Terminal(result) => Poll::Ready(Ok(result)),
+        }
+    }
+}
+
+/// What the stdin of a tool body gets for one read of its durable input.
+#[derive(Debug)]
+enum ToolStdinDelivery {
+    Chunk(Vec<u8>),
+    /// The one item that says that the stdin was cancelled. The stream ends after it.
+    Cancelled,
+    End(StreamResult),
+}
+
+/// Maps one read of a durable byte input to the stdin of a tool body.
+///
+/// A cancel by the input's producer with the reason `cancelled` is not an error of the stream:
+/// the body reads it as one `cancelled` item, and then the stream ends. Every other end of the
+/// input, including a producer cancel with another reason, is a clean end without an item.
+fn tool_stdin_delivery(
+    item: DurableInputItem,
+    cancelled_by_producer: bool,
+) -> wasmtime::Result<ToolStdinDelivery> {
+    Ok(match item {
+        DurableInputItem::Bytes(bytes) => ToolStdinDelivery::Chunk(bytes.to_vec()),
+        DurableInputItem::Value(SchemaValue::U8(byte)) => ToolStdinDelivery::Chunk(vec![byte]),
+        DurableInputItem::Value(_) => {
+            return Err(wasmtime::Error::msg("tool stdin contains a non-byte value"));
+        }
+        DurableInputItem::Terminal(StreamResult::Dropped) if cancelled_by_producer => {
+            ToolStdinDelivery::Cancelled
+        }
+        DurableInputItem::Terminal(result) => ToolStdinDelivery::End(result),
+    })
+}
+
+/// Adapts the durable stdin of a tool call that a client started to the stdin of a component
+/// tool body.
+///
+/// The body reads the durable input itself. When its guest reads, each chunk and the terminal
+/// is a guest observation of the body, recorded where the guest takes it, so a replay hands it
+/// over at the same place among the body's other recorded calls. When the host reads, for a
+/// tool that the body forwards its stdin to, the reads are host records.
+///
+/// The records stay in the session of the call and keep its attribution, because one session
+/// has one attribution. The observation names the body as its parent, and that is what a
+/// replay reads.
+///
+/// A guest read asks for up to [`MAX_PACKED_U8_STREAM_ITEM_SIZE`] bytes. The size is fixed:
+/// a replay that asked for less would cut a recorded chunk in another place.
+///
+/// Dropping the reader cancels nothing. The end of the session cancels what nobody read, so a
+/// later attempt of the same call finds the stdin as the client left it.
+pub struct DurableToolStdinProducer {
+    input: DurableInputProducer,
+    producer_cancel: Arc<OnceLock<StreamCancelReason>>,
+    /// The `cancelled` item was handed over. The next read ends the stream.
+    ended: bool,
+}
+
+impl DurableToolStdinProducer {
+    pub(crate) fn new(
+        endpoint: DurableInputEndpoint,
+        runtime_teardown: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Self {
+        let producer_cancel = Arc::new(OnceLock::new());
+        Self {
+            input: DurableInputProducer::new(endpoint)
+                .with_runtime_teardown(runtime_teardown)
+                .with_producer_cancel_observer(producer_cancel.clone())
+                .with_pending_reads_past_a_completed_record(),
+            producer_cancel,
+            ended: false,
+        }
+    }
+}
+
+impl<Ctx: WorkerCtx> StreamProducer<Ctx> for DurableToolStdinProducer {
+    type Item = Result<Vec<u8>, ByteStreamFailure>;
+    type Buffer = Option<Self::Item>;
+
+    fn poll_produce<'a>(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        mut store: StoreContextMut<'a, Ctx>,
+        mut destination: Destination<'a, Self::Item, Self::Buffer>,
+        finish: bool,
+    ) -> Poll<wasmtime::Result<StreamResult>> {
+        if self.ended {
+            return Poll::Ready(Ok(StreamResult::Dropped));
+        }
+        let (item, observer) = match destination.remaining(&mut store) {
+            Some(0) if !finish => return Poll::Ready(Ok(StreamResult::Completed)),
+            Some(_) => std::task::ready!(self.input.poll_guest_value(
+                cx,
+                &mut store,
+                MAX_PACKED_U8_STREAM_ITEM_SIZE,
+                finish
+            ))?,
+            None => (
+                std::task::ready!(self.input.poll_value(cx, &mut store, finish, None))?,
+                None,
+            ),
+        };
+        if let Some(observer) = observer {
+            destination.register_read_observer(&mut store, move |consumption| {
+                // A mismatched replay consumption already poisons the shared cursor.
+                let _ = observer(consumption);
+            })?;
+        }
+        let cancelled_by_producer = matches!(
+            self.producer_cancel.get(),
+            Some(StreamCancelReason::Cancelled)
+        );
+        match tool_stdin_delivery(item, cancelled_by_producer) {
+            Ok(ToolStdinDelivery::Chunk(bytes)) => {
+                destination.set_buffer(Some(Ok(bytes)));
+                Poll::Ready(Ok(StreamResult::Completed))
+            }
+            Ok(ToolStdinDelivery::Cancelled) => {
+                self.ended = true;
+                destination.set_buffer(Some(Err(ByteStreamFailure::Cancelled)));
+                Poll::Ready(Ok(StreamResult::Completed))
+            }
+            Ok(ToolStdinDelivery::End(result)) => Poll::Ready(Ok(result)),
+            Err(error) => {
+                self.input.finished = true;
+                Poll::Ready(Err(error))
+            }
         }
     }
 }

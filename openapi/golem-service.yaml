@@ -1139,6 +1139,116 @@ paths:
       security:
       - Cookie: []
       - Token: []
+  /v1/components/{component_id}/workers/{agent_name}/oplog/{oplog_index}:
+    get:
+      tags:
+      - Worker
+      summary: Get one oplog entry of a worker
+      description: |-
+        Oplog pages omit entries whose encoded form is larger than a server limit, and describe
+        them by their type, timestamp, size and component revision. This endpoint returns such an
+        entry in full. Pass the component revision of the description to save the server from
+        scanning the oplog for it.
+      operationId: get_oplog_entry
+      parameters:
+      - in: path
+        name: component_id
+        required: true
+        deprecated: false
+        schema:
+          type: string
+          format: uuid
+        explode: true
+        style: simple
+      - in: path
+        name: agent_name
+        required: true
+        deprecated: false
+        schema:
+          type: string
+        explode: true
+        style: simple
+      - in: path
+        name: oplog_index
+        required: true
+        deprecated: false
+        schema:
+          type: integer
+          format: uint64
+        explode: true
+        style: simple
+      - in: query
+        name: component_revision
+        deprecated: false
+        schema:
+          type: integer
+          format: uint64
+        explode: true
+        style: form
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/PublicOplogEntryWithIndex'
+        '400':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorsBody'
+        '401':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '403':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '404':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '409':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '413':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '415':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '422':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '500':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+      security:
+      - Cookie: []
+      - Token: []
   /v1/components/{component_id}/workers/{agent_name}/files/{file_name}:
     get:
       tags:
@@ -3059,7 +3169,7 @@ paths:
         the registry last received a usage snapshot for the period, or the response time if no
         snapshot exists. Metering status distinguishes enabled meters that measured zero from
         disabled meters. `unknown` means no usage producer has reported metering state for the
-        period. Durable and ephemeral storage both reflect the shared filesystem meter.
+        period. Durable and ephemeral storage both use storage metering.
       operationId: get_account_usage
       parameters:
       - in: path
@@ -3213,13 +3323,21 @@ paths:
       security:
       - Cookie: []
       - Token: []
-  /v1/accounts/{account_id}/resource-overrides/max-storage-per-agent:
+  /v1/accounts/{account_id}/limits:
     get:
       tags:
       - RegistryService
       - Account
-      summary: Get effective storage-per-agent override metadata for an account.
-      operationId: get_account_storage_override
+      summary: Get the current account resource policy.
+      description: |-
+        The policy combines Plan Row monthly amounts with current UTC-period usage and both
+        per-agent safety limits. Enabled monthly dimensions report measured usage and remaining
+        capacity. Disabled dimensions omit the monthly amount, usage, remaining capacity, and
+        behavior. `unknown` means no producer has reported metering state; it does not mean disabled
+        or measured zero. Compute uses GCU, allocated linear memory uses GB-seconds, storage uses
+        GB-month, and per-agent limits use bytes. Monthly behavior is `hardLimit` or
+        `includedAllowance`, according to the account's current usage mode.
+      operationId: get_account_limits
       parameters:
       - in: path
         name: account_id
@@ -3236,7 +3354,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/StorageLimit'
+                $ref: '#/components/schemas/AccountResourcePolicy'
         '400':
           description: Invalid request, returning with a list of issues detected in the request
           content:
@@ -3282,11 +3400,92 @@ paths:
       security:
       - Cookie: []
       - Token: []
+  /v1/accounts/{account_id}/monthly-usage-mode:
     put:
       tags:
       - RegistryService
       - Account
-      summary: Set a storage-per-agent override for an account. Setting an expiry requires an admin token.
+      summary: Explicitly enter or leave paid-overage mode.
+      description: |-
+        Only the account owner can enable overage, and the current Plan Row must permit it.
+        Administrators impersonating the account may force `hardLimit`, but cannot enable overage.
+        Each successful transition records immutable consent history. Requests that repeat the
+        current mode are rejected and do not add history.
+      operationId: set_account_monthly_usage_mode
+      parameters:
+      - in: path
+        name: account_id
+        required: true
+        deprecated: false
+        schema:
+          type: string
+          format: uuid
+        explode: true
+        style: simple
+      requestBody:
+        content:
+          application/json; charset=utf-8:
+            schema:
+              $ref: '#/components/schemas/SetMonthlyUsageMode'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/MonthlyUsageModeTransition'
+        '400':
+          description: Invalid request, returning with a list of issues detected in the request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorsBody'
+        '401':
+          description: Unauthorized request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '403':
+          description: Forbidden Request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '404':
+          description: Entity not found
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '409':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '422':
+          description: Limits of the plan exceeded
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '500':
+          description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+      security:
+      - Cookie: []
+      - Token: []
+  /v1/accounts/{account_id}/resource-overrides/max-storage-per-agent:
+    put:
+      tags:
+      - RegistryService
+      - Account
+      summary: Set a storage-per-agent override for the authenticated account owner.
       operationId: set_account_storage_override
       parameters:
       - in: path
@@ -3425,79 +3624,11 @@ paths:
       - Cookie: []
       - Token: []
   /v1/accounts/{account_id}/resource-overrides/max-memory-per-agent:
-    get:
-      tags:
-      - RegistryService
-      - Account
-      summary: Get the effective maximum linear memory per agent.
-      operationId: get_account_max_memory_override
-      parameters:
-      - in: path
-        name: account_id
-        required: true
-        deprecated: false
-        schema:
-          type: string
-          format: uuid
-        explode: true
-        style: simple
-      responses:
-        '200':
-          description: ''
-          content:
-            application/json; charset=utf-8:
-              schema:
-                $ref: '#/components/schemas/MemoryLimit'
-        '400':
-          description: Invalid request, returning with a list of issues detected in the request
-          content:
-            application/json; charset=utf-8:
-              schema:
-                $ref: '#/components/schemas/ErrorsBody'
-        '401':
-          description: Unauthorized request
-          content:
-            application/json; charset=utf-8:
-              schema:
-                $ref: '#/components/schemas/ErrorBody'
-        '403':
-          description: Forbidden Request
-          content:
-            application/json; charset=utf-8:
-              schema:
-                $ref: '#/components/schemas/ErrorBody'
-        '404':
-          description: Entity not found
-          content:
-            application/json; charset=utf-8:
-              schema:
-                $ref: '#/components/schemas/ErrorBody'
-        '409':
-          description: ''
-          content:
-            application/json; charset=utf-8:
-              schema:
-                $ref: '#/components/schemas/ErrorBody'
-        '422':
-          description: Limits of the plan exceeded
-          content:
-            application/json; charset=utf-8:
-              schema:
-                $ref: '#/components/schemas/ErrorBody'
-        '500':
-          description: Internal server error
-          content:
-            application/json; charset=utf-8:
-              schema:
-                $ref: '#/components/schemas/ErrorBody'
-      security:
-      - Cookie: []
-      - Token: []
     put:
       tags:
       - RegistryService
       - Account
-      summary: Set the maximum linear memory per agent. Setting an expiry requires an admin token.
+      summary: Set the maximum linear memory per agent for the authenticated account owner.
       operationId: set_account_max_memory_override
       parameters:
       - in: path
@@ -3635,13 +3766,16 @@ paths:
       security:
       - Cookie: []
       - Token: []
-  /v1/accounts/{account_id}/resource-overrides/monthly-memory-gb-seconds:
-    get:
+  /v1/accounts/{account_id}/resource-grants/{dimension}:
+    put:
       tags:
       - RegistryService
       - Account
-      summary: Get the effective monthly memory GB-seconds allowance.
-      operationId: get_account_monthly_memory_override
+      summary: Grant an account additional resources.
+      description: |-
+        This operation requires an administrator token. Promotional grants require a future
+        expiry. Grants do not change the account's paid-overage consent.
+      operationId: set_account_admin_resource_grant
       parameters:
       - in: path
         name: account_id
@@ -3652,79 +3786,19 @@ paths:
           format: uuid
         explode: true
         style: simple
-      responses:
-        '200':
-          description: ''
-          content:
-            application/json; charset=utf-8:
-              schema:
-                $ref: '#/components/schemas/MemoryLimit'
-        '400':
-          description: Invalid request, returning with a list of issues detected in the request
-          content:
-            application/json; charset=utf-8:
-              schema:
-                $ref: '#/components/schemas/ErrorsBody'
-        '401':
-          description: Unauthorized request
-          content:
-            application/json; charset=utf-8:
-              schema:
-                $ref: '#/components/schemas/ErrorBody'
-        '403':
-          description: Forbidden Request
-          content:
-            application/json; charset=utf-8:
-              schema:
-                $ref: '#/components/schemas/ErrorBody'
-        '404':
-          description: Entity not found
-          content:
-            application/json; charset=utf-8:
-              schema:
-                $ref: '#/components/schemas/ErrorBody'
-        '409':
-          description: ''
-          content:
-            application/json; charset=utf-8:
-              schema:
-                $ref: '#/components/schemas/ErrorBody'
-        '422':
-          description: Limits of the plan exceeded
-          content:
-            application/json; charset=utf-8:
-              schema:
-                $ref: '#/components/schemas/ErrorBody'
-        '500':
-          description: Internal server error
-          content:
-            application/json; charset=utf-8:
-              schema:
-                $ref: '#/components/schemas/ErrorBody'
-      security:
-      - Cookie: []
-      - Token: []
-    put:
-      tags:
-      - RegistryService
-      - Account
-      summary: Set the monthly memory GB-seconds allowance. Setting an expiry requires an admin token.
-      operationId: set_account_monthly_memory_override
-      parameters:
       - in: path
-        name: account_id
+        name: dimension
         required: true
         deprecated: false
         schema:
-          type: string
-          format: uuid
+          $ref: '#/components/schemas/AdminResourceGrantDimension'
         explode: true
         style: simple
       requestBody:
         content:
           application/json; charset=utf-8:
             schema:
-              $ref: '#/components/schemas/SetMemoryLimit'
+              $ref: '#/components/schemas/SetAdminResourceGrant'
         required: true
       responses:
         '200':
@@ -3732,7 +3806,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/MemoryLimit'
+                $ref: '#/components/schemas/AdminResourceGrantChange'
         '400':
           description: Invalid request, returning with a list of issues detected in the request
           content:
@@ -3782,8 +3856,8 @@ paths:
       tags:
       - RegistryService
       - Account
-      summary: Clear the monthly memory GB-seconds allowance override.
-      operationId: clear_account_monthly_memory_override
+      summary: Clear an active admin resource grant.
+      operationId: clear_account_admin_resource_grant
       parameters:
       - in: path
         name: account_id
@@ -3794,13 +3868,21 @@ paths:
           format: uuid
         explode: true
         style: simple
+      - in: path
+        name: dimension
+        required: true
+        deprecated: false
+        schema:
+          $ref: '#/components/schemas/AdminResourceGrantDimension'
+        explode: true
+        style: simple
       responses:
         '200':
           description: ''
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/MemoryLimit'
+                $ref: '#/components/schemas/ClearedAdminResourceGrantChange'
         '400':
           description: Invalid request, returning with a list of issues detected in the request
           content:
@@ -15100,8 +15182,7 @@ components:
         skippedRegions:
           description: |-
             Oplog regions that are skipped during the worker's state recovery, but describe
-            the history of the worker. For example if an atomic region gets restarted, its partially
-            recorded oplog entries will be skipped on retry.
+            the history of the worker.
           type: array
           items:
             $ref: '#/components/schemas/OplogRegion'
@@ -17476,7 +17557,7 @@ components:
         entries:
           type: array
           items:
-            $ref: '#/components/schemas/PublicOplogEntryWithIndex'
+            $ref: '#/components/schemas/PublicOplogPageEntry'
         next:
           $ref: '#/components/schemas/OplogCursor'
         firstIndexInChunk:
@@ -17890,6 +17971,41 @@ components:
         unit:
           nullable: true
           type: string
+    OmittedOplogEntry:
+      title: OmittedOplogEntry
+      description: |-
+        An oplog entry that an oplog page leaves out because its encoded form is larger than the
+        limit of the server. The oplog entry endpoint returns the full entry for the oplog index.
+      type: object
+      properties:
+        oplogIndex:
+          type: integer
+          format: uint64
+        attribution:
+          $ref: '#/components/schemas/PublicOplogEntryAttribution'
+        timestamp:
+          type: string
+          format: date-time
+        entryType:
+          description: The type of the entry, the `type` field of its `PublicOplogEntry` form.
+          type: string
+        size:
+          description: The size of the encoded entry in bytes.
+          type: integer
+          format: uint64
+        componentRevision:
+          description: |-
+            The component revision the server decodes the entry with. Passing it to the oplog
+            entry endpoint saves the server from scanning the oplog for it.
+          type: integer
+          format: uint64
+      required:
+      - oplogIndex
+      - attribution
+      - timestamp
+      - entryType
+      - size
+      - componentRevision
     OplogCursor:
       title: OplogCursor
       type: object
@@ -18471,16 +18587,12 @@ components:
           WriteLocal: '#/components/schemas/PublicDurableFunctionType_Empty'
           ReadRemote: '#/components/schemas/PublicDurableFunctionType_Empty'
           WriteRemote: '#/components/schemas/PublicDurableFunctionType_Empty'
-          WriteRemoteBatched: '#/components/schemas/PublicDurableFunctionType_WriteRemoteBatchedParameters'
-          WriteRemoteTransaction: '#/components/schemas/PublicDurableFunctionType_WriteRemoteTransactionParameters'
       type: object
       oneOf:
       - $ref: '#/components/schemas/PublicDurableFunctionType_Empty'
       - $ref: '#/components/schemas/PublicDurableFunctionType_Empty'
       - $ref: '#/components/schemas/PublicDurableFunctionType_Empty'
       - $ref: '#/components/schemas/PublicDurableFunctionType_Empty'
-      - $ref: '#/components/schemas/PublicDurableFunctionType_WriteRemoteBatchedParameters'
-      - $ref: '#/components/schemas/PublicDurableFunctionType_WriteRemoteTransactionParameters'
     PublicDurableFunctionType_Empty:
       allOf:
       - type: object
@@ -18493,30 +18605,6 @@ components:
         required:
         - type
       - $ref: '#/components/schemas/Empty'
-    PublicDurableFunctionType_WriteRemoteBatchedParameters:
-      allOf:
-      - type: object
-        properties:
-          type:
-            example: WriteRemoteBatched
-            type: string
-            enum:
-            - WriteRemoteBatched
-        required:
-        - type
-      - $ref: '#/components/schemas/WriteRemoteBatchedParameters'
-    PublicDurableFunctionType_WriteRemoteTransactionParameters:
-      allOf:
-      - type: object
-        properties:
-          type:
-            example: WriteRemoteTransaction
-            type: string
-            enum:
-            - WriteRemoteTransaction
-        required:
-        - type
-      - $ref: '#/components/schemas/WriteRemoteTransactionParameters'
     PublicEntityCallMode:
       type: string
       enum:
@@ -18716,12 +18804,9 @@ components:
           Suspend: '#/components/schemas/PublicOplogEntry_r#SuspendParams'
           Error: '#/components/schemas/PublicOplogEntry_r#ErrorParams'
           RecoverySucceeded: '#/components/schemas/PublicOplogEntry_r#RecoverySucceededParams'
-          NoOp: '#/components/schemas/PublicOplogEntry_r#NoOpParams'
           Jump: '#/components/schemas/PublicOplogEntry_r#JumpParams'
           Interrupted: '#/components/schemas/PublicOplogEntry_r#InterruptedParams'
           Exited: '#/components/schemas/PublicOplogEntry_r#ExitedParams'
-          BeginAtomicRegion: '#/components/schemas/PublicOplogEntry_r#BeginAtomicRegionParams'
-          EndAtomicRegion: '#/components/schemas/PublicOplogEntry_r#EndAtomicRegionParams'
           PendingAgentInvocation: '#/components/schemas/PublicOplogEntry_r#PendingAgentInvocationParams'
           PendingUpdate: '#/components/schemas/PublicOplogEntry_r#PendingUpdateParams'
           SuccessfulUpdate: '#/components/schemas/PublicOplogEntry_r#SuccessfulUpdateParams'
@@ -18777,12 +18862,9 @@ components:
       - $ref: '#/components/schemas/PublicOplogEntry_r#SuspendParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#ErrorParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#RecoverySucceededParams'
-      - $ref: '#/components/schemas/PublicOplogEntry_r#NoOpParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#JumpParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#InterruptedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#ExitedParams'
-      - $ref: '#/components/schemas/PublicOplogEntry_r#BeginAtomicRegionParams'
-      - $ref: '#/components/schemas/PublicOplogEntry_r#EndAtomicRegionParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#PendingAgentInvocationParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#PendingUpdateParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#SuccessfulUpdateParams'
@@ -18912,18 +18994,6 @@ components:
         required:
         - type
       - $ref: '#/components/schemas/r#AgentInvocationStartedParams'
-    PublicOplogEntry_r#BeginAtomicRegionParams:
-      allOf:
-      - type: object
-        properties:
-          type:
-            example: BeginAtomicRegion
-            type: string
-            enum:
-            - BeginAtomicRegion
-        required:
-        - type
-      - $ref: '#/components/schemas/r#BeginAtomicRegionParams'
     PublicOplogEntry_r#BeginRemoteTransactionParams:
       allOf:
       - type: object
@@ -19164,18 +19234,6 @@ components:
         required:
         - type
       - $ref: '#/components/schemas/r#DropResourceParams'
-    PublicOplogEntry_r#EndAtomicRegionParams:
-      allOf:
-      - type: object
-        properties:
-          type:
-            example: EndAtomicRegion
-            type: string
-            enum:
-            - EndAtomicRegion
-        required:
-        - type
-      - $ref: '#/components/schemas/r#EndAtomicRegionParams'
     PublicOplogEntry_r#EndParams:
       allOf:
       - type: object
@@ -19284,18 +19342,6 @@ components:
         required:
         - type
       - $ref: '#/components/schemas/r#LogParams'
-    PublicOplogEntry_r#NoOpParams:
-      allOf:
-      - type: object
-        properties:
-          type:
-            example: NoOp
-            type: string
-            enum:
-            - NoOp
-        required:
-        - type
-      - $ref: '#/components/schemas/r#NoOpParams'
     PublicOplogEntry_r#OplogProcessorCheckpointParams:
       allOf:
       - type: object
@@ -19584,6 +19630,49 @@ components:
         required:
         - type
       - $ref: '#/components/schemas/r#ToolAttachmentReadParams'
+    PublicOplogPageEntry:
+      description: |-
+        An item of an oplog page: a full oplog entry, or an entry that the page leaves out
+        because it is too large.
+      discriminator:
+        propertyName: type
+        mapping:
+          Included: '#/components/schemas/PublicOplogPageEntry_PublicOplogEntryWithIndex'
+          Omitted: '#/components/schemas/PublicOplogPageEntry_OmittedOplogEntry'
+      type: object
+      oneOf:
+      - $ref: '#/components/schemas/PublicOplogPageEntry_PublicOplogEntryWithIndex'
+      - $ref: '#/components/schemas/PublicOplogPageEntry_OmittedOplogEntry'
+    PublicOplogPageEntry_OmittedOplogEntry:
+      description: |-
+        An item of an oplog page: a full oplog entry, or an entry that the page leaves out
+        because it is too large.
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: Omitted
+            type: string
+            enum:
+            - Omitted
+        required:
+        - type
+      - $ref: '#/components/schemas/OmittedOplogEntry'
+    PublicOplogPageEntry_PublicOplogEntryWithIndex:
+      description: |-
+        An item of an oplog page: a full oplog entry, or an entry that the page leaves out
+        because it is too large.
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: Included
+            type: string
+            enum:
+            - Included
+        required:
+        - type
+      - $ref: '#/components/schemas/PublicOplogEntryWithIndex'
     PublicQueuedCardEvent:
       discriminator:
         propertyName: type
@@ -21694,7 +21783,7 @@ components:
         entries:
           type: array
           items:
-            $ref: '#/components/schemas/PublicOplogEntryWithIndex'
+            $ref: '#/components/schemas/PublicOplogPageEntry'
         next:
           $ref: '#/components/schemas/OplogCursor'
         scannedThroughIndex:
@@ -22388,20 +22477,6 @@ components:
           $ref: '#/components/schemas/ScanCursor'
       required:
       - workers
-    WriteRemoteBatchedParameters:
-      title: WriteRemoteBatchedParameters
-      type: object
-      properties:
-        index:
-          type: integer
-          format: uint64
-    WriteRemoteTransactionParameters:
-      title: WriteRemoteTransactionParameters
-      type: object
-      properties:
-        index:
-          type: integer
-          format: uint64
     r#ActivatePluginParams:
       title: r#ActivatePluginParams
       type: object
@@ -22451,15 +22526,6 @@ components:
       - timestamp
       - invocation
       - walletPin
-    r#BeginAtomicRegionParams:
-      title: r#BeginAtomicRegionParams
-      type: object
-      properties:
-        timestamp:
-          type: string
-          format: date-time
-      required:
-      - timestamp
     r#BeginRemoteTransactionParams:
       title: r#BeginRemoteTransactionParams
       type: object
@@ -22867,19 +22933,6 @@ components:
       - id
       - name
       - owner
-    r#EndAtomicRegionParams:
-      title: r#EndAtomicRegionParams
-      type: object
-      properties:
-        timestamp:
-          type: string
-          format: date-time
-        beginIndex:
-          type: integer
-          format: uint64
-      required:
-      - timestamp
-      - beginIndex
     r#EndParams:
       title: r#EndParams
       type: object
@@ -22916,8 +22969,6 @@ components:
         retryFrom:
           type: integer
           format: uint64
-        insideAtomicRegion:
-          type: boolean
         retryPolicyState:
           $ref: '#/components/schemas/PublicRetryPolicyState'
       required:
@@ -22925,7 +22976,6 @@ components:
       - kind
       - error
       - retryFrom
-      - insideAtomicRegion
     r#ExitedParams:
       title: r#ExitedParams
       type: object
@@ -23028,15 +23078,6 @@ components:
       - level
       - context
       - message
-    r#NoOpParams:
-      title: r#NoOpParams
-      type: object
-      properties:
-        timestamp:
-          type: string
-          format: date-time
-      required:
-      - timestamp
     r#OplogProcessorCheckpointParams:
       title: r#OplogProcessorCheckpointParams
       type: object
@@ -23247,6 +23288,8 @@ components:
           $ref: '#/components/schemas/PublicDurableFunctionType'
         spanStarted:
           $ref: '#/components/schemas/PublicSpanStarted'
+        denial:
+          type: string
       required:
       - timestamp
       - functionName
@@ -23441,6 +23484,94 @@ components:
       - name
       - email
       - roles
+    AccountResourcePolicy:
+      example:
+        accountId: 00000000-0000-0000-0000-000000000001
+        maxMemoryPerAgent:
+          ceiling:
+            type: unlimited
+          effectiveValue:
+            type: unlimited
+          planDefault:
+            type: unlimited
+          unit: bytes
+          userConfigurable: false
+        maxStoragePerAgent:
+          ceiling:
+            type: finite
+            value: 10737418240
+          effectiveValue:
+            reason: managedFilesystemUnavailable
+            type: disabled
+          planDefault:
+            type: finite
+            value: 1073741824
+          unit: bytes
+          userConfigurable: false
+        monthly:
+          computeGcu:
+            allowOverageUsage: 0.0
+            behavior: hardLimit
+            metering: enabled
+            planAmount: 100
+            remaining: 75.0
+            resolvedMonthlyAmount: 100
+            unit: GCU
+            usage: 25.0
+          durableStorageGbMonth:
+            allowOverageUsage: 0.0
+            behavior: hardLimit
+            metering: enabled
+            planAmount: 50
+            remaining: 37.5
+            resolvedMonthlyAmount: 50
+            unit: GB-month
+            usage: 12.5
+          ephemeralStorageGbMonth:
+            allowOverageUsage: 0.0
+            behavior: hardLimit
+            metering: enabled
+            planAmount: 25
+            remaining: 20.0
+            resolvedMonthlyAmount: 25
+            unit: GB-month
+            usage: 5.0
+          memoryGbSeconds:
+            allowOverageUsage: 0.0
+            behavior: hardLimit
+            metering: enabled
+            planAmount: 10000
+            remaining: 7500
+            resolvedMonthlyAmount: 10000
+            unit: GB-seconds
+            usage: 2500
+        monthlyUsageMode: hardLimit
+        overageAllowedByPlan: false
+      title: AccountResourcePolicy
+      type: object
+      properties:
+        accountId:
+          type: string
+          format: uuid
+        monthlyUsageMode:
+          $ref: '#/components/schemas/MonthlyUsageMode'
+        overageAllowedByPlan:
+          type: boolean
+        latestOwnerTransition:
+          $ref: '#/components/schemas/MonthlyUsageModeTransition'
+        monthly:
+          $ref: '#/components/schemas/MonthlyResourceLimits'
+        maxMemoryPerAgent:
+          $ref: '#/components/schemas/MemoryLimit'
+        maxStoragePerAgent:
+          $ref: '#/components/schemas/StorageLimit'
+      required:
+      - accountId
+      - monthlyUsageMode
+      - overageAllowedByPlan
+      - monthly
+      - maxMemoryPerAgent
+      - maxStoragePerAgent
     AccountRole:
       type: string
       enum:
@@ -23588,6 +23719,149 @@ components:
       required:
       - year
       - month
+    AdminResourceGrant:
+      title: AdminResourceGrant
+      type: object
+      properties:
+        dimension:
+          $ref: '#/components/schemas/AdminResourceGrantDimension'
+        value:
+          description: The finite grant amount in the unit associated with `dimension`.
+          type: integer
+          format: uint64
+        reason:
+          $ref: '#/components/schemas/AdminResourceGrantReason'
+        actorAccountId:
+          type: string
+          format: uuid
+        grantedAt:
+          type: string
+          format: date-time
+        expiresAt:
+          type: string
+          format: date-time
+      required:
+      - dimension
+      - value
+      - reason
+      - actorAccountId
+      - grantedAt
+    AdminResourceGrantChange:
+      example:
+        accountId: 00000000-0000-0000-0000-000000000001
+        actorAccountId: 00000000-0000-0000-0000-000000000002
+        changedAt: 2023-11-14T22:13:20+00:00
+        dimension: monthlyComputeGcu
+        eventType: override_granted
+        newValue:
+          type: finite
+          value: 10
+        oldValue: 5
+        reason: support
+      title: AdminResourceGrantChange
+      type: object
+      properties:
+        accountId:
+          type: string
+          format: uuid
+        dimension:
+          $ref: '#/components/schemas/AdminResourceGrantDimension'
+        eventType:
+          $ref: '#/components/schemas/AdminResourceGrantEventType'
+        reason:
+          $ref: '#/components/schemas/AdminResourceGrantReason'
+        actorAccountId:
+          type: string
+          format: uuid
+        changedAt:
+          type: string
+          format: date-time
+        oldValue:
+          description: The previous finite amount in the unit associated with `dimension`.
+          type: integer
+          format: uint64
+        newValue:
+          $ref: '#/components/schemas/AdminResourceGrantChangeValue'
+        expiresAt:
+          type: string
+          format: date-time
+      required:
+      - accountId
+      - dimension
+      - eventType
+      - reason
+      - actorAccountId
+      - changedAt
+      - oldValue
+      - newValue
+    AdminResourceGrantChangeValue:
+      discriminator:
+        propertyName: type
+        mapping:
+          finite: '#/components/schemas/AdminResourceGrantChangeValue_FiniteResourceLimit'
+          unlimited: '#/components/schemas/AdminResourceGrantChangeValue_UnlimitedResourceLimit'
+          disabled: '#/components/schemas/AdminResourceGrantChangeValue_DisabledResourceLimit'
+      type: object
+      oneOf:
+      - $ref: '#/components/schemas/AdminResourceGrantChangeValue_FiniteResourceLimit'
+      - $ref: '#/components/schemas/AdminResourceGrantChangeValue_UnlimitedResourceLimit'
+      - $ref: '#/components/schemas/AdminResourceGrantChangeValue_DisabledResourceLimit'
+    AdminResourceGrantChangeValue_DisabledResourceLimit:
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: disabled
+            type: string
+            enum:
+            - disabled
+        required:
+        - type
+      - $ref: '#/components/schemas/DisabledResourceLimit'
+    AdminResourceGrantChangeValue_FiniteResourceLimit:
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: finite
+            type: string
+            enum:
+            - finite
+        required:
+        - type
+      - $ref: '#/components/schemas/FiniteResourceLimit'
+    AdminResourceGrantChangeValue_UnlimitedResourceLimit:
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: unlimited
+            type: string
+            enum:
+            - unlimited
+        required:
+        - type
+      - $ref: '#/components/schemas/UnlimitedResourceLimit'
+    AdminResourceGrantDimension:
+      type: string
+      enum:
+      - monthlyComputeGcu
+      - monthlyMemoryGbSeconds
+      - monthlyDurableStorageGbMonth
+      - monthlyEphemeralStorageGbMonth
+      - maxMemoryPerAgent
+      - maxStoragePerAgent
+    AdminResourceGrantEventType:
+      type: string
+      enum:
+      - override_granted
+      - override_cleared
+      - override_expired
+    AdminResourceGrantReason:
+      type: string
+      enum:
+      - promotional
+      - support
     AgentConfigDeclarationSchema:
       type: object
       properties:
@@ -24061,6 +24335,53 @@ components:
         required:
         - type
       - $ref: '#/components/schemas/Empty'
+    ClearedAdminResourceGrantChange:
+      example:
+        accountId: 00000000-0000-0000-0000-000000000001
+        actorAccountId: 00000000-0000-0000-0000-000000000002
+        changedAt: 2023-11-14T22:13:20+00:00
+        dimension: monthlyComputeGcu
+        eventType: override_cleared
+        newValue:
+          type: finite
+          value: 5
+        oldValue: 10
+        reason: support
+      title: ClearedAdminResourceGrantChange
+      type: object
+      properties:
+        accountId:
+          type: string
+          format: uuid
+        dimension:
+          $ref: '#/components/schemas/AdminResourceGrantDimension'
+        eventType:
+          $ref: '#/components/schemas/AdminResourceGrantEventType'
+        reason:
+          $ref: '#/components/schemas/AdminResourceGrantReason'
+        actorAccountId:
+          type: string
+          format: uuid
+        changedAt:
+          type: string
+          format: date-time
+        oldValue:
+          type: integer
+          format: uint64
+        newValue:
+          $ref: '#/components/schemas/AdminResourceGrantChangeValue'
+        expiresAt:
+          type: string
+          format: date-time
+      required:
+      - accountId
+      - dimension
+      - eventType
+      - reason
+      - actorAccountId
+      - changedAt
+      - oldValue
+      - newValue
     CompleteDeclaredMcpImportOAuthRequest:
       title: CompleteDeclaredMcpImportOAuthRequest
       type: object
@@ -25063,6 +25384,15 @@ components:
       - toolCompatibilityMode
       - environmentToolMiddlewareBindings
       - agentToolMiddlewareBindings
+    DisabledResourceLimit:
+      title: DisabledResourceLimit
+      description: A storage limit that cannot be enforced because managed filesystem quotas are unavailable.
+      type: object
+      properties:
+        reason:
+          $ref: '#/components/schemas/StorageLimitDisabledReason'
+      required:
+      - reason
     DomainRegistration:
       title: DomainRegistration
       type: object
@@ -25730,6 +26060,16 @@ components:
           type: string
       required:
       - name
+      - value
+    FiniteResourceLimit:
+      title: FiniteResourceLimit
+      description: A finite customer-visible resource limit.
+      type: object
+      properties:
+        value:
+          type: integer
+          format: uint64
+      required:
       - value
     HeaderVariable:
       title: HeaderVariable
@@ -26514,24 +26854,43 @@ components:
       - digest
       - definition
     MemoryLimit:
+      example:
+        activeAdminGrant:
+          actorAccountId: 00000000-0000-0000-0000-000000000002
+          dimension: maxMemoryPerAgent
+          grantedAt: 2023-11-14T22:13:20+00:00
+          reason: support
+          value: 2147483648
+        ceiling:
+          type: finite
+          value: 10737418240
+        effectiveValue:
+          type: finite
+          value: 2147483648
+        planDefault:
+          type: finite
+          value: 1073741824
+        unit: bytes
+        userConfigurable: true
       title: MemoryLimit
       type: object
       properties:
+        unit:
+          $ref: '#/components/schemas/PerAgentLimitUnit'
+        activeAdminGrant:
+          $ref: '#/components/schemas/AdminResourceGrant'
         effectiveValue:
-          type: integer
-          format: uint64
+          $ref: '#/components/schemas/ResourceLimitValue'
         planDefault:
-          type: integer
-          format: uint64
+          $ref: '#/components/schemas/ResourceLimitValue'
         overrideValue:
-          type: integer
-          format: uint64
+          $ref: '#/components/schemas/ResourceLimitValue'
         ceiling:
-          type: integer
-          format: uint64
+          $ref: '#/components/schemas/ResourceLimitValue'
         userConfigurable:
           type: boolean
       required:
+      - unit
       - effectiveValue
       - planDefault
       - ceiling
@@ -26554,6 +26913,173 @@ components:
           - nullable: true
       required:
       - presented
+    MonthlyComputeLimit:
+      title: MonthlyComputeLimit
+      type: object
+      properties:
+        metering:
+          $ref: '#/components/schemas/MeteringStatus'
+        planAmount:
+          type: integer
+          format: uint64
+        activeAdminGrant:
+          $ref: '#/components/schemas/AdminResourceGrant'
+        resolvedMonthlyAmount:
+          type: integer
+          format: uint64
+        usage:
+          type: number
+          format: double
+        remaining:
+          type: number
+          format: double
+        allowOverageUsage:
+          description: Usage above the applied revision's resolved allowance that accrued with overage enabled.
+          type: number
+          format: double
+        unit:
+          $ref: '#/components/schemas/MonthlyComputeUnit'
+        behavior:
+          $ref: '#/components/schemas/MonthlyLimitBehavior'
+      required:
+      - metering
+      - unit
+    MonthlyComputeUnit:
+      type: string
+      enum:
+      - GCU
+    MonthlyLimitBehavior:
+      type: string
+      enum:
+      - hardLimit
+      - includedAllowance
+    MonthlyMemoryLimit:
+      title: MonthlyMemoryLimit
+      type: object
+      properties:
+        metering:
+          $ref: '#/components/schemas/MeteringStatus'
+        planAmount:
+          type: integer
+          format: uint64
+        activeAdminGrant:
+          $ref: '#/components/schemas/AdminResourceGrant'
+        resolvedMonthlyAmount:
+          type: integer
+          format: uint64
+        usage:
+          type: integer
+          format: uint64
+        remaining:
+          type: integer
+          format: uint64
+        allowOverageUsage:
+          description: Usage above the applied revision's resolved allowance that accrued with overage enabled.
+          type: number
+          format: double
+        unit:
+          $ref: '#/components/schemas/MonthlyMemoryUnit'
+        behavior:
+          $ref: '#/components/schemas/MonthlyLimitBehavior'
+      required:
+      - metering
+      - unit
+    MonthlyMemoryUnit:
+      type: string
+      enum:
+      - GB-seconds
+    MonthlyResourceLimits:
+      title: MonthlyResourceLimits
+      type: object
+      properties:
+        computeGcu:
+          $ref: '#/components/schemas/MonthlyComputeLimit'
+        memoryGbSeconds:
+          $ref: '#/components/schemas/MonthlyMemoryLimit'
+        durableStorageGbMonth:
+          $ref: '#/components/schemas/MonthlyStorageLimit'
+        ephemeralStorageGbMonth:
+          $ref: '#/components/schemas/MonthlyStorageLimit'
+      required:
+      - computeGcu
+      - memoryGbSeconds
+      - durableStorageGbMonth
+      - ephemeralStorageGbMonth
+    MonthlyStorageLimit:
+      title: MonthlyStorageLimit
+      type: object
+      properties:
+        metering:
+          $ref: '#/components/schemas/MeteringStatus'
+        planAmount:
+          type: integer
+          format: uint64
+        activeAdminGrant:
+          $ref: '#/components/schemas/AdminResourceGrant'
+        resolvedMonthlyAmount:
+          type: integer
+          format: uint64
+        usage:
+          type: number
+          format: double
+        remaining:
+          type: number
+          format: double
+        allowOverageUsage:
+          description: Usage above the applied revision's resolved allowance that accrued with overage enabled.
+          type: number
+          format: double
+        unit:
+          $ref: '#/components/schemas/MonthlyStorageUnit'
+        behavior:
+          $ref: '#/components/schemas/MonthlyLimitBehavior'
+      required:
+      - metering
+      - unit
+    MonthlyStorageUnit:
+      type: string
+      enum:
+      - GB-month
+    MonthlyUsageMode:
+      type: string
+      enum:
+      - hardLimit
+      - allowOverage
+    MonthlyUsageModeTransition:
+      example:
+        actorAccountId: 00000000-0000-0000-0000-000000000001
+        changedAt: 2023-11-14T22:13:20+00:00
+        newMode: hardLimit
+        previousMode: allowOverage
+        source: owner
+      title: MonthlyUsageModeTransition
+      type: object
+      properties:
+        actorAccountId:
+          type: string
+          format: uuid
+        changedAt:
+          type: string
+          format: date-time
+        source:
+          $ref: '#/components/schemas/MonthlyUsageModeTransitionSource'
+        previousMode:
+          $ref: '#/components/schemas/MonthlyUsageMode'
+        newMode:
+          $ref: '#/components/schemas/MonthlyUsageMode'
+      required:
+      - actorAccountId
+      - changedAt
+      - source
+      - previousMode
+      - newMode
+    MonthlyUsageModeTransitionSource:
+      type: string
+      enum:
+      - owner
+      - administrator
+      - planEligibilityRemoved
+      - ineligiblePlanAssigned
     NamedField:
       type: object
       properties:
@@ -27040,6 +27566,10 @@ components:
           type: string
       required:
       - variableName
+    PerAgentLimitUnit:
+      type: string
+      enum:
+      - bytes
     PermissionShare:
       title: PermissionShare
       type: object
@@ -27142,6 +27672,40 @@ components:
       - name
       - optional
     Plan:
+      example:
+        appLimit: 10
+        blobStorageLimit: 18446744073709551615
+        componentLimit: 100
+        envLimit: 40
+        maxConcurrentAgentsPerExecutor: 100
+        maxMemoryPerAgent:
+          type: unlimited
+        maxMemoryPerAgentCeiling:
+          type: unlimited
+        maxMemoryPerAgentUserConfigurable: false
+        maxStoragePerAgent:
+          reason: managedFilesystemUnavailable
+          type: disabled
+        maxStoragePerAgentCeiling:
+          reason: managedFilesystemUnavailable
+          type: disabled
+        maxStoragePerAgentUserConfigurable: false
+        maxTableElementsPerWorker: 16384
+        monthlyComputeGcu: 100
+        monthlyDurableStorageGbMonth: 50
+        monthlyEphemeralStorageGbMonth: 25
+        monthlyHttpCallLimit: 10000
+        monthlyMemoryGbSeconds: 10000
+        monthlyRpcCallLimit: 10000
+        monthlyUploadLimit: 1000000000
+        name: default
+        oplogWritesPerSecond: 1000
+        overageAllowedByPlan: false
+        perInvocationHttpCallLimit: 1000
+        perInvocationRpcCallLimit: 1000
+        planId: 00000000-0000-0000-0000-000000000001
+        storageLimit: 500000000
+        workerConnectionLimit: 100
       title: Plan
       type: object
       properties:
@@ -27168,38 +27732,43 @@ components:
         blobStorageLimit:
           type: integer
           format: uint64
-        monthlyGasLimit:
-          type: integer
-          format: uint64
         monthlyUploadLimit:
           type: integer
           format: uint64
-        maxMemoryPerWorker:
+        monthlyComputeGcu:
           type: integer
           format: uint64
-        maxMemoryPerWorkerCeiling:
-          type: integer
-          format: uint64
-        maxMemoryPerWorkerUserConfigurable:
-          type: boolean
         monthlyMemoryGbSeconds:
           type: integer
           format: uint64
-        monthlyMemoryGbSecondsCeiling:
+        monthlyDurableStorageGbMonth:
           type: integer
           format: uint64
-        monthlyMemoryGbSecondsUserConfigurable:
+        monthlyEphemeralStorageGbMonth:
+          type: integer
+          format: uint64
+        overageAllowedByPlan:
+          type: boolean
+        maxMemoryPerAgent:
+          $ref: '#/components/schemas/ResourceLimitValue'
+        maxMemoryPerAgentCeiling:
+          $ref: '#/components/schemas/ResourceLimitValue'
+        maxMemoryPerAgentUserConfigurable:
           type: boolean
         maxTableElementsPerWorker:
           type: integer
           format: uint64
-        maxDiskSpacePerWorker:
-          type: integer
-          format: uint64
-        maxDiskSpacePerWorkerCeiling:
-          type: integer
-          format: uint64
-        maxDiskSpacePerWorkerUserConfigurable:
+        maxStoragePerAgent:
+          description: The default storage limit, or disabled when managed filesystem quotas are unavailable.
+          allOf:
+          - $ref: '#/components/schemas/StorageResourceLimitValue'
+          - description: The default storage limit, or disabled when managed filesystem quotas are unavailable.
+        maxStoragePerAgentCeiling:
+          description: The storage ceiling, or disabled when managed filesystem quotas are unavailable.
+          allOf:
+          - $ref: '#/components/schemas/StorageResourceLimitValue'
+          - description: The storage ceiling, or disabled when managed filesystem quotas are unavailable.
+        maxStoragePerAgentUserConfigurable:
           type: boolean
         perInvocationHttpCallLimit:
           type: integer
@@ -27228,18 +27797,19 @@ components:
       - workerConnectionLimit
       - storageLimit
       - blobStorageLimit
-      - monthlyGasLimit
       - monthlyUploadLimit
-      - maxMemoryPerWorker
-      - maxMemoryPerWorkerCeiling
-      - maxMemoryPerWorkerUserConfigurable
+      - monthlyComputeGcu
       - monthlyMemoryGbSeconds
-      - monthlyMemoryGbSecondsCeiling
-      - monthlyMemoryGbSecondsUserConfigurable
+      - monthlyDurableStorageGbMonth
+      - monthlyEphemeralStorageGbMonth
+      - overageAllowedByPlan
+      - maxMemoryPerAgent
+      - maxMemoryPerAgentCeiling
+      - maxMemoryPerAgentUserConfigurable
       - maxTableElementsPerWorker
-      - maxDiskSpacePerWorker
-      - maxDiskSpacePerWorkerCeiling
-      - maxDiskSpacePerWorkerUserConfigurable
+      - maxStoragePerAgent
+      - maxStoragePerAgentCeiling
+      - maxStoragePerAgentUserConfigurable
       - perInvocationHttpCallLimit
       - perInvocationRpcCallLimit
       - monthlyHttpCallLimit
@@ -27710,6 +28280,40 @@ components:
       - $ref: '#/components/schemas/ResourceLimit_ResourceRateLimit'
       - $ref: '#/components/schemas/ResourceLimit_ResourceCapacityLimit'
       - $ref: '#/components/schemas/ResourceLimit_ResourceConcurrencyLimit'
+    ResourceLimitValue:
+      discriminator:
+        propertyName: type
+        mapping:
+          finite: '#/components/schemas/ResourceLimitValue_FiniteResourceLimit'
+          unlimited: '#/components/schemas/ResourceLimitValue_UnlimitedResourceLimit'
+      type: object
+      oneOf:
+      - $ref: '#/components/schemas/ResourceLimitValue_FiniteResourceLimit'
+      - $ref: '#/components/schemas/ResourceLimitValue_UnlimitedResourceLimit'
+    ResourceLimitValue_FiniteResourceLimit:
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: finite
+            type: string
+            enum:
+            - finite
+        required:
+        - type
+      - $ref: '#/components/schemas/FiniteResourceLimit'
+    ResourceLimitValue_UnlimitedResourceLimit:
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: unlimited
+            type: string
+            enum:
+            - unlimited
+        required:
+        - type
+      - $ref: '#/components/schemas/UnlimitedResourceLimit'
     ResourceLimit_ResourceCapacityLimit:
       allOf:
       - type: object
@@ -27998,6 +28602,24 @@ components:
           $ref: '#/components/schemas/SecuritySchemeLogin'
       required:
       - currentRevision
+    SetAdminResourceGrant:
+      example:
+        reason: support
+        value: 10
+      title: SetAdminResourceGrant
+      type: object
+      properties:
+        value:
+          type: integer
+          format: uint64
+        reason:
+          $ref: '#/components/schemas/AdminResourceGrantReason'
+        expiresAt:
+          type: string
+          format: date-time
+      required:
+      - value
+      - reason
     SetMemoryLimit:
       title: SetMemoryLimit
       type: object
@@ -28005,11 +28627,16 @@ components:
         value:
           type: integer
           format: uint64
-        expiresAt:
-          type: string
-          format: date-time
       required:
       - value
+    SetMonthlyUsageMode:
+      title: SetMonthlyUsageMode
+      type: object
+      properties:
+        mode:
+          $ref: '#/components/schemas/MonthlyUsageMode'
+      required:
+      - mode
     SetStorageLimit:
       title: SetStorageLimit
       type: object
@@ -28017,9 +28644,6 @@ components:
         value:
           type: integer
           format: uint64
-        expiresAt:
-          type: string
-          format: date-time
       required:
       - value
     Snapshotting:
@@ -28123,28 +28747,103 @@ components:
         - type
       - $ref: '#/components/schemas/SnapshottingConfig'
     StorageLimit:
+      example:
+        activeAdminGrant:
+          actorAccountId: 00000000-0000-0000-0000-000000000002
+          dimension: maxStoragePerAgent
+          grantedAt: 2023-11-14T22:13:20+00:00
+          reason: support
+          value: 2147483648
+        ceiling:
+          type: finite
+          value: 10737418240
+        effectiveValue:
+          type: finite
+          value: 2147483648
+        planDefault:
+          type: finite
+          value: 1073741824
+        unit: bytes
+        userConfigurable: true
       title: StorageLimit
       type: object
       properties:
+        unit:
+          $ref: '#/components/schemas/PerAgentLimitUnit'
+        activeAdminGrant:
+          $ref: '#/components/schemas/AdminResourceGrant'
         effectiveValue:
-          type: integer
-          format: uint64
+          $ref: '#/components/schemas/StorageResourceLimitValue'
         planDefault:
-          type: integer
-          format: uint64
+          $ref: '#/components/schemas/ResourceLimitValue'
         overrideValue:
-          type: integer
-          format: uint64
+          $ref: '#/components/schemas/ResourceLimitValue'
         ceiling:
-          type: integer
-          format: uint64
+          $ref: '#/components/schemas/ResourceLimitValue'
         userConfigurable:
           type: boolean
       required:
+      - unit
       - effectiveValue
       - planDefault
       - ceiling
       - userConfigurable
+    StorageLimitDisabledReason:
+      type: string
+      enum:
+      - managedFilesystemUnavailable
+    StorageResourceLimitValue:
+      description: A customer-visible storage limit, including unavailable managed filesystem quotas.
+      discriminator:
+        propertyName: type
+        mapping:
+          finite: '#/components/schemas/StorageResourceLimitValue_FiniteResourceLimit'
+          unlimited: '#/components/schemas/StorageResourceLimitValue_UnlimitedResourceLimit'
+          disabled: '#/components/schemas/StorageResourceLimitValue_DisabledResourceLimit'
+      type: object
+      oneOf:
+      - $ref: '#/components/schemas/StorageResourceLimitValue_FiniteResourceLimit'
+      - $ref: '#/components/schemas/StorageResourceLimitValue_UnlimitedResourceLimit'
+      - $ref: '#/components/schemas/StorageResourceLimitValue_DisabledResourceLimit'
+    StorageResourceLimitValue_DisabledResourceLimit:
+      description: A customer-visible storage limit, including unavailable managed filesystem quotas.
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: disabled
+            type: string
+            enum:
+            - disabled
+        required:
+        - type
+      - $ref: '#/components/schemas/DisabledResourceLimit'
+    StorageResourceLimitValue_FiniteResourceLimit:
+      description: A customer-visible storage limit, including unavailable managed filesystem quotas.
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: finite
+            type: string
+            enum:
+            - finite
+        required:
+        - type
+      - $ref: '#/components/schemas/FiniteResourceLimit'
+    StorageResourceLimitValue_UnlimitedResourceLimit:
+      description: A customer-visible storage limit, including unavailable managed filesystem quotas.
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: unlimited
+            type: string
+            enum:
+            - unlimited
+        required:
+        - type
+      - $ref: '#/components/schemas/UnlimitedResourceLimit'
     SubtreeFileMapping:
       title: SubtreeFileMapping
       type: object
@@ -28990,6 +29689,10 @@ components:
         - kind
         - hostToolId
         - implementationVersion
+    UnlimitedResourceLimit:
+      title: UnlimitedResourceLimit
+      description: A customer-visible resource limit with no finite bound.
+      type: object
     UntypedJsonBody:
       description: A json body without a static schema
       type: object

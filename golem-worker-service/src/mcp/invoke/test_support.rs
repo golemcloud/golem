@@ -95,6 +95,7 @@ impl RegistryService for NoopRegistryService {
     async fn get_resource_limits(
         &self,
         _: AccountId,
+        _metering: golem_service_base::clients::registry::ResourceUsageMetering,
     ) -> Result<golem_service_base::model::ResourceLimits, RegistryServiceError> {
         unimplemented!()
     }
@@ -513,6 +514,20 @@ impl WorkerClient for RecordingWorkerClient {
         _: EnvironmentId,
         _: AuthCtx,
     ) -> Result<SearchOplogResponse, crate::service::worker::WorkerServiceError> {
+        unimplemented!()
+    }
+
+    async fn get_oplog_entry(
+        &self,
+        _: &AgentId,
+        _: OplogIndex,
+        _: Option<golem_common::model::component::ComponentRevision>,
+        _: EnvironmentId,
+        _: AuthCtx,
+    ) -> Result<
+        golem_common::model::oplog::PublicOplogEntryWithIndex,
+        crate::service::worker::WorkerServiceError,
+    > {
         unimplemented!()
     }
 

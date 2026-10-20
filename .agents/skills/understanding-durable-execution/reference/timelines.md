@@ -53,23 +53,23 @@ may be issued while history is still being consumed).
 
 Replay: `Start#11` matches but has no terminal — `CallReplayOutcome::Incomplete`. For re-executable
 `DurableFunctionType`s the live action runs again under the *same* `Start` (no new `Start` is
-appended; `End` is appended when it finishes). For non-idempotent, batched or transactional
-writes the session hard-errors and recovery falls to the enclosing durable scope handled in
-`begin_durable_function`. Owner: `concurrent/call.rs::run`, `durability.rs`.
+appended; `End` is appended when it finishes). This includes `WriteRemote`; external peers must
+deduplicate ambiguous writes. Batched and transactional owners decide recovery; nonresumable
+resources return typed loss instead of deleting a suffix. Owner: `concurrent/call.rs::run`,
+`durability.rs`.
 
 Trap variant: if the guest trapped while the call was in flight, `abandon_for_trap` leaves the
 `Start` incomplete in exactly the same shape. A trap is never recorded as `Cancelled`.
 
-### 3a. Recovery data is temporarily unavailable during p2 HTTP body resumption
+### 3a. Recovery data is temporarily unavailable
 
-The guest has received one response chunk and started the next read. The transport breaks, so
-inline HTTP resumption scans prior body-read results to calculate the Range offset. Downloading
-the recorded first chunk fails because Golem's payload backend is temporarily unavailable.
+Reading a recorded result can fail because Golem's payload backend is temporarily unavailable.
+This is an infrastructure reconstruction failure, not a new HTTP response.
 
 ```
-#19 Start { fn: incoming_body_stream/blocking_read }
+#19 Start { fn: durable read }
 #20 End   { start_index: 19, response: first 256 bytes }
-#21 Start { fn: incoming_body_stream/blocking_read }
+#21 Start { fn: durable read }
      payload backend unavailable while counting delivered bytes
 #22 Error { kind: Recovery, retry_policy_state: None } (h)
      ✕ Store and filesystem window are destroyed; #21 gets no terminal
@@ -121,7 +121,7 @@ Crash after `#20`, before `#21`: reconstruction folds status from the oplog, see
 invocation, and runs it. Crash between `#21` and `#41`: `resume_replay` replays the recorded prefix
 of this invocation, then the guest continues live from the tail. Crash after `#41`: a repeated
 call with key `K` hits `lookup_invocation_result` and returns `R` without touching the guest.
-Test: `tests/api.rs::invoking_with_same_idempotency_key_is_idempotent_after_restart`.
+Test: `tests/api/mod.rs::invoking_with_same_idempotency_key_is_idempotent_after_restart`.
 
 During replay `on_agent_invocation_success` compares the recomputed result with `#41` via
 `replay_equivalent`; a mismatch is an `unexpected_oplog_entry` error, i.e. a determinism failure.
@@ -143,11 +143,9 @@ Caller C                                             Target T
      ✕ caller crashes before End
 ```
 
-Caller reconstruction: `Start#30` is incomplete. RPC is a `WriteRemote` durable call; with the
-default idempotence mode (`assume_idempotence == true`) it is re-executable, so the path
+Caller reconstruction: `Start#30` is incomplete. RPC is a `WriteRemote` durable call, so the path
 re-dispatches under the existing `Start` with the *same* key
-(`InvocationFreshnessDisposition::MayExist`). (With `set-idempotence-mode(false)` the incomplete
-remote write would fail instead of re-dispatching.) T's
+(`InvocationFreshnessDisposition::MayExist`). T's
 `lookup_invocation_result(key)` is not `New`, so it attaches to invocation `#6..#9` and returns
 `1`. C appends `End { start_index: 30, response: 1 }`. Two caller attempts, one target
 execution, counter 1.
@@ -155,7 +153,7 @@ execution, counter 1.
 What a test must assert: T's counter (a provider-side effect) equals 1, the key observed by T is
 identical across both attempts, and C's oplog shows one `Start` with one `End`. Asserting only
 that C got `1` proves nothing, because a duplicated increment would also return a value.
-Tests: `tests/api.rs::lost_card_transfer_response_converges_after_source_and_target_restart`
+Tests: `tests/api/mod.rs::lost_card_transfer_response_converges_after_source_and_target_restart`
 (wrapped proxy drops the response, both sides restart, two proxy attempts, one target admission);
 `tests/rpc.rs::counter_resource_test_2_with_restart` covers the weaker "completed call is not
 re-executed across restart" property (1 then 2).
@@ -179,29 +177,21 @@ an embedded opening and failed/denied close; their baked future owns no later cl
 
 Resource and guest-created spans can outlive their opening call. Finish, drop, and successful
 attribute mutation are short ordinary local operations whose terminals carry the close or
-applied updates; they do not hold the opening call or an atomic lease for the span lifetime.
+applied updates; they do not hold the opening call for the span lifetime.
 
-## 7. Atomic region rollback keeps the RPC key
+## 7. Individual call repair keeps the RPC key
 
 ```
-#50 BeginAtomicRegion
-#51 Start { rpc/invoke, request }   key = derived(logical counter n)
-#52 End   { start_index: 51 }
-#53 Start { keyvalue/set }          ✕ trap inside the region
-     → retry: a Jump covering #51..#54 is appended; those entries stay where they are but are
-       skipped by replay. The region ends at the Jump's own index
-       (`end: pending.replay_target().next()`, `golem/v1x.rs`) so the Jump skips itself too
-       and `BeginAtomicRegion` at #50 is kept
-#54 Jump { region: 51..=54 }
-#55 Start { rpc/invoke, request }   key = derived(logical counter n)   ← same key, new position
+#50 Start { rpc/invoke, request }   key = derived(invocation key, #50)
+     target accepts and completes; caller loses its Store before recording End
+     → reconstruction re-dispatches the incomplete call with the same key
+     target returns its recorded result, without executing again
+#51 End   { start_index: 50 }
 ```
 
-`current_idempotency_key_oplog_index` uses the outermost atomic region's logical counter
-(`next_idempotency_key_oplog_index`) rather than the physical index, so the re-executed RPC
-carries the same key and the target deduplicates. The physical position of the re-executed call
-changed (#51 → #55); identity did not. The counter is resident state rebuilt during replay from
-the region's entries. Tests: `tests/transactions.rs::{golem_rust_atomic_region,
-golem_rust_idempotence_on, golem_rust_idempotence_off}`, `tests/revert.rs`.
+The original `Start` remains the call identity. Completed neighboring calls remain recorded.
+A new saga attempt is different: after compensation, the SDK loops in guest code and appends new
+calls. It does not erase the previous attempt or its compensation records.
 
 ## 8. Concurrent completions, one recorded delivery order
 
@@ -319,6 +309,32 @@ The guard is deliberately narrow: durable mode, folded status `Interrupted`, and
 `Restart` still follows automatic reconstruction and clean `Idle` semantics without `Resumed`;
 ephemeral workers remain fail-stop and do not gain a resume path.
 
+### 10a. Unloaded stops write ordinary lifecycle hints
+
+```
+attempt A establishes owner generation G
+#90 Suspend (h)                  ordinary admission callback commits
+     monitor request B accepted for the same owner G
+     B freezes, fences and publishes its own cause; physical disposal joins
+#91 Suspend (h)                  unloaded stop writes its ordinary hint
+
+new Loading attempt C waits before establishing an owner
+     shared resident counter is still G
+     C accepts a Suspend and joins its own stop/disposal
+#92 Suspend (h)                  C also writes its ordinary hint
+```
+
+The unloaded path does not deduplicate lifecycle hints by status or resident provenance. Duplicate
+Suspend hints do not create invocation results or replace committed results. The ordinary callback
+and status actor retain invocation persistence, and invocation exit still uses FIFO status to avoid
+recording a second invocation failure. A taken no-body stop retains its physical-disposal obligation
+independently of public receipt availability. Resource-release observation scopes still roll over
+after an established owner; that bookkeeping does not decide whether a marker is written.
+Owners: `worker/invocation_loop.rs::handle_unloaded_interrupt`,
+`worker/mod.rs::commit_pending_terminal_stop`.
+Tests: `tests/api/interruption/lifecycle/admission.rs` and
+`tests/api/interruption/lifecycle/windows/retained_terminal.rs`.
+
 ## 11. Streaming RPC: producer restart mid-stream
 
 Caller C invokes `P.generate()` whose result is an output stream. Two oplogs are involved.
@@ -430,10 +446,38 @@ Incomplete replay (crash between #61 and #65): `ReplayingIncomplete` switches th
 Trap inside the body: no entity terminal is invented; the owner invocation fails and the owner
 group drains (`guest_trap_fences_a_blocked_sibling_and_drains_the_owner_group`).
 Owners: `durable_host/entity.rs::{EntityInvocationDurability, drive_access}`,
-`durable_host/tool/{mod.rs,operation.rs}`, `worker/instance.rs::{OwnerExecution,
+`durable_host/tool/{mod.rs,operation.rs}`, `worker/instance/mod.rs::{OwnerExecution,
 HostedInstance::invoke_scoped}`, `worker/owner_lane.rs`.
 Tests: `tests/tool_streaming.rs::{completed_tool_replay_bypasses_current_attachment_memory_pressure,
 incomplete_tool_replay_persists_attachment_upgrade_rejection, deterministic_stream_crash_checkpoint_matrix}`.
+
+### 14a. Entity cancellation after a blob write enters its provider
+
+```
+#60 AgentInvocationStarted { key: K }
+#61 Start { parent_start_index: 60, ... }   entity tool root
+#62 Start { parent_start_index: 61, ... }   serialized blob write
+     provider Pending; service task holds original environment lock and quota
+     owner fenced; actual component entity and owner Stores destroyed
+     #61 and #62 remain incomplete; no invented terminal or delivery
+     provider completes; service settles known stock and releases original lock
+     owner oplog unchanged by detached service settlement
+     ordinary resume and same-key K repair re-enter the incomplete body/call
+#63 End { start_index: 62, response: success }
+#64 End { start_index: 61, response: tool result }
+     host-internal root and serialized blob call have no delivery/discard markers
+```
+
+This is a service-owned effect, not a resident Store kept alive for the provider. The completion-first
+control instead allows the existing host/entity terminals before fencing. The actual
+`ComponentEntityRunner` witness checks both paths, original lock/quota retention through cancellation,
+physical entity/owner cleanup and exact known stock. Incomplete effect-before-End repair may repeat
+the same object/content put without increasing its stock twice. A later cold replay of completed
+history issues no new put. Process loss, partial backend errors and unknown external outcomes retain
+their existing ambiguity; this timeline is not an external exactly-once guarantee.
+Owners: `services/blob_store.rs`, `durable_host/blobstore/container.rs`,
+`durable_host/entity.rs`, `worker/entity_invocation.rs`.
+Test: `tests/tool_streaming/durable_entity_blob.rs`.
 
 ## 15. Custom durable invocation, crash mid-body
 
@@ -478,7 +522,7 @@ executor's shared MCP transport and the ordinary derived durable key.
 ```
 
 Replay returns `#91` offline and repairs only the presence read under `#92`; it does not resend
-`tools/call`. Ordinary atomic-region rollback can still roll back both entries. An observed absent
+`tools/call`. Completed calls remain recorded. An observed absent
 tool maps to `InvalidToolName`; true or a missing observation preserves the protocol ambiguity and
 maps to `InvalidInput`. Other MCP `isError` content becomes a custom tool error. Fixed discovery
 uses its recorded exact deployment reference, while this dynamic execution uses the full admission
@@ -515,4 +559,3 @@ A crash between the oplog delete and the member removal leaves the member. The n
 finds no oplog for it, requests `delete_all_snapshots` for `(id, F)` first, and then removes the
 member. A crash after the member removal and before the store delete ended leaks the repository;
 no sweep removes it yet.
-

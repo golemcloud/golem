@@ -39,13 +39,10 @@ These Node.js-compatible modules can be imported:
 | `node:buffer` | Buffer API |
 | `node:child_process` | Constrained in-runtime JavaScript execution; no host processes or general shell |
 | `node:crypto` | Hashes, HMAC, ciphers, key generation, sign/verify, DH, ECDH, X509, etc. |
-| `node:dgram` | UDP sockets |
-| `node:dns` | DNS resolution |
 | `node:events` | EventEmitter |
 | `node:fs`, `node:fs/promises` | Comprehensive filesystem API (read, write, stat, mkdir, readdir, etc.) |
-| `node:http`, `node:https` | HTTP client and server |
+| `node:http`, `node:https` | HTTP client; socket-free servers through custom HTTP routers (see below) |
 | `node:module` | Module utilities |
-| `node:net` | TCP sockets and servers |
 | `node:os` | OS information |
 | `node:path` | Path manipulation |
 | `node:perf_hooks` | Performance measurement |
@@ -74,6 +71,18 @@ These modules exist for compatibility but will throw or no-op when used:
 - `node:tls`
 - `node:worker_threads`
 
+## Unsupported Network Modules
+
+Golem does not support `node:net`, `node:dgram` and `node:dns`. The modules load, but the worker executor refuses WASI sockets by default, so every TCP connect, UDP send, bind and DNS lookup fails. Only an operator can turn WASI sockets on, with the executor setting `agent_sockets.enabled`.
+
+Do not use these modules, or npm packages that open raw TCP connections through them (for example `pg`, `mysql2` or `ioredis`). Use these instead:
+
+- `fetch` or the `node:http` / `node:https` client for HTTP requests
+- the Golem WebSocket API for WebSocket connections
+- `golem:rdbms` for PostgreSQL and MySQL
+
+Socket-backed servers (`net.createServer`, or `http.createServer` with a port `listen()`) do not work. To serve HTTP with an `http.createServer` request listener, mount the server as a custom HTTP router with `nodeHttpHandler` from `@golemcloud/golem-ts-sdk/http-router`.
+
 ## npm Package Compatibility
 
 Additional npm packages can be installed with `npm install` (TypeScript) or added as Scala.js-compatible dependencies (Scala). Most packages targeting browsers or using the Node.js APIs listed above will work. Packages that depend on native C/C++ bindings or JVM-specific APIs will **not** work.
@@ -86,10 +95,14 @@ or execute native binaries. Unsupported commands fail explicitly.
 
 `wasm-rquickjs:execution` runs asynchronous JavaScript jobs in fresh QuickJS runtimes for both
 TypeScript and Scala agents. Use `startJavaScript` for live output and cancellation, or
-`runJavaScript` for collected output. TypeScript agent templates additionally transform entry files
-ending in `.ts`, `.mts`, or `.cts` at runtime, and accept inline TypeScript with
-`language: 'typescript'`. The Scala runtime does not include this TypeScript transformation. The
-transformation transpiles syntax but does not type-check or read `tsconfig.json`.
+`runJavaScript` for collected output. Entry files ending in `.ts`, `.mts`, or `.cts` are
+transformed at runtime, and inline TypeScript is accepted with `language: 'typescript'`. The same
+transformation applies to `import()` and `require()` of TypeScript files and to
+`stripTypeScriptTypes` from `node:module`. The transformation transpiles syntax but does not
+type-check or read `tsconfig.json`. Scala agents use the typed `golem.host.JavaScriptExecution`
+facade: `run` and `start` take `Options(Code.Source(source, Language.TypeScript))` or
+`Options(Code.Entry(path))` with optional `cwd`, `argv`, `env`, `timeoutMs`, `maxBytes`, and
+`overflow`.
 
 Each job receives an explicit environment allowlist and fresh globals, process state, timers, and
 module caches. Jobs still share the component filesystem and host capabilities, so this is not a
@@ -153,7 +166,7 @@ node_modules/@golemcloud/golem-ts-sdk/dist/index.d.mts
 ```
 
 Grep there (and in the `dist/host/` and `dist/lib/` subdirectories under the same package) when
-you need the exact signature of a helper such as `withIdempotenceMode`, `atomically`,
+you need the exact signature of a helper such as `durable`,
 `withRetryPolicy`, `Duration`, `Predicate`, `Policy`, `NamedPolicy`, etc. The shipped
 `dist/index.mjs` is a single-line minified bundle and is **not** a useful reference; always read
 the `.d.mts` instead.

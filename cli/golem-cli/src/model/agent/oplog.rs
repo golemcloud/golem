@@ -19,10 +19,11 @@ use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use golem_common::model::Timestamp;
 use golem_common::model::oplog::{
-    MultipartPartData, OplogCursor, PluginInstallationDescription, PublicAgentInvocation,
-    PublicAgentInvocationResult, PublicEntityCallMode, PublicEntityInvocation,
-    PublicEntityInvocationOperation, PublicExternalToolResult, PublicOplogEntry,
-    PublicOplogEntryAttribution, PublicSnapshotData, PublicUpdateDescription,
+    MultipartPartData, OmittedOplogEntry, OplogCursor, PluginInstallationDescription,
+    PublicAgentInvocation, PublicAgentInvocationResult, PublicEntityCallMode,
+    PublicEntityInvocation, PublicEntityInvocationOperation, PublicExternalToolResult,
+    PublicOplogEntry, PublicOplogEntryAttribution, PublicOplogEntryWithIndex, PublicSnapshotData,
+    PublicUpdateDescription,
 };
 use golem_common::schema::TypedSchemaValue;
 use serde::{Deserialize, Serialize};
@@ -49,7 +50,58 @@ use std::sync::OnceLock;
 pub struct AgentOplogEntryView {
     pub index: u64,
     pub attribution: PublicOplogEntryAttribution,
-    pub entry: PublicOplogEntry,
+    pub entry: AgentOplogEntryContent,
+}
+
+/// The entry of an `agent.oplog` document: the full oplog entry, or the description of an entry
+/// that the oplog page omitted because it is too large, when `--omit-payloads` is set or the
+/// full entry could not be read.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+#[allow(clippy::large_enum_variant)]
+pub enum AgentOplogEntryContent {
+    Full(PublicOplogEntry),
+    Omitted(OmittedOplogEntryContent),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all_fields = "camelCase")]
+pub enum OmittedOplogEntryContent {
+    Omitted {
+        entry_type: String,
+        timestamp: Timestamp,
+        size: u64,
+    },
+}
+
+impl From<PublicOplogEntry> for AgentOplogEntryContent {
+    fn from(entry: PublicOplogEntry) -> Self {
+        Self::Full(entry)
+    }
+}
+
+impl From<OmittedOplogEntry> for AgentOplogEntryView {
+    fn from(omitted: OmittedOplogEntry) -> Self {
+        Self {
+            index: omitted.oplog_index.as_u64(),
+            attribution: omitted.attribution,
+            entry: AgentOplogEntryContent::Omitted(OmittedOplogEntryContent::Omitted {
+                entry_type: omitted.entry_type,
+                timestamp: omitted.timestamp,
+                size: omitted.size,
+            }),
+        }
+    }
+}
+
+impl From<PublicOplogEntryWithIndex> for AgentOplogEntryView {
+    fn from(entry: PublicOplogEntryWithIndex) -> Self {
+        Self {
+            index: entry.oplog_index.as_u64(),
+            attribution: entry.attribution,
+            entry: AgentOplogEntryContent::Full(entry.entry),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -151,9 +203,7 @@ impl OplogEntryPresentation {
             Some(Entry::Log(_)) => OplogEntryCategory::Log,
             Some(Entry::Error(_) | Entry::FailedUpdate(_)) => OplogEntryCategory::Failure,
             Some(
-                Entry::BeginAtomicRegion(_)
-                | Entry::EndAtomicRegion(_)
-                | Entry::BeginRemoteTransaction(_)
+                Entry::BeginRemoteTransaction(_)
                 | Entry::PreCommitRemoteTransaction(_)
                 | Entry::PreRollbackRemoteTransaction(_)
                 | Entry::CommittedRemoteTransaction(_)
@@ -319,55 +369,71 @@ impl OplogEntryPresentation {
 impl From<AgentOplogEntryView> for OplogEntryPresentation {
     fn from(value: AgentOplogEntryView) -> Self {
         let group = match &value.entry {
-            PublicOplogEntry::Start(_)
-            | PublicOplogEntry::BeginAtomicRegion(_)
-            | PublicOplogEntry::BeginRemoteTransaction(_) => {
-                Some(OplogEntryGroupKey::OplogIndex(value.index))
-            }
-            PublicOplogEntry::End(params) => {
-                Some(OplogEntryGroupKey::OplogIndex(params.start_index.as_u64()))
-            }
-            PublicOplogEntry::Cancelled(params) => {
-                Some(OplogEntryGroupKey::OplogIndex(params.start_index.as_u64()))
-            }
-            PublicOplogEntry::CompletionDiscarded(params) => {
-                Some(OplogEntryGroupKey::OplogIndex(params.start_index.as_u64()))
-            }
-            PublicOplogEntry::CompletionDelivered(params) => {
-                Some(OplogEntryGroupKey::OplogIndex(params.start_index.as_u64()))
-            }
-            PublicOplogEntry::HostStreamFrame(params) => Some(OplogEntryGroupKey::OplogIndex(
-                params.parent_start_index.as_u64(),
-            )),
-            PublicOplogEntry::EndAtomicRegion(params) => {
-                Some(OplogEntryGroupKey::OplogIndex(params.begin_index.as_u64()))
-            }
-            PublicOplogEntry::PreCommitRemoteTransaction(params) => {
-                Some(OplogEntryGroupKey::OplogIndex(params.begin_index.as_u64()))
-            }
-            PublicOplogEntry::PreRollbackRemoteTransaction(params) => {
-                Some(OplogEntryGroupKey::OplogIndex(params.begin_index.as_u64()))
-            }
-            PublicOplogEntry::CommittedRemoteTransaction(params) => {
-                Some(OplogEntryGroupKey::OplogIndex(params.begin_index.as_u64()))
-            }
-            PublicOplogEntry::RolledBackRemoteTransaction(params) => {
-                Some(OplogEntryGroupKey::OplogIndex(params.begin_index.as_u64()))
-            }
-            _ => None,
+            AgentOplogEntryContent::Full(entry) => match entry {
+                PublicOplogEntry::Start(_) | PublicOplogEntry::BeginRemoteTransaction(_) => {
+                    Some(OplogEntryGroupKey::OplogIndex(value.index))
+                }
+                PublicOplogEntry::End(params) => {
+                    Some(OplogEntryGroupKey::OplogIndex(params.start_index.as_u64()))
+                }
+                PublicOplogEntry::Cancelled(params) => {
+                    Some(OplogEntryGroupKey::OplogIndex(params.start_index.as_u64()))
+                }
+                PublicOplogEntry::CompletionDiscarded(params) => {
+                    Some(OplogEntryGroupKey::OplogIndex(params.start_index.as_u64()))
+                }
+                PublicOplogEntry::CompletionDelivered(params) => {
+                    Some(OplogEntryGroupKey::OplogIndex(params.start_index.as_u64()))
+                }
+                PublicOplogEntry::HostStreamFrame(params) => Some(OplogEntryGroupKey::OplogIndex(
+                    params.parent_start_index.as_u64(),
+                )),
+                PublicOplogEntry::PreCommitRemoteTransaction(params) => {
+                    Some(OplogEntryGroupKey::OplogIndex(params.begin_index.as_u64()))
+                }
+                PublicOplogEntry::PreRollbackRemoteTransaction(params) => {
+                    Some(OplogEntryGroupKey::OplogIndex(params.begin_index.as_u64()))
+                }
+                PublicOplogEntry::CommittedRemoteTransaction(params) => {
+                    Some(OplogEntryGroupKey::OplogIndex(params.begin_index.as_u64()))
+                }
+                PublicOplogEntry::RolledBackRemoteTransaction(params) => {
+                    Some(OplogEntryGroupKey::OplogIndex(params.begin_index.as_u64()))
+                }
+                _ => None,
+            },
+            AgentOplogEntryContent::Omitted(_) => None,
         };
-        let timestamp = value.entry.timestamp();
-        let kind = value.entry.kind().to_string();
-        let detail = serde_json::to_value(&value.entry).unwrap_or(Value::Null);
-        Self {
-            index: value.index,
-            timestamp,
-            kind,
-            group,
-            detail,
-            attribution: Some(value.attribution),
-            entry: Some(value.entry),
-            search_text: OnceLock::new(),
+        match value.entry {
+            AgentOplogEntryContent::Full(entry) => {
+                let timestamp = entry.timestamp();
+                let kind = entry.entry_type().to_string();
+                let detail = serde_json::to_value(&entry).unwrap_or(Value::Null);
+                Self {
+                    index: value.index,
+                    timestamp,
+                    kind,
+                    group,
+                    detail,
+                    attribution: Some(value.attribution),
+                    entry: Some(entry),
+                    search_text: OnceLock::new(),
+                }
+            }
+            AgentOplogEntryContent::Omitted(OmittedOplogEntryContent::Omitted {
+                entry_type,
+                timestamp,
+                size,
+            }) => Self {
+                index: value.index,
+                timestamp,
+                kind: entry_type,
+                group: None,
+                detail: serde_json::json!({ "size": size, "omitted": true }),
+                attribution: Some(value.attribution),
+                entry: None,
+                search_text: OnceLock::new(),
+            },
         }
     }
 }
@@ -432,7 +498,20 @@ impl TextOutput for AgentOplogEntryView {
         for line in render_oplog_attribution_lines(&self.attribution) {
             logln(line);
         }
-        self.entry.log()
+        match &self.entry {
+            AgentOplogEntryContent::Full(entry) => entry.log(),
+            AgentOplogEntryContent::Omitted(OmittedOplogEntryContent::Omitted {
+                entry_type,
+                timestamp,
+                size,
+            }) => {
+                let pad = "          ";
+                logln(format_message_highlight("OMITTED ENTRY"));
+                logln(format!("{pad}at:                {}", format_id(timestamp)));
+                logln(format!("{pad}entry type:        {}", format_id(entry_type)));
+                logln(format!("{pad}size:              {size} bytes"));
+            }
+        }
     }
 }
 
@@ -548,6 +627,9 @@ impl TextOutput for PublicOplogEntry {
                 }
                 if let Some(span) = &params.span_started {
                     logln(format!("{pad}span started:      {span:?}"));
+                }
+                if let Some(denial) = &params.denial {
+                    logln(format!("{pad}denied:            {denial}"));
                 }
             }
             PublicOplogEntry::End(params) => {
@@ -708,13 +790,6 @@ impl TextOutput for PublicOplogEntry {
                     format_id(&params.timestamp)
                 ));
             }
-            PublicOplogEntry::NoOp(params) => {
-                logln(format_message_highlight("NOP"));
-                logln(format!(
-                    "{pad}at:                {}",
-                    format_id(&params.timestamp)
-                ));
-            }
             PublicOplogEntry::Jump(params) => {
                 logln(format_message_highlight("JUMP"));
                 logln(format!(
@@ -744,25 +819,6 @@ impl TextOutput for PublicOplogEntry {
                     format_id(&params.timestamp)
                 ));
             }
-            PublicOplogEntry::BeginAtomicRegion(params) => {
-                logln(format_message_highlight("BEGIN ATOMIC REGION"));
-                logln(format!(
-                    "{pad}at:                {}",
-                    format_id(&params.timestamp)
-                ));
-            }
-            PublicOplogEntry::EndAtomicRegion(params) => {
-                logln(format_message_highlight("END ATOMIC REGION"));
-                logln(format!(
-                    "{pad}at:                {}",
-                    format_id(&params.timestamp)
-                ));
-                logln(format!(
-                    "{pad}begin index:       {}",
-                    format_id(&params.begin_index)
-                ));
-            }
-
             PublicOplogEntry::PendingAgentInvocation(params) => {
                 log_agent_invocation(
                     AgentInvocationRenderKind::Pending,
@@ -1674,9 +1730,7 @@ mod tests {
     use golem_common::model::component::ComponentRevision;
     use golem_common::model::invocation_context::TraceId;
     use golem_common::model::oplog::payload::types::{SecretRevealAudit, SerializableDateTime};
-    use golem_common::model::oplog::public_oplog_entry::{
-        BeginAtomicRegionParams, EndAtomicRegionParams, EndParams, StartParams,
-    };
+    use golem_common::model::oplog::public_oplog_entry::{EndParams, StartParams};
     use golem_common::model::oplog::{
         AgentInitializationParameters, AgentMethodInvocationParameters, HostRequestSecretReveal,
         HostResponseSecretRevealed, LoadSnapshotParameters, ManualUpdateParameters,
@@ -1736,7 +1790,9 @@ mod tests {
                 request: None,
                 durable_function_type: PublicDurableFunctionType::WriteLocal(Empty {}),
                 span_started: None,
-            }),
+                denial: None,
+            })
+            .into(),
         });
         let end = OplogEntryPresentation::from(AgentOplogEntryView {
             index: 19,
@@ -1748,22 +1804,8 @@ mod tests {
                 forced_commit: false,
                 span_finished: None,
                 span_attributes: None,
-            }),
-        });
-        let atomic_start = OplogEntryPresentation::from(AgentOplogEntryView {
-            index: 23,
-            attribution: PublicOplogEntryAttribution::agent(),
-            entry: PublicOplogEntry::BeginAtomicRegion(BeginAtomicRegionParams {
-                timestamp: Timestamp::from(3000),
-            }),
-        });
-        let atomic_end = OplogEntryPresentation::from(AgentOplogEntryView {
-            index: 29,
-            attribution: PublicOplogEntryAttribution::agent(),
-            entry: PublicOplogEntry::EndAtomicRegion(EndAtomicRegionParams {
-                timestamp: Timestamp::from(4000),
-                begin_index: golem_common::model::OplogIndex::from_u64(23),
-            }),
+            })
+            .into(),
         });
 
         assert_eq!(start.kind, "Start");
@@ -1779,8 +1821,6 @@ mod tests {
         assert_eq!(end.kind, "End");
         assert_eq!(end.timestamp, Timestamp::from(2000));
         assert_eq!(end.group, Some(OplogEntryGroupKey::OplogIndex(17)));
-        assert_eq!(atomic_start.group, Some(OplogEntryGroupKey::OplogIndex(23)));
-        assert_eq!(atomic_end.group, Some(OplogEntryGroupKey::OplogIndex(23)));
     }
 
     /// Long agent ids are pre-formatted, so they have to break at their own

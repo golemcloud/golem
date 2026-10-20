@@ -44,7 +44,6 @@ pub trait Clock {
     async fn sleep_during_request(&self, secs: u64) -> String;
     async fn sleep_during_parallel_requests(&self, secs: u64) -> String;
     async fn sleep_between_requests(&self, secs: u64, n: u64) -> String;
-    async fn jump_during_request(&self) -> String;
     async fn p2_sleep_during_request(&self, secs: u64) -> String;
     fn p2_poll_duplicate_handles(&self, later_millis: u64, early_millis: u64) -> String;
     fn p2_file_pollables(&self, contents: String) -> String;
@@ -190,22 +189,6 @@ impl Clock for ClockImpl {
         result
     }
 
-    /// Attempts to jump backwards while an HTTP request is still in flight. The jump must be
-    /// rejected by the executor because deleting the region would strand the in-flight call's
-    /// `Start` entry.
-    async fn jump_during_request(&self) -> String {
-        let target = golem_rust::get_oplog_index();
-        let request = async { send_request().await.unwrap_or_else(|err| err) };
-        let jump = async {
-            // Give the request future time to start and register its durable call
-            golem_rust::wasip3::clocks::monotonic_clock::wait_for(200_000_000).await;
-            golem_rust::set_oplog_index(target);
-            "jump-completed".to_string()
-        };
-        let (request_result, jump_result) = (request, jump).join().await;
-        format!("{request_result}, {jump_result}")
-    }
-
     /// Blocks in a P2 sleep (`thread::sleep` goes through `wasi:io/poll@0.2.x`) while a P3 HTTP
     /// request is still in flight. The executor must not suspend the worker while the request is
     /// pending: a premature suspend would drop the in-flight call and re-execute the request on
@@ -279,6 +262,34 @@ impl Clock for ClockImpl {
         let replacement_ready = poll(&[&replacement]);
 
         format!("{first:?};{early_again:?};{later_ready:?};{later_again:?};{replacement_ready:?}")
+    }
+}
+
+#[agent_definition(mode = "ephemeral")]
+pub trait EphemeralClock {
+    fn new(name: String) -> Self;
+    fn sleep(&self, secs: u64) -> Result<(), String>;
+    async fn sleep_p3(&self, secs: u64) -> bool;
+}
+
+pub struct EphemeralClockImpl {
+    clock: ClockImpl,
+}
+
+#[agent_implementation]
+impl EphemeralClock for EphemeralClockImpl {
+    fn new(name: String) -> Self {
+        Self {
+            clock: ClockImpl::new(name),
+        }
+    }
+
+    fn sleep(&self, secs: u64) -> Result<(), String> {
+        self.clock.sleep(secs)
+    }
+
+    async fn sleep_p3(&self, secs: u64) -> bool {
+        self.clock.sleep_p3(secs).await
     }
 }
 

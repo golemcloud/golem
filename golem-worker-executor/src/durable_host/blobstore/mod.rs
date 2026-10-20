@@ -23,17 +23,20 @@ use golem_common::model::oplog::{
 use wasmtime::component::Resource;
 use wasmtime_wasi::IoView;
 
+use crate::durable_host::DurabilityHost;
 use crate::durable_host::LiveAuthorizationPermit;
 use crate::durable_host::authorization::targets::{blob_container_target, blob_target};
 use crate::durable_host::blobstore::types::ContainerEntry;
-use crate::durable_host::concurrent::{CallReplayOutcome, DurableCallSession, NotCancellable};
+use crate::durable_host::concurrent::{
+    CallReplayOutcome, DurableCallSession, NotCancellable, ResolvedCall,
+};
 use crate::durable_host::durability::HostFailureKind;
 use crate::durable_host::{DurableWorkerCtx, InternalRetryResult};
 use crate::metrics::storage::{STORAGE_TYPE_BLOB_STORE, record_storage_objects_deleted};
 use crate::preview2::wasi::blobstore::blobstore::{
     Container, ContainerName, Error, Host, ObjectId,
 };
-use crate::services::blob_store::BlobStoreError;
+use crate::services::blob_store::{BlobStoreError, require_known_blob_result};
 use crate::workerctx::WorkerCtx;
 use golem_common::model::card::owner::EnvironmentOwnerPattern;
 use golem_common::model::card::{BlobVerb, PermissionTarget};
@@ -83,7 +86,8 @@ pub(crate) fn classify_blob_store_error(err: &BlobStoreError) -> HostFailureKind
         | BlobStoreError::AlreadyExists(_)
         | BlobStoreError::PermissionDenied(_)
         | BlobStoreError::InvalidInput(_)
-        | BlobStoreError::LimitExceeded(_) => HostFailureKind::Permanent,
+        | BlobStoreError::LimitExceeded(_)
+        | BlobStoreError::Unavailable(_) => HostFailureKind::Permanent,
         BlobStoreError::TransientBackend(_) | BlobStoreError::Other(_) => {
             HostFailureKind::Transient
         }
@@ -96,58 +100,63 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
         name: ContainerName,
     ) -> anyhow::Result<Result<Resource<Container>, Error>> {
         let environment_id = self.state.owned_agent_id.environment_id();
-        let authorization = if self.state.is_live() {
-            let target = container_target(self, BlobVerb::Write, &name);
-            Some(match target {
-                Ok(target) => authorize_targets(self, &[target]).await?,
-                Err(err) => Err(err),
-            })
-        } else {
-            None
-        };
-        let mut handle = DurableCallSession::<
+        let begun = DurableCallSession::<
             host_functions::BlobstoreBlobstoreCreateContainer,
             NotCancellable,
-        >::start(
-            self,
-            HostRequestBlobStoreContainer {
-                container: name.clone(),
-            },
-            DurableFunctionType::WriteRemote,
-        )
+        >::begin(self, DurableFunctionType::WriteRemote)
         .await?;
         let result = 'resp: {
-            if !handle.is_live() {
-                match handle.replay(self).await? {
-                    CallReplayOutcome::Replayed(response) => break 'resp response,
-                    CallReplayOutcome::Incomplete(live) => handle = live,
+            let mut handle = match begun.resolve(self).await? {
+                ResolvedCall::Live(begun) => {
+                    let denied = match container_target(self, BlobVerb::Write, &name) {
+                        Ok(target) => authorize_targets(self, &[target]).await?.err(),
+                        Err(err) => Some(err),
+                    };
+                    let request = HostRequestBlobStoreContainer {
+                        container: name.clone(),
+                    };
+                    if let Some(denial) = denied {
+                        break 'resp begun.start_live_denied(self, request, denial).await?;
+                    }
+                    begun.start_live(self, request).await?
                 }
-            }
-
-            if let Some(Err(err)) = authorization {
-                break 'resp handle
-                    .complete(self, HostResponseBlobStoreTimestamp { result: Err(err) })
-                    .await?;
-            }
+                ResolvedCall::Replay(mut handle) => {
+                    match handle.replay(self).await? {
+                        CallReplayOutcome::Replayed(response) => break 'resp response,
+                        CallReplayOutcome::Incomplete(live) => handle = live,
+                    }
+                    handle
+                }
+            };
 
             let svc = self.state.blob_store_service.clone();
             let result = loop {
-                // The guest gets the time of the container, so the creation reads the container
-                // back. A read that finds no container after a creation that gave no error is a
-                // `BlobStoreError::NotFound`, which is permanent: the creation has already run,
-                // so no retry of the read can find a container that the storage does not hold.
-                // `Host::get_container` tells the guest the same thing about such a container.
-                let result = match svc.create_container(environment_id, name.clone()).await {
-                    Ok(_) => svc
-                        .get_container(environment_id, name.clone())
-                        .await
-                        .and_then(|created_at| {
-                            created_at.ok_or_else(|| {
-                                BlobStoreError::NotFound(format!(
-                                    "the container {name:?} was created, and the storage holds no container at that name"
-                                ))
-                            })
-                        }),
+                // Creation reads the container back because the guest receives its timestamp.
+                // A missing container after successful creation is a permanent NotFound error.
+                let result = await_blob_provider(
+                    BlobProviderOperation::Mutation,
+                    self.create_interrupt_signal(),
+                    svc.create_container(environment_id, name.clone()),
+                )
+                .await
+                .map_err(|kind| handle.trap(anyhow::Error::new(kind)))?;
+                let result = require_known_blob_result(result)
+                    .map_err(|failure| handle.trap(anyhow::Error::new(failure)))?;
+                let result = match result {
+                    Ok(_) => await_blob_provider(
+                        BlobProviderOperation::Mutation,
+                        self.create_interrupt_signal(),
+                        svc.get_container(environment_id, name.clone()),
+                    )
+                    .await
+                    .map_err(|kind| handle.trap(anyhow::Error::new(kind)))?
+                    .and_then(|created_at| {
+                        created_at.ok_or_else(|| {
+                            BlobStoreError::NotFound(format!(
+                                "the container {name:?} was created, and the storage holds no container at that name"
+                            ))
+                        })
+                    }),
                     Err(err) => Err(err),
                 };
                 match handle
@@ -185,49 +194,45 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
         name: ContainerName,
     ) -> anyhow::Result<Result<Resource<Container>, Error>> {
         let environment_id = self.state.owned_agent_id.environment_id();
-        let authorization = if self.state.is_live() {
-            let target = container_target(self, BlobVerb::Read, &name);
-            Some(match target {
-                Ok(target) => authorize_targets(self, &[target]).await?,
-                Err(err) => Err(err),
-            })
-        } else {
-            None
-        };
-        let mut handle = DurableCallSession::<
+        let begun = DurableCallSession::<
             host_functions::BlobstoreBlobstoreGetContainer,
             NotCancellable,
-        >::start(
-            self,
-            HostRequestBlobStoreContainer {
-                container: name.clone(),
-            },
-            DurableFunctionType::ReadRemote,
-        )
+        >::begin(self, DurableFunctionType::ReadRemote)
         .await?;
         let result = 'resp: {
-            if !handle.is_live() {
-                match handle.replay(self).await? {
-                    CallReplayOutcome::Replayed(response) => break 'resp response,
-                    CallReplayOutcome::Incomplete(live) => handle = live,
+            let mut handle = match begun.resolve(self).await? {
+                ResolvedCall::Live(begun) => {
+                    let denied = match container_target(self, BlobVerb::Read, &name) {
+                        Ok(target) => authorize_targets(self, &[target]).await?.err(),
+                        Err(err) => Some(err),
+                    };
+                    let request = HostRequestBlobStoreContainer {
+                        container: name.clone(),
+                    };
+                    if let Some(denial) = denied {
+                        break 'resp begun.start_live_denied(self, request, denial).await?;
+                    }
+                    begun.start_live(self, request).await?
                 }
-            }
-
-            if let Some(Err(err)) = authorization {
-                break 'resp handle
-                    .complete(
-                        self,
-                        HostResponseBlobStoreOptionalTimestamp { result: Err(err) },
-                    )
-                    .await?;
-            }
+                ResolvedCall::Replay(mut handle) => {
+                    match handle.replay(self).await? {
+                        CallReplayOutcome::Replayed(response) => break 'resp response,
+                        CallReplayOutcome::Incomplete(live) => handle = live,
+                    }
+                    handle
+                }
+            };
 
             let result = loop {
-                let result = self
-                    .state
-                    .blob_store_service
-                    .get_container(environment_id, name.clone())
-                    .await;
+                let result = await_blob_provider(
+                    BlobProviderOperation::Read,
+                    self.create_interrupt_signal(),
+                    self.state
+                        .blob_store_service
+                        .get_container(environment_id, name.clone()),
+                )
+                .await
+                .map_err(|kind| handle.trap(anyhow::Error::new(kind)))?;
                 match handle
                     .try_trigger_retry_or_loop(self, &result, classify_blob_store_error)
                     .await?
@@ -261,46 +266,49 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
 
     async fn delete_container(&mut self, name: ContainerName) -> anyhow::Result<Result<(), Error>> {
         let environment_id = self.state.owned_agent_id.environment_id();
-        let authorization = if self.state.is_live() {
-            let target = container_target(self, BlobVerb::Delete, &name);
-            Some(match target {
-                Ok(target) => authorize_targets(self, &[target]).await?,
-                Err(err) => Err(err),
-            })
-        } else {
-            None
-        };
-        let mut handle = DurableCallSession::<
+        let begun = DurableCallSession::<
             host_functions::BlobstoreBlobstoreDeleteContainer,
             NotCancellable,
-        >::start(
-            self,
-            HostRequestBlobStoreContainer {
-                container: name.clone(),
-            },
-            DurableFunctionType::WriteRemote,
-        )
+        >::begin(self, DurableFunctionType::WriteRemote)
         .await?;
         let result = 'resp: {
-            if !handle.is_live() {
-                match handle.replay(self).await? {
-                    CallReplayOutcome::Replayed(response) => break 'resp response,
-                    CallReplayOutcome::Incomplete(live) => handle = live,
+            let mut handle = match begun.resolve(self).await? {
+                ResolvedCall::Live(begun) => {
+                    let denied = match container_target(self, BlobVerb::Delete, &name) {
+                        Ok(target) => authorize_targets(self, &[target]).await?.err(),
+                        Err(err) => Some(err),
+                    };
+                    let request = HostRequestBlobStoreContainer {
+                        container: name.clone(),
+                    };
+                    if let Some(denial) = denied {
+                        break 'resp begun.start_live_denied(self, request, denial).await?;
+                    }
+                    begun.start_live(self, request).await?
                 }
-            }
-
-            if let Some(Err(err)) = authorization {
-                break 'resp handle
-                    .complete(self, HostResponseBlobStoreUnit { result: Err(err) })
-                    .await?;
-            }
+                ResolvedCall::Replay(mut handle) => {
+                    match handle.replay(self).await? {
+                        CallReplayOutcome::Replayed(response) => break 'resp response,
+                        CallReplayOutcome::Incomplete(live) => handle = live,
+                    }
+                    handle
+                }
+            };
 
             let result = loop {
-                let result = self
-                    .state
-                    .blob_store_service
-                    .delete_container(self.account_resource_limits(), environment_id, name.clone())
-                    .await;
+                let result = await_blob_provider(
+                    BlobProviderOperation::Mutation,
+                    self.create_interrupt_signal(),
+                    self.state.blob_store_service.delete_container(
+                        self.account_resource_limits(),
+                        environment_id,
+                        name.clone(),
+                    ),
+                )
+                .await
+                .map_err(|kind| handle.trap(anyhow::Error::new(kind)))?;
+                let result = require_known_blob_result(result)
+                    .map_err(|failure| handle.trap(anyhow::Error::new(failure)))?;
                 match handle
                     .try_trigger_retry_or_loop(self, &result, classify_blob_store_error)
                     .await?
@@ -339,46 +347,45 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
         name: ContainerName,
     ) -> anyhow::Result<Result<bool, Error>> {
         let environment_id = self.state.owned_agent_id.environment_id();
-        let authorization = if self.state.is_live() {
-            let target = container_target(self, BlobVerb::Read, &name);
-            Some(match target {
-                Ok(target) => authorize_targets(self, &[target]).await?,
-                Err(err) => Err(err),
-            })
-        } else {
-            None
-        };
-        let mut handle = DurableCallSession::<
+        let begun = DurableCallSession::<
             host_functions::BlobstoreBlobstoreContainerExists,
             NotCancellable,
-        >::start(
-            self,
-            HostRequestBlobStoreContainer {
-                container: name.clone(),
-            },
-            DurableFunctionType::ReadRemote,
-        )
+        >::begin(self, DurableFunctionType::ReadRemote)
         .await?;
         let result = 'resp: {
-            if !handle.is_live() {
-                match handle.replay(self).await? {
-                    CallReplayOutcome::Replayed(response) => break 'resp response,
-                    CallReplayOutcome::Incomplete(live) => handle = live,
+            let mut handle = match begun.resolve(self).await? {
+                ResolvedCall::Live(begun) => {
+                    let denied = match container_target(self, BlobVerb::Read, &name) {
+                        Ok(target) => authorize_targets(self, &[target]).await?.err(),
+                        Err(err) => Some(err),
+                    };
+                    let request = HostRequestBlobStoreContainer {
+                        container: name.clone(),
+                    };
+                    if let Some(denial) = denied {
+                        break 'resp begun.start_live_denied(self, request, denial).await?;
+                    }
+                    begun.start_live(self, request).await?
                 }
-            }
-
-            if let Some(Err(err)) = authorization {
-                break 'resp handle
-                    .complete(self, HostResponseBlobStoreContains { result: Err(err) })
-                    .await?;
-            }
+                ResolvedCall::Replay(mut handle) => {
+                    match handle.replay(self).await? {
+                        CallReplayOutcome::Replayed(response) => break 'resp response,
+                        CallReplayOutcome::Incomplete(live) => handle = live,
+                    }
+                    handle
+                }
+            };
 
             let result = loop {
-                let result = self
-                    .state
-                    .blob_store_service
-                    .container_exists(environment_id, name.clone())
-                    .await;
+                let result = await_blob_provider(
+                    BlobProviderOperation::Read,
+                    self.create_interrupt_signal(),
+                    self.state
+                        .blob_store_service
+                        .container_exists(environment_id, name.clone()),
+                )
+                .await
+                .map_err(|kind| handle.trap(anyhow::Error::new(kind)))?;
                 match handle
                     .try_trigger_retry_or_loop(self, &result, classify_blob_store_error)
                     .await?
@@ -406,56 +413,69 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
         dest: ObjectId,
     ) -> anyhow::Result<Result<(), Error>> {
         let environment_id = self.state.owned_agent_id.environment_id();
-        let authorization = if self.state.is_live() {
-            let targets = [
-                object_target(self, BlobVerb::Read, &src.container, &src.object),
-                object_target(self, BlobVerb::Write, &dest.container, &dest.object),
-            ];
-            Some(match targets.into_iter().collect::<Result<Vec<_>, _>>() {
-                Ok(targets) => authorize_targets(self, &targets).await?,
-                Err(err) => Err(err),
-            })
-        } else {
-            None
-        };
         let input = HostRequestBlobStoreCopyOrMove {
             source_container: src.container,
             source_object: src.object,
             target_container: dest.container,
             target_object: dest.object,
         };
-        let mut handle = DurableCallSession::<
+        let begun = DurableCallSession::<
             host_functions::BlobstoreBlobstoreCopyObject,
             NotCancellable,
-        >::start(self, input.clone(), DurableFunctionType::WriteRemote)
+        >::begin(self, DurableFunctionType::WriteRemote)
         .await?;
         let result = 'resp: {
-            if !handle.is_live() {
-                match handle.replay(self).await? {
-                    CallReplayOutcome::Replayed(response) => break 'resp response,
-                    CallReplayOutcome::Incomplete(live) => handle = live,
+            let mut handle = match begun.resolve(self).await? {
+                ResolvedCall::Live(begun) => {
+                    let targets = [
+                        object_target(
+                            self,
+                            BlobVerb::Read,
+                            &input.source_container,
+                            &input.source_object,
+                        ),
+                        object_target(
+                            self,
+                            BlobVerb::Write,
+                            &input.target_container,
+                            &input.target_object,
+                        ),
+                    ];
+                    let denied = match targets.into_iter().collect::<Result<Vec<_>, _>>() {
+                        Ok(targets) => authorize_targets(self, &targets).await?.err(),
+                        Err(err) => Some(err),
+                    };
+                    if let Some(denial) = denied {
+                        break 'resp begun.start_live_denied(self, input, denial).await?;
+                    }
+                    begun.start_live(self, input.clone()).await?
                 }
-            }
-
-            if let Some(Err(err)) = authorization {
-                break 'resp handle
-                    .complete(self, HostResponseBlobStoreUnit { result: Err(err) })
-                    .await?;
-            }
+                ResolvedCall::Replay(mut handle) => {
+                    match handle.replay(self).await? {
+                        CallReplayOutcome::Replayed(response) => break 'resp response,
+                        CallReplayOutcome::Incomplete(live) => handle = live,
+                    }
+                    handle
+                }
+            };
 
             let result = loop {
-                let result = self
-                    .state
-                    .blob_store_service
-                    .copy_object(
+                let result = await_blob_provider(
+                    BlobProviderOperation::Mutation,
+                    self.create_interrupt_signal(),
+                    self.state.blob_store_service.copy_object(
                         self.account_resource_limits(),
                         environment_id,
                         input.source_container.clone(),
                         input.source_object.clone(),
                         input.target_container.clone(),
                         input.target_object.clone(),
-                    )
-                    .await;
+                    ),
+                )
+                .await
+                .map_err(|kind| handle.trap(anyhow::Error::new(kind)))?;
+                let result = require_known_blob_result(result)
+                    .map_err(|failure| handle.trap(anyhow::Error::new(failure)))?;
                 match handle
                     .try_trigger_retry_or_loop(self, &result, classify_blob_store_error)
                     .await?
@@ -483,57 +503,75 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
         dest: ObjectId,
     ) -> anyhow::Result<Result<(), Error>> {
         let environment_id = self.state.owned_agent_id.environment_id();
-        let authorization = if self.state.is_live() {
-            let targets = [
-                object_target(self, BlobVerb::Read, &src.container, &src.object),
-                object_target(self, BlobVerb::Delete, &src.container, &src.object),
-                object_target(self, BlobVerb::Write, &dest.container, &dest.object),
-            ];
-            Some(match targets.into_iter().collect::<Result<Vec<_>, _>>() {
-                Ok(targets) => authorize_targets(self, &targets).await?,
-                Err(err) => Err(err),
-            })
-        } else {
-            None
-        };
         let input = HostRequestBlobStoreCopyOrMove {
             source_container: src.container,
             source_object: src.object,
             target_container: dest.container,
             target_object: dest.object,
         };
-        let mut handle = DurableCallSession::<
+        let begun = DurableCallSession::<
             host_functions::BlobstoreBlobstoreMoveObject,
             NotCancellable,
-        >::start(self, input.clone(), DurableFunctionType::WriteRemote)
+        >::begin(self, DurableFunctionType::WriteRemote)
         .await?;
         let result = 'resp: {
-            if !handle.is_live() {
-                match handle.replay(self).await? {
-                    CallReplayOutcome::Replayed(response) => break 'resp response,
-                    CallReplayOutcome::Incomplete(live) => handle = live,
+            let mut handle = match begun.resolve(self).await? {
+                ResolvedCall::Live(begun) => {
+                    let targets = [
+                        object_target(
+                            self,
+                            BlobVerb::Read,
+                            &input.source_container,
+                            &input.source_object,
+                        ),
+                        object_target(
+                            self,
+                            BlobVerb::Delete,
+                            &input.source_container,
+                            &input.source_object,
+                        ),
+                        object_target(
+                            self,
+                            BlobVerb::Write,
+                            &input.target_container,
+                            &input.target_object,
+                        ),
+                    ];
+                    let denied = match targets.into_iter().collect::<Result<Vec<_>, _>>() {
+                        Ok(targets) => authorize_targets(self, &targets).await?.err(),
+                        Err(err) => Some(err),
+                    };
+                    if let Some(denial) = denied {
+                        break 'resp begun.start_live_denied(self, input, denial).await?;
+                    }
+                    begun.start_live(self, input.clone()).await?
                 }
-            }
-
-            if let Some(Err(err)) = authorization {
-                break 'resp handle
-                    .complete(self, HostResponseBlobStoreUnit { result: Err(err) })
-                    .await?;
-            }
+                ResolvedCall::Replay(mut handle) => {
+                    match handle.replay(self).await? {
+                        CallReplayOutcome::Replayed(response) => break 'resp response,
+                        CallReplayOutcome::Incomplete(live) => handle = live,
+                    }
+                    handle
+                }
+            };
 
             let result = loop {
-                let result = self
-                    .state
-                    .blob_store_service
-                    .move_object(
+                let result = await_blob_provider(
+                    BlobProviderOperation::Mutation,
+                    self.create_interrupt_signal(),
+                    self.state.blob_store_service.move_object(
                         self.account_resource_limits(),
                         environment_id,
                         input.source_container.clone(),
                         input.source_object.clone(),
                         input.target_container.clone(),
                         input.target_object.clone(),
-                    )
-                    .await;
+                    ),
+                )
+                .await
+                .map_err(|kind| handle.trap(anyhow::Error::new(kind)))?;
+                let result = require_known_blob_result(result)
+                    .map_err(|failure| handle.trap(anyhow::Error::new(failure)))?;
                 match handle
                     .try_trigger_retry_or_loop(self, &result, classify_blob_store_error)
                     .await?
@@ -556,10 +594,65 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
     }
 }
 
+pub(crate) enum BlobProviderOperation {
+    Read,
+    Mutation,
+}
+
+pub(crate) async fn await_blob_provider<T>(
+    operation: BlobProviderOperation,
+    interrupt: impl std::future::Future<
+        Output = golem_service_base::error::worker_executor::InterruptKind,
+    >,
+    provider: impl std::future::Future<Output = T>,
+) -> Result<T, golem_service_base::error::worker_executor::InterruptKind> {
+    match operation {
+        // The host call retains mutation work, its lock and quota settlement, and then
+        // completes its durable response before guest execution observes interruption.
+        BlobProviderOperation::Mutation => Ok(provider.await),
+        BlobProviderOperation::Read => {
+            tokio::select! { biased; result = provider => Ok(result), kind = interrupt => Err(kind) }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{BlobStoreError, HostFailureKind, classify_blob_store_error};
+    use super::{
+        BlobProviderOperation, BlobStoreError, HostFailureKind, await_blob_provider,
+        classify_blob_store_error,
+    };
+    use golem_service_base::error::worker_executor::InterruptKind;
     use test_r::test;
+
+    #[test]
+    async fn provider_completion_wins_before_stop() {
+        let kind = InterruptKind::Interrupt(golem_common::model::Timestamp::now_utc());
+        assert_eq!(
+            await_blob_provider(
+                BlobProviderOperation::Read,
+                std::future::ready(kind),
+                std::future::ready(17)
+            )
+            .await,
+            Ok(17)
+        );
+    }
+
+    #[test]
+    #[test_r::timeout("30s")]
+    async fn pending_provider_preserves_typed_stop() {
+        let kind = InterruptKind::Suspend(golem_common::model::Timestamp::now_utc());
+        assert_eq!(
+            await_blob_provider(
+                BlobProviderOperation::Read,
+                std::future::ready(kind),
+                std::future::pending::<()>()
+            )
+            .await,
+            Err(kind)
+        );
+    }
 
     #[test]
     fn quota_rejections_are_guest_visible_without_internal_retry() {

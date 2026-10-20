@@ -874,25 +874,46 @@ async fn load_account_kind(
             .map(usage_row)
             .collect(),
         ConfigurationKind::Limits => {
-            let storage = clients
+            let policy = clients
                 .account
-                .get_account_storage_override(&account_id.0)
-                .await
-                .map_service_error()?;
-            let max_memory = clients
-                .account
-                .get_account_max_memory_override(&account_id.0)
-                .await
-                .map_service_error()?;
-            let monthly_memory = clients
-                .account
-                .get_account_monthly_memory_override(&account_id.0)
+                .get_account_limits(&account_id.0)
                 .await
                 .map_service_error()?;
             vec![
-                storage_limit_row("Storage per agent", storage),
-                memory_limit_row("Memory per agent", max_memory),
-                memory_limit_row("Monthly memory", monthly_memory),
+                storage_limit_row("Storage per agent", policy.max_storage_per_agent),
+                memory_limit_row("Memory per agent", policy.max_memory_per_agent),
+                ConfigurationRow::new(
+                    "Monthly memory",
+                    policy
+                        .monthly
+                        .memory_gb_seconds
+                        .resolved_monthly_amount
+                        .map(|value| format!("effective {value}"))
+                        .unwrap_or_else(|| "not metered".to_string()),
+                    vec![
+                        field("Metering", policy.monthly.memory_gb_seconds.metering),
+                        field(
+                            "Plan amount",
+                            optional_copy(policy.monthly.memory_gb_seconds.plan_amount, "none"),
+                        ),
+                        field(
+                            "Resolved amount",
+                            optional_copy(
+                                policy.monthly.memory_gb_seconds.resolved_monthly_amount,
+                                "none",
+                            ),
+                        ),
+                        field(
+                            "Used",
+                            optional_copy(policy.monthly.memory_gb_seconds.usage, "unknown"),
+                        ),
+                        field(
+                            "Remaining",
+                            optional_copy(policy.monthly.memory_gb_seconds.remaining, "unknown"),
+                        ),
+                        field("Unit", policy.monthly.memory_gb_seconds.unit),
+                    ],
+                ),
             ]
         }
         ConfigurationKind::OwnedShares | ConfigurationKind::ReceivedShares => {
@@ -1374,13 +1395,19 @@ fn memory_limit_row(name: &str, limit: MemoryLimit) -> ConfigurationRow {
     )
 }
 
-fn limit_fields(
-    effective: u64,
-    plan_default: u64,
-    override_value: Option<u64>,
-    ceiling: u64,
+fn limit_fields<E, P, O, C>(
+    effective: E,
+    plan_default: P,
+    override_value: Option<O>,
+    ceiling: C,
     configurable: bool,
-) -> Vec<ConfigurationField> {
+) -> Vec<ConfigurationField>
+where
+    E: ToString,
+    P: ToString,
+    O: ToString,
+    C: ToString,
+{
     vec![
         field("Effective", effective),
         field("Plan default", plan_default),

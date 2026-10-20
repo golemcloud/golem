@@ -1,7 +1,7 @@
 // Copyright 2024-2026 Golem Cloud
 // Licensed under the Golem Source License v1.1
 
-use super::{effect_stream_alias, effect_type_reference};
+use super::{effect_result_alias, effect_stream_alias, effect_type_reference};
 use crate::bridge_gen::BridgeGenerator;
 use crate::bridge_gen::parameter_naming::ParameterNaming;
 use crate::bridge_gen::typescript::ts_writer::TsWriter;
@@ -23,14 +23,15 @@ impl BridgeGenerator for EffectGuestBridgeGenerator {
         testing: bool,
     ) -> anyhow::Result<Self> {
         let stream_alias = effect_stream_alias(&agent_type.type_name.0);
-        Ok(Self {
-            inner: TypeScriptBridgeGenerator::new_guest_with_extra_reserved_names(
-                agent_type,
-                target_path,
-                testing,
-                vec!["Effect".into(), stream_alias],
-            )?,
-        })
+        let result_alias = effect_result_alias(&agent_type.type_name.0);
+        let mut inner = TypeScriptBridgeGenerator::new_guest_with_extra_reserved_names(
+            agent_type,
+            target_path,
+            testing,
+            vec!["Effect".into(), result_alias.clone(), stream_alias],
+        )?;
+        inner.set_guest_result_repr(GuestResultRepr::Effect(result_alias));
+        Ok(Self { inner })
     }
 
     fn generate(&mut self) -> anyhow::Result<()> {
@@ -42,8 +43,9 @@ impl BridgeGenerator for EffectGuestBridgeGenerator {
         self.class(&mut body)?;
         let mut writer = TsWriter::new();
         let stream_alias = effect_stream_alias(&inner.agent_type.type_name.0);
+        let result_alias = effect_result_alias(&inner.agent_type.type_name.0);
         writer.write_line(format!(
-            "import {{ Effect, Stream as {stream_alias} }} from 'effect';"
+            "import {{ Effect, Result as {result_alias}, Stream as {stream_alias} }} from 'effect';"
         ));
         writer.write_line("import { Bridge as base } from '@golemcloud/effect-golem';");
         writer.write_line(inner.schema_graphs.borrow().definitions());
@@ -79,12 +81,18 @@ impl EffectGuestBridgeGenerator {
         let class = &inner.agent_type.type_name.0;
         writer.begin_export_class(class);
         writer.write_line(
-            "private constructor(private readonly resolved: base.RemoteAgentHandle) {}",
+            "private constructor(private readonly resolved: base.RemoteAgentHandle, private readonly scopeCard?: base.ScopeCard) {}",
         );
         let durable = inner.agent_type.mode == AgentMode::Durable;
         if durable {
             writer.write_line("get agentId(): string { return this.resolved.agentId; }");
         }
+        writer.write_line(format!(
+            r#"
+/** A client for the same agent whose awaited calls borrow `scopeCard` by default; `undefined` sends none. Triggers and schedules never send a scope card. A scope card is valid only during the invocation that derived it. */
+withScopeCard(scopeCard: base.ScopeCard | undefined): {class} {{ return new {class}(this.resolved, scopeCard); }}
+"#
+        ));
         let configs: Vec<_> = inner
             .agent_type
             .config
@@ -114,7 +122,13 @@ impl EffectGuestBridgeGenerator {
             }
         }
         let mut naming = ParameterNaming::new();
-        naming.reserve_many(["resolved", "constructor", "agentId"]);
+        naming.reserve_many([
+            "resolved",
+            "constructor",
+            "agentId",
+            "scopeCard",
+            "withScopeCard",
+        ]);
         for method in &inner.agent_type.methods {
             let member = naming.fresh(inner.to_js_ident(&method.name));
             let stream_alias = effect_stream_alias(&inner.agent_type.type_name.0);
@@ -143,18 +157,21 @@ impl EffectGuestBridgeGenerator {
 readonly {member} = (() => {{
   const __encode = {encode};
   const __decode = {decode};
-  const __call = (...args: [{args}]) => base.attempt(() => __encode(args)).pipe(
-    Effect.flatMap(input => this.resolved.{await_name}({name}, input, __decode)));
+  const __await = (scopeCard: base.ScopeCard | undefined, ...args: [{args}]) => base.attempt(() => __encode(args)).pipe(
+    Effect.flatMap(input => this.resolved.{await_name}({name}, input, __decode, {{ scopeCard }})));
+  const __call = (...args: [{args}]) => __await(this.scopeCard, ...args);
+  const withScopeCard = (scopeCard: base.ScopeCard | undefined) => (...args: [{args}]) => __await(scopeCard, ...args);
 "#
             ));
             if method.uses_streams(&inner.agent_type.schema) {
-                writer.write_line("return __call; })();");
+                writer.write_line("return Object.assign(__call, { withScopeCard }); })();");
                 continue;
             }
             writer.write_line(format!(r#"
   const schedule = (at: Parameters<base.RemoteAgentHandle['scheduleCancelable']>[0], ...args: [{args}]) =>
     base.attempt(() => __encode(args)).pipe(Effect.flatMap(input => this.resolved.{schedule}(at, {name}, input)));
   return Object.assign(__call, {{
+    withScopeCard,
     trigger: (...args: [{args}]) => base.attempt(() => __encode(args)).pipe(
       Effect.flatMap(input => this.resolved.{trigger}({name}, input))),
     schedule,

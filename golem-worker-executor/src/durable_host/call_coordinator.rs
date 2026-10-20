@@ -92,6 +92,7 @@ impl<'a> DurableCallAdmission<'a> {
                 | HostFunctionName::P3RandomInsecureGetInsecureRandomBytes
                 | HostFunctionName::P3RandomInsecureGetInsecureRandomU64
                 | HostFunctionName::P3RandomInsecureSeedGetInsecureSeed
+                | HostFunctionName::GolemPermissionsCardLiveness
         )
     }
 }
@@ -149,8 +150,9 @@ impl<'a, Ctx: WorkerCtx> DurableCallCoordinator<'a, Ctx> {
             self.ctx.state.durable_call_is_live(),
             self.ctx.state.automatic_update_unsettled,
         ) {
-            // A fresh clock/random value needs no authority. Waiting for an accessor's wallet
-            // reconciliation here can deadlock: this call owns the Store that accessor needs.
+            // A fresh clock/random value or a card's registry liveness needs no authority.
+            // Waiting for an accessor's wallet reconciliation here can deadlock: this call owns
+            // the Store that accessor needs.
             // Automatic updates still fence target-only history until success is committed.
             WalletAdmission::Independent => {}
             WalletAdmission::FinalizeUpdate => {
@@ -240,13 +242,7 @@ impl<'a, Ctx: WorkerCtx> DurableCallCoordinator<'a, Ctx> {
             .end_function_impl(function_type, boundary.begin_index(), span_finished)
             .await?;
         if !self.ctx.state.snapshotting_mode
-            && (function_type == &DurableFunctionType::WriteRemote
-                || matches!(function_type, DurableFunctionType::WriteRemoteBatched(_))
-                || matches!(
-                    function_type,
-                    DurableFunctionType::WriteRemoteTransaction(_)
-                )
-                || forced_commit)
+            && (function_type == &DurableFunctionType::WriteRemote || forced_commit)
         {
             self.ctx
                 .public_state
