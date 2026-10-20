@@ -51,7 +51,7 @@ fn renders_dashboard_frame() {
         frame
             .lines()
             .next()
-            .is_some_and(|line| line.contains("app sample-app · env local · server local")),
+            .is_some_and(|line| line.contains("sample-app/local/local")),
         "{frame}"
     );
     assert!(frame.contains("Agents / Overview"), "{frame}");
@@ -95,7 +95,7 @@ fn dev_and_ops_use_the_same_context_only_header() {
     let dev_header = dev_text.lines().next().unwrap_or_default().to_string();
 
     assert_eq!(dev_header, ops_header);
-    assert!(ops_header.starts_with("┌ GOLEM · app sample-app · env local · server local"));
+    assert!(ops_header.starts_with("┌ GOLEM · sample-app/local/local"));
     for excluded in [
         "[Dev]",
         "[Ops]",
@@ -651,18 +651,7 @@ fn dashboard_body_keeps_single_left_rail_on_every_row() {
     terminal.draw(|frame| render(frame, &app)).unwrap();
 
     let buffer = terminal.backend().buffer();
-    assert_eq!(
-        buffer.cell((0, 1)).expect("missing title cell").symbol(),
-        "├"
-    );
-    assert_eq!(
-        buffer
-            .cell((0, 2))
-            .expect("missing pane title cell")
-            .symbol(),
-        "├"
-    );
-    for y in 3..21 {
+    for y in 1..21 {
         let symbol = buffer.cell((0, y)).expect("missing cell").symbol();
         assert_eq!(symbol, "│", "missing rail at row {y}");
     }
@@ -721,7 +710,7 @@ fn ops_tabs_are_stable_clickable_and_keep_the_active_tab_visible() {
 
     app.ops.select_destination(OpsDestination::Configuration);
     let narrow = render_app_text_at(&app, 42, 20);
-    assert!(narrow.contains("[Configuration]"), "{narrow}");
+    assert!(narrow.contains("[ Configuration ]"), "{narrow}");
     assert!(narrow.contains('‹'), "{narrow}");
 
     app.ops.select_destination(OpsDestination::Overview);
@@ -944,11 +933,10 @@ fn visual_preferences_round_trip_without_operational_state() {
 fn unsupported_preferences_version_is_not_applied() {
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("preferences.json");
-    fs::write(
-            &path,
-            br#"{"version":999,"devPlacement":"right","devPrimaryRatio":50,"devSecondaryRatio":50,"opsDetailsPlacement":"right","opsDetailsRatio":50,"agentColumns":[]}"#,
-        )
-        .unwrap();
+    let app = test_app();
+    let mut preferences = TuiPreferences::from_state(&app.layout, &app.ops.agents.table);
+    preferences.version = 999;
+    fs::write(&path, serde_json::to_vec(&preferences).unwrap()).unwrap();
 
     let (loaded, error) = load_tui_preferences(&path);
 
@@ -2795,10 +2783,7 @@ fn production_shell_exposes_dev_and_ops_workspaces() {
 
     assert!(frame.contains("[ Ops ]"), "{frame}");
     assert!(frame.contains("Agents / Overview"), "{frame}");
-    assert!(
-        frame.contains("app sample-app · env local · server local"),
-        "{frame}"
-    );
+    assert!(frame.contains("sample-app/local/local"), "{frame}");
     assert!(frame.contains("( Dev )"), "{frame}");
     assert!(!frame.contains("Home"), "{frame}");
 }
@@ -3338,7 +3323,10 @@ fn exact_explore_sample_opens_a_retained_oplog_route() {
     }];
 
     let frame = render_app_text_at(&app, 140, 32);
-    assert!(frame.contains("open  Agent  Oplog  Stream"), "{frame}");
+    assert!(
+        frame.contains("Related  ( Agent )  ( Oplog )  ( Stream )"),
+        "{frame}"
+    );
     assert!(
         app.geometry
             .region(RegionKind::OpsLink(OpsDestination::Agents))
@@ -3752,7 +3740,7 @@ fn metrics_explore_lists_support_click_wheel_and_scrollbar_selection() {
     };
     app.ops.metrics.series = series();
 
-    render_app_text_at(&app, 140, 14);
+    render_app_text_at(&app, 140, 28);
     let families = snapshot_region(&app, RegionKind::MetricsFamilies);
     app.handle_mouse(
         mouse(
@@ -3766,7 +3754,7 @@ fn metrics_explore_lists_support_click_wheel_and_scrollbar_selection() {
     assert_eq!(app.ops.metrics.selected_family, 1);
 
     app.ops.metrics.series = series();
-    render_app_text_at(&app, 140, 14);
+    render_app_text_at(&app, 140, 28);
     let series_area = snapshot_region(&app, RegionKind::MetricsSeries);
     let toggle = snapshot_region(&app, RegionKind::MetricsSeriesToggle(1));
     app.handle_mouse(
@@ -3926,7 +3914,7 @@ fn configuration_panes_support_click_wheel_and_scrollbar_interaction() {
         Ok(ConfigurationRefreshPayload {
             scope,
             kind,
-            rows: (0..20)
+            rows: (0..40)
                 .map(|index| configuration::ConfigurationRow {
                     name: format!("secret-{index:02}"),
                     summary: "masked".to_string(),
@@ -3941,7 +3929,7 @@ fn configuration_panes_support_click_wheel_and_scrollbar_interaction() {
         }),
     );
 
-    render_app_text_at(&app, 140, 14);
+    render_app_text_at(&app, 140, 28);
     let items = snapshot_region(&app, RegionKind::ResourceItems);
     app.handle_mouse(
         mouse(
@@ -3969,9 +3957,9 @@ fn configuration_panes_support_click_wheel_and_scrollbar_interaction() {
         ),
         None,
     );
-    assert!(app.ops.configuration.selected_row_index() >= 18);
+    assert!(app.ops.configuration.selected_row_index() >= 38);
 
-    render_app_text_at(&app, 140, 14);
+    render_app_text_at(&app, 140, 28);
     let details = snapshot_region(&app, RegionKind::ResourceDetails);
     app.handle_mouse(
         mouse(MouseEventKind::ScrollDown, details.x, details.y),
@@ -3999,7 +3987,7 @@ fn configuration_panes_support_click_wheel_and_scrollbar_interaction() {
         app.ops.configuration.details_max_scroll()
     );
 
-    render_app_text_at(&app, 140, 14);
+    render_app_text_at(&app, 140, 28);
     let kinds = snapshot_region(&app, RegionKind::ResourceKinds);
     app.handle_mouse(
         mouse(

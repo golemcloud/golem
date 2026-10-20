@@ -1216,10 +1216,27 @@ impl PaneChrome {
             PaneFocus::Active => surface.fg(visual.accent_hover).add_modifier(Modifier::BOLD),
             PaneFocus::Idle => surface.fg(visual.text_muted),
         };
-        let prefix = if pane.x == self.area.x { "│ " } else { " " };
         let label = match focus {
             PaneFocus::Active => format!("[ {title} ]"),
             PaneFocus::Idle => format!("( {title} )"),
+        };
+        let stacked = pane.y > self.area.y;
+        let prefix = if stacked {
+            if pane.x == self.area.x {
+                "├─"
+            } else {
+                "─"
+            }
+        } else if pane.x == self.area.x {
+            "│ "
+        } else {
+            " "
+        };
+        let width = if stacked {
+            (UnicodeWidthStr::width(prefix) + UnicodeWidthStr::width(label.as_str()))
+                .min(pane.width as usize) as u16
+        } else {
+            pane.width
         };
         frame.render_widget(
             Paragraph::new(Line::from(vec![
@@ -1228,6 +1245,7 @@ impl PaneChrome {
             ]))
             .style(surface),
             Rect {
+                width,
                 height: pane.height.min(1),
                 ..pane
             },
@@ -1294,16 +1312,6 @@ impl PaneChrome {
                 let cell = &mut frame.buffer_mut()[(divider.x, y)];
                 if cell.symbol() == "│" {
                     cell.set_symbol("┃").set_style(grip_style);
-                }
-            }
-        }
-        for divider in &horizontal {
-            let center = divider.x.saturating_add(divider.width / 2);
-            let start = center.saturating_sub(1).max(divider.x.saturating_add(1));
-            for x in start..start.saturating_add(3).min(divider.right()) {
-                let cell = &mut frame.buffer_mut()[(x, divider.y)];
-                if cell.symbol() == "─" {
-                    cell.set_symbol("━").set_style(grip_style);
                 }
             }
         }
@@ -3099,7 +3107,7 @@ mod tests {
             chrome.render_dividers(frame, &[divider], &visual);
         });
 
-        assert_eq!(buffer[(0, 0)].symbol(), "├");
+        assert_eq!(buffer[(0, 0)].symbol(), "│");
         assert_eq!(buffer[(23, 0)].symbol(), "┬");
         assert!((1..8).all(|y| buffer[(0, y)].symbol() == "│"));
         assert!((1..8).all(|y| matches!(buffer[(23, y)].symbol(), "│" | "┃")));
@@ -3109,6 +3117,37 @@ mod tests {
             buffer[(23, y)].fg == visual.border_subtle || buffer[(23, y)].fg == visual.accent
         }));
         assert!((1..8).all(|y| buffer[(24, y)].symbol() != "│"));
+    }
+
+    #[test]
+    fn pane_chrome_integrates_stacked_headers_into_horizontal_dividers() {
+        let visual = TuiVisualStyle::production();
+        let chrome = PaneChrome {
+            area: Rect::new(0, 0, 40, 8),
+        };
+        let divider = Rect::new(0, 4, 40, 1);
+        let secondary = Rect::new(0, 4, 40, 4);
+
+        let buffer = render(40, 8, |frame| {
+            frame.render_widget(
+                Paragraph::new("").style(Style::default().bg(visual.surface)),
+                frame.area(),
+            );
+            chrome.render_dividers(frame, &[divider], &visual);
+            chrome.render_header(frame, secondary, "Server", PaneFocus::Active, &visual);
+        });
+        let row = (0..40).map(|x| buffer[(x, 4)].symbol()).collect::<String>();
+
+        assert!(row.starts_with("├─[ Server ]"), "{row}");
+        assert!(!row.contains('━'), "{row}");
+        let tail = row.strip_prefix("├─[ Server ]").expect("stacked title");
+        assert!(tail.ends_with('┤'), "{row}");
+        assert!(
+            tail.trim_end_matches('┤')
+                .chars()
+                .all(|symbol| symbol == '─'),
+            "{row}"
+        );
     }
 
     #[test]

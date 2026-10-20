@@ -1223,6 +1223,7 @@ fn render_oplog_explorer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, chrome
     if let Some(divider) = divider {
         app.geometry
             .add_region(RegionKind::OpsDetailsSplit, divider);
+        chrome.render_dividers(frame, &[divider], &theme());
     }
 
     let [list_header, list_body] = Layout::default()
@@ -1339,9 +1340,6 @@ fn render_oplog_explorer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, chrome
                 ..details_pane
             }
         );
-    }
-    if let Some(divider) = divider {
-        chrome.render_dividers(frame, &[divider], &theme());
     }
 }
 
@@ -1935,10 +1933,10 @@ fn render_ops_metrics(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         MetricsFocus::Series => 2,
     };
     let pane_layout = ops_main_subview_pane_layout(body, app.ops_pane_layout(), focus);
+    chrome.render_dividers(frame, &pane_layout.dividers, &theme());
     render_metrics_chart(frame, pane_layout.panes[0], chrome, app);
     render_metrics_families(frame, pane_layout.panes[1], chrome, app);
     render_metrics_series(frame, pane_layout.panes[2], chrome, app);
-    chrome.render_dividers(frame, &pane_layout.dividers, &theme());
     chrome.render_body_boundary(frame, outer_body, &theme());
 }
 
@@ -2957,10 +2955,10 @@ fn render_ops_configuration(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         configuration::ConfigurationFocus::Details => 2,
     };
     let pane_layout = ops_main_subview_pane_layout(body, app.ops_pane_layout(), focus);
+    chrome.render_dividers(frame, &pane_layout.dividers, &theme());
     render_configuration_rows(frame, pane_layout.panes[0], chrome, app);
     render_configuration_kinds(frame, pane_layout.panes[1], chrome, app);
     render_configuration_detail(frame, pane_layout.panes[2], chrome, app);
-    chrome.render_dividers(frame, &pane_layout.dividers, &theme());
     chrome.render_body_boundary(frame, outer_body, &theme());
 }
 
@@ -3792,10 +3790,10 @@ fn render_ops_deployment_revision(frame: &mut Frame<'_>, area: Rect, app: &TuiAp
         DeploymentExplorerFocus::Details => 2,
     };
     let pane_layout = ops_main_subview_pane_layout(body, app.ops_pane_layout(), focus);
+    chrome.render_dividers(frame, &pane_layout.dividers, &theme());
     render_deployment_revision_entries(frame, pane_layout.panes[0], chrome, app, details);
     render_deployment_revision_kinds(frame, pane_layout.panes[1], chrome, app, details);
     render_deployment_revision_details(frame, pane_layout.panes[2], chrome, app, details);
-    chrome.render_dividers(frame, &pane_layout.dividers, &theme());
     chrome.render_body_boundary(frame, outer_body, &theme());
 }
 
@@ -4323,6 +4321,9 @@ fn render_ops_agents_overview(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let list_pane = app.geometry.region(RegionKind::OpsList).unwrap_or(area);
     let details_pane = app.geometry.region(RegionKind::OpsDetails);
     let divider = app.geometry.region(RegionKind::OpsDetailsSplit);
+    if let Some(divider) = divider {
+        chrome.render_dividers(frame, &[divider], &theme());
+    }
     let [list_header, list_related, list_body] = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -4651,7 +4652,7 @@ fn render_ops_agents_overview(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         .render(frame, table_area, &theme());
     }
 
-    chrome.render_body_boundary(frame, list_body, &theme());
+    chrome.render_body_boundary(frame, chrome.body_area(list_pane), &theme());
     if let Some(slot) = table_region.scrollbar {
         let mut state = ScrollbarState::new(table_height)
             .position(
@@ -4685,9 +4686,6 @@ fn render_ops_agents_overview(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             );
         }
         chrome.render_body_boundary(frame, details_body, &theme());
-    }
-    if let Some(divider) = divider {
-        chrome.render_dividers(frame, &[divider], &theme());
     }
 }
 

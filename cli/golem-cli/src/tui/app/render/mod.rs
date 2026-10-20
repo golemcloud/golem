@@ -745,6 +745,14 @@ fn render_dev_workspace(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         layout: app.layout.clone(),
     };
 
+    if let Some((primary, secondary)) = layout::dev_split_regions(area, &input) {
+        let mut dividers = vec![primary];
+        if let Some(secondary) = secondary {
+            dividers.push(secondary);
+        }
+        chrome.render_dividers(frame, &dividers, &theme());
+    }
+
     for (panel, panel_area) in layout::dev_view_areas(area, &input) {
         if panel_area.width == 0 || panel_area.height == 0 {
             continue;
@@ -768,13 +776,6 @@ fn render_dev_workspace(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             &theme(),
         );
         chrome.render_body_boundary(frame, body, &theme());
-    }
-    if let Some((primary, secondary)) = layout::dev_split_regions(area, &input) {
-        let mut dividers = vec![primary];
-        if let Some(secondary) = secondary {
-            dividers.push(secondary);
-        }
-        chrome.render_dividers(frame, &dividers, &theme());
     }
 }
 
