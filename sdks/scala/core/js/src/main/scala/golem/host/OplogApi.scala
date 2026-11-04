@@ -16,13 +16,14 @@
 
 package golem.host
 
-import golem.{HostApi, Uuid}
+import golem.HostApi
 import golem.host.js._
 import golem.host.js.schema.JsTypedSchemaValue
 import golem.runtime.rpc.host.AgentHostApi
 import golem.schema.TypedSchemaValue
 import golem.schema.wire.SchemaWire
 
+import java.util.UUID
 import scala.scalajs.js
 import scala.scalajs.js.annotation.JSImport
 
@@ -157,7 +158,7 @@ object OplogApi {
 
   final case class PublicInvocationWalletPin(
     walletToken: PermissionsApi.WalletVersionToken,
-    scopeCardId: Option[Uuid]
+    scopeCardId: Option[UUID]
   )
 
   final case class AgentInvocationStartedParameters(
@@ -476,6 +477,13 @@ object OplogApi {
     final case class SnapshotConfirmed(ts: ContextApi.DateTime, filesystemSnapshot: String) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
+    final case class SpanClosed(
+      ts: ContextApi.DateTime,
+      resourceStartIndex: Option[OplogIndex],
+      spanFinished: SpanFinished
+    ) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = ts
+    }
     final case class OplogProcessorCheckpoint(params: OplogProcessorCheckpointParameters) extends OplogEntry {
       def timestamp: ContextApi.DateTime = params.timestamp
     }
@@ -584,6 +592,13 @@ object OplogApi {
         case "snapshot-confirmed" =>
           val sc = v.asInstanceOf[JsSnapshotConfirmedParameters]
           SnapshotConfirmed(ts = parseDateTime(sc.timestamp), filesystemSnapshot = sc.filesystemSnapshot)
+        case "span-closed" =>
+          val sc = v.asInstanceOf[JsSpanClosedParameters]
+          SpanClosed(
+            ts = parseDateTime(sc.timestamp),
+            resourceStartIndex = sc.resourceStartIndex.toOption.map(index => BigInt(index.toString)),
+            spanFinished = parseSpanFinished(sc.spanFinished)
+          )
         case "oplog-processor-checkpoint" =>
           val cp = v.asInstanceOf[JsOplogProcessorCheckpointParameters]
           OplogProcessorCheckpoint(
@@ -754,9 +769,7 @@ object OplogApi {
         walletIdHash = raw.walletToken.walletIdHash.toArray.iterator.map(_.toByte).toVector,
         generation = BigInt(raw.walletToken.generation.toString)
       ),
-      scopeCardId = raw.scopeCardId.toOption.map(cardId =>
-        Uuid(BigInt(cardId.uuid.highBits.toString), BigInt(cardId.uuid.lowBits.toString))
-      )
+      scopeCardId = raw.scopeCardId.toOption.map(cardId => JsUuid.toUuid(cardId.uuid))
     )
 
   private def parseAgentInvocationStartedParameters(

@@ -16,6 +16,7 @@ use crate::worker::filesystem_snapshots::ReplayBaseline;
 use crate::workerctx::WorkerCtx;
 use futures::future::ready;
 use golem_common::model::account::{AccountEmail, AccountId};
+use golem_common::model::agent::TypedAgentConfigEntry;
 use golem_common::model::agent::{AgentMode, AgentTypeName};
 use golem_common::model::card::EffectiveSurface;
 use golem_common::model::card::StoredCard;
@@ -28,7 +29,6 @@ use golem_common::model::oplog::{
     UpdateDescription,
 };
 use golem_common::model::regions::DeletedRegions;
-use golem_common::model::worker::TypedAgentConfigEntry;
 use golem_common::model::{
     AgentId, AgentInvocationOutput, OplogIndex, PendingUpdateRef, ShardAssignment, ShardId,
     Timestamp,
@@ -409,6 +409,9 @@ impl TrapType {
         };
 
         match error.root_cause().downcast_ref::<InterruptKind>() {
+            Some(InterruptKind::EntityCancellation) => make_error(AgentError::InternalError(
+                "entity cancellation escaped its invocation boundary".to_string(),
+            )),
             Some(kind) => TrapType::Interrupt(*kind),
             None => match Ctx::is_exit(error) {
                 Some(_) => TrapType::Exit,
@@ -500,6 +503,11 @@ impl TrapType {
                             host_function: host_function.clone(),
                         })),
                         None => match error.root_cause().downcast_ref::<WorkerExecutorError>() {
+                            Some(WorkerExecutorError::Interrupted {
+                                kind: InterruptKind::EntityCancellation,
+                            }) => make_error(AgentError::InternalError(
+                                "entity cancellation escaped its invocation boundary".to_string(),
+                            )),
                             Some(WorkerExecutorError::Interrupted { kind }) => {
                                 TrapType::Interrupt(*kind)
                             }

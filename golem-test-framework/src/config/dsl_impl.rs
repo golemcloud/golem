@@ -37,6 +37,9 @@ use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::AgentTypeName;
 use golem_common::model::agent::ParsedAgentId;
 use golem_common::model::agent::extraction::extract_component_metadata;
+use golem_common::model::agent::{
+    AgentConfigEntryDto, AgentFileSystemNode, AgentMetadataDto, AgentUpdateMode, RevertWorkerTarget,
+};
 use golem_common::model::application::{
     Application, ApplicationCreation, ApplicationId, ApplicationName,
 };
@@ -56,9 +59,7 @@ use golem_common::model::environment::{
 use golem_common::model::oplog::{PublicOplogEntryWithIndex, PublicOplogPageEntry};
 use golem_common::model::optional_field_update::OptionalFieldUpdate;
 use golem_common::model::tool::ToolName;
-use golem_common::model::worker::{
-    AgentConfigEntryDto, AgentFileSystemNode, AgentMetadataDto, AgentUpdateMode, RevertWorkerTarget,
-};
+use golem_common::model::tool_middleware::ToolMiddlewareName;
 use golem_common::model::{
     AgentEvent, AgentFilter, AgentId, IdempotencyKey, OplogIndex, PromiseId, ScanCursor,
 };
@@ -96,6 +97,26 @@ fn default_tool_deployment_configs(
                     environment_binding: None,
                     component_bindings: BTreeMap::new(),
                     agent_bindings: BTreeMap::new(),
+                },
+            ))
+        })
+        .collect()
+}
+
+fn default_tool_middleware_provision_configs(
+    middlewares: &[golem_common::schema::tool::ToolMiddleware],
+) -> anyhow::Result<BTreeMap<ToolMiddlewareName, ToolProvisionConfigCreation>> {
+    middlewares
+        .iter()
+        .map(|middleware| {
+            Ok((
+                ToolMiddlewareName::try_from(middleware.name.as_str())
+                    .map_err(anyhow::Error::msg)?,
+                ToolProvisionConfigCreation {
+                    config: serde_json::json!({}).into(),
+                    env: BTreeMap::new(),
+                    plugin_installations: Vec::new(),
+                    files: BTreeMap::new(),
                 },
             ))
         })
@@ -295,6 +316,8 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
         let agent_types = extracted_metadata.agent_types;
         let tools = extracted_metadata.tools;
         let tool_middlewares = extracted_metadata.tool_middlewares;
+        let tool_middleware_provision_configs =
+            default_tool_middleware_provision_configs(&tool_middlewares)?;
         for agent_type in &agent_types {
             agent_type_provision_configs
                 .entry(agent_type.type_name.clone())
@@ -335,7 +358,7 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
                     tool_deployment_configs,
                     tools,
                     tool_middlewares,
-                    tool_middleware_provision_configs: BTreeMap::new(),
+                    tool_middleware_provision_configs,
                 },
                 File::open(source_path).await?,
                 maybe_files_archive,

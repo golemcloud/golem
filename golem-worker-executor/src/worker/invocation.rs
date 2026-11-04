@@ -260,40 +260,108 @@ async fn invoke_observed<Ctx: WorkerCtx>(
         .as_ref()
         .and_then(|primary_body| primary_body.invocation().cloned())
     {
-        if let Err(error) =
+        for error in
             crate::durable_host::tool::prepare_tool_parent_end(&mut store, parent.clone()).await
         {
-            call_result = Err(error);
-        }
-        if let Some(primary_body) = primary_body {
-            primary_body.complete();
-        }
-        if let Err(error) =
-            crate::durable_host::tool::settle_tool_children(&mut store, parent).await
-        {
-            call_result = Err(error);
-        }
-        if let Some(owner_failure) = store.data().durable_ctx().selected_tool_owner_failure() {
             let consumed_fuel = call_result
                 .as_ref()
                 .map(InvokeResult::consumed_fuel)
                 .unwrap_or_default();
-            call_result = match owner_failure {
-                OwnerFailureWinner::Trap(trap) => {
-                    Ok(InvokeResult::from_trap_type(consumed_fuel, trap))
-                }
-                OwnerFailureWinner::Lifecycle(interrupt_kind) => Ok(InvokeResult::Interrupted {
-                    consumed_fuel,
-                    interrupt_kind,
-                }),
-                OwnerFailureWinner::Infrastructure(error) => Err(error),
-            };
+            let failure = invoke_result_from_trap(
+                &mut store,
+                consumed_fuel,
+                wasmtime::Error::from_anyhow(error),
+            )
+            .await;
+            retain_invocation_failure(&mut call_result, failure);
+        }
+        if let Some(primary_body) = primary_body {
+            primary_body.complete();
+        }
+        for error in crate::durable_host::tool::settle_tool_children(&mut store, parent).await {
+            let consumed_fuel = call_result
+                .as_ref()
+                .map(InvokeResult::consumed_fuel)
+                .unwrap_or_default();
+            let failure = invoke_result_from_trap(
+                &mut store,
+                consumed_fuel,
+                wasmtime::Error::from_anyhow(error),
+            )
+            .await;
+            retain_invocation_failure(&mut call_result, failure);
+        }
+        if let Some(owner_failure) = store.data().durable_ctx().selected_tool_owner_failure() {
+            apply_selected_owner_failure(&mut call_result, owner_failure);
         }
     }
 
     store.data_mut().on_agent_invocation_finished().await;
 
     apply_invocation_deadline(&mut store, deadline, call_result).await
+}
+
+fn apply_selected_owner_failure(
+    result: &mut Result<InvokeResult, WorkerExecutorError>,
+    owner_failure: OwnerFailureWinner,
+) {
+    if matches!(
+        result,
+        Ok(InvokeResult::Interrupted {
+            interrupt_kind: InterruptKind::ShardLost,
+            ..
+        }) | Err(WorkerExecutorError::Interrupted {
+            kind: InterruptKind::ShardLost
+        } | WorkerExecutorError::OplogFenced { .. })
+    ) {
+        return;
+    }
+    let consumed_fuel = result
+        .as_ref()
+        .map(InvokeResult::consumed_fuel)
+        .unwrap_or_default();
+    *result = match owner_failure {
+        OwnerFailureWinner::Trap(trap) => Ok(InvokeResult::from_trap_type(consumed_fuel, trap)),
+        OwnerFailureWinner::Lifecycle(interrupt_kind) => Ok(InvokeResult::Interrupted {
+            consumed_fuel,
+            interrupt_kind,
+        }),
+        OwnerFailureWinner::Infrastructure(error) => Err(error),
+    };
+}
+
+fn retain_invocation_failure(
+    result: &mut Result<InvokeResult, WorkerExecutorError>,
+    failure: Result<InvokeResult, WorkerExecutorError>,
+) {
+    let shard_lost = matches!(
+        result,
+        Ok(InvokeResult::Interrupted {
+            interrupt_kind: InterruptKind::ShardLost,
+            ..
+        }) | Err(WorkerExecutorError::Interrupted {
+            kind: InterruptKind::ShardLost
+        } | WorkerExecutorError::OplogFenced { .. })
+    );
+    // Lifecycle interruption must stop the generation even after a body failure;
+    // retaining that failure must not keep a stopped or fenced generation running.
+    if !shard_lost
+        && (matches!(
+            result,
+            Ok(InvokeResult::Succeeded { .. } | InvokeResult::Exited { .. })
+        ) || matches!(
+            &failure,
+            Ok(InvokeResult::Interrupted {
+                interrupt_kind: InterruptKind::ShardLost,
+                ..
+            }) | Err(WorkerExecutorError::Interrupted {
+                kind: InterruptKind::ShardLost
+            } | WorkerExecutorError::OplogFenced { .. })
+        ) || (matches!(&failure, Ok(InvokeResult::Interrupted { .. }))
+            && !matches!(result, Ok(InvokeResult::Interrupted { .. }))))
+    {
+        *result = failure;
+    }
 }
 
 /// Publishes the early stream-bearing result and drives its producers to completion.
@@ -487,6 +555,49 @@ pub(crate) enum GuestCallSettlementError {
     Infrastructure(WorkerExecutorError),
 }
 
+/// Permanent guest instruction failures that a tool boundary can record as its own terminal.
+/// Host-call markers take precedence over an underlying Wasmtime trap. A Wasm backtrace alone
+/// does not establish guest origin. Keep the allowlist aligned with `TrapType::from_error`.
+pub(crate) fn permanent_tool_guest_trap(error: &wasmtime::Error) -> Option<String> {
+    if error.chain().any(|cause| {
+        cause.is::<GolemSpecificWasmTrap>()
+            || cause.is::<ClassifiedHostError>()
+            || cause.is::<SemanticTrapRetryOverrideMarker>()
+            || cause.is::<DurableCallTrapContextMarker>()
+            || cause.is::<DurableRecoveryFailure>()
+            || cause.is::<UnreadableOplog>()
+            || cause.is::<WorkerExecutorError>()
+            || cause.is::<InterruptKind>()
+            || cause.is::<wasmtime_wasi::I32Exit>()
+    }) {
+        return None;
+    }
+
+    match error.root_cause().downcast_ref::<wasmtime::Trap>() {
+        Some(
+            wasmtime::Trap::StackOverflow
+            | wasmtime::Trap::UnreachableCodeReached
+            | wasmtime::Trap::MemoryOutOfBounds
+            | wasmtime::Trap::TableOutOfBounds
+            | wasmtime::Trap::IndirectCallToNull
+            | wasmtime::Trap::BadSignature
+            | wasmtime::Trap::IntegerOverflow
+            | wasmtime::Trap::IntegerDivisionByZero
+            | wasmtime::Trap::BadConversionToInteger
+            | wasmtime::Trap::HeapMisaligned
+            | wasmtime::Trap::NullReference
+            | wasmtime::Trap::AtomicWaitNonSharedMemory,
+        ) => Some(
+            error
+                .chain()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(": "),
+        ),
+        _ => None,
+    }
+}
+
 fn is_guest_semantic_trap(error: &wasmtime::Error) -> bool {
     let chain_contains = |predicate: &dyn Fn(&(dyn std::error::Error + 'static)) -> bool| {
         error.chain().any(predicate)
@@ -673,11 +784,13 @@ pub(crate) async fn run_guest_call_settled<Ctx: WorkerCtx, R>(
     let fun = {
         let drain_started = drain_started.clone();
         let runtime = runtime.clone();
+        let finalization = store.data().durable_ctx().entity_body_finalization.clone();
         async move |accessor: &Accessor<Ctx>| {
             if let (Some(runtime), Some(activity)) = (&runtime, accessor.runtime_activity()) {
                 runtime.certify_root(activity);
             }
             let result = fun(accessor).await;
+            finalization.begin();
             // The root future has completed: everything from here on is the (bounded) drain
             // phase. Arm the timeout here rather than in the settlement predicate — the
             // predicate is only consulted at idle observation points, which are never reached
@@ -770,14 +883,34 @@ async fn dispatch_call<Ctx: WorkerCtx>(
             let guest = load_agent_guest(store, instance)?;
             let _usage = prepare_metered_guest_call(store, display_name, false).await?;
             let result = if expected_output.uses_streams() {
-                let result = store
+                let runtime = store.data().durable_ctx().runtime_suspension.clone();
+                let entity_invocation = store
+                    .data()
+                    .durable_ctx()
+                    .entity_invocation_scope()
+                    .map(|scope| scope.invocation_id().clone());
+                let policy = store.data().durable_ctx().suspension_policy();
+                let runtime_for_call = runtime.clone();
+                let future = store
                     .as_context_mut()
-                    .run_concurrent(async |accessor| {
+                    .run_concurrent(async move |accessor| {
+                        if let (Some(runtime), Some(activity)) =
+                            (&runtime_for_call, accessor.runtime_activity())
+                        {
+                            runtime.certify_root(activity);
+                        }
                         guest
                             .call_invoke(accessor, method_name, input, principal)
                             .await
-                    })
-                    .await;
+                    });
+                let result = match runtime {
+                    Some(runtime) => {
+                        runtime
+                            .drive(future, entity_invocation.as_ref(), policy)
+                            .await
+                    }
+                    None => future.await,
+                };
                 let interrupted = store.data().durable_ctx().is_interrupting()
                     || store.data().durable_ctx().invocation_deadline_exceeded();
                 classify_guest_call_settlement(store.data().agent_id(), result, None, interrupted)
@@ -1081,7 +1214,7 @@ fn invoke_result_from_agent_error<Ctx: WorkerCtx>(
 ///
 /// A `none` result (the declared `unit` output) is represented by the
 /// canonical empty tuple, matching the `unit` projection used on the caller
-/// side ([`schema_value_to_wire_output`](crate::durable_host::wasm_rpc)).
+/// side ([`schema_value_to_wire_output`](crate::durable_host::rpc)).
 fn decode_invoke_output<Ctx: WorkerCtx>(
     store: &mut StoreContextMut<'_, Ctx>,
     output: Option<core_wire::SchemaValueTree>,
@@ -1884,6 +2017,152 @@ mod tests {
     use golem_common::schema::schema_type::SchemaType;
     use std::collections::BTreeMap;
     use test_r::test;
+
+    #[test]
+    async fn finalization_selected_owner_failure_cannot_replace_later_shard_loss() {
+        let operations = crate::durable_host::tool::operation::OwnerToolOperations::new();
+        assert!(
+            operations
+                .select_owner_failure(OwnerFailureWinner::Infrastructure(
+                    WorkerExecutorError::runtime("earlier failure")
+                ))
+                .await
+        );
+        let mut result = Ok(InvokeResult::Interrupted {
+            consumed_fuel: 41,
+            interrupt_kind: InterruptKind::ShardLost,
+        });
+        apply_selected_owner_failure(&mut result, operations.selected_owner_failure().unwrap());
+        assert!(matches!(
+            result,
+            Ok(InvokeResult::Interrupted {
+                consumed_fuel: 41,
+                interrupt_kind: InterruptKind::ShardLost
+            })
+        ));
+
+        let mut ordinary = Err(WorkerExecutorError::unexpected_oplog_entry(
+            "expected", "actual",
+        ));
+        apply_selected_owner_failure(&mut ordinary, operations.selected_owner_failure().unwrap());
+        assert!(matches!(ordinary, Err(WorkerExecutorError::Runtime { .. })));
+    }
+
+    #[test]
+    fn finalization_preserves_original_failure_and_semantic_retry_fields() {
+        use crate::durable_host::durability::{
+            SemanticTrapRetryOverride, SemanticTrapRetryVerdict,
+        };
+        use golem_common::model::RetryPolicyState;
+
+        let mut result = Ok(InvokeResult::Failed {
+            consumed_fuel: 42,
+            timed_out: true,
+            error: OplogAgentError::InternalError("original".into()),
+            retry_from: OplogIndex::from_u64(17),
+            semantic_trap_retry_override: Some(SemanticTrapRetryOverride {
+                retry_from: OplogIndex::from_u64(19),
+                policy_name: "selected".into(),
+                verdict: SemanticTrapRetryVerdict::GiveUp,
+                retry_policy_state: RetryPolicyState::Counter(3),
+            }),
+        });
+        retain_invocation_failure(&mut result, Err(WorkerExecutorError::runtime("cleanup")));
+        let Ok(InvokeResult::Failed {
+            consumed_fuel,
+            timed_out,
+            error,
+            retry_from,
+            semantic_trap_retry_override: Some(policy),
+        }) = result
+        else {
+            panic!("cleanup replaced the original failure");
+        };
+        assert_eq!(consumed_fuel, 42);
+        assert!(timed_out);
+        assert_eq!(error, OplogAgentError::InternalError("original".into()));
+        assert_eq!(retry_from, OplogIndex::from_u64(17));
+        assert_eq!(policy.retry_from, OplogIndex::from_u64(19));
+        assert_eq!(policy.policy_name, "selected");
+        assert_eq!(policy.verdict, SemanticTrapRetryVerdict::GiveUp);
+        assert_eq!(policy.retry_policy_state, RetryPolicyState::Counter(3));
+    }
+
+    #[test]
+    fn finalization_preserves_divergence_but_not_over_shard_loss() {
+        let mut result = Err(WorkerExecutorError::unexpected_oplog_entry(
+            "observation",
+            "disposal",
+        ));
+        retain_invocation_failure(&mut result, Err(WorkerExecutorError::runtime("cleanup")));
+        assert!(matches!(
+            result,
+            Err(WorkerExecutorError::UnexpectedOplogEntry { .. })
+        ));
+        retain_invocation_failure(
+            &mut result,
+            Ok(InvokeResult::Interrupted {
+                consumed_fuel: 0,
+                interrupt_kind: InterruptKind::ShardLost,
+            }),
+        );
+        retain_invocation_failure(
+            &mut result,
+            Err(WorkerExecutorError::runtime("later cleanup")),
+        );
+        assert!(matches!(
+            result,
+            Ok(InvokeResult::Interrupted {
+                interrupt_kind: InterruptKind::ShardLost,
+                ..
+            })
+        ));
+
+        for failure in [
+            WorkerExecutorError::Interrupted {
+                kind: InterruptKind::ShardLost,
+            },
+            WorkerExecutorError::OplogFenced {
+                agent_id: golem_common::model::AgentId {
+                    component_id: golem_common::model::component::ComponentId::new(),
+                    agent_id: "fenced".into(),
+                },
+                expected_epoch: 1,
+                actual_epoch: Some(2),
+            },
+        ] {
+            let mut result = Err(WorkerExecutorError::unexpected_oplog_entry(
+                "observation",
+                "disposal",
+            ));
+            retain_invocation_failure(&mut result, Err(failure.clone()));
+            retain_invocation_failure(
+                &mut result,
+                Ok(InvokeResult::Interrupted {
+                    consumed_fuel: 0,
+                    interrupt_kind: InterruptKind::Restart,
+                }),
+            );
+            assert_eq!(result.unwrap_err(), failure);
+        }
+    }
+
+    #[test]
+    fn finalization_failure_replaces_only_a_successful_body() {
+        let mut result = Ok(InvokeResult::Exited { consumed_fuel: 7 });
+        retain_invocation_failure(
+            &mut result,
+            Err(WorkerExecutorError::unexpected_oplog_entry(
+                "observation",
+                "disposal",
+            )),
+        );
+        retain_invocation_failure(&mut result, Err(WorkerExecutorError::runtime("settlement")));
+        assert!(matches!(
+            result,
+            Err(WorkerExecutorError::UnexpectedOplogEntry { .. })
+        ));
+    }
 
     #[test]
     fn snapshot_divergence_excludes_deadlines_and_infrastructure_failures() {
@@ -2724,6 +3003,145 @@ mod tests {
             ),
             Err(GuestCallSettlementError::Interrupted(_))
         ));
+    }
+
+    #[test]
+    fn permanent_tool_guest_trap_accepts_only_fixed_instruction_traps() {
+        use wasmtime::Trap;
+
+        for trap in [
+            Trap::StackOverflow,
+            Trap::UnreachableCodeReached,
+            Trap::MemoryOutOfBounds,
+            Trap::TableOutOfBounds,
+            Trap::IndirectCallToNull,
+            Trap::BadSignature,
+            Trap::IntegerOverflow,
+            Trap::IntegerDivisionByZero,
+            Trap::BadConversionToInteger,
+            Trap::HeapMisaligned,
+            Trap::NullReference,
+            Trap::AtomicWaitNonSharedMemory,
+        ] {
+            let error = wasmtime::Error::from_anyhow(trap.into());
+            assert_eq!(
+                permanent_tool_guest_trap(&error),
+                Some(format!("{error:#}"))
+            );
+        }
+        for trap in [Trap::AsyncDeadlock, Trap::Interrupt, Trap::OutOfFuel] {
+            assert_eq!(permanent_tool_guest_trap(&trap.into()), None);
+        }
+
+        let error = wasmtime::Error::from_anyhow(
+            anyhow::Error::new(Trap::UnreachableCodeReached)
+                .context("guest-requested trap: invalid tool input"),
+        );
+        assert_eq!(
+            permanent_tool_guest_trap(&error),
+            Some(format!(
+                "guest-requested trap: invalid tool input: {}",
+                Trap::UnreachableCodeReached
+            ))
+        );
+    }
+
+    #[test]
+    fn permanent_tool_guest_trap_details_repeat_across_stores() {
+        let engine = wasmtime::Engine::default();
+        for instruction in ["unreachable", "i32.const 1 i32.const 0 i32.div_s drop"] {
+            let module = wasmtime::Module::new(
+                &engine,
+                format!("(module (func (export \"run\") {instruction}))"),
+            )
+            .unwrap();
+            let run = || {
+                let mut store = wasmtime::Store::new(&engine, ());
+                let instance = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+                let error = instance
+                    .get_typed_func::<(), ()>(&mut store, "run")
+                    .unwrap()
+                    .call(&mut store, ())
+                    .unwrap_err();
+                assert!(error.downcast_ref::<wasmtime::WasmBacktrace>().is_some());
+                permanent_tool_guest_trap(&error).expect("guest instruction trap")
+            };
+            assert_eq!(run(), run());
+        }
+    }
+
+    #[test]
+    fn permanent_tool_guest_trap_rejects_host_failures_with_backtraces() {
+        use crate::durable_host::durability::{
+            DurableCallTrapContext, HostFailureKind, SemanticTrapRetryOverride,
+            SemanticTrapRetryVerdict, mark_durable_call_trap_context,
+        };
+        use golem_common::model::RetryPolicyState;
+
+        let engine = wasmtime::Engine::default();
+        let module = wasmtime::Module::new(
+            &engine,
+            r#"(module
+                (import "host" "fail" (func $fail))
+                (func (export "run") call $fail))"#,
+        )
+        .unwrap();
+        let instruction_trap = || anyhow::Error::new(wasmtime::Trap::UnreachableCodeReached);
+        for failure in [
+            anyhow::anyhow!("unclassified host failure"),
+            anyhow::Error::new(ClassifiedHostError {
+                kind: HostFailureKind::Permanent,
+                message: "permanent host failure".into(),
+            }),
+            mark_durable_call_trap_context(
+                instruction_trap(),
+                DurableCallTrapContext {
+                    retry_from: OplogIndex::from_u64(17),
+                },
+            ),
+            anyhow::Error::new(SemanticTrapRetryOverrideMarker {
+                payload: SemanticTrapRetryOverride {
+                    retry_from: OplogIndex::from_u64(17),
+                    policy_name: "never".into(),
+                    verdict: SemanticTrapRetryVerdict::GiveUp,
+                    retry_policy_state: RetryPolicyState::Counter(1),
+                },
+                inner: instruction_trap(),
+            }),
+            anyhow::Error::new(DurableRecoveryFailure::new(
+                DurableRecoveryFailureKind::Permanent,
+                instruction_trap(),
+            )),
+            WorkerExecutorError::recovery_required("payload unavailable").into(),
+            WorkerExecutorError::unexpected_oplog_entry("expected", "actual").into(),
+            WorkerExecutorError::runtime("persistence failed").into(),
+            GolemSpecificWasmTrap::WorkerOutOfMemory.into(),
+            GolemSpecificWasmTrap::WorkerExceededMemoryLimit.into(),
+            GolemSpecificWasmTrap::WorkerExceededTableLimit.into(),
+            GolemSpecificWasmTrap::WorkerMonthlyHttpCallBudgetExhausted.into(),
+            GolemSpecificWasmTrap::WorkerMonthlyRpcCallBudgetExhausted.into(),
+            InterruptKind::Restart.into(),
+            wasmtime_wasi::I32Exit(0).into(),
+        ] {
+            let failure = std::sync::Mutex::new(Some(failure.context("host call context")));
+            let mut linker = wasmtime::Linker::new(&engine);
+            linker
+                .func_wrap("host", "fail", move || -> wasmtime::Result<()> {
+                    Err(wasmtime::Error::from_anyhow(
+                        failure.lock().unwrap().take().unwrap(),
+                    ))
+                })
+                .unwrap();
+            let mut store = wasmtime::Store::new(&engine, ());
+            let instance = linker.instantiate(&mut store, &module).unwrap();
+            let error = instance
+                .get_typed_func::<(), ()>(&mut store, "run")
+                .unwrap()
+                .call(&mut store, ())
+                .unwrap_err();
+            assert!(error.downcast_ref::<wasmtime::WasmBacktrace>().is_some());
+            assert_eq!(permanent_tool_guest_trap(&error), None, "{error:#}");
+        }
     }
 
     #[test]

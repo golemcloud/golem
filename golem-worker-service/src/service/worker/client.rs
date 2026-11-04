@@ -44,7 +44,10 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
 };
 use golem_common::model::RetryConfig;
 use golem_common::model::account::{AccountEmail, AccountId};
+use golem_common::model::agent::AgentConfigEntryDto;
+use golem_common::model::agent::AgentUpdateMode;
 use golem_common::model::agent::InvocationFreshnessDisposition;
+use golem_common::model::agent::{AgentMetadataDto, ResolvedRevert, RevertWorkerTarget};
 use golem_common::model::card::{CardId, StoredCard};
 use golem_common::model::component::{
     CanonicalFilePath, ComponentId, ComponentRevision, PluginPriority,
@@ -56,9 +59,6 @@ use golem_common::model::filesystem::{
 };
 use golem_common::model::oplog::OplogCursor;
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntryWithIndex, PublicOplogPageEntry};
-use golem_common::model::worker::AgentConfigEntryDto;
-use golem_common::model::worker::AgentUpdateMode;
-use golem_common::model::worker::{AgentMetadataDto, ResolvedRevert, RevertWorkerTarget};
 use golem_common::model::{
     AgentFilter, AgentFingerprint, AgentId, AgentStatus, FilterComparator, IdempotencyKey,
     PromiseId, ScanCursor,
@@ -468,6 +468,8 @@ pub trait WorkerClient: Send + Sync {
         auth_ctx: AuthCtx,
         invocation_context: Option<InvocationContext>,
         principal: Option<golem_api_grpc::proto::golem::component::Principal>,
+        idempotency_key: Option<IdempotencyKey>,
+        freshness_disposition: InvocationFreshnessDisposition,
     ) -> WorkerResult<(AgentId, AgentFingerprint)>;
 
     async fn create(
@@ -979,13 +981,18 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         auth_ctx: AuthCtx,
         invocation_context: Option<InvocationContext>,
         principal: Option<golem_api_grpc::proto::golem::component::Principal>,
+        idempotency_key: Option<IdempotencyKey>,
+        freshness_disposition: InvocationFreshnessDisposition,
     ) -> WorkerResult<(AgentId, AgentFingerprint)> {
         let agent_id_clone = agent_id.clone();
+        let first_dispatch = Arc::new(AtomicBool::new(true));
         let fingerprint = self
             .call_worker_executor(
                 agent_id.clone(),
                 "prepare_worker",
                 move |client| {
+                    let freshness_disposition =
+                        freshness_disposition_for_dispatch(freshness_disposition, &first_dispatch);
                     Box::pin(client.prepare_worker(CreateWorkerRequest {
                         agent_id: Some(agent_id_clone.clone().into()),
                         env: environment_variables.clone(),
@@ -996,6 +1003,11 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                         auth_ctx: Some(auth_ctx.clone().into()),
                         principal: principal.clone(),
                         invocation_context: invocation_context.clone(),
+                        idempotency_key: idempotency_key.clone().map(Into::into),
+                        freshness_disposition: match freshness_disposition {
+                            InvocationFreshnessDisposition::KnownFresh => golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::KnownFresh as i32,
+                            InvocationFreshnessDisposition::MayExist => golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::MayExist as i32,
+                        },
                     }))
                 },
                 |response| match response.into_inner() {
@@ -1055,6 +1067,8 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                             auth_ctx: Some(auth_ctx.clone().into()),
                             principal: principal.clone(),
                             invocation_context: invocation_context.clone(),
+                            idempotency_key: None,
+                            freshness_disposition: 0,
                         }),
                     )
                 },

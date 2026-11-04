@@ -12,23 +12,27 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::filesystem_pressure::FilesystemWriteRecovery;
-pub use crate::sandbox_filesystem::FilesystemStorageError;
-use crate::sandbox_filesystem::{
-    AgentAccounting, FilesystemVolume, HostDirectories, HostDirectory,
-    SandboxFilesystemProvisioning, observe_space_blocking,
+use crate::filesystem::errors::OperationContext;
+use crate::filesystem::host_directories::HostDirectory;
+pub use crate::filesystem::sandbox::FilesystemStorageError;
+use crate::filesystem::sandbox::SandboxFilesystemProvisioning;
+use crate::filesystem::volume::{
+    AgentAccounting, FilesystemLimits, FilesystemSpace, FilesystemVolume, observe_space_blocking,
 };
-pub(crate) use crate::sandbox_filesystem::{FilesystemLimits, FilesystemSpace};
+use crate::filesystem_pressure::FilesystemWriteRecovery;
+use crate::services::active_agents::InvocationLoops;
+use crate::services::agent_filesystem_snapshots::AgentFilesystemSnapshots;
 use crate::services::file_loader::FileLoader;
 use crate::services::golem_config::{
     FilesystemObjectLimitPolicyConfig, FilesystemPressureConfig, FilesystemStorageConfig,
 };
 use crate::services::resource_limits::AtomicResourceEntry;
+use crate::services::shutdown::Shutdown;
+use crate::services::work_admission::WorkAdmission;
 #[cfg(unix)]
 pub(crate) use file_creation_mask::keep_owner_write_permission;
 use golem_common::model::OwnedAgentId;
 use golem_service_base::service::initial_agent_files::InitialAgentFilesService;
-use std::path::Path;
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -38,15 +42,19 @@ thread_local! {
     };
 }
 
+mod executor_directories;
 #[cfg(unix)]
 mod file_creation_mask;
 mod lifecycle;
+mod setup_error;
+pub(crate) use executor_directories::{ExecutorDirectories, provision_executor_directories};
+pub use setup_error::FilesystemSetupError;
 
 #[cfg(test)]
 pub(crate) use lifecycle::tests::{
     billing_metered_resident_with_open_node_for_unload_test,
-    metered_resident_with_open_node_for_unload_test, no_initial_files, resident_for_unload_test,
-    scratch_directory,
+    metered_resident_with_open_node_for_unload_test, no_initial_files,
+    reconstructing_with_open_file_for_unload_test, resident_for_unload_test, scratch_directory,
 };
 pub(crate) use lifecycle::*;
 
@@ -67,9 +75,11 @@ fn resolve_storage_limits(
         _ if allocated_bytes >= AtomicResourceEntry::EFFECTIVELY_UNLIMITED_DISK_SPACE => {
             Ok(ResolvedStorageLimits::Unlimited)
         }
-        AgentAccounting::Unaccounted => Err(FilesystemStorageError::verification(
-            "enforce finite storage limit on a quota-capable backend",
-            Path::new("<configuration>"),
+        AgentAccounting::Unaccounted => Err(FilesystemStorageError::from(
+            OperationContext::verification(
+                "enforce finite storage limit on a quota-capable backend",
+                None,
+            ),
         )),
         AgentAccounting::ProjectQuotas | AgentAccounting::Development => policy
             .resolve(allocated_bytes)
@@ -82,7 +92,7 @@ fn resolve_storage_limits(
 fn validate_volume_capacity(
     provisioning: &SandboxFilesystemProvisioning,
     settings: &FilesystemStorageConfig,
-) -> Result<(), FilesystemStorageError> {
+) -> Result<(), FilesystemSetupError> {
     match observe_space_at_binding(provisioning.volume())? {
         FilesystemSpace::Observed {
             total_bytes,
@@ -90,7 +100,8 @@ fn validate_volume_capacity(
             ..
         } => settings
             .pressure
-            .validate_capacity(total_bytes, total_filesystem_objects),
+            .validate_capacity(total_bytes, total_filesystem_objects)
+            .map_err(Into::into),
         FilesystemSpace::Unlimited => Ok(()),
     }
 }
@@ -103,25 +114,27 @@ fn observe_space_at_binding(
         return Ok(observation);
     }
 
-    observe_space_blocking(volume)
+    observe_space_blocking(volume).map_err(Into::into)
 }
 
 impl FilesystemObjectLimitPolicyConfig {
     fn resolve(&self, allocated_bytes: u64) -> Result<FilesystemLimits, FilesystemStorageError> {
         if allocated_bytes == 0 {
-            return Err(FilesystemStorageError::verification(
-                "resolve nonzero agent filesystem storage limit",
-                Path::new("<configuration>"),
+            return Err(FilesystemStorageError::from(
+                OperationContext::verification(
+                    "resolve nonzero agent filesystem storage limit",
+                    None,
+                ),
             ));
         }
 
         let proportional = (u128::from(allocated_bytes) * u128::from(self.objects_per_gib()))
             .div_ceil(BYTES_PER_GIB);
         let proportional = u64::try_from(proportional).map_err(|_| {
-            FilesystemStorageError::verification(
+            FilesystemStorageError::from(OperationContext::verification(
                 "derive agent filesystem object limit",
-                Path::new("<configuration>"),
-            )
+                None,
+            ))
         })?;
 
         Ok(FilesystemLimits {
@@ -138,13 +151,45 @@ pub(crate) struct AgentFilesystems {
     filesystem_object_limit_policy: FilesystemObjectLimitPolicyConfig,
     scratch: Arc<HostDirectory>,
     file_loader: Arc<FileLoader>,
+    admission: Arc<WorkAdmission>,
 }
 
 impl AgentFilesystems {
-    /// Binds filesystem provisioning and pressure settings for an executor. The provisioning makes
-    /// the host directories `.scratch`, for captures and restores, and `.initial-files`, which goes
-    /// by value to the file loader of the service. The loader keeps the downloads of initial files
-    /// from `initial_files_service` there.
+    pub(crate) fn track_shutdown(
+        self: &Arc<Self>,
+        shutdown: &Shutdown,
+        loops: InvocationLoops,
+        snapshots: Arc<AgentFilesystemSnapshots>,
+    ) {
+        let filesystems = Arc::clone(self);
+        let token = shutdown.token();
+        shutdown.spawn(async move {
+            token.cancelled().await;
+            filesystems
+                .finish_shutdown(loops.wait_for_exit().await, &snapshots)
+                .await;
+        });
+    }
+
+    async fn finish_shutdown(
+        &self,
+        drained: Result<(), String>,
+        snapshots: &AgentFilesystemSnapshots,
+    ) {
+        if let Err(error) = drained {
+            self.retain_host_directories();
+            tracing::error!(%error, "Executor work did not drain; retaining host directories");
+            return;
+        }
+        snapshots.wait_for_shutdown().await;
+        if let Err(error) = self.shut_down().await {
+            tracing::error!(%error, "Failed to remove executor host directories");
+        }
+    }
+
+    /// Binds sandbox storage and provisions the executor-owned `.scratch` and `.initial-files`
+    /// directories. The initial-files directory goes by value to the service's one file loader.
+    /// Sandbox creation and deletion do not own these directories.
     ///
     /// The service changes no state of the process. Making the host directories removes what an
     /// earlier process left under their names. Returns an error for invalid provisioning settings,
@@ -154,18 +199,14 @@ impl AgentFilesystems {
     pub(crate) async fn new(
         settings: &FilesystemStorageConfig,
         initial_files_service: Arc<InitialAgentFilesService>,
-    ) -> Result<Self, FilesystemStorageError> {
+    ) -> Result<Self, FilesystemSetupError> {
         let (
             provisioning,
-            HostDirectories {
+            ExecutorDirectories {
                 scratch,
                 initial_files,
             },
-        ) = SandboxFilesystemProvisioning::provision(
-            &settings.mode,
-            settings.cleanup_retry.clone(),
-        )
-        .await?;
+        ) = provision_executor_directories(&settings.mode, settings.cleanup_retry.clone()).await?;
         if let Err(error) = validate_volume_capacity(&provisioning, settings) {
             futures::future::join_all([scratch.discard(), initial_files.discard()])
                 .await
@@ -179,7 +220,7 @@ impl AgentFilesystems {
                 });
             return Err(error);
         }
-        if provisioning.agent_accounting() == AgentAccounting::Unaccounted {
+        if provisioning.volume().agent_accounting() == AgentAccounting::Unaccounted {
             tracing::info!(
                 "Per-agent disk limits are not enforced on storage without per-agent accounting"
             );
@@ -190,6 +231,7 @@ impl AgentFilesystems {
             filesystem_object_limit_policy: settings.filesystem_object_limit_policy.clone(),
             scratch: Arc::new(scratch),
             file_loader: Arc::new(FileLoader::new(initial_files_service, initial_files)),
+            admission: Arc::default(),
         })
     }
 
@@ -199,6 +241,24 @@ impl AgentFilesystems {
     /// owns the only value of it.
     pub(crate) fn file_loader(&self) -> Arc<FileLoader> {
         Arc::clone(&self.file_loader)
+    }
+
+    /// Removes executor directories only after invocation and snapshot shutdown joined their
+    /// users. Both removals run even when one fails, and failed cleanup can be retried.
+    pub(crate) async fn shut_down(&self) -> Result<(), FilesystemStorageError> {
+        self.admission.close();
+        self.admission.wait().await;
+        let (initial_files, scratch) =
+            futures::join!(self.file_loader.shut_down(), self.scratch.discard());
+        match (initial_files, scratch) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(error), Ok(())) | (Ok(()), Err(error)) => {
+                Err(FilesystemStorageError::from(error).during_cleanup())
+            }
+            (Err(initial), Err(scratch)) => {
+                Err(FilesystemStorageError::from(initial).with_cleanup_failure(scratch.into()))
+            }
+        }
     }
 
     /// Returns the pressure thresholds used to recover writes on the provisioned volume.
@@ -219,7 +279,7 @@ impl AgentFilesystems {
 
     /// How the storage of the agent filesystems accounts for the files of each agent.
     pub(crate) fn agent_accounting(&self) -> AgentAccounting {
-        self.provisioning.agent_accounting()
+        self.volume().agent_accounting()
     }
 
     /// Resolves an agent's byte allocation into the limits installed on a new generation.
@@ -234,7 +294,7 @@ impl AgentFilesystems {
         resolve_storage_limits(
             &self.filesystem_object_limit_policy,
             allocated_bytes,
-            self.provisioning.agent_accounting(),
+            self.agent_accounting(),
         )
     }
 
@@ -249,6 +309,12 @@ impl AgentFilesystems {
         limits: ResolvedStorageLimits,
         pressure_recovery: FilesystemWriteRecovery,
     ) -> Result<CreatedFilesystem, CreateFailure> {
+        let _work = self.admission.enter().ok_or_else(|| CreateFailure {
+            source: FilesystemStorageError::from(OperationContext::verification(
+                "create sandbox after executor filesystem shutdown",
+                None,
+            )),
+        })?;
         lifecycle::create_fresh_with_pressure_recovery(
             self.provisioning.clone(),
             Arc::clone(&self.scratch),
@@ -257,6 +323,11 @@ impl AgentFilesystems {
             pressure_recovery,
         )
         .await
+    }
+
+    pub(crate) fn retain_host_directories(&self) {
+        self.scratch.retain();
+        self.file_loader.retain_cache();
     }
 }
 
@@ -307,448 +378,4 @@ pub(crate) mod file_creation_mask_for_test {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::services::golem_config::FilesystemStorageMode;
-    #[cfg(unix)]
-    use file_creation_mask::mask_without_owner_write;
-    #[cfg(target_os = "linux")]
-    use file_creation_mask::{probed_file_creation_mask, status_umask};
-    #[cfg(target_os = "linux")]
-    use file_creation_mask_for_test::{thread_file_creation_mask, with_private_file_creation_mask};
-    use test_r::test;
-
-    fn initial_files_service() -> Arc<InitialAgentFilesService> {
-        Arc::new(InitialAgentFilesService::new(Arc::new(
-            golem_service_base::storage::blob::memory::InMemoryBlobStorage::new(),
-        )))
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn the_file_mode_creation_mask_loses_only_the_owner_write_bit() {
-        [
-            (0o022, 0o022),
-            (0o077, 0o077),
-            (0o222, 0o022),
-            (0o277, 0o077),
-        ]
-        .into_iter()
-        .for_each(|(mask, expected)| {
-            assert_eq!(
-                mask_without_owner_write(mask),
-                expected,
-                "the mask {mask:o} must become {expected:o}"
-            );
-        });
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_file_mode_creation_mask_comes_from_the_umask_line_of_a_status_text() {
-        assert_eq!(
-            status_umask("Name:\tworker-executor\nUmask:\t0277\nState:\tR (running)\n"),
-            Some(0o277)
-        );
-        assert_eq!(
-            status_umask("Name:\tworker-executor\nState:\tR (running)\n"),
-            None
-        );
-    }
-
-    /// The test makes its temporary root under the mask that the process has. Then it binds the
-    /// filesystems on a thread with the mask 0o227, which must stay as it is.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn agent_filesystems_binding_leaves_the_file_mode_creation_mask_as_it_is() {
-        let root = tempfile::tempdir().unwrap();
-        let settings = FilesystemStorageConfig {
-            mode: FilesystemStorageMode::Directory {
-                root: root.path().into(),
-            },
-            ..FilesystemStorageConfig::default()
-        };
-
-        let (bound, mask) = with_private_file_creation_mask(0o227, move || {
-            let bound = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(AgentFilesystems::new(&settings, initial_files_service()));
-            (bound, thread_file_creation_mask())
-        });
-
-        bound.unwrap();
-        assert_eq!(
-            mask, 0o227,
-            "binding must leave the mask 227 as it is, and the mask is {mask:o}"
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_file_mode_creation_mask_probe_masks_group_and_other_and_gives_the_mask_before_the_call()
-    {
-        let (probed, after) = with_private_file_creation_mask(0o227, || {
-            (probed_file_creation_mask(), thread_file_creation_mask())
-        });
-
-        assert_eq!(
-            probed, 0o227,
-            "the call must give the mask 227 from before the call, and it gave {probed:o}"
-        );
-        assert_eq!(
-            after, 0o077,
-            "the call must set the mask 77, and the mask is {after:o}"
-        );
-    }
-
-    /// The executor reads the mask of its thread and clears only the owner write bit of it.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn keeping_the_owner_write_permission_clears_only_the_owner_write_bit_of_the_mask() {
-        let mask = with_private_file_creation_mask(0o277, || {
-            keep_owner_write_permission();
-            thread_file_creation_mask()
-        });
-        assert_eq!(
-            mask, 0o077,
-            "the mask 277 must become 77, and the mask is {mask:o}"
-        );
-    }
-
-    struct BindingSpaceObservationGuard(Option<FilesystemSpace>);
-
-    impl Drop for BindingSpaceObservationGuard {
-        fn drop(&mut self) {
-            BINDING_SPACE_OBSERVATION.set(self.0);
-        }
-    }
-
-    async fn with_binding_space_observation<T>(
-        space: FilesystemSpace,
-        binding: impl Future<Output = T>,
-    ) -> T {
-        let previous = BINDING_SPACE_OBSERVATION.replace(Some(space));
-        let _guard = BindingSpaceObservationGuard(previous);
-        binding.await
-    }
-
-    #[test]
-    fn object_limit_policy_resolves_floor_proportional_value_and_ceiling() {
-        let policy = FilesystemObjectLimitPolicyConfig::new(32_768, 100, 50_000).unwrap();
-
-        assert_eq!(policy.resolve(1).unwrap().filesystem_objects, 100);
-        assert_eq!(
-            policy
-                .resolve(u64::try_from(BYTES_PER_GIB).unwrap())
-                .unwrap()
-                .filesystem_objects,
-            32_768
-        );
-        assert_eq!(
-            policy
-                .resolve(u64::try_from(BYTES_PER_GIB * 10).unwrap())
-                .unwrap()
-                .filesystem_objects,
-            50_000
-        );
-    }
-
-    #[test]
-    fn object_limit_policy_still_rejects_zero_allocated_bytes() {
-        let error = FilesystemObjectLimitPolicyConfig::default()
-            .resolve(0)
-            .unwrap_err();
-
-        assert!(
-            error
-                .to_string()
-                .contains("resolve nonzero agent filesystem storage limit")
-        );
-    }
-
-    #[test]
-    fn storage_limits_are_unlimited_from_the_sentinel_and_finite_below_it() {
-        let policy = FilesystemObjectLimitPolicyConfig::default();
-        let sentinel = AtomicResourceEntry::EFFECTIVELY_UNLIMITED_DISK_SPACE;
-
-        [AgentAccounting::ProjectQuotas, AgentAccounting::Development]
-            .into_iter()
-            .for_each(|accounting| {
-                assert_eq!(
-                    resolve_storage_limits(&policy, sentinel, accounting).unwrap(),
-                    ResolvedStorageLimits::Unlimited
-                );
-                assert_eq!(
-                    resolve_storage_limits(&policy, u64::MAX, accounting).unwrap(),
-                    ResolvedStorageLimits::Unlimited
-                );
-                match resolve_storage_limits(&policy, sentinel - 1, accounting).unwrap() {
-                    ResolvedStorageLimits::Finite(limits) => {
-                        assert_eq!(limits.allocated_bytes, sentinel - 1)
-                    }
-                    ResolvedStorageLimits::Unlimited => {
-                        panic!("an allocation one byte below the sentinel must be finite")
-                    }
-                }
-            });
-    }
-
-    #[test]
-    fn storage_limits_refuse_an_allocation_of_zero_bytes() {
-        [AgentAccounting::ProjectQuotas, AgentAccounting::Development]
-            .into_iter()
-            .for_each(|accounting| {
-                let error = resolve_storage_limits(
-                    &FilesystemObjectLimitPolicyConfig::default(),
-                    0,
-                    accounting,
-                )
-                .unwrap_err();
-
-                assert!(
-                    error
-                        .to_string()
-                        .contains("resolve nonzero agent filesystem storage limit"),
-                    "{error}"
-                );
-            });
-    }
-
-    #[test]
-    fn unaccounted_storage_cannot_accept_a_finite_registry_limit() {
-        let policy = FilesystemObjectLimitPolicyConfig::default();
-        let sentinel = AtomicResourceEntry::EFFECTIVELY_UNLIMITED_DISK_SPACE;
-        for allocated_bytes in [0, 1024, sentinel - 1] {
-            let error =
-                resolve_storage_limits(&policy, allocated_bytes, AgentAccounting::Unaccounted)
-                    .expect_err("a finite Registry safety limit requires a quota-capable backend");
-            assert!(
-                error.to_string().contains("finite storage limit"),
-                "{error}"
-            );
-        }
-        for allocated_bytes in [sentinel, u64::MAX] {
-            assert_eq!(
-                resolve_storage_limits(&policy, allocated_bytes, AgentAccounting::Unaccounted)
-                    .unwrap(),
-                ResolvedStorageLimits::Unlimited
-            );
-        }
-    }
-
-    #[test]
-    fn storage_without_per_agent_accounting_accepts_only_unlimited_policy() {
-        let policy = FilesystemObjectLimitPolicyConfig::default();
-        let sentinel = AtomicResourceEntry::EFFECTIVELY_UNLIMITED_DISK_SPACE;
-
-        [sentinel, u64::MAX]
-            .into_iter()
-            .for_each(|allocated_bytes| {
-                assert_eq!(
-                    resolve_storage_limits(&policy, allocated_bytes, AgentAccounting::Unaccounted)
-                        .unwrap(),
-                    ResolvedStorageLimits::Unlimited,
-                    "{allocated_bytes}"
-                );
-            });
-    }
-
-    #[test]
-    async fn registry_disk_sentinel_resolves_as_unlimited() {
-        let settings = FilesystemStorageConfig::default();
-        let observed_total_bytes = settings.pressure.target_available_bytes();
-        let filesystems = with_binding_space_observation(
-            FilesystemSpace::Observed {
-                total_bytes: observed_total_bytes,
-                available_bytes: observed_total_bytes,
-                total_filesystem_objects: u64::MAX,
-                available_filesystem_objects: u64::MAX,
-            },
-            AgentFilesystems::new(&settings, initial_files_service()),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(filesystems.agent_accounting(), AgentAccounting::Development);
-        assert!(matches!(
-            filesystems
-                .resolved_limits(AtomicResourceEntry::EFFECTIVELY_UNLIMITED_DISK_SPACE - 1)
-                .unwrap(),
-            ResolvedStorageLimits::Finite(_)
-        ));
-        assert_eq!(
-            filesystems
-                .resolved_limits(AtomicResourceEntry::EFFECTIVELY_UNLIMITED_DISK_SPACE)
-                .unwrap(),
-            ResolvedStorageLimits::Unlimited
-        );
-        assert_eq!(
-            filesystems.resolved_limits(u64::MAX).unwrap(),
-            ResolvedStorageLimits::Unlimited
-        );
-    }
-
-    #[test]
-    async fn agent_filesystems_binding_rejects_pressure_target_above_observed_capacity() {
-        let settings = FilesystemStorageConfig::default();
-        let observed_total_bytes = settings.pressure.target_available_bytes() - 1;
-
-        let result = with_binding_space_observation(
-            FilesystemSpace::Observed {
-                total_bytes: observed_total_bytes,
-                available_bytes: observed_total_bytes,
-                total_filesystem_objects: u64::MAX,
-                available_filesystem_objects: u64::MAX,
-            },
-            AgentFilesystems::new(&settings, initial_files_service()),
-        )
-        .await;
-
-        let error = result
-            .err()
-            .expect("binding must reject a pressure target above observed capacity");
-        assert!(
-            error
-                .to_string()
-                .contains("fit filesystem pressure byte target within the volume capacity")
-        );
-    }
-
-    #[test]
-    async fn agent_filesystems_binding_accepts_pressure_target_equal_to_observed_capacity() {
-        let settings = FilesystemStorageConfig::default();
-        let observed_total_bytes = settings.pressure.target_available_bytes();
-
-        let result = with_binding_space_observation(
-            FilesystemSpace::Observed {
-                total_bytes: observed_total_bytes,
-                available_bytes: observed_total_bytes,
-                total_filesystem_objects: u64::MAX,
-                available_filesystem_objects: u64::MAX,
-            },
-            AgentFilesystems::new(&settings, initial_files_service()),
-        )
-        .await;
-
-        if let Err(error) = result {
-            panic!("binding rejected a pressure target equal to observed capacity: {error}");
-        }
-    }
-
-    #[test]
-    async fn agent_filesystems_make_the_scratch_and_initial_files_directories_at_binding() {
-        let root = tempfile::tempdir().unwrap();
-        [".scratch", ".initial-files"].into_iter().for_each(|name| {
-            std::fs::create_dir_all(root.path().join(name).join("left-by-an-earlier-process"))
-                .unwrap();
-        });
-        let settings = FilesystemStorageConfig {
-            mode: FilesystemStorageMode::Directory {
-                root: root.path().into(),
-            },
-            ..FilesystemStorageConfig::default()
-        };
-
-        let _filesystems = AgentFilesystems::new(&settings, initial_files_service())
-            .await
-            .unwrap();
-
-        [".scratch", ".initial-files"].into_iter().for_each(|name| {
-            assert!(
-                std::fs::read_dir(root.path().join(name))
-                    .unwrap()
-                    .next()
-                    .is_none(),
-                "binding must remove what an earlier process left in {name}"
-            );
-        });
-    }
-
-    /// The loader owns `.initial-files`: the directory stays while the loader lives, also after the
-    /// service is dropped, and goes away with the loader.
-    #[test]
-    async fn agent_filesystems_give_the_initial_files_directory_to_their_one_file_loader() {
-        let root = tempfile::tempdir().unwrap();
-        let settings = FilesystemStorageConfig {
-            mode: FilesystemStorageMode::Directory {
-                root: root.path().into(),
-            },
-            ..FilesystemStorageConfig::default()
-        };
-        let initial_files = root.path().join(".initial-files");
-
-        let filesystems = AgentFilesystems::new(&settings, initial_files_service())
-            .await
-            .unwrap();
-        let loader = filesystems.file_loader();
-        assert!(Arc::ptr_eq(&loader, &filesystems.file_loader()));
-        drop(filesystems);
-
-        assert!(
-            initial_files.is_dir(),
-            "the directory must live while its loader lives"
-        );
-        drop(loader);
-        assert!(
-            !initial_files.exists(),
-            "the directory must go away with its loader"
-        );
-    }
-
-    #[test]
-    async fn a_failed_binding_discards_both_host_directories() {
-        let root = tempfile::tempdir().unwrap();
-        let settings = FilesystemStorageConfig {
-            mode: FilesystemStorageMode::Directory {
-                root: root.path().into(),
-            },
-            ..FilesystemStorageConfig::default()
-        };
-        let observed_total_bytes = settings.pressure.target_available_bytes() - 1;
-
-        let result = with_binding_space_observation(
-            FilesystemSpace::Observed {
-                total_bytes: observed_total_bytes,
-                available_bytes: observed_total_bytes,
-                total_filesystem_objects: u64::MAX,
-                available_filesystem_objects: u64::MAX,
-            },
-            AgentFilesystems::new(&settings, initial_files_service()),
-        )
-        .await;
-
-        assert!(result.is_err(), "binding must fail");
-        assert!(
-            std::fs::read_dir(root.path()).unwrap().next().is_none(),
-            "a failed binding must leave no host directory"
-        );
-    }
-
-    #[test]
-    async fn agent_filesystems_binding_rejects_object_pressure_target_above_observed_capacity() {
-        let settings = FilesystemStorageConfig::default();
-        let observed_total_objects = settings.pressure.target_available_filesystem_objects() - 1;
-
-        let result = with_binding_space_observation(
-            FilesystemSpace::Observed {
-                total_bytes: u64::MAX,
-                available_bytes: u64::MAX,
-                total_filesystem_objects: observed_total_objects,
-                available_filesystem_objects: observed_total_objects,
-            },
-            AgentFilesystems::new(&settings, initial_files_service()),
-        )
-        .await;
-
-        let error = result
-            .err()
-            .expect("binding must reject an object pressure target above observed capacity");
-        assert!(
-            error
-                .to_string()
-                .contains("fit filesystem pressure object target within the volume capacity")
-        );
-    }
-}
+mod tests;

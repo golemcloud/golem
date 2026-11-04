@@ -16,6 +16,7 @@ members = [
     "golem-shard-manager",
     "golem-worker-executor",
     "golem-worker-executor-test-utils",
+    "golem-worker-executor-tests",
     "golem-worker-service",
     "golem-xfs-quotad",
     "integration-tests",
@@ -123,7 +124,7 @@ desert_rust = { version = "0.1.11", features = ["bigdecimal", "uuid", "chrono", 
 dir-diff = "0.3.3"
 dirs = "6.0.0"
 dotenvy = "0.15.7"
-etcd-client = { version = "0.21.0", features = ["tls"] }
+etcd-client = { git = "https://github.com/golemcloud/etcd-client", rev = "1a3789dedac7e3d21982dfc6b612b1834f53df26", features = ["tls"] }
 evicting_cache_map = "0.4.0"
 expectrl = "0.8.0"
 fancy-regex = "0.14.0"
@@ -242,7 +243,7 @@ reqwest-retry = "0.9.1"
 reqwest-tracing = { version = "0.7", features = ["opentelemetry_0_32"] }
 ringbuf = "0.4.7"
 rlimit = "0.10.2"
-rmcp = { version = "3.4.0", features = ["server", "transport-streamable-http-server"] }
+rmcp = { version = "3.6.0", features = ["server", "transport-streamable-http-server"] }
 rsa = "0.9.7"
 
 rust_decimal = "1.39.0"

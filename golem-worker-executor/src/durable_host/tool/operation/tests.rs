@@ -79,7 +79,7 @@ fn activation(filesystem: FilesystemCapability) -> Arc<EntityActivation> {
     )
 }
 
-fn context() -> OwnerToolOperationContext {
+pub(crate) fn context() -> OwnerToolOperationContext {
     context_with_filesystem(FilesystemCapability::Incapable)
 }
 
@@ -133,7 +133,7 @@ fn context_for(
     }
 }
 
-fn accept_provisional(
+pub(crate) fn accept_provisional(
     provisional: ProvisionalOwnerToolOperation,
     start: u64,
 ) -> OwnerToolOperation {
@@ -201,11 +201,11 @@ fn tool_execution(
         state: Mutex::new(ToolExecutionState {
             result: None,
             failure: None,
-            producer: None,
         }),
         changed: Notify::new(),
         get_active: AtomicBool::new(false),
         cancel: tokio_util::sync::CancellationToken::new(),
+        producer: None,
     })
 }
 
@@ -429,6 +429,114 @@ async fn missing_input_admission_waits_for_exact_refusal_or_cancellation() {
             ));
         }
         assert_eq!(other.to_string(), exact.to_string());
+    }
+}
+
+#[test]
+#[timeout("30s")]
+async fn attachment_disposal_refusal_requires_its_recorded_identity_and_terminal() {
+    use golem_common::model::oplog::attachment::{
+        ByteStreamCloseCause, ByteStreamFailure, ToolAttachmentId, ToolAttachmentSlot,
+        ToolAttachmentTerminal,
+    };
+
+    let attachment = ToolAttachmentId {
+        creation_start: OplogIndex::from_u64(7),
+        slot: ToolAttachmentSlot::Stdout,
+    };
+    let expected = SerializableToolAdmissionRefusal::BeforeAttachmentDisposal {
+        attachment,
+        terminal: ToolAttachmentTerminal::Application(ByteStreamCloseCause::Failed(
+            ByteStreamFailure::Abandoned,
+        )),
+    };
+    let original_owner = OwnerToolOperations::new();
+    let original = accept_provisional(original_owner.create(capable_context()), 2);
+    let (original_stdout, _original_consumer, _) = attachment_pair(
+        8,
+        AttachmentMemory::with_test_reservation(false, |_| async { None }),
+    );
+    original_stdout.write(vec![1, 2, 3]).await.unwrap();
+    assert!(original.attach(None, Some(original_stdout.controller()), None));
+    assert_eq!(
+        original
+            .activate_live_attachment_memory_accounting_at(Some(expected.clone()))
+            .await,
+        ToolLiveAdmissionOutcome::ResourceExhausted
+    );
+    assert_eq!(
+        original.observed_admission_refusal(),
+        Some(expected.clone())
+    );
+
+    let control_owner = OwnerToolOperations::new();
+    let control = accept_provisional(control_owner.create(capable_context()), 2);
+    let (control_stdout, _control_consumer, _) = attachment_pair(
+        8,
+        AttachmentMemory::with_test_reservation(false, |bytes| async move {
+            Some(MemoryGrant::inert(bytes))
+        }),
+    );
+    control_stdout.write(vec![1, 2, 3]).await.unwrap();
+    assert!(control.attach(None, Some(control_stdout.controller()), None));
+    assert_eq!(
+        control.activate_live_attachment_memory_accounting().await,
+        ToolLiveAdmissionOutcome::Admitted
+    );
+    let wrong_terminal = SerializableToolAdmissionRefusal::BeforeAttachmentDisposal {
+        attachment,
+        terminal: ToolAttachmentTerminal::HostResourceExhausted,
+    };
+    let wrong_attachment = SerializableToolAdmissionRefusal::BeforeAttachmentDisposal {
+        attachment: ToolAttachmentId {
+            slot: ToolAttachmentSlot::Stderr,
+            ..attachment
+        },
+        terminal: ToolAttachmentTerminal::Application(ByteStreamCloseCause::Failed(
+            ByteStreamFailure::Abandoned,
+        )),
+    };
+    for mismatch in [wrong_terminal, wrong_attachment] {
+        let owner = OwnerToolOperations::new();
+        let operation = accept_provisional(owner.create(capable_context()), 2);
+        let (stdout, _consumer, _) = attachment_pair(
+            8,
+            AttachmentMemory::with_test_reservation(false, |bytes| async move {
+                Some(MemoryGrant::inert(bytes))
+            }),
+        );
+        stdout.write(vec![1, 2, 3]).await.unwrap();
+        assert!(operation.attach(None, Some(stdout.controller()), None));
+        operation.install_recorded_admission_refusal(expected.clone(), OplogIndex::from_u64(29));
+        let waiting = operation.reject_missing_replay_admission(&mismatch);
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        assert_eq!(operation.observed_admission_refusal(), None);
+        let exact = operation.reject_missing_replay_admission(&expected);
+        tokio::pin!(exact);
+        assert!(futures::poll!(&mut exact).is_pending());
+        assert_eq!(operation.observed_admission_refusal(), None);
+        operation
+            .reproduce_admission_refusal(expected.clone())
+            .await;
+        let exact = exact.await.unwrap_err();
+        assert!(crate::durable_host::is_tool_attachment_live_admission_rejection(&exact));
+        assert_eq!(
+            operation.observed_admission_refusal(),
+            Some(expected.clone())
+        );
+        let other = waiting.await.unwrap_err();
+        assert_eq!(other.to_string(), exact.to_string());
+        // Repeated collection cannot substitute a different boundary after the refusal won.
+        let repeated = operation
+            .reject_missing_replay_admission(&mismatch)
+            .await
+            .unwrap_err();
+        assert_eq!(repeated.to_string(), exact.to_string());
+        assert_eq!(
+            operation.observed_admission_refusal(),
+            Some(expected.clone())
+        );
     }
 }
 
@@ -1441,13 +1549,8 @@ async fn host_interruption_preserves_exact_owner_trap() {
     ] {
         let owner = OwnerToolOperations::new();
         let operation = accept_provisional(owner.create(context()), 2);
-        let failure = super::super::guest_trap_output_failure(
-            &operation,
-            TrapType::Interrupt(kind),
-            false,
-            false,
-        )
-        .await;
+        let failure =
+            super::super::guest_trap_output_failure(&operation, TrapType::Interrupt(kind)).await;
         assert!(matches!(
             failure,
             ByteStreamFailure::Failed(details) if details == "tool sidecar trapped"
@@ -1486,8 +1589,7 @@ async fn lifecycle_winner_forces_a_losing_guest_trap_output_to_cancelled() {
             .select_owner_failure(OwnerFailureWinner::Lifecycle(InterruptKind::Restart))
             .await
     );
-    let failure =
-        super::super::guest_trap_output_failure(&operation, TrapType::Exit, false, false).await;
+    let failure = super::super::guest_trap_output_failure(&operation, TrapType::Exit).await;
     assert!(matches!(failure, ByteStreamFailure::Cancelled));
     let _ = stdout.host_fail(failure);
     assert!(matches!(
@@ -1798,6 +1900,7 @@ async fn cancellation_after_grant_releases_permit_before_the_first_guest_poll() 
 }
 
 #[test]
+#[timeout("10s")]
 async fn capable_terminal_commit_returns_lane_before_completion_publication() {
     let lane = OwnerLane::new(golem_common::model::OwnedAgentId::new(
         EnvironmentId::new(),
@@ -1850,8 +1953,22 @@ async fn capable_terminal_commit_returns_lane_before_completion_publication() {
             ),
         ),
     });
+    let sibling = accept_provisional(_operations.create(context()), 3);
+    assert!(sibling.begin_ordinary());
     assert!(operation.begin_ordinary());
-    operation.resolve_ordinary(terminal, true).await;
+    operation
+        .resolve_ordinary_with_cleanup(terminal.clone(), async {
+            assert_eq!(operation.owns_lane_value_if_active(), Some(true));
+            assert_ne!(lane.holder(), Some(parent()));
+            // A committed operation cannot elect a trap, even while a sibling is
+            // selecting. Waiting for that sibling could depend on releasing this lane.
+            assert!(!operation.select_trap(TrapType::Exit).await);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    sibling.resolve_ordinary(terminal, true).await;
+    sibling.settle().await;
     wait.wait().await;
 
     assert!(matches!(
@@ -1872,6 +1989,83 @@ async fn capable_terminal_commit_returns_lane_before_completion_publication() {
         ToolAttachmentModeMetadata::CompletionPublished
     );
     primary.complete();
+}
+
+#[test]
+#[timeout("10s")]
+async fn committed_terminal_cleanup_failure_retains_lane_until_owner_drain() {
+    for cancelled in [false, true] {
+        let lane = OwnerLane::new(golem_common::model::OwnedAgentId::new(
+            EnvironmentId::new(),
+            &AgentId {
+                component_id: ComponentId::new(),
+                agent_id: "Agent(owner)".to_string(),
+            },
+        ));
+        let primary = lane
+            .enter_primary(OplogIndex::from_u64(1))
+            .unwrap()
+            .acquire()
+            .await
+            .unwrap();
+        let (operations, operation, invocation_id) =
+            accepted_operation(&lane, EntityCallMode::Asynchronous, 2);
+        assert!(
+            operation.transition_admission(BodyAdmissionState::Staging, BodyAdmissionState::Ready)
+        );
+        assert!(operation.register_body(&lane).unwrap());
+        let wait = lane
+            .await_invocations(
+                &parent(),
+                [OwnerInvocationId::Entity(invocation_id.clone())],
+            )
+            .unwrap();
+        assert!(operation.acquire_registered_body().await.unwrap());
+        let cleanup = async {
+            assert_eq!(operation.owns_lane_value_if_active(), Some(true));
+            assert!(!operation.select_trap(TrapType::Exit).await);
+            Err(WorkerExecutorError::Interrupted {
+                kind: InterruptKind::ShardLost,
+            })
+        };
+        let result = if cancelled {
+            assert!(operation.begin_cancel());
+            operation.resolve_cancel_with_cleanup(cleanup).await
+        } else {
+            assert!(operation.begin_ordinary());
+            operation.resolve_ordinary_with_cleanup(Arc::new(SerializableToolOperationTerminal {
+                admission_refusal: None,
+                body_execution: golem_common::model::oplog::payload::types::SerializableEntityBodyExecution::Executed,
+                result: Err(golem_common::model::oplog::payload::types::SerializableToolRpcError::Cancelled),
+            }), cleanup).await
+        };
+        assert!(matches!(
+            result,
+            Err(WorkerExecutorError::Interrupted {
+                kind: InterruptKind::ShardLost
+            })
+        ));
+        assert_eq!(operation.owns_lane_value_if_active(), Some(true));
+        assert_eq!(
+            lane.holder(),
+            Some(OwnerInvocationId::Entity(invocation_id))
+        );
+        assert!(
+            operation
+                .select_failure(OwnerFailureWinner::Lifecycle(InterruptKind::ShardLost))
+                .await
+        );
+        assert!(matches!(
+            operations.selected_owner_failure(),
+            Some(OwnerFailureWinner::Lifecycle(InterruptKind::ShardLost))
+        ));
+        assert_eq!(operation.owns_lane_value_if_active(), Some(true));
+        operations.drain_owner_failure_lanes().await;
+        wait.wait().await;
+        assert_eq!(lane.holder(), Some(parent()));
+        operation.settle().await;
+        primary.complete();
+    }
 }
 
 #[test]
@@ -2039,6 +2233,46 @@ async fn cancellation_selection_is_idempotent_until_its_terminal_commits() {
 }
 
 #[test]
+async fn ancestor_cancellation_preserves_selected_descendants_but_cancels_their_children() {
+    let owner = OwnerToolOperations::new();
+    let root = accept_provisional(owner.create(context()), 2);
+    let mut child_context = context();
+    child_context.parent = OwnerInvocationId::Entity(root.invocation_id().unwrap());
+    let child = accept_provisional(owner.create(child_context), 3);
+    let mut selected_context = context();
+    selected_context.parent = OwnerInvocationId::Entity(child.invocation_id().unwrap());
+    let selected = accept_provisional(owner.create(selected_context), 4);
+    let mut pending_context = context();
+    pending_context.parent = OwnerInvocationId::Entity(selected.invocation_id().unwrap());
+    let pending = accept_provisional(owner.create(pending_context), 5);
+    let sibling = accept_provisional(owner.create(context()), 6);
+    let executions = [&child, &selected, &pending, &sibling]
+        .map(|operation| ToolExecution::new(operation.clone(), true, None));
+    for execution in &executions {
+        execution
+            .operation
+            .register_execution(Arc::downgrade(execution));
+    }
+    assert!(selected.begin_ordinary());
+    owner.cancel_children(&OwnerInvocationId::Entity(root.invocation_id().unwrap()));
+    assert!(executions[0].is_cancelled());
+    assert!(!executions[1].is_cancelled());
+    assert!(executions[2].is_cancelled());
+    assert!(!executions[3].is_cancelled());
+    assert!(matches!(
+        selected.winner_if_active(),
+        Some(ToolOperationWinner::SelectingOrdinary)
+    ));
+    // An explicit cancellation must use the same arbitration, not token inheritance.
+    executions[1].cancel();
+    assert!(!executions[1].is_cancelled());
+    assert!(matches!(
+        sibling.winner_if_active(),
+        Some(ToolOperationWinner::Open)
+    ));
+}
+
+#[test]
 async fn cancellation_selection_closes_attached_streams() {
     let owner = OwnerToolOperations::new();
     let operation = accept_provisional(owner.create(context()), 2);
@@ -2067,7 +2301,7 @@ async fn cancellation_selection_closes_attached_streams() {
 
 #[test]
 #[timeout("30s")]
-async fn cancellation_wakes_trap_election_waiting_on_a_sibling() {
+async fn cancellation_does_not_mask_trap_election_waiting_on_a_sibling() {
     let owner = OwnerToolOperations::new();
     let sibling = accept_provisional(owner.create(context()), 2);
     let operation = accept_provisional(owner.create(context()), 3);
@@ -2093,13 +2327,145 @@ async fn cancellation_wakes_trap_election_waiting_on_a_sibling() {
     });
     ready.await.unwrap();
     assert!(operation.begin_cancel());
-    assert!(!election.await.unwrap());
-    assert!(owner.owner_winner().is_none());
+    assert!(!election.is_finished());
     assert!(matches!(
         sibling.winner_if_active(),
         Some(ToolOperationWinner::SelectingOrdinary)
     ));
-    operation.resolve_cancel(true).await;
+    sibling.resolve_ordinary(Arc::new(SerializableToolOperationTerminal {
+        admission_refusal: None,
+        body_execution: golem_common::model::oplog::payload::types::SerializableEntityBodyExecution::Executed,
+        result: Err(golem_common::model::oplog::payload::types::SerializableToolRpcError::Cancelled),
+    }), true).await;
+    assert!(election.await.unwrap());
+    assert!(matches!(
+        operation.winner_if_active(),
+        Some(ToolOperationWinner::Trap)
+    ));
+    assert!(matches!(
+        sibling.winner_if_active(),
+        Some(ToolOperationWinner::Ordinary { .. })
+    ));
+}
+
+#[test]
+#[timeout("5s")]
+async fn concurrent_cancelled_traps_elect_one_owner_failure() {
+    let owner = OwnerToolOperations::new();
+    let first = accept_provisional(owner.create(context()), 2);
+    let second = accept_provisional(owner.create(context()), 3);
+    assert!(first.begin_cancel());
+    assert!(second.begin_cancel());
+
+    let (first_won, second_won) = tokio::join!(
+        first.select_trap(TrapType::Exit),
+        second.select_trap(TrapType::Exit),
+    );
+
+    assert_ne!(first_won, second_won);
+    assert!(matches!(
+        owner.selected_owner_failure(),
+        Some(OwnerFailureWinner::Trap(TrapType::Exit))
+    ));
+    for (operation, won) in [(&first, first_won), (&second, second_won)] {
+        assert!(
+            matches!(
+                operation.winner_if_active(),
+                Some(ToolOperationWinner::Trap)
+            ) == won
+        );
+        assert!(
+            matches!(
+                operation.winner_if_active(),
+                Some(ToolOperationWinner::FencedByOwner)
+            ) != won
+        );
+        assert_eq!(operation.claim_owner_failure_cleanup().is_some(), won);
+    }
+}
+
+#[test]
+#[timeout("5s")]
+async fn concurrent_cancelled_infrastructure_failures_elect_one_owner_failure() {
+    let owner = OwnerToolOperations::new();
+    let first = accept_provisional(owner.create(context()), 2);
+    let second = accept_provisional(owner.create(context()), 3);
+    assert!(first.begin_cancel());
+    assert!(second.begin_cancel());
+    let first_error =
+        WorkerExecutorError::recovery_required_from("first failure", OplogIndex::from_u64(19));
+    let second_error =
+        WorkerExecutorError::recovery_required_from("second failure", OplogIndex::from_u64(23));
+
+    let (first_won, second_won) = tokio::join!(
+        first.select_infrastructure(first_error.clone()),
+        second.select_infrastructure(second_error.clone()),
+    );
+
+    assert_ne!(first_won, second_won);
+    assert!(
+        matches!(owner.selected_owner_failure(), Some(OwnerFailureWinner::Infrastructure(error)) if error == if first_won { first_error } else { second_error })
+    );
+    for (operation, won) in [(&first, first_won), (&second, second_won)] {
+        assert!(matches!(
+            operation.winner_if_active(),
+            Some(ToolOperationWinner::FencedByOwner)
+        ));
+        assert_eq!(operation.claim_owner_failure_cleanup().is_some(), won);
+    }
+}
+
+#[test]
+#[timeout("5s")]
+async fn owner_failure_supersedes_its_own_uncommitted_cancellation() {
+    let owner = OwnerToolOperations::new();
+    let operation = accept_provisional(owner.create(context()), 2);
+    let cancelled = accept_provisional(owner.create(context()), 3);
+    assert!(cancelled.begin_cancel());
+    cancelled.resolve_cancel(true).await;
+    assert!(operation.begin_cancel());
+    let trap = TrapType::Error {
+        error: golem_common::model::oplog::AgentError::OutOfMemory,
+        retry_from: OplogIndex::from_u64(19),
+        semantic_trap_retry_override: Some(
+            crate::durable_host::durability::SemanticTrapRetryOverride {
+                retry_from: OplogIndex::from_u64(17),
+                policy_name: "selected-host-policy".into(),
+                verdict: crate::durable_host::durability::SemanticTrapRetryVerdict::GiveUp,
+                retry_policy_state: golem_common::model::RetryPolicyState::Counter(3),
+            },
+        ),
+    };
+    assert!(operation.select_trap(trap).await);
+    assert!(
+        matches!(owner.selected_owner_failure(), Some(OwnerFailureWinner::Trap(
+        TrapType::Error { error: golem_common::model::oplog::AgentError::OutOfMemory, retry_from, semantic_trap_retry_override: Some(semantic) }
+    )) if retry_from == OplogIndex::from_u64(19)
+        && semantic.retry_from == OplogIndex::from_u64(17)
+        && semantic.policy_name == "selected-host-policy"
+        && semantic.verdict == crate::durable_host::durability::SemanticTrapRetryVerdict::GiveUp
+        && semantic.retry_policy_state == golem_common::model::RetryPolicyState::Counter(3))
+    );
+    assert!(matches!(
+        operation.winner_if_active(),
+        Some(ToolOperationWinner::Trap)
+    ));
+    assert!(matches!(
+        cancelled.winner_if_active(),
+        Some(ToolOperationWinner::Cancelled)
+    ));
+
+    let owner = OwnerToolOperations::new();
+    let operation = accept_provisional(owner.create(context()), 2);
+    assert!(operation.begin_cancel());
+    let error = WorkerExecutorError::recovery_required_from(
+        "storage unavailable",
+        OplogIndex::from_u64(23),
+    );
+    assert!(operation.select_infrastructure(error.clone()).await);
+    assert!(
+        matches!(owner.selected_owner_failure(), Some(OwnerFailureWinner::Infrastructure(selected)) if selected == error)
+    );
 }
 
 #[test]
@@ -2640,6 +3006,12 @@ struct ProbedRetainedStore {
 }
 
 impl crate::worker::entity_invocation::RetainedEntityStore for ProbedRetainedStore {
+    fn filesystem_invocation(
+        &self,
+    ) -> Option<crate::services::agent_filesystem::FilesystemInvocation> {
+        None
+    }
+
     fn prepare_parent_end(
         &mut self,
     ) -> Pin<Box<dyn Future<Output = Result<(), WorkerExecutorError>> + Send + '_>> {
@@ -2737,7 +3109,7 @@ fn probed_entity_invocation(
         move |_, _, _| {
             Box::pin(async move {
                 (
-                    Ok(()),
+                    Ok(crate::worker::entity_invocation::EntityBodyOutcome::Completed(())),
                     Some(Box::new(store) as Box<dyn RetainedEntityStore>),
                 )
             })
@@ -2899,11 +3271,28 @@ async fn owner_cleanup_notification_follows_retained_store_destruction() {
 
 #[test]
 #[timeout("30s")]
+async fn body_abort_after_completion_keeps_retained_preparation_and_settlement_alive() {
+    let executor = crate::services::active_agents::InvocationLoops::new(Default::default());
+    let (handle, slot, mut destroyed, _) = probed_entity_invocation(&executor, false, false);
+    let abort = handle.abort_handle();
+    let completion = handle.join_completion().await.unwrap();
+    let (result, mut resources) = completion.into_parts();
+    result.unwrap();
+    abort.abort();
+    resources.prepare_parent_end().await.unwrap();
+    assert!(destroyed.try_recv().is_err());
+    resources.settle_after_parent_end().await.unwrap();
+    destroyed.await.unwrap();
+    assert_eq!(slot.active_invocation_count(), 0);
+}
+
+#[test]
+#[timeout("30s")]
 async fn shutdown_reclaims_unpolled_entity_completion_output() {
     let executor = crate::services::active_agents::InvocationLoops::new(Default::default());
     let (handle, slot, mut destroyed, _) = probed_entity_invocation(&executor, false, false);
     // Direct polling of the production task handle establishes completion without taking output.
-    while !handle.abort_handle().is_finished() {
+    while !handle.is_finished() {
         tokio::task::yield_now().await;
     }
     assert!(destroyed.try_recv().is_err());

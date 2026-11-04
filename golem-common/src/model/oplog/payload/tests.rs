@@ -826,6 +826,9 @@ use super::{
     HostRequestGolemContextSpanAttributes, HostRequestGolemContextSpanResource,
     HostRequestGolemRpcAsyncInvokeRejection, HostRequestGolemRpcInvoke, HostResponseGolemApiAgents,
 };
+use crate::model::agent::{
+    ResolvedRevert, RevertLastInvocations, RevertToOplogIndex, RevertWorkerTarget,
+};
 use crate::model::card::{CardId, ScopeCard};
 use crate::model::component::{ComponentId, ComponentRevision};
 use crate::model::deployment::DeploymentRevision;
@@ -883,9 +886,6 @@ use crate::model::oplog::{
     HostResponseP3SocketsUdpReceive, HostResponseP3SocketsUdpSend, HostResponsePermissionCheck,
     HostResponseRandomBytes, HostResponseRandomSeed, HostResponseRandomU64, HostResponseWallClock,
     host_functions,
-};
-use crate::model::worker::{
-    ResolvedRevert, RevertLastInvocations, RevertToOplogIndex, RevertWorkerTarget,
 };
 use crate::model::{AgentFingerprint, AgentId, IdempotencyKey, OplogIndex};
 use crate::model::{ScanCursor, Timestamp};
@@ -1837,12 +1837,6 @@ fn p3_keyvalue_cache_host_payload_pairs_roundtrip() {
         },
         HostResponseKVUnit { result: Ok(()) },
     );
-    assert_host_payload_pair_roundtrip::<host_functions::P3KeyvalueCacheVacancyDrop>(
-        HostRequestKVCacheKey {
-            key: "cache-key".to_string(),
-        },
-        HostResponseKVUnit { result: Ok(()) },
-    );
 }
 
 #[test]
@@ -1984,6 +1978,33 @@ fn tool_response_secret_hold_admission_payload_pair_roundtrips() {
             targets: Vec::new(),
         },
         HostResponseGolemToolResponseSecretHoldAdmission { admitted: false },
+    );
+}
+
+#[test]
+fn tool_await_invoke_results_payload_pair_roundtrips() {
+    use crate::model::oplog::{
+        HostRequestGolemToolAwaitInvokeResults, HostResponseGolemToolAwaitInvokeResults,
+    };
+    assert_eq!(
+        host_functions::GolemToolAwaitInvokeResults::FQFN,
+        "golem::tool::internal::await-invoke-results"
+    );
+    // Not sorted: the recorded order is the order of the awaited futures.
+    let request = HostRequestGolemToolAwaitInvokeResults {
+        invocations: vec![
+            OplogIndex::from_u64(61),
+            OplogIndex::from_u64(7),
+            OplogIndex::from_u64(4_294_967_296),
+        ],
+    };
+    assert_host_payload_pair_roundtrip::<host_functions::GolemToolAwaitInvokeResults>(
+        request.clone(),
+        HostResponseGolemToolAwaitInvokeResults {},
+    );
+    assert_host_payload_pair_schema_roundtrip::<host_functions::GolemToolAwaitInvokeResults>(
+        request,
+        HostResponseGolemToolAwaitInvokeResults {},
     );
 }
 

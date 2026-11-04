@@ -44,11 +44,14 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
 use golem_common::base_model::json::NormalizedJsonValue;
 use golem_common::model::AgentInvocationOutput;
 use golem_common::model::account::AccountId;
+use golem_common::model::agent::AgentConfigEntryDto;
+use golem_common::model::agent::AgentUpdateMode;
 use golem_common::model::agent::{
     AgentConfigSource, AgentMode, AgentTypeName, GolemUserPrincipal,
     InvocationFreshnessDisposition, OwnerKind, ParsedAgentId, Principal,
     ephemeral_invocation_phantom_id,
 };
+use golem_common::model::agent::{AgentMetadataDto, ResolvedRevert, RevertWorkerTarget};
 use golem_common::model::application::ApplicationName;
 use golem_common::model::card::owner::{AgentOwnerLeafPattern, AgentOwnerPattern};
 use golem_common::model::card::{
@@ -72,9 +75,6 @@ use golem_common::model::invocation_session_public::{
 use golem_common::model::oplog::OplogCursor;
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntryWithIndex};
 use golem_common::model::tool::{ToolBindingOwner, ToolName};
-use golem_common::model::worker::AgentConfigEntryDto;
-use golem_common::model::worker::AgentUpdateMode;
-use golem_common::model::worker::{AgentMetadataDto, ResolvedRevert, RevertWorkerTarget};
 use golem_common::model::{AgentFilter, AgentFingerprint, AgentId, IdempotencyKey, ScanCursor};
 use golem_common::schema::agent::AgentConfigDeclarationSchema;
 use golem_common::schema::json_input_schema_value_to_typed_schema_value;
@@ -826,6 +826,8 @@ impl WorkerService {
         auth_ctx: AuthCtx,
         invocation_context: Option<golem_api_grpc::proto::golem::worker::InvocationContext>,
         principal: Option<golem_api_grpc::proto::golem::component::Principal>,
+        idempotency_key: Option<IdempotencyKey>,
+        freshness_disposition: InvocationFreshnessDisposition,
     ) -> WorkerResult<(ComponentRevision, AgentFingerprint)> {
         let component = self
             .component_service
@@ -852,6 +854,8 @@ impl WorkerService {
                 auth_ctx,
                 invocation_context,
                 principal,
+                idempotency_key,
+                freshness_disposition,
             )
             .await?;
 
@@ -3637,6 +3641,10 @@ mod tests {
     use golem_common::model::Empty;
     use golem_common::model::account::{AccountEmail, AccountId};
     use golem_common::model::agent::{
+        AgentConfigEntryDto, AgentMetadataDto, AgentUpdateMode, ResolvedRevert,
+        RevertLastInvocations, RevertToOplogIndex, RevertWorkerTarget,
+    };
+    use golem_common::model::agent::{
         AgentConfigSource, AgentMode, AgentTypeName, GolemUserPrincipal, HttpEndpointDetails,
         InvocationFreshnessDisposition, OwnerKind, ParsedAgentId, Principal, RegisteredAgentType,
         RegisteredAgentTypeImplementer, ResolvedAgentType, Snapshotting,
@@ -3664,10 +3672,6 @@ mod tests {
     use golem_common::model::json::NormalizedJsonValue;
     use golem_common::model::oplog::{OplogCursor, OplogIndex};
     use golem_common::model::tool::{ToolBindingOwner, ToolName};
-    use golem_common::model::worker::{
-        AgentConfigEntryDto, AgentMetadataDto, AgentUpdateMode, ResolvedRevert,
-        RevertLastInvocations, RevertToOplogIndex, RevertWorkerTarget,
-    };
     use golem_common::model::{
         AgentFilter, AgentFingerprint, AgentId, AgentStatus, IdempotencyKey, ScanCursor, Timestamp,
     };
@@ -4401,6 +4405,8 @@ mod tests {
             _: AuthCtx,
             _: Option<InvocationContext>,
             _: Option<golem_api_grpc::proto::golem::component::Principal>,
+            _: Option<IdempotencyKey>,
+            _: InvocationFreshnessDisposition,
         ) -> WorkerResult<(AgentId, AgentFingerprint)> {
             self.prepared_agent_ids
                 .lock()
@@ -4537,7 +4543,7 @@ mod tests {
         async fn update(
             &self,
             _: &AgentId,
-            _: golem_common::model::worker::AgentUpdateMode,
+            _: golem_common::model::agent::AgentUpdateMode,
             _: ComponentRevision,
             _: bool,
             _: EnvironmentId,
@@ -5363,6 +5369,8 @@ mod tests {
                 auth_ctx_with_permissions(vec![run_permission.clone()]),
                 None,
                 None,
+                None,
+                InvocationFreshnessDisposition::MayExist,
             )
             .await
             .unwrap();
@@ -5400,6 +5408,8 @@ mod tests {
                     auth_ctx_with_permissions(vec![other_method_permission]),
                     None,
                     None,
+                    None,
+                    InvocationFreshnessDisposition::MayExist,
                 )
                 .await
                 .is_err()
