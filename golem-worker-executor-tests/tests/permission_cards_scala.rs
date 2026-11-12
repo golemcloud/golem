@@ -424,6 +424,19 @@ impl WorkerProxy for LocalCardDeliveryProxy {
             .await
     }
 
+    async fn cancel_scheduled_invocation(
+        &self,
+        target: &golem_common::model::OwnedAgentId,
+        key: IdempotencyKey,
+        receipt: golem_common::model::agent::ScheduleId,
+        owner: &AgentId,
+        auth: &AuthCtx,
+    ) -> Result<bool, WorkerProxyError> {
+        self.inner
+            .cancel_scheduled_invocation(target, key, receipt, owner, auth)
+            .await
+    }
+
     async fn lookup_invocation_status(
         &self,
         agent_id: &AgentId,
@@ -538,8 +551,9 @@ async fn scala_sdk_runs_the_shared_permission_card_scenario(
     // `polymorphic: false`.
     let target_type = component
         .metadata
-        .agent_types()
+        .agent_types
         .iter()
+        .map(|agent_type| &agent_type.declaration)
         .find(|agent_type| agent_type.type_name.0 == "ScalaPermissionCardTarget")
         .ok_or_else(|| anyhow::anyhow!("missing ScalaPermissionCardTarget agent type"))?;
     let card_parameter_polymorphism = |method_name: &str| {
@@ -559,7 +573,9 @@ async fn scala_sdk_runs_the_shared_permission_card_scenario(
     let caller = agent_id!("ScalaPermissionCardAgent", "scenario");
     let root = component
         .metadata
-        .agent_type_initial_permission_card(&caller.agent_type)
+        .agent_type_provision_configs
+        .get(&caller.agent_type)
+        .map(|config| &config.initial_permissions)
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("missing initial card for ScalaPermissionCardAgent"))?;
     store.add(StoredCard::Polymorphic(root));

@@ -94,7 +94,7 @@ impl ReplayState {
             .run_owned_cursor_op(move |state| async move {
                 let _historical_reconstruction = historical_reconstruction;
                 let mut st = state.cursor.state.lock().await;
-                st.concurrent_resolver.unregister(start_idx);
+                st.starts.unregister(start_idx);
                 Ok(())
             })
             .await;
@@ -178,8 +178,9 @@ impl ReplayState {
         &self,
         start_index: OplogIndex,
         marker_index: OplogIndex,
+        activity: Option<&TailActivity>,
     ) -> Result<ReplayDeliveryBarrier, WorkerExecutorError> {
-        self.await_delivery_boundary(Some(start_index), marker_index, None)
+        self.await_delivery_boundary(Some(start_index), marker_index, None, activity)
             .await
     }
 
@@ -187,7 +188,7 @@ impl ReplayState {
         &self,
         index: OplogIndex,
     ) -> Result<ReplayDeliveryBarrier, WorkerExecutorError> {
-        self.await_delivery_boundary(None, index, None).await
+        self.await_delivery_boundary(None, index, None, None).await
     }
 
     pub(in crate::durable_host) async fn await_guest_stream_observation(
@@ -195,14 +196,21 @@ impl ReplayState {
         index: OplogIndex,
         order: Option<GuestReadOrder>,
     ) -> Result<ReplayDeliveryBarrier, WorkerExecutorError> {
-        self.await_delivery_boundary(None, index, order).await
+        self.await_delivery_boundary(None, index, order, None).await
     }
 
+    /// With `activity`, the passive progress wait parks while an `AgentInvocationFinished` lies
+    /// between the cursor and the boundary: only a later invocation can replay the guest
+    /// progress that reaches it, and that invocation cannot start until this one settles.
+    /// Cursor operations, and waits for a boundary inside the current invocation, stay active.
+    /// The boundary lookup reads the invocation finishes that the recovery metadata scan
+    /// collected, so a wait adds no oplog reads.
     async fn await_delivery_boundary(
         &self,
         start_index: Option<OplogIndex>,
         marker_index: OplogIndex,
         guest_order: Option<GuestReadOrder>,
+        activity: Option<&TailActivity>,
     ) -> Result<ReplayDeliveryBarrier, WorkerExecutorError> {
         loop {
             let progress = self.cursor.progress.notified();
@@ -257,8 +265,13 @@ impl ReplayState {
                 ));
             }
 
-            self.wait_while_blocked(BlockedOn::CursorProgress, progress)
-                .await?;
+            let wait = self.wait_while_blocked(BlockedOn::CursorProgress, progress);
+            match activity {
+                Some(activity) if self.invocation_finish_before(marker_index).is_some() => {
+                    activity.park(wait).await?
+                }
+                _ => wait.await?,
+            }
         }
     }
 
@@ -392,7 +405,7 @@ impl ReplayState {
                     let routed = tokio::select! {
                         biased;
                         failure = state.cursor.owner_tool_operations.wait_for_owner_failure() => {
-                            state.cursor.state.lock().await.concurrent_resolver.unregister(start_idx);
+                            state.cursor.state.lock().await.starts.unregister(start_idx);
                             return Err(super::cursor::historical_reconstruction_owner_failure(failure));
                         }
                         gate = gate.as_mut() => {
@@ -417,7 +430,7 @@ impl ReplayState {
                                 .state
                                 .lock()
                                 .await
-                                .concurrent_resolver
+                                .starts
                                 .unregister(start_idx);
                             Err(WorkerExecutorError::runtime(format!(
                                 "concurrent replay resolver channel closed for Start at {start_idx}"
@@ -472,11 +485,11 @@ impl ReplayState {
                                 // flushed it before its `End`, or a crash happened in between).
                                 // Drop the stale registration and report Incomplete so the caller
                                 // can re-execute the side effect and complete the existing `Start`.
-                                st.concurrent_resolver.unregister_incomplete(start_idx);
+                                st.starts.unregister_incomplete(start_idx);
                                 Ok(ResolutionOutcome::Incomplete)
                             }
                             Err(oneshot::error::TryRecvError::Closed) => {
-                                st.concurrent_resolver.unregister(start_idx);
+                                st.starts.unregister(start_idx);
                                 Err(WorkerExecutorError::runtime(format!(
                                     "concurrent replay resolver channel closed for Start at {start_idx}"
                                 )))

@@ -35,7 +35,7 @@ use golem_common::model::oplog::{
 use golem_service_base::error::worker_executor::{InterruptKind, WorkerExecutorError};
 use std::future::Future;
 use std::pin::Pin;
-use wasmtime::component::{Accessor, AccessorTask, HasData, HasSelf};
+use wasmtime::component::{Accessor, HasData, HasSelf};
 
 pub(super) fn is_entity_cancellation(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
@@ -261,8 +261,7 @@ where
     }
 }
 
-impl<Pair, U: Send + 'static, Ctx: WorkerCtx> AccessorTask<U, HasSelf<DurableWorkerCtx<Ctx>>>
-    for HistoricalAttachmentWriteJob<Pair, Ctx>
+impl<Pair, Ctx: WorkerCtx> HistoricalAttachmentWriteJob<Pair, Ctx>
 where
     Pair: golem_common::model::oplog::HostPayloadPair<
             Req = HostRequestToolAttachmentWrite,
@@ -270,7 +269,7 @@ where
         > + Send
         + 'static,
 {
-    async fn run(
+    async fn run<U: Send + 'static>(
         self,
         accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     ) -> wasmtime::Result<()> {
@@ -398,7 +397,7 @@ where
             bytes,
             descriptor,
         )?;
-        accessor.spawn(job);
+        accessor.spawn(async move |accessor| job.run(accessor).await)?;
         let delivery = restored.await??;
         if delivery.is_replay_discarded() {
             std::future::pending::<()>().await;
@@ -890,8 +889,16 @@ pub(super) async fn wait<U: Send + 'static, Ctx: WorkerCtx>(
     }
     let response = call
         .run_live_action_access(accessor, accessor.getter(), async move || {
+            let cause = observer.wait_terminal().await;
+            // An owner fence selects `Cancelled` on every open attachment and wakes this wait.
+            // That ends the generation that issued the wait, so it is not the wait's outcome:
+            // as in `abandon_if_owner_fenced`, the `Start` stays incomplete and the next
+            // generation waits again.
+            if observer.owner_fenced() {
+                anyhow::bail!("owner generation fenced tool attachment");
+            }
             Ok::<_, anyhow::Error>(HostResponseToolAttachmentClosed {
-                cause: cause_to_model(&observer.wait_terminal().await),
+                cause: cause_to_model(&cause),
             })
         })
         .await?;
@@ -1394,7 +1401,7 @@ pub(super) fn dispose_producer<Ctx: WorkerCtx>(
 pub(super) fn install_cancellation_effect<Ctx: WorkerCtx>(
     ctx: &DurableWorkerCtx<Ctx>,
     operation: &super::operation::OwnerToolOperation,
-) {
+) -> Result<(), WorkerExecutorError> {
     use crate::durable_host::concurrent::{
         DropEvent, LiveCallPermit, MarkerReceipt, prepare_access_terminal_effect,
     };
@@ -1518,7 +1525,7 @@ pub(super) fn install_cancellation_effect<Ctx: WorkerCtx>(
             trap_context: trap,
             live_call_permit: Some(permit),
         });
-    }));
+    }))
 }
 
 fn publication_failure<Ctx: WorkerCtx, Access: DurableContext<Ctx>>(
@@ -1603,14 +1610,11 @@ impl<Ctx: WorkerCtx> PublicationFailureContext<Ctx> {
                 operations.select_primary_infrastructure(error).await
             };
             if let Some(cleanup) = cleanup {
-                let winner = operations
-                    .selected_owner_failure()
-                    .expect("failure cleanup has an owner winner");
+                let winner = cleanup.winner().clone();
                 let interrupt = worker.current_execution_interrupt_signal();
                 let primary_interrupt = operation.is_none().then(|| interrupt.clone()).flatten();
                 let cleanup_operations = operations.clone();
-                let cleanup = operations.start_owner_failure_cleanup(
-                    cleanup,
+                let cleanup = cleanup.start(
                     async move {
                         if let Some(active) = active {
                             active.fence_entity_bodies(winner).await;
@@ -1619,7 +1623,7 @@ impl<Ctx: WorkerCtx> PublicationFailureContext<Ctx> {
                             cleanup_operations.drain_owner_failure_lanes().await;
                         }
                         if let Some(operation) = operation {
-                            operation.settle().await;
+                            operation.settle().await?;
                         }
                         Ok(())
                     },

@@ -301,14 +301,14 @@ impl ReplayState {
             }
             let mut st = state.cursor.state.lock().await;
             if st.skipped_regions.is_in_deleted_region(start_index)
-                || !st.concurrent_resolver.has_claim(start_index)
+                || !st.starts.has_claim(start_index)
             {
                 return Err(WorkerExecutorError::unexpected_oplog_entry(
                     "claimed incomplete admission Start",
                     format!("Start {start_index} is deleted or has no pending resolver"),
                 ));
             }
-            st.concurrent_resolver.unregister_incomplete(start_index);
+            st.starts.unregister_incomplete(start_index);
             drop(st);
             state.cursor.progress.notify_waiters();
             Ok(true)
@@ -407,6 +407,7 @@ impl ReplayState {
     /// active entity body owns the cursor head waits for that body or for cursor progress (see
     /// [`CursorTx::active_body_owning_head`]); any other missing match is decided by
     /// [`CursorTx::decide_missing_start`].
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) async fn claim_start_or_replay_end(
         &self,
         claim: StartClaim,

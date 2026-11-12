@@ -1114,10 +1114,8 @@ async fn create_worker_executor_impl<
     let scheduler_service = SchedulerServiceDefault::new(
         scheduler_storage,
         shard_service.clone(),
-        promise_service.clone(),
         Arc::new(lazy_worker_activator.clone() as Arc<dyn WorkerActivator<Ctx>>),
         oplog_service.clone(),
-        worker_service.clone(),
         golem_config.scheduler.refresh_interval,
         golem_config.scheduler.claim_batch_size,
         golem_config.scheduler.lease_ttl,
@@ -1264,7 +1262,7 @@ pub async fn bootstrap_and_run_worker_executor<
     BootstrapImpl: Bootstrap<Ctx> + ?Sized + Send + Sync,
 >(
     bootstrap: &BootstrapImpl,
-    golem_config: GolemConfig,
+    mut golem_config: GolemConfig,
     prometheus_registry: Registry,
     runtime: Handle,
     join_set: &mut JoinSet<Result<(), anyhow::Error>>,
@@ -1272,6 +1270,7 @@ pub async fn bootstrap_and_run_worker_executor<
 ) -> anyhow::Result<RunDetails> {
     debug!("Initializing worker executor");
     golem_config.validate()?;
+    golem_config.resolve_golem_issuer();
 
     let memory_snapshot = crate::services::active_agents::memory_probe::default_probe(
         golem_config.memory.system_memory_override,

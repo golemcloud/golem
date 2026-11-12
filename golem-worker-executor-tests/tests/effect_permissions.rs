@@ -400,6 +400,19 @@ impl WorkerProxy for LoopbackCardTransferProxy {
             .await
     }
 
+    async fn cancel_scheduled_invocation(
+        &self,
+        target: &golem_common::model::OwnedAgentId,
+        key: IdempotencyKey,
+        receipt: golem_common::model::agent::ScheduleId,
+        owner: &AgentId,
+        auth: &AuthCtx,
+    ) -> Result<bool, WorkerProxyError> {
+        self.inner
+            .cancel_scheduled_invocation(target, key, receipt, owner, auth)
+            .await
+    }
+
     async fn lookup_invocation_status(
         &self,
         agent_id: &AgentId,
@@ -508,7 +521,9 @@ async fn effect_sdk_manages_permission_cards_end_to_end(
     for agent_type in ["EffectPermissionCaller", "EffectPermissionCallee"] {
         let card = component
             .metadata
-            .agent_type_initial_permission_card(&AgentTypeName(agent_type.to_string()))
+            .agent_type_provision_configs
+            .get(&AgentTypeName(agent_type.to_string()))
+            .map(|config| &config.initial_permissions)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("missing initial card for {agent_type}"))?;
         registry.add(StoredCard::Polymorphic(card));

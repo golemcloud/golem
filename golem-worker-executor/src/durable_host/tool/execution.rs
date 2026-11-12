@@ -665,7 +665,7 @@ where
     Ctx: WorkerCtx,
 {
     register_tool_admission(accessor, &mut accepted)?;
-    let caller = ToolCaller::capture(accessor);
+    let caller = ToolCaller::capture(accessor)?;
     let execution = ToolExecution::new(
         accepted.operation.clone(),
         accepted.durability.scope().mode() != InvocationExecutionMode::ReplayingCompleted,
@@ -677,7 +677,7 @@ where
     );
     accepted
         .operation
-        .register_execution(Arc::downgrade(&execution));
+        .register_execution(Arc::downgrade(&execution))?;
     if accessor.with(|mut access| {
         access
             .get()
@@ -795,7 +795,6 @@ mod finalization_tests {
     use golem_common::model::OplogIndex;
     use golem_common::model::agent::AgentMode;
     use test_r::{test, timeout};
-    use wasmtime::component::AccessorTask;
 
     #[test]
     #[timeout("10s")]
@@ -887,7 +886,7 @@ mod finalization_tests {
                 }
                 _ => panic!("cleanup replaced the committed terminal"),
             }
-            operation.settle().await;
+            operation.settle().await.unwrap();
         }
     }
 
@@ -902,7 +901,7 @@ mod finalization_tests {
 
         type Operation = operation::OwnerToolOperation;
         struct FailTask(Arc<Notify>, anyhow::Error);
-        impl AccessorTask<Operation, HasSelf<Operation>> for FailTask {
+        impl FailTask {
             async fn run(
                 self,
                 _: &Accessor<Operation, HasSelf<Operation>>,
@@ -912,7 +911,7 @@ mod finalization_tests {
             }
         }
         struct ResolveTask(Operation, Arc<Notify>);
-        impl AccessorTask<Operation, HasSelf<Operation>> for ResolveTask {
+        impl ResolveTask {
             async fn run(
                 self,
                 _: &Accessor<Operation, HasSelf<Operation>>,
@@ -925,9 +924,10 @@ mod finalization_tests {
                             body_execution: SerializableEntityBodyExecution::Executed,
                             result: Err(SerializableToolRpcError::Cancelled),
                         }),
-                        true,
+                        operation::TerminalResolution::Committed,
                     )
-                    .await;
+                    .await
+                    .unwrap();
                 Ok(())
             }
         }
@@ -963,20 +963,29 @@ mod finalization_tests {
             let mut errors = Vec::new();
             store
                 .run_concurrent(async |accessor| {
-                    accessor.spawn(ResolveTask(sibling.clone(), release.clone()));
-                    accessor.spawn(FailTask(
+                    let task = ResolveTask(sibling.clone(), release.clone());
+                    accessor
+                        .spawn(async move |accessor| task.run(accessor).await)
+                        .unwrap();
+                    let task = FailTask(
                         pending.clone(),
                         anyhow::Error::new(WorkerExecutorError::unexpected_oplog_entry(
                             "secondary",
                             "failure",
                         )),
-                    ));
+                    );
+                    accessor
+                        .spawn(async move |accessor| task.run(accessor).await)
+                        .unwrap();
                     if initial_error {
                         errors.push(failure);
                     } else {
                         let ready = Arc::new(Notify::new());
                         ready.notify_one();
-                        accessor.spawn(FailTask(ready, failure));
+                        let task = FailTask(ready, failure);
+                        accessor
+                            .spawn(async move |accessor| task.run(accessor).await)
+                            .unwrap();
                     }
                 })
                 .await
@@ -994,7 +1003,7 @@ mod finalization_tests {
                         operation.winner_if_active(),
                         Some(operation::ToolOperationWinner::Trap)
                     ));
-                    operation.settle().await;
+                    operation.settle().await.unwrap();
                     Ok(())
                 },
                 errors,
@@ -1055,7 +1064,7 @@ mod finalization_tests {
                 sibling.winner_if_active(),
                 Some(operation::ToolOperationWinner::Ordinary { .. })
             ));
-            sibling.settle().await;
+            sibling.settle().await.unwrap();
         }
     }
 
@@ -1067,7 +1076,7 @@ mod finalization_tests {
         let started = Arc::new(Notify::new());
         type Operation = operation::OwnerToolOperation;
         struct FailTask(Arc<Notify>);
-        impl AccessorTask<Operation, HasSelf<Operation>> for FailTask {
+        impl FailTask {
             async fn run(
                 self,
                 _: &Accessor<Operation, HasSelf<Operation>>,
@@ -1085,8 +1094,11 @@ mod finalization_tests {
         let mut store = wasmtime::Store::new(&engine, operation.clone());
         let task = FailTask(started.clone());
         store
-            .run_concurrent(async move |accessor| accessor.spawn(task))
+            .run_concurrent(async move |accessor| {
+                accessor.spawn(async move |accessor| task.run(accessor).await)
+            })
             .await
+            .unwrap()
             .unwrap();
         let failure = TerminalCallError::new(
             WorkerExecutorError::unexpected_oplog_entry("observation", "disposal"),
@@ -1106,7 +1118,7 @@ mod finalization_tests {
                     .wait_for(|winner| matches!(winner, operation::ToolOperationWinner::Trap))
                     .await
                     .unwrap();
-                operation.settle().await;
+                operation.settle().await.unwrap();
                 Ok(())
             },
             vec![failure.into()],
@@ -1166,7 +1178,7 @@ mod finalization_tests {
                 kind: InterruptKind::ShardLost
             })
         ));
-        operation.settle().await;
+        operation.settle().await.unwrap();
     }
 
     #[test]
@@ -1194,7 +1206,7 @@ mod finalization_tests {
                 Some(operation::ToolOperationWinner::Open)
             ));
             assert!(operation.select_trap(crate::model::TrapType::Exit).await);
-            operation.settle().await;
+            operation.settle().await.unwrap();
         }
     }
 }

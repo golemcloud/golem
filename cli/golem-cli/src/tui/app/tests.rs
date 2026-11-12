@@ -6615,7 +6615,7 @@ async fn test_launch_with_manifest() -> TestLaunchFixture {
     fs::write(
         &manifest_path,
         r#"
-manifestVersion: 1.6.0
+manifestVersion: 2.0.0
 app: picker-app
 
 environments:

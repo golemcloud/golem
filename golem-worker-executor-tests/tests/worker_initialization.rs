@@ -15,7 +15,7 @@
 use crate::Tracing;
 use futures::poll;
 use golem_common::model::agent::{
-    AgentMode, AgentPrincipal, InvocationFreshnessDisposition, Principal,
+    AgentMode, AgentPrincipal, AgentTarget, InvocationFreshnessDisposition, Principal,
 };
 use golem_common::model::card::{InvocationWalletPin, WalletVersionToken};
 use golem_common::model::durable_stream::*;
@@ -79,7 +79,8 @@ async fn fresh_ephemeral_streaming_preparation_skips_the_existence_lookup(
         .all()
         .rpc()
         .create_demand(
-            &target,
+            AgentTarget::Current(target.agent_id()),
+            target.environment_id,
             "increment",
             seed.get_initial_worker_metadata().created_by,
             &seed.agent_id(),
@@ -110,7 +111,8 @@ async fn fresh_ephemeral_streaming_preparation_skips_the_existence_lookup(
         .all()
         .rpc()
         .create_demand(
-            &target,
+            AgentTarget::Current(target.agent_id()),
+            target.environment_id,
             "increment",
             seed.get_initial_worker_metadata().created_by,
             &seed.agent_id(),
@@ -952,6 +954,7 @@ async fn prepare_session(
             assert_eq!(
                 worker
                     .add_and_commit_oplog(OplogEntry::pending_agent_invocation(
+                        None,
                         idempotency_key.clone(),
                         payload.clone(),
                         trace_id.clone(),
@@ -1023,6 +1026,7 @@ async fn completion_receipt_precedes_fifo_status_fold(
 
     worker
         .add_and_commit_oplog(OplogEntry::pending_agent_invocation(
+            None,
             idempotency_key.clone(),
             payload.clone(),
             context.trace_id.clone(),

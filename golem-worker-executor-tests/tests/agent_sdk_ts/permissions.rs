@@ -377,6 +377,19 @@ impl WorkerProxy for LocalCardTransferProxy {
             .await
     }
 
+    async fn cancel_scheduled_invocation(
+        &self,
+        target: &golem_common::model::OwnedAgentId,
+        key: IdempotencyKey,
+        receipt: golem_common::model::agent::ScheduleId,
+        owner: &AgentId,
+        auth: &AuthCtx,
+    ) -> Result<bool, WorkerProxyError> {
+        self.inner
+            .cancel_scheduled_invocation(target, key, receipt, owner, auth)
+            .await
+    }
+
     async fn lookup_invocation_status(
         &self,
         agent_id: &AgentId,
@@ -533,7 +546,9 @@ async fn start_scenario(
     let caller = agent_id!(CALLER, caller_name);
     let caller_card = component
         .metadata
-        .agent_type_initial_permission_card(&caller.agent_type)
+        .agent_type_provision_configs
+        .get(&caller.agent_type)
+        .map(|config| &config.initial_permissions)
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("missing {CALLER} initial permission card"))?;
     cards.register(StoredCard::Polymorphic(caller_card));

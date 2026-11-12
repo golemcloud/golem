@@ -437,6 +437,19 @@ impl WorkerProxy for LocalCardDeliveryProxy {
             .await
     }
 
+    async fn cancel_scheduled_invocation(
+        &self,
+        target: &golem_common::model::OwnedAgentId,
+        key: IdempotencyKey,
+        receipt: golem_common::model::agent::ScheduleId,
+        owner: &AgentId,
+        auth: &AuthCtx,
+    ) -> Result<bool, WorkerProxyError> {
+        self.inner
+            .cancel_scheduled_invocation(target, key, receipt, owner, auth)
+            .await
+    }
+
     async fn lookup_invocation_status(
         &self,
         agent_id: &AgentId,
@@ -544,7 +557,9 @@ async fn go_permission_cards_derive_lend_install_and_revoke(
     for agent_type in ["CardIssuer", "CardReceiver"] {
         let card = component
             .metadata
-            .agent_type_initial_permission_card(&AgentTypeName(agent_type.to_string()))
+            .agent_type_provision_configs
+            .get(&AgentTypeName(agent_type.to_string()))
+            .map(|config| &config.initial_permissions)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("{agent_type} has no initial card"))?;
         registry.add(StoredCard::Polymorphic(card));
