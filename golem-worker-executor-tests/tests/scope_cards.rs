@@ -6151,11 +6151,13 @@ async fn guest_oplog_search_stops_at_the_granted_window(
     let (_, target) = start_card_agent(&executor, &authority, &component, &target_agent).await?;
 
     let tip = executor.get_oplog_last_index(&target).await?;
-    assert!(tip < 100);
+    assert!(tip < 99);
     for index in (tip + 1)..=101 {
         let entry = OplogEntry::Log {
             timestamp: golem_common::model::Timestamp::now_utc(),
-            parent_start_index: None,
+            // The attribution of an entry reads the `Start` that owns it. This owner is outside
+            // the granted window, so a search that attributes its entries reads past the window.
+            parent_start_index: (index == 99).then_some(OplogIndex::from_u64(101)),
             level: golem_common::model::oplog::LogLevel::Stderr,
             context: String::new(),
             message: match index {
@@ -6194,7 +6196,8 @@ async fn guest_oplog_search_stops_at_the_granted_window(
     // reads the oplog to catch up its invocation-result index) cannot count as a search read.
     let executor = executor.restart(Teardown::Shutdown).await?;
 
-    let reads = executor.oplog_service_call_count(&target.agent_id(), "service_read_exact");
+    let window = (OplogIndex::INITIAL, 100);
+    let reads = executor.oplog_service_reads(&target.agent_id()).len();
     let found = executor
         .invoke_and_await_typed::<Result<Option<Vec<u64>>, String>>(
             &component,
@@ -6206,8 +6209,8 @@ async fn guest_oplog_search_stops_at_the_granted_window(
         .map_err(anyhow::Error::msg)?;
     assert_eq!(found, Some(vec![100]));
     assert_eq!(
-        executor.oplog_service_call_count(&target.agent_id(), "service_read_exact"),
-        reads + 1
+        executor.oplog_service_reads(&target.agent_id())[reads..],
+        [window]
     );
 
     // Lose the End after scanning an empty window, so the executor must scan again on repair.
@@ -6226,8 +6229,8 @@ async fn guest_oplog_search_stops_at_the_granted_window(
     .await?;
     assert_eq!(empty, Ok(Some(vec![])));
     assert_eq!(
-        executor.oplog_service_call_count(&target.agent_id(), "service_read_exact"),
-        reads + 3
+        executor.oplog_service_reads(&target.agent_id())[reads..],
+        [window; 3]
     );
 
     let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
@@ -6254,8 +6257,8 @@ async fn guest_oplog_search_stops_at_the_granted_window(
         .await?;
     assert_eq!(denied, Err("OplogReadError::PermissionDenied".to_string()));
     assert_eq!(
-        executor.oplog_service_call_count(&target.agent_id(), "service_read_exact"),
-        0
+        executor.oplog_service_reads(&target.agent_id()),
+        Vec::<(OplogIndex, u64)>::new()
     );
 
     let new_search = executor
@@ -6267,6 +6270,7 @@ async fn guest_oplog_search_stops_at_the_granted_window(
         )
         .await?;
     assert_eq!(new_search, Ok(Some(vec![100])));
+    assert_eq!(executor.oplog_service_reads(&target.agent_id()), [window]);
     Ok(())
 }
 

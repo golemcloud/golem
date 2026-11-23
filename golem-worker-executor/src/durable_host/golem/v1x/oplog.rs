@@ -327,7 +327,7 @@ fn without_installation_parameters(mut entry: PublicOplogEntry) -> PublicOplogEn
 async fn get_oplog_chunk<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     entry: &GetOplogEntry,
-) -> Result<crate::model::public_oplog::PublicOplogChunk, String> {
+) -> Result<crate::model::public_oplog::PublicOplogChunk<(OplogIndex, PublicOplogEntry)>, String> {
     let identity = ctx
         .state
         .worker_service
@@ -362,7 +362,10 @@ async fn get_oplog_chunk<Ctx: WorkerCtx>(
 async fn get_search_oplog_chunk<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     entry: &SearchOplogEntry,
-) -> Result<crate::model::public_oplog::PublicOplogSearchResult, String> {
+) -> Result<
+    crate::model::public_oplog::PublicOplogSearchResult<(OplogIndex, PublicOplogEntry)>,
+    String,
+> {
     let identity = ctx
         .state
         .worker_service
@@ -474,7 +477,7 @@ impl<Ctx: WorkerCtx> HostGetOplog for DurableWorkerCtx<Ctx> {
                     let entries = chunk
                         .entries
                         .into_iter()
-                        .map(|entry| without_installation_parameters(entry.entry))
+                        .map(|(_, entry)| without_installation_parameters(entry))
                         .collect::<Vec<_>>();
                     HostResponseGolemApiOplogChunk {
                         result: serde_json::to_vec(&entries)
@@ -669,12 +672,7 @@ impl<Ctx: WorkerCtx> HostSearchOplog for DurableWorkerCtx<Ctx> {
                     let entries = chunk
                         .entries
                         .into_iter()
-                        .map(|entry| {
-                            (
-                                entry.oplog_index,
-                                without_installation_parameters(entry.entry),
-                            )
-                        })
+                        .map(|(index, entry)| (index, without_installation_parameters(entry)))
                         .collect::<Vec<_>>();
                     HostResponseGolemApiOplogChunk {
                         result: serde_json::to_vec(&entries)

@@ -4872,7 +4872,9 @@ Guest `search-oplog.get-next` authorizes a 100-index window from the search curs
 the candidate budget to the window size, also at full retention. Revision lookup and the pinned
 oplog end are separate metadata reads. A batch can advance the cursor without finding a match,
 and each new live
-batch checks the grant for its own window. Completed calls replay their recorded results.
+batch checks the grant for its own window. Completed calls replay their recorded results. Guest
+`get-oplog` and `search-oplog` batches hold no attribution, because the guest form of an entry has
+none, so they read no owning `Start` outside the window.
 
 Card events are hints. When replay commits a recorded entry, `skip_forward` publishes every card
 event up to the next recorded entry, and the next authority boundary applies them. A decision that

@@ -24,14 +24,51 @@ use std::time::{Duration, Instant};
 /// Collects the entries of an oplog chunk in the form that its reader gets.
 trait ChunkBuilder {
     type Entry;
+    /// What the chunk holds about the origin of each entry.
+    type Attribution: ChunkAttribution;
 
-    /// Returns the form of `entry` that the chunk holds, or `None` if the entry does not fit in
-    /// the chunk. `component_revision` is the revision that `entry` was decoded with.
+    /// Returns the form of the entry at `oplog_index` that the chunk holds, or `None` if the
+    /// entry does not fit in the chunk. `component_revision` is the revision that `entry` was
+    /// decoded with.
     fn admit(
         &mut self,
-        entry: PublicOplogEntryWithIndex,
+        oplog_index: OplogIndex,
+        attribution: Self::Attribution,
+        entry: PublicOplogEntry,
         component_revision: ComponentRevision,
     ) -> Result<Option<Self::Entry>, String>;
+}
+
+/// The origin of an oplog entry, as a chunk holds it.
+trait ChunkAttribution: Sized {
+    async fn resolve(
+        resolver: &mut PublicOplogAttributionResolver<'_>,
+        index: OplogIndex,
+        entry: &OplogEntry,
+    ) -> Result<Self, WorkerExecutorError>;
+}
+
+/// The attribution of an entry reads the `Start` entries that own the entry, also when they are
+/// outside the chunk.
+impl ChunkAttribution for PublicOplogEntryAttribution {
+    async fn resolve(
+        resolver: &mut PublicOplogAttributionResolver<'_>,
+        index: OplogIndex,
+        entry: &OplogEntry,
+    ) -> Result<Self, WorkerExecutorError> {
+        resolver.attribution_for_entry(index, entry).await
+    }
+}
+
+/// A chunk without attribution reads no entry outside the chunk.
+impl ChunkAttribution for () {
+    async fn resolve(
+        _resolver: &mut PublicOplogAttributionResolver<'_>,
+        _index: OplogIndex,
+        _entry: &OplogEntry,
+    ) -> Result<Self, WorkerExecutorError> {
+        Ok(())
+    }
 }
 
 /// The chunk of a reader in the executor process, which gets every entry in full.
@@ -39,13 +76,40 @@ struct InProcessChunk;
 
 impl ChunkBuilder for InProcessChunk {
     type Entry = PublicOplogEntryWithIndex;
+    type Attribution = PublicOplogEntryAttribution;
 
     fn admit(
         &mut self,
-        entry: PublicOplogEntryWithIndex,
+        oplog_index: OplogIndex,
+        attribution: PublicOplogEntryAttribution,
+        entry: PublicOplogEntry,
         _component_revision: ComponentRevision,
     ) -> Result<Option<Self::Entry>, String> {
-        Ok(Some(entry))
+        Ok(Some(PublicOplogEntryWithIndex {
+            oplog_index,
+            attribution,
+            entry,
+        }))
+    }
+}
+
+/// The chunk of a guest, which gets each entry with its index and without attribution. The guest
+/// form of an entry has no attribution, and the oplog grant of the guest covers only the indexes
+/// of the chunk.
+struct GuestChunk;
+
+impl ChunkBuilder for GuestChunk {
+    type Entry = (OplogIndex, PublicOplogEntry);
+    type Attribution = ();
+
+    fn admit(
+        &mut self,
+        oplog_index: OplogIndex,
+        _attribution: (),
+        entry: PublicOplogEntry,
+        _component_revision: ComponentRevision,
+    ) -> Result<Option<Self::Entry>, String> {
+        Ok(Some((oplog_index, entry)))
     }
 }
 
@@ -68,24 +132,33 @@ impl RemotePage {
 
 impl ChunkBuilder for RemotePage {
     type Entry = golem_api_grpc::proto::golem::worker::OplogPageEntry;
+    type Attribution = PublicOplogEntryAttribution;
 
     /// Replaces an entry that is larger than `max_entry_bytes` with an `OmittedOplogEntry`. The
     /// first entry of a page always fits in the byte budget, so that a reader makes progress past
     /// an entry that is larger than the budget.
     fn admit(
         &mut self,
-        entry: PublicOplogEntryWithIndex,
+        oplog_index: OplogIndex,
+        attribution: PublicOplogEntryAttribution,
+        entry: PublicOplogEntry,
         component_revision: ComponentRevision,
     ) -> Result<Option<Self::Entry>, String> {
         let omitted = OmittedOplogEntry {
-            oplog_index: entry.oplog_index,
-            attribution: entry.attribution.clone(),
-            timestamp: entry.entry.timestamp(),
-            entry_type: entry.entry.entry_type().to_string(),
+            oplog_index,
+            attribution: attribution.clone(),
+            timestamp: entry.timestamp(),
+            entry_type: entry.entry_type().to_string(),
             size: 0,
             component_revision,
         };
-        let full: golem_api_grpc::proto::golem::worker::OplogEntryWithIndex = entry.try_into()?;
+        let full: golem_api_grpc::proto::golem::worker::OplogEntryWithIndex =
+            PublicOplogEntryWithIndex {
+                oplog_index,
+                attribution,
+                entry,
+            }
+            .try_into()?;
         let full_size = prost::Message::encoded_len(&full);
         let page_entry = if full_size > self.limits.max_entry_bytes {
             PublicOplogPageEntry::Omitted(OmittedOplogEntry {
@@ -111,8 +184,9 @@ impl ChunkBuilder for RemotePage {
     }
 }
 
-/// Reads up to `count` oplog entries from `initial_oplog_index` in full. `retention` is the
-/// retention of the oplog, which the caller reads once for each page.
+/// Reads up to `count` oplog entries from `initial_oplog_index` in full, with the attribution of
+/// each entry. `retention` is the retention of the oplog, which the caller reads once for each
+/// page.
 pub async fn get_public_oplog_chunk(
     components: Arc<dyn ComponentService>,
     oplog_service: Arc<dyn OplogService>,
@@ -399,9 +473,8 @@ async fn read_public_oplog_range<B: ChunkBuilder>(
             .specifies_component_revision()
             .unwrap_or(current_component_revision);
 
-        let attribution = attribution_resolver
-            .attribution_for_entry(index, &raw_entry)
-            .await?;
+        let attribution =
+            B::Attribution::resolve(&mut attribution_resolver, index, &raw_entry).await?;
         let entry = PublicOplogEntry::from_enrichment_entry(
             index,
             raw_entry.into(),
@@ -418,13 +491,8 @@ async fn read_public_oplog_range<B: ChunkBuilder>(
         )
         .await?;
         if filter.is_none_or(|query| entry.matches(query)) {
-            let entry = PublicOplogEntryWithIndex {
-                oplog_index: index,
-                attribution,
-                entry,
-            };
             match builder
-                .admit(entry, entry_component_revision)
+                .admit(index, attribution, entry, entry_component_revision)
                 .map_err(WorkerExecutorError::unknown)?
             {
                 Some(chunk_entry) => entries.push(chunk_entry),
@@ -456,7 +524,8 @@ async fn read_public_oplog_range<B: ChunkBuilder>(
 
 /// Searches the oplog for a guest. The search reads no entry after `last_oplog_index`; the guest
 /// passes the `last_index` of its first result, so that its own entries, which every page adds,
-/// do not move the end of the search.
+/// do not move the end of the search. The search reads no entry outside the chunks that it scans,
+/// and its result holds no attribution.
 pub async fn search_public_oplog(
     component_service: Arc<dyn ComponentService>,
     oplog_service: Arc<dyn OplogService>,
@@ -473,7 +542,7 @@ pub async fn search_public_oplog(
     query: &Query,
     budget: ScanBudget,
     claims: ClaimVisibility,
-) -> Result<PublicOplogSearchResult, WorkerExecutorError> {
+) -> Result<PublicOplogSearchResult<(OplogIndex, PublicOplogEntry)>, WorkerExecutorError> {
     search_public_oplog_with(
         component_service,
         oplog_service,
@@ -490,7 +559,7 @@ pub async fn search_public_oplog(
         query,
         budget,
         claims,
-        InProcessChunk,
+        GuestChunk,
     )
     .await
 }
@@ -1013,8 +1082,8 @@ pub fn guest_search_batch(
 /// The next chunk of a guest `get-oplog` resource whose cursor is `next_oplog_index`. The read
 /// reads the retention of the oplog. `continued` is the component revision of a resource that
 /// already read a chunk; a new resource finds the revision at its cursor. The chunk reads from
-/// the cursor, so a chunk below the retained start is expired. The error is the text that the
-/// guest gets in `internal-error`.
+/// the cursor, so a chunk below the retained start is expired. The chunk reads no entry outside
+/// it, and holds no attribution. The error is the text that the guest gets in `internal-error`.
 #[allow(clippy::too_many_arguments)]
 pub async fn get_guest_oplog_chunk(
     components: Arc<dyn ComponentService>,
@@ -1028,7 +1097,7 @@ pub async fn get_guest_oplog_chunk(
     continued: Option<ComponentRevision>,
     count: usize,
     claims: ClaimVisibility,
-) -> Result<PublicOplogChunk, String> {
+) -> Result<PublicOplogChunk<(OplogIndex, PublicOplogEntry)>, String> {
     let retention = oplog_service
         .retention(owned_agent_id, agent_mode)
         .await
@@ -1045,7 +1114,7 @@ pub async fn get_guest_oplog_chunk(
         .await
         .map_err(|error| error.to_string())?,
     };
-    get_public_oplog_chunk(
+    read_public_oplog_chunk(
         components,
         oplog_service,
         owned_agent_id,
@@ -1057,9 +1126,13 @@ pub async fn get_guest_oplog_chunk(
         revision,
         next_oplog_index,
         count,
+        None,
         claims,
+        &mut GuestChunk,
+        &mut None,
     )
     .await
+    .map(|(chunk, _)| chunk)
     .map_err(guest_oplog_read_error)
 }
 
@@ -1068,8 +1141,8 @@ pub async fn get_guest_oplog_chunk(
 /// and the component revision to decode its first entry with, and [`guest_search_batch`] cuts
 /// the batch to the window of the grant from the cursor. `continued` is the revision of a search
 /// that already ran a batch. A batch whose start is after its window scans no candidates and moves
-/// the cursor to the start. Revision lookup can still read `Create` and other metadata outside the
-/// candidate window. The error is the text that the guest gets in `internal-error`.
+/// the cursor to the start. The result holds no attribution. Revision lookup can still read
+/// `Create` and other metadata outside the candidate window. The error is the text that the guest gets in `internal-error`.
 #[allow(clippy::too_many_arguments)]
 pub async fn search_guest_oplog(
     components: Arc<dyn ComponentService>,
@@ -1086,7 +1159,7 @@ pub async fn search_guest_oplog(
     query: &str,
     configured: ScanBudget,
     claims: ClaimVisibility,
-) -> Result<PublicOplogSearchResult, String> {
+) -> Result<PublicOplogSearchResult<(OplogIndex, PublicOplogEntry)>, String> {
     let query = Query::parse(query)?;
     let retention = oplog_service
         .retention(owned_agent_id, agent_mode)

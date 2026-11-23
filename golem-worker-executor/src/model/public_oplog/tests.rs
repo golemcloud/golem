@@ -1951,7 +1951,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
     assert_eq!(page_context.invocation.start_index, tool_start);
     assert_eq!(page_context.ancestors[0].start_index, middleware_start);
 
-    let search = search_public_oplog(
+    let search = search_public_oplog_page(
         components,
         oplog_service,
         &owned_agent_id,
@@ -1962,17 +1962,23 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
         None,
         ComponentRevision::INITIAL,
         OplogIndex::INITIAL,
-        None,
-        1,
-        &Query::parse("last-entity-attribution-needle").unwrap(),
+        PublicOplogPageLimits {
+            count: 1,
+            max_bytes: 1_000_000,
+            max_entry_bytes: 1_000_000,
+        },
+        "last-entity-attribution-needle",
         ScanBudget::default(),
         ClaimVisibility::Hidden,
     )
     .await
     .unwrap();
-    assert_eq!(search.entries.len(), 1);
-    assert_eq!(search.entries[0].oplog_index, final_log);
-    let PublicOplogEntryAttribution::Entity(search_context) = &search.entries[0].attribution else {
+    let [PublicOplogPageEntry::Included(search_entry)] = &public_page_entries(&search.entries)[..]
+    else {
+        panic!("expected one included search result");
+    };
+    assert_eq!(search_entry.oplog_index, final_log);
+    let PublicOplogEntryAttribution::Entity(search_context) = &search_entry.attribution else {
         panic!("search result without its Start must retain entity attribution");
     };
     assert_eq!(search_context.invocation.start_index, tool_start);
@@ -3673,11 +3679,8 @@ async fn an_oplog_search_returns_at_most_count_matches_and_resumes_after_the_las
         )
     };
     let first = guest(OplogIndex::INITIAL).await.unwrap();
-    let indices = |entries: &[PublicOplogEntryWithIndex]| {
-        entries
-            .iter()
-            .map(|entry| entry.oplog_index)
-            .collect::<Vec<_>>()
+    let indices = |entries: &[(OplogIndex, PublicOplogEntry)]| {
+        entries.iter().map(|(index, _)| *index).collect::<Vec<_>>()
     };
     assert_eq!(indices(&first.entries), vec![matching[0], matching[1]]);
     assert_eq!(first.next_oplog_index, matching[2]);
@@ -5613,7 +5616,7 @@ async fn public_reads_start_at_the_retained_start_and_refuse_an_earlier_start_as
     let chunk = new_guest_chunk(4).await.unwrap();
     assert_eq!(
         (
-            chunk.entries.first().map(|entry| entry.oplog_index),
+            chunk.entries.first().map(|(index, _)| *index),
             chunk.next_oplog_index
         ),
         (Some(retained_start), OplogIndex::from_u64(6))
@@ -5640,7 +5643,7 @@ async fn public_reads_start_at_the_retained_start_and_refuse_an_earlier_start_as
     .unwrap();
     assert_eq!(guest_search.next_oplog_index, OplogIndex::from_u64(6));
     assert_eq!(
-        guest_search.entries.first().map(|entry| entry.oplog_index),
+        guest_search.entries.first().map(|(index, _)| *index),
         Some(retained_start),
         "the first entry of a new search is at the retained start"
     );
@@ -5648,7 +5651,7 @@ async fn public_reads_start_at_the_retained_start_and_refuse_an_earlier_start_as
         guest_search
             .entries
             .iter()
-            .all(|entry| entry.oplog_index >= retained_start),
+            .all(|(index, _)| *index >= retained_start),
         "{:?}",
         guest_search.entries
     );
@@ -6397,7 +6400,7 @@ async fn a_guest_search_that_ends_before_its_start_reads_nothing() {
         search
             .entries
             .iter()
-            .map(|entry| entry.oplog_index)
+            .map(|(index, _)| *index)
             .collect::<Vec<_>>(),
         Vec::<OplogIndex>::new()
     );
