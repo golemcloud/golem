@@ -964,6 +964,7 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
                         current_revision,
                         GUEST_CLAIM_VISIBILITY,
                         pinned_plugins.as_deref(),
+                        None,
                     )
                     .await
                     .map_err(|error| error.to_string())?;

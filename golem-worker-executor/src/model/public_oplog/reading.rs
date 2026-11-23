@@ -37,6 +37,12 @@ trait ChunkBuilder {
         entry: PublicOplogEntry,
         component_revision: ComponentRevision,
     ) -> Result<Option<Self::Entry>, String>;
+
+    /// The indexes of the recorded `Start` entries that the expected request of a replay
+    /// divergence can read; `None` for any index.
+    fn expected_request_window(&self) -> Option<&RangeInclusive<OplogIndex>> {
+        None
+    }
 }
 
 /// The origin of an oplog entry, as a chunk holds it.
@@ -95,8 +101,23 @@ impl ChunkBuilder for InProcessChunk {
 
 /// The chunk of a guest, which gets each entry with its index and without attribution. The guest
 /// form of an entry has no attribution, and the oplog grant of the guest covers only the indexes
-/// of the chunk.
-struct GuestChunk;
+/// of its batch.
+struct GuestChunk {
+    /// The indexes that the grant check of the batch covers.
+    window: RangeInclusive<OplogIndex>,
+}
+
+impl GuestChunk {
+    /// The chunk of a guest batch of `count` indexes from `start`.
+    fn new(start: OplogIndex, count: usize) -> Self {
+        let end = start
+            .as_u64()
+            .saturating_add((count as u64).saturating_sub(1));
+        Self {
+            window: start..=OplogIndex::from_u64(end),
+        }
+    }
+}
 
 impl ChunkBuilder for GuestChunk {
     type Entry = (OplogIndex, PublicOplogEntry);
@@ -110,6 +131,10 @@ impl ChunkBuilder for GuestChunk {
         _component_revision: ComponentRevision,
     ) -> Result<Option<Self::Entry>, String> {
         Ok(Some((oplog_index, entry)))
+    }
+
+    fn expected_request_window(&self) -> Option<&RangeInclusive<OplogIndex>> {
+        Some(&self.window)
     }
 }
 
@@ -414,6 +439,7 @@ async fn read_public_oplog_range<B: ChunkBuilder>(
         }
         None => BTreeMap::new(),
     };
+    let expected_request_window = builder.expected_request_window().cloned();
 
     if owner_kind == OwnerKind::StandaloneTool
         && pinned_plugins.is_none()
@@ -488,6 +514,7 @@ async fn read_public_oplog_range<B: ChunkBuilder>(
             entry_component_revision,
             claims,
             pinned_plugins.as_deref(),
+            expected_request_window.as_ref(),
         )
         .await?;
         if filter.is_none_or(|query| entry.matches(query)) {
@@ -524,8 +551,10 @@ async fn read_public_oplog_range<B: ChunkBuilder>(
 
 /// Searches the oplog for a guest. The search reads no entry after `last_oplog_index`; the guest
 /// passes the `last_index` of its first result, so that its own entries, which every page adds,
-/// do not move the end of the search. The result holds no attribution, so the search reads no
-/// owning `Start` outside the chunks that it scans.
+/// do not move the end of the search. The grant check of the guest covers `count` indexes from
+/// `window_start`, the cursor of the search. The result holds no attribution, so the search reads
+/// no owning `Start` outside the chunks that it scans, and it holds the expected request of a
+/// replay divergence only for a divergence inside the indexes that the grant check covers.
 pub async fn search_public_oplog(
     component_service: Arc<dyn ComponentService>,
     oplog_service: Arc<dyn OplogService>,
@@ -536,6 +565,7 @@ pub async fn search_public_oplog(
     owner_kind: OwnerKind,
     agent_type_name: Option<&AgentTypeName>,
     initial_component_revision: ComponentRevision,
+    window_start: OplogIndex,
     initial_oplog_index: OplogIndex,
     last_oplog_index: Option<OplogIndex>,
     count: usize,
@@ -559,7 +589,7 @@ pub async fn search_public_oplog(
         query,
         budget,
         claims,
-        GuestChunk,
+        GuestChunk::new(window_start, count),
     )
     .await
 }
@@ -1082,9 +1112,10 @@ pub fn guest_search_batch(
 /// The next chunk of a guest `get-oplog` resource whose cursor is `next_oplog_index`. The read
 /// reads the retention of the oplog. `continued` is the component revision of a resource that
 /// already read a chunk; a new resource finds the revision at its cursor. The chunk reads from
-/// the cursor, so a chunk below the retained start is expired. The chunk holds no attribution, so
-/// it reads no owning `Start` outside the chunk. The error is the text that the guest gets in
-/// `internal-error`.
+/// the cursor, so a chunk below the retained start is expired. The grant check of the guest
+/// covers `count` indexes from the cursor. The chunk holds no attribution, so it reads no owning
+/// `Start` outside the chunk, and it holds the expected request of a replay divergence only for a
+/// divergence inside the chunk. The error is the text that the guest gets in `internal-error`.
 #[allow(clippy::too_many_arguments)]
 pub async fn get_guest_oplog_chunk(
     components: Arc<dyn ComponentService>,
@@ -1129,7 +1160,7 @@ pub async fn get_guest_oplog_chunk(
         count,
         None,
         claims,
-        &mut GuestChunk,
+        &mut GuestChunk::new(next_oplog_index, count),
         &mut None,
     )
     .await
@@ -1205,6 +1236,7 @@ pub async fn search_guest_oplog(
             owner_kind,
             agent_type_name,
             revision,
+            next_oplog_index,
             start,
             last_oplog_index,
             page_size,
