@@ -1831,6 +1831,7 @@ mod tests {
                         methods: vec![],
                         dependencies: vec![],
                         mode: AgentMode::Ephemeral,
+                        serial: true,
                         http_mount: None,
                         snapshotting: Snapshotting::Disabled(golem_schema::Empty {}),
                         config: vec![],

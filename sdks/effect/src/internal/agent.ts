@@ -386,6 +386,12 @@ export interface AgentMetadata<
    * between initialized state and this definition's persisted representation.
    */
   readonly snapshotting?: S
+  /**
+   * Whether the agent starts an invocation only while it is idle. Every
+   * agent is serial; the flag defaults to `true`. Surfaced as
+   * `agent-type.serial`.
+   */
+  readonly serial?: true
 }
 
 /**
@@ -891,6 +897,7 @@ export const registerAgent = <
       methods: agentMethods,
       dependencies: [...(metadata.dependencies ?? [])],
       mode: metadata.mode ?? "durable",
+      serial: true,
       httpMount: compiledHttp.mount,
       snapshotting,
       config: [...configDeclarations],

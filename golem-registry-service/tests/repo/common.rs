@@ -10866,6 +10866,7 @@ fn make_test_agent_type(name: &str) -> AgentTypeSchema {
         methods: vec![],
         dependencies: vec![],
         mode: AgentMode::Durable,
+        serial: true,
         http_mount: None,
         snapshotting: Snapshotting::Disabled(Empty {}),
         config: vec![],
@@ -10946,6 +10947,7 @@ fn make_http_persistence_agent_types() -> Vec<AgentTypeSchema> {
         ],
         dependencies: vec![],
         mode: AgentMode::Ephemeral,
+        serial: true,
         http_mount: Some(mount(
             mappings(&[("/logo", "/public/logo.svg"), ("/docs/*", "/site/$1")]),
             vec![],

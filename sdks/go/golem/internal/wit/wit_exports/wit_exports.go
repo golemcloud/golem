@@ -7086,6 +7086,13 @@ func wasm_lower_0_t547(pinner *runtime.Pinner, value golem_agent_common.AgentTyp
 	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (26 * 4))) = uint32(length4)
 	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (25 * 4))) = uint32(uintptr(uintptr(result3)))
 	*(*int8)(unsafe.Add(unsafe.Pointer(dst), (27 * 4))) = int8(int32((value).Mode))
+	var result5 int32
+	if (value).Serial {
+		result5 = 1
+	} else {
+		result5 = 0
+	}
+	*(*int8)(unsafe.Add(unsafe.Pointer(dst), (1 + 27*4))) = int8(result5)
 
 	switch (value).HttpMount.Tag() {
 	case witTypes.OptionNone:
@@ -7100,17 +7107,17 @@ func wasm_lower_0_t547(pinner *runtime.Pinner, value golem_agent_common.AgentTyp
 		panic("unreachable")
 	}
 	wasm_lower_0_t541(nil, (value).Snapshotting, unsafe.Add(unsafe.Pointer(dst), (52*4)))
-	slice5 := (value).Config
-	length7 := uint32(len(slice5))
-	result6 := witRuntime.Allocate(pinner, uintptr(length7*(4*4)), 4)
-	for index, element := range slice5 {
-		base := unsafe.Add(result6, index*(4*4))
+	slice6 := (value).Config
+	length8 := uint32(len(slice6))
+	result7 := witRuntime.Allocate(pinner, uintptr(length8*(4*4)), 4)
+	for index, element := range slice6 {
+		base := unsafe.Add(result7, index*(4*4))
 		wasm_lower_0_t543(pinner, element, unsafe.Add(unsafe.Pointer(base), 0))
 
 	}
 
-	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (24 + 53*4))) = uint32(length7)
-	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (24 + 52*4))) = uint32(uintptr(uintptr(result6)))
+	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (24 + 53*4))) = uint32(length8)
+	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (24 + 52*4))) = uint32(uintptr(uintptr(result7)))
 
 }
 

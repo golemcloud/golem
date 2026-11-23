@@ -1390,6 +1390,7 @@ mod tests {
             }],
             dependencies: vec![],
             mode,
+            serial: true,
             http_mount: Some(HttpMountDetails {
                 path_prefix: vec![golem_common::model::agent::PathSegment::Segment(
                     schema_http::PathSegment::Literal(LiteralSegment {

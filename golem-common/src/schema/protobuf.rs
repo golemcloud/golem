@@ -268,6 +268,7 @@ impl From<AgentTypeSchema> for proto::AgentTypeSchema {
             methods: value.methods.into_iter().map(Into::into).collect(),
             dependencies: value.dependencies.into_iter().map(Into::into).collect(),
             mode: golem_api_grpc::proto::golem::component::AgentMode::from(value.mode) as i32,
+            serial: value.serial,
             http_mount: value.http_mount.map(Into::into),
             snapshotting: Some(value.snapshotting.into()),
             config: value.config.into_iter().map(Into::into).collect(),
@@ -310,6 +311,7 @@ impl TryFrom<proto::AgentTypeSchema> for AgentTypeSchema {
                 .map(TryInto::try_into)
                 .collect::<Result<_, _>>()?,
             mode,
+            serial: value.serial,
             http_mount: value.http_mount.map(TryInto::try_into).transpose()?,
             snapshotting: value
                 .snapshotting

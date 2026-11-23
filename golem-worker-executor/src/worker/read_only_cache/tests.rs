@@ -114,6 +114,7 @@ fn metadata_with_one_agent_type(
         methods,
         dependencies: vec![],
         mode: AgentMode::Durable,
+        serial: true,
         http_mount: None,
         snapshotting: Snapshotting::Disabled(Empty {}),
         config: vec![],

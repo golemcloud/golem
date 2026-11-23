@@ -45,6 +45,7 @@ const registration = (): AgentHost.RegisteredAgentType => {
       description: "recursive reflected agent",
       sourceLanguage: "typescript",
       mode: "durable",
+      serial: true,
       schema,
       constructor: {
         description: "constructor",
@@ -154,6 +155,18 @@ describe("reflection", () => {
       expect(Object.isFrozen(all)).toBe(true)
     }).pipe(Effect.provide(hostLayer())),
   )
+
+  it.effect("reports the serial flag of the registered type", () => {
+    const nonSerial = registration()
+    nonSerial.agentType.serial = false
+    const host = Layer.succeed(AgentHostClient, {
+      getAllAgentTypes: () => [registration(), nonSerial],
+    } as never)
+    return Effect.gen(function* () {
+      const all = yield* getAllAgentTypes
+      expect(all.map((type) => type.serial)).toEqual([true, false])
+    }).pipe(Effect.provide(host))
+  })
 
   it.effect("maps lifecycle factories to upsert, create and getById by mode", () => {
     const raw = registration()

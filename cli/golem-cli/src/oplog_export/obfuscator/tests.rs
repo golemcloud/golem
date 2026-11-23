@@ -2910,6 +2910,7 @@ fn registered_agent_type() -> golem_common::schema::RegisteredAgentTypeSchema {
             }],
             dependencies: vec![],
             mode: AgentMode::Durable,
+            serial: true,
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: vec![],

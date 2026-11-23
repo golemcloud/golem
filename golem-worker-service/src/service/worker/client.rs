@@ -4928,6 +4928,7 @@ mod rejection_mapping_tests {
                 methods: vec![],
                 dependencies: vec![],
                 mode: golem_common::model::agent::AgentMode::Durable,
+                serial: true,
                 http_mount: None,
                 snapshotting: Snapshotting::Disabled(Empty {}),
                 config: vec![],

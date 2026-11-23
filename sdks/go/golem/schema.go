@@ -86,6 +86,7 @@ func (d *definitions) buildAgentType(e *agentEntry) (common.AgentType, map[refle
 		},
 		Methods:      methods,
 		Mode:         e.mode,
+		Serial:       true,
 		HttpMount:    witTypes.None[common.HttpMountDetails](),
 		Snapshotting: e.snapshot.toWit(),
 		Config:       configDecls,

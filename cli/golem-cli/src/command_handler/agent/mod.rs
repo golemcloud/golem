@@ -5060,6 +5060,7 @@ mod tests {
             }],
             dependencies: vec![],
             mode,
+            serial: true,
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: vec![],

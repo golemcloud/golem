@@ -218,6 +218,7 @@ golem_rust::ctor::__support::ctor_parse!(
                     sorted_method_indices: vec![],
                     dependencies: vec![],
                     mode,
+                    serial: true,
                     http_mount: None,
                     snapshotting: Snapshotting::Disabled,
                     config: vec![],

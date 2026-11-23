@@ -29,6 +29,9 @@ interface common {
     methods:         list<agent-method>,
     dependencies:    list<agent-dependency>,
     mode:            agent-mode,
+    /// Whether the agent starts an invocation only while it is idle. A serial agent runs one
+    /// invocation at a time; a non-serial agent admits invocations while others wait.
+    serial:          bool,
     http-mount:      option<http-mount-details>,
     snapshotting:    snapshotting,
     config:       list<agent-config-declaration>,

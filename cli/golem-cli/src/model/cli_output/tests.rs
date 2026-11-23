@@ -1499,6 +1499,7 @@ fn sample_agent_type_schema(
         }],
         dependencies: vec![],
         mode: golem_common::model::agent::AgentMode::Durable,
+        serial: true,
         http_mount: None,
         snapshotting: golem_common::model::agent::Snapshotting::Disabled(golem_schema::Empty {}),
         config: vec![golem_common::schema::agent::AgentConfigDeclarationSchema {
@@ -3851,6 +3852,7 @@ fn arb_agent_type() -> BoxedStrategy<golem_common::schema::agent::AgentTypeSchem
                     methods,
                     dependencies,
                     mode,
+                    serial: true,
                     http_mount,
                     snapshotting,
                     config,

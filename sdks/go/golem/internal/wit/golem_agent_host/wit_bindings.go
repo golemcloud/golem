@@ -1645,7 +1645,7 @@ func wasm_lift_1_t547(src unsafe.Pointer) golem_agent_common.AgentType {
 		result11 = append(result11, result10)
 	}
 
-	return golem_agent_common.AgentType{TypeName: value0, Kind: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))), Description: value1, SourceLanguage: value2, Schema: result, Constructor: result3, Methods: result5, Dependencies: result7, Mode: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (27 * 4))))), HttpMount: option, Snapshotting: result9, Config: result11}
+	return golem_agent_common.AgentType{TypeName: value0, Kind: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))), Description: value1, SourceLanguage: value2, Schema: result, Constructor: result3, Methods: result5, Dependencies: result7, Mode: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (27 * 4))))), Serial: (uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (1 + 27*4)))) != 0), HttpMount: option, Snapshotting: result9, Config: result11}
 }
 
 //go:noinline

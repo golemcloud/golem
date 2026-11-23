@@ -108,6 +108,7 @@ export class AgentType {
   readonly description: string;
   readonly sourceLanguage: string;
   readonly mode: 'durable' | 'ephemeral';
+  readonly serial: boolean;
   readonly constructorInput: SchemaRef;
   readonly methods: readonly AgentMethod[];
   readonly config: readonly {
@@ -124,6 +125,7 @@ export class AgentType {
     this.description = raw.description;
     this.sourceLanguage = raw.sourceLanguage;
     this.mode = raw.mode;
+    this.serial = raw.serial;
     this.constructorInput = inputSchemaRef(graph, raw.constructor.inputSchema);
     this.methods = Object.freeze(raw.methods.map((method) => new AgentMethod(method, graph)));
     this.config = Object.freeze(

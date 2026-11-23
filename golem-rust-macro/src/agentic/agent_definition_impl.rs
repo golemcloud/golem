@@ -59,6 +59,7 @@ pub(crate) fn expand_agent_definition(
         http_mount,
         snapshotting,
         snapshotting_enabled,
+        serial,
     } = match parse_agent_definition_attributes(attrs, definition_kind) {
         Ok(v) => v,
         Err(err) => return err.to_compile_error(),
@@ -103,6 +104,7 @@ pub(crate) fn expand_agent_definition(
         agent_is_durable,
         http_mount,
         snapshotting,
+        serial,
         &type_parameters,
     ) {
         Ok(agent_type_with_remote_client) => {
@@ -312,6 +314,7 @@ fn get_agent_type_with_remote_client(
     agent_is_durable: bool,
     http_options: Option<proc_macro2::TokenStream>,
     snapshotting_value: proc_macro2::TokenStream,
+    serial: bool,
     type_parameters: &[String],
 ) -> Result<AgentTypeWithRemoteClient, TokenStream> {
     let mut constructor_methods = vec![];
@@ -792,6 +795,7 @@ fn get_agent_type_with_remote_client(
                 dependencies: vec![],
                 constructor,
                 mode: #mode_value,
+                serial: #serial,
                 http_mount: #http_options,
                 snapshotting: #snapshotting_value,
                 config,

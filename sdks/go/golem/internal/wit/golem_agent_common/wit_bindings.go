@@ -575,9 +575,12 @@ type AgentType struct {
 	Methods        []AgentMethod
 	Dependencies   []AgentDependency
 	Mode           AgentMode
-	HttpMount      witTypes.Option[HttpMountDetails]
-	Snapshotting   Snapshotting
-	Config         []AgentConfigDeclaration
+	// Whether the agent starts an invocation only while it is idle. A serial agent runs one
+	// invocation at a time; a non-serial agent admits invocations while others wait.
+	Serial       bool
+	HttpMount    witTypes.Option[HttpMountDetails]
+	Snapshotting Snapshotting
+	Config       []AgentConfigDeclaration
 }
 
 // An agent type deployed in the current environment

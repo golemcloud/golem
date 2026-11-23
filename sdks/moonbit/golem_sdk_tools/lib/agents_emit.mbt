@@ -199,6 +199,7 @@ fn emit_agent_type_def(
   buf.write_string("      ],\n")
   buf.write_string("      dependencies: [],\n")
   buf.write_string("      mode: \{mode_str(agent.mode)},\n")
+  buf.write_string("      serial: true,\n")
   buf.write_string("      http_mount: \{http_mount_str(agent.http_mount)},\n")
   buf.write_string(
     "      snapshotting: \{snapshotting_str(agent.snapshotting)},\n",

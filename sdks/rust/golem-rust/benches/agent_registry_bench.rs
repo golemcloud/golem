@@ -90,6 +90,7 @@ mod bench {
             methods,
             dependencies: vec![],
             mode: AgentMode::Durable,
+            serial: true,
             http_mount: None,
             snapshotting: Snapshotting::Disabled,
             config: vec![],

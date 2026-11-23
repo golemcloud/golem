@@ -9132,7 +9132,7 @@
     },
     "AgentType": {
       "type": "object",
-      "required": ["type_name", "kind", "description", "source_language", "schema", "constructor", "methods", "dependencies", "mode", "snapshotting", "config"],
+      "required": ["type_name", "kind", "description", "source_language", "schema", "constructor", "methods", "dependencies", "mode", "serial", "snapshotting", "config"],
       "properties": {
         "type_name": { "type": "string" },
         "kind": { "type": "string", "enum": ["regular", "http-router"] },
@@ -9143,6 +9143,7 @@
         "methods": { "type": "array", "items": { "$ref": "#/definitions/AgentMethod" } },
         "dependencies": { "type": "array", "items": { "$ref": "#/definitions/AgentDependency" } },
         "mode": { "$ref": "#/definitions/AgentMode" },
+        "serial": { "type": "boolean" },
         "http_mount": { "oneOf": [{ "$ref": "#/definitions/HttpMountDetails" }, { "type": "null" }] },
         "snapshotting": { "$ref": "#/definitions/Snapshotting" },
         "config": { "type": "array", "items": { "$ref": "#/definitions/AgentConfigDeclaration" } }

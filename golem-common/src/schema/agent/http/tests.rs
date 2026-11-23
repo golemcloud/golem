@@ -251,6 +251,7 @@ fn agent(input: &Value) -> AgentTypeSchema {
             "durable" => AgentMode::Durable,
             other => panic!("unknown mode {other}"),
         },
+        serial: true,
         snapshotting: if input["snapshot"] == true {
             Snapshotting::Enabled(SnapshottingConfig::Default(Empty {}))
         } else {
