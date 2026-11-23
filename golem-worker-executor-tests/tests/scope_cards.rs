@@ -75,8 +75,8 @@ use golem_test_framework::components::rdb::docker_ignite::DockerIgniteRdb;
 use golem_test_framework::components::rdb::docker_mysql::DockerMysqlRdb;
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
 use golem_test_framework::dsl::{
-    CALL_TIMEOUT, GATE_TIMEOUT, SETTLE_TIMEOUT, TestDsl, WorkerLogEventStream, assert_pending_for,
-    poll_until, within,
+    CALL_TIMEOUT, GATE_TIMEOUT, SETTLE_TIMEOUT, TestDsl, UpdateCounts, WorkerLogEventStream,
+    assert_pending_for, poll_until, within,
 };
 use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::durable_host::{
@@ -114,6 +114,10 @@ inherit_test_dep!(
 );
 inherit_test_dep!(
     #[tagged_as("agent_sdk_rust")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("agent_update_v2")]
     PrecompiledComponent
 );
 inherit_test_dep!(
@@ -6325,6 +6329,109 @@ async fn guest_oplog_search_stops_at_the_granted_window(
         [(OplogIndex::from_u64(51), tip - 50)]
     );
     assert_eq!(later, Ok(Some(tip - 50)));
+    Ok(())
+}
+
+/// A guest batch that starts after index 1 decodes its first entries with the component revision
+/// of the last successful update before its start. The target runs `set`, which only the second
+/// revision has, between an update to that revision and an update away from it, so only that
+/// revision decodes the input of `set`.
+#[test]
+#[timeout("3m")]
+#[tracing::instrument]
+async fn a_later_guest_oplog_batch_decodes_with_the_revision_at_its_start(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
+
+    let updated = executor
+        .component_dep(&context.default_environment_id, agent_update_v2)
+        .store()
+        .await?;
+    let target_agent = agent_key!("UpdateTest");
+    configure_scope_card_root(&authority, &updated, &target_agent)?;
+    let target = executor
+        .start_agent(&updated.id, target_agent.clone())
+        .await?;
+    let wait_for_successful_updates = async |count: usize| {
+        executor
+            .wait_for_update_counts(&target, UpdateCounts::new(0, count, 0), SETTLE_TIMEOUT)
+            .await
+    };
+
+    let with_set = executor
+        .update_component(&updated.id, "it_agent_update_v3_release")
+        .await?;
+    executor
+        .manual_update_worker(&target, with_set.revision, false)
+        .await?;
+    wait_for_successful_updates(1).await?;
+    let set = executor
+        .invoke_and_await_agent(&updated, &target_agent, "set", data_value!(7u64))
+        .await?
+        .into_typed::<u64>()?;
+    assert_eq!(set, 7);
+    let without_set = executor
+        .update_component(&updated.id, "it_agent_update_v2_release")
+        .await?;
+    executor
+        .manual_update_worker(&target, without_set.revision, false)
+        .await?;
+    wait_for_successful_updates(2).await?;
+
+    let oplog = executor.get_oplog(&target, OplogIndex::INITIAL).await?;
+    let updates = oplog
+        .iter()
+        .filter(|entry| matches!(entry.entry, PublicOplogEntry::SuccessfulUpdate(_)))
+        .map(|entry| entry.oplog_index)
+        .collect::<Vec<_>>();
+    assert_eq!(updates.len(), 2);
+    let start = updates[0].next();
+
+    let reader = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .without_default_host_permissions("GolemHostApi")
+        .try_update_agent_provision_config("GolemHostApi", |config| {
+            config
+                .initial_permissions
+                .lower_bound
+                .positive
+                .push(parse_polymorphic_permission(
+                    "oplog(?env/*/*) @ * : read : *",
+                )?);
+            Ok::<_, golem_common::model::card::CardParseError>(())
+        })?
+        .store()
+        .await?;
+    let reader_agent = agent_key!("GolemHostApi", "later-oplog-batch-reader");
+    // The target keeps its card as the reader's card becomes the root card.
+    authority.add_card(
+        authority
+            .root_card()
+            .expect("the target card is the root card"),
+    );
+    configure_scope_card_root(&authority, &reader, &reader_agent)?;
+    executor
+        .start_agent(&reader.id, reader_agent.clone())
+        .await?;
+    let inputs = executor
+        .invoke_and_await_agent(
+            &reader,
+            &reader_agent,
+            "read_oplog_method_inputs",
+            data_value!(target.agent_id(), start.as_u64()),
+        )
+        .await?
+        .into_typed::<Result<Vec<(String, Vec<u64>)>, String>>()?;
+    assert_eq!(inputs, Ok(vec![("set".to_string(), vec![7])]));
     Ok(())
 }
 
