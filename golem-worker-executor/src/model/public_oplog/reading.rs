@@ -1042,28 +1042,18 @@ pub async fn get_public_oplog_range_page(
 /// Where a guest search reads next, and the component revision to decode that entry with. A
 /// search that read a page before continues at `next_oplog_index` with `continued`, the revision
 /// that the page gave. A new search starts at `next_oplog_index` moved to the retained start, with
-/// the revision that [`find_component_revision_at`] gives there.
-pub async fn guest_search_start(
-    oplog_service: Arc<dyn OplogService>,
-    owned_agent_id: &OwnedAgentId,
-    agent_mode: AgentMode,
+/// the revision that `revision_at` gives there.
+pub async fn guest_search_start<R: Future<Output = Result<ComponentRevision, String>>>(
     retention: OplogRetention,
     next_oplog_index: OplogIndex,
     continued: Option<ComponentRevision>,
-) -> Result<(OplogIndex, ComponentRevision), WorkerExecutorError> {
+    revision_at: impl FnOnce(OplogIndex) -> R,
+) -> Result<(OplogIndex, ComponentRevision), String> {
     match continued {
         Some(revision) => Ok((next_oplog_index, revision)),
         None => {
             let start = retention.clamp(next_oplog_index);
-            let revision = find_component_revision_at(
-                oplog_service,
-                owned_agent_id,
-                agent_mode,
-                retention,
-                start,
-            )
-            .await?;
-            Ok((start, revision))
+            Ok((start, revision_at(start).await?))
         }
     }
 }
@@ -1111,13 +1101,14 @@ pub fn guest_search_batch(
 
 /// The next chunk of a guest `get-oplog` resource whose cursor is `next_oplog_index`. The read
 /// reads the retention of the oplog. `continued` is the component revision of a resource that
-/// already read a chunk; a new resource finds the revision at its cursor. The chunk reads from
-/// the cursor, so a chunk below the retained start is expired. The grant check of the guest
-/// covers `count` indexes from the cursor. The chunk holds no attribution, so it reads no owning
-/// `Start` outside the chunk, and it holds the expected request of a replay divergence only for a
-/// divergence inside the chunk. The error is the text that the guest gets in `internal-error`.
+/// already read a chunk; a new resource takes the revision at its cursor from `revision_at`. The
+/// chunk reads from the cursor, so a chunk below the retained start is expired. The grant check of
+/// the guest covers `count` indexes from the cursor. The chunk holds no attribution, so it reads no
+/// owning `Start` outside the chunk, and it holds the expected request of a replay divergence only
+/// for a divergence inside the chunk. The error is the text that the guest gets in
+/// `internal-error`.
 #[allow(clippy::too_many_arguments)]
-pub async fn get_guest_oplog_chunk(
+pub async fn get_guest_oplog_chunk<R: Future<Output = Result<ComponentRevision, String>>>(
     components: Arc<dyn ComponentService>,
     oplog_service: Arc<dyn OplogService>,
     owned_agent_id: &OwnedAgentId,
@@ -1127,6 +1118,7 @@ pub async fn get_guest_oplog_chunk(
     agent_type_name: Option<&AgentTypeName>,
     next_oplog_index: OplogIndex,
     continued: Option<ComponentRevision>,
+    revision_at: impl FnOnce(OplogIndex) -> R,
     count: usize,
     claims: ClaimVisibility,
 ) -> Result<PublicOplogChunk<(OplogIndex, PublicOplogEntry)>, String> {
@@ -1136,15 +1128,7 @@ pub async fn get_guest_oplog_chunk(
         .map_err(|error| error.to_string())?;
     let revision = match continued {
         Some(revision) => revision,
-        None => find_component_revision_at(
-            oplog_service.clone(),
-            owned_agent_id,
-            agent_mode,
-            retention,
-            next_oplog_index,
-        )
-        .await
-        .map_err(|error| error.to_string())?,
+        None => revision_at(next_oplog_index).await?,
     };
     read_public_oplog_chunk(
         components,
@@ -1172,11 +1156,13 @@ pub async fn get_guest_oplog_chunk(
 /// batch reads the retention of the oplog. [`guest_search_start`] gives the start of the batch
 /// and the component revision to decode its first entry with, and [`guest_search_batch`] cuts
 /// the batch to the window of the grant from the cursor. `continued` is the revision of a search
-/// that already ran a batch. A batch whose start is after its window scans no candidates and moves
-/// the cursor to the start. The result holds no attribution. Revision lookup can still read
-/// `Create` and other metadata outside the candidate window. The error is the text that the guest gets in `internal-error`.
+/// that already ran a batch; a new search takes the revision at its start from `revision_at`. A
+/// batch whose start is after its window scans no candidates and moves the cursor to the start.
+/// The result holds no attribution. Apart from the candidates, the batch reads only metadata: the
+/// last index of the oplog, the `Create` entry of a standalone owner, and what `revision_at`
+/// reads. The error is the text that the guest gets in `internal-error`.
 #[allow(clippy::too_many_arguments)]
-pub async fn search_guest_oplog(
+pub async fn search_guest_oplog<R: Future<Output = Result<ComponentRevision, String>>>(
     components: Arc<dyn ComponentService>,
     oplog_service: Arc<dyn OplogService>,
     owned_agent_id: &OwnedAgentId,
@@ -1188,6 +1174,7 @@ pub async fn search_guest_oplog(
     last_oplog_index: Option<OplogIndex>,
     page_size: usize,
     continued: Option<ComponentRevision>,
+    revision_at: impl FnOnce(OplogIndex) -> R,
     query: &str,
     configured: ScanBudget,
     claims: ClaimVisibility,
@@ -1197,16 +1184,8 @@ pub async fn search_guest_oplog(
         .retention(owned_agent_id, agent_mode)
         .await
         .map_err(|error| error.to_string())?;
-    let (start, revision) = guest_search_start(
-        oplog_service.clone(),
-        owned_agent_id,
-        agent_mode,
-        retention,
-        next_oplog_index,
-        continued,
-    )
-    .await
-    .map_err(|error| error.to_string())?;
+    let (start, revision) =
+        guest_search_start(retention, next_oplog_index, continued, revision_at).await?;
     // The scanner caps each storage read at the remaining entry budget, even when a chunk has no
     // matches, so the budget of the batch keeps the scan inside the window of its grant.
     let window = NonZeroU64::new(page_size as u64).expect("search page size is nonzero");

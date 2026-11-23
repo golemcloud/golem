@@ -76,6 +76,28 @@ use std::sync::RwLock;
 use test_r::test;
 use uuid::Uuid;
 
+/// The component revision at `start` for a new guest read, from a scan of the retained entries
+/// before `start`, as a public read finds it.
+async fn scanned_revision(
+    oplog_service: &Arc<dyn OplogService>,
+    owned_agent_id: &OwnedAgentId,
+    start: OplogIndex,
+) -> Result<ComponentRevision, String> {
+    let retention = oplog_service
+        .retention(owned_agent_id, AgentMode::Durable)
+        .await
+        .map_err(|error| error.to_string())?;
+    find_component_revision_at(
+        oplog_service.clone(),
+        owned_agent_id,
+        AgentMode::Durable,
+        retention,
+        start,
+    )
+    .await
+    .map_err(|error| error.to_string())
+}
+
 #[test]
 fn tool_attachment_read_contract_roundtrips() {
     use crate::preview2::golem_api_1_x::oplog;
@@ -5552,40 +5574,29 @@ async fn public_reads_start_at_the_retained_start_and_refuse_an_earlier_start_as
 
     // A new guest search starts at the retained start: it moves its start there and reads no
     // entry below it. A search that read a page before keeps its position.
-    let (search_start, search_revision) = guest_search_start(
-        oplog_service.clone(),
-        &owned_agent_id,
-        AgentMode::Durable,
-        retention,
-        OplogIndex::INITIAL,
-        None,
-    )
-    .await
-    .unwrap();
+    let (search_start, search_revision) =
+        guest_search_start(retention, OplogIndex::INITIAL, None, |start| {
+            scanned_revision(&oplog_service, &owned_agent_id, start)
+        })
+        .await
+        .unwrap();
     assert_eq!(
         (search_start, search_revision),
         (retained_start, ComponentRevision::INITIAL)
     );
     assert_eq!(
-        guest_search_start(
-            oplog_service.clone(),
-            &owned_agent_id,
-            AgentMode::Durable,
-            retention,
-            OplogIndex::from_u64(7),
-            None,
-        )
+        guest_search_start(retention, OplogIndex::from_u64(7), None, |start| {
+            scanned_revision(&oplog_service, &owned_agent_id, start)
+        },)
         .await,
         Ok((OplogIndex::from_u64(7), updated_revision))
     );
     assert_eq!(
         guest_search_start(
-            oplog_service.clone(),
-            &owned_agent_id,
-            AgentMode::Durable,
             retention,
             OplogIndex::from_u64(2),
             Some(updated_revision),
+            |start| scanned_revision(&oplog_service, &owned_agent_id, start),
         )
         .await,
         Ok((OplogIndex::from_u64(2), updated_revision)),
@@ -5616,6 +5627,7 @@ async fn public_reads_start_at_the_retained_start_and_refuse_an_earlier_start_as
             None,
             OplogIndex::from_u64(from),
             None,
+            |start| scanned_revision(&oplog_service, &owned_agent_id, start),
             2,
             ClaimVisibility::Hidden,
         )
@@ -5648,6 +5660,7 @@ async fn public_reads_start_at_the_retained_start_and_refuse_an_earlier_start_as
         Some(OplogIndex::from_u64(5)),
         10,
         None,
+        |start| scanned_revision(&oplog_service, &owned_agent_id, start),
         "context",
         ScanBudget::default(),
         ClaimVisibility::Hidden,
@@ -6355,6 +6368,7 @@ async fn a_guest_search_validates_before_skipping_and_reads_only_revision_metada
             None,
             2,
             None,
+            |start| scanned_revision(&retained.oplog_service, &retained.owned_agent_id, start),
             query,
             ScanBudget::default(),
             ClaimVisibility::Hidden,
@@ -6500,7 +6514,8 @@ async fn a_guest_batch_holds_the_expected_request_of_a_divergence_only_inside_it
             OwnerKind::ComponentAgent,
             None,
             from,
-            Some(ComponentRevision::INITIAL),
+            None,
+            |_| async { Ok(ComponentRevision::INITIAL) },
             count,
             ClaimVisibility::Hidden,
         )
@@ -6530,7 +6545,8 @@ async fn a_guest_batch_holds_the_expected_request_of_a_divergence_only_inside_it
             from,
             None,
             count,
-            Some(ComponentRevision::INITIAL),
+            None,
+            |_| async { Ok(ComponentRevision::INITIAL) },
             "failed-update",
             ScanBudget::default(),
             ClaimVisibility::Hidden,

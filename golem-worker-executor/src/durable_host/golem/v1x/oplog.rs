@@ -29,6 +29,9 @@ use crate::preview2::golem_api_1_x::oplog::HostSearchOplog;
 use crate::preview2::golem_api_1_x::oplog::OplogReadError;
 use crate::preview2::golem_api_1_x::oplog::SearchOplog;
 use crate::services::HasOplogService;
+use crate::services::worker::ResolvedAgentIdentity;
+use crate::worker::filesystem_snapshots::revision_before;
+use crate::worker::status::calculate_last_known_status_with_checkpoint;
 use crate::workerctx::WorkerCtx;
 use anyhow::anyhow;
 use golem_common::base_model::caller::ClaimVisibility;
@@ -324,6 +327,54 @@ fn without_installation_parameters(mut entry: PublicOplogEntry) -> PublicOplogEn
     entry
 }
 
+/// The lookup of the component revision at the start of a guest read without a previous batch:
+/// the target of the last successful update before the start in the latest status of the agent,
+/// or else the revision of its `Create` entry. A guest batch does not scan the entries before its
+/// start for the revision, because the grant check of the batch covers only the indexes that the
+/// batch reads. The status leaves out the updates in the regions that a revert deleted.
+/// The lookup reads the status only for a read without a previous batch (`continued` is `None`).
+async fn status_revision_lookup<Ctx: WorkerCtx>(
+    ctx: &DurableWorkerCtx<Ctx>,
+    identity: &ResolvedAgentIdentity,
+    owned_agent_id: &OwnedAgentId,
+    continued: Option<ComponentRevision>,
+) -> Result<
+    impl FnOnce(OplogIndex) -> std::future::Ready<Result<ComponentRevision, String>> + use<Ctx>,
+    String,
+> {
+    let create_revision = identity.create_parameters().component_revision;
+    let status = match continued {
+        Some(_) => None,
+        None => {
+            let missing = || format!("agent {owned_agent_id} does not exist");
+            let cached = ctx
+                .state
+                .worker_service
+                .get(owned_agent_id)
+                .await
+                .map_err(|err| err.to_string())?
+                .ok_or_else(missing)?;
+            Some(
+                calculate_last_known_status_with_checkpoint(
+                    &ctx.state,
+                    owned_agent_id,
+                    identity.fingerprint,
+                    identity.agent_mode,
+                    cached.last_known_status,
+                )
+                .await
+                .map_err(|error| WorkerExecutorError::from(error).to_string())?
+                .ok_or_else(missing)?,
+            )
+        }
+    };
+    Ok(move |start: OplogIndex| {
+        std::future::ready(Ok(status
+            .and_then(|status| revision_before(&status.successful_updates, start))
+            .unwrap_or(create_revision)))
+    })
+}
+
 async fn get_oplog_chunk<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     entry: &GetOplogEntry,
@@ -342,6 +393,8 @@ async fn get_oplog_chunk<Ctx: WorkerCtx>(
     {
         return Err(AGENT_OPERATION_PERMISSION_DENIED.to_string());
     }
+    let revision_at =
+        status_revision_lookup(ctx, &identity, &entry.owned_agent_id, entry.continued()).await?;
     get_guest_oplog_chunk(
         ctx.state.component_service.clone(),
         ctx.state.oplog_service(),
@@ -352,6 +405,7 @@ async fn get_oplog_chunk<Ctx: WorkerCtx>(
         identity.create_parameters().agent_type_name.as_ref(),
         entry.next_oplog_index,
         entry.continued(),
+        revision_at,
         entry.page_size,
         GUEST_CLAIM_VISIBILITY,
     )
@@ -380,6 +434,8 @@ async fn get_search_oplog_chunk<Ctx: WorkerCtx>(
     {
         return Err(AGENT_OPERATION_PERMISSION_DENIED.to_string());
     }
+    let revision_at =
+        status_revision_lookup(ctx, &identity, &entry.owned_agent_id, entry.continued()).await?;
     search_guest_oplog(
         ctx.state.component_service.clone(),
         ctx.state.oplog_service(),
@@ -392,6 +448,7 @@ async fn get_search_oplog_chunk<Ctx: WorkerCtx>(
         entry.last_oplog_index,
         entry.page_size,
         entry.continued(),
+        revision_at,
         &entry.query,
         ctx.state.config.limits.scan_budget,
         GUEST_CLAIM_VISIBILITY,
