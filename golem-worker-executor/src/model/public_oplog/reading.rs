@@ -60,7 +60,7 @@ impl ChunkAttribution for PublicOplogEntryAttribution {
     }
 }
 
-/// A chunk without attribution reads no entry outside the chunk.
+/// A chunk without attribution reads no owning `Start` of its entries.
 impl ChunkAttribution for () {
     async fn resolve(
         _resolver: &mut PublicOplogAttributionResolver<'_>,
@@ -524,8 +524,8 @@ async fn read_public_oplog_range<B: ChunkBuilder>(
 
 /// Searches the oplog for a guest. The search reads no entry after `last_oplog_index`; the guest
 /// passes the `last_index` of its first result, so that its own entries, which every page adds,
-/// do not move the end of the search. The search reads no entry outside the chunks that it scans,
-/// and its result holds no attribution.
+/// do not move the end of the search. The result holds no attribution, so the search reads no
+/// owning `Start` outside the chunks that it scans.
 pub async fn search_public_oplog(
     component_service: Arc<dyn ComponentService>,
     oplog_service: Arc<dyn OplogService>,
@@ -1082,8 +1082,9 @@ pub fn guest_search_batch(
 /// The next chunk of a guest `get-oplog` resource whose cursor is `next_oplog_index`. The read
 /// reads the retention of the oplog. `continued` is the component revision of a resource that
 /// already read a chunk; a new resource finds the revision at its cursor. The chunk reads from
-/// the cursor, so a chunk below the retained start is expired. The chunk reads no entry outside
-/// it, and holds no attribution. The error is the text that the guest gets in `internal-error`.
+/// the cursor, so a chunk below the retained start is expired. The chunk holds no attribution, so
+/// it reads no owning `Start` outside the chunk. The error is the text that the guest gets in
+/// `internal-error`.
 #[allow(clippy::too_many_arguments)]
 pub async fn get_guest_oplog_chunk(
     components: Arc<dyn ComponentService>,
