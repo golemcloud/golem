@@ -77,14 +77,14 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .replay_state
             .open_invocation_anchor(anchor, export_returned)
             .await?;
-        self.state.open_invocation_anchor = Some(anchor);
+        self.state.loop_invocation_state_mut().open_replay_anchor = Some(anchor);
         Ok(())
     }
 
     /// The reader of the recorded terminal of the invocation the loop replays, when the Store
     /// replays and the invocation has an open invocation anchor.
     pub(crate) fn invocation_terminal_reader(&self) -> Option<InvocationTerminalReader> {
-        if self.state.is_live() || self.state.open_invocation_anchor.is_none() {
+        if self.state.is_live() || self.state.invocation_state().open_replay_anchor.is_none() {
             return None;
         }
         Some(InvocationTerminalReader {
@@ -100,7 +100,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         &mut self,
         terminal: Result<(OplogIndex, OplogEntry), WorkerExecutorError>,
     ) {
-        self.state.replayed_invocation_terminal = Some(terminal);
+        self.state.invocation_state_mut().replayed_terminal = Some(terminal);
     }
 
     /// Applies the authority cut-off of `invocation` once its export returned: its scope card
@@ -140,26 +140,28 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// Whether replay stashed the terminal of the invocation, or the failure of reading it, for
     /// the result reader of the invocation.
     pub(crate) fn has_replayed_invocation_terminal(&self) -> bool {
-        self.state.replayed_invocation_terminal.is_some()
+        self.state.invocation_state().replayed_terminal.is_some()
     }
 
     /// Takes the terminal that replay stashed for the result reader of the invocation.
     pub(crate) fn take_replayed_invocation_terminal(
         &mut self,
     ) -> Option<Result<(OplogIndex, OplogEntry), WorkerExecutorError>> {
-        self.state.replayed_invocation_terminal.take()
+        self.state.invocation_state_mut().replayed_terminal.take()
     }
 
     /// Marks that the loop's invocation recorded its result at the export's return. A later
     /// failure of the invocation's background work is then an ordinary trap of the agent: it
     /// neither replaces nor publishes the recorded result.
     pub(crate) fn mark_result_recorded_at_return(&mut self) {
-        self.state.result_recorded_at_return = true;
+        self.state
+            .loop_invocation_state_mut()
+            .result_recorded_at_return = true;
     }
 
     /// Whether the loop's invocation recorded its result at the export's return.
     pub(crate) fn result_recorded_at_return(&self) -> bool {
-        self.state.result_recorded_at_return
+        self.state.loop_invocation_state().result_recorded_at_return
     }
 
     /// Ends an invocation whose result was recorded at the export's return, after its
@@ -176,13 +178,15 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         &mut self,
         consumed_fuel: u64,
     ) -> Result<(), WorkerExecutorError> {
-        self.state.replayed_invocation_terminal = None;
         let invocation_id = self.state.get_current_idempotency_key().ok_or_else(|| {
             WorkerExecutorError::runtime("agent invocation settled without a current invocation")
         })?;
+        let loop_invocation = self.state.loop_invocation_state_mut();
+        loop_invocation.replayed_terminal = None;
+        let open_replay_anchor = loop_invocation.open_replay_anchor.take();
         let invocation = self.invocation_key();
         let mut live_from_start = true;
-        if let Some(anchor) = self.state.open_invocation_anchor.take() {
+        if let Some(anchor) = open_replay_anchor {
             live_from_start = false;
             match self
                 .state
@@ -886,7 +890,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 if let Some(idempotency_key) = self
                     .state
                     .get_current_idempotency_key()
-                    .filter(|_| !self.state.result_recorded_at_return)
+                    .filter(|_| !self.result_recorded_at_return())
                 {
                     self.public_state
                         .worker()
@@ -1126,7 +1130,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
         };
         let decision = terminal_decision;
 
-        let after_result = self.state.result_recorded_at_return;
+        let after_result = self.result_recorded_at_return();
         let retry_policy_state =
             drain_give_up_retry_state(after_result, &decision, retry_policy_state);
         let FailureAttribution {
@@ -1355,7 +1359,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
             .ok_or_else(|| WorkerExecutorError::runtime("method failure has no idempotency key"))?;
         // As for a success, a terminal that replay consumed at the export's return is the
         // recorded failure even when background work switched the Store to live since.
-        let replayed_terminal = self.state.replayed_invocation_terminal.take();
+        let replayed_terminal = self.take_replayed_invocation_terminal();
         let is_live = self.state.is_live();
         if !is_live || replayed_terminal.is_some() {
             if !is_live {
@@ -1488,7 +1492,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
         // A terminal that replay consumed at the export's return is this invocation's recorded
         // result even when the Store switched to live since: background work of the invocation
         // can continue live at the replay tail before the result is recorded.
-        let replayed_terminal = self.state.replayed_invocation_terminal.take();
+        let replayed_terminal = self.take_replayed_invocation_terminal();
         if !is_live || replayed_terminal.is_some() {
             // Mirror the live-path drain: events enqueued from synchronous drops during replay
             // (e.g. cleanup for a p3 HTTP response dropped unconsumed) must settle

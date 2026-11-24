@@ -1289,19 +1289,6 @@ struct PrivateDurableWorkerState {
     /// guest-call wrapper reports the dedicated tail-work timeout after the event loop unwinds.
     tail_work_deadline_exceeded: Arc<AtomicBool>,
 
-    /// The open replay anchor of the invocation the loop replays, when that invocation records
-    /// its result at the export's return and drains its background work after it. The end of the
-    /// drain closes the anchor.
-    open_invocation_anchor: Option<OplogIndex>,
-
-    /// The terminal of the invocation the loop replays, which replay consumed when the export
-    /// returned. The result reader of the invocation takes it.
-    replayed_invocation_terminal: Option<Result<(OplogIndex, OplogEntry), WorkerExecutorError>>,
-
-    /// Whether the loop's invocation recorded its result at the export's return, so that a
-    /// failure of its background work is no longer the outcome of the invocation.
-    result_recorded_at_return: bool,
-
     dropped_call_events: (
         tokio::sync::mpsc::UnboundedSender<concurrent::DropEvent>,
         tokio::sync::mpsc::UnboundedReceiver<concurrent::DropEvent>,
@@ -1739,10 +1726,10 @@ impl PrivateDurableWorkerState {
         &mut self,
         invocation_key: golem_common::model::InvocationId,
     ) {
-        self.result_recorded_at_return = false;
         let key = attribution::InvocationKey::Invocation(invocation_key);
         self.attribution.retain_export_returned(key);
         self.invocations.begin(key);
+        self.invocations.loop_entry_mut().result_recorded_at_return = false;
         self.tail_work.end_invocation();
     }
 
@@ -1760,6 +1747,7 @@ impl PrivateDurableWorkerState {
     /// ([`tail_work::TailActivity::park_until_driven`]).
     pub(crate) fn close_loop_invocation(&mut self) {
         self.tail_work.end_invocation();
+        self.invocations.close(self.invocations.loop_key());
     }
 
     /// The `AgentInvocationStarted` index of the invocation that drives the running host code
@@ -1783,11 +1771,11 @@ impl PrivateDurableWorkerState {
     /// Ends the loop's invocation without beginning another, as an entity Store does when its
     /// entity invocation scope is removed.
     pub fn clear_current_idempotency_key(&mut self) {
-        self.result_recorded_at_return = false;
         self.attribution
             .retain_export_returned(attribution::InvocationKey::AgentLevel);
         self.invocations
             .begin(attribution::InvocationKey::AgentLevel);
+        self.invocations.loop_entry_mut().result_recorded_at_return = false;
         self.tail_work.end_invocation();
     }
 
@@ -1832,6 +1820,12 @@ impl PrivateDurableWorkerState {
         for entry in self.invocations.entries_mut() {
             entry.authority.invalidate();
         }
+    }
+
+    /// The execution state of the invocation the invocation loop runs, or of the one it ran
+    /// last once that closed.
+    pub fn loop_invocation_state(&self) -> &execution_state::InvocationExecutionState {
+        self.invocations.get(None)
     }
 
     /// The execution state of the invocation the invocation loop runs.

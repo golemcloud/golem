@@ -16,15 +16,17 @@
 //!
 //! Host code reads the entry of the invocation it is attributed to (see [`super::attribution`]).
 //! Code that no invocation is attributed to, which is the invocation loop's own code, agent-level
-//! work, and work of an invocation whose entry is gone, such as a task parked past its
-//! invocation, read the entry of the invocation the loop runs or last ran.
+//! work, and work of a closed invocation, such as a task parked past its invocation, read the
+//! entry of the invocation the loop runs or last ran.
 //!
-//! The invocation loop runs one invocation at a time, so at most one invocation entry lives
-//! next to the [`InvocationKey::AgentLevel`] entry: beginning an invocation replaces the entry
-//! of the previous one.
+//! An invocation's entry is open from its begin to its close, at its `AgentInvocationSettled`
+//! or at a terminal that settles it. Closing folds the entry into the
+//! [`InvocationKey::AgentLevel`] entry, which then holds the state of the invocation that closed
+//! last. The serial invocation loop closes its previous invocation when it begins the next, so at
+//! most one invocation entry is open next to the agent-level entry.
 
 use super::attribution::InvocationKey;
-use super::durability::RetryPolicyScope;
+use super::durability::{ImportOrdinals, RetryPolicyScope};
 use super::tail_work::TailWorkTracker;
 use super::{InvocationStrictness, authority_snapshot_is_current_at};
 use crate::model::InvocationContext;
@@ -34,7 +36,8 @@ use golem_common::model::OwnedInvocationId;
 use golem_common::model::caller::Caller;
 use golem_common::model::card::{CardId, EffectiveSurface, ScopeCard, StoredCard};
 use golem_common::model::invocation_context::SpanId;
-use golem_common::model::oplog::OplogIndex;
+use golem_common::model::oplog::{OplogEntry, OplogIndex};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -466,6 +469,17 @@ pub struct InvocationExecutionState {
     pub trap_retry_scopes: Vec<RetryPolicyScope>,
     /// The authority of the invocation.
     pub authority: InvocationAuthority,
+    /// Whether the invocation recorded its result at the export's return, so that a failure of
+    /// its background work is no longer the outcome of the invocation.
+    pub result_recorded_at_return: bool,
+    /// The open replay anchor of the invocation, when it replays, records its result at the
+    /// export's return and drains its background work after it. The end of the drain closes it.
+    pub open_replay_anchor: Option<OplogIndex>,
+    /// The terminal that replay consumed when the invocation's export returned, or the failure
+    /// of reading it. The result reader of the invocation takes it.
+    pub replayed_terminal: Option<Result<(OplogIndex, OplogEntry), WorkerExecutorError>>,
+    /// The ordinals of the invocation's guest import calls.
+    pub import_ordinals: ImportOrdinals,
 }
 
 impl Default for InvocationExecutionState {
@@ -489,6 +503,10 @@ impl Default for InvocationExecutionState {
             tail_work: TailWorkTracker::default(),
             trap_retry_scopes: Vec::new(),
             authority: InvocationAuthority::default(),
+            result_recorded_at_return: false,
+            open_replay_anchor: None,
+            replayed_terminal: None,
+            import_ordinals: ImportOrdinals::default(),
         }
     }
 }
@@ -513,71 +531,109 @@ impl Invocations {
         self.loop_key
     }
 
-    /// Begins the entry of the invocation the loop runs next, replacing the previous
-    /// invocation's entry. The new entry starts from the state of the invocation that ran
-    /// before, until the loop sets the new invocation's own start index, context and caller.
+    /// Begins the entry of the invocation the loop runs next. The loop's previous invocation is
+    /// closed first if it is still open. The new entry starts from the agent-level entry, which
+    /// holds the state of the invocation that closed last, until the loop sets the new
+    /// invocation's own start index, context and caller. Beginning the loop's invocation again
+    /// after it closed reopens its entry unchanged.
     pub fn begin(&mut self, key: InvocationKey) {
-        if key == self.loop_key {
+        if key == self.loop_key && self.entries.contains_key(&key) {
             return;
         }
-        let mut carried = if self.loop_key == InvocationKey::AgentLevel {
-            // The authority moves to the new entry: a scope card, its handles and its card
-            // interest belong to one invocation, and nothing reads the agent-level authority
-            // while the loop runs an invocation.
-            let agent_level = self
-                .entries
-                .get_mut(&InvocationKey::AgentLevel)
-                .expect("the agent-level entry always exists");
-            let authority = std::mem::take(&mut agent_level.authority);
-            InvocationExecutionState {
-                authority,
-                ..agent_level.clone()
-            }
-        } else {
-            self.entries
-                .remove(&self.loop_key)
-                .expect("the loop's invocation always has an entry")
-        };
-        carried.tail_work = TailWorkTracker::default();
-        carried.trap_retry_scopes.clear();
-        carried.authority.rebind_scope();
-        self.entries.insert(key, carried);
-        self.entries
-            .retain(|existing, _| *existing == InvocationKey::AgentLevel || *existing == key);
+        let reopening = key == self.loop_key;
+        self.close(self.loop_key);
         self.loop_key = key;
+        if key == InvocationKey::AgentLevel {
+            return;
+        }
+        // The authority and the replay anchor move to the new entry: replay installs the scope
+        // card and opens the anchor of an invocation before it begins it, and nothing reads them
+        // in the agent-level entry while the invocation's entry is open.
+        let agent_level = self
+            .entries
+            .get_mut(&InvocationKey::AgentLevel)
+            .expect("the agent-level entry always exists");
+        let authority = std::mem::take(&mut agent_level.authority);
+        let open_replay_anchor = agent_level.open_replay_anchor.take();
+        let mut entry = InvocationExecutionState {
+            authority,
+            open_replay_anchor,
+            import_ordinals: agent_level.import_ordinals.detached(),
+            ..agent_level.clone()
+        };
+        if !reopening {
+            entry.tail_work = TailWorkTracker::default();
+            entry.trap_retry_scopes.clear();
+            entry.authority.rebind_scope();
+            entry.replayed_terminal = None;
+        }
+        self.entries.insert(key, entry);
     }
 
-    /// The invocation whose entry `attributed` reads: `attributed` while its entry lives,
-    /// otherwise the loop's invocation. Agent-level work reads the entry of the invocation the
-    /// loop runs, as unattributed work does, so the agent-level entry is read only while the loop
-    /// runs no invocation.
+    /// Closes the entry of `key`, at the invocation's `AgentInvocationSettled` or at a terminal
+    /// that settles it. Its state becomes the agent-level entry: work that runs before the next
+    /// invocation begins, and work still attributed to the closed invocation, reads it there.
+    pub fn close(&mut self, key: InvocationKey) {
+        if key == InvocationKey::AgentLevel {
+            return;
+        }
+        if let Some(entry) = self.entries.remove(&key) {
+            self.entries.insert(InvocationKey::AgentLevel, entry);
+        }
+    }
+
+    /// Whether the entry of `key` is open.
+    pub fn is_open(&self, key: InvocationKey) -> bool {
+        key != InvocationKey::AgentLevel && self.entries.contains_key(&key)
+    }
+
+    /// The invocation `attributed` counts as: `attributed` while its entry is open, otherwise
+    /// the invocation the loop runs or last ran. Agent-level work counts as the loop's
+    /// invocation, as unattributed work does.
     pub fn key(&self, attributed: Option<InvocationKey>) -> InvocationKey {
         attributed
-            .filter(|key| *key != InvocationKey::AgentLevel && self.entries.contains_key(key))
+            .filter(|key| self.is_open(*key))
             .unwrap_or(self.loop_key)
+    }
+
+    /// The key of the entry that `attributed` reads: the entry of [`Self::key`] while it is
+    /// open, otherwise the agent-level entry, which holds the state of the invocation that
+    /// closed last.
+    fn entry_key(&self, attributed: Option<InvocationKey>) -> InvocationKey {
+        let key = self.key(attributed);
+        if self.entries.contains_key(&key) {
+            key
+        } else {
+            InvocationKey::AgentLevel
+        }
     }
 
     pub fn get(&self, attributed: Option<InvocationKey>) -> &InvocationExecutionState {
         self.entries
-            .get(&self.key(attributed))
-            .expect("the loop's invocation always has an entry")
+            .get(&self.entry_key(attributed))
+            .expect("the agent-level entry always exists")
     }
 
     pub fn get_mut(&mut self, attributed: Option<InvocationKey>) -> &mut InvocationExecutionState {
-        let key = self.key(attributed);
+        let key = self.entry_key(attributed);
         self.entries
             .get_mut(&key)
-            .expect("the loop's invocation always has an entry")
+            .expect("the agent-level entry always exists")
     }
 
-    /// The entry of exactly the `attributed` invocation while it lives, for state that only the
-    /// invocation's own work may write. Work of a replaced invocation gets none, so it never
-    /// writes the entry of the invocation the loop runs.
+    /// The entry of exactly the `attributed` invocation, for state that only the invocation's
+    /// own work may write: its open entry, or the agent-level entry while it holds the state of
+    /// the loop's closed invocation. Work of a replaced invocation gets none, so it never writes
+    /// the entry of the invocation the loop runs.
     pub fn own_mut(
         &mut self,
         attributed: Option<InvocationKey>,
     ) -> Option<&mut InvocationExecutionState> {
-        self.entries.get_mut(&attributed?)
+        let attributed = attributed?;
+        if attributed == self.loop_key && !self.entries.contains_key(&attributed) {
+            return self.entries.get_mut(&InvocationKey::AgentLevel);
+        }
+        self.entries.get_mut(&attributed)
     }
 
     /// Every entry, for changes to state that every invocation derives from the agent's wallet.
@@ -654,6 +710,41 @@ mod tests {
         );
     }
 
+    #[test]
+    fn work_of_the_closed_loop_invocation_reads_its_folded_state_until_the_next_begins() {
+        let mut invocations = Invocations::default();
+        let first = invocation();
+        let second = invocation();
+
+        invocations.begin(first);
+        invocations.loop_entry_mut().retry_point = OplogIndex::from_u64(3);
+        invocations.close(first);
+        assert!(!invocations.is_open(first));
+        assert_eq!(invocations.key(Some(first)), first);
+        assert_eq!(
+            invocations.get(Some(first)).retry_point,
+            OplogIndex::from_u64(3)
+        );
+
+        // The closed invocation's own state is the agent-level entry, and reopening keeps it.
+        invocations.own_mut(Some(first)).unwrap().retry_point = OplogIndex::from_u64(4);
+        assert_eq!(
+            invocations.entries[&InvocationKey::AgentLevel].retry_point,
+            OplogIndex::from_u64(4)
+        );
+        invocations.begin(first);
+        assert!(invocations.is_open(first));
+        assert_eq!(
+            invocations.entries[&first].retry_point,
+            OplogIndex::from_u64(4)
+        );
+
+        invocations.begin(second);
+        assert!(!invocations.is_open(first));
+        assert_eq!(invocations.key(Some(first)), second);
+        assert!(invocations.own_mut(Some(first)).is_none());
+    }
+
     fn scope_card(root_card_ids: Vec<CardId>) -> ScopeCard {
         ScopeCard {
             scope_card_id: CardId(uuid::Uuid::from_u128(100)),
@@ -676,7 +767,17 @@ mod tests {
             .loop_entry_mut()
             .authority
             .hold_scope_handle(7, Vec::new());
+        // Replay opens the anchor of an invocation before it begins it.
+        invocations.loop_entry_mut().open_replay_anchor = Some(OplogIndex::from_u64(3));
         invocations.begin(first);
+        assert_eq!(
+            invocations.entries[&first].open_replay_anchor,
+            Some(OplogIndex::from_u64(3))
+        );
+        assert_eq!(
+            invocations.entries[&InvocationKey::AgentLevel].open_replay_anchor,
+            None
+        );
         assert!(
             invocations.entries[&InvocationKey::AgentLevel]
                 .authority

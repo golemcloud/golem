@@ -59,19 +59,27 @@ fn activities(count: usize) -> Vec<RuntimeActivityId> {
 fn plain_import(
     numbering: &GuestImportNumbering,
     activity: RuntimeActivityId,
-    how: ImportNumbering,
+    how: &ImportNumbering,
 ) {
-    numbering.number_next_import(how);
+    numbering.number_next_import(how.clone());
     numbering.import_started(activity);
     numbering.host_call_returned();
 }
 
 /// A guest import that reserves its invocation id at entry.
-fn import(numbering: &GuestImportNumbering, activity: RuntimeActivityId, how: ImportNumbering) {
-    numbering.number_next_import(how);
+fn import(numbering: &GuestImportNumbering, activity: RuntimeActivityId, how: &ImportNumbering) {
+    numbering.number_next_import(how.clone());
     numbering.import_started(activity);
     numbering.reserve_import_identity(Some(activity)).unwrap();
     numbering.host_call_returned();
+}
+
+fn under(ordinals: &ImportOrdinals, root: OplogIndex, anchor: OplogIndex) -> ImportNumbering {
+    ImportNumbering::Under {
+        root,
+        anchor,
+        ordinals: ordinals.clone(),
+    }
 }
 
 fn id(anchor: OplogIndex, ordinal: u64) -> GuestImportIdentity {
@@ -82,25 +90,21 @@ fn id(anchor: OplogIndex, ordinal: u64) -> GuestImportIdentity {
 fn custom_body_imports_do_not_shift_root_siblings() {
     let ids = activities(4);
     let custom_start = OplogIndex::from_u64(6);
-    let root = ImportNumbering::Under {
-        root: ROOT,
-        anchor: ROOT,
-    };
-    let in_custom_body = ImportNumbering::Under {
-        root: ROOT,
-        anchor: custom_start,
-    };
 
     let live = GuestImportNumbering::default();
-    import(&live, ids[0], root);
-    import(&live, ids[1], in_custom_body);
-    import(&live, ids[2], in_custom_body);
-    import(&live, ids[3], root);
+    let live_ordinals = ImportOrdinals::default();
+    let root = under(&live_ordinals, ROOT, ROOT);
+    let in_custom_body = under(&live_ordinals, ROOT, custom_start);
+    import(&live, ids[0], &root);
+    import(&live, ids[1], &in_custom_body);
+    import(&live, ids[2], &in_custom_body);
+    import(&live, ids[3], &root);
 
     // A completed custom invocation is replayed without running its body.
     let replay = GuestImportNumbering::default();
-    import(&replay, ids[0], root);
-    import(&replay, ids[3], root);
+    let root = under(&ImportOrdinals::default(), ROOT, ROOT);
+    import(&replay, ids[0], &root);
+    import(&replay, ids[3], &root);
 
     for numbering in [&live, &replay] {
         assert_eq!(
@@ -122,22 +126,13 @@ fn custom_body_imports_do_not_shift_root_siblings() {
 fn a_new_root_restarts_the_numbering() {
     let ids = activities(2);
     let numbering = GuestImportNumbering::default();
-    import(
-        &numbering,
-        ids[0],
-        ImportNumbering::Under {
-            root: ROOT,
-            anchor: ROOT,
-        },
-    );
+    let ordinals = ImportOrdinals::default();
+    import(&numbering, ids[0], &under(&ordinals, ROOT, ROOT));
     let next_invocation = OplogIndex::from_u64(9);
     import(
         &numbering,
         ids[1],
-        ImportNumbering::Under {
-            root: next_invocation,
-            anchor: next_invocation,
-        },
+        &under(&ordinals, next_invocation, next_invocation),
     );
     assert_eq!(
         numbering.reserve_import_identity(Some(ids[1])).unwrap(),
@@ -146,31 +141,49 @@ fn a_new_root_restarts_the_numbering() {
 }
 
 #[test]
+fn interleaved_invocations_keep_their_own_numbering() {
+    let ids = activities(3);
+    let other = OplogIndex::from_u64(9);
+    let numbering = GuestImportNumbering::default();
+    let first = under(&ImportOrdinals::default(), ROOT, ROOT);
+    let second = under(&ImportOrdinals::default(), other, other);
+    import(&numbering, ids[0], &first);
+    import(&numbering, ids[1], &second);
+    import(&numbering, ids[2], &first);
+    assert_eq!(
+        numbering.reserve_import_identity(Some(ids[1])).unwrap(),
+        id(other, 0)
+    );
+    assert_eq!(
+        numbering.reserve_import_identity(Some(ids[2])).unwrap(),
+        id(ROOT, 1)
+    );
+}
+
+#[test]
 fn store_holding_calls_take_the_identity_of_the_running_import() {
     let ids = activities(2);
     let numbering = GuestImportNumbering::default();
-    import(
-        &numbering,
-        ids[0],
-        ImportNumbering::Under {
-            root: ROOT,
-            anchor: ROOT,
-        },
-    );
+    let ordinals = ImportOrdinals::default();
+    import(&numbering, ids[0], &under(&ordinals, ROOT, ROOT));
 
     numbering.number_next_import(ImportNumbering::Unidentified(
         UnidentifiedReason::Snapshotting,
     ));
     numbering.import_started(ids[1]);
     assert_eq!(
-        numbering.store_holding_call_identity(ROOT).unwrap(),
+        numbering
+            .store_holding_call_identity(ROOT, &ordinals)
+            .unwrap(),
         GuestImportIdentity::Unidentified(UnidentifiedReason::Snapshotting)
     );
     numbering.host_call_returned();
 
     // Host code between guest calls takes the next ordinal.
     assert_eq!(
-        numbering.store_holding_call_identity(ROOT).unwrap(),
+        numbering
+            .store_holding_call_identity(ROOT, &ordinals)
+            .unwrap(),
         id(ROOT, 1)
     );
 }
@@ -178,20 +191,18 @@ fn store_holding_calls_take_the_identity_of_the_running_import() {
 #[test]
 fn imports_without_a_durable_call_take_no_ordinal() {
     let ids = activities(5);
-    let root = ImportNumbering::Under {
-        root: ROOT,
-        anchor: ROOT,
-    };
     // The live run polls twice between the durable imports; the replay polls once.
     let live = GuestImportNumbering::default();
-    import(&live, ids[0], root);
-    plain_import(&live, ids[1], root);
-    plain_import(&live, ids[2], root);
-    import(&live, ids[3], root);
+    let root = under(&ImportOrdinals::default(), ROOT, ROOT);
+    import(&live, ids[0], &root);
+    plain_import(&live, ids[1], &root);
+    plain_import(&live, ids[2], &root);
+    import(&live, ids[3], &root);
     let replay = GuestImportNumbering::default();
-    import(&replay, ids[0], root);
-    plain_import(&replay, ids[1], root);
-    import(&replay, ids[3], root);
+    let root = under(&ImportOrdinals::default(), ROOT, ROOT);
+    import(&replay, ids[0], &root);
+    plain_import(&replay, ids[1], &root);
+    import(&replay, ids[3], &root);
     for numbering in [&live, &replay] {
         assert_eq!(
             numbering.reserve_import_identity(Some(ids[3])).unwrap(),
@@ -203,13 +214,10 @@ fn imports_without_a_durable_call_take_no_ordinal() {
 #[test]
 fn an_import_cannot_reserve_after_a_later_import_started() {
     let ids = activities(2);
-    let root = ImportNumbering::Under {
-        root: ROOT,
-        anchor: ROOT,
-    };
+    let root = under(&ImportOrdinals::default(), ROOT, ROOT);
     let numbering = GuestImportNumbering::default();
-    plain_import(&numbering, ids[0], root);
-    import(&numbering, ids[1], root);
+    plain_import(&numbering, ids[0], &root);
+    import(&numbering, ids[1], &root);
     assert!(numbering.reserve_import_identity(Some(ids[0])).is_err());
     assert_eq!(
         numbering.reserve_import_identity(Some(ids[1])).unwrap(),

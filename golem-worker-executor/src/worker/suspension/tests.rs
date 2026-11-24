@@ -7,7 +7,7 @@
 //     http://license.golem.cloud/LICENSE
 
 use super::*;
-use crate::durable_host::durability::{GuestImportIdentity, ImportNumbering};
+use crate::durable_host::durability::{GuestImportIdentity, ImportNumbering, ImportOrdinals};
 use golem_common::model::entity::{AgentEntity, OwnedAgentEntityId};
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::{DurableInvocationId, OplogIndex};
@@ -287,8 +287,13 @@ fn guest_imports_reserve_in_the_order_they_start() {
         Default::default(),
     );
     let root = OplogIndex::from_u64(5);
+    let ordinals = ImportOrdinals::default();
     let import = |activity| {
-        guest_imports.number_next_import(ImportNumbering::Under { root, anchor: root });
+        guest_imports.number_next_import(ImportNumbering::Under {
+            root,
+            anchor: root,
+            ordinals: ordinals.clone(),
+        });
         store.observe(RuntimeObservation::ActivityStarted {
             activity,
             kind: RuntimeActivityKind::Import,

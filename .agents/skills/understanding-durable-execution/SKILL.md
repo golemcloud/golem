@@ -2648,15 +2648,26 @@ Per-invocation state lives in `InvocationExecutionState` entries of `Invocations
 (`durable_host/execution_state.rs`): start index, invocation ID, caller, invocation context and
 current span, read-only strictness, retry point, per-invocation call counters, a tail-work count,
 the guest-trap retry scopes, and the invocation's `InvocationAuthority`. The `AgentLevel` entry
-always exists. The loop runs one invocation at a time. `set_current_idempotency_key` calls
-`Invocations::begin`, which carries the previous entry to the new key (it copies the `AgentLevel`
-entry, but moves its authority), clears its tail-work count and trap retry scopes, and resets a
-reached final outcome; other fields persist until the loop overwrites them. Removing an entity
-scope begins `AgentLevel` again (`clear_current_idempotency_key`), which moves the authority back.
+always exists. An entry is open from `Invocations::begin` to `Invocations::close`, which runs at
+the invocation's `AgentInvocationSettled` or at a terminal that settles it
+(`close_loop_invocation`); closing folds the entry into the `AgentLevel` entry, which then holds
+the state of the invocation that closed last. The loop runs one invocation at a time.
+`set_current_idempotency_key` calls `Invocations::begin`, which closes the loop's previous entry if
+it is still open and starts the new key from the `AgentLevel` entry (it copies the entry, but moves
+its authority), clears its tail-work count and trap retry scopes, and resets a reached final
+outcome; other fields persist until the loop overwrites them. Beginning the loop's key again after
+it closed reopens its folded state unchanged. Removing an entity scope begins `AgentLevel` again
+(`clear_current_idempotency_key`), which moves the authority back.
 `get_current_idempotency_key` returns the key of the entry the running code reads.
 `Invocations::key` falls back to the loop's key for unattributed work, agent-level work and work of
-a replaced invocation, which keeps the serial loop's behaviour. `own_mut` gives no entry to
+a closed invocation, which keeps the serial loop's behaviour. `own_mut` gives no entry to
 unattributed work or to a replaced invocation, for state only the invocation's own work may write.
+The entry also holds the invocation's open replay anchor, the terminal replay consumed at its
+export's return, whether it recorded its result at the return, and the ordinals of its guest
+import calls (`ImportOrdinals`, which the call hook hands to `GuestImportNumbering` with each
+import's numbering). Like the authority, the anchor moves to the new entry at `begin`, because
+replay opens it before it begins the invocation; `begin` clears the replayed terminal of a new
+entry and gives it its own copy of the ordinals.
 Loop-owned writers write the loop's entry explicitly. Custom-durability maps stay Store-level,
 keyed by start index and scope ID, and each record names its owner key.
 

@@ -346,6 +346,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             Some(root) => durability::ImportNumbering::Under {
                 root,
                 anchor: custom_invocation_scope.map_or(root, |scope| scope.owner_start_index),
+                ordinals: self.state.invocation_state().import_ordinals.clone(),
             },
             None => durability::ImportNumbering::Unidentified(
                 durability::UnidentifiedReason::OutsideInvocation,
@@ -376,7 +377,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         };
         Ok(self
             .guest_imports
-            .store_holding_call_identity(root)?
+            .store_holding_call_identity(root, &self.state.invocation_state().import_ordinals)?
             .invocation_id())
     }
 
