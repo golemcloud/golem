@@ -99,6 +99,10 @@ inherit_test_dep!(
     #[tagged_as("constructor_parameter_echo")]
     PrecompiledComponent
 );
+inherit_test_dep!(
+    #[tagged_as("agent_sdk_rust")]
+    PrecompiledComponent
+);
 inherit_test_dep!(Tracing);
 
 mod automatic;
