@@ -53,7 +53,7 @@ pub fn parse_agent_definition_attributes(
         golem_rust::golem_agentic::golem::agent::common::Snapshotting::Disabled
     };
     let mut snapshotting_enabled = false;
-    let serial = true;
+    let mut serial = true;
     let mut http = ParsedHttpMount {
         mount: None,
         cors: vec![],
@@ -181,12 +181,7 @@ pub fn parse_agent_definition_attributes(
                     ..
                 }) = &*assign.right
                 {
-                    if !lit.value {
-                        return Err(Error::new_spanned(
-                            lit,
-                            "non-serial agents are not supported yet; remove `serial = false`",
-                        ));
-                    }
+                    serial = lit.value;
                     continue;
                 }
                 return Err(Error::new_spanned(
@@ -920,7 +915,7 @@ mod tests {
     }
 
     #[test]
-    fn every_agent_is_serial_by_default_and_with_the_explicit_flag() {
+    fn agents_are_serial_unless_they_opt_out() {
         for attrs in [
             quote! {},
             quote! { durable },
@@ -935,7 +930,16 @@ mod tests {
         }
         for attrs in [
             quote! { serial = false },
+            quote! { ephemeral, serial = false },
+        ] {
+            let parsed =
+                parse_agent_definition_attributes(attrs.clone(), AgentDefinitionKind::Regular)
+                    .unwrap_or_else(|error| panic!("{attrs}: {error}"));
+            assert!(!parsed.serial, "{attrs}");
+        }
+        for attrs in [
             quote! { serial = "true" },
+            quote! { serial = false, serial = true },
             quote! { serial, serial = true },
         ] {
             assert!(

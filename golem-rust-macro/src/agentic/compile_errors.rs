@@ -15,6 +15,17 @@
 use proc_macro2::Span;
 use syn::ItemTrait;
 
+pub fn mut_self_in_non_serial_agent_error(method: &syn::Signature) -> proc_macro2::TokenStream {
+    syn::Error::new_spanned(
+        method.receiver(),
+        format!(
+            "method `{}` takes `&mut self`, but the agent sets `serial = false`, so its invocations can overlap and share the agent value. Take `&self` and keep the state the method changes in a `Cell`, a `RefCell` or an async mutex, or remove `serial = false` to run one invocation at a time.",
+            method.ident
+        ),
+    )
+    .to_compile_error()
+}
+
 pub fn no_constructor_method_error(item_trait: &ItemTrait) -> proc_macro2::TokenStream {
     compile_error(
         item_trait,
