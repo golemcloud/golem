@@ -22,10 +22,10 @@
 use super::{OplogRetention, read_oplog_retention, remove_oplog_retention};
 use crate::model::ExecutionStatus;
 use crate::services::oplog::{
-    CommitLevel, DurableStreamBatchBuilder, IndexedReservedStartBuilder, Oplog,
+    CommitLevel, CreateStagedError, DurableStreamBatchBuilder, IndexedReservedStartBuilder, Oplog,
     OplogAddPairReceipt, OplogAddReceipt, OplogCloseCompletion, OplogError, OplogLifecycleGuard,
     OplogService, OrderedOplogStart, RawDurableStreamSessionStatus, RawOplogPayloadDownloadError,
-    ReservedRawStartBuilder, ScanPage, StagePublication, StreamSessionIndexService,
+    ReservedRawStartBuilder, ScanPage, SealService, StagePublication, StreamSessionIndexService,
     UnreadableOplog, WorkerTasks,
 };
 use crate::storage::keyvalue::KeyValueStorage;
@@ -370,13 +370,21 @@ impl OplogService for RetentionOplogService {
         self.inner.stream_session_index()
     }
 
+    fn set_seal_service(&self, service: Arc<SealService>) {
+        self.inner.set_seal_service(service);
+    }
+
+    fn seal_service(&self) -> Option<Arc<SealService>> {
+        self.inner.seal_service()
+    }
+
     async fn create_staged(
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         stage_id: uuid::Uuid,
         initial_worker_metadata: AgentMetadata,
-    ) -> Result<Arc<dyn Oplog>, String> {
+    ) -> Result<Arc<dyn Oplog>, CreateStagedError> {
         self.inner
             .create_staged(
                 owned_agent_id,
@@ -415,9 +423,10 @@ impl OplogService for RetentionOplogService {
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         stage_id: uuid::Uuid,
+        stage_token: Option<i64>,
     ) -> Result<(), String> {
         self.inner
-            .discard_staged(owned_agent_id, agent_mode, stage_id)
+            .discard_staged(owned_agent_id, agent_mode, stage_id, stage_token)
             .await
     }
 

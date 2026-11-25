@@ -18,11 +18,12 @@
 use super::{OplogRetention, RetentionOplog, RetentionOplogService};
 use crate::model::ExecutionStatus;
 use crate::services::oplog::{
-    CommitLevel, DurableStreamBatchBuilder, IndexedReservedStartBuilder, OpenOplogs, Oplog,
-    OplogAddPairReceipt, OplogAddReceipt, OplogCloseCompletion, OplogError, OplogFence,
-    OplogLifecycleGuard, OplogReadError, OplogService, OrderedOplogStart, PendingUpload,
-    PrimaryOplogService, RawDurableStreamSessionStatus, RawOplogPayloadDownloadError,
-    ReservedRawStartBuilder, ScanPage, StagePublication, UnreadableOplog, WorkerTasks,
+    CommitLevel, CreateStagedError, DurableStreamBatchBuilder, IndexedReservedStartBuilder,
+    OpenOplogs, Oplog, OplogAddPairReceipt, OplogAddReceipt, OplogCloseCompletion, OplogError,
+    OplogFence, OplogLifecycleGuard, OplogReadError, OplogService, OrderedOplogStart,
+    PendingUpload, PrimaryOplogService, RawDurableStreamSessionStatus,
+    RawOplogPayloadDownloadError, ReservedRawStartBuilder, ScanPage, StagePublication,
+    UnreadableOplog, WorkerTasks,
 };
 use crate::services::stream_session_index::StreamSessionIndexService;
 use crate::storage::indexed::IndexedStorage;
@@ -646,7 +647,7 @@ impl OplogService for RecordingOplogService {
         agent_mode: AgentMode,
         stage_id: uuid::Uuid,
         initial_worker_metadata: AgentMetadata,
-    ) -> Result<Arc<dyn Oplog>, String> {
+    ) -> Result<Arc<dyn Oplog>, CreateStagedError> {
         self.record(format!(
             "create_staged({owned_agent_id}, {agent_mode:?}, {stage_id}, {})",
             initial_worker_metadata.agent_id
@@ -685,6 +686,7 @@ impl OplogService for RecordingOplogService {
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         stage_id: uuid::Uuid,
+        _stage_token: Option<i64>,
     ) -> Result<(), String> {
         self.record(format!(
             "discard_staged({owned_agent_id}, {agent_mode:?}, {stage_id})"

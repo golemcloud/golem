@@ -111,7 +111,7 @@ impl PrimaryOplogState {
             }
         }
 
-        if entries.is_empty() {
+        if entries.is_empty() && self.stage_token.is_none() {
             return Ok(BTreeMap::new());
         }
 
@@ -142,6 +142,7 @@ impl PrimaryOplogState {
             &self.key,
             SerializedOplogAppend::Batch(serialized_pairs),
             self.shard_epoch,
+            self.stage_token,
         )
         .await
         .map_err(|err| Self::as_oplog_error(&self.owned_agent_id, err));
@@ -163,6 +164,8 @@ impl PrimaryOplogState {
                         "Oplog append fenced: the shard has a new owner, refusing further writes"
                     );
                 }
+                self.retain_refused(pairs.into_iter().map(|(_, entry)| entry));
+            } else if matches!(error, OplogError::StageInvalidated { .. }) {
                 self.retain_refused(pairs.into_iter().map(|(_, entry)| entry));
             }
             return Err(error);
@@ -232,7 +235,10 @@ impl PrimaryOplogState {
 
     /// Names the agent on a refused write, so the worker that hit it can be given up by id.
     fn as_oplog_error(owned_agent_id: &OwnedAgentId, err: IndexedStorageError) -> OplogError {
-        OplogError::Fenced(OplogFence::refused(owned_agent_id.agent_id(), err))
+        match err {
+            IndexedStorageError::StageInvalidated { key } => OplogError::StageInvalidated { key },
+            error => OplogError::Fenced(OplogFence::refused(owned_agent_id.agent_id(), error)),
+        }
     }
 
     /// Pushes an entry into the in-memory buffer and advances the oplog index,
@@ -296,9 +302,8 @@ impl PrimaryOplogState {
         mut newly_committed: BTreeMap<OplogIndex, OplogEntry>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, OplogError> {
         let committed_through = self.last_committed_idx;
-        let unreadable = |error| {
-            OplogError::Unreadable(UnreadableOplog::new(&self.owned_agent_id.agent_id, error))
-        };
+        let agent_id = self.owned_agent_id.agent_id;
+        let unreadable = |error| OplogError::Unreadable(UnreadableOplog::new(&agent_id, error));
         let mut retained: BTreeMap<_, _> = std::mem::take(&mut self.retained_auto_commits)
             .into_iter()
             .flatten()
@@ -314,8 +319,17 @@ impl PrimaryOplogState {
                 .read_source(start, count)
                 .await
                 .map_err(unreadable)?;
-            exact_from_source(OplogReadSource::Primary, start, count, entries)
-                .map_err(unreadable)?
+            match exact_from_source(OplogReadSource::Primary, start, count, entries) {
+                Ok(entries) => entries,
+                Err(error) => {
+                    if self.stage_token.is_some() {
+                        // Cleanup may remove a stage between its commit and this report.
+                        // Recheck ownership before treating missing committed rows as corruption.
+                        self.append(Vec::new()).await?;
+                    }
+                    return Err(unreadable(error));
+                }
+            }
         } else {
             BTreeMap::new()
         };

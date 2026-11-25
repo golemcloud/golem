@@ -542,7 +542,7 @@ async fn the_retention_service_forwards_every_other_call_to_the_inner_service() 
             .publish_staged(
                 &owner,
                 durable,
-                StagePublication::for_tests(odd_stage),
+                StagePublication::for_tests(odd_stage, None),
                 idx(6)
             )
             .await,
@@ -553,14 +553,16 @@ async fn the_retention_service_forwards_every_other_call_to_the_inner_service() 
             .publish_staged(
                 &owner,
                 ephemeral,
-                StagePublication::for_tests(even_stage),
+                StagePublication::for_tests(even_stage, None),
                 idx(3)
             )
             .await,
         Ok(false)
     );
     assert_eq!(
-        service.discard_staged(&owner, durable, odd_stage).await,
+        service
+            .discard_staged(&owner, durable, odd_stage, None)
+            .await,
         Err(format!("no stage {odd_stage}"))
     );
     assert_eq!(
