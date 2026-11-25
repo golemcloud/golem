@@ -347,16 +347,18 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
         sending_up_to: sending_up_to.into(),
         last_batch_start: last_batch_start.into(),
     } }
-    SetRetryPolicy { override (PublicOplogEntry::SetRetryPolicy(SetRetryPolicyParams { timestamp, policy })) => Ok({
+    SetRetryPolicy { override (PublicOplogEntry::SetRetryPolicy(SetRetryPolicyParams { timestamp, invocation_id, policy })) => Ok({
                     let named: golem_common::model::retry_policy::NamedRetryPolicy = policy.into();
                     let wit_named: golem_common::schema::agent::bindings::golem::api::retry::NamedRetryPolicy = named.into();
                     Self::SetRetryPolicy(oplog::SetRetryPolicyParameters {
                         timestamp: timestamp.into(),
+                        invocation_id: invocation_id.map(durable_invocation_id_to_wit),
                         policy: wit_named,
                     })
                 }) }
     RemoveRetryPolicy { record RemoveRetryPolicyParams => RemoveRetryPolicyParameters {
         timestamp: timestamp.into(),
+        invocation_id: invocation_id.map(durable_invocation_id_to_wit),
         name: name,
     } }
     CardEventQueued { record CardEventQueuedParams => CardEventQueuedParameters {

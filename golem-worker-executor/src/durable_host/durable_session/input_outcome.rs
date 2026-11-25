@@ -48,6 +48,8 @@ struct InputOutcomeProducer {
     streams: StreamSession,
     reader_id: DurableReaderIdentity,
     delivery: Option<oneshot::Receiver<Result<StreamReadObserver, WorkerExecutorError>>>,
+    /// The recorded observation of the outcome that `delivery` delivers.
+    recorded_delivery: RecordedDelivery,
     outcome: Option<wire::StreamOutcome>,
     observer: Arc<std::sync::Mutex<Option<StreamReadObserver>>>,
     runtime_teardown: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -68,6 +70,7 @@ impl DurableInputProducer {
                 streams: self.input.streams.clone(),
                 reader_id: self.input.reader_id.clone(),
                 delivery: None,
+                recorded_delivery: RecordedDelivery::default(),
                 outcome: None,
                 observer: observer.clone(),
                 runtime_teardown: self.runtime_teardown.clone(),
@@ -183,9 +186,7 @@ impl<Ctx: WorkerCtx> FutureProducer<Ctx> for InputOutcomeProducer {
             let (result, delivery) = oneshot::channel();
             let reader_id = self.reader_id.clone();
             let streams = self.streams.clone();
-            let observation = StreamConsumerObservation::Guest {
-                parent_start_index: ctx.entity_parent_start_index(),
-            };
+            let observation = ctx.guest_stream_observation();
             let replay = ctx.state.replay_state.clone();
             let guest_order = ctx.guest_read_order();
             let runtime = ctx.runtime_suspension.clone();
@@ -200,6 +201,8 @@ impl<Ctx: WorkerCtx> FutureProducer<Ctx> for InputOutcomeProducer {
             };
             let live_call_permit = LiveCallPermit::new(ctx.state.live_host_call_counter());
             let captured = ctx.attribution.capture();
+            self.recorded_delivery = RecordedDelivery::default();
+            let recorded_delivery = self.recorded_delivery.clone();
             store.as_context_mut().spawn(async move |accessor| {
                 captured
                     .run(async move {
@@ -217,6 +220,7 @@ impl<Ctx: WorkerCtx> FutureProducer<Ctx> for InputOutcomeProducer {
                         let observation = streams.completion_observation(record).await?;
                         PrepareInputObservation {
                             observation,
+                            recorded_delivery,
                             streams,
                             replay,
                             guest_order,
@@ -237,6 +241,17 @@ impl<Ctx: WorkerCtx> FutureProducer<Ctx> for InputOutcomeProducer {
         }
         let observer = std::task::ready!(Pin::new(self.delivery.as_mut().unwrap()).poll(cx))
             .map_err(|_| wasmtime::Error::msg("stream outcome preparation stopped"))??;
+        let ctx = store.data().durable_ctx();
+        if let Some(index) = self
+            .recorded_delivery
+            .mismatch(&ctx.guest_stream_observation())
+        {
+            return Poll::Ready(Err(ctx
+                .state
+                .replay_state
+                .fail_stream_observation(index)
+                .into()));
+        }
         *self.observer.lock().expect("input outcome observer lock") = Some(observer);
         Poll::Ready(Ok(self.outcome.take()))
     }
@@ -355,6 +370,7 @@ mod tests {
             format_version: STREAM_CONSUMER_RECORD_FORMAT_VERSION,
             observation: StreamConsumerObservation::Guest {
                 parent_start_index: None,
+                invocation: None,
             },
             reobserves: None,
             session_key: streams.session_reference.clone(),
@@ -381,6 +397,7 @@ mod tests {
         repeated.reobserves = Some(original);
         repeated.observation = StreamConsumerObservation::Guest {
             parent_start_index: Some(OplogIndex::from_u64(99)),
+            invocation: None,
         };
         producer
             .append_session_record(None, StreamSessionRecord::ConsumerOutcome(repeated.clone()))

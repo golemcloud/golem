@@ -313,6 +313,11 @@ impl CursorTx<'_> {
             target_revision, ..
         } = oplog_entry
         {
+            // The history after the update was recorded under the target revision's `serial` flag.
+            self.st.invocation_overlap = self
+                .cursor
+                .overlap
+                .after_update(read_idx, *target_revision)?;
             self.record_wallet_replay_event(
                 read_idx,
                 ReplayEvent::UpdateReplayed {

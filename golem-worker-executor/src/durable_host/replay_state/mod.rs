@@ -193,6 +193,75 @@ use abandoned::AbandonedStarts;
 pub(crate) use claims::{CustomStartClaimOutcome, ReplayStartClaimOutcome, StartClaim};
 pub(crate) use starts::ReplayStarts;
 
+/// Whether the invocations of the replayed agent may overlap in one Store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvocationOverlap {
+    /// The agent type is serial: its invocations run one at a time, so an entry of another
+    /// invocation at the head of a reader is a divergence.
+    Serial,
+    /// The agent type is not serial: a reader waits at the head for an entry that another open
+    /// invocation can still consume.
+    Overlapping,
+}
+
+impl InvocationOverlap {
+    /// The overlap of the invocations of an agent of `agent_type`. An owner without an agent type
+    /// (a component baseline or an oplog processor) is serial.
+    pub fn of_agent_type(agent_type: Option<&golem_common::schema::AgentTypeSchema>) -> Self {
+        match agent_type {
+            Some(agent_type) if !agent_type.serial => Self::Overlapping,
+            _ => Self::Serial,
+        }
+    }
+}
+
+/// The overlap of the replayed agent's invocations in each component revision that replay
+/// passes through. Replay starts in the mode of the revision it starts at, and switches at every
+/// `SuccessfulUpdate` it consumes to the mode of the update's target revision: the history after
+/// an update was recorded under that revision's `serial` flag. Replay fails at an update whose
+/// target revision has no mode here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayOverlap {
+    initial: InvocationOverlap,
+    updates: std::collections::BTreeMap<ComponentRevision, InvocationOverlap>,
+}
+
+impl ReplayOverlap {
+    /// Serial from the start, for a history that contains no update.
+    pub const SERIAL: Self = Self {
+        initial: InvocationOverlap::Serial,
+        updates: std::collections::BTreeMap::new(),
+    };
+
+    /// The mode `initial` of the revision replay starts at, and the mode of the target revision
+    /// of every update the history can contain.
+    pub fn new(
+        initial: InvocationOverlap,
+        updates: std::collections::BTreeMap<ComponentRevision, InvocationOverlap>,
+    ) -> Self {
+        Self { initial, updates }
+    }
+
+    /// The mode replay starts in.
+    pub fn initial(&self) -> InvocationOverlap {
+        self.initial
+    }
+
+    /// The mode of the history after a `SuccessfulUpdate` to `target`.
+    fn after_update(
+        &self,
+        index: OplogIndex,
+        target: ComponentRevision,
+    ) -> Result<InvocationOverlap, WorkerExecutorError> {
+        self.updates.get(&target).copied().ok_or_else(|| {
+            WorkerExecutorError::runtime(format!(
+                "the SuccessfulUpdate at {index} targets component revision {target}, whose \
+                 invocation overlap was not resolved before replay"
+            ))
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ReplayState {
     cursor: Arc<ReplayCursor>,
@@ -317,7 +386,15 @@ impl CompletionMarkers {
     }
 }
 type TransactionMarkers = HashMap<OplogIndex, std::collections::BTreeMap<OplogIndex, OplogEntry>>;
-type StreamObservationPositions = std::collections::BTreeMap<OplogIndex, Option<OplogIndex>>;
+/// The owner of a guest-consumed stream journal record: the scope `Start` that encloses the
+/// read, and the agent invocation that made a read with no enclosing `Start`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StreamObservationOwner {
+    parent: Option<OplogIndex>,
+    invocation: Option<OplogIndex>,
+}
+
+type StreamObservationPositions = std::collections::BTreeMap<OplogIndex, StreamObservationOwner>;
 type StartsByInvocationId =
     HashMap<DurableInvocationId, std::collections::BTreeMap<OplogIndex, claims::RecordedStart>>;
 type InvocationBoundaries = std::collections::BTreeMap<OplogIndex, RecordedBoundary>;
@@ -637,6 +714,9 @@ struct ReplayCursor {
     /// Guest-consumed journal positions, with their durable scope owner. Host projections are
     /// ordinary hints; guest records reserve the cursor until the native read observer fires.
     stream_observations: std::sync::Mutex<StreamObservationPositions>,
+    /// Whether the agent's invocations may overlap in one Store, in each revision replay passes
+    /// through.
+    overlap: ReplayOverlap,
     /// The `Start`s recorded under each durable invocation id, in oplog order, including the ones
     /// in deleted regions. Built by the recovery metadata scan with the delivery markers, and
     /// extended by the scan of exactly the newly visible range when the replay target grows. A
@@ -874,6 +954,9 @@ struct PublishedPosition {
 /// [`ReplayCursor::state`]; this is the single thing the "cursor lock" protects.
 #[derive(Debug)]
 struct CursorState {
+    /// Whether the invocations of the history at the cursor may overlap: the mode of the
+    /// revision replay started at, or of the target of the last `SuccessfulUpdate` consumed.
+    invocation_overlap: InvocationOverlap,
     skipped_regions: DeletedRegions,
     next_skipped_region: Option<OplogRegion>,
     initial_snapshot_skip_end: Option<OplogIndex>,

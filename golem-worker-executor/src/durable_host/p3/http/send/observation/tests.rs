@@ -205,6 +205,7 @@ async fn assert_send_abandonment_after_live_tail(recorded_end: bool, completed_e
                 timestamp: Timestamp::now_utc(),
                 entity_parent_start_index: None,
                 name: "http-tail-sentinel".to_string(),
+                invocation_id: None,
             })
             .await
             .unwrap();
@@ -220,6 +221,7 @@ async fn assert_send_abandonment_after_live_tail(recorded_end: bool, completed_e
         crate::durable_host::tool::operation::OwnerToolOperations::new(),
         oplog.current_oplog_index().await,
         None,
+        crate::durable_host::replay_state::ReplayOverlap::SERIAL,
     )
     .await
     .unwrap();

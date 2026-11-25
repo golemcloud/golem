@@ -275,6 +275,7 @@ object OplogApi {
 
   final case class SetRetryPolicyParameters(
     timestamp: ContextApi.DateTime,
+    invocationId: Option[DurableInvocationId],
     name: String,
     priority: Long,
     predicateJson: String,
@@ -283,6 +284,7 @@ object OplogApi {
 
   final case class RemoveRetryPolicyParameters(
     timestamp: ContextApi.DateTime,
+    invocationId: Option[DurableInvocationId],
     name: String
   )
 
@@ -1098,6 +1100,7 @@ object OplogApi {
     val p = raw.policy
     SetRetryPolicyParameters(
       timestamp = parseDateTime(raw.timestamp),
+      invocationId = raw.invocationId.toOption.map(parseDurableInvocationId),
       name = p.name,
       priority =
         if (
@@ -1115,6 +1118,7 @@ object OplogApi {
   private def parseRemoveRetryPolicyParameters(raw: JsRemoveRetryPolicyParameters): RemoveRetryPolicyParameters =
     RemoveRetryPolicyParameters(
       timestamp = parseDateTime(raw.timestamp),
+      invocationId = raw.invocationId.toOption.map(parseDurableInvocationId),
       name = raw.name
     )
 

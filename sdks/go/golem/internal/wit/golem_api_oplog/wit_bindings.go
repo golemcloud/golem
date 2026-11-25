@@ -489,13 +489,17 @@ type JumpParameters struct {
 // Parameters for a set-retry-policy oplog entry.
 type SetRetryPolicyParameters struct {
 	Timestamp wasi_clocks_0_3_0_system_clock.Instant
-	Policy    golem_api_retry.NamedRetryPolicy
+	// The durable invocation id of the guest import that made the change
+	InvocationId witTypes.Option[DurableInvocationId]
+	Policy       golem_api_retry.NamedRetryPolicy
 }
 
 // Parameters for a remove-retry-policy oplog entry.
 type RemoveRetryPolicyParameters struct {
 	Timestamp wasi_clocks_0_3_0_system_clock.Instant
-	Name      string
+	// The durable invocation id of the guest import that made the change
+	InvocationId witTypes.Option[DurableInvocationId]
+	Name         string
 }
 
 type QueuedCardEventInstall struct {
@@ -5077,17 +5081,43 @@ func wasm_lower_1_t441(pinner *runtime.Pinner, value RawOplogProcessorCheckpoint
 //go:noinline
 func wasm_lower_1_t291(pinner *runtime.Pinner, value SetRetryPolicyParameters, dst unsafe.Pointer) {
 	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
-	wasm_lower_1_t208(pinner, (value).Policy, unsafe.Add(unsafe.Pointer(dst), 16))
+
+	switch (value).InvocationId.Tag() {
+	case witTypes.OptionNone:
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 16)) = int8(int32(0))
+
+	case witTypes.OptionSome:
+		payload := (value).InvocationId.Some()
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 16)) = int8(int32(1))
+		wasm_lower_1_t255(nil, payload, unsafe.Add(unsafe.Pointer(dst), 24))
+
+	default:
+		panic("unreachable")
+	}
+	wasm_lower_1_t208(pinner, (value).Policy, unsafe.Add(unsafe.Pointer(dst), 40))
 
 }
 
 //go:noinline
 func wasm_lower_1_t292(pinner *runtime.Pinner, value RemoveRetryPolicyParameters, dst unsafe.Pointer) {
 	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
+
+	switch (value).InvocationId.Tag() {
+	case witTypes.OptionNone:
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 16)) = int8(int32(0))
+
+	case witTypes.OptionSome:
+		payload := (value).InvocationId.Some()
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 16)) = int8(int32(1))
+		wasm_lower_1_t255(nil, payload, unsafe.Add(unsafe.Pointer(dst), 24))
+
+	default:
+		panic("unreachable")
+	}
 	utf8 := unsafe.Pointer(unsafe.StringData((value).Name))
 	pinner.Pin(utf8)
-	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (16 + 1*4))) = uint32(uint32(len((value).Name)))
-	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 16)) = uint32(uintptr(uintptr(utf8)))
+	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (40 + 1*4))) = uint32(uint32(len((value).Name)))
+	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 40)) = uint32(uintptr(uintptr(utf8)))
 
 }
 
@@ -5928,17 +5958,41 @@ func wasm_lift_1_t386(src unsafe.Pointer) OplogProcessorCheckpointParameters {
 //go:noinline
 func wasm_lift_1_t291(src unsafe.Pointer) SetRetryPolicyParameters {
 	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	result0 := wasm_lift_1_t208(unsafe.Add(unsafe.Pointer(src), 16))
+	var option witTypes.Option[DurableInvocationId]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 16))) {
+	case 0:
 
-	return SetRetryPolicyParameters{Timestamp: result, Policy: result0}
+		option = witTypes.None[DurableInvocationId]()
+	case 1:
+		result0 := wasm_lift_1_t255(unsafe.Add(unsafe.Pointer(src), 24))
+
+		option = witTypes.Some[DurableInvocationId](result0)
+	default:
+		panic("unreachable")
+	}
+	result1 := wasm_lift_1_t208(unsafe.Add(unsafe.Pointer(src), 40))
+
+	return SetRetryPolicyParameters{Timestamp: result, InvocationId: option, Policy: result1}
 }
 
 //go:noinline
 func wasm_lift_1_t292(src unsafe.Pointer) RemoveRetryPolicyParameters {
 	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 16))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 1*4))))
+	var option witTypes.Option[DurableInvocationId]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 16))) {
+	case 0:
 
-	return RemoveRetryPolicyParameters{Timestamp: result, Name: value0}
+		option = witTypes.None[DurableInvocationId]()
+	case 1:
+		result0 := wasm_lift_1_t255(unsafe.Add(unsafe.Pointer(src), 24))
+
+		option = witTypes.Some[DurableInvocationId](result0)
+	default:
+		panic("unreachable")
+	}
+	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 40))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (40 + 1*4))))
+
+	return RemoveRetryPolicyParameters{Timestamp: result, InvocationId: option, Name: value1}
 }
 
 //go:noinline

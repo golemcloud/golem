@@ -932,6 +932,12 @@ impl TextOutput for PublicOplogEntry {
                     "{pad}priority:          {}",
                     format_id(&params.policy.priority)
                 ));
+                if let Some(invocation_id) = &params.invocation_id {
+                    logln(format!(
+                        "{pad}invocation id:     {}",
+                        format_id(invocation_id)
+                    ));
+                }
             }
             PublicOplogEntry::RemoveRetryPolicy(params) => {
                 logln(format_message_highlight("REMOVE RETRY POLICY"));
@@ -943,6 +949,12 @@ impl TextOutput for PublicOplogEntry {
                     "{pad}name:              {}",
                     format_id(&params.name)
                 ));
+                if let Some(invocation_id) = &params.invocation_id {
+                    logln(format!(
+                        "{pad}invocation id:     {}",
+                        format_id(invocation_id)
+                    ));
+                }
             }
             PublicOplogEntry::CardRevoked(params) => {
                 logln(format_message_highlight("CARD REVOKED"));

@@ -206,7 +206,10 @@ pub(crate) fn calculate_entity_replay_progress(
             }
             _ => None,
         };
-        if let Some(StreamConsumerObservation::Guest { parent_start_index }) = observation {
+        if let Some(StreamConsumerObservation::Guest {
+            parent_start_index, ..
+        }) = observation
+        {
             let consumer = parent_start_index.and_then(|start| enclosing(&progress, start));
             advance(&mut progress, consumer, index);
             advance(&mut progress, entity, index);
@@ -378,6 +381,7 @@ mod tests {
             format_version: STREAM_CONSUMER_RECORD_FORMAT_VERSION,
             observation: StreamConsumerObservation::Guest {
                 parent_start_index: Some(idx(2)),
+                invocation: None,
             },
             reobserves: None,
             session_key: StreamRegistrationInvocation::Local(InvocationId(Uuid::from_u128(1))),

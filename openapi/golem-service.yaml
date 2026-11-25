@@ -25234,6 +25234,8 @@ components:
         timestamp:
           type: string
           format: date-time
+        invocationId:
+          $ref: '#/components/schemas/DurableInvocationId'
         name:
           type: string
       required:
@@ -25289,6 +25291,8 @@ components:
         timestamp:
           type: string
           format: date-time
+        invocationId:
+          $ref: '#/components/schemas/DurableInvocationId'
         policy:
           $ref: '#/components/schemas/PublicNamedRetryPolicy'
       required:

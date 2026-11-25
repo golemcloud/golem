@@ -325,6 +325,21 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .filter(|index| *index != OplogIndex::NONE))
     }
 
+    /// The observation of a guest read of a durable stream that this Store makes: the entity body
+    /// that encloses it, or, in the primary Store, the agent invocation that makes it.
+    pub fn guest_stream_observation(
+        &self,
+    ) -> golem_common::model::durable_stream::StreamConsumerObservation {
+        let parent_start_index = self.entity_parent_start_index();
+        golem_common::model::durable_stream::StreamConsumerObservation::Guest {
+            parent_start_index,
+            invocation: parent_start_index
+                .is_none()
+                .then(|| self.invocation_anchor())
+                .flatten(),
+        }
+    }
+
     pub(in crate::durable_host) fn guest_read_order(&self) -> Option<replay_state::GuestReadOrder> {
         self.invocation_anchor()
             .map(|anchor| replay_state::GuestReadOrder { anchor })

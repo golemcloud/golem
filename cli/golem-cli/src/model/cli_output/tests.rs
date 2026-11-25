@@ -3164,6 +3164,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
         logical_invocation: InvocationId(Uuid::from_u128(4)),
         observation: StreamConsumerObservation::Guest {
             parent_start_index: Some(OplogIndex::from_u64(4)),
+            invocation: None,
         },
         ordinal: 0,
         read_attempt_ordinal: 2,
@@ -3177,6 +3178,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
     let attachment_reobservation = ToolAttachmentReadObservation {
         observation: StreamConsumerObservation::Guest {
             parent_start_index: Some(OplogIndex::from_u64(6)),
+            invocation: None,
         },
         read_attempt_ordinal: 1,
         reobserves: Some(OplogIndex::from_u64(5)),
@@ -3604,10 +3606,12 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
         }),
         PublicOplogEntry::SetRetryPolicy(SetRetryPolicyParams {
             timestamp: timestamp(),
+            invocation_id: Some(DurableInvocationId::new(OplogIndex::from_u64(1), 2)),
             policy: retry_policy,
         }),
         PublicOplogEntry::RemoveRetryPolicy(RemoveRetryPolicyParams {
             timestamp: timestamp(),
+            invocation_id: None,
             name: "generated-retry".to_string(),
         }),
         PublicOplogEntry::AgentInvocationFinished(AgentInvocationFinishedParams {

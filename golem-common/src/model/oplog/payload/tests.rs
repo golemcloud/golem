@@ -42,6 +42,7 @@ mod tool_attachment {
             logical_invocation: uuid::Uuid::from_u128(0x0123456789abcdef_fedcba9876543210).into(),
             observation: StreamConsumerObservation::Guest {
                 parent_start_index: Some(index(3)),
+                invocation: None,
             },
             ordinal: 3,
             read_attempt_ordinal: 7,
@@ -222,6 +223,7 @@ mod tool_attachment {
         replacement.read_attempt_ordinal = 2;
         replacement.observation = StreamConsumerObservation::Guest {
             parent_start_index: Some(index(16)),
+            invocation: None,
         };
         assert_eq!(history.validate_read(index(20), &replacement), Ok(()));
         history.observations.insert(index(20), replacement.clone());
@@ -249,6 +251,7 @@ mod tool_attachment {
         let mut invalid_original = read.clone();
         invalid_original.observation = StreamConsumerObservation::Guest {
             parent_start_index: Some(index(11)),
+            invocation: None,
         };
         history.observations.insert(index(10), invalid_original);
         assert_eq!(
@@ -2845,6 +2848,7 @@ fn tool_operation_terminal_is_schema_native_and_excludes_output_attachments() {
             consumer_read_ordinal: 11,
             observation: StreamConsumerObservation::Guest {
                 parent_start_index: Some(crate::base_model::OplogIndex::from_u64(23)),
+                invocation: None,
             },
         },
         SerializableToolAdmissionRefusal::BeforeAttachmentDisposal {

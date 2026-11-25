@@ -4365,6 +4365,7 @@ async fn blocked_durable_stream_batch_prepares_before_atomic_commit_and_append(_
     *reobserves = Some(OplogIndex::INITIAL);
     *observation = StreamConsumerObservation::Guest {
         parent_start_index: None,
+        invocation: None,
     };
     let validated = producer.prepare_consumer_observation(None, reobservation);
     tokio::pin!(validated);

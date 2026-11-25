@@ -2452,7 +2452,9 @@ entitled to nothing it did not record. Kind and owner are validated before consu
 - **At the live invocation end** (at its terminal on the settled path, at
   `AgentInvocationSettled` when the result was recorded at the export's return),
   `release_retained_starts_at_live_invocation_end` classifies the retained `Start`s against the
-  ending invocation. It releases `Own` ones that are closed by a recorded `End`/`Cancelled`, with
+  ending invocation (`CursorState::classify_retained_at_live_end`). The caller passes the ending
+  Store's invocation anchor, not the last invocation the cursor consumed, so an invocation that
+  ends while a later one overlaps it keeps that one's `Start`s retained. It releases `Own` ones that are closed by a recorded `End`/`Cancelled`, with
   a warning; an unclosed `Own` is a divergence error, so that entry is never appended after an
   open `Start`. `Wait` and `Keep` records stay retained; the invocation closes in the owner map
   once nothing waits. Releasing another owner's `Start` would make its late claim re-execute
@@ -2503,7 +2505,10 @@ reported if nobody claims it.
 Positional operations (retry-policy entries) use
 `get_oplog_entry_or_continue_live` and `prepare_live_continuation_at_replay_tail` in
 `durable_host/mod.rs`. The positional read waits out reserved completion-delivery gates and
-distinguishes an entry from `ReplayEnded`. Continuation is allowed only for the primary agent
+distinguishes an entry from `ReplayEnded`. A retry-policy entry records the `DurableInvocationId`
+of the guest import that made it; replay rejects a recorded change of another guest call
+(`retry_api.rs::check_recorded_change`), and the primary Store's reader leaves a change of another
+invocation at the head (see "Overlapping invocations"). Continuation is allowed only for the primary agent
 at `ReplayEnded` or an incomplete entity;
 a `ReplayingCompleted` entity is rejected. The helper returns `None` when already live or after
 the guarded transition finishes, and retries replay on `ReplayResumed`. A wrong recorded entry
@@ -2946,6 +2951,52 @@ that can still consume one. The close moves the anchor to the owner map's `close
 later `Start` of that invocation is a divergence unless it records a `driver`. A settled-path
 terminal closes its invocation the same way, except that a retained `Start` that would wait is a
 divergence.
+
+**Overlapping invocations.** Replay of an agent whose agent type is not `serial` runs in overlap
+mode (`InvocationOverlap::Overlapping`). The `serial` flag can change in a component update, so
+`worker/runtime.rs` resolves the mode of the revision replay starts at
+(`component_metadata_for_replay`) and of the target of every update in `successful_updates`, and
+passes them to `ReplayState::new_for_owner` as a `ReplayOverlap`. The cursor starts in the first
+mode and switches at every `SuccessfulUpdate` it consumes to the target revision's mode: the history
+after an update was recorded under that revision's flag. A new replay generation keeps the previous
+generation's `ReplayOverlap`.
+In overlap mode the replay driver may open the next invocation's anchor while earlier anchors are
+open, and the readers of one invocation wait at the head for an entry that another open invocation
+can still consume (`CursorTx::head_waits_for_another_invocation`) instead of reporting a
+divergence: an `AgentInvocationStarted` waits for the replay driver; a terminal, `End`,
+`Cancelled`, delivery marker or host stream frame waits for the invocation that owns its `Start`;
+an `AgentInvocationFinished` or `AgentInvocationFailed` waits for its own open invocation. An
+invocation's terminal read and its settlement walk pass another invocation's
+`AgentInvocationSettled`, which only that invocation's close consumes. "Can still consume" ends
+when the other invocation's close begins (`OpenInvocation::begin_close`): an entry it left
+behind is then a divergence. Two recorded fields name the invocation of entries that are not `Start`s: the
+retry-policy entries (`SetRetryPolicy`, `RemoveRetryPolicy`) record the `DurableInvocationId` of
+the guest import that made the change, and a guest stream observation of the primary Store
+(`StreamConsumerObservation::Guest`) records the `AgentInvocationStarted` of the reading invocation
+in `invocation` (`DurableWorkerCtx::guest_stream_observation`; entity bodies record none, their
+scope tells their reads apart). A tool attachment read that the guest starts in one invocation and
+finishes in a later one records the invocation that consumes it: the delivering read sets it
+before its observer is registered (`tool/input.rs`), and replay checks the recorded value there.
+Preparation compares only the boundary (`StreamConsumerObservation::same_read_boundary`). A
+durable-session receive that a guest read starts in one invocation and completes in a later one
+also records the consuming invocation: the read that completes the receive sets the record's
+observation (`PendingConsumerObservation::consumed_by`), preparation compares only the boundary,
+and the read that delivers it checks the recorded value (`RecordedDelivery`, in
+`durable_session/`), because replay can complete the receive from the journal before the read
+that consumed it in the recorded run. A positional reader of the primary Store refuses a retry-policy
+entry that records another invocation (`PositionalInvocation::refuses`): it waits for it in overlap
+mode while that invocation can still consume it and reports a divergence otherwise, also for a
+serial agent. A serial agent keeps the strict order: another invocation's boundary at the head of
+an open invocation's reader is a divergence. Unit tests: `replay_state/tests.rs`
+(`overlapping_invocations_read_their_own_terminals_and_settlements`,
+`a_serial_agent_reading_another_invocations_terminal_is_a_divergence`,
+`invocations_overlap_after_an_update_that_makes_the_agent_type_not_serial`,
+`invocations_after_an_update_that_makes_the_agent_type_serial_must_not_overlap`,
+`a_retry_policy_change_of_another_overlapping_invocation_waits_for_it`,
+`a_retry_policy_change_of_an_exited_invocation_is_a_divergence`,
+`a_serial_agent_rejects_a_retry_policy_change_of_another_invocation`,
+`a_guest_stream_read_of_another_overlapping_invocation_holds_the_settlement_walk`), and
+`retry_api.rs::a_replayed_change_of_another_guest_call_is_a_divergence`.
 
 The status fold keeps the agent `Running` from a terminal with `awaits_settlement` until its
 `AgentInvocationSettled` (`AgentStatusRecord::settling_invocation`), so interrupts,

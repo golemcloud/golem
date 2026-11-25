@@ -431,12 +431,14 @@ before (value) {}
                     Ok(M::SetRetryPolicy {
                         timestamp: timestamp_from_datetime(params.timestamp),
                         entity_parent_start_index: None,
+                        invocation_id: params.invocation_id.map(durable_invocation_id_from_wit),
                         policy: Box::new(named),
                     })
                 } }
     RemoveRetryPolicy { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
         entity_parent_start_index: None,
+        invocation_id: params.invocation_id.map(durable_invocation_id_from_wit),
         name: params.name,
     } }
     CardEventQueued { record (params) {
@@ -879,10 +881,12 @@ before (value) {}
     } }
     SetRetryPolicy { record (entity_parent_start_index) => SetRetryPolicyParameters {
         timestamp: timestamp.into(),
+        invocation_id: invocation_id.map(durable_invocation_id_to_wit),
         policy: (*policy).into(),
     } }
     RemoveRetryPolicy { record (entity_parent_start_index) => RemoveRetryPolicyParameters {
         timestamp: timestamp.into(),
+        invocation_id: invocation_id.map(durable_invocation_id_to_wit),
         name: name,
     } }
     CardEventQueued { record (entity_parent_start_index) => CardEventQueuedParameters {

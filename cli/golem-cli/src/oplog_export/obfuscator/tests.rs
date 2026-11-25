@@ -4480,6 +4480,7 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
         }),
         PublicOplogEntry::SetRetryPolicy(SetRetryPolicyParams {
             timestamp: ts(),
+            invocation_id: Some(DurableInvocationId::new(OplogIndex::from_u64(1), 2)),
             policy: PublicNamedRetryPolicy {
                 name: "MARKER".into(),
                 priority: 0x5EC2E7,
@@ -4493,6 +4494,7 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
         }),
         PublicOplogEntry::RemoveRetryPolicy(RemoveRetryPolicyParams {
             timestamp: ts(),
+            invocation_id: None,
             name: "MARKER".into(),
         }),
         PublicOplogEntry::CardInstalled(CardInstalledParams {

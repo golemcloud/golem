@@ -887,6 +887,7 @@ pub(super) mod tests {
             timestamp: Timestamp::now_utc(),
             entity_parent_start_index: None,
             name: "test-policy".to_string(),
+            invocation_id: None,
         }
     }
 
@@ -917,6 +918,7 @@ pub(super) mod tests {
             crate::durable_host::tool::operation::OwnerToolOperations::new(),
             oplog.current_oplog_index().await,
             None,
+            crate::durable_host::replay_state::ReplayOverlap::SERIAL,
         )
         .await
         .unwrap();

@@ -360,12 +360,16 @@ interface oplog {
     /// Parameters for a set-retry-policy oplog entry.
     record set-retry-policy-parameters {
         timestamp: datetime,
+        /// The durable invocation id of the guest import that made the change
+        invocation-id: option<durable-invocation-id>,
         policy: named-retry-policy,
     }
 
     /// Parameters for a remove-retry-policy oplog entry.
     record remove-retry-policy-parameters {
         timestamp: datetime,
+        /// The durable invocation id of the guest import that made the change
+        invocation-id: option<durable-invocation-id>,
         name: string,
     }
 

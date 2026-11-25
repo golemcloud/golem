@@ -10201,7 +10201,8 @@ async fn unread_stdin_reconstructs_before_downstream_reads(
             assert!(matches!(
                 read.observation,
                 StreamConsumerObservation::Guest {
-                    parent_start_index: Some(_)
+                    parent_start_index: Some(_),
+                    invocation: None,
                 }
             ));
             assert_eq!(
@@ -10857,7 +10858,8 @@ async fn retained_tool_output_fork(
             matches!(
                 read.observation,
                 StreamConsumerObservation::Guest {
-                    parent_start_index: None
+                    parent_start_index: None,
+                    ..
                 }
             )
             .then_some(read.attachment)
@@ -11001,15 +11003,20 @@ async fn retained_tool_output_fork(
         assert_eq!(read.ordinal, ordinal as u64);
         assert_eq!(read.attachment, reads[0].1.attachment);
         assert!(read.reobserves.is_none());
-        assert_eq!(
-            read.observation,
+        assert!(
             if ordinal != 0 && routes.0.is_some() {
-                StreamConsumerObservation::Host
+                matches!(read.observation, StreamConsumerObservation::Host)
             } else {
-                StreamConsumerObservation::Guest {
-                    parent_start_index: None,
-                }
-            }
+                matches!(
+                    read.observation,
+                    StreamConsumerObservation::Guest {
+                        parent_start_index: None,
+                        invocation: Some(_),
+                    }
+                )
+            },
+            "unexpected observation {:?}",
+            read.observation
         );
         assert_eq!(
             read.read_attempt_ordinal,
@@ -11024,15 +11031,20 @@ async fn retained_tool_output_fork(
         assert_eq!(read.logical_invocation, original.logical_invocation);
         assert_eq!(read.ordinal, original.ordinal);
         assert_eq!(read.outcome, original.outcome);
-        assert_eq!(
-            read.observation,
+        assert!(
             if routes.1.is_some() {
-                StreamConsumerObservation::Host
+                matches!(read.observation, StreamConsumerObservation::Host)
             } else {
-                StreamConsumerObservation::Guest {
-                    parent_start_index: None,
-                }
-            }
+                matches!(
+                    read.observation,
+                    StreamConsumerObservation::Guest {
+                        parent_start_index: None,
+                        invocation: Some(_),
+                    }
+                )
+            },
+            "unexpected re-observation {:?}",
+            read.observation
         );
         assert_eq!(
             read.read_attempt_ordinal,
@@ -11068,7 +11080,8 @@ async fn retained_tool_output_reconstruction(
                     matches!(
                         observation.observation,
                         StreamConsumerObservation::Guest {
-                            parent_start_index: None
+                            parent_start_index: None,
+                            ..
                         }
                     )
                     .then_some((observation, read.payload.clone()))

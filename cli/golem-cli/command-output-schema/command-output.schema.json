@@ -8197,14 +8197,14 @@
     },
     "PublicOplogEntrySetRetryPolicy": {
       "type": "object",
-      "required": ["type", "timestamp", "policy"],
-      "properties": { "type": { "const": "SetRetryPolicy" }, "timestamp": { "type": "string" }, "policy": { "$ref": "#/definitions/PublicNamedRetryPolicy" } },
+      "required": ["type", "timestamp", "invocationId", "policy"],
+      "properties": { "type": { "const": "SetRetryPolicy" }, "timestamp": { "type": "string" }, "invocationId": { "oneOf": [{ "$ref": "#/definitions/DurableInvocationId" }, { "type": "null" }] }, "policy": { "$ref": "#/definitions/PublicNamedRetryPolicy" } },
       "additionalProperties": false
     },
     "PublicOplogEntryRemoveRetryPolicy": {
       "type": "object",
-      "required": ["type", "timestamp", "name"],
-      "properties": { "type": { "const": "RemoveRetryPolicy" }, "timestamp": { "type": "string" }, "name": { "type": "string" } },
+      "required": ["type", "timestamp", "invocationId", "name"],
+      "properties": { "type": { "const": "RemoveRetryPolicy" }, "timestamp": { "type": "string" }, "invocationId": { "oneOf": [{ "$ref": "#/definitions/DurableInvocationId" }, { "type": "null" }] }, "name": { "type": "string" } },
       "additionalProperties": false
     },
     "CardHolder": {

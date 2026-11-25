@@ -828,6 +828,7 @@ fn entity_attribution_public_protobuf_and_json_roundtrip() {
         entry: PublicOplogEntry::RemoveRetryPolicy(RemoveRetryPolicyParams {
             timestamp: Timestamp::now_utc().rounded(),
             name: "policy".to_string(),
+            invocation_id: None,
         }),
     };
 
@@ -878,7 +879,11 @@ fn entity_attribution_public_protobuf_rejects_invalid_start_index() {
 fn entity_attribution_raw_protobuf_roundtrip() {
     let parent_start_index = Some(OplogIndex::from_u64(17));
     let entries = vec![
-        OplogEntry::remove_retry_policy(parent_start_index, "policy".to_string()),
+        OplogEntry::remove_retry_policy(
+            parent_start_index,
+            Some(DurableInvocationId::new(OplogIndex::from_u64(9), 2)),
+            "policy".to_string(),
+        ),
         OplogEntry::Log {
             timestamp: Timestamp::now_utc().rounded(),
             parent_start_index,
@@ -896,7 +901,7 @@ fn entity_attribution_raw_protobuf_roundtrip() {
     }
 
     let mut invalid: golem_api_grpc::proto::golem::worker::RawOplogEntry =
-        OplogEntry::remove_retry_policy(parent_start_index, "policy".to_string())
+        OplogEntry::remove_retry_policy(parent_start_index, None, "policy".to_string())
             .try_into()
             .unwrap();
     invalid.entity_parent_start_index = Some(0);
@@ -3675,6 +3680,7 @@ fn set_retry_policy_serialization_poem_serde_equivalence() {
     let entry = PublicOplogEntry::SetRetryPolicy(SetRetryPolicyParams {
         timestamp: Timestamp::now_utc().rounded(),
         policy: PublicNamedRetryPolicy::from(named_policy),
+        invocation_id: None,
     });
     let serialized = entry.to_json_string();
     let deserialized: PublicOplogEntry = serde_json::from_str(&serialized).unwrap();
@@ -3686,6 +3692,7 @@ fn remove_retry_policy_serialization_poem_serde_equivalence() {
     let entry = PublicOplogEntry::RemoveRetryPolicy(RemoveRetryPolicyParams {
         timestamp: Timestamp::now_utc().rounded(),
         name: "http-transient".to_string(),
+        invocation_id: None,
     });
     let serialized = entry.to_json_string();
     let deserialized: PublicOplogEntry = serde_json::from_str(&serialized).unwrap();
@@ -3792,11 +3799,11 @@ mod scope_projection {
             ),
             (
                 13,
-                OplogEntry::remove_retry_policy(Some(idx(10)), "policy".to_string()),
+                OplogEntry::remove_retry_policy(Some(idx(10)), None, "policy".to_string()),
             ),
             (
                 14,
-                OplogEntry::remove_retry_policy(None, "policy".to_string()),
+                OplogEntry::remove_retry_policy(None, None, "policy".to_string()),
             ),
             (
                 15,

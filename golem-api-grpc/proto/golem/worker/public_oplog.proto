@@ -565,11 +565,13 @@ message JumpParameters {
 message SetRetryPolicyParameters {
   google.protobuf.Timestamp timestamp = 1;
   golem.worker.retry.NamedRetryPolicy named_policy = 2;
+  optional DurableInvocationId invocation_id = 3;
 }
 
 message RemoveRetryPolicyParameters {
   google.protobuf.Timestamp timestamp = 1;
   string policy_name = 2;
+  optional DurableInvocationId invocation_id = 3;
 }
 
 message CardRevokedParameters {

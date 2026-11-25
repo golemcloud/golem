@@ -394,6 +394,7 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
         "set-retry-policy",
         js.Dynamic.literal(
           timestamp = ts(),
+          invocationId = js.Dynamic.literal(anchor = js.BigInt("3"), ordinal = js.BigInt("4")),
           policy = js.Dynamic.literal(
             name = "default",
             priority = 10,
@@ -406,6 +407,7 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
       val p      = parsed.asInstanceOf[OplogEntry.SetRetryPolicy].params
       assertTrue(
         parsed.isInstanceOf[OplogEntry.SetRetryPolicy],
+        p.invocationId.contains(OplogApi.DurableInvocationId(BigInt(3), BigInt(4))),
         p.name == "default",
         p.priority == 10,
         p.predicateJson == """{"nodes":[]}""",
@@ -424,6 +426,7 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
       val p      = parsed.asInstanceOf[OplogEntry.RemoveRetryPolicy].params
       assertTrue(
         parsed.isInstanceOf[OplogEntry.RemoveRetryPolicy],
+        p.invocationId.isEmpty,
         p.name == "default"
       )
     },

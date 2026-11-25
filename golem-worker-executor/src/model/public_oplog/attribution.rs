@@ -118,6 +118,7 @@ impl<'a> PublicOplogAttributionResolver<'a> {
                 golem_common::base_model::durable_stream::StreamConsumerObservation::Host => None,
                 golem_common::base_model::durable_stream::StreamConsumerObservation::Guest {
                     parent_start_index,
+                    ..
                 } => parent_start_index,
             },
             OplogEntry::End { start_index, .. }

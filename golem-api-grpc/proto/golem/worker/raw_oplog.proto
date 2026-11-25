@@ -518,10 +518,12 @@ message RawOplogProcessorCheckpointParameters {
 
 message RawSetRetryPolicyParameters {
   golem.worker.retry.NamedRetryPolicy policy = 1;
+  optional DurableInvocationId invocation_id = 2;
 }
 
 message RawRemoveRetryPolicyParameters {
   string name = 1;
+  optional DurableInvocationId invocation_id = 2;
 }
 
 message RawCardRevokedParameters {

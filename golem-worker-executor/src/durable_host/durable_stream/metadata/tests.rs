@@ -2703,6 +2703,7 @@ async fn host_observation_includes_native_append_before_its_mutation() {
     };
     record.observation = StreamConsumerObservation::Guest {
         parent_start_index: None,
+        invocation: None,
     };
     let prepared = consumer
         .prepare_consumer_observation(None, native)
@@ -2762,6 +2763,7 @@ async fn outcome_observation_preserves_terminal_progress_across_reconstruction()
         format_version: STREAM_CONSUMER_RECORD_FORMAT_VERSION,
         observation: StreamConsumerObservation::Guest {
             parent_start_index: None,
+            invocation: None,
         },
         reobserves: None,
         session_key: StreamRegistrationInvocation::Local(session.idempotency_key),
@@ -2860,6 +2862,7 @@ async fn source_unavailable_outcome_preserves_overlay_progress_across_reconstruc
             format_version: STREAM_CONSUMER_RECORD_FORMAT_VERSION,
             observation: StreamConsumerObservation::Guest {
                 parent_start_index: None,
+                invocation: None,
             },
             reobserves: None,
             session_key: StreamRegistrationInvocation::Local(session.idempotency_key),

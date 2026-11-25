@@ -776,6 +776,49 @@ struct PendingConsumerObservation {
     introduced: Option<oneshot::Sender<Result<OplogIndex, String>>>,
 }
 
+impl PendingConsumerObservation {
+    /// Makes the record name the read with `observation`, the read that consumes it: a receive
+    /// that a guest read started in one invocation can complete in a later one.
+    fn consumed_by(mut self, observation: StreamConsumerObservation) -> Self {
+        *consumer_observation_mut(&mut self.record) = observation;
+        self
+    }
+}
+
+/// The observation of a consumer item, terminal or outcome record.
+fn consumer_observation_mut(record: &mut StreamSessionRecord) -> &mut StreamConsumerObservation {
+    match record {
+        StreamSessionRecord::ConsumerItemValue(record) => &mut record.observation,
+        StreamSessionRecord::ConsumerTerminal(record)
+        | StreamSessionRecord::ConsumerOutcome(record) => &mut record.observation,
+        _ => unreachable!("not a consumer observation record"),
+    }
+}
+
+/// The observation that replay found at the guest boundary of a read, which the read that
+/// delivers it must match. Replay can complete a receive from the journal before the read that
+/// consumed it in the recorded run, so the check waits for the delivering read.
+#[derive(Clone, Default)]
+struct RecordedDelivery(Arc<std::sync::Mutex<Option<(OplogIndex, StreamConsumerObservation)>>>);
+
+impl RecordedDelivery {
+    /// Keeps `observation`, recorded at `index`, for the delivering read.
+    fn record(&self, index: OplogIndex, observation: StreamConsumerObservation) {
+        *self.0.lock().unwrap() = Some((index, observation));
+    }
+
+    /// The index of the recorded boundary when it records another read than the delivering
+    /// read with `observation`.
+    fn mismatch(&self, observation: &StreamConsumerObservation) -> Option<OplogIndex> {
+        self.0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(_, recorded)| recorded != observation)
+            .map(|(index, _)| *index)
+    }
+}
+
 #[derive(Debug)]
 enum DurableReceiveError {
     Session(SessionError),
@@ -808,6 +851,8 @@ pub struct DurableInputProducer {
     pending_drop: Option<BoxFuture<'static, Result<(), SessionError>>>,
     pending_guest_value: Option<wasmtime::Result<DurableInputItem>>,
     guest_delivery: Option<oneshot::Receiver<Result<StreamReadObserver, WorkerExecutorError>>>,
+    /// The recorded observation of the read that `guest_delivery` delivers.
+    recorded_delivery: RecordedDelivery,
     pending_observation: Option<PendingConsumerObservation>,
     completion: Option<input_outcome::InputCompletionSender>,
     finished: bool,
@@ -822,6 +867,7 @@ pub struct DurableInputProducer {
 
 struct PrepareInputObservation {
     observation: PendingConsumerObservation,
+    recorded_delivery: RecordedDelivery,
     streams: StreamSession,
     replay: ReplayState,
     guest_order: Option<super::replay_state::GuestReadOrder>,

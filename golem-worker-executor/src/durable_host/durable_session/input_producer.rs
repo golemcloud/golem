@@ -350,6 +350,7 @@ impl DurableInputProducer {
             pending_drop: None,
             pending_guest_value: None,
             guest_delivery: None,
+            recorded_delivery: RecordedDelivery::default(),
             pending_observation: None,
             completion: None,
             finished: false,
@@ -576,8 +577,10 @@ impl DurableInputProducer {
             };
             let ctx = store.data().durable_ctx();
             let (result, receiver) = oneshot::channel();
+            self.recorded_delivery = RecordedDelivery::default();
             let task = PrepareInputObservation {
-                observation,
+                observation: observation.consumed_by(ctx.guest_stream_observation()),
+                recorded_delivery: self.recorded_delivery.clone(),
                 streams: self.input.streams.clone(),
                 replay: ctx.state.replay_state.clone(),
                 guest_order: ctx.guest_read_order(),
@@ -606,6 +609,17 @@ impl DurableInputProducer {
         let observer = result.map_err(|_| {
             WorkerExecutorError::runtime("durable stream read delivery task ended without a result")
         })??;
+        let ctx = store.data().durable_ctx();
+        if let Some(index) = self
+            .recorded_delivery
+            .mismatch(&ctx.guest_stream_observation())
+        {
+            return Poll::Ready(Err(ctx
+                .state
+                .replay_state
+                .fail_stream_observation(index)
+                .into()));
+        }
         let observer = self.track_guest_consumption(observer);
         match self.pending_guest_value.take().unwrap() {
             Ok(item) => Poll::Ready(Ok((item, Some(observer)))),
@@ -706,9 +720,7 @@ impl DurableInputProducer {
                         return Poll::Pending;
                     }
                     let observation = if guest {
-                        StreamConsumerObservation::Guest {
-                            parent_start_index: ctx.entity_parent_start_index(),
-                        }
+                        ctx.guest_stream_observation()
                     } else {
                         StreamConsumerObservation::Host
                     };
@@ -771,9 +783,7 @@ impl DurableInputProducer {
                 }),
                 suspension,
                 if guest {
-                    StreamConsumerObservation::Guest {
-                        parent_start_index: ctx.entity_parent_start_index(),
-                    }
+                    ctx.guest_stream_observation()
                 } else {
                     StreamConsumerObservation::Host
                 },

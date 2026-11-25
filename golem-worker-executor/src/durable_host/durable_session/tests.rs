@@ -610,6 +610,7 @@ async fn recorded_input_observation() -> (
         format_version: STREAM_CONSUMER_RECORD_FORMAT_VERSION,
         observation: StreamConsumerObservation::Guest {
             parent_start_index: None,
+            invocation: None,
         },
         session_key: StreamRegistrationInvocation::Local(identity.invocation.idempotency_key),
         reader_id: LocalStreamReaderId {
@@ -627,6 +628,7 @@ async fn recorded_input_observation() -> (
             .add(OplogEntry::RemoveRetryPolicy {
                 timestamp: Timestamp::now_utc(),
                 entity_parent_start_index: None,
+                invocation_id: None,
                 name: "test-policy".to_string(),
             })
             .await
@@ -646,6 +648,7 @@ async fn recorded_input_observation() -> (
             timestamp: Timestamp::now_utc(),
             entity_parent_start_index: None,
             name: "test-policy".to_string(),
+            invocation_id: None,
         })
         .await
         .unwrap();
@@ -660,6 +663,7 @@ async fn recorded_input_observation() -> (
         crate::durable_host::tool::operation::OwnerToolOperations::new(),
         oplog.current_oplog_index().await,
         None,
+        crate::durable_host::replay_state::ReplayOverlap::SERIAL,
     )
     .await
     .unwrap();
@@ -681,11 +685,13 @@ async fn recorded_input_observation() -> (
                         OplogIndex::from_u64(3),
                         StreamConsumerObservation::Guest {
                             parent_start_index: None,
+                            invocation: None,
                         },
                     )],
                 }),
                 introduced: None,
             },
+            recorded_delivery: RecordedDelivery::default(),
             streams,
             replay,
             guest_order: None,
@@ -8011,6 +8017,7 @@ async fn guest_byte_journal_covers_only_observed_bytes_after_reconstruction() {
     let before = oplog.current_oplog_index().await;
     let guest = StreamConsumerObservation::Guest {
         parent_start_index: None,
+        invocation: None,
     };
     let unread = endpoint
         .receive_observed(None, None, guest.clone(), 3)
@@ -8056,6 +8063,7 @@ async fn guest_byte_journal_covers_only_observed_bytes_after_reconstruction() {
         crate::durable_host::tool::operation::OwnerToolOperations::new(),
         oplog.current_oplog_index().await,
         None,
+        crate::durable_host::replay_state::ReplayOverlap::SERIAL,
     )
     .await
     .unwrap();
@@ -8064,6 +8072,7 @@ async fn guest_byte_journal_covers_only_observed_bytes_after_reconstruction() {
     let live_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let settled = PrepareInputObservation {
         observation,
+        recorded_delivery: RecordedDelivery::default(),
         streams: streams.clone(),
         replay: replay.clone(),
         guest_order: None,
@@ -8146,6 +8155,7 @@ async fn guest_byte_journal_covers_only_observed_bytes_after_reconstruction() {
     let (result, receiver) = oneshot::channel();
     let settled = PrepareInputObservation {
         observation: remainder.observation.take().unwrap(),
+        recorded_delivery: RecordedDelivery::default(),
         streams: streams.clone(),
         replay,
         guest_order: None,
@@ -8650,6 +8660,7 @@ async fn replay_input_disposal_recognizes_exact_source_terminals_without_cancel_
                 format_version: STREAM_CONSUMER_RECORD_FORMAT_VERSION,
                 observation: StreamConsumerObservation::Guest {
                     parent_start_index: None,
+                    invocation: None,
                 },
                 reobserves: None,
                 session_key: session.clone(),
@@ -8671,6 +8682,7 @@ async fn replay_input_disposal_recognizes_exact_source_terminals_without_cancel_
                 format_version: STREAM_CONSUMER_RECORD_FORMAT_VERSION,
                 observation: StreamConsumerObservation::Guest {
                     parent_start_index: None,
+                    invocation: None,
                 },
                 reobserves: None,
                 session_key: session.clone(),
@@ -8705,6 +8717,7 @@ async fn replay_input_disposal_recognizes_exact_source_terminals_without_cancel_
             crate::durable_host::tool::operation::OwnerToolOperations::new(),
             horizon,
             None,
+            crate::durable_host::replay_state::ReplayOverlap::SERIAL,
         )
     };
     let replay = replay_at(before, Default::default()).await.unwrap();

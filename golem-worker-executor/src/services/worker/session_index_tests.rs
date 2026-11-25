@@ -653,6 +653,7 @@ async fn source_loss_eof_does_not_advance_the_cascade_producer_prefix() {
                 format_version: STREAM_CONSUMER_RECORD_FORMAT_VERSION,
                 observation: StreamConsumerObservation::Guest {
                     parent_start_index: None,
+                    invocation: None,
                 },
                 reobserves: None,
                 session_key: local_registration(&invocation),

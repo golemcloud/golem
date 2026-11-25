@@ -675,6 +675,7 @@ async fn direct_claim_with_a_wrong_invocation_id_does_not_consume_the_start() {
             crate::durable_host::tool::operation::OwnerToolOperations::new(),
             oplog.current_oplog_index().await,
             None,
+            crate::durable_host::replay_state::ReplayOverlap::SERIAL,
         )
         .await
         .unwrap();
@@ -814,6 +815,7 @@ async fn replay_state_with(
         crate::durable_host::tool::operation::OwnerToolOperations::new(),
         oplog.current_oplog_index().await,
         None,
+        crate::durable_host::replay_state::ReplayOverlap::SERIAL,
     )
     .await
     .unwrap()
@@ -896,6 +898,7 @@ async fn a_required_claim_of_a_locally_live_store_names_the_surviving_history() 
                 timestamp: Timestamp::now_utc(),
                 entity_parent_start_index: None,
                 name: "replay-policy".to_string(),
+                invocation_id: None,
             },
             clock_start(HostFunctionName::MonotonicClockResolution),
             clock_end(7),
@@ -1008,6 +1011,7 @@ async fn a_required_claim_of_a_deleted_start_keeps_its_index() {
                 timestamp: Timestamp::now_utc(),
                 entity_parent_start_index: None,
                 name: "replay-policy".to_string(),
+                invocation_id: None,
             },
         ],
         DeletedRegions::from_regions([OplogRegion::from_range(2..=3)]),

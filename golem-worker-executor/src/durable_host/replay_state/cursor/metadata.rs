@@ -55,6 +55,7 @@ impl ReplayState {
         owner_tool_operations: Arc<crate::durable_host::tool::operation::OwnerToolOperations>,
         last_oplog_index: OplogIndex,
         wallet: Option<Arc<crate::worker::owner_wallet::OwnerWallet>>,
+        overlap: ReplayOverlap,
     ) -> Result<Self, WorkerExecutorError> {
         Self::build(
             owned_agent_id,
@@ -65,6 +66,7 @@ impl ReplayState {
             last_oplog_index,
             wallet,
             None,
+            overlap,
         )
         .await
     }
@@ -97,6 +99,7 @@ impl ReplayState {
             target,
             None,
             Some(tail),
+            ReplayOverlap::SERIAL,
         )
         .await
     }
@@ -110,6 +113,7 @@ impl ReplayState {
         last_oplog_index: OplogIndex,
         wallet: Option<Arc<crate::worker::owner_wallet::OwnerWallet>>,
         bootstrap: Option<BootstrapTail>,
+        overlap: ReplayOverlap,
     ) -> Result<Self, WorkerExecutorError> {
         let next_skipped_region = skipped_regions.find_next_deleted_region(OplogIndex::NONE);
         let mut tool_attachment_reconstruction = ToolAttachmentReconstruction::default();
@@ -138,6 +142,7 @@ impl ReplayState {
         );
         let starts = ReplayStarts::default();
         let reconstruction_claims = starts.reconstruction_claims();
+        let invocation_overlap = overlap.initial();
         let cursor = ReplayCursor {
             owned_agent_id,
             oplog,
@@ -148,6 +153,7 @@ impl ReplayState {
             delivery_in_progress: AtomicBool::new(false),
             delivery_failure: std::sync::Mutex::new(None),
             stream_observations: std::sync::Mutex::new(stream_observations),
+            overlap,
             start_invocation_ids: std::sync::Mutex::new(start_invocation_ids),
             invocation_boundaries: std::sync::Mutex::new(invocation_boundaries),
             position: PublishedPosition {
@@ -158,6 +164,7 @@ impl ReplayState {
             replay_target: AtomicOplogIndex::from_oplog_index(last_oplog_index),
             transition_phase: AtomicReplayTransitionPhase::replaying(),
             state: Mutex::new(CursorState {
+                invocation_overlap,
                 skipped_regions,
                 next_skipped_region,
                 initial_snapshot_skip_end,
@@ -519,15 +526,22 @@ impl ReplayState {
                         ..
                     } => {
                         attachments.boundaries.insert(marker_idx);
-                        let parent = match observation.observation {
+                        let owner = match observation.observation {
                             golem_common::model::durable_stream::StreamConsumerObservation::Guest {
                                 parent_start_index,
-                            } => parent_start_index,
+                                invocation,
+                            } => StreamObservationOwner {
+                                parent: parent_start_index,
+                                invocation,
+                            },
                             golem_common::model::durable_stream::StreamConsumerObservation::Host => {
-                                entity_parent_start_index
+                                StreamObservationOwner {
+                                    parent: entity_parent_start_index,
+                                    invocation: None,
+                                }
                             }
                         };
-                        stream_observations.insert(marker_idx, parent);
+                        stream_observations.insert(marker_idx, owner);
                         None
                     }
                     OplogEntry::StreamSession { record, .. } => {
@@ -564,10 +578,18 @@ impl ReplayState {
                             }
                             _ => None,
                         };
-                        if let Some(StreamConsumerObservation::Guest { parent_start_index }) =
-                            observation
+                        if let Some(StreamConsumerObservation::Guest {
+                            parent_start_index,
+                            invocation,
+                        }) = observation
                         {
-                            stream_observations.insert(marker_idx, parent_start_index);
+                            stream_observations.insert(
+                                marker_idx,
+                                StreamObservationOwner {
+                                    parent: parent_start_index,
+                                    invocation,
+                                },
+                            );
                         }
                         None
                     }

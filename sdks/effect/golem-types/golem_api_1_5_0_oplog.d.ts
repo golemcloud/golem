@@ -344,6 +344,8 @@ declare module 'golem:api/oplog@1.5.0' {
    */
   export type SetRetryPolicyParameters = {
     timestamp: Datetime;
+    /** The durable invocation id of the guest import that made the change */
+    invocationId?: DurableInvocationId;
     policy: NamedRetryPolicy;
   };
   /**
@@ -351,6 +353,8 @@ declare module 'golem:api/oplog@1.5.0' {
    */
   export type RemoveRetryPolicyParameters = {
     timestamp: Datetime;
+    /** The durable invocation id of the guest import that made the change */
+    invocationId?: DurableInvocationId;
     name: string;
   };
   export type QueuedCardEventInstall = {

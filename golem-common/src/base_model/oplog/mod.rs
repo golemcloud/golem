@@ -722,29 +722,36 @@ oplog_entry! {
             last_batch_start: OplogIndex,
         }
     },
-    /// Sets or overwrites a named retry policy (persisted to oplog)
+    /// Sets or overwrites a named retry policy (persisted to oplog). `invocation_id` is the
+    /// durable invocation id of the guest import that made the change, as a `Start` records it:
+    /// replay hands each change to the invocation that made it.
     SetRetryPolicy {
         hint: false
         wit_raw_type: "set-retry-policy-parameters"
         wit_public_type: "set-retry-policy-parameters"
         raw {
             entity_parent_start_index: Option<OplogIndex>,
+            invocation_id: Option<DurableInvocationId>,
             policy: Box<NamedRetryPolicy>,
         }
         public {
+            invocation_id: Option<DurableInvocationId>,
             policy: PublicNamedRetryPolicy,
         }
     },
-    /// Removes a named retry policy by name (persisted to oplog)
+    /// Removes a named retry policy by name (persisted to oplog). `invocation_id` as for
+    /// `SetRetryPolicy`.
     RemoveRetryPolicy {
         hint: false
         wit_raw_type: "remove-retry-policy-parameters"
         wit_public_type: "remove-retry-policy-parameters"
         raw {
             entity_parent_start_index: Option<OplogIndex>,
+            invocation_id: Option<DurableInvocationId>,
             name: String,
         }
         public {
+            invocation_id: Option<DurableInvocationId>,
             name: String,
         }
     },

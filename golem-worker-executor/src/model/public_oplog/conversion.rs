@@ -983,15 +983,26 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 ))
             }
             OplogEntry::SetRetryPolicy {
-                timestamp, policy, ..
+                timestamp,
+                invocation_id,
+                policy,
+                ..
             } => Ok(PublicOplogEntry::SetRetryPolicy(SetRetryPolicyParams {
                 timestamp,
+                invocation_id,
                 policy: (*policy).into(),
             })),
             OplogEntry::RemoveRetryPolicy {
-                timestamp, name, ..
+                timestamp,
+                invocation_id,
+                name,
+                ..
             } => Ok(PublicOplogEntry::RemoveRetryPolicy(
-                RemoveRetryPolicyParams { timestamp, name },
+                RemoveRetryPolicyParams {
+                    timestamp,
+                    invocation_id,
+                    name,
+                },
             )),
             OplogEntry::CardRevoked {
                 timestamp,

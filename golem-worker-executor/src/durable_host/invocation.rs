@@ -215,7 +215,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         if matches!(self.state.store_replay_state, StoreReplayState::Primary) {
             self.state
                 .replay_state
-                .release_retained_starts_at_live_invocation_end()
+                .release_retained_starts_at_live_invocation_end(self.invocation_anchor())
                 .await?;
         }
         let worker = self.public_state.worker();
@@ -1401,7 +1401,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
         if !at_return && matches!(self.state.store_replay_state, StoreReplayState::Primary) {
             self.state
                 .replay_state
-                .release_retained_starts_at_live_invocation_end()
+                .release_retained_starts_at_live_invocation_end(self.invocation_anchor())
                 .await?;
         }
         let worker = self.public_state.worker();
@@ -1585,7 +1585,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
             if !at_return && matches!(self.state.store_replay_state, StoreReplayState::Primary) {
                 self.state
                     .replay_state
-                    .release_retained_starts_at_live_invocation_end()
+                    .release_retained_starts_at_live_invocation_end(self.invocation_anchor())
                     .await?;
             }
             let component_revision = output.component_revision.ok_or_else(|| {

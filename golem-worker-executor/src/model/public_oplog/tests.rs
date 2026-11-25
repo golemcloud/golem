@@ -116,6 +116,7 @@ fn tool_attachment_read_contract_roundtrips() {
             logical_invocation: uuid::Uuid::new_v4().into(),
             observation: StreamConsumerObservation::Guest {
                 parent_start_index: Some(OplogIndex::from_u64(8)),
+                invocation: None,
             },
             ordinal: 1,
             read_attempt_ordinal: 4,
@@ -1351,6 +1352,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
     let agent_entry = oplog
         .add(OplogEntry::remove_retry_policy(
             None,
+            None,
             "test-policy".to_string(),
         ))
         .await
@@ -1401,6 +1403,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
 
     let interleaved_agent_entry = oplog
         .add(OplogEntry::remove_retry_policy(
+            None,
             None,
             "test-policy".to_string(),
         ))
@@ -1504,6 +1507,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
     let entity_marker = oplog
         .add(OplogEntry::remove_retry_policy(
             Some(tool_start),
+            None,
             "test-policy".to_string(),
         ))
         .await
@@ -2038,6 +2042,7 @@ async fn explicit_entity_attribution_rejects_non_start_and_non_entity_anchors() 
     let valid = oplog
         .add(OplogEntry::remove_retry_policy(
             Some(entity_start),
+            None,
             "test-policy".to_string(),
         ))
         .await
@@ -2045,6 +2050,7 @@ async fn explicit_entity_attribution_rejects_non_start_and_non_entity_anchors() 
     let invalid_non_start = oplog
         .add(OplogEntry::remove_retry_policy(
             Some(non_start),
+            None,
             "test-policy".to_string(),
         ))
         .await
@@ -2052,6 +2058,7 @@ async fn explicit_entity_attribution_rejects_non_start_and_non_entity_anchors() 
     let invalid_non_entity = oplog
         .add(OplogEntry::remove_retry_policy(
             Some(non_entity_start),
+            None,
             "test-policy".to_string(),
         ))
         .await

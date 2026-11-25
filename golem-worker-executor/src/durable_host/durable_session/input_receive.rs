@@ -281,13 +281,11 @@ impl PrepareInputObservation {
                 if self.replay.is_in_skipped_region(*index).await? {
                     continue;
                 }
-                let expected = match &record {
-                    StreamSessionRecord::ConsumerItemValue(record) => &record.observation,
-                    StreamSessionRecord::ConsumerTerminal(record)
-                    | StreamSessionRecord::ConsumerOutcome(record) => &record.observation,
-                    _ => unreachable!(),
-                };
-                if recorded_index.replace(*index).is_some() || expected != observation {
+                // The read that prepares a receive need not be the one that consumed it: the
+                // delivering read checks the rest of the recorded observation.
+                if recorded_index.replace(*index).is_some()
+                    || !consumer_observation_mut(&mut record).same_read_boundary(observation)
+                {
                     return Err(WorkerExecutorError::unexpected_oplog_entry(
                         *index,
                         "one matching consumer observation boundary",
@@ -295,6 +293,7 @@ impl PrepareInputObservation {
                     )
                     .into());
                 }
+                self.recorded_delivery.record(*index, observation.clone());
             }
             if recorded_index.is_none() {
                 match &mut record {

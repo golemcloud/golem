@@ -921,6 +921,7 @@ impl CompletionDelivery {
             crate::durable_host::tool::operation::OwnerToolOperations::new(),
             oplog.current_oplog_index().await,
             None,
+            crate::durable_host::replay_state::ReplayOverlap::SERIAL,
         )
         .await?;
         let recorder = CompletionMarkerRecorder::new(oplog, replay_state);

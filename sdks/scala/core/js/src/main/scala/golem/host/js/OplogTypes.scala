@@ -239,16 +239,18 @@ sealed trait JsJumpParameters extends js.Object {
 
 @js.native
 sealed trait JsSetRetryPolicyParameters extends js.Object {
-  def timestamp: JsDatetime      = js.native
-  def policy: JsNamedRetryPolicy = js.native
+  def timestamp: JsDatetime                           = js.native
+  def invocationId: js.UndefOr[JsDurableInvocationId] = js.native
+  def policy: JsNamedRetryPolicy                      = js.native
 }
 
 // --- RemoveRetryPolicyParameters ---
 
 @js.native
 sealed trait JsRemoveRetryPolicyParameters extends js.Object {
-  def timestamp: JsDatetime = js.native
-  def name: String          = js.native
+  def timestamp: JsDatetime                           = js.native
+  def invocationId: js.UndefOr[JsDurableInvocationId] = js.native
+  def name: String                                    = js.native
 }
 
 // --- EndRemoteWriteParameters ---

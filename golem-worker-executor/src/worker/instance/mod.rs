@@ -20,7 +20,7 @@ use super::state_actor::OwnerCommitController;
 use super::tasks::RuntimeAppendTasks;
 use super::{ObservedPrimaryStore, Worker};
 use crate::durable_host::durability::GuestTaskContext;
-use crate::durable_host::replay_state::ReplayState;
+use crate::durable_host::replay_state::{ReplayOverlap, ReplayState};
 use crate::durable_host::tool::operation::{DeferredAdmissionTable, OwnerToolOperations};
 use crate::model::{ExecutionStatus, FailureProvenance};
 use crate::services::active_agents::WorkerComponentCharge;
@@ -429,12 +429,21 @@ impl OwnerExecution {
             .reselect(self.oplog.as_ref(), initial_snapshot_skip_end)
             .await?;
         let horizon = self.oplog.current_oplog_index().await;
+        let overlap = self
+            .generation
+            .read()
+            .await
+            .as_ref()
+            .map_or(ReplayOverlap::SERIAL, |generation| {
+                generation.replay.overlap()
+            });
         self.install_replay_generation_locked(
             deleted_regions,
             initial_snapshot_skip_end,
             baseline,
             horizon,
             self.wallet().await?.tasks.clone(),
+            overlap,
             &boundary,
         )
         .await
@@ -447,6 +456,7 @@ impl OwnerExecution {
         baseline: WalletBaseline,
         horizon: OplogIndex,
         tasks: super::tasks::WorkerTasks,
+        overlap: ReplayOverlap,
         _boundary: &tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<(), WorkerExecutorError> {
         if let Some(generation) = self.generation.read().await.as_ref() {
@@ -478,6 +488,7 @@ impl OwnerExecution {
             self.tool_operations.clone(),
             horizon,
             Some(wallet.clone()),
+            overlap,
         )
         .await
         .inspect_err(|_| wallet.retire())?;

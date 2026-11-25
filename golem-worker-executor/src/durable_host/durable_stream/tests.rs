@@ -1828,6 +1828,7 @@ async fn consumer_reobservation_retains_progress_and_nested_reader_identity() {
     };
     item.observation = StreamConsumerObservation::Guest {
         parent_start_index: None,
+        invocation: None,
     };
     item.recursive_mappings.push(nested.clone());
     live.append_session_record(None, original.clone())
@@ -1841,6 +1842,7 @@ async fn consumer_reobservation_retains_progress_and_nested_reader_identity() {
     item.reobserves = Some(original_index);
     item.observation = StreamConsumerObservation::Guest {
         parent_start_index: Some(OplogIndex::from_u64(42)),
+        invocation: None,
     };
     live.append_session_record(None, replacement.clone())
         .await
@@ -3703,6 +3705,7 @@ async fn reobserved_input_allows_source_loss_overlay() {
     };
     item.observation = golem_common::model::durable_stream::StreamConsumerObservation::Guest {
         parent_start_index: None,
+        invocation: None,
     };
     consumer
         .prepare_consumer_observation(None, record.clone())
@@ -3758,6 +3761,7 @@ async fn reobserved_input_allows_source_loss_overlay() {
                 format_version: STREAM_CONSUMER_RECORD_FORMAT_VERSION,
                 observation: StreamConsumerObservation::Guest {
                     parent_start_index: None,
+                    invocation: None,
                 },
                 reobserves: None,
                 session_key: StreamRegistrationInvocation::Local(key.session_key.idempotency_key),

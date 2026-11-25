@@ -13,6 +13,7 @@ pub(in crate::durable_host::replay_state) fn scope_entry_owner(
         OplogEntry::ToolAttachmentRead { observation, .. } => match observation.observation {
             golem_common::model::durable_stream::StreamConsumerObservation::Guest {
                 parent_start_index,
+                ..
             } => parent_start_index,
             golem_common::model::durable_stream::StreamConsumerObservation::Host => None,
         },
@@ -406,6 +407,15 @@ impl CursorTx<'_> {
             // returned, every replayed call is one the live run made before the export returned,
             // and its `Start` precedes the terminal.
             None if self.st.returned_open_invocation_terminal_at_head() => {
+                Ok(MissingStart::Blocked(BlockedOn::CursorProgress))
+            }
+            // Another invocation that overlaps the claiming one can still consume the head.
+            None if self.head_waits_for_another_invocation(
+                claim
+                    .expected_invocation_id()
+                    .and_then(|id| self.st.owners.invocation_of_anchor(id.anchor)),
+            ) =>
+            {
                 Ok(MissingStart::Blocked(BlockedOn::CursorProgress))
             }
             None => {

@@ -176,9 +176,9 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
       OplogEntry.RecoverySucceeded(ts),
       OplogEntry.Jump(JumpParameters(ts, oplogRegion)),
       OplogEntry.SetRetryPolicy(
-        SetRetryPolicyParameters(ts, "default", 0, """{"nodes":[]}""", """{"nodes":[]}""")
+        SetRetryPolicyParameters(ts, None, "default", 0, """{"nodes":[]}""", """{"nodes":[]}""")
       ),
-      OplogEntry.RemoveRetryPolicy(RemoveRetryPolicyParameters(ts, "default")),
+      OplogEntry.RemoveRetryPolicy(RemoveRetryPolicyParameters(ts, None, "default")),
       OplogEntry.EndRemoteWrite(EndRemoteWriteParameters(ts, BigInt(2))),
       OplogEntry.GrowMemory(GrowMemoryParameters(ts, BigInt(65536))),
       OplogEntry.CancelPendingInvocation(CancelPendingInvocationParameters(ts, invocationUuid)),

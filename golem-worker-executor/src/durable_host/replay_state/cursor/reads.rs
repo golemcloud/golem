@@ -1,3 +1,4 @@
+use super::super::owners::InvocationOwner;
 use super::*;
 
 /// Acceptance predicate of the unconditional positional readers of the Store whose entries are
@@ -11,16 +12,77 @@ use super::*;
 /// - an entry recorded by another Store sharing this cursor (an entity body interleaved with its
 ///   owner). Only that Store's own positional reader may consume it; this reader parks and waits
 ///   for cursor progress (see [`CursorTx::check_parked_positional_read`]).
-pub(super) fn positional_reader_accepts(
+fn positional_reader_accepts(
     scope: Option<OplogIndex>,
+    reader: PositionalInvocation,
 ) -> impl FnMut(&OplogEntry) -> bool {
     move |entry| {
         !CursorTx::is_retainable_start(entry)
+            && !reader.refuses(entry)
             && match entry.entity_attribution() {
                 EntityAttribution::Unattributed => true,
                 EntityAttribution::Agent => scope.is_none(),
                 EntityAttribution::EntityBody(owner) => scope == Some(owner),
             }
+    }
+}
+
+/// The agent invocation of a positional read of the primary Store, and whether the agent's
+/// invocations may overlap.
+#[derive(Debug, Clone, Copy)]
+struct PositionalInvocation {
+    /// The `AgentInvocationStarted` of the reading invocation. `None` for a reader outside any
+    /// invocation, such as the replay driver, and for every entity body: its scope tells its
+    /// records apart.
+    anchor: Option<OplogIndex>,
+    overlap: InvocationOverlap,
+}
+
+impl PositionalInvocation {
+    /// A reader outside any agent invocation: it refuses no entry.
+    const OUTSIDE_INVOCATIONS: Self = Self {
+        anchor: None,
+        overlap: InvocationOverlap::Serial,
+    };
+
+    /// Whether the reader leaves `entry` at the head because it may belong to another
+    /// invocation: a positional entry that records another invocation, and, when invocations
+    /// overlap, an invocation boundary, which only the replay driver or the invocation's own
+    /// terminal read consumes.
+    fn refuses(&self, entry: &OplogEntry) -> bool {
+        let Some(reader) = self.anchor else {
+            return false;
+        };
+        match recorded_positional_invocation(entry) {
+            Some(recorded) => recorded != reader,
+            None => {
+                self.overlap == InvocationOverlap::Overlapping
+                    && matches!(
+                        entry,
+                        OplogEntry::AgentInvocationStarted { .. }
+                            | OplogEntry::AgentInvocationFinished { .. }
+                            | OplogEntry::AgentInvocationFailed { .. }
+                    )
+            }
+        }
+    }
+}
+
+/// The invocation anchor that a positional entry of the primary Store records: the anchor of
+/// the invocation id of a retry-policy change.
+fn recorded_positional_invocation(entry: &OplogEntry) -> Option<OplogIndex> {
+    match entry {
+        OplogEntry::SetRetryPolicy {
+            entity_parent_start_index: None,
+            invocation_id: Some(id),
+            ..
+        }
+        | OplogEntry::RemoveRetryPolicy {
+            entity_parent_start_index: None,
+            invocation_id: Some(id),
+            ..
+        } => Some(id.anchor),
+        _ => None,
     }
 }
 
@@ -34,8 +96,8 @@ pub(super) fn is_active_stream_observation(
         .lock()
         .unwrap()
         .get(&index)
-        .is_some_and(|parent| {
-            parent.is_none_or(|parent| {
+        .is_some_and(|owner| {
+            owner.parent.is_none_or(|parent| {
                 !state.skipped_regions.is_in_deleted_region(parent)
                     && !state
                         .custom_subtrees
@@ -437,6 +499,104 @@ impl CursorTx<'_> {
     }
 }
 
+impl CursorTx<'_> {
+    /// Whether the agent's invocations may overlap in one Store.
+    fn overlapping_invocations(&self) -> bool {
+        self.st.invocation_overlap == InvocationOverlap::Overlapping
+    }
+
+    /// The positional reader of the invocation started at `anchor`.
+    fn positional_invocation(&self, anchor: Option<OplogIndex>) -> PositionalInvocation {
+        PositionalInvocation {
+            anchor,
+            overlap: self.st.invocation_overlap,
+        }
+    }
+
+    /// Whether the entry at the head belongs to an open invocation other than `reader` that can
+    /// still consume it, so a reader of `reader` waits for it. Only when the agent's invocations
+    /// may overlap: then an `AgentInvocationStarted` at the head waits for the replay driver, and
+    /// another invocation's record waits while that invocation's primary guest tasks run.
+    pub fn head_waits_for_another_invocation(&self, reader: Option<OplogIndex>) -> bool {
+        if !self.overlapping_invocations() {
+            return false;
+        }
+        let Some((index, head)) = self.st.replay_buffer.front() else {
+            return false;
+        };
+        if matches!(head, OplogEntry::AgentInvocationStarted { .. }) {
+            return true;
+        }
+        self.head_invocation(*index, head)
+            .is_some_and(|owner| Some(owner) != reader && self.st.owners.can_still_consume(owner))
+    }
+
+    /// The agent invocation that consumes `head`, recorded at `index`, as far as its recorded
+    /// fields tell: the owner of the `Start` that a terminal, a delivery marker or a stream frame
+    /// belongs to, the invocation of a terminal, the invocation a retry-policy change records,
+    /// and the invocation or scope that a guest stream observation records.
+    fn head_invocation(&self, index: OplogIndex, head: &OplogEntry) -> Option<OplogIndex> {
+        let of_start = |start: OplogIndex| match self.st.owners.owner(start)?.invocation {
+            InvocationOwner::Anchor(anchor) => Some(anchor),
+            InvocationOwner::AgentLevel => None,
+        };
+        match head {
+            OplogEntry::End { start_index, .. }
+            | OplogEntry::Cancelled { start_index, .. }
+            | OplogEntry::CompletionDelivered { start_index, .. }
+            | OplogEntry::CompletionDiscarded { start_index, .. } => of_start(*start_index),
+            OplogEntry::HostStreamFrame {
+                parent_start_index, ..
+            } => of_start(*parent_start_index),
+            OplogEntry::AgentInvocationFinished { invocation_id, .. }
+            | OplogEntry::AgentInvocationFailed { invocation_id, .. } => self
+                .st
+                .owners
+                .open_invocation(invocation_id)
+                .map(|(anchor, _)| anchor),
+            entry => recorded_positional_invocation(entry)
+                .and_then(|anchor| self.st.owners.invocation_of_anchor(anchor))
+                .or_else(|| {
+                    let owner = *self
+                        .cursor
+                        .stream_observations
+                        .lock()
+                        .unwrap()
+                        .get(&index)?;
+                    owner.invocation.or_else(|| owner.parent.and_then(of_start))
+                }),
+        }
+    }
+
+    /// For a positional read of `reader` that left the entry at the head: whether it waits for
+    /// another invocation to consume it. An entry the reader refused that no other invocation
+    /// can consume is a divergence.
+    fn head_waits_for_reader(
+        &self,
+        reader: PositionalInvocation,
+    ) -> Result<bool, WorkerExecutorError> {
+        if self.blocked_on_completion_delivery || self.cursor.at_replay_tail() {
+            return Ok(false);
+        }
+        if self.head_waits_for_another_invocation(reader.anchor) {
+            return Ok(true);
+        }
+        match self.st.replay_buffer.front() {
+            Some((index, head)) if reader.refuses(head) => {
+                Err(WorkerExecutorError::unexpected_oplog_entry(
+                    *index,
+                    format!("{head:?} at {index}, which no other open invocation can consume"),
+                    format!(
+                        "an entry of the invocation started at {}",
+                        reader.anchor.unwrap_or(OplogIndex::NONE)
+                    ),
+                ))
+            }
+            _ => Ok(false),
+        }
+    }
+}
+
 impl CursorState {
     pub(super) async fn disposal_admission_refusal(
         &self,
@@ -520,7 +680,10 @@ impl CursorState {
                 self.skipped_regions.find_next_deleted_region(next),
                 OplogIndex::NONE,
                 |entry, _, _| {
-                    positional_reader_accepts(Some(owner))(entry)
+                    positional_reader_accepts(
+                        Some(owner),
+                        PositionalInvocation::OUTSIDE_INVOCATIONS,
+                    )(entry)
                         && !entry.is_hint()
                         && !matches!(entry, OplogEntry::End { .. } | OplogEntry::Cancelled { .. })
                 },
@@ -629,8 +792,8 @@ impl ReplayState {
             .lock()
             .unwrap()
             .iter()
-            .any(|(index, parent)| {
-                *parent == Some(start_index)
+            .any(|(index, owner)| {
+                owner.parent == Some(start_index)
                     && *index <= replay_target
                     && !skipped_regions.is_in_deleted_region(*index)
             })
@@ -926,7 +1089,10 @@ impl ReplayState {
             if let Some(entry) = self
                 .with_tx(async |tx| {
                     let entry = tx
-                        .try_get_oplog_entry(positional_reader_accepts(scope))
+                        .try_get_oplog_entry(positional_reader_accepts(
+                            scope,
+                            PositionalInvocation::OUTSIDE_INVOCATIONS,
+                        ))
                         .await?;
                     if entry.is_none() {
                         tx.check_parked_positional_read(PositionalReader::Ordinary)
@@ -951,9 +1117,15 @@ impl ReplayState {
     /// Atomically classifies the next positional read as either an entry or the replay tail.
     /// A reserved completion-delivery boundary or another Store's entry at the head is waited out
     /// rather than mistaken for the tail.
+    ///
+    /// `invocation` is the `AgentInvocationStarted` of the reading invocation of the primary
+    /// Store. A positional entry that records another invocation is left at the head: the read
+    /// waits for it while that invocation can still consume it and the agent's invocations may
+    /// overlap, and reports a divergence otherwise.
     pub(crate) async fn get_oplog_entry_or_replay_end_with_admission(
         &self,
         scope: Option<OplogIndex>,
+        invocation: Option<OplogIndex>,
         admission: Option<PositionalAdmission>,
     ) -> Result<PositionalRead, WorkerExecutorError> {
         loop {
@@ -1006,15 +1178,18 @@ impl ReplayState {
                 return Err(error);
             }
             let read: Result<Option<PositionalRead>, WorkerExecutorError> = async {
+                let reader = tx.positional_invocation(invocation);
                 let entry = tx
-                    .try_get_oplog_entry(positional_reader_accepts(scope))
+                    .try_get_oplog_entry(positional_reader_accepts(scope, reader))
                     .await?;
                 Ok(match entry {
                     Some((index, entry)) => Some(PositionalRead::Entry(index, entry)),
                     None if tx.cursor.at_replay_tail() => Some(PositionalRead::ReplayEnded),
                     None => {
-                        tx.check_parked_positional_read(PositionalReader::Ordinary)
-                            .await?;
+                        if !tx.head_waits_for_reader(reader)? {
+                            tx.check_parked_positional_read(PositionalReader::Ordinary)
+                                .await?;
+                        }
                         None
                     }
                 })
@@ -1327,7 +1502,10 @@ impl ReplayState {
                                 settlement_after: None,
                             },
                             UnclaimedStarts::Retain,
-                            positional_reader_accepts(None),
+                            positional_reader_accepts(
+                                None,
+                                PositionalInvocation::OUTSIDE_INVOCATIONS,
+                            ),
                         )
                         .await?;
                     match &entry {
@@ -1401,16 +1579,18 @@ impl CursorTx<'_> {
             .st
             .owners
             .open_invocation(&invocation_id)
-            .and_then(|(anchor, open)| Some((anchor, open.export_returned.as_ref()?)))
+            .and_then(|(anchor, open)| Some((anchor, open.export_returned()?)))
         else {
             return Err(WorkerExecutorError::runtime(format!(
                 "the invocation {invocation_id} has no open invocation anchor"
             )));
         };
         export_returned.mark();
+        // When invocations overlap, another invocation may settle before this one's terminal.
+        let other_settles = self.overlapping_invocations();
         let settled_before = |cursor: &ReplayCursor, bound: Option<OplogIndex>| {
             cursor
-                .settled_after(anchor, None)
+                .settled_after(anchor, other_settles.then_some(&invocation_id))
                 .filter(|settled| bound.is_none_or(|bound| *settled < bound))
         };
         let settled_first = |settled: OplogIndex| {
@@ -1440,6 +1620,9 @@ impl CursorTx<'_> {
         if read.is_some() {
             return Ok(read);
         }
+        if self.head_waits_for_another_invocation(Some(anchor)) {
+            return Ok(None);
+        }
         if !self.blocked_on_completion_delivery
             && let Some((index, head)) = self.st.replay_buffer.front()
             && (matches!(head, OplogEntry::AgentInvocationStarted { .. })
@@ -1468,11 +1651,16 @@ impl CursorTx<'_> {
             .st
             .owners
             .open_invocation_at(anchor)
-            .is_none_or(|open| open.id != invocation_id || !open.records_result_at_return())
+            .is_none_or(|open| *open.id() != invocation_id || !open.records_result_at_return())
         {
             return Err(WorkerExecutorError::runtime(format!(
                 "the invocation anchor {anchor} of invocation {invocation_id} is not open"
             )));
+        }
+        // Every primary guest task of the invocation exited: from now on only this close
+        // consumes its records.
+        if let Some(open) = self.st.owners.open_invocation_at_mut(anchor) {
+            open.begin_close();
         }
         if self
             .cursor
@@ -1493,7 +1681,8 @@ impl CursorTx<'_> {
             .await?;
         }
         let settled = self.cursor.settled_after(anchor, Some(&invocation_id));
-        if let Some(other) = self.cursor.settled_after(anchor, None)
+        if !self.overlapping_invocations()
+            && let Some(other) = self.cursor.settled_after(anchor, None)
             && settled.is_none_or(|settled| other < settled)
         {
             return Err(boundary_divergence(
@@ -1511,6 +1700,10 @@ impl CursorTx<'_> {
                 // (`release_retained_starts_at_live_invocation_end`).
                 self.finish_closed_anchor(anchor, self.cursor.replay_target().next());
                 return Ok(Some(SettledAt::ReplayTail));
+            }
+            // Another invocation that overlaps this one consumes its own records.
+            if self.head_waits_for_another_invocation(Some(anchor)) {
+                return Ok(None);
             }
             // An entity body replays in its own Store and can outlive the primary Store's guest
             // tasks, so its entry at the head waits for it while it can still consume it.
@@ -1624,6 +1817,12 @@ impl CursorTx<'_> {
 }
 
 impl ReplayState {
+    /// Whether the readers of this cursor wait for an entry of another open invocation at the
+    /// head, where they report a divergence otherwise, in each revision replay passes through.
+    pub fn overlap(&self) -> ReplayOverlap {
+        self.cursor.overlap.clone()
+    }
+
     /// Opens the invocation anchor of the agent-method or constructor invocation whose
     /// `AgentInvocationStarted` the cursor consumed at `anchor`, the last one it consumed: the
     /// open invocation records its result at the export's return. While the anchor is open, only
@@ -1648,14 +1847,16 @@ impl ReplayState {
                      AgentInvocationStarted is at {last:?}"
                 )));
             }
-            match st.owners.open_invocation_at_mut(anchor) {
-                Some(open) if open.export_returned.is_none() => {
-                    open.export_returned = Some(export_returned.clone());
-                    Ok(())
-                }
-                _ => Err(WorkerExecutorError::runtime(format!(
+            if st
+                .owners
+                .open_invocation_at_mut(anchor)
+                .is_some_and(|open| open.record_result_at_return(export_returned.clone()))
+            {
+                Ok(())
+            } else {
+                Err(WorkerExecutorError::runtime(format!(
                     "the invocation anchor {anchor} was already opened"
-                ))),
+                )))
             }
         })
         .await

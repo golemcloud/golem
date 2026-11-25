@@ -944,14 +944,22 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 last_batch_start: last_batch_start.into(),
                 delivery,
             }),
-            OplogEntry::SetRetryPolicy { policy, .. } => {
-                Entry::SetRetryPolicy(RawSetRetryPolicyParameters {
-                    policy: Some((*policy).into()),
-                })
-            }
-            OplogEntry::RemoveRetryPolicy { name, .. } => {
-                Entry::RemoveRetryPolicy(RawRemoveRetryPolicyParameters { name })
-            }
+            OplogEntry::SetRetryPolicy {
+                policy,
+                invocation_id,
+                ..
+            } => Entry::SetRetryPolicy(RawSetRetryPolicyParameters {
+                policy: Some((*policy).into()),
+                invocation_id: invocation_id.map(Into::into),
+            }),
+            OplogEntry::RemoveRetryPolicy {
+                name,
+                invocation_id,
+                ..
+            } => Entry::RemoveRetryPolicy(RawRemoveRetryPolicyParameters {
+                name,
+                invocation_id: invocation_id.map(Into::into),
+            }),
             OplogEntry::CardRevoked {
                 timestamp,
                 queued_event_index,
@@ -1700,12 +1708,14 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                 Ok(OplogEntry::SetRetryPolicy {
                     timestamp,
                     entity_parent_start_index,
+                    invocation_id: p.invocation_id.map(Into::into),
                     policy: Box::new(policy),
                 })
             }
             Entry::RemoveRetryPolicy(p) => Ok(OplogEntry::RemoveRetryPolicy {
                 timestamp,
                 entity_parent_start_index,
+                invocation_id: p.invocation_id.map(Into::into),
                 name: p.name,
             }),
             Entry::CardRevoked(p) => Ok(OplogEntry::CardRevoked {

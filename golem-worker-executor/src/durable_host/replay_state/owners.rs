@@ -74,26 +74,87 @@ pub(super) struct Orphan(pub(super) String);
 /// An invocation whose `AgentInvocationStarted` the cursor committed and whose close it has not
 /// reached.
 #[derive(Debug)]
-pub(super) struct OpenInvocation {
-    pub(super) id: InvocationId,
-    /// The return signal of an invocation that records its result at the export's return, set
-    /// by `ReplayState::open_invocation_anchor`. Such an invocation closes at its
-    /// `AgentInvocationSettled` or at the replay tail; the others close at their terminal.
-    pub(super) export_returned: Option<ExportReturned>,
+pub struct OpenInvocation {
+    id: InvocationId,
+    phase: OpenInvocationPhase,
+}
+
+/// How far an open invocation got.
+#[derive(Debug)]
+enum OpenInvocationPhase {
+    /// The invocation closes at its terminal.
+    ClosesAtTerminal,
+    /// The invocation records its result at the export's return, with this return signal (set
+    /// by `ReplayState::open_invocation_anchor`). It closes at its `AgentInvocationSettled` or at
+    /// the replay tail.
+    RecordsAtReturn(ExportReturned),
+    /// The close of an invocation that records its result at the export's return began, after
+    /// its primary guest tasks exited: from then on only its close consumes its records.
+    Closing(ExportReturned),
 }
 
 impl OpenInvocation {
+    fn new(id: InvocationId) -> Self {
+        Self {
+            id,
+            phase: OpenInvocationPhase::ClosesAtTerminal,
+        }
+    }
+
+    pub fn id(&self) -> &InvocationId {
+        &self.id
+    }
+
     /// Whether the invocation records its result at the export's return.
-    pub(super) fn records_result_at_return(&self) -> bool {
-        self.export_returned.is_some()
+    pub fn records_result_at_return(&self) -> bool {
+        self.export_returned().is_some()
+    }
+
+    /// The return signal of an invocation that records its result at the export's return.
+    pub fn export_returned(&self) -> Option<&ExportReturned> {
+        match &self.phase {
+            OpenInvocationPhase::ClosesAtTerminal => None,
+            OpenInvocationPhase::RecordsAtReturn(export_returned)
+            | OpenInvocationPhase::Closing(export_returned) => Some(export_returned),
+        }
     }
 
     /// Whether the invocation records its result at the export's return, and its export
     /// returned.
-    pub(super) fn has_returned(&self) -> bool {
-        self.export_returned
-            .as_ref()
+    pub fn has_returned(&self) -> bool {
+        self.export_returned()
             .is_some_and(ExportReturned::is_marked)
+    }
+
+    /// Makes the invocation record its result at the export's return, with the return signal
+    /// `export_returned`. Returns `false` when it already does.
+    pub fn record_result_at_return(&mut self, export_returned: ExportReturned) -> bool {
+        match self.phase {
+            OpenInvocationPhase::ClosesAtTerminal => {
+                self.phase = OpenInvocationPhase::RecordsAtReturn(export_returned);
+                true
+            }
+            OpenInvocationPhase::RecordsAtReturn(_) | OpenInvocationPhase::Closing(_) => false,
+        }
+    }
+
+    /// Begins the close of an invocation that records its result at the export's return: its
+    /// primary guest tasks exited.
+    pub fn begin_close(&mut self) {
+        let phase = std::mem::replace(&mut self.phase, OpenInvocationPhase::ClosesAtTerminal);
+        self.phase = match phase {
+            OpenInvocationPhase::RecordsAtReturn(export_returned)
+            | OpenInvocationPhase::Closing(export_returned) => {
+                OpenInvocationPhase::Closing(export_returned)
+            }
+            OpenInvocationPhase::ClosesAtTerminal => OpenInvocationPhase::ClosesAtTerminal,
+        };
+    }
+
+    /// Whether a guest read of the invocation can still consume its records: its close has not
+    /// begun.
+    fn can_still_consume(&self) -> bool {
+        !matches!(self.phase, OpenInvocationPhase::Closing(_))
     }
 }
 
@@ -329,13 +390,7 @@ impl OwnerMap {
     /// Records the `AgentInvocationStarted` of the invocation `id` committed at `index`: the
     /// invocation is open until [`Self::close`].
     pub(super) fn commit_invocation_started(&mut self, index: OplogIndex, id: InvocationId) {
-        self.open_invocations.insert(
-            index,
-            OpenInvocation {
-                id,
-                export_returned: None,
-            },
-        );
+        self.open_invocations.insert(index, OpenInvocation::new(id));
     }
 
     /// Records a committed terminal of the `Start` at `start_index`.
@@ -397,6 +452,26 @@ impl OwnerMap {
     /// Whether the invocation started at `anchor` is open: it started and did not close.
     pub(super) fn is_open(&self, anchor: OplogIndex) -> bool {
         self.open_invocations.contains_key(&anchor)
+    }
+
+    /// Whether the invocation started at `anchor` is open and its primary guest tasks have not
+    /// exited, so a guest read of the invocation can still consume its records.
+    pub fn can_still_consume(&self, anchor: OplogIndex) -> bool {
+        self.open_invocations
+            .get(&anchor)
+            .is_some_and(OpenInvocation::can_still_consume)
+    }
+
+    /// The invocation that an invocation id anchored at `anchor` belongs to: the invocation
+    /// itself, or the invocation that owns the entity or custom `Start` at `anchor`.
+    pub fn invocation_of_anchor(&self, anchor: OplogIndex) -> Option<OplogIndex> {
+        if self.is_invocation(anchor) {
+            return Some(anchor);
+        }
+        match self.anchor_owner(anchor)?.invocation {
+            InvocationOwner::Anchor(invocation) => Some(invocation),
+            InvocationOwner::AgentLevel => None,
+        }
     }
 
     /// Whether an invocation is open.
@@ -520,6 +595,17 @@ pub(super) enum Class {
     Own,
 }
 
+/// Which retained `Start`s wait for an entity body at the live end of an invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LiveEndWait {
+    None,
+    /// A `Start` of an invocation that already closed waits.
+    Closed,
+    /// A `Start` that the ending invocation closes waits: the invocation stays open in the owner
+    /// map.
+    Ending,
+}
+
 impl super::CursorState {
     /// Whether the entity body started at `body` can still consume its records. It can while it
     /// replays or its `Start` is claimed ahead (active), and while its `Start` is retained and
@@ -634,6 +720,42 @@ impl super::CursorState {
             }
         }
         Ok(own)
+    }
+
+    /// Classifies every retained `Start` for the live end of the invocation started at `ending`,
+    /// whose primary guest tasks have exited, and returns the `Start`s nothing can claim anymore,
+    /// and whether a `Start` that `ending` closes waits for a body. A `Start` of another open
+    /// invocation stays retained for it. A `Start` of an invocation that already closed, which its
+    /// close kept for a body that could still claim it, is classified against that invocation.
+    /// With no `ending` every retained `Start` is its own.
+    pub fn classify_retained_at_live_end(
+        &self,
+        reconstruction_claims: &crate::durable_host::concurrent::ReconstructionClaimState,
+        ending: Option<OplogIndex>,
+    ) -> Result<(BTreeSet<OplogIndex>, LiveEndWait), WorkerExecutorError> {
+        let Some(ending) = ending else {
+            let own = self.classify_retained(reconstruction_claims, None, None, |_| Ok(()))?;
+            return Ok((own, LiveEndWait::None));
+        };
+        let mut own = BTreeSet::new();
+        let mut wait = LiveEndWait::None;
+        let retained: Vec<OplogIndex> = self.starts.retained_keys().copied().collect();
+        for index in retained {
+            let closing = match self.owners.owner(index).map(|owner| owner.invocation) {
+                Some(InvocationOwner::Anchor(owner)) if self.owners.is_closed(owner) => owner,
+                _ => ending,
+            };
+            match self.classify(reconstruction_claims, index, closing, Some(ending)) {
+                Ok(Class::Own) => {
+                    own.insert(index);
+                }
+                Ok(Class::Keep) => {}
+                Ok(Class::Wait) if closing == ending => wait = LiveEndWait::Ending,
+                Ok(Class::Wait) => wait = wait.max(LiveEndWait::Closed),
+                Err(divergence) => return Err(boundary_divergence(index, divergence)),
+            }
+        }
+        Ok((own, wait))
     }
 
     /// Classifies the retained `Start` at `index` for the close of the invocation started at

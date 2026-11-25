@@ -326,6 +326,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 .replay_state
                 .get_oplog_entry_or_replay_end_with_admission(
                     self.entity_parent_start_index(),
+                    self.entity_parent_start_index()
+                        .is_none()
+                        .then(|| self.invocation_anchor())
+                        .flatten(),
                     self.entity_tool_operation()
                         .map(|operation| (operation, request)),
                 )

@@ -654,12 +654,14 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                     named_policy.try_into()?;
                 Ok(PublicOplogEntry::SetRetryPolicy(SetRetryPolicyParams {
                     timestamp: params.timestamp.ok_or("Missing timestamp field")?.into(),
+                    invocation_id: params.invocation_id.map(Into::into),
                     policy: internal.into(),
                 }))
             }
             oplog_entry::Entry::RemoveRetryPolicy(params) => Ok(
                 PublicOplogEntry::RemoveRetryPolicy(RemoveRetryPolicyParams {
                     timestamp: params.timestamp.ok_or("Missing timestamp field")?.into(),
+                    invocation_id: params.invocation_id.map(Into::into),
                     name: params.policy_name,
                 }),
             ),
@@ -1436,6 +1438,7 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                         golem_api_grpc::proto::golem::worker::SetRetryPolicyParameters {
                             timestamp: Some(params.timestamp.into()),
                             named_policy: Some(internal.into()),
+                            invocation_id: params.invocation_id.map(Into::into),
                         },
                     )),
                 }
@@ -1446,6 +1449,7 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                         golem_api_grpc::proto::golem::worker::RemoveRetryPolicyParameters {
                             timestamp: Some(params.timestamp.into()),
                             policy_name: params.name,
+                            invocation_id: params.invocation_id.map(Into::into),
                         },
                     )),
                 }
@@ -2386,11 +2390,13 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
             PublicOplogEntry::SetRetryPolicy(p) => Ok(OplogEntry::SetRetryPolicy {
                 timestamp: p.timestamp,
                 entity_parent_start_index: None,
+                invocation_id: p.invocation_id,
                 policy: Box::new(p.policy.into()),
             }),
             PublicOplogEntry::RemoveRetryPolicy(p) => Ok(OplogEntry::RemoveRetryPolicy {
                 timestamp: p.timestamp,
                 entity_parent_start_index: None,
+                invocation_id: p.invocation_id,
                 name: p.name,
             }),
             PublicOplogEntry::CardRevoked(p) => Ok(OplogEntry::CardRevoked {
