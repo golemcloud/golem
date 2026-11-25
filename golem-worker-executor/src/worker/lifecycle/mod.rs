@@ -1199,13 +1199,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .iter()
             .any(|pending| pending.has_idempotency_key(&idempotency_key))
         {
-            return Ok(
-                if status.current_idempotency_key() == Some(&idempotency_key) {
-                    CancelInvocationOutcome::Running
-                } else {
-                    CancelInvocationOutcome::NotPending
-                },
-            );
+            return Ok(if status.is_executing(&idempotency_key) {
+                CancelInvocationOutcome::Running
+            } else {
+                CancelInvocationOutcome::NotPending
+            });
         }
 
         let withdrawn = self

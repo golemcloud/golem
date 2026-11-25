@@ -575,17 +575,21 @@ fn a_rejection_after_the_result_is_an_ordinary_trap_of_the_agent() {
     let folded_status = |after_result| {
         let running = AgentStatusRecord {
             status: AgentStatus::Running,
-            running: current.map(|key| golem_common::model::RunningInvocation {
-                key,
-                request: golem_common::model::InvocationRequestRef {
-                    index: OplogIndex::INITIAL,
-                    accepted_at: Timestamp::from(0),
-                    operation: None,
-                },
-                returned: None,
-                last_change: OplogIndex::INITIAL,
-                last_change_at: Timestamp::from(0),
-            }),
+            running: {
+                let mut running = golem_common::model::RunningInvocations::default();
+                if let Some(key) = current {
+                    running.start(
+                        key,
+                        golem_common::model::InvocationRequestRef {
+                            index: OplogIndex::INITIAL,
+                            accepted_at: Timestamp::from(0),
+                            operation: None,
+                        },
+                        Timestamp::from(0),
+                    );
+                }
+                running
+            },
             ..AgentStatusRecord::default()
         };
         let error = OplogEntry::error(
@@ -2545,19 +2549,17 @@ fn shard_assignment_recovery_skips_suspended_workers_without_pending_work() {
 fn shard_assignment_recovery_preserves_explicit_interrupt_with_pending_work() {
     let mut status = AgentStatusRecord {
         status: AgentStatus::Interrupted,
-        running: Some(golem_common::model::RunningInvocation {
-            key: Uuid::new_v4().into(),
-            request: golem_common::model::InvocationRequestRef {
-                index: golem_common::model::OplogIndex::INITIAL,
-                accepted_at: golem_common::model::Timestamp::from(0),
-                operation: None,
-            },
-            returned: None,
-            last_change: golem_common::model::OplogIndex::INITIAL,
-            last_change_at: golem_common::model::Timestamp::from(0),
-        }),
         ..AgentStatusRecord::default()
     };
+    status.running.start(
+        Uuid::new_v4().into(),
+        golem_common::model::InvocationRequestRef {
+            index: golem_common::model::OplogIndex::INITIAL,
+            accepted_at: golem_common::model::Timestamp::from(0),
+            operation: None,
+        },
+        golem_common::model::Timestamp::from(0),
+    );
     assert!(!should_restart_after_shard_assignment_change(&status));
 
     status.pending_invocations.push(PendingInvocationRef {

@@ -2676,12 +2676,17 @@ entry and gives it its own copy of the ordinals.
 Loop-owned writers write the loop's entry explicitly. Custom-durability maps stay Store-level,
 keyed by start index and scope ID, and each record names its owner key.
 
-- **Tail work.** Settlement and the idle check read only the per-worker `TailWorkTracker`
-  (`tail_work.rs`). Each entry also counts the activities of trackers obtained while it was
-  attributed (`tail_work_tracker()` returns a tracker `counting_on` the entry's count). A task
+- **Tail work.** Each entry counts the activities of trackers obtained while it was attributed
+  (`tail_work_tracker()` returns a tracker `counting_on` the entry's count, `tail_work.rs`). A task
   that parks across a settlement and resumes while the loop runs a later invocation counts on
   that later invocation from then on (`set_loop_invocation_start_index` sets the tracker's
-  current invocation), and the `Start`s it records carry that invocation as `driver`.
+  current invocation), and the `Start`s it records carry that invocation as `driver`. The entry's
+  counter closes when the invocation settles (`Invocations::close`): work that starts on it later
+  counts on the driving invocation too, and work that starts or resumes while the loop runs no
+  invocation is agent-level work. The drain settles on the invocation's own count and the
+  agent-level count (`TailWorkCounts`), never on another open invocation's work. The serial loop
+  drives the Store only inside an invocation, so agent-level work drains in the next drain; the
+  idle check reads the per-worker total.
 - **Retry policy scopes.** `golem:api/retry-scope` `retry-policy-scope` opens a named policy for the
   calling task (`golem/retry_scope.rs`). It lives in the task's `GuestTaskContext`, so subtasks
   created while it is open and host calls started while it is open keep it. Policy resolution
@@ -2998,8 +3003,11 @@ an open invocation's reader is a divergence. Unit tests: `replay_state/tests.rs`
 `a_guest_stream_read_of_another_overlapping_invocation_holds_the_settlement_walk`), and
 `retry_api.rs::a_replayed_change_of_another_guest_call_is_a_divergence`.
 
-The status fold keeps the agent `Running` from a terminal with `awaits_settlement` until its
-`AgentInvocationSettled` (`AgentStatusRecord::settling_invocation`), so interrupts,
+The status fold keeps every invocation that started and has not settled in one set
+(`AgentStatusRecord::running`, a `RunningInvocations` keyed by the `AgentInvocationStarted`
+index), each `Executing` until its terminal and `Settling` from a terminal with
+`awaits_settlement` until its `AgentInvocationSettled`. The agent is `Running` while the set is
+not empty, so interrupts,
 `simulated_crash`, assignment recovery after an executor crash and retirement treat a draining
 agent as running; after a restart the drain resumes without an outside activation. Lifecycle
 predicates for "a result is recorded and the drain has not settled" use that status, not the
@@ -3007,10 +3015,12 @@ Store's `result_recorded_at_return` flag, which stays set after `Settled`.
 
 A give-up during the drain never replaces the recorded result, but it is visible. The trap handler
 records the give-up `Error` with an exhausted retry state (`drain_give_up_retry_state`). The
-invocation result fold keeps the settling result (`InvocationRequests::settling`, mirrored as
-`AgentStatusRecord::settling_result` and in the persisted result index metadata) and turns a
-`Completed` result into `InvocationEnd::BackgroundFailed { failure }` at an exhausted `Error` that
-names no invocation and no entity body, or at an `Exited`, while no invocation runs. `terminal`
+invocation result fold keeps each settling result in the same set (`InvocationRequests::running`,
+stored as `AgentStatusRecord::running` and in the persisted result index metadata) and turns every
+`Completed` result that settles into `InvocationEnd::BackgroundFailed { failure }` at an exhausted
+`Error` that names no invocation and no entity body, or at an `Exited`. A rejection ends the
+executing invocation it names; an `Exited` fails the executing invocations and keeps them in the
+set. `terminal`
 stays the `AgentInvocationFinished`, so every reader of the recorded result still finds it. The
 background failure stays when a revived agent later writes `Settled`: every result changes at the
 entry being folded, and the recent results (`InvocationResultMembership`) are ordered by that last

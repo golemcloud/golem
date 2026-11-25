@@ -262,7 +262,12 @@ The task becomes active before performing effects or appending a terminal, and s
 for it before settling that invocation: before `AgentInvocationSettled` for an invocation that
 records its result at the export's return, before `AgentInvocationFinished` for the others. Work
 that must survive a restart belongs in the oplog, not in a task.
-A resumed task counts on the invocation the loop runs when it resumes, not on its spawner. Every
+A resumed task counts on the invocation the loop runs when it resumes, not on its spawner, and so
+does work that starts on a tracker of an invocation that already settled. Work that starts or
+resumes after its invocation settled while the loop runs no invocation is agent-level work. An
+invocation settles on its own count and the agent-level count (`TailWorkTracker::counts`), never
+on the work of another open invocation; the serial loop drives the Store only inside an
+invocation, so agent-level work drains there. Every
 `Start` that code not attributed to the loop's invocation records (a resumed task of an earlier
 invocation, or agent-level work) carries `driver` = the `AgentInvocationStarted` of the loop's
 invocation (`PrivateDurableWorkerState::recording_driver`); the loop's own calls and snapshotting

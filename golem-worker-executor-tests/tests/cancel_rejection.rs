@@ -705,11 +705,10 @@ async fn cancel_decides_before_reading_recent_results(
         .unwrap()
         .primary();
     tokio::time::timeout(std::time::Duration::from_secs(60), async {
-        while counter_worker
+        while !counter_worker
             .get_last_known_status()
             .await
-            .current_idempotency_key()
-            != Some(&running)
+            .is_executing(&running)
         {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }

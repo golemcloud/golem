@@ -347,18 +347,6 @@ impl InvocationResultPosition {
     }
 }
 
-/// The invocation whose result was recorded at the export's return and whose background work has
-/// not settled: its `AgentInvocationFinished` or `AgentInvocationFailed` awaits settlement and no
-/// `AgentInvocationSettled` followed it.
-#[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
-#[desert(evolution())]
-pub struct SettlingInvocation {
-    pub key: InvocationId,
-    /// The position of the invocation's result: the recorded result, or
-    /// [`InvocationEnd::BackgroundFailed`] after the agent gave up during the background work.
-    pub result: InvocationResultPosition,
-}
-
 /// The accepted request of an invocation that has no result yet.
 #[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
 #[desert(evolution())]
@@ -373,18 +361,244 @@ pub struct InvocationRequestRef {
     pub operation: Option<InvocationOperation>,
 }
 
-/// The invocation that runs now.
+/// An invocation that started and has not settled.
 #[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
 #[desert(evolution())]
 pub struct RunningInvocation {
-    pub key: InvocationId,
-    /// `index` is the `AgentInvocationStarted` entry.
-    pub request: InvocationRequestRef,
-    pub returned: Option<OplogIndex>,
-    /// The last entry that changed the invocation's state: its start, a retry, an interruption
-    /// or a suspension.
-    pub last_change: OplogIndex,
-    pub last_change_at: Timestamp,
+    key: InvocationId,
+    request: InvocationRequestRef,
+    phase: RunningPhase,
+}
+
+impl RunningInvocation {
+    pub fn key(&self) -> &InvocationId {
+        &self.key
+    }
+
+    /// The accepted request. Its `index` is the `AgentInvocationStarted` entry.
+    pub fn request(&self) -> &InvocationRequestRef {
+        &self.request
+    }
+
+    pub fn phase(&self) -> &RunningPhase {
+        &self.phase
+    }
+
+    /// Whether the invocation has no result yet.
+    pub fn is_executing(&self) -> bool {
+        matches!(self.phase, RunningPhase::Executing { .. })
+    }
+
+    /// The `AgentInvocationReturned` entry of an executing invocation whose returned value was
+    /// recorded before its result.
+    pub fn returned(&self) -> Option<OplogIndex> {
+        match &self.phase {
+            RunningPhase::Executing { returned, .. } => *returned,
+            RunningPhase::Settling { .. } => None,
+        }
+    }
+}
+
+/// How far a running invocation got.
+#[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
+pub enum RunningPhase {
+    /// The invocation has no result yet. `last_change` is the last entry that changed its state:
+    /// its start, a retry, an interruption or a suspension. `returned` is its
+    /// `AgentInvocationReturned` entry, when its returned value was recorded before its result.
+    Executing {
+        last_change: OplogIndex,
+        last_change_at: Timestamp,
+        returned: Option<OplogIndex>,
+    },
+    /// The invocation's result was recorded at the export's return
+    /// (`AgentInvocationFinished` or `AgentInvocationFailed` with `awaits_settlement`) and its
+    /// background work has not settled: no `AgentInvocationSettled` followed it. `result` is the
+    /// position of the recorded result, or [`InvocationEnd::BackgroundFailed`] after the agent
+    /// gave up during the background work.
+    Settling { result: InvocationResultPosition },
+}
+
+/// The invocations that started and have not settled, by their `AgentInvocationStarted` entry.
+/// The agent runs while it holds one.
+#[derive(Clone, Debug, Default, PartialEq, Eq, BinaryCodec)]
+#[desert(evolution())]
+pub struct RunningInvocations {
+    by_start: std::collections::BTreeMap<OplogIndex, RunningInvocation>,
+}
+
+impl RunningInvocations {
+    /// Starts the invocation `key` of `request`, whose `index` is its `AgentInvocationStarted`
+    /// entry, written at `started_at`.
+    pub fn start(
+        &mut self,
+        key: InvocationId,
+        request: InvocationRequestRef,
+        started_at: Timestamp,
+    ) {
+        let index = request.index;
+        self.by_start.insert(
+            index,
+            RunningInvocation {
+                key,
+                request,
+                phase: RunningPhase::Executing {
+                    last_change: index,
+                    last_change_at: started_at,
+                    returned: None,
+                },
+            },
+        );
+    }
+
+    /// Ends the invocation `key` at its recorded result. An invocation whose result awaits
+    /// settlement settles with `settling`, also when its start was not seen; any other leaves the
+    /// running invocations.
+    pub fn end(&mut self, key: &InvocationId, settling: Option<InvocationResultPosition>) {
+        let start = self.start_of(key);
+        match (start, settling) {
+            (Some(start), Some(result)) => {
+                if let Some(running) = self.by_start.get_mut(&start) {
+                    running.phase = RunningPhase::Settling { result };
+                }
+            }
+            (None, Some(result)) => {
+                let request = InvocationRequestRef {
+                    index: result.request.unwrap_or(result.terminal),
+                    accepted_at: result.accepted_at.unwrap_or(result.changed_at),
+                    operation: result.operation.clone(),
+                };
+                self.by_start.insert(
+                    request.index,
+                    RunningInvocation {
+                        key: *key,
+                        request,
+                        phase: RunningPhase::Settling { result },
+                    },
+                );
+            }
+            (Some(start), None) => {
+                self.by_start.remove(&start);
+            }
+            (None, None) => {}
+        }
+    }
+
+    /// Settles the invocation `key`: its `AgentInvocationSettled`.
+    pub fn settle(&mut self, key: &InvocationId) {
+        if let Some(start) = self.start_of(key) {
+            self.by_start.remove(&start);
+        }
+    }
+
+    /// Records the `AgentInvocationReturned` entry at `index` of the executing invocation `key`.
+    pub fn record_returned(&mut self, key: &InvocationId, index: OplogIndex) {
+        if let Some(RunningPhase::Executing { returned, .. }) = self
+            .by_start
+            .values_mut()
+            .find(|running| running.key == *key)
+            .map(|running| &mut running.phase)
+        {
+            *returned = Some(index);
+        }
+    }
+
+    /// Records that the entry at `index`, written at `changed_at`, changed the state of the
+    /// executing invocation `key`.
+    pub fn record_change(&mut self, key: &InvocationId, index: OplogIndex, changed_at: Timestamp) {
+        if let Some(running) = self
+            .by_start
+            .values_mut()
+            .find(|running| running.key == *key)
+        {
+            running.record_change(index, changed_at);
+        }
+    }
+
+    /// Records that the entry at `index`, written at `changed_at`, changed the state of every
+    /// executing invocation: an interruption, a suspension, a resumption or a jump.
+    pub fn record_change_of_all(&mut self, index: OplogIndex, changed_at: Timestamp) {
+        for running in self.by_start.values_mut() {
+            running.record_change(index, changed_at);
+        }
+    }
+
+    /// Makes every settling successful result [`InvocationEnd::BackgroundFailed`] at the give-up
+    /// entry `failure`, written at `changed_at`, and returns the changed results. The first
+    /// give-up stays the failure.
+    pub fn fail_settling(
+        &mut self,
+        failure: OplogIndex,
+        changed_at: Timestamp,
+    ) -> Vec<(InvocationId, InvocationResultPosition)> {
+        self.by_start
+            .values_mut()
+            .filter_map(|running| match &mut running.phase {
+                RunningPhase::Settling { result } if result.end == InvocationEnd::Completed => {
+                    *result = InvocationResultPosition {
+                        end: InvocationEnd::BackgroundFailed { failure },
+                        changed_at,
+                        ..result.clone()
+                    };
+                    Some((running.key, result.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The running invocation `key`, executing or settling.
+    pub fn get(&self, key: &InvocationId) -> Option<&RunningInvocation> {
+        self.by_start.values().find(|running| running.key == *key)
+    }
+
+    /// Whether the invocation `key` started and has no result yet.
+    pub fn is_executing(&self, key: &InvocationId) -> bool {
+        self.get(key).is_some_and(RunningInvocation::is_executing)
+    }
+
+    /// The invocations that have no result yet, in the order they started.
+    pub fn executing(&self) -> impl Iterator<Item = &RunningInvocation> {
+        self.by_start
+            .values()
+            .filter(|running| running.is_executing())
+    }
+
+    /// The invocations whose background work has not settled, in the order they started.
+    pub fn settling(&self) -> impl Iterator<Item = &RunningInvocation> {
+        self.by_start
+            .values()
+            .filter(|running| !running.is_executing())
+    }
+
+    /// Every running invocation, in the order they started.
+    pub fn iter(&self) -> impl Iterator<Item = &RunningInvocation> {
+        self.by_start.values()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_start.is_empty()
+    }
+
+    fn start_of(&self, key: &InvocationId) -> Option<OplogIndex> {
+        self.by_start
+            .iter()
+            .find(|(_, running)| running.key == *key)
+            .map(|(start, _)| *start)
+    }
+}
+
+impl RunningInvocation {
+    fn record_change(&mut self, index: OplogIndex, changed_at: Timestamp) {
+        if let RunningPhase::Executing {
+            last_change,
+            last_change_at,
+            ..
+        } = &mut self.phase
+        {
+            *last_change = index;
+            *last_change_at = changed_at;
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
@@ -768,17 +982,11 @@ pub struct AgentStatusRecord {
         (crate::model::durable_stream::StreamRecordReference, u64),
         Vec<crate::model::durable_stream::StreamConsumerCancelIntentRecord>,
     >,
-    pub running: Option<RunningInvocation>,
+    /// The invocations that started and have not settled.
+    pub running: RunningInvocations,
     /// The last invocation cancelled again while it was neither pending nor running. A rejection
     /// `Error` that follows it in a later fold does not replace its earlier cancellation.
     pub withdrawn_again: Option<InvocationId>,
-    /// The invocation whose result was recorded at the export's return and whose background work
-    /// has not settled: its `AgentInvocationFinished` or `AgentInvocationFailed` awaits settlement
-    /// and no `AgentInvocationSettled` followed it. The agent runs while this is set.
-    pub settling_invocation: Option<InvocationId>,
-    /// The settling invocation as the invocation result fold sees it, with the position of its
-    /// recorded result, so a give-up in a later fold is attributed to it.
-    pub settling_result: Option<SettlingInvocation>,
     pub component_revision: ComponentRevision,
     pub component_size: u64,
     pub total_linear_memory_size: u64,
@@ -857,10 +1065,8 @@ impl Default for AgentStatusRecord {
             ephemeral_execution_begun: false,
             never_live: false,
             pending_durable_stream_cancellations: HashMap::new(),
-            running: None,
+            running: RunningInvocations::default(),
             withdrawn_again: None,
-            settling_invocation: None,
-            settling_result: None,
             component_revision: ComponentRevision::INITIAL,
             component_size: 0,
             total_linear_memory_size: 0,
@@ -1523,9 +1729,9 @@ impl AgentStatusRecord {
         self.never_live.then_some(self.status)
     }
 
-    /// The idempotency key of the running invocation.
-    pub fn current_idempotency_key(&self) -> Option<&InvocationId> {
-        self.running.as_ref().map(|running| &running.key)
+    /// Whether the invocation `key` started and has no result yet.
+    pub fn is_executing(&self, key: &InvocationId) -> bool {
+        self.running.is_executing(key)
     }
 
     pub fn has_pending_work(&self, now: Timestamp) -> bool {

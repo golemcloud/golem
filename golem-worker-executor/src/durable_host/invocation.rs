@@ -1613,9 +1613,8 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                 .get_repaired_status()
                 .await?
                 .running
-                .as_ref()
-                .filter(|running| running.key == invocation_id)
-                .and_then(|running| running.returned);
+                .get(&invocation_id)
+                .and_then(|running| running.returned());
             let finished_index = self
                 .public_state
                 .worker()

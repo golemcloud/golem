@@ -1139,7 +1139,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                                             break 'outer;
                                         }
                                         if matches!(kind, InterruptKind::Interrupt(_))
-                                            && let Some(key) = status.current_idempotency_key().copied()
+                                            && let Some(key) = status.running.executing().next().map(|running| *running.key())
                                         {
                                             self.parent
                                                 .store_invocation_failure(
@@ -1147,20 +1147,22 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                                                     &TrapType::Interrupt(kind),
                                                 )
                                                 .await;
-                                            self.parent.event_service().emit_invocation_finished(
-                                                "interrupted during retry",
-                                                &key,
-                                                retry_was_live,
-                                            );
+                                            for running in status.running.executing() {
+                                                self.parent.event_service().emit_invocation_finished(
+                                                    "interrupted during retry",
+                                                    running.key(),
+                                                    retry_was_live,
+                                                );
+                                            }
                                         } else if matches!(kind, InterruptKind::Interrupt(_))
-                                            && status.settling_invocation.is_some()
+                                            && let Some(settling) = status.running.settling().next().map(|running| *running.key())
                                         {
                                             // Like an interrupt of the running drain, this fails
                                             // the queued invocations and keeps the recorded
                                             // result, which is no longer the current invocation.
                                             self.parent
                                                 .store_queued_invocation_failures(
-                                                    status.settling_invocation.as_ref(),
+                                                    Some(&settling),
                                                     &TrapType::Interrupt(kind),
                                                 )
                                                 .await;

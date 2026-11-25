@@ -22,6 +22,7 @@ use crate::services::oplog::UnreadableOplog;
 use crate::services::oplog::{Oplog, OplogService, ScanPage};
 use crate::services::{HasComponentService, HasConfig, HasOplogService};
 use crate::worker::snapshot_selection::names_in_use;
+use crate::worker::status::fields::RunningAfter;
 use crate::worker::status::{
     InvocationRequests, StatusOplogReader, calculate_last_known_status,
     calculate_last_known_status_for_existing_worker,
@@ -65,7 +66,7 @@ use golem_common::model::{
 };
 use golem_common::model::{
     InvocationEnd, InvocationOperation, InvocationRequestRef, InvocationResultMembership,
-    InvocationResultPosition, RunningInvocation, SettlingInvocation,
+    InvocationResultPosition, RunningInvocation, RunningPhase,
 };
 use golem_common::read_only_lock;
 use golem_common::resource_runtime::ResourceTypeId;
@@ -1700,13 +1701,13 @@ fn recovery_success_in_deleted_region_must_not_clear_failure() {
     }])
     .build();
 
-    let (status, last_error_kind, retry_state, _, _, _) = calculate_latest_worker_status(
+    let (status, last_error_kind, retry_state, _, _) = calculate_latest_worker_status(
         AgentStatus::Idle,
         None,
         HashMap::new(),
         HashMap::new(),
         None,
-        None,
+        &running_after(&deleted_regions, &entries),
         &RetryConfig::default(),
         &DeletedRegions::default(),
         &deleted_regions,
@@ -1762,13 +1763,13 @@ fn recovery_success_preserves_retry_state_from_skipped_region() {
     }])
     .build();
 
-    let (_, _, retry_state, _, _, _) = calculate_latest_worker_status(
+    let (_, _, retry_state, _, _) = calculate_latest_worker_status(
         AgentStatus::Idle,
         None,
         HashMap::new(),
         HashMap::new(),
         None,
-        None,
+        &running_after(&DeletedRegions::default(), &entries),
         &RetryConfig::default(),
         &skipped_regions,
         &DeletedRegions::default(),
@@ -1838,13 +1839,13 @@ fn retry_deadline_belongs_to_the_waiting_call_until_its_terminal() {
         ),
     ]);
 
-    let (_, _, _, retry_at, _, _) = calculate_latest_worker_status(
+    let (_, _, _, retry_at, _) = calculate_latest_worker_status(
         AgentStatus::Running,
         None,
         HashMap::new(),
         HashMap::new(),
         None,
-        None,
+        &running_after(&DeletedRegions::default(), &entries),
         &RetryConfig::default(),
         &DeletedRegions::default(),
         &DeletedRegions::default(),
@@ -1880,13 +1881,13 @@ fn repeated_infrastructure_recovery_failures_do_not_consume_invocation_retry_sta
                 None,
             ),
         )]);
-        let (status, kind, updated_retry_state, _, _, _) = calculate_latest_worker_status(
+        let (status, kind, updated_retry_state, _, _) = calculate_latest_worker_status(
             AgentStatus::Retrying,
             Some(OplogErrorKind::Recovery),
             retry_state,
             HashMap::new(),
             None,
-            None,
+            &running_after(&DeletedRegions::default(), &entries),
             &RetryConfig::default(),
             &DeletedRegions::default(),
             &DeletedRegions::default(),
@@ -2043,7 +2044,7 @@ fn invocation_local_failure_does_not_hide_unresolved_recovery_or_preserve_retry_
         ),
     )]);
     for recovery in [false, true] {
-        let (status, kind, retries, _, _, _) = calculate_latest_worker_status(
+        let (status, kind, retries, _, _) = calculate_latest_worker_status(
             AgentStatus::Retrying,
             Some(if recovery {
                 OplogErrorKind::Recovery
@@ -2053,7 +2054,7 @@ fn invocation_local_failure_does_not_hide_unresolved_recovery_or_preserve_retry_
             HashMap::from([(anchor, RetryPolicyState::Counter(2))]),
             HashMap::new(),
             None,
-            None,
+            &running_after(&DeletedRegions::default(), &entries),
             &RetryConfig::default(),
             &DeletedRegions::default(),
             &DeletedRegions::default(),
@@ -2123,8 +2124,7 @@ async fn background_work_after_invocation_result_runs_until_settled() {
         .add(
             OplogEntry::agent_invocation_settled(invocation, 17),
             |mut status| {
-                status.settling_invocation = None;
-                status.settling_result = None;
+                status.running.settle(&invocation);
                 status.status = AgentStatus::Idle;
                 status
             },
@@ -2148,7 +2148,7 @@ async fn background_work_after_invocation_result_runs_until_settled() {
             HashMap::new(),
             HashMap::new(),
             None,
-            None,
+            &running_after(&DeletedRegions::default(), &entries),
             &RetryConfig::default(),
             &DeletedRegions::default(),
             &DeletedRegions::default(),
@@ -2178,13 +2178,20 @@ fn an_unsettled_result_keeps_the_agent_running_through_lifecycle_hints_until_it_
             .enumerate()
             .map(|(idx, entry)| (OplogIndex::from_u64(idx as u64 + 2), entry.clone()))
             .collect::<BTreeMap<_, _>>();
-        let (status, _, _, _, _, settling) = calculate_latest_worker_status(
+        let mut requests = InvocationRequests::default();
+        let running_after = fold_invocation_result_entries(
+            &mut requests,
+            &DeletedRegions::default(),
+            &entries,
+            |_, _| {},
+        );
+        let (status, _, _, _, _) = calculate_latest_worker_status(
             AgentStatus::Running,
             None,
             HashMap::new(),
             HashMap::new(),
             None,
-            None,
+            &running_after,
             &RetryConfig::default(),
             &DeletedRegions::default(),
             &DeletedRegions::default(),
@@ -2192,6 +2199,11 @@ fn an_unsettled_result_keeps_the_agent_running_through_lifecycle_hints_until_it_
             &mut None,
             &mut None,
         );
+        let settling = requests
+            .running
+            .settling()
+            .next()
+            .map(|running| *running.key());
         (status, settling)
     };
     let failed = OplogEntry::agent_invocation_failed(
@@ -2250,7 +2262,7 @@ fn settled_clears_an_invocation_retry_but_not_an_unresolved_recovery() {
         OplogEntry::agent_invocation_settled(InvocationId(Uuid::new_v4()), 3),
     )]);
     for recovery in [false, true] {
-        let (status, kind, retries, _, _, _) = calculate_latest_worker_status(
+        let (status, kind, retries, _, _) = calculate_latest_worker_status(
             AgentStatus::Retrying,
             Some(if recovery {
                 OplogErrorKind::Recovery
@@ -2260,7 +2272,7 @@ fn settled_clears_an_invocation_retry_but_not_an_unresolved_recovery() {
             HashMap::from([(anchor, RetryPolicyState::Counter(2))]),
             HashMap::new(),
             None,
-            None,
+            &running_after(&DeletedRegions::default(), &entries),
             &RetryConfig::default(),
             &DeletedRegions::default(),
             &DeletedRegions::default(),
@@ -2369,9 +2381,12 @@ fn recovery_errors_are_not_invocation_results() {
     );
 
     assert!(results.is_empty());
-    let running = requests.current.expect("the invocation still runs");
-    assert_eq!(running.key, key);
-    assert_eq!(running.request.index, OplogIndex::from_u64(1));
+    let running = requests
+        .running
+        .get(&key)
+        .expect("the invocation still runs");
+    assert!(running.is_executing());
+    assert_eq!(running.request().index, OplogIndex::from_u64(1));
 }
 
 fn started_invocation(key: &InvocationId) -> OplogEntry {
@@ -2429,7 +2444,14 @@ fn fold_results(
         &entries,
         |key, position| results.push((*key, (position.terminal, position.request))),
     );
-    (results, requests.current.map(|running| running.key))
+    (
+        results,
+        requests
+            .running
+            .executing()
+            .next()
+            .map(|running| *running.key()),
+    )
 }
 
 fn result(terminal: u64, request: Option<u64>) -> FoldedResult {
@@ -2580,12 +2602,10 @@ fn a_give_up_while_a_result_settles_is_its_background_failure() {
             fold_ends(&mut requests, 3, vec![give_up]),
             vec![(key, background_failed(3), index(2))]
         );
-        assert!(
-            requests
-                .settling
-                .as_ref()
-                .is_some_and(|settling| settling.result.end == background_failed(3))
-        );
+        assert!(requests.running.get(&key).is_some_and(|running| matches!(
+            running.phase(),
+            RunningPhase::Settling { result } if result.end == background_failed(3)
+        )));
         // A later settlement of the invocation keeps the background failure.
         assert_eq!(
             fold_ends(
@@ -2595,7 +2615,7 @@ fn a_give_up_while_a_result_settles_is_its_background_failure() {
             ),
             vec![]
         );
-        assert_eq!(requests.settling, None);
+        assert!(requests.running.is_empty());
     }
 }
 
@@ -2636,7 +2656,7 @@ fn a_background_retry_that_recovers_keeps_the_result() {
         ),
         vec![(key, InvocationEnd::Completed, OplogIndex::from_u64(2))]
     );
-    assert_eq!(requests.settling, None);
+    assert!(requests.running.is_empty());
 }
 
 #[test]
@@ -2794,11 +2814,10 @@ fn a_constructor_give_up_while_it_settles_is_its_background_failure() {
     );
 }
 
-/// The status keeps the settling invocation twice: as `settling_invocation`, from the agent status
-/// fold, and as `settling_result`, from the invocation result fold. Both name the same invocation
-/// after every entry, and a give-up folded on top of a stored status still finds its result.
+/// A give-up folded on top of a stored status finds the result of the invocation that settles
+/// there, and no other.
 #[test]
-fn the_status_mirrors_the_settling_invocation_of_both_folds() {
+fn a_give_up_folded_on_a_stored_status_fails_the_settling_result() {
     let key = InvocationId(Uuid::new_v4());
     let other = InvocationId(Uuid::new_v4());
     let entries = [
@@ -2822,13 +2841,15 @@ fn the_status_mirrors_the_settling_invocation_of_both_folds() {
         )
         .expect("the status folds")
         .expect("the status folds from the new entries");
-        assert_eq!(
-            status.settling_invocation,
-            status.settling_result.as_ref().map(|settling| settling.key),
-            "after the entry at {index}"
-        );
     }
-    assert_eq!(status.settling_invocation, Some(other));
+    assert_eq!(
+        status
+            .running
+            .settling()
+            .map(|running| *running.key())
+            .collect::<Vec<_>>(),
+        vec![other]
+    );
     assert_eq!(
         status
             .invocation_results
@@ -2844,6 +2865,73 @@ fn the_status_mirrors_the_settling_invocation_of_both_folds() {
         Some(InvocationEnd::Completed)
     );
     assert_eq!(status.status, AgentStatus::Failed);
+}
+
+/// Invocations that overlap stay running independently: each result is attributed to its own
+/// request, and the agent runs until the last of them settles.
+#[test]
+fn overlapping_invocations_run_and_settle_independently() {
+    let first = InvocationId(Uuid::new_v4());
+    let second = InvocationId(Uuid::new_v4());
+    let index = OplogIndex::from_u64;
+    let entries = [
+        started_invocation(&first),
+        started_invocation(&second),
+        finished_awaiting(&second),
+        OplogEntry::agent_invocation_settled(second, 0),
+        finished_awaiting(&first),
+        OplogEntry::agent_invocation_settled(first, 0),
+    ];
+    let expected = [
+        (AgentStatus::Running, vec![first], vec![]),
+        (AgentStatus::Running, vec![first, second], vec![]),
+        (AgentStatus::Running, vec![first], vec![second]),
+        (AgentStatus::Running, vec![first], vec![]),
+        (AgentStatus::Running, vec![], vec![first]),
+        (AgentStatus::Idle, vec![], vec![]),
+    ];
+    let mut status = AgentStatusRecord::default();
+    for (offset, (entry, (agent_status, executing, settling))) in
+        entries.into_iter().zip(expected).enumerate()
+    {
+        let at = index(offset as u64 + 1);
+        status = crate::worker::status::update_status_with_new_entries(
+            AgentMode::Durable,
+            status,
+            BTreeMap::from([(at, entry)]),
+            &RetryConfig::default(),
+        )
+        .expect("the status folds")
+        .expect("the status folds from the new entries");
+        assert_eq!(status.status, agent_status, "after the entry at {at}");
+        assert_eq!(
+            status
+                .running
+                .executing()
+                .map(|running| *running.key())
+                .collect::<Vec<_>>(),
+            executing,
+            "executing after the entry at {at}"
+        );
+        assert_eq!(
+            status
+                .running
+                .settling()
+                .map(|running| *running.key())
+                .collect::<Vec<_>>(),
+            settling,
+            "settling after the entry at {at}"
+        );
+    }
+    for (key, terminal, request) in [(first, 5, 1), (second, 3, 2)] {
+        let position = status
+            .invocation_results
+            .position(&key)
+            .expect("the invocation has a result");
+        assert_eq!(position.terminal, index(terminal));
+        assert_eq!(position.request, Some(index(request)));
+        assert_eq!(position.end, InvocationEnd::Completed);
+    }
 }
 
 #[test]
@@ -3202,6 +3290,11 @@ async fn single_manual_failed_update_during_snapshot() {
             target_revision: ComponentRevision::new(2).unwrap(),
             requester: golem_common::model::caller::Caller::anonymous(),
         })
+        .agent_invocation_finished(
+            AgentInvocationResult::AgentInitialization,
+            k1,
+            ComponentRevision::INITIAL,
+        )
         .failed_update(update2)
         .agent_invocation_started("c", vec![], k2)
         .agent_invocation_finished(
@@ -4299,7 +4392,7 @@ async fn permission_denied_rejection_survives_status_reconstruction() {
     assert_eq!(from_pending_baseline, expected);
     assert_eq!(expected.status, AgentStatus::Idle);
     assert!(expected.pending_invocations.is_empty());
-    assert_eq!(expected.running, None);
+    assert!(expected.running.is_empty());
     assert_eq!(
         expected.invocation_results.get(&idempotency_key),
         Some(&expected.oplog_idx)
@@ -4341,7 +4434,7 @@ async fn invalid_request_rejection_survives_status_reconstruction() {
         assert_eq!(actual, expected);
         assert_eq!(actual.status, AgentStatus::Idle);
         assert!(actual.pending_invocations.is_empty());
-        assert_eq!(actual.running, None);
+        assert!(actual.running.is_empty());
         assert_eq!(
             actual.invocation_results.get(&idempotency_key),
             Some(&actual.oplog_idx)
@@ -6063,15 +6156,12 @@ impl TestCaseBuilder {
                     timestamp,
                 );
                 if awaits_settlement {
-                    status.settling_invocation = Some(idempotency_key);
-                    status.settling_result = Some(SettlingInvocation {
-                        key: idempotency_key,
-                        result: status
-                            .invocation_results
-                            .position(&idempotency_key)
-                            .expect("the result was just inserted")
-                            .clone(),
-                    });
+                    let result = status
+                        .invocation_results
+                        .position(&idempotency_key)
+                        .expect("the result was just inserted")
+                        .clone();
+                    status.running.end(&idempotency_key, Some(result));
                     status.status = AgentStatus::Running;
                 } else {
                     status.status = AgentStatus::Idle;
@@ -6338,7 +6428,7 @@ impl TestCaseBuilder {
             status
                 .pending_invocations
                 .retain(|ti| ti.idempotency_key() != Some(&idempotency_key));
-            if status.current_idempotency_key() != Some(&idempotency_key)
+            if !status.is_executing(&idempotency_key)
                 && !status.invocation_results.contains_key(&idempotency_key)
             {
                 status.invocation_results.insert(
@@ -10629,7 +10719,7 @@ fn withdrawing_a_queued_duplicate_keeps_the_finished_result() {
     let mut results = InvocationResultMembership::default();
     let mut requests = InvocationRequests::default();
     for (index, entry) in entries {
-        (results, requests) = super::fields::calculate_invocation_results(
+        (results, requests, _) = super::fields::calculate_invocation_results(
             results,
             requests,
             &DeletedRegions::default(),
@@ -10714,21 +10804,16 @@ fn expect_started(
         .pending_invocations
         .iter()
         .find(|pending| pending.has_idempotency_key(&key));
-    status.running = Some(RunningInvocation {
-        key,
-        request: InvocationRequestRef {
-            index: status.oplog_idx,
-            accepted_at: pending.map_or(timestamp, |pending| pending.timestamp),
-            operation: Some(
-                pending
-                    .and_then(|pending| pending.operation.clone())
-                    .unwrap_or(operation),
-            ),
-        },
-        last_change: status.oplog_idx,
-        returned: None,
-        last_change_at: timestamp,
-    });
+    let request = InvocationRequestRef {
+        index: status.oplog_idx,
+        accepted_at: pending.map_or(timestamp, |pending| pending.timestamp),
+        operation: Some(
+            pending
+                .and_then(|pending| pending.operation.clone())
+                .unwrap_or(operation),
+        ),
+    };
+    status.running.start(key, request, timestamp);
 }
 
 /// The expected result of the running invocation `key` at the current entry. A result other
@@ -10741,9 +10826,9 @@ fn expect_ended(
 ) {
     let request = status
         .running
-        .as_ref()
-        .filter(|running| running.key == key)
-        .map(|running| running.request.clone());
+        .get(&key)
+        .filter(|running| running.is_executing())
+        .map(|running| running.request().clone());
     status.invocation_results.insert(
         key,
         InvocationResultPosition {
@@ -10758,18 +10843,18 @@ fn expect_ended(
         },
     );
     if end == InvocationEnd::Retrying {
-        expect_running_changed(status, timestamp);
+        let index = status.oplog_idx;
+        status.running.record_change(&key, index, timestamp);
     } else if request.is_some() {
-        status.running = None;
+        status.running.end(&key, None);
     }
 }
 
-/// The expected running invocation after an entry that changes its state without ending it.
+/// The expected running invocations after an entry that changes the state of every executing
+/// one without ending it.
 fn expect_running_changed(status: &mut AgentStatusRecord, timestamp: Timestamp) {
-    if let Some(running) = &mut status.running {
-        running.last_change = status.oplog_idx;
-        running.last_change_at = timestamp;
-    }
+    let index = status.oplog_idx;
+    status.running.record_change_of_all(index, timestamp);
 }
 
 /// The full positions that one fold over `entries` gives, with the entries at their indexes.
@@ -10793,7 +10878,7 @@ fn fold_positions(
         &entries,
         |key, position| results.push((*key, position)),
     );
-    (results, requests.current)
+    (results, requests.running.executing().next().cloned())
 }
 
 #[test]
@@ -10902,20 +10987,32 @@ fn a_retry_marker_a_suspension_and_a_resume_change_the_running_invocation_withou
         fold_positions(&[started.clone(), invocation_error(&key), suspended.clone()]);
 
     let running = running.expect("the invocation still runs");
-    assert_eq!(running.key, key);
-    assert_eq!(running.request.index, OplogIndex::from_u64(1));
+    assert_eq!(*running.key(), key);
+    assert_eq!(running.request().index, OplogIndex::from_u64(1));
     // Started without a pending entry: the start is the acceptance.
-    assert_eq!(running.request.accepted_at, started.timestamp());
-    assert_eq!(running.last_change, OplogIndex::from_u64(3));
-    assert_eq!(running.last_change_at, suspended.timestamp());
+    assert_eq!(running.request().accepted_at, started.timestamp());
+    assert_eq!(
+        running.phase(),
+        &RunningPhase::Executing {
+            last_change: OplogIndex::from_u64(3),
+            last_change_at: suspended.timestamp(),
+            returned: None,
+        }
+    );
     assert_eq!(results.len(), 1);
 
     // Startup writes `Resumed` when it resumes an interrupted invocation.
     let resumed = OplogEntry::resumed();
     let (_, running) = fold_positions(&[started, OplogEntry::interrupted(), resumed.clone()]);
     let running = running.expect("the invocation still runs");
-    assert_eq!(running.last_change, OplogIndex::from_u64(3));
-    assert_eq!(running.last_change_at, resumed.timestamp());
+    assert_eq!(
+        running.phase(),
+        &RunningPhase::Executing {
+            last_change: OplogIndex::from_u64(3),
+            last_change_at: resumed.timestamp(),
+            returned: None,
+        }
+    );
 }
 
 #[test]
@@ -11226,4 +11323,17 @@ fn cancelled_standalone_retention_survives_every_checkpoint_cut() {
             "lost or shifted cancellation deadline at cut {cut}",
         );
     }
+}
+
+/// Whether an invocation runs after each of `entries`, folded from no running invocation.
+fn running_after(
+    deleted_regions: &DeletedRegions,
+    entries: &BTreeMap<OplogIndex, OplogEntry>,
+) -> RunningAfter {
+    fold_invocation_result_entries(
+        &mut InvocationRequests::default(),
+        deleted_regions,
+        entries,
+        |_, _| {},
+    )
 }

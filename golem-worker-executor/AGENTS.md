@@ -117,7 +117,7 @@ stays inline.
   attempts a write side effect (`WriteLocal` or `WriteRemote`) traps with `ReadOnlyViolation`
   after the result, which fails the agent without replacing the recorded result.
 - **Status** stays `Running` from a terminal with `awaits_settlement` until its
-  `AgentInvocationSettled` (`AgentStatusRecord::settling_invocation`), so interrupts, crash
+  `AgentInvocationSettled` (`Settling` in `AgentStatusRecord::running`), so interrupts, crash
   recovery and shard assignment treat a draining agent as running.
 - **The `Settled` commit** of a live durable invocation whose next work is a due queued
   invocation is left to the `AgentInvocationStarted` commit of that invocation, which stores both

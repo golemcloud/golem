@@ -561,7 +561,9 @@ impl Invocations {
             import_ordinals: agent_level.import_ordinals.detached(),
             ..agent_level.clone()
         };
-        if !reopening {
+        if reopening {
+            entry.tail_work.reopen();
+        } else {
             entry.tail_work = TailWorkTracker::default();
             entry.trap_retry_scopes.clear();
             entry.authority.rebind_scope();
@@ -573,11 +575,14 @@ impl Invocations {
     /// Closes the entry of `key`, at the invocation's `AgentInvocationSettled` or at a terminal
     /// that settles it. Its state becomes the agent-level entry: work that runs before the next
     /// invocation begins, and work still attributed to the closed invocation, reads it there.
+    /// Its tail-work counter closes, so such work counts on the invocation that drives it, or on
+    /// agent-level work.
     pub fn close(&mut self, key: InvocationKey) {
         if key == InvocationKey::AgentLevel {
             return;
         }
         if let Some(entry) = self.entries.remove(&key) {
+            entry.tail_work.close();
             self.entries.insert(InvocationKey::AgentLevel, entry);
         }
     }

@@ -30,7 +30,13 @@
 //! which drives it from then on: its entries land before that invocation
 //! settles, and a `Start` it records names that invocation as its `driver`. A
 //! parked task whose live work needs a driving invocation waits for one
-//! ([`TailActivity::park_until_driven`]).
+//! ([`TailActivity::park_until_driven`]). Work that starts or resumes after its
+//! invocation settled, while the loop runs no invocation, is agent-level work.
+//!
+//! An invocation settles when its own work and the agent-level work are settled;
+//! the work of another open invocation does not hold it. The serial invocation
+//! loop drives the Store only inside an invocation, so its drain is also where
+//! agent-level work drains before the agent is idle.
 //!
 //! A spawned task counts as **active** from the moment it is spawned until
 //! it finishes, *except* while it is parked at a designated **safe park
@@ -67,15 +73,68 @@
 
 use golem_common::model::oplog::OplogIndex;
 use std::future::Future;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
+
+/// The count of active activities of one invocation, of agent-level work, or of the whole
+/// worker. An invocation's counter closes when the invocation settles: work that starts or
+/// resumes on a closed counter counts on the invocation the loop runs instead, or on agent-level
+/// work when it runs none.
+#[derive(Debug, Default)]
+struct ActivityCounter {
+    active: AtomicUsize,
+    closed: AtomicBool,
+}
+
+impl ActivityCounter {
+    fn count(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    fn is_open(&self) -> bool {
+        !self.closed.load(Ordering::Acquire)
+    }
+}
 
 /// The invocation the loop runs: its `AgentInvocationStarted` index and its activity counter.
 #[derive(Clone, Debug)]
 struct CurrentInvocation {
     started_index: OplogIndex,
-    active: Arc<AtomicUsize>,
+    active: Arc<ActivityCounter>,
+}
+
+/// The active work that a drain or the idle check sees, from one tracker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TailWorkCounts {
+    invocation: usize,
+    agent_level: usize,
+    total: usize,
+}
+
+impl TailWorkCounts {
+    pub fn new(invocation: usize, agent_level: usize, total: usize) -> Self {
+        Self {
+            invocation,
+            agent_level,
+            total,
+        }
+    }
+
+    /// The active work that counts on the tracker's invocation.
+    pub fn invocation(&self) -> usize {
+        self.invocation
+    }
+
+    /// The active work that counts on no open invocation and that no invocation drives.
+    pub fn agent_level(&self) -> usize {
+        self.agent_level
+    }
+
+    /// All active work of the worker, the work of other open invocations included.
+    pub fn total(&self) -> usize {
+        self.total
+    }
 }
 
 /// Per-worker counter of Golem-spawned store tasks that are currently
@@ -84,13 +143,17 @@ struct CurrentInvocation {
 ///
 /// A tracker can also count on the activity of one invocation: the invocation
 /// attributed when the tracker was obtained. Every activity created from it counts
-/// on that invocation. When a parked task resumes while the loop runs a later
-/// invocation, its activity counts on that later invocation, the one that drives it
-/// from then on. The invocation loop settles on the per-worker count only.
+/// on that invocation while the invocation is open. When a parked task resumes while
+/// the loop runs a later invocation, its activity counts on that later invocation, the
+/// one that drives it from then on. Work that starts or resumes after its invocation
+/// closed, while the loop runs no invocation, is agent-level work. An invocation settles
+/// on its own count and the agent-level count ([`TailWorkCounts`]), never on the work of
+/// another open invocation.
 #[derive(Clone, Debug)]
 pub struct TailWorkTracker {
-    active: Arc<AtomicUsize>,
-    invocation: Option<Arc<AtomicUsize>>,
+    active: Arc<ActivityCounter>,
+    invocation: Option<Arc<ActivityCounter>>,
+    agent_level: Arc<ActivityCounter>,
     current: Arc<watch::Sender<Option<CurrentInvocation>>>,
 }
 
@@ -99,6 +162,7 @@ impl Default for TailWorkTracker {
         Self {
             active: Arc::default(),
             invocation: None,
+            agent_level: Arc::default(),
             current: Arc::new(watch::Sender::new(None)),
         }
     }
@@ -114,8 +178,20 @@ impl TailWorkTracker {
         Self {
             active: self.active.clone(),
             invocation: Some(invocation.active.clone()),
+            agent_level: self.agent_level.clone(),
             current: self.current.clone(),
         }
+    }
+
+    /// Closes the activity counter of this invocation tracker, at the invocation's settlement.
+    pub(crate) fn close(&self) {
+        self.active.closed.store(true, Ordering::Release);
+    }
+
+    /// Opens the activity counter of this invocation tracker again, when the loop reopens the
+    /// invocation.
+    pub(crate) fn reopen(&self) {
+        self.active.closed.store(false, Ordering::Release);
     }
 
     /// Records that the loop runs the invocation started at `started_index`, whose activity
@@ -141,11 +217,21 @@ impl TailWorkTracker {
             .map(|current| current.started_index)
     }
 
-    fn current_counter(&self) -> Option<Arc<AtomicUsize>> {
+    fn current_counter(&self) -> Option<Arc<ActivityCounter>> {
         self.current
             .borrow()
             .as_ref()
             .map(|current| current.active.clone())
+    }
+
+    /// The counter that work of `invocation` counts on now: `invocation` while it is open,
+    /// otherwise the invocation the loop runs, otherwise agent-level work.
+    fn counter_for(&self, invocation: Option<&Arc<ActivityCounter>>) -> Arc<ActivityCounter> {
+        invocation
+            .filter(|invocation| invocation.is_open())
+            .cloned()
+            .or_else(|| self.current_counter())
+            .unwrap_or_else(|| self.agent_level.clone())
     }
 
     /// Registers one spawned task as active, returning its RAII activity
@@ -160,12 +246,24 @@ impl TailWorkTracker {
     /// Golem-spawned store task has either finished or is parked at a safe
     /// park point.
     pub fn has_active(&self) -> bool {
-        self.active.load(Ordering::Acquire) > 0
+        self.active.count() > 0
     }
 
-    /// Number of currently active spawned tasks (diagnostics only).
+    /// Number of currently active spawned tasks of the worker (diagnostics only).
     pub fn active_count(&self) -> usize {
-        self.active.load(Ordering::Acquire)
+        self.active.count()
+    }
+
+    /// The active work of the tracker's invocation, of agent-level work and of the worker.
+    pub fn counts(&self) -> TailWorkCounts {
+        TailWorkCounts {
+            invocation: self
+                .invocation
+                .as_ref()
+                .map_or(0, |invocation| invocation.count()),
+            agent_level: self.agent_level.count(),
+            total: self.active.count(),
+        }
     }
 }
 
@@ -176,13 +274,13 @@ impl TailWorkTracker {
 #[derive(Debug)]
 pub struct TailActivity {
     tracker: TailWorkTracker,
-    /// The invocation counter the activity counts on now.
-    counted: Mutex<Option<Arc<AtomicUsize>>>,
+    /// The invocation or agent-level counter the activity counts on now.
+    counted: Mutex<Arc<ActivityCounter>>,
 }
 
 impl TailActivity {
     fn new(tracker: TailWorkTracker) -> Self {
-        let counted = tracker.invocation.clone();
+        let counted = tracker.counter_for(tracker.invocation.as_ref());
         let activity = Self {
             tracker,
             counted: Mutex::new(counted),
@@ -196,7 +294,8 @@ impl TailActivity {
     pub fn tracker(&self) -> TailWorkTracker {
         TailWorkTracker {
             active: self.tracker.active.clone(),
-            invocation: self.counted.lock().unwrap().clone(),
+            invocation: Some(self.counted.lock().unwrap().clone()),
+            agent_level: self.tracker.agent_level.clone(),
             current: self.tracker.current.clone(),
         }
     }
@@ -233,38 +332,44 @@ impl TailActivity {
     }
 
     fn add(&self) {
-        self.tracker.active.fetch_add(1, Ordering::AcqRel);
-        if let Some(invocation) = &*self.counted.lock().unwrap() {
-            invocation.fetch_add(1, Ordering::AcqRel);
-        }
+        self.tracker.active.active.fetch_add(1, Ordering::AcqRel);
+        self.counted
+            .lock()
+            .unwrap()
+            .active
+            .fetch_add(1, Ordering::AcqRel);
     }
 
     fn sub(&self) {
-        self.tracker.active.fetch_sub(1, Ordering::AcqRel);
-        if let Some(invocation) = &*self.counted.lock().unwrap() {
-            invocation.fetch_sub(1, Ordering::AcqRel);
-        }
+        self.tracker.active.active.fetch_sub(1, Ordering::AcqRel);
+        self.counted
+            .lock()
+            .unwrap()
+            .active
+            .fetch_sub(1, Ordering::AcqRel);
     }
 
     /// Moves the count of this active activity to `invocation`.
-    fn count_on(&self, invocation: Arc<AtomicUsize>) {
+    fn count_on(&self, invocation: Arc<ActivityCounter>) {
         let mut counted = self.counted.lock().unwrap();
-        if counted
-            .as_ref()
-            .is_some_and(|counted| Arc::ptr_eq(counted, &invocation))
-        {
+        if Arc::ptr_eq(&counted, &invocation) {
             return;
         }
-        invocation.fetch_add(1, Ordering::AcqRel);
-        if let Some(previous) = counted.replace(invocation) {
-            previous.fetch_sub(1, Ordering::AcqRel);
-        }
+        invocation.active.fetch_add(1, Ordering::AcqRel);
+        let previous = std::mem::replace(&mut *counted, invocation);
+        previous.active.fetch_sub(1, Ordering::AcqRel);
     }
 
-    /// Counts the resumed activity on the invocation the loop runs, if it runs one.
+    /// Counts the resumed activity on the invocation the loop runs, if it runs one, and
+    /// otherwise on its own invocation while that is open, or on agent-level work.
     fn resume(&self) {
-        if let Some(current) = self.tracker.current_counter() {
-            *self.counted.lock().unwrap() = Some(current);
+        {
+            let mut counted = self.counted.lock().unwrap();
+            let resumed = match self.tracker.current_counter() {
+                Some(current) => current,
+                None => self.tracker.counter_for(Some(&counted)),
+            };
+            *counted = resumed;
         }
         self.add();
     }
@@ -440,6 +545,85 @@ mod tests {
             !spawner.has_active(),
             "the activity no longer counts on its spawner"
         );
+        drop(activity);
+    }
+
+    /// Work of a closed invocation counts on the invocation the loop runs, and on agent-level
+    /// work while the loop runs none, never on the closed counter that no drain reads.
+    #[test]
+    fn work_of_a_closed_invocation_counts_on_its_driver_or_on_agent_level_work() {
+        let worker = TailWorkTracker::default();
+        let closed = TailWorkTracker::default();
+        let driver = TailWorkTracker::default();
+        let stale = worker.counting_on(&closed);
+        closed.close();
+
+        let undriven = stale.activity();
+        assert_eq!(stale.counts(), TailWorkCounts::new(0, 1, 1));
+
+        worker.begin_invocation(OplogIndex::from_u64(21), &driver);
+        let driven = stale.activity();
+        assert_eq!(driver.active_count(), 1);
+        assert_eq!(
+            worker.counting_on(&driver).counts(),
+            TailWorkCounts::new(1, 1, 2)
+        );
+        drop(driven);
+        drop(undriven);
+        assert_eq!(worker.counts(), TailWorkCounts::new(0, 0, 0));
+    }
+
+    /// A task that resumes while the loop runs no invocation, after its invocation closed, is
+    /// agent-level work.
+    #[test]
+    fn a_task_resumed_after_its_invocation_closed_without_a_driver_is_agent_level_work() {
+        let worker = TailWorkTracker::default();
+        let spawner = TailWorkTracker::default();
+        worker.begin_invocation(OplogIndex::from_u64(10), &spawner);
+        let activity = worker.counting_on(&spawner).activity();
+
+        let mut parked = Box::pin(activity.park(std::future::pending::<()>()));
+        futures::executor::block_on(async {
+            assert!(futures::poll!(parked.as_mut()).is_pending());
+        });
+        worker.end_invocation();
+        spawner.close();
+        drop(parked);
+
+        assert!(!spawner.has_active());
+        assert_eq!(worker.counts(), TailWorkCounts::new(0, 1, 1));
+        drop(activity);
+        assert_eq!(worker.counts(), TailWorkCounts::new(0, 0, 0));
+    }
+
+    /// The counts of one open invocation leave out the work of another open invocation.
+    #[test]
+    fn the_work_of_another_open_invocation_is_not_counted_on_this_one() {
+        let worker = TailWorkTracker::default();
+        let first = TailWorkTracker::default();
+        let second = TailWorkTracker::default();
+        let of_second = worker.counting_on(&second).activity();
+
+        assert_eq!(
+            worker.counting_on(&first).counts(),
+            TailWorkCounts::new(0, 0, 1)
+        );
+        assert_eq!(
+            worker.counting_on(&second).counts(),
+            TailWorkCounts::new(1, 0, 1)
+        );
+        drop(of_second);
+    }
+
+    /// A reopened invocation counts its own work again.
+    #[test]
+    fn a_reopened_invocation_counts_its_work_again() {
+        let worker = TailWorkTracker::default();
+        let invocation = TailWorkTracker::default();
+        invocation.close();
+        invocation.reopen();
+        let activity = worker.counting_on(&invocation).activity();
+        assert_eq!(invocation.active_count(), 1);
         drop(activity);
     }
 

@@ -50,7 +50,7 @@ rewinding a cursor.
   neither publishes a failure for the recorded one. A give-up during the drain records an
   exhausted retry state (`drain_give_up_retry_state`), and the result fold turns a successful
   result that settles into `InvocationEnd::BackgroundFailed` at that `Error` or at an `Exited`
-  (`InvocationRequests::settling`): a same-key lookup returns the recorded result with its
+  (`InvocationRequests::running`): a same-key lookup returns the recorded result with its
   `background_failure`, and a same-key `Await` refused because an invocation give-up failed the
   agent or the agent exited still returns the recorded success (a recorded failure keeps the
   refusal; a recovery failure is not a background failure). A retained
@@ -63,7 +63,8 @@ rewinding a cursor.
 - Status (`status.rs`) is folded from the oplog; caches and checkpoints are baselines, never a
   source of truth. Checkpoint only at clean boundaries. A terminal with `awaits_settlement` keeps
   the agent `Running` until its `AgentInvocationSettled`
-  (`AgentStatusRecord::settling_invocation`); lifecycle decisions that test for a running agent
+  (`Settling` in `AgentStatusRecord::running`, the set of invocations that started and have not
+  settled); lifecycle decisions that test for a running agent
   (interrupts, assignment recovery, retirement, the `Resumed` decision in `startup.rs`) must use
   the folded status, not the Store's record of the return.
 

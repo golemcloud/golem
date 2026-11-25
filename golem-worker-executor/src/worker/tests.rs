@@ -1711,21 +1711,20 @@ fn start_attempt_exact_duplicate_matches_and_mismatch_does_not() {
 }
 
 fn status_with_current_key(status: AgentStatus, key: &InvocationId) -> AgentStatusRecord {
-    AgentStatusRecord {
+    let mut record = AgentStatusRecord {
         status,
-        running: Some(golem_common::model::RunningInvocation {
-            key: *key,
-            request: golem_common::model::InvocationRequestRef {
-                index: OplogIndex::INITIAL,
-                accepted_at: Timestamp::from(0),
-                operation: None,
-            },
-            returned: None,
-            last_change: OplogIndex::INITIAL,
-            last_change_at: Timestamp::from(0),
-        }),
         ..AgentStatusRecord::default()
-    }
+    };
+    record.running.start(
+        *key,
+        golem_common::model::InvocationRequestRef {
+            index: OplogIndex::INITIAL,
+            accepted_at: Timestamp::from(0),
+            operation: None,
+        },
+        Timestamp::from(0),
+    );
+    record
 }
 
 #[test]

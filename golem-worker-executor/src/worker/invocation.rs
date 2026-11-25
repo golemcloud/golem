@@ -19,6 +19,7 @@ use crate::durable_host::durability::{
     DurableRecoveryFailureKind, SemanticTrapRetryOverrideMarker,
 };
 use crate::durable_host::schema_value_stream::StoreValueResolver;
+use crate::durable_host::tail_work::TailWorkCounts;
 use crate::durable_host::tool::operation::OwnerFailureWinner;
 use crate::metrics::wasm::{record_invocation, record_invocation_consumption};
 use crate::model::{FailureProvenance, TrapType};
@@ -265,9 +266,9 @@ impl<Ctx: WorkerCtx> super::Worker<Ctx> {
             let status = self.get_repaired_status().await?;
             return status
                 .running
-                .as_ref()
-                .filter(|running| running.key == idempotency_key)
-                .map(|running| Some(running.request.index))
+                .get(&idempotency_key)
+                .filter(|running| running.is_executing())
+                .map(|running| Some(running.request().index))
                 .ok_or_else(|| {
                     WorkerExecutorError::runtime(
                         "committed streaming start is absent from agent status",
@@ -1122,10 +1123,12 @@ async fn timed_out_failure<Ctx: WorkerCtx>(
 }
 
 /// Pure settlement predicate for [`run_guest_call_settled`]: an invocation's tail work is
-/// settled when no tracked spawned Store task is active (every one has finished or parked at a
-/// safe park point).
-fn tail_work_settled(active_spawned_tasks: usize) -> bool {
-    active_spawned_tasks == 0
+/// settled when none of its own spawned Store tasks and no agent-level task is active (every one
+/// has finished or parked at a safe park point). Tasks of another open invocation do not hold it.
+/// Agent-level work holds it because the serial invocation loop drives the Store only inside an
+/// invocation: the drain is where that work reaches idle before the next invocation starts.
+fn tail_work_settled(counts: TailWorkCounts) -> bool {
+    counts.invocation() == 0 && counts.agent_level() == 0
 }
 
 #[derive(Debug)]
@@ -1567,9 +1570,14 @@ pub(crate) async fn run_guest_call_settled_at<Ctx: WorkerCtx, R>(
             guest_tasks_exited = true;
             cleanup_started.notify_one();
         }
-        let active = tracker.active_count();
-        tracing::debug!("invocation tail-work settlement check: {active} spawned task(s) active");
-        tail_work_settled(active)
+        let counts = tracker.counts();
+        tracing::debug!(
+            invocation = counts.invocation(),
+            agent_level = counts.agent_level(),
+            total = counts.total(),
+            "invocation tail-work settlement check"
+        );
+        tail_work_settled(counts)
     };
     let tail_work_deadline = (!matches!(deadline, SettlementDeadline::AfterResult)).then(|| {
         store
@@ -4806,17 +4814,21 @@ mod tests {
     #[test]
     fn tail_work_settlement_truth_table() {
         let cases = [
-            // (active_spawned_tasks, expected)
-            (0, true),
-            // An active spawned task (pending durable append or I/O) blocks settlement.
-            (1, false),
-            (3, false),
+            // ((invocation, agent_level, total), expected)
+            ((0, 0, 0), true),
+            // The invocation's own active task (pending durable append or I/O) holds it.
+            ((1, 0, 1), false),
+            // Agent-level work holds it: the serial loop drains it here.
+            ((0, 1, 1), false),
+            // Work of another open invocation does not hold it.
+            ((0, 0, 2), true),
+            ((1, 0, 3), false),
         ];
-        for (active_spawned_tasks, expected) in cases {
+        for ((invocation, agent_level, total), expected) in cases {
             assert_eq!(
-                tail_work_settled(active_spawned_tasks),
+                tail_work_settled(TailWorkCounts::new(invocation, agent_level, total)),
                 expected,
-                "active_spawned_tasks: {active_spawned_tasks}"
+                "invocation {invocation}, agent-level {agent_level}, total {total}"
             );
         }
     }

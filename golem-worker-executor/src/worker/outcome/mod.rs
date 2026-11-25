@@ -228,12 +228,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     error,
                     ..
                 } if &invocation_id == key => {
-                    if status.current_idempotency_key() == Some(key)
-                        && status.status == AgentStatus::Interrupted
-                    {
+                    if status.is_executing(key) && status.status == AgentStatus::Interrupted {
                         return Err(InterruptKind::Interrupt(Timestamp::now_utc()).into());
                     }
-                    if status.current_idempotency_key() == Some(key)
+                    if status.is_executing(key)
                         && (status.status != AgentStatus::Failed
                             || status.last_error_kind == Some(OplogErrorKind::Recovery))
                         && status.status != AgentStatus::Exited
@@ -266,7 +264,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 )),
             };
         }
-        if status.current_idempotency_key() == Some(key) {
+        if status.is_executing(key) {
             if status.status == AgentStatus::Interrupted {
                 return Err(InterruptKind::Interrupt(Timestamp::now_utc()).into());
             }
@@ -693,8 +691,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         };
         let request = match position {
             Some(position) => position.request,
-            None => match &status.running {
-                Some(running) if running.key == *key => Some(running.request.index),
+            None => match status.running.get(key) {
+                Some(running) if running.is_executing() => Some(running.request().index),
                 _ => return Ok(None),
             },
         };
@@ -824,7 +822,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .pending_invocations
                 .iter()
                 .any(|entry| entry.has_idempotency_key(key));
-            let is_current = status.current_idempotency_key() == Some(key);
+            let is_current = status.is_executing(key);
             if is_pending || is_current {
                 LookupResult::Pending
             } else {
@@ -1029,7 +1027,7 @@ pub(in crate::worker) fn lookup_result_from_cached_result(
                     trap_type: TrapType::Error { .. },
                     ..
                 }),
-        } if status.current_idempotency_key() == Some(key)
+        } if status.is_executing(key)
             && (status.status != AgentStatus::Failed
                 || status.last_error_kind == Some(OplogErrorKind::Recovery))
             && status.status != AgentStatus::Exited =>
