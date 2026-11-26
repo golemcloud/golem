@@ -19,7 +19,7 @@ use crate::services::oplog::tests::{
     ReadCountingBlobStorage, ReadCountingIndexedStorage, create_test_entry,
     default_execution_status, default_last_known_status, make_agent_metadata,
 };
-use crate::services::oplog::{OplogService, PrimaryOplogService};
+use crate::services::oplog::{OplogOpenPurpose, OplogService, PrimaryOplogService};
 use crate::storage::indexed::{
     IndexedStorageError, IndexedStorageLabelledApi, IndexedStorageNamespace,
 };
@@ -822,10 +822,15 @@ async fn old_invocation_result_index_preserves_authoritative_read_errors() {
         .initialize_with(
             async move {
                 constructing
-                    .finish_construction(std::time::Instant::now(), Ok(initial))
+                    .finish_construction(
+                        std::time::Instant::now(),
+                        Ok(initial),
+                        OplogOpenPurpose::Activation,
+                    )
                     .await
             }
             .boxed(),
+            OplogOpenPurpose::Activation,
         )
         .await;
     initialized.unwrap();

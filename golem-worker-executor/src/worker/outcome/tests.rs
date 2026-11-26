@@ -1,6 +1,6 @@
 use super::*;
 use crate::durable_host::durable_stream::tests::TestOplog;
-use crate::services::oplog::{Oplog, OplogReadError};
+use crate::services::oplog::{Oplog, OplogOpenPurpose, OplogReadError};
 use crate::worker::interrupt::Interrupts;
 use crate::worker::{InterruptEstablishment, PendingWorkerInterrupt, UnloadReason, UnloadRequest};
 use futures::StreamExt;
@@ -951,10 +951,15 @@ impl ResidentWorker {
             .initialize_with(
                 async move {
                     constructing
-                        .finish_construction(std::time::Instant::now(), Ok(initial))
+                        .finish_construction(
+                            std::time::Instant::now(),
+                            Ok(initial),
+                            OplogOpenPurpose::Activation,
+                        )
                         .await
                 }
                 .boxed(),
+                OplogOpenPurpose::Activation,
             )
             .await;
         initialized.unwrap();
