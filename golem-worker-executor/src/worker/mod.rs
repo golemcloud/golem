@@ -26,6 +26,7 @@ mod streaming;
 pub(crate) use streaming::sessions::fold_stream_session_suffix;
 
 use acquisition::ConstructionError;
+pub(crate) use acquisition::ExistingWorkerAcquisitionError;
 #[cfg(test)]
 use acquisition::snapshot_policy_of_mode;
 #[cfg(test)]
