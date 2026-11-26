@@ -121,10 +121,12 @@ fn a_get_oplog_read_continues_from_a_revision_only_after_a_chunk() {
         10,
     );
     assert_eq!(entry.continued(), None);
-    entry.update(
-        OplogIndex::from_u64(4),
-        ComponentRevision::try_from(2u64).unwrap(),
-    );
+    entry.apply(&HostResponseGolemApiOplogChunk {
+        result: Ok(None),
+        next_oplog_index: OplogIndex::from_u64(4),
+        current_component_revision: ComponentRevision::try_from(2u64).unwrap(),
+        last_oplog_index: None,
+    });
     assert_eq!(
         entry.continued(),
         Some(ComponentRevision::try_from(2u64).unwrap())
