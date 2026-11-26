@@ -19,7 +19,7 @@ use crate::storage::blob::s3::{
 use crate::storage::blob::{
     BLOB_STREAM_CHUNK_SIZE, BlobMetadata, BlobRangeStream, BlobStorage, BlobStorageBackend,
     BlobStorageNamespace, ExistsResult, ListedBlob, NormalizedBlobPath, PutIfAbsent,
-    blob_child_path, validate_range,
+    validate_range,
 };
 use anyhow::Error;
 use async_trait::async_trait;
@@ -29,6 +29,7 @@ use futures::stream::BoxStream;
 use golem_common::model::Timestamp;
 use std::{
     collections::{BTreeMap, HashSet},
+    ops::Bound::{Excluded, Included, Unbounded},
     path::PathBuf,
     pin::Pin,
     sync::Arc,
@@ -73,15 +74,20 @@ impl S3BlobStorageFactory for InMemoryS3BlobStorageFactory {
 
 /// The place of one blob, or of one directory that `create_dir` made.
 ///
-/// A blob has the path of the directory that holds it and its own name. A directory has its own
-/// path and no name. A directory that only holds blobs has no key, because the keys of the blobs
-/// below it tell that it is there. S3 keeps the same record, where a key is an object key and a
-/// directory of `create_dir` is a marker object, so the two backends give the same answers.
+/// Blobs and directory markers have separate full-key ranges, so paging can seek directly to a
+/// blob without walking directory markers. An implicit directory has no marker: the keys below
+/// it tell that it is there, as in S3.
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
 struct Key {
     namespace: BlobStorageNamespace,
-    dir: String,
-    file: Option<String>,
+    kind: KeyKind,
+    path: String,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+enum KeyKind {
+    File,
+    Directory,
 }
 
 #[derive(Debug, Clone)]
@@ -128,10 +134,11 @@ impl InMemoryBlobStorage {
     ///
     /// The path is not at the root of the namespace.
     fn blob_key(namespace: BlobStorageNamespace, path: &NormalizedBlobPath) -> Result<Key, Error> {
+        path.file_name_text()?;
         Ok(Key {
             namespace,
-            dir: path.parent_text()?,
-            file: Some(path.file_name_text()?),
+            kind: KeyKind::File,
+            path: path.text()?,
         })
     }
 
@@ -144,43 +151,36 @@ impl InMemoryBlobStorage {
         namespace: &BlobStorageNamespace,
         dir: &str,
     ) -> Box<dyn Iterator<Item = (&'a Key, &'a Entry)> + 'a> {
-        let namespace_start = Key {
+        let directory = Key {
             namespace: namespace.clone(),
-            dir: String::new(),
-            file: None,
+            kind: KeyKind::Directory,
+            path: dir.to_owned(),
         };
-
-        if dir.is_empty() {
-            let namespace = namespace.clone();
-            return Box::new(
-                data.range(namespace_start..)
-                    .take_while(move |(key, _)| key.namespace == namespace),
-            );
-        }
-
-        let exact_start = Key {
-            namespace: namespace.clone(),
-            dir: dir.to_owned(),
-            file: None,
+        let exact = (!dir.is_empty())
+            .then(|| data.get_key_value(&directory))
+            .flatten();
+        let prefix = if dir.is_empty() {
+            String::new()
+        } else {
+            format!("{dir}/")
         };
-        let exact_namespace = namespace.clone();
-        let exact_dir = dir.to_owned();
-        let exact = data
-            .range(exact_start..)
-            .take_while(move |(key, _)| key.namespace == exact_namespace && key.dir == exact_dir);
+        let namespace = namespace.clone();
+        let descendants = [KeyKind::File, KeyKind::Directory]
+            .into_iter()
+            .flat_map(move |kind| {
+                let start = Key {
+                    namespace: namespace.clone(),
+                    kind,
+                    path: prefix.clone(),
+                };
+                let namespace = namespace.clone();
+                let prefix = prefix.clone();
+                data.range(start..).take_while(move |(key, _)| {
+                    key.namespace == namespace && key.kind == kind && key.path.starts_with(&prefix)
+                })
+            });
 
-        let nested = format!("{dir}/");
-        let nested_start = Key {
-            namespace: namespace.clone(),
-            dir: nested.clone(),
-            file: None,
-        };
-        let nested_namespace = namespace.clone();
-        let descendants = data.range(nested_start..).take_while(move |(key, _)| {
-            key.namespace == nested_namespace && key.dir.starts_with(&nested)
-        });
-
-        Box::new(exact.chain(descendants))
+        Box::new(exact.into_iter().chain(descendants))
     }
 
     /// Gives the paths that `list_dir` gives for the directory at the path.
@@ -196,9 +196,13 @@ impl InMemoryBlobStorage {
     ) -> Result<Vec<PathBuf>, Error> {
         let dir = path.text()?;
         Ok(Self::entries_in_dir(data, namespace, &dir)
-            .filter_map(|(key, _)| match &key.file {
-                Some(file) if key.dir == dir => Some(blob_child_path(&dir, file).into()),
-                None if key.dir != dir => Some(PathBuf::from(&key.dir)),
+            .filter_map(|(key, _)| match key.kind {
+                KeyKind::File
+                    if key.path.rsplit_once('/').map_or("", |(parent, _)| parent) == dir =>
+                {
+                    Some(PathBuf::from(&key.path))
+                }
+                KeyKind::Directory if key.path != dir => Some(PathBuf::from(&key.path)),
                 _ => None,
             })
             .collect::<HashSet<_>>()
@@ -214,9 +218,9 @@ impl InMemoryBlobStorage {
         path: &NormalizedBlobPath,
     ) -> Result<Box<[ListedBlob]>, Error> {
         Ok(Self::entries_in_dir(data, namespace, &path.text()?)
-            .filter_map(|(key, entry)| match (&key.file, entry) {
-                (Some(name), Entry::File { metadata, .. }) => Some(ListedBlob {
-                    path: blob_child_path(&key.dir, name),
+            .filter_map(|(key, entry)| match entry {
+                Entry::File { metadata, .. } => Some(ListedBlob {
+                    path: PathBuf::from(&key.path).into_boxed_path(),
                     size: metadata.size,
                 }),
                 _ => None,
@@ -261,8 +265,8 @@ impl InMemoryBlobStorage {
     ) -> Result<Option<BlobMetadata>, Error> {
         let dir_key = Key {
             namespace: namespace.clone(),
-            dir: path.text()?,
-            file: None,
+            kind: KeyKind::Directory,
+            path: path.text()?,
         };
         Ok(match data.get(&Self::blob_key(namespace.clone(), path)?) {
             Some(Entry::File { metadata, .. }) => Some(metadata.clone()),
@@ -306,27 +310,42 @@ impl BlobStorageBackend for InMemoryBlobStorage {
         max_keys: u32,
     ) -> Result<Vec<super::BlobPageEntry>, Error> {
         let prefix = prefix.text()?;
+        let prefix = if prefix.is_empty() {
+            prefix
+        } else {
+            format!("{prefix}/")
+        };
         let start_after = start_after.map(|p| p.text()).transpose()?;
+        let start = match start_after {
+            Some(after) if after >= prefix => Excluded(Key {
+                namespace: namespace.clone(),
+                kind: KeyKind::File,
+                path: after,
+            }),
+            _ => Included(Key {
+                namespace: namespace.clone(),
+                kind: KeyKind::File,
+                path: prefix.clone(),
+            }),
+        };
         let data = self.data.read().await;
-        let mut result = Self::entries_in_dir(&data, &namespace, &prefix)
-            .filter_map(|(key, entry)| match (&key.file, entry) {
-                (Some(name), Entry::File { metadata, .. }) => {
-                    let path = blob_child_path(&key.dir, name);
-                    (start_after
-                        .as_deref()
-                        .is_none_or(|after| path.to_str().unwrap() > after))
-                    .then(|| super::BlobPageEntry {
-                        path,
-                        last_modified_at: metadata.last_modified_at,
-                        timestamp_resolution: std::time::Duration::from_nanos(1),
-                    })
-                }
+        Ok(data
+            .range((start, Unbounded))
+            .take_while(|(key, _)| {
+                key.namespace == namespace
+                    && key.kind == KeyKind::File
+                    && key.path.starts_with(&prefix)
+            })
+            .take(max_keys as usize)
+            .filter_map(|(key, entry)| match entry {
+                Entry::File { metadata, .. } => Some(super::BlobPageEntry {
+                    path: PathBuf::from(&key.path).into_boxed_path(),
+                    last_modified_at: metadata.last_modified_at,
+                    timestamp_resolution: std::time::Duration::from_nanos(1),
+                }),
                 _ => None,
             })
-            .collect::<Vec<_>>();
-        result.sort_by(|a, b| a.path.as_os_str().cmp(b.path.as_os_str()));
-        result.truncate(max_keys as usize);
-        Ok(result)
+            .collect())
     }
 
     async fn get_raw_at(
@@ -468,8 +487,7 @@ impl BlobStorageBackend for InMemoryBlobStorage {
         path: &NormalizedBlobPath<'_>,
         data: &[u8],
     ) -> Result<PutIfAbsent, Error> {
-        // A directory that `create_dir` made has a key without a file name, so only a blob at
-        // the path holds this key. The insert refuses a key that is there, in one step.
+        // Directory markers have their own key range. Only a blob at the path holds this key.
         let key = Self::blob_key(namespace, path)?;
         let mut entries = self.data.write().await;
         match entries.entry(key) {
@@ -503,8 +521,8 @@ impl BlobStorageBackend for InMemoryBlobStorage {
     ) -> Result<(), Error> {
         let key = Key {
             namespace,
-            dir: path.text()?,
-            file: None,
+            kind: KeyKind::Directory,
+            path: path.text()?,
         };
 
         self.data.write().await.insert(

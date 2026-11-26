@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{Entry, InMemoryBlobStorage, Key};
+use super::{Entry, InMemoryBlobStorage, Key, KeyKind};
 use crate::storage::blob::{
     BlobMetadata, BlobStorageNamespace, ExistsResult, ListedBlob, NormalizedBlobPath,
     normalized_blob_path,
@@ -39,11 +39,10 @@ fn other_namespace() -> BlobStorageNamespace {
 
 /// The key of the blob at `path` in `namespace`.
 fn blob(namespace: BlobStorageNamespace, path: &str) -> Key {
-    let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
     Key {
         namespace,
-        dir: dir.to_string(),
-        file: Some(file.to_string()),
+        kind: KeyKind::File,
+        path: path.to_string(),
     }
 }
 
@@ -51,8 +50,8 @@ fn blob(namespace: BlobStorageNamespace, path: &str) -> Key {
 fn directory(namespace: BlobStorageNamespace, path: &str) -> Key {
     Key {
         namespace,
-        dir: path.to_string(),
-        file: None,
+        kind: KeyKind::Directory,
+        path: path.to_string(),
     }
 }
 

@@ -160,6 +160,12 @@ impl SqliteBlobStorage {
                 "CREATE INDEX IF NOT EXISTS blob_storage_directories ON blob_storage (namespace, parent, name) WHERE is_directory = TRUE;",
             ))
             .await?;
+        self.pool
+            .with_rw("blob_storage", "init")
+            .execute(sqlx::query(
+                "CREATE INDEX IF NOT EXISTS blob_storage_full_key ON blob_storage (namespace, (CASE WHEN parent = '' THEN name ELSE parent || '/' || name END) COLLATE BINARY) WHERE is_directory = FALSE;",
+            ))
+            .await?;
         Ok(())
     }
 
@@ -173,8 +179,10 @@ impl SqliteBlobStorage {
             BlobStorageNamespace::SealRecords {
                 environment_id,
                 type_tag,
+                agent_mode,
             } => {
-                format!("seal_records-{environment_id}-{type_tag:08x}")
+                let mode = super::agent_mode_prefix(agent_mode);
+                format!("seal_records-{mode}-{environment_id}-{type_tag:08x}")
             }
             BlobStorageNamespace::OplogPayload {
                 environment_id,
@@ -306,19 +314,27 @@ impl BlobStorageBackend for SqliteBlobStorage {
         max_keys: u32,
     ) -> Result<Vec<super::BlobPageEntry>, Error> {
         let prefix = prefix.text()?;
-        let prefix = if prefix.is_empty() {
-            prefix
-        } else {
-            format!("{prefix}/")
-        };
         let after = start_after
             .map(|p| p.text())
             .transpose()?
             .unwrap_or_default();
-        let rows = self.pool.with_ro(target_label, op_label)
-            .fetch_all_as::<(String, SqlDateTime), _>(sqlx::query_as(
-                "SELECT CASE WHEN parent = '' THEN name ELSE parent || '/' || name END AS key, last_modified_at FROM blob_storage WHERE namespace = ? AND is_directory = FALSE AND substr(CASE WHEN parent = '' THEN name ELSE parent || '/' || name END, 1, length(?)) = ? AND (CASE WHEN parent = '' THEN name ELSE parent || '/' || name END) > ? ORDER BY key COLLATE BINARY LIMIT ?"
-            ).bind(Self::namespace(namespace)).bind(&prefix).bind(&prefix).bind(after).bind(i64::from(max_keys)))
+        let query = if prefix.is_empty() {
+            sqlx::query_as(LIST_ROOT_PAGE)
+                .bind(Self::namespace(namespace))
+                .bind(after)
+                .bind(i64::from(max_keys))
+        } else {
+            let (lower, upper) = descendant_bounds(&prefix);
+            sqlx::query_as(LIST_PAGE)
+                .bind(Self::namespace(namespace))
+                .bind(after.max(lower))
+                .bind(upper)
+                .bind(i64::from(max_keys))
+        };
+        let rows = self
+            .pool
+            .with_ro(target_label, op_label)
+            .fetch_all_as::<(String, SqlDateTime), _>(query)
             .await?;
         rows.into_iter()
             .map(|(path, modified)| {
@@ -801,6 +817,16 @@ impl BlobStorageBackend for SqliteBlobStorage {
     }
 }
 
+const LIST_ROOT_PAGE: &str = r#"SELECT CASE WHEN parent = '' THEN name ELSE parent || '/' || name END AS key, last_modified_at
+FROM blob_storage
+WHERE namespace = ?1 AND is_directory = FALSE AND key > ?2
+ORDER BY key COLLATE BINARY LIMIT ?3;"#;
+
+const LIST_PAGE: &str = r#"SELECT CASE WHEN parent = '' THEN name ELSE parent || '/' || name END AS key, last_modified_at
+FROM blob_storage
+WHERE namespace = ?1 AND is_directory = FALSE AND key > ?2 AND key < ?3
+ORDER BY key COLLATE BINARY LIMIT ?4;"#;
+
 /// The rows whose parent is the directory `?2`, and the rows of directories at any depth below it,
 /// whose parents are from `?3` to before `?4` (`descendant_bounds`). The first part searches the
 /// primary key and the second the index of the rows of directories, so the listing reads no row of
@@ -846,7 +872,7 @@ impl DBMetadata {
 
 #[cfg(test)]
 mod tests {
-    use super::{LIST_DIR, LIST_ROOT_DIR, SqliteBlobStorage};
+    use super::{LIST_DIR, LIST_PAGE, LIST_ROOT_DIR, LIST_ROOT_PAGE, SqliteBlobStorage};
     use crate::db::PoolApi;
     use crate::db::sqlite::SqlitePool;
     use golem_common::config::DbSqliteConfig;
@@ -899,6 +925,20 @@ mod tests {
                                 || detail.contains("blob_storage_directories"))
                     }),
                 "{sql}: {reads:?}"
+            );
+        }
+
+        for (sql, arguments) in [
+            (LIST_PAGE, &["namespace", "dir/a/missing", "dir0", "2"][..]),
+            (LIST_ROOT_PAGE, &["namespace", "dir/a/missing", "2"][..]),
+        ] {
+            let steps = plan(&pool, sql, arguments).await;
+            assert!(
+                steps.len() == 1
+                    && steps[0].starts_with("SEARCH")
+                    && steps[0].contains("blob_storage_full_key")
+                    && steps[0].contains("<expr>>?"),
+                "a page must seek by full key without sorting or scanning: {sql}: {steps:?}"
             );
         }
     }
