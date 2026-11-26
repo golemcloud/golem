@@ -20,9 +20,19 @@
 //! only while the agent is idle, whatever its `serial` flag, so the invocations that arrive after
 //! it wait for the update. Monthly caps are checked when the selected invocation starts
 //! (`monthly_resource_admission`): a cap that suspends the agent leaves it pending.
+//!
+//! The constructor run and a snapshot load hold the admission gate on every agent, serial or
+//! not: no invocation starts while they run, and the arriving ones stay pending. The constructor
+//! run holds it until its result: after the constructor returns, its background work follows
+//! the rules above. A constructor error is recorded only after its background work, so that
+//! work holds the gate too. A snapshot load (on recovery, or the load of a snapshot-based manual
+//! update) runs while the instance is prepared, before the loop selects any work, so the gate
+//! needs no rule here.
 
 use crate::durable_host::replay_state::InvocationOverlap;
-use golem_common::model::{PendingInvocationRef, Timestamp};
+use golem_common::model::{
+    InvocationOperation, PendingInvocationRef, RunningInvocations, Timestamp,
+};
 use std::num::NonZeroUsize;
 
 /// What the agent runs when the loop selects its next work.
@@ -34,11 +44,20 @@ pub enum Occupancy {
     BackgroundWork,
     /// This many invocations run: they started and have not returned their result.
     Running(NonZeroUsize),
+    /// The constructor run started and has no result yet.
+    Constructing,
 }
 
 impl Occupancy {
-    pub fn new(running: usize, background_work_active: bool) -> Self {
-        match NonZeroUsize::new(running) {
+    /// The occupancy of an agent whose `running` invocations are folded from its oplog.
+    pub fn new(running: &RunningInvocations, background_work_active: bool) -> Self {
+        if running
+            .executing()
+            .any(|running| running.request().operation == Some(InvocationOperation::Constructor))
+        {
+            return Self::Constructing;
+        }
+        match NonZeroUsize::new(running.executing().count()) {
             Some(running) => Self::Running(running),
             None if background_work_active => Self::BackgroundWork,
             None => Self::Idle,
@@ -55,6 +74,8 @@ pub enum AdmissionWait {
     SerialAgentBusy,
     /// The invocation is a manual update, and the agent is not idle.
     UpdateWaitsForIdle,
+    /// The constructor run has no result yet.
+    ConstructorRuns,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -100,8 +121,10 @@ impl AdmissionPolicy {
     }
 
     fn wait(&self, pending: &PendingInvocationRef, occupancy: Occupancy) -> Option<AdmissionWait> {
-        if occupancy == Occupancy::Idle {
-            return None;
+        match occupancy {
+            Occupancy::Idle => return None,
+            Occupancy::Constructing => return Some(AdmissionWait::ConstructorRuns),
+            Occupancy::BackgroundWork | Occupancy::Running(_) => {}
         }
         if pending.is_manual_update() {
             return Some(AdmissionWait::UpdateWaitsForIdle);
@@ -121,9 +144,10 @@ impl AdmissionPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use golem_common::model::InvocationId;
-    use golem_common::model::OplogIndex;
     use golem_common::model::component::ComponentRevision;
+    use golem_common::model::{
+        InvocationEnd, InvocationId, InvocationRequestRef, InvocationResultPosition, OplogIndex,
+    };
     use test_r::test;
     use uuid::Uuid;
 
@@ -146,8 +170,44 @@ mod tests {
         }
     }
 
+    /// Running invocations that started at the indices from 1 on, one per operation.
+    fn started_invocations(operations: &[InvocationOperation]) -> RunningInvocations {
+        let mut running = RunningInvocations::default();
+        for (index, operation) in (1..).zip(operations) {
+            running.start(
+                InvocationId(Uuid::from_u128(index as u128)),
+                InvocationRequestRef {
+                    index: OplogIndex::from_u64(index),
+                    accepted_at: Timestamp::from(1000),
+                    operation: Some(operation.clone()),
+                },
+                Timestamp::from(1000),
+            );
+        }
+        running
+    }
+
+    /// Records the result of the running invocation that started at `index`, to settle later.
+    fn return_result(running: &mut RunningInvocations, index: u64) {
+        running.end(
+            &InvocationId(Uuid::from_u128(index as u128)),
+            Some(InvocationResultPosition {
+                terminal: OplogIndex::from_u64(index + 10),
+                request: Some(OplogIndex::from_u64(index)),
+                end: InvocationEnd::Completed,
+                operation: None,
+                accepted_at: None,
+                changed_at: Timestamp::from(1500),
+            }),
+        );
+    }
+
+    fn method() -> InvocationOperation {
+        InvocationOperation::Method("work".to_string())
+    }
+
     fn running(count: usize) -> Occupancy {
-        Occupancy::new(count, false)
+        Occupancy::new(&started_invocations(&vec![method(); count]), false)
     }
 
     const NOW: u64 = 2000;
@@ -238,6 +298,56 @@ mod tests {
         assert_eq!(
             policy.next(&[pending(4, Some(NOW + 1))], Occupancy::Idle, now),
             Admission::NothingDue
+        );
+    }
+
+    #[test]
+    fn the_constructor_run_holds_the_gate_on_every_agent_until_its_result() {
+        let now = Timestamp::from(NOW);
+        let queue = [pending(5, None)];
+        let mut constructing = started_invocations(&[InvocationOperation::Constructor]);
+        for overlap in [InvocationOverlap::Overlapping, InvocationOverlap::Serial] {
+            let policy = AdmissionPolicy::new(NonZeroUsize::new(32).unwrap(), overlap);
+            for background_work_active in [false, true] {
+                assert_eq!(
+                    policy.next(
+                        &queue,
+                        Occupancy::new(&constructing, background_work_active),
+                        now
+                    ),
+                    Admission::Wait(AdmissionWait::ConstructorRuns),
+                    "{overlap:?}"
+                );
+            }
+            assert_eq!(
+                policy.next(
+                    &[manual_update(5)],
+                    Occupancy::new(&constructing, false),
+                    now
+                ),
+                Admission::Wait(AdmissionWait::ConstructorRuns),
+                "{overlap:?}"
+            );
+        }
+
+        // After the constructor returns, its background work follows the ordinary rules.
+        return_result(&mut constructing, 1);
+        let background = Occupancy::new(&constructing, true);
+        assert_eq!(background, Occupancy::BackgroundWork);
+        let overlapping = AdmissionPolicy::new(
+            NonZeroUsize::new(32).unwrap(),
+            InvocationOverlap::Overlapping,
+        );
+        assert_eq!(started(overlapping.next(&queue, background, now)), Some(5));
+        let serial =
+            AdmissionPolicy::new(NonZeroUsize::new(32).unwrap(), InvocationOverlap::Serial);
+        assert_eq!(
+            serial.next(&queue, background, now),
+            Admission::Wait(AdmissionWait::SerialAgentBusy)
+        );
+        assert_eq!(
+            started(serial.next(&queue, Occupancy::new(&constructing, false), now)),
+            Some(5)
         );
     }
 }

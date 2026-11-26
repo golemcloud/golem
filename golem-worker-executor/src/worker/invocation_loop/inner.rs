@@ -352,7 +352,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
             self.parent.parsed_agent_id.as_ref().map(|_| {
                 InvocationId::constructor(self.parent.initial_worker_metadata.fingerprint)
             });
-        let occupancy = Occupancy::new(status.running.executing().count(), background_work_active);
+        let occupancy = Occupancy::new(&status.running, background_work_active);
         Ok(SelectedWork::next(
             &mut queue,
             status,

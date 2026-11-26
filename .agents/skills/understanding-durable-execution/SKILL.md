@@ -2946,7 +2946,12 @@ only then does the loop start the next invocation. The admission policy picks it
 (`invocation_loop/admission.rs`): the first due pending invocation in arrival order decides, and
 while it waits no later one starts. A non-serial agent starts it while fewer than
 `limits.max_running_invocations_per_agent` run; a serial agent, and a manual update on any agent,
-only while the agent is idle. The serial loop selects only between invocations, so it always
+only while the agent is idle. The constructor run holds the admission gate on every agent,
+serial or not: nothing starts while it has no result, and after its result its background work
+follows the ordinary rules (a constructor error is recorded after its background work, so that
+work holds the gate too). A snapshot load holds the gate as well, without a rule in the policy:
+it runs while the instance is prepared, on recovery or for a snapshot-based manual update, before
+the loop selects any work. The serial loop selects only between invocations, so it always
 finds the agent idle. Monthly caps are checked when the selected invocation starts. When a live invocation of a durable agent
 ends its drain and the loop's next work is a due queued invocation, the hint stays in the oplog
 buffer and the `AgentInvocationStarted` commit of that invocation stores both, with one status
