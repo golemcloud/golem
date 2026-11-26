@@ -73,7 +73,8 @@ mod service;
 mod state;
 mod storage;
 
-use reader::{read_persisted_oplog_entries, retry_primary_read};
+pub(crate) use reader::read_persisted_oplog_entries;
+use reader::retry_primary_read;
 #[cfg(test)]
 pub(crate) use storage::tests::{
     add_all as add_grow_memory_entries, create as create_test_oplog, service as test_oplog_service,

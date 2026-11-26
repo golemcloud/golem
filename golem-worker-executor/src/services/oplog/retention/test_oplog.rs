@@ -353,6 +353,7 @@ impl RetainedOplog {
                 &mut self.service.lock_lifecycle(self.agent_id()).await,
                 &self.owned_agent_id,
                 AgentMode::Durable,
+                self.metadata().fingerprint,
                 expected_epoch,
             )
             .await
@@ -793,6 +794,7 @@ impl OplogService for RecordingOplogService {
         lifecycle: &mut OplogLifecycleGuard,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        _fingerprint: AgentFingerprint,
         expected_epoch: Option<ShardEpoch>,
     ) -> Result<(), OplogError> {
         lifecycle.assert_agent(&owned_agent_id.agent_id);
