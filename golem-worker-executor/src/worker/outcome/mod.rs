@@ -390,6 +390,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             &self.owned_agent_id,
             self.agent_mode(),
             &latest_status,
+            None,
         )
         .await
         .map(|previous| previous.map(|error| error.retry_from))

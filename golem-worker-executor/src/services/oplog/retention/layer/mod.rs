@@ -549,6 +549,48 @@ impl OplogService for RetentionOplogService {
             .await
     }
 
+    async fn get_last_index_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+    ) -> Result<OplogIndex, UnreadableOplog> {
+        self.inner.get_last_index_present(id, mode).await
+    }
+
+    async fn read_source_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        idx: OplogIndex,
+        n: u64,
+    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
+        self.read_with_retention(
+            id,
+            mode,
+            idx,
+            n,
+            self.inner.read_source_present(id, mode, idx, n),
+        )
+        .await
+    }
+
+    async fn read_exact_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        idx: OplogIndex,
+        n: u64,
+    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
+        self.read_with_retention(
+            id,
+            mode,
+            idx,
+            n,
+            self.inner.read_exact_present(id, mode, idx, n),
+        )
+        .await
+    }
+
     async fn retention(
         &self,
         owned_agent_id: &OwnedAgentId,

@@ -927,6 +927,7 @@ impl ResidentWorker {
         let initial = GetOrCreateWorkerResult {
             initial_worker_metadata: metadata,
             current_status: Arc::new(arc_swap::ArcSwap::from_pointee(status)),
+            initial_moved_snapshot_rejections: None,
             persisted_status: None,
             execution_status: Arc::new(std::sync::RwLock::new(
                 crate::model::ExecutionStatus::Suspended {

@@ -40,6 +40,16 @@ pub(crate) async fn last_error<T: HasOplogService + HasConfig>(
     agent_mode: AgentMode,
     latest_worker_status: &AgentStatusRecord,
 ) -> Result<Option<LastError>, UnreadableOplog> {
+    last_error_with_reader(this, owned_agent_id, agent_mode, latest_worker_status, None).await
+}
+
+pub(crate) async fn last_error_with_reader<T: HasOplogService + HasConfig>(
+    this: &T,
+    owned_agent_id: &OwnedAgentId,
+    agent_mode: AgentMode,
+    latest_worker_status: &AgentStatusRecord,
+    reader: Option<crate::services::oplog::OplogReadContext<'_>>,
+) -> Result<Option<LastError>, UnreadableOplog> {
     // Short-circuit: there is nothing to report unless the worker is currently in an error-bearing
     // state. `last_error` otherwise scans backward to the start of the current invocation, which is
     // unbounded for long-running invocations. A failed/retrying worker always has its error near the
@@ -53,10 +63,15 @@ pub(crate) async fn last_error<T: HasOplogService + HasConfig>(
         return Ok(None);
     }
 
-    let last_index = this
-        .oplog_service()
-        .get_last_index(owned_agent_id, agent_mode)
-        .await?;
+    let service = this.oplog_service();
+    let last_index = match reader {
+        Some(reader) => {
+            reader
+                .get_last_index(service.as_ref(), owned_agent_id, agent_mode)
+                .await
+        }
+        None => service.get_last_index(owned_agent_id, agent_mode).await,
+    }?;
     if last_index == OplogIndex::NONE {
         return Ok(None);
     }
@@ -73,10 +88,15 @@ pub(crate) async fn last_error<T: HasOplogService + HasConfig>(
     // one entry at a time (the latter thrashes the compressed-archive chunk cache).
     let mut window_end = last_index;
     'scan: while let Some(window) = backward_scan_window(retention, window_end) {
-        let entries = this
-            .oplog_service()
-            .read_exact(owned_agent_id, agent_mode, window.start, window.count)
-            .await?;
+        let entries = read_error_range(
+            this,
+            owned_agent_id,
+            agent_mode,
+            window.start,
+            window.count,
+            reader,
+        )
+        .await?;
 
         let mut idx = window_end;
         loop {
@@ -140,7 +160,14 @@ pub(crate) async fn last_error<T: HasOplogService + HasConfig>(
     Ok(match first_error {
         Some(error) => Some(LastError {
             error,
-            stderr: recover_stderr_logs(this, owned_agent_id, agent_mode, last_error_index).await,
+            stderr: recover_stderr_logs_with_reader(
+                this,
+                owned_agent_id,
+                agent_mode,
+                last_error_index,
+                reader,
+            )
+            .await,
             retry_from: first_retry_from,
         }),
         None if !retention.retains(window_end)
@@ -164,6 +191,35 @@ pub(crate) async fn recover_stderr_logs<T: HasOplogService + HasConfig>(
     agent_mode: AgentMode,
     last_oplog_idx: OplogIndex,
 ) -> String {
+    recover_stderr_logs_with_reader(this, owned_agent_id, agent_mode, last_oplog_idx, None).await
+}
+
+async fn read_error_range<T: HasOplogService>(
+    this: &T,
+    id: &OwnedAgentId,
+    mode: AgentMode,
+    idx: OplogIndex,
+    count: u64,
+    reader: Option<crate::services::oplog::OplogReadContext<'_>>,
+) -> Result<std::collections::BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
+    let service = this.oplog_service();
+    match reader {
+        Some(reader) => {
+            reader
+                .read_exact(service.as_ref(), id, mode, idx, count)
+                .await
+        }
+        None => service.read_exact(id, mode, idx, count).await,
+    }
+}
+
+async fn recover_stderr_logs_with_reader<T: HasOplogService + HasConfig>(
+    this: &T,
+    owned_agent_id: &OwnedAgentId,
+    agent_mode: AgentMode,
+    last_oplog_idx: OplogIndex,
+    reader: Option<crate::services::oplog::OplogReadContext<'_>>,
+) -> String {
     let max_count = this.config().limits.event_history_size;
 
     // This might overestimate the size of stderr_entries by the size of current_stderr_entries_batch, but fine as we
@@ -186,10 +242,15 @@ pub(crate) async fn recover_stderr_logs<T: HasOplogService + HasConfig>(
     let mut window_end = last_oplog_idx;
     'scan: while let Some(window) = backward_scan_window(retention, window_end) {
         // The stderr is the context of an error, so a window that does not read ends it.
-        let Ok(entries) = this
-            .oplog_service()
-            .read_exact(owned_agent_id, agent_mode, window.start, window.count)
-            .await
+        let Ok(entries) = read_error_range(
+            this,
+            owned_agent_id,
+            agent_mode,
+            window.start,
+            window.count,
+            reader,
+        )
+        .await
         else {
             break 'scan;
         };

@@ -798,6 +798,7 @@ async fn old_invocation_result_index_preserves_authoritative_read_errors() {
     let initial = GetOrCreateWorkerResult {
         initial_worker_metadata: metadata,
         current_status: Arc::new(ArcSwap::from_pointee(status.clone())),
+        initial_moved_snapshot_rejections: None,
         persisted_status: None,
         execution_status: Arc::new(std::sync::RwLock::new(
             crate::model::ExecutionStatus::Suspended {
