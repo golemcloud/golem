@@ -9907,7 +9907,8 @@ async fn a_completed_revoke_replays_on_a_never_live_fork_without_a_registry_muta
     executor
         .auto_update_worker(&fork, component.revision, false)
         .await?;
-    let outcomes = crate::never_live::settled_update_outcomes(&executor, &fork).await?;
+    let outcomes =
+        crate::never_live::settled_update_outcomes(&executor, &fork, OplogIndex::NONE).await?;
     assert_eq!(outcomes.len(), 1, "{outcomes:?}");
     assert!(
         matches!(outcomes[0].entry, PublicOplogEntry::SuccessfulUpdate(_)),

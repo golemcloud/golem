@@ -17,25 +17,27 @@
 
 use crate::Tracing;
 use anyhow::anyhow;
+use golem_common::model::component::{ComponentDto, ComponentRevision};
 use golem_common::model::environment::EnvironmentId;
+use golem_common::model::oplog::public_oplog_entry::FailedUpdateParams;
 use golem_common::model::oplog::{PublicOplogEntry, PublicOplogEntryWithIndex, UpdateFailureClass};
 use golem_common::model::{AgentStatus, OplogIndex, OwnedAgentId};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
-use golem_worker_executor::services::key_value::KeyValueService;
+use golem_worker_executor::storage::keyvalue::fault_injecting::{
+    FaultInjectingKeyValueStorage, KeyValueStorageFaults,
+};
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
     WorkerExecutorTestDependencies, start_with_overrides,
 };
 use pretty_assertions::assert_eq;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 
 mod cancels;
-mod classes;
 mod hooks;
 mod initializers;
 mod lifecycle;
@@ -77,6 +79,103 @@ inherit_test_dep!(
 );
 inherit_test_dep!(Tracing);
 
+/// An executor whose fork activation stays local, with one stored component. Its key-value
+/// storage counts every operation by label in `storage`: `"get"` counts the key reads of user
+/// buckets.
+pub(crate) struct Fixture {
+    pub(crate) executor: TestWorkerExecutor,
+    pub(crate) context: TestContext,
+    pub(crate) component: ComponentDto,
+    pub(crate) storage: KeyValueStorageFaults,
+    overrides: TestExecutorOverrides,
+}
+
+impl Fixture {
+    pub(crate) async fn start(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        component: &PrecompiledComponent,
+        overrides: TestExecutorOverrides,
+    ) -> anyhow::Result<Self> {
+        let context = TestContext::new(last_unique_id);
+        let storage = KeyValueStorageFaults::default();
+        let executor = Self::executor(deps, &context, &storage, overrides.clone()).await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, component)
+            .store()
+            .await?;
+        Ok(Self {
+            executor,
+            context,
+            component,
+            storage,
+            overrides,
+        })
+    }
+
+    async fn executor(
+        deps: &WorkerExecutorTestDependencies,
+        context: &TestContext,
+        storage: &KeyValueStorageFaults,
+        overrides: TestExecutorOverrides,
+    ) -> anyhow::Result<TestWorkerExecutor> {
+        let storage = storage.clone();
+        crate::fork::start_with_local_resume_and(
+            deps,
+            context,
+            TestExecutorOverrides {
+                wrap_key_value_storage: Some(Arc::new(move |inner| {
+                    Arc::new(FaultInjectingKeyValueStorage::new(inner, storage.clone()))
+                })),
+                ..overrides
+            },
+        )
+        .await
+    }
+
+    /// Stops the executor and starts it again over the same storage and overrides.
+    pub(crate) async fn restarted(
+        self,
+        deps: &WorkerExecutorTestDependencies,
+    ) -> anyhow::Result<Self> {
+        let Self {
+            executor,
+            context,
+            component,
+            storage,
+            overrides,
+        } = self;
+        drop(executor);
+        let executor = Self::executor(deps, &context, &storage, overrides.clone()).await?;
+        Ok(Self {
+            executor,
+            context,
+            component,
+            storage,
+            overrides,
+        })
+    }
+
+    /// A newer revision of the component, from the WASM file `wasm`.
+    pub(crate) async fn newer_revision(&self, wasm: &str) -> anyhow::Result<ComponentRevision> {
+        Ok(self
+            .executor
+            .update_component(&self.component.id, wasm)
+            .await?
+            .revision)
+    }
+}
+
+/// The overrides that take a snapshot after every invocation.
+pub(crate) fn snapshot_every_invocation() -> TestExecutorOverrides {
+    TestExecutorOverrides {
+        configure: Some(Arc::new(|config| {
+            config.oplog.default_snapshotting = SnapshotPolicy::EveryNInvocation { count: 1 };
+        })),
+        ..Default::default()
+    }
+}
+
 /// The index of the last entry of the agent's oplog.
 pub(crate) async fn tip(
     executor: &TestWorkerExecutor,
@@ -90,20 +189,59 @@ pub(crate) async fn tip(
         .ok_or_else(|| anyhow!("the oplog of {worker_id} is empty"))
 }
 
-/// E3d: asserts that an agent stops for good after its updates. It has no pending update, and it
-/// ran exactly `generations` instances, also some time after the failure. A never-live
-/// fork is not resumed, so each of its instances is the generation of one update, and an
-/// instance created after the failure makes the count too high.
+/// Forks `source_id` at `cut` with the never-live mark and requests an automatic update of the
+/// fork to `revision`.
+pub(crate) async fn fork_and_update(
+    executor: &TestWorkerExecutor,
+    source_id: &OwnedAgentId,
+    cut: OplogIndex,
+    revision: ComponentRevision,
+) -> anyhow::Result<OwnedAgentId> {
+    let fork = executor.fork_worker_never_live(source_id, cut).await?;
+    executor.auto_update_worker(&fork, revision, false).await?;
+    Ok(fork)
+}
+
+/// [`fork_and_update`], and the update outcomes of the fork once it has one and is unloaded.
+pub(crate) async fn marked_update(
+    executor: &TestWorkerExecutor,
+    source_id: &OwnedAgentId,
+    cut: OplogIndex,
+    revision: ComponentRevision,
+) -> anyhow::Result<(OwnedAgentId, Vec<PublicOplogEntryWithIndex>)> {
+    let fork = fork_and_update(executor, source_id, cut, revision).await?;
+    let outcomes = settled_update_outcomes(executor, &fork, cut).await?;
+    Ok((fork, outcomes))
+}
+
+/// Forks `source_id` at `cut` without the mark, applies an automatic update to `revision` and
+/// returns its first update outcome.
+pub(crate) async fn unmarked_update(
+    executor: &TestWorkerExecutor,
+    source_id: &OwnedAgentId,
+    cut: OplogIndex,
+    revision: ComponentRevision,
+) -> anyhow::Result<PublicOplogEntryWithIndex> {
+    let twin = executor.fork_worker(source_id, cut).await?;
+    executor.auto_update_worker(&twin, revision, false).await?;
+    Ok(wait_for_update_outcomes(executor, &twin, cut, 1, false)
+        .await?
+        .remove(0))
+}
+
+/// E3d: asserts that an agent stopped for good after its updates: it is unloaded, holds no
+/// pending update, and ran exactly `generations` instances. A never-live agent starts only for a
+/// pending update, so once it is unloaded without one, no later instance can make the count
+/// higher. A never-live fork is not resumed, so each of its instances is the generation of one
+/// update.
 pub(crate) async fn assert_stopped_for_good(
     executor: &TestWorkerExecutor,
     worker_id: &OwnedAgentId,
     generations: usize,
 ) -> anyhow::Result<()> {
-    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-    assert_eq!(
-        executor.instance_load_count(&worker_id.agent_id),
-        generations,
-        "{worker_id} did not run exactly one instance for each update"
+    assert!(
+        !executor.worker_is_loaded(worker_id).await,
+        "{worker_id} is still loaded"
     );
     let metadata = executor.get_worker_metadata(worker_id).await?;
     assert!(
@@ -114,20 +252,17 @@ pub(crate) async fn assert_stopped_for_good(
         "{:?}",
         metadata.updates
     );
+    assert_eq!(
+        executor.instance_load_count(&worker_id.agent_id),
+        generations,
+        "{worker_id} did not run exactly one instance for each update"
+    );
     Ok(())
-}
-
-/// The update outcomes of the agent's oplog once it holds one and the agent is unloaded.
-pub(crate) async fn settled_update_outcomes(
-    executor: &TestWorkerExecutor,
-    worker_id: &OwnedAgentId,
-) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
-    settled_update_outcomes_after(executor, worker_id, OplogIndex::NONE).await
 }
 
 /// The update outcomes after `after` of the agent's oplog once it holds one and the agent is
 /// unloaded. A fork cut at `after` copies the update outcomes of its source before it.
-pub(crate) async fn settled_update_outcomes_after(
+pub(crate) async fn settled_update_outcomes(
     executor: &TestWorkerExecutor,
     worker_id: &OwnedAgentId,
     after: OplogIndex,
@@ -162,7 +297,7 @@ pub(crate) async fn wait_for_update_outcomes(
     .map_err(|_| anyhow!("{worker_id} did not get {count} update outcomes after {after}"))?
 }
 
-async fn update_outcomes(
+pub(crate) async fn update_outcomes(
     executor: &TestWorkerExecutor,
     worker_id: &OwnedAgentId,
 ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
@@ -177,6 +312,88 @@ async fn update_outcomes(
             )
         })
         .collect())
+}
+
+/// The one outcome of `outcomes`, which must be a failed update.
+pub(crate) fn the_failure(
+    outcomes: &[PublicOplogEntryWithIndex],
+) -> anyhow::Result<&FailedUpdateParams> {
+    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+    match &outcomes[0].entry {
+        PublicOplogEntry::FailedUpdate(failed) => Ok(failed),
+        _ => Err(anyhow!("the update did not fail: {outcomes:?}")),
+    }
+}
+
+/// Asserts that `outcomes` are exactly `count` successful updates.
+pub(crate) fn assert_successes(outcomes: &[PublicOplogEntryWithIndex], count: usize) {
+    assert_eq!(outcomes.len(), count, "{outcomes:?}");
+    assert!(
+        outcomes
+            .iter()
+            .all(|outcome| matches!(outcome.entry, PublicOplogEntry::SuccessfulUpdate(_))),
+        "{outcomes:?}"
+    );
+}
+
+/// The index of the last `Start` after `after` of `agent_id` that has no `End`, once there is
+/// one.
+pub(crate) async fn incomplete_start(
+    executor: &TestWorkerExecutor,
+    agent_id: &OwnedAgentId,
+    after: OplogIndex,
+) -> anyhow::Result<OplogIndex> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let oplog = executor.get_oplog(agent_id, OplogIndex::INITIAL).await?;
+            let ended: Vec<OplogIndex> = oplog
+                .iter()
+                .filter_map(|entry| match &entry.entry {
+                    PublicOplogEntry::End(end) => Some(end.start_index),
+                    _ => None,
+                })
+                .collect();
+            if let Some(start) = oplog.iter().rev().find(|entry| {
+                entry.oplog_index > after
+                    && matches!(entry.entry, PublicOplogEntry::Start(_))
+                    && !ended.contains(&entry.oplog_index)
+            }) {
+                break anyhow::Ok(start.oplog_index);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?
+}
+
+/// The kinds of the entries after `after`, in oplog order.
+pub(crate) fn entry_kinds(oplog: &[PublicOplogEntryWithIndex], after: OplogIndex) -> Vec<String> {
+    oplog
+        .iter()
+        .filter(|entry| entry.oplog_index > after)
+        .map(|entry| {
+            let rendered = format!("{:?}", entry.entry);
+            rendered
+                .split(['(', ' ', '{'])
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect()
+}
+
+/// Checks that `kinds` are the entries of one automatic update: its `PendingUpdate` entries (the
+/// admission and the chosen strategy), then exactly one outcome.
+pub(crate) fn assert_only_update_entries(kinds: &[String]) {
+    let (outcome, pending) = kinds.split_last().expect("no entries were appended");
+    assert!(
+        !pending.is_empty() && pending.iter().all(|kind| kind == "PendingUpdate"),
+        "{kinds:?}"
+    );
+    assert!(
+        outcome == "SuccessfulUpdate" || outcome == "FailedUpdate",
+        "{kinds:?}"
+    );
 }
 
 /// Entries that only a live generation appends.
@@ -211,12 +428,11 @@ async fn a_never_live_fork_replays_an_update_to_its_own_revision_and_never_goes_
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = crate::fork::start_with_local_resume(deps, &context, false).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v1)
-        .store()
-        .await?;
+    let Fixture {
+        executor,
+        component,
+        ..
+    } = Fixture::start(last_unique_id, deps, agent_update_v1, Default::default()).await?;
     let source = agent_key!("SnapshotUpdateTest");
     let source_id = executor.start_agent(&component.id, source.clone()).await?;
     executor
@@ -256,11 +472,9 @@ async fn a_never_live_fork_replays_an_update_to_its_own_revision_and_never_goes_
     executor
         .auto_update_worker(&fork, component.revision, false)
         .await?;
-    let outcomes = settled_update_outcomes(&executor, &fork).await?;
-    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
-    assert!(
-        matches!(outcomes[0].entry, PublicOplogEntry::SuccessfulUpdate(_)),
-        "{outcomes:?}"
+    assert_successes(
+        &settled_update_outcomes(&executor, &fork, before_update).await?,
+        1,
     );
     let oplog = executor.get_oplog(&fork, OplogIndex::INITIAL).await?;
     assert_eq!(live_entries(&oplog, before_update), Vec::<String>::new());
@@ -290,94 +504,6 @@ async fn a_never_live_fork_replays_an_update_to_its_own_revision_and_never_goes_
     Ok(())
 }
 
-/// Counts the reads of the bucket `snapshot-load`.
-struct CountingKeyValueService {
-    inner: Arc<dyn KeyValueService>,
-    reads: Arc<AtomicUsize>,
-}
-
-#[async_trait::async_trait]
-impl KeyValueService for CountingKeyValueService {
-    async fn get(
-        &self,
-        environment_id: EnvironmentId,
-        bucket: String,
-        key: String,
-    ) -> anyhow::Result<Option<Vec<u8>>> {
-        if bucket == "snapshot-load" {
-            self.reads.fetch_add(1, Ordering::SeqCst);
-        }
-        self.inner.get(environment_id, bucket, key).await
-    }
-
-    async fn delete(
-        &self,
-        environment_id: EnvironmentId,
-        bucket: String,
-        key: String,
-    ) -> anyhow::Result<()> {
-        self.inner.delete(environment_id, bucket, key).await
-    }
-
-    async fn delete_many(
-        &self,
-        environment_id: EnvironmentId,
-        bucket: String,
-        keys: Arc<[String]>,
-    ) -> anyhow::Result<()> {
-        self.inner.delete_many(environment_id, bucket, keys).await
-    }
-
-    async fn exists(
-        &self,
-        environment_id: EnvironmentId,
-        bucket: String,
-        key: String,
-    ) -> anyhow::Result<bool> {
-        self.inner.exists(environment_id, bucket, key).await
-    }
-
-    async fn get_keys(
-        &self,
-        environment_id: EnvironmentId,
-        bucket: String,
-    ) -> anyhow::Result<Vec<String>> {
-        self.inner.get_keys(environment_id, bucket).await
-    }
-
-    async fn get_many(
-        &self,
-        environment_id: EnvironmentId,
-        bucket: String,
-        keys: Arc<[String]>,
-    ) -> anyhow::Result<Vec<Option<Vec<u8>>>> {
-        self.inner.get_many(environment_id, bucket, keys).await
-    }
-
-    async fn set(
-        &self,
-        environment_id: EnvironmentId,
-        bucket: String,
-        key: String,
-        outgoing_value: Vec<u8>,
-    ) -> anyhow::Result<()> {
-        self.inner
-            .set(environment_id, bucket, key, outgoing_value)
-            .await
-    }
-
-    async fn set_many(
-        &self,
-        environment_id: EnvironmentId,
-        bucket: String,
-        key_values: Arc<[(String, Vec<u8>)]>,
-    ) -> anyhow::Result<()> {
-        self.inner
-            .set_many(environment_id, bucket, key_values)
-            .await
-    }
-}
-
 /// A never-live fork cut after a periodic snapshot record gets an automatic update to a newer
 /// revision with the same code. The record is the baseline of the update, so the target's load
 /// hook runs, and it reads a key: a remote read, which read-only strictness admits in a load hook.
@@ -392,33 +518,18 @@ async fn a_key_value_read_in_the_load_hook_of_a_never_live_fork_is_refused_as_no
     #[tagged_as("agent_update_v3")] agent_update_v3: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let reads = Arc::new(AtomicUsize::new(0));
-    let counted = reads.clone();
-    let executor = crate::fork::start_with_local_resume_and(
+    let Fixture {
+        executor,
+        component,
+        storage,
+        ..
+    } = Fixture::start(
+        last_unique_id,
         deps,
-        &context,
-        TestExecutorOverrides {
-            configure: Some(Arc::new(
-                |config: &mut golem_worker_executor::services::golem_config::GolemConfig| {
-                    config.oplog.default_snapshotting =
-                        SnapshotPolicy::EveryNInvocation { count: 1 };
-                },
-            )),
-            wrap_key_value_service: Some(Arc::new(move |inner| {
-                Arc::new(CountingKeyValueService {
-                    inner,
-                    reads: counted.clone(),
-                })
-            })),
-            ..Default::default()
-        },
+        agent_update_v3,
+        snapshot_every_invocation(),
     )
     .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v3)
-        .store()
-        .await?;
     let source = agent_key!("KeyValueLoadTest");
     let source_id = executor.start_agent(&component.id, source.clone()).await?;
     executor
@@ -433,17 +544,10 @@ async fn a_key_value_read_in_the_load_hook_of_a_never_live_fork_is_refused_as_no
         .update_component(&component.id, "it_agent_update_v3_release")
         .await?;
 
-    let marked = executor.fork_worker_never_live(&source_id, cut).await?;
-    executor
-        .auto_update_worker(&marked, target.revision, false)
-        .await?;
-    let outcomes = settled_update_outcomes(&executor, &marked).await?;
-
-    assert_eq!(reads.load(Ordering::SeqCst), 0);
-    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
-    let PublicOplogEntry::FailedUpdate(failed) = &outcomes[0].entry else {
-        return Err(anyhow!("the update did not fail: {outcomes:?}"));
-    };
+    let reads = storage.calls("get");
+    let (marked, outcomes) = marked_update(&executor, &source_id, cut, target.revision).await?;
+    assert_eq!(storage.calls("get"), reads);
+    let failed = the_failure(&outcomes)?;
     assert_eq!(failed.failure_class, UpdateFailureClass::NotReplayable);
     assert!(
         failed.snapshot_assisted_details.is_some(),
@@ -464,14 +568,12 @@ async fn a_key_value_read_in_the_load_hook_of_a_never_live_fork_is_refused_as_no
         component.revision
     );
 
-    let unmarked = executor.fork_worker(&source_id, cut).await?;
-    executor
-        .auto_update_worker(&unmarked, target.revision, false)
-        .await?;
-    executor
-        .wait_for_component_revision(&unmarked, target.revision, Duration::from_secs(60))
-        .await?;
-    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    let unmarked = unmarked_update(&executor, &source_id, cut, target.revision).await?;
+    assert!(
+        matches!(unmarked.entry, PublicOplogEntry::SuccessfulUpdate(_)),
+        "{unmarked:?}"
+    );
+    assert_eq!(storage.calls("get"), reads + 1);
     Ok(())
 }
 
@@ -487,27 +589,12 @@ async fn a_recorded_key_value_read_replays_on_a_never_live_fork_without_reaching
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let reads = Arc::new(AtomicUsize::new(0));
-    let counted = reads.clone();
-    let executor = crate::fork::start_with_local_resume_and(
-        deps,
-        &context,
-        TestExecutorOverrides {
-            wrap_key_value_service: Some(Arc::new(move |inner| {
-                Arc::new(CountingKeyValueService {
-                    inner,
-                    reads: counted.clone(),
-                })
-            })),
-            ..Default::default()
-        },
-    )
-    .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
+    let Fixture {
+        executor,
+        component,
+        storage,
+        ..
+    } = Fixture::start(last_unique_id, deps, host_api_tests, Default::default()).await?;
     let source = agent_key!("KeyValue", "never-live-recorded-read");
     let source_id = executor.start_agent(&component.id, source.clone()).await?;
     executor
@@ -518,6 +605,7 @@ async fn a_recorded_key_value_read_replays_on_a_never_live_fork_without_reaching
             data_value!("snapshot-load".to_string(), "k".to_string(), vec![7u8]),
         )
         .await?;
+    let reads = storage.calls("get");
     let value = executor
         .invoke_and_await_agent(
             &component,
@@ -528,51 +616,13 @@ async fn a_recorded_key_value_read_replays_on_a_never_live_fork_without_reaching
         .await?
         .into_typed::<Option<Vec<u8>>>()?;
     assert_eq!(value, Some(vec![7u8]));
-    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    assert_eq!(storage.calls("get"), reads + 1);
     let cut = tip(&executor, &source_id).await?;
 
-    let fork = executor.fork_worker_never_live(&source_id, cut).await?;
-    executor
-        .auto_update_worker(&fork, component.revision, false)
-        .await?;
-    let outcomes = settled_update_outcomes(&executor, &fork).await?;
-    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
-    assert!(
-        matches!(outcomes[0].entry, PublicOplogEntry::SuccessfulUpdate(_)),
-        "{outcomes:?}"
-    );
-    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    let (_, outcomes) = marked_update(&executor, &source_id, cut, component.revision).await?;
+    assert_successes(&outcomes, 1);
+    assert_eq!(storage.calls("get"), reads + 1);
     Ok(())
-}
-
-/// The kinds of the entries after `after`, in oplog order.
-fn entry_kinds(oplog: &[PublicOplogEntryWithIndex], after: OplogIndex) -> Vec<String> {
-    oplog
-        .iter()
-        .filter(|entry| entry.oplog_index > after)
-        .map(|entry| {
-            let rendered = format!("{:?}", entry.entry);
-            rendered
-                .split(['(', ' ', '{'])
-                .next()
-                .unwrap_or_default()
-                .to_string()
-        })
-        .collect()
-}
-
-/// Checks that `kinds` are the entries of one automatic update: its `PendingUpdate` entries (the
-/// admission and the chosen strategy), then exactly one outcome.
-fn assert_only_update_entries(kinds: &[String]) {
-    let (outcome, pending) = kinds.split_last().expect("no entries were appended");
-    assert!(
-        !pending.is_empty() && pending.iter().all(|kind| kind == "PendingUpdate"),
-        "{kinds:?}"
-    );
-    assert!(
-        outcome == "SuccessfulUpdate" || outcome == "FailedUpdate",
-        "{kinds:?}"
-    );
 }
 
 /// A quota service whose every reservation is throttled, with the estimated wait it holds:
@@ -792,7 +842,7 @@ async fn replay_a_quota_throttle_on_a_never_live_fork(
     executor
         .auto_update_worker(&fork, component.revision, false)
         .await?;
-    let outcomes = settled_update_outcomes(&executor, &fork).await?;
+    let outcomes = settled_update_outcomes(&executor, &fork, OplogIndex::NONE).await?;
     assert_eq!(outcomes.len(), 1, "{outcomes:?}");
     let first_outcome = outcomes[0].oplog_index;
     assert_only_update_entries(&entry_kinds(

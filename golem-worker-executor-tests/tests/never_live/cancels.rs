@@ -15,11 +15,11 @@
 //! The two RPC cancel methods of a never-live fork (`agent-rpc-rust`): the cancellation token of a
 //! scheduled invocation, and the cancel of a future invoke result. Neither sends a remote cancel.
 
-use super::{settled_update_outcomes_after, tip};
+use super::{assert_successes, marked_update, tip};
 use crate::Tracing;
+use golem_common::model::OplogIndex;
 use golem_common::model::component::ComponentDto;
-use golem_common::model::oplog::{PublicOplogEntry, PublicOplogEntryWithIndex};
-use golem_common::model::{OplogIndex, OwnedAgentId};
+use golem_common::model::oplog::PublicOplogEntry;
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor_test_utils::{
@@ -97,28 +97,6 @@ impl Cancels {
     fn cancel_invocations(&self) -> usize {
         self.evidence.cancel_invocations.load(Ordering::SeqCst)
     }
-
-    /// Forks `source_id` at `cut` with the never-live mark, applies an automatic update to its own
-    /// revision, and returns the update outcomes of the fork.
-    async fn marked_update(
-        &self,
-        source_id: &OwnedAgentId,
-        cut: OplogIndex,
-    ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
-        let fork = self.executor.fork_worker_never_live(source_id, cut).await?;
-        self.executor
-            .auto_update_worker(&fork, self.component.revision, false)
-            .await?;
-        settled_update_outcomes_after(&self.executor, &fork, cut).await
-    }
-}
-
-fn assert_one_success(outcomes: &[PublicOplogEntryWithIndex]) {
-    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
-    assert!(
-        matches!(outcomes[0].entry, PublicOplogEntry::SuccessfulUpdate(_)),
-        "{outcomes:?}"
-    );
 }
 
 /// GOL-2143 P10, the cancellation token: a source schedules an invocation and cancels it through
@@ -174,8 +152,14 @@ async fn the_cancellation_token_of_a_never_live_fork_sends_no_remote_cancel(
     let complete = tip(&cancels.executor, &source_id).await?;
     let (rpc_calls, cancel_invocations) = (cancels.rpc_calls(), cancels.cancel_invocations());
     for cut in [incomplete, complete] {
-        let outcomes = cancels.marked_update(&source_id, cut).await?;
-        assert_one_success(&outcomes);
+        let (_, outcomes) = marked_update(
+            &cancels.executor,
+            &source_id,
+            cut,
+            cancels.component.revision,
+        )
+        .await?;
+        assert_successes(&outcomes, 1);
         assert_eq!(cancels.rpc_calls(), rpc_calls, "cut {cut}");
         assert_eq!(
             cancels.cancel_invocations(),
@@ -227,8 +211,14 @@ async fn the_future_cancel_of_a_never_live_fork_sends_no_remote_cancel(
     let cut = tip(&cancels.executor, &source_id).await?;
     let (rpc_calls, cancel_invocations) = (cancels.rpc_calls(), cancels.cancel_invocations());
 
-    let outcomes = cancels.marked_update(&source_id, cut).await?;
-    assert_one_success(&outcomes);
+    let (_, outcomes) = marked_update(
+        &cancels.executor,
+        &source_id,
+        cut,
+        cancels.component.revision,
+    )
+    .await?;
+    assert_successes(&outcomes, 1);
     assert_eq!(cancels.rpc_calls(), rpc_calls);
     assert_eq!(cancels.cancel_invocations(), cancel_invocations);
     Ok(())

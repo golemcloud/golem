@@ -6771,7 +6771,8 @@ async fn a_marked_snapshot_assisted_replay_matches_its_unmarked_twin(
     executor
         .auto_update_worker(&marked, target_revision, false)
         .await?;
-    let outcomes = crate::never_live::settled_update_outcomes(executor, &marked).await?;
+    let outcomes =
+        crate::never_live::settled_update_outcomes(executor, &marked, OplogIndex::NONE).await?;
     assert_eq!(outcomes.len(), 1, "{outcomes:?}");
     let PublicOplogEntry::SuccessfulUpdate(marked_update) = &outcomes[0].entry else {
         return Err(anyhow!("the marked update did not succeed: {outcomes:?}"));

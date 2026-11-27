@@ -14,7 +14,7 @@
 
 //! E13: the oplog processors of a never-live fork.
 
-use super::{settled_update_outcomes_after, tip};
+use super::{settled_update_outcomes, tip};
 use crate::Tracing;
 use axum::routing::post;
 use axum::{Json, Router};
@@ -302,7 +302,7 @@ async fn no_oplog_processor_receives_the_oplog_of_a_never_live_fork(
     executor
         .auto_update_worker(&marked, component.revision, false)
         .await?;
-    let outcomes = settled_update_outcomes_after(&executor, &marked, cut).await?;
+    let outcomes = settled_update_outcomes(&executor, &marked, cut).await?;
     assert_eq!(outcomes.len(), 1, "{outcomes:?}");
     assert!(
         matches!(outcomes[0].entry, PublicOplogEntry::SuccessfulUpdate(_)),
@@ -329,7 +329,7 @@ async fn no_oplog_processor_receives_the_oplog_of_a_never_live_fork(
     executor
         .auto_update_worker(&marked, component.revision, false)
         .await?;
-    let outcomes = settled_update_outcomes_after(&executor, &marked, before).await?;
+    let outcomes = settled_update_outcomes(&executor, &marked, before).await?;
     assert_eq!(outcomes.len(), 1, "{outcomes:?}");
     assert!(
         matches!(outcomes[0].entry, PublicOplogEntry::SuccessfulUpdate(_)),
@@ -347,7 +347,9 @@ async fn no_oplog_processor_receives_the_oplog_of_a_never_live_fork(
     .await
     .map_err(|_| anyhow::anyhow!("the source's processor stopped after the restart"))?;
 
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // The plugin agent takes its batches in order, and the fork's oplog is drained when the fork
+    // unloads, before the source's healthcheck. So a batch of the fork would have been posted
+    // before the batch of the source that this waited for.
     let marked_name = marked.agent_id.to_string();
     assert!(
         !batch_sources(&batches).contains(&marked_name),

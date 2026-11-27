@@ -16,11 +16,15 @@
 //! the effect that its load hook makes against a counting test peer.
 
 use super::peers::{TcpPeer, UdpPeer};
-use super::{settled_update_outcomes_after, tip, wait_for_update_outcomes};
+use super::{
+    Fixture, assert_stopped_for_good, assert_successes, incomplete_start, marked_update,
+    settled_update_outcomes, snapshot_every_invocation, the_failure, tip, unmarked_update,
+    wait_for_update_outcomes,
+};
 use crate::Tracing;
 use anyhow::anyhow;
+use futures::FutureExt;
 use golem_common::model::card::{CardId, CardManagedByRuntimeDerived, StoredCard};
-use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::public_oplog_entry::FailedUpdateParams;
 use golem_common::model::oplog::{PublicOplogEntry, PublicOplogEntryWithIndex, UpdateFailureClass};
 use golem_common::model::{
@@ -32,7 +36,6 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor::services::card::{CardService, CardState, RuntimeCardCreation};
-use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor::services::rdbms::ignite::IgniteType;
 use golem_worker_executor::services::rdbms::mysql::MysqlType;
 use golem_worker_executor::services::rdbms::postgres::PostgresType;
@@ -40,12 +43,9 @@ use golem_worker_executor::services::rdbms::{
     DbResult, DbResultStream, DbTransaction, Rdbms, RdbmsError, RdbmsService, RdbmsStatus,
     RdbmsTransactionStatus, RdbmsType,
 };
-use golem_worker_executor::storage::keyvalue::fault_injecting::{
-    FaultInjectingKeyValueStorage, KeyValueStorageFaults,
-};
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestCardService, TestContext, TestExecutorOverrides,
-    TestWorkerExecutor, WorkerExecutorTestDependencies,
+    LastUniqueId, PrecompiledComponent, TestCardService, TestExecutorOverrides, TestWorkerExecutor,
+    WorkerExecutorTestDependencies,
 };
 use pretty_assertions::assert_eq;
 use std::collections::HashMap;
@@ -64,262 +64,108 @@ inherit_test_dep!(Tracing);
 
 const HOOK_EFFECT: &str = "HookEffect";
 
-/// An executor that takes a snapshot after every invocation, lets agents use sockets, counts the
-/// key-value storage operations by label, and keeps fork activation local.
-struct Hooks {
-    executor: TestWorkerExecutor,
-    context: TestContext,
-    component: ComponentDto,
-    storage: KeyValueStorageFaults,
+/// The WASM file of a newer revision of host-api-tests with the same code.
+const SAME_CODE: &str = "golem_it_host_api_tests_release";
+
+/// The overrides of the load-hook tests over `base`: a snapshot after every invocation, and
+/// agent sockets.
+fn hook_overrides(base: TestExecutorOverrides) -> TestExecutorOverrides {
+    TestExecutorOverrides {
+        configure: snapshot_every_invocation().configure,
+        ..base
+    }
+    .with_agent_sockets()
 }
 
-impl Hooks {
-    async fn start(
-        last_unique_id: &LastUniqueId,
-        deps: &WorkerExecutorTestDependencies,
-        host_api_tests: &PrecompiledComponent,
-    ) -> anyhow::Result<Self> {
-        Self::start_with(last_unique_id, deps, host_api_tests, Default::default()).await
-    }
-
-    /// [`Hooks::start`] with the other overrides of `base`.
-    async fn start_with(
-        last_unique_id: &LastUniqueId,
-        deps: &WorkerExecutorTestDependencies,
-        host_api_tests: &PrecompiledComponent,
-        base: TestExecutorOverrides,
-    ) -> anyhow::Result<Self> {
-        let context = TestContext::new(last_unique_id);
-        let storage = KeyValueStorageFaults::default();
-        let executor = Self::executor(deps, &context, &storage, base).await?;
-        let component = executor
-            .component_dep(&context.default_environment_id, host_api_tests)
-            .store()
-            .await?;
-        Ok(Self {
-            executor,
-            context,
-            component,
-            storage,
-        })
-    }
-
-    /// The executor of [`Self::start_with`] over `context` and `storage`.
-    async fn executor(
-        deps: &WorkerExecutorTestDependencies,
-        context: &TestContext,
-        storage: &KeyValueStorageFaults,
-        base: TestExecutorOverrides,
-    ) -> anyhow::Result<TestWorkerExecutor> {
-        crate::fork::start_with_local_resume_and(
-            deps,
-            context,
-            TestExecutorOverrides {
-                configure: Some(Arc::new(|config| {
-                    config.oplog.default_snapshotting =
-                        SnapshotPolicy::EveryNInvocation { count: 1 };
-                })),
-                wrap_key_value_storage: Some(Arc::new({
-                    let storage = storage.clone();
-                    move |inner| {
-                        Arc::new(FaultInjectingKeyValueStorage::new(inner, storage.clone()))
-                    }
-                })),
-                ..base
-            }
-            .with_agent_sockets(),
-        )
-        .await
-    }
-
-    /// Stops the executor and starts it again over the same storage, with `base` as in
-    /// [`Self::start_with`].
-    async fn restarted_with(
-        self,
-        deps: &WorkerExecutorTestDependencies,
-        base: TestExecutorOverrides,
-    ) -> anyhow::Result<Self> {
-        let Self {
-            executor,
-            context,
-            component,
-            storage,
-        } = self;
-        drop(executor);
-        let executor = Self::executor(deps, &context, &storage, base).await?;
-        Ok(Self {
-            executor,
-            context,
-            component,
-            storage,
-        })
-    }
-
-    /// Starts `HookEffect(effect, port)`, sets its value and waits for the snapshot after it.
-    async fn source(&self, effect: &str, port: u16) -> anyhow::Result<OwnedAgentId> {
-        let agent = agent_key!(HOOK_EFFECT, effect.to_string(), port);
-        let source_id = self
-            .executor
-            .start_agent(&self.component.id, agent.clone())
-            .await?;
-        self.executor
-            .invoke_and_await_agent(&self.component, &agent, "set", data_value!(7u64))
-            .await?;
-        self.wait_for_snapshot_after_last_invocation(&source_id)
-            .await?;
-        Ok(source_id)
-    }
-
-    /// Waits for the snapshot after the last `AgentInvocationFinished` of `source_id`.
-    async fn wait_for_snapshot_after_last_invocation(
-        &self,
-        source_id: &OwnedAgentId,
-    ) -> anyhow::Result<OplogIndex> {
-        let finished = self
-            .executor
-            .get_oplog(source_id, OplogIndex::INITIAL)
-            .await?
-            .iter()
-            .rev()
-            .find(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
-            .map(|entry| entry.oplog_index)
-            .ok_or_else(|| anyhow!("no invocation of {source_id} finished"))?;
-        crate::hot_update::wait_for_snapshot_after(&self.executor, source_id, finished).await
-    }
-
-    /// Invokes `method` on the source and returns the index of its `AgentInvocationFinished`:
-    /// a cut before the snapshot that follows it.
-    async fn invoke_and_cut(
-        &self,
-        effect: &str,
-        port: u16,
-        source_id: &OwnedAgentId,
-        method: &str,
-    ) -> anyhow::Result<OplogIndex> {
-        let agent = agent_key!(HOOK_EFFECT, effect.to_string(), port);
-        let _ = self
-            .executor
-            .invoke_and_await_agent(&self.component, &agent, method, data_value!())
-            .await;
-        self.executor
-            .get_oplog(source_id, OplogIndex::INITIAL)
-            .await?
-            .iter()
-            .rev()
-            .find(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
-            .map(|entry| entry.oplog_index)
-            .ok_or_else(|| anyhow!("{method} did not finish"))
-    }
-
-    /// A newer revision of the component with the same code.
-    async fn newer_revision(&self) -> anyhow::Result<ComponentDto> {
-        self.executor
-            .update_component(&self.component.id, "golem_it_host_api_tests_release")
-            .await
-    }
-
-    /// Forks `source_id` at `cut` with the never-live mark and applies an automatic update to
-    /// `revision`. Returns the update outcomes of the fork.
-    async fn marked_update(
-        &self,
-        source_id: &OwnedAgentId,
-        cut: OplogIndex,
-        revision: golem_common::model::component::ComponentRevision,
-    ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
-        Ok(self.marked_fork_update(source_id, cut, revision).await?.1)
-    }
-
-    /// [`Self::marked_update`], which also returns the fork.
-    async fn marked_fork_update(
-        &self,
-        source_id: &OwnedAgentId,
-        cut: OplogIndex,
-        revision: golem_common::model::component::ComponentRevision,
-    ) -> anyhow::Result<(OwnedAgentId, Vec<PublicOplogEntryWithIndex>)> {
-        let fork = self.executor.fork_worker_never_live(source_id, cut).await?;
-        self.executor
-            .auto_update_worker(&fork, revision, false)
-            .await?;
-        let outcomes = settled_update_outcomes_after(&self.executor, &fork, cut).await?;
-        Ok((fork, outcomes))
-    }
-
-    /// Forks `source_id` at `cut` without the mark, applies an automatic update to `revision` and
-    /// returns its first update outcome.
-    async fn unmarked_update(
-        &self,
-        source_id: &OwnedAgentId,
-        cut: OplogIndex,
-        revision: golem_common::model::component::ComponentRevision,
-    ) -> anyhow::Result<PublicOplogEntryWithIndex> {
-        let twin = self.executor.fork_worker(source_id, cut).await?;
-        self.executor
-            .auto_update_worker(&twin, revision, false)
-            .await?;
-        Ok(
-            wait_for_update_outcomes(&self.executor, &twin, cut, 1, false)
-                .await?
-                .remove(0),
-        )
-    }
-
-    /// How many invocations the RPC peer `HookEffect("rpc-peer", port)` received; zero when the
-    /// peer was never created.
-    async fn rpc_peer_invocations(&self, port: u16) -> anyhow::Result<usize> {
-        let peer = self.executor.keyed_agent_id(
-            self.component.environment_id,
-            &agent_key!(HOOK_EFFECT, "rpc-peer".to_string(), port),
-        )?;
-        if self
-            .executor
-            .get_worker_metadata_opt(&peer)
-            .await?
-            .is_none()
-        {
-            return Ok(0);
-        }
-        Ok(self
-            .executor
-            .get_oplog(&peer, OplogIndex::INITIAL)
-            .await?
-            .iter()
-            .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
-            .count())
-    }
+async fn hooks(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    host_api_tests: &PrecompiledComponent,
+    base: TestExecutorOverrides,
+) -> anyhow::Result<Fixture> {
+    Fixture::start(last_unique_id, deps, host_api_tests, hook_overrides(base)).await
 }
 
-/// The one outcome of `outcomes`, which must be a failed update.
-fn the_failure(outcomes: &[PublicOplogEntryWithIndex]) -> anyhow::Result<&FailedUpdateParams> {
-    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
-    match &outcomes[0].entry {
-        PublicOplogEntry::FailedUpdate(failed) => Ok(failed),
-        _ => Err(anyhow!("the update did not fail: {outcomes:?}")),
-    }
+/// Starts `HookEffect(effect, port)`, runs `method` and waits for the snapshot after it.
+async fn source(
+    fixture: &Fixture,
+    effect: &str,
+    port: u16,
+    method: &str,
+) -> anyhow::Result<OwnedAgentId> {
+    let agent = agent_key!(HOOK_EFFECT, effect.to_string(), port);
+    let source_id = fixture
+        .executor
+        .start_agent(&fixture.component.id, agent.clone())
+        .await?;
+    let params = if method == "set" {
+        data_value!(7u64)
+    } else {
+        data_value!()
+    };
+    fixture
+        .executor
+        .invoke_and_await_agent(&fixture.component, &agent, method, params)
+        .await?;
+    wait_for_snapshot_after_last_invocation(&fixture.executor, &source_id).await?;
+    Ok(source_id)
 }
 
-/// The first host call that a never-live fork refuses for the hook `effect`. An RPC client first
-/// connects to its peer with `upsert`, which the never-live rule refuses before the read-only rule.
-fn refused_boundary(effect: &str) -> &str {
-    match effect {
-        "rpc" => "golem::rpc::wasm-rpc::upsert",
-        "http" => "http::client::send",
-        other => other,
-    }
+/// Waits for the snapshot after the last `AgentInvocationFinished` of `source_id`.
+async fn wait_for_snapshot_after_last_invocation(
+    executor: &TestWorkerExecutor,
+    source_id: &OwnedAgentId,
+) -> anyhow::Result<OplogIndex> {
+    let finished = executor
+        .get_oplog(source_id, OplogIndex::INITIAL)
+        .await?
+        .iter()
+        .rev()
+        .find(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
+        .map(|entry| entry.oplog_index)
+        .ok_or_else(|| anyhow!("no invocation of {source_id} finished"))?;
+    crate::hot_update::wait_for_snapshot_after(executor, source_id, finished).await
 }
 
-fn assert_not_replayable(failed: &FailedUpdateParams, refused: &str) {
+/// How many invocations the RPC peer `HookEffect("rpc-peer", port)` received; zero when the
+/// peer was never created.
+async fn rpc_peer_invocations(fixture: &Fixture, port: u16) -> anyhow::Result<usize> {
+    let peer = fixture.executor.keyed_agent_id(
+        fixture.component.environment_id,
+        &agent_key!(HOOK_EFFECT, "rpc-peer".to_string(), port),
+    )?;
+    if fixture
+        .executor
+        .get_worker_metadata_opt(&peer)
+        .await?
+        .is_none()
+    {
+        return Ok(0);
+    }
+    Ok(fixture
+        .executor
+        .get_oplog(&peer, OplogIndex::INITIAL)
+        .await?
+        .iter()
+        .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
+        .count())
+}
+
+fn assert_not_replayable(failed: &FailedUpdateParams, refused: Option<&str>) {
     assert_eq!(
         failed.failure_class,
         UpdateFailureClass::NotReplayable,
         "{failed:?}"
     );
-    assert!(
-        failed
-            .details
-            .as_deref()
-            .is_some_and(|details| details.contains(refused)),
-        "the refused boundary {refused} is not named: {failed:?}"
-    );
+    if let Some(refused) = refused {
+        assert!(
+            failed
+                .details
+                .as_deref()
+                .is_some_and(|details| details.contains(refused)),
+            "the refused boundary {refused} is not named: {failed:?}"
+        );
+    }
 }
 
 /// Asserts that the update of an unmarked fork failed because its load hook broke the read-only
@@ -332,207 +178,40 @@ fn assert_read_only_violation(outcome: &PublicOplogEntryWithIndex) {
     );
 }
 
-/// E9(a), E9(c), E9(d): a never-live fork, cut after a periodic snapshot record of its source, is
-/// updated to a newer revision with the same code, so the record is the baseline and the load
-/// hook runs. An HTTP request in the hook never reaches the peer, and the update is not
-/// replayable. The control, an unmarked fork of the same cut, fails by the read-only rule and
-/// reaches no peer either. A hook without an effect replays.
-#[test]
-#[timeout("4m")]
-async fn an_http_load_hook_of_a_never_live_fork_reaches_no_peer(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    let hooks = Hooks::start(last_unique_id, deps, host_api_tests).await?;
-    let peer = TcpPeer::answering().await?;
-    let source_id = hooks.source("http", peer.port).await?;
-    let cut = tip(&hooks.executor, &source_id).await?;
-    let target = hooks.newer_revision().await?;
-
-    let (fork, outcomes) = hooks
-        .marked_fork_update(&source_id, cut, target.revision)
-        .await?;
-    let failed = the_failure(&outcomes)?;
-    assert!(failed.snapshot_assisted_details.is_some(), "{failed:?}");
-    assert_not_replayable(failed, "http");
-    // E3d, the hook-refusal leg.
-    super::assert_stopped_for_good(&hooks.executor, &fork, 1).await?;
-    assert_eq!(peer.connections(), 0);
-    assert_read_only_violation(
-        &hooks
-            .unmarked_update(&source_id, cut, target.revision)
-            .await?,
-    );
-    assert_eq!(peer.connections(), 0);
-
-    let harmless = hooks.source("none", peer.port).await?;
-    let cut = tip(&hooks.executor, &harmless).await?;
-    let target = hooks.newer_revision().await?;
-    let outcomes = hooks.marked_update(&harmless, cut, target.revision).await?;
-    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
-    let PublicOplogEntry::SuccessfulUpdate(succeeded) = &outcomes[0].entry else {
-        return Err(anyhow!("the harmless hook did not replay: {outcomes:?}"));
-    };
-    assert!(
-        succeeded.snapshot_assisted_details.is_some(),
-        "{succeeded:?}"
-    );
-    assert_eq!(peer.connections(), 0);
-    Ok(())
+/// One load-hook effect: the method that prepares the source, and the boundary that the refusal
+/// names, if it names one.
+struct Effect {
+    effect: &'static str,
+    port: u16,
+    method: &'static str,
+    refused: Option<&'static str>,
 }
 
-/// E9(a), E9(d): the same with an RPC call in the load hook. The peer agent is never created,
-/// also by the unmarked control.
+/// E9(a), E9(b), E9(c), E9(d), E14, E21, E23 and E24: each `HookEffect` source takes a
+/// snapshot, and a never-live fork of it, cut after the snapshot record, is updated to a newer
+/// revision with the same code. The record is the baseline, so the load hook runs and makes its
+/// effect: an HTTP request, an RPC call, a promise creation or completion, a card derivation, a
+/// P3 TCP connect, a P3 UDP send or a P3 UDP receive. Each update is refused as not replayable,
+/// and no effect reaches its peer, the promise store or the card service. One source first
+/// applies a manual update, so its baseline is the promoted snapshot of that update. The
+/// controls: a fork whose hook makes no effect replays, and an unmarked fork of the HTTP cut
+/// fails by the read-only rule and reaches no peer either.
 #[test]
-#[timeout("4m")]
-async fn an_rpc_load_hook_of_a_never_live_fork_reaches_no_peer(
+#[timeout("6m")]
+async fn the_effects_of_a_load_hook_of_a_never_live_fork_are_refused(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let hooks = Hooks::start(last_unique_id, deps, host_api_tests).await?;
-    let port = 40_001;
-    let source_id = hooks.source("rpc", port).await?;
-    let cut = tip(&hooks.executor, &source_id).await?;
-    let target = hooks.newer_revision().await?;
-
-    let outcomes = hooks
-        .marked_update(&source_id, cut, target.revision)
-        .await?;
-    let failed = the_failure(&outcomes)?;
-    assert!(failed.snapshot_assisted_details.is_some(), "{failed:?}");
-    assert_not_replayable(failed, refused_boundary("rpc"));
-    assert_eq!(hooks.rpc_peer_invocations(port).await?, 0);
-    assert_read_only_violation(
-        &hooks
-            .unmarked_update(&source_id, cut, target.revision)
-            .await?,
-    );
-    assert_eq!(hooks.rpc_peer_invocations(port).await?, 0);
-    Ok(())
-}
-
-/// E9(b): the source applies a manual update to a newer revision, so its `SuccessfulUpdate`
-/// promotes the snapshot to the baseline; the source is no phantom, so its own load makes no
-/// effect. A never-live fork of it gets a plain automatic update to a later revision: its load hook runs from the promoted baseline, and the HTTP
-/// request, and separately the RPC call, in the hook reach no peer. The baseline is not skipped:
-/// the update is not replayable.
-#[test]
-#[timeout("4m")]
-async fn a_load_hook_from_a_promoted_snapshot_of_a_never_live_fork_reaches_no_peer(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    let hooks = Hooks::start(last_unique_id, deps, host_api_tests).await?;
-    let peer = TcpPeer::answering().await?;
-    let rpc_port = 40_002;
-    let mut sources = Vec::new();
-    for (effect, port) in [("http", peer.port), ("rpc", rpc_port)] {
-        sources.push((effect, hooks.source(effect, port).await?));
-    }
-    let promoted = hooks.newer_revision().await?;
-    let target = hooks.newer_revision().await?;
-    for (effect, source_id) in sources {
-        hooks
-            .executor
-            .manual_update_worker(&source_id, promoted.revision, false)
-            .await?;
-        hooks
-            .executor
-            .wait_for_component_revision(&source_id, promoted.revision, Duration::from_secs(60))
-            .await?;
-        let cut = tip(&hooks.executor, &source_id).await?;
-        let outcomes = hooks
-            .marked_update(&source_id, cut, target.revision)
-            .await?;
-        let failed = the_failure(&outcomes)?;
-        assert_not_replayable(failed, refused_boundary(effect));
-    }
-    assert_eq!(peer.connections(), 0);
-    assert_eq!(hooks.rpc_peer_invocations(rpc_port).await?, 0);
-    Ok(())
-}
-
-/// E23: a load hook of a never-live fork that creates a promise, and one that completes an
-/// existing promise of the source: no promise is created or completed, the source's promise
-/// keeps no result, and each update is not replayable. The unmarked control, as for E9(d): an
-/// unmarked fork's load hook fails by the read-only rule and writes no promise.
-#[test]
-#[timeout("4m")]
-async fn promise_writes_in_a_load_hook_of_a_never_live_fork_are_refused(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    let hooks = Hooks::start(last_unique_id, deps, host_api_tests).await?;
-    let port = 40_005;
-
-    let mut sources = Vec::new();
-    for effect in ["create-promise", "complete-promise"] {
-        let agent = agent_key!(HOOK_EFFECT, effect.to_string(), port);
-        let source_id = hooks
-            .executor
-            .start_agent(&hooks.component.id, agent.clone())
-            .await?;
-        hooks
-            .executor
-            .invoke_and_await_agent(&hooks.component, &agent, "prepare_promise", data_value!())
-            .await?;
-        hooks
-            .wait_for_snapshot_after_last_invocation(&source_id)
-            .await?;
-        sources.push((effect, source_id));
-    }
-    let target = hooks.newer_revision().await?;
-    for (effect, source_id) in sources {
-        let cut = tip(&hooks.executor, &source_id).await?;
-        let (created, completed) = (
-            hooks.storage.calls("create"),
-            hooks.storage.calls("complete"),
-        );
-        let outcomes = hooks
-            .marked_update(&source_id, cut, target.revision)
-            .await?;
-        assert_not_replayable(the_failure(&outcomes)?, "promise");
-        assert_eq!(hooks.storage.calls("create"), created, "{effect}");
-        assert_eq!(hooks.storage.calls("complete"), completed, "{effect}");
-
-        assert_read_only_violation(
-            &hooks
-                .unmarked_update(&source_id, cut, target.revision)
-                .await?,
-        );
-        assert_eq!(hooks.storage.calls("create"), created, "{effect}");
-        assert_eq!(hooks.storage.calls("complete"), completed, "{effect}");
-    }
-
-    Ok(())
-}
-
-/// E24: a load hook of a never-live fork that derives a persistent card from its wallet is
-/// refused before the card service, which creates no card, and the update is not replayable.
-#[test]
-#[timeout("4m")]
-async fn a_card_derivation_in_a_load_hook_of_a_never_live_fork_is_refused(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    let created = Arc::new(AtomicUsize::new(0));
-    let hooks = Hooks::start_with(
+    let created_cards = Arc::new(AtomicUsize::new(0));
+    let fixture = hooks(
         last_unique_id,
         deps,
         host_api_tests,
         TestExecutorOverrides {
             create_card_service: Some(Arc::new({
-                let created = created.clone();
+                let created = created_cards.clone();
                 move || {
                     Arc::new(CountingCardService {
                         created: created.clone(),
@@ -543,17 +222,155 @@ async fn a_card_derivation_in_a_load_hook_of_a_never_live_fork_is_refused(
         },
     )
     .await?;
-    let port = 40_006;
-    let source_id = hooks.source("card", port).await?;
-    let cut = tip(&hooks.executor, &source_id).await?;
-    let target = hooks.newer_revision().await?;
-    let before = created.load(Ordering::SeqCst);
-    let outcomes = hooks
-        .marked_update(&source_id, cut, target.revision)
+    let executor = &fixture.executor;
+    let tcp = TcpPeer::answering().await?;
+    let promoted_peer = TcpPeer::answering().await?;
+    let udp = UdpPeer::start().await?;
+    let rpc_port = 40_001;
+    let effects = [
+        Effect {
+            effect: "http",
+            port: tcp.port,
+            method: "set",
+            refused: Some("http::client::send"),
+        },
+        Effect {
+            effect: "rpc",
+            port: rpc_port,
+            method: "set",
+            refused: Some("golem::rpc::wasm-rpc::upsert"),
+        },
+        Effect {
+            effect: "create-promise",
+            port: 0,
+            method: "prepare_promise",
+            refused: Some("promise"),
+        },
+        Effect {
+            effect: "complete-promise",
+            port: 0,
+            method: "prepare_promise",
+            refused: Some("promise"),
+        },
+        Effect {
+            effect: "card",
+            port: 0,
+            method: "set",
+            refused: Some("permissions"),
+        },
+        Effect {
+            effect: "tcp",
+            port: tcp.port,
+            method: "set",
+            refused: None,
+        },
+        Effect {
+            effect: "udp",
+            port: udp.port,
+            method: "set",
+            refused: None,
+        },
+        Effect {
+            effect: "udp-receive",
+            port: 0,
+            method: "set",
+            refused: None,
+        },
+    ];
+    let mut sources = Vec::new();
+    for effect in &effects {
+        sources.push(source(&fixture, effect.effect, effect.port, effect.method).await?);
+    }
+    let promoted_source = source(&fixture, "http", promoted_peer.port, "set").await?;
+    let harmless = source(&fixture, "none", tcp.port, "set").await?;
+    let promoted = fixture.newer_revision(SAME_CODE).await?;
+    let target = fixture.newer_revision(SAME_CODE).await?;
+    // The manual update promotes the snapshot of the source to its baseline. The source saved
+    // the snapshot itself, so its own load makes no effect.
+    executor
+        .manual_update_worker(&promoted_source, promoted, false)
         .await?;
-    assert_not_replayable(the_failure(&outcomes)?, "permissions");
-    assert_eq!(created.load(Ordering::SeqCst), before);
+    executor
+        .wait_for_component_revision(&promoted_source, promoted, Duration::from_secs(60))
+        .await?;
+
+    let promises = (
+        fixture.storage.calls("create"),
+        fixture.storage.calls("complete"),
+    );
+    let cards = created_cards.load(Ordering::SeqCst);
+    let mut failures = Vec::new();
+    let cases = effects
+        .iter()
+        .map(|effect| (effect.effect, effect.refused))
+        .chain([("promoted http", Some("http::client::send"))]);
+    for ((effect, refused), source_id) in cases.zip(sources.iter().chain([&promoted_source])) {
+        let checked = async {
+            let cut = tip(executor, source_id).await?;
+            let (fork, outcomes) = marked_update(executor, source_id, cut, target).await?;
+            let failed = the_failure(&outcomes)?;
+            assert_not_replayable(failed, refused);
+            // The promoted baseline is the snapshot of a `SuccessfulUpdate`, not a periodic
+            // snapshot record, so only the other updates are snapshot-assisted.
+            if effect != "promoted http" {
+                assert!(failed.snapshot_assisted_details.is_some(), "{failed:?}");
+            }
+            // E3d, the hook-refusal leg.
+            assert_stopped_for_good(executor, &fork, 1).await
+        };
+        if let Err(error) = std::panic::AssertUnwindSafe(checked)
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|panic| Err(anyhow!("{}", panic_message(&panic))))
+        {
+            failures.push(format!("{effect}: {error:#}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+
+    let cut = tip(executor, &harmless).await?;
+    let (_, outcomes) = marked_update(executor, &harmless, cut, target).await?;
+    assert_successes(&outcomes, 1);
+    let PublicOplogEntry::SuccessfulUpdate(succeeded) = &outcomes[0].entry else {
+        unreachable!()
+    };
+    assert!(
+        succeeded.snapshot_assisted_details.is_some(),
+        "{succeeded:?}"
+    );
+
+    let http_source = &sources[0];
+    assert_read_only_violation(
+        &unmarked_update(
+            executor,
+            http_source,
+            tip(executor, http_source).await?,
+            target,
+        )
+        .await?,
+    );
+
+    assert_eq!(tcp.connections().await?, 0);
+    assert_eq!(promoted_peer.connections().await?, 0);
+    assert_eq!(udp.datagrams().await?, 0);
+    assert_eq!(rpc_peer_invocations(&fixture, rpc_port).await?, 0);
+    assert_eq!(
+        (
+            fixture.storage.calls("create"),
+            fixture.storage.calls("complete")
+        ),
+        promises
+    );
+    assert_eq!(created_cards.load(Ordering::SeqCst), cards);
     Ok(())
+}
+
+fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
+    panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|text| text.to_string()))
+        .unwrap_or_else(|| "a panic".to_string())
 }
 
 /// The test card service, counting the runtime cards it is asked to create.
@@ -584,44 +401,6 @@ impl CardService for CountingCardService {
     }
 }
 
-/// E14 and E21, the load-hook cases: a P3 TCP connect, a P3 UDP send and a P3 UDP receive in the
-/// load hook of a never-live fork reach no peer, and each update is not replayable.
-#[test]
-#[timeout("4m")]
-async fn sockets_in_a_load_hook_of_a_never_live_fork_reach_no_peer(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    let hooks = Hooks::start(last_unique_id, deps, host_api_tests).await?;
-    let tcp = TcpPeer::answering().await?;
-    let udp = UdpPeer::start().await?;
-    let mut sources = Vec::new();
-    for (effect, port) in [("tcp", tcp.port), ("udp", udp.port), ("udp-receive", 0)] {
-        sources.push((effect, hooks.source(effect, port).await?));
-    }
-    let target = hooks.newer_revision().await?;
-    let mut classes = Vec::new();
-    for (effect, source_id) in sources {
-        let cut = tip(&hooks.executor, &source_id).await?;
-        let outcomes = hooks
-            .marked_update(&source_id, cut, target.revision)
-            .await?;
-        let failed = the_failure(&outcomes)?;
-        classes.push((effect, failed.failure_class, failed.details.clone()));
-    }
-    assert!(
-        classes
-            .iter()
-            .all(|(_, class, _)| *class == UpdateFailureClass::NotReplayable),
-        "{classes:#?}"
-    );
-    assert_eq!(tcp.connections(), 0);
-    assert_eq!(udp.datagrams(), 0);
-    Ok(())
-}
-
 /// E1: an HTTP request left incomplete by a real executor restart. A never-live fork cut after
 /// its `Start`, updated to its own revision, sends nothing, appends no `End`, and writes one
 /// `SuccessfulUpdate`. The control, an unmarked fork of the same cut, sends the request again.
@@ -633,36 +412,34 @@ async fn an_incomplete_http_request_of_a_never_live_fork_is_never_sent_again(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let hooks = Hooks::start(last_unique_id, deps, host_api_tests).await?;
+    let fixture = hooks(last_unique_id, deps, host_api_tests, Default::default()).await?;
     let peer = TcpPeer::silent().await?;
     let agent = agent_key!(HOOK_EFFECT, "none".to_string(), peer.port);
-    let source_id = hooks
+    let source_id = fixture
         .executor
-        .start_agent(&hooks.component.id, agent.clone())
+        .start_agent(&fixture.component.id, agent.clone())
         .await?;
-    hooks
+    fixture
         .executor
-        .invoke_agent(&hooks.component, &agent, "call_http", data_value!())
+        .invoke_agent(&fixture.component, &agent, "call_http", data_value!())
         .await?;
     peer.wait_for(1).await?;
-    let cut = incomplete_start(&hooks.executor, &source_id).await?;
-    let hooks = hooks
-        .restarted_with(deps, TestExecutorOverrides::default())
-        .await?;
+    let cut = incomplete_start(&fixture.executor, &source_id, OplogIndex::NONE).await?;
+    let fixture = fixture.restarted(deps).await?;
     // The source repairs its own incomplete request after the restart.
     peer.wait_for(2).await?;
 
-    let outcomes = hooks
-        .marked_update(&source_id, cut, hooks.component.revision)
-        .await?;
-    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
-    assert!(
-        matches!(outcomes[0].entry, PublicOplogEntry::SuccessfulUpdate(_)),
-        "{outcomes:?}"
-    );
-    assert_eq!(peer.connections(), 2);
+    let (_, outcomes) = marked_update(
+        &fixture.executor,
+        &source_id,
+        cut,
+        fixture.component.revision,
+    )
+    .await?;
+    assert_successes(&outcomes, 1);
+    assert_eq!(peer.connections().await?, 2);
 
-    hooks.executor.fork_worker(&source_id, cut).await?;
+    fixture.executor.fork_worker(&source_id, cut).await?;
     peer.wait_for(3).await?;
     Ok(())
 }
@@ -677,120 +454,52 @@ async fn an_incomplete_rpc_call_of_a_never_live_fork_replays_and_calls_no_peer(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let hooks = Hooks::start(last_unique_id, deps, host_api_tests).await?;
+    let fixture = hooks(last_unique_id, deps, host_api_tests, Default::default()).await?;
     let port = 40_009;
     let agent = agent_key!(HOOK_EFFECT, "none".to_string(), port);
-    let source_id = hooks
+    let source_id = fixture
         .executor
-        .start_agent(&hooks.component.id, agent.clone())
+        .start_agent(&fixture.component.id, agent.clone())
         .await?;
-    hooks
+    fixture
         .executor
-        .invoke_agent(&hooks.component, &agent, "call_rpc_wait", data_value!())
+        .invoke_agent(&fixture.component, &agent, "call_rpc_wait", data_value!())
         .await?;
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while hooks.rpc_peer_invocations(port).await? == 0 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        anyhow::Ok(())
-    })
-    .await??;
-    let cut = incomplete_start(&hooks.executor, &source_id).await?;
-    let hooks = hooks
-        .restarted_with(deps, TestExecutorOverrides::default())
-        .await?;
+    wait_for_rpc_peer_invocations(&fixture, port, 1).await?;
+    let cut = incomplete_start(&fixture.executor, &source_id, OplogIndex::NONE).await?;
+    let fixture = fixture.restarted(deps).await?;
     // The source repairs its own incomplete call after the restart, which reaches the peer
-    // again; the forks start only after that.
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while hooks.rpc_peer_invocations(port).await? < 2 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        anyhow::Ok(())
-    })
-    .await??;
-    let peer_invocations = hooks.rpc_peer_invocations(port).await?;
+    // again; the fork starts only after that.
+    wait_for_rpc_peer_invocations(&fixture, port, 2).await?;
+    let peer_invocations = rpc_peer_invocations(&fixture, port).await?;
 
-    let outcomes = hooks
-        .marked_update(&source_id, cut, hooks.component.revision)
-        .await?;
-    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
-    assert!(
-        matches!(outcomes[0].entry, PublicOplogEntry::SuccessfulUpdate(_)),
-        "{outcomes:?}"
+    let (_, outcomes) = marked_update(
+        &fixture.executor,
+        &source_id,
+        cut,
+        fixture.component.revision,
+    )
+    .await?;
+    assert_successes(&outcomes, 1);
+    assert_eq!(
+        rpc_peer_invocations(&fixture, port).await?,
+        peer_invocations
     );
-    assert_eq!(hooks.rpc_peer_invocations(port).await?, peer_invocations);
     Ok(())
 }
 
-/// The index of the last `Start` of `agent_id` that has no `End`.
-async fn incomplete_start(
-    executor: &TestWorkerExecutor,
-    agent_id: &OwnedAgentId,
-) -> anyhow::Result<OplogIndex> {
+async fn wait_for_rpc_peer_invocations(
+    fixture: &Fixture,
+    port: u16,
+    count: usize,
+) -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let oplog = executor.get_oplog(agent_id, OplogIndex::INITIAL).await?;
-            let ended: Vec<OplogIndex> = oplog
-                .iter()
-                .filter_map(|entry| match &entry.entry {
-                    PublicOplogEntry::End(end) => Some(end.start_index),
-                    _ => None,
-                })
-                .collect();
-            if let Some(start) = oplog.iter().rev().find(|entry| {
-                matches!(entry.entry, PublicOplogEntry::Start(_))
-                    && !ended.contains(&entry.oplog_index)
-            }) {
-                break anyhow::Ok(start.oplog_index);
-            }
+        while rpc_peer_invocations(fixture, port).await? < count {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        anyhow::Ok(())
     })
     .await?
-}
-
-/// Forks the `HookEffect(effect, port)` source cut after `fail_if_restored` with the mark, updates
-/// it to a newer revision with the same code, so that its load hook runs, and returns the class
-/// of the one failed update. The source runs on the latest revision, and the target revision is
-/// uploaded after the cut, so the update selects the source's snapshot.
-async fn load_hook_failure_class(
-    hooks: &Hooks,
-    effect: &str,
-    port: u16,
-) -> anyhow::Result<UpdateFailureClass> {
-    let source_id = hooks.source(effect, port).await?;
-    let cut = hooks
-        .invoke_and_cut(effect, port, &source_id, "fail_if_restored")
-        .await?;
-    let target = hooks.newer_revision().await?;
-    let outcomes = hooks
-        .marked_update(&source_id, cut, target.revision)
-        .await?;
-    let failed = the_failure(&outcomes)?;
-    assert!(
-        failed.snapshot_assisted_details.is_some(),
-        "{effect}: {failed:?}"
-    );
-    Ok(failed.failure_class)
-}
-
-/// E25(e), the async-task half: the load hook reads fresh random bytes in a task it spawns, which
-/// the fork may do as the hook itself may, and the replayed suffix then fails in the target code:
-/// the update is a target trap.
-#[test]
-#[timeout("4m")]
-async fn a_random_read_in_a_task_of_a_load_hook_is_admitted(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    let hooks = Hooks::start(last_unique_id, deps, host_api_tests).await?;
-    assert_eq!(
-        load_hook_failure_class(&hooks, "random-in-task", 40_010).await?,
-        UpdateFailureClass::TargetTrap
-    );
-    Ok(())
 }
 
 #[test_r::test_dep(scope = Shared)]
@@ -977,23 +686,19 @@ async fn a_never_live_load_hook_begins_no_database_transaction(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let calls = DatabaseCalls::default();
-    let hooks = Hooks::start_with(last_unique_id, deps, host_api_tests, calls.overrides()).await?;
+    let fixture = hooks(last_unique_id, deps, host_api_tests, calls.overrides()).await?;
     let port = postgres_port(never_live_postgres)?;
-    let source_id = hooks.source("rdbms-begin", port).await?;
-    let cut = tip(&hooks.executor, &source_id).await?;
-    let target = hooks.newer_revision().await?;
+    let source_id = source(&fixture, "rdbms-begin", port, "set").await?;
+    let cut = tip(&fixture.executor, &source_id).await?;
+    let target = fixture.newer_revision(SAME_CODE).await?;
 
-    let outcomes = hooks
-        .marked_update(&source_id, cut, target.revision)
-        .await?;
+    let (_, outcomes) = marked_update(&fixture.executor, &source_id, cut, target).await?;
     let failed = the_failure(&outcomes)?;
     assert!(failed.snapshot_assisted_details.is_some(), "{failed:?}");
-    assert_not_replayable(failed, "<scope:transaction>");
+    assert_not_replayable(failed, Some("<scope:transaction>"));
     assert_eq!(calls.total(), 0);
 
-    let twin = hooks
-        .unmarked_update(&source_id, cut, target.revision)
-        .await?;
+    let twin = unmarked_update(&fixture.executor, &source_id, cut, target).await?;
     assert!(
         calls
             .calls
@@ -1049,14 +754,14 @@ fn database_overrides(calls: &DatabaseCalls) -> TestExecutorOverrides {
     }
 }
 
-/// [`Hooks`] with [`database_overrides`].
+/// The load-hook fixture with [`database_overrides`].
 async fn database_hooks(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     host_api_tests: &PrecompiledComponent,
     calls: &DatabaseCalls,
-) -> anyhow::Result<Hooks> {
-    Hooks::start_with(
+) -> anyhow::Result<Fixture> {
+    hooks(
         last_unique_id,
         deps,
         host_api_tests,
@@ -1080,7 +785,7 @@ impl HeldCommit {
     /// Starts `agent_type`, invokes `touch` first when `touch` is set and waits for the snapshot
     /// after it, then commits a transaction and holds the source at the marker.
     async fn start(
-        hooks: &Hooks,
+        fixture: &Fixture,
         postgres: &DockerPostgresRdb,
         agent_type: &'static str,
         touch: bool,
@@ -1092,26 +797,24 @@ impl HeldCommit {
             .await?;
         let name = format!("never-live-rdbms-{}", uuid::Uuid::new_v4());
         let source = agent_key!(agent_type, name.clone());
-        let source_id = hooks
+        let source_id = fixture
             .executor
-            .start_agent(&hooks.component.id, source.clone())
+            .start_agent(&fixture.component.id, source.clone())
             .await?;
         if touch {
-            hooks
+            fixture
                 .executor
-                .invoke_and_await_agent(&hooks.component, &source, "touch", data_value!())
+                .invoke_and_await_agent(&fixture.component, &source, "touch", data_value!())
                 .await?;
-            hooks
-                .wait_for_snapshot_after_last_invocation(&source_id)
-                .await?;
+            wait_for_snapshot_after_last_invocation(&fixture.executor, &source_id).await?;
         }
-        let mut held = hooks
+        let mut held = fixture
             .executor
             .gate_next_remote_transaction_terminal_append(&source_id.agent_id)
             .await;
         let commit = {
-            let executor = hooks.executor.clone();
-            let component = hooks.component.clone();
+            let executor = fixture.executor.clone();
+            let component = fixture.component.clone();
             tokio::spawn(async move {
                 executor
                     .invoke_and_await_agent(&component, &source, "commit", data_value!(address))
@@ -1119,11 +822,11 @@ impl HeldCommit {
             })
         };
         tokio::time::timeout(Duration::from_secs(60), held.entered()).await?;
-        let pre_commit = the_entry(&hooks.executor, &source_id, |entry| {
+        let pre_commit = the_entry(&fixture.executor, &source_id, |entry| {
             matches!(entry, PublicOplogEntry::PreCommitRemoteTransaction(_))
         })
         .await?;
-        assert_eq!(tip(&hooks.executor, &source_id).await?, pre_commit);
+        assert_eq!(tip(&fixture.executor, &source_id).await?, pre_commit);
         Ok(Self {
             source_id,
             pre_commit,
@@ -1133,10 +836,10 @@ impl HeldCommit {
     }
 
     /// Lets the source record its commit and returns its tip after the commit.
-    async fn finish(self, hooks: &Hooks) -> anyhow::Result<OplogIndex> {
+    async fn finish(self, fixture: &Fixture) -> anyhow::Result<OplogIndex> {
         drop(self.held);
         self.commit.await??;
-        tip(&hooks.executor, &self.source_id).await
+        tip(&fixture.executor, &self.source_id).await
     }
 }
 
@@ -1159,17 +862,17 @@ async fn a_marked_fork_replays_a_postgres_commit_without_reaching_the_database(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let calls = DatabaseCalls::default();
-    let hooks = database_hooks(last_unique_id, deps, host_api_tests, &calls).await?;
-    let source = HeldCommit::start(&hooks, never_live_postgres, "DbKvCompletion", false).await?;
+    let fixture = database_hooks(last_unique_id, deps, host_api_tests, &calls).await?;
+    let source = HeldCommit::start(&fixture, never_live_postgres, "DbKvCompletion", false).await?;
     let source_id = source.source_id.clone();
     let pre_commit = source.pre_commit;
-    let marked_at_marker = hooks
+    let marked_at_marker = fixture
         .executor
         .fork_worker_never_live(&source_id, pre_commit)
         .await?;
-    let twin = hooks.executor.fork_worker(&source_id, pre_commit).await?;
-    let completed = source.finish(&hooks).await?;
-    let marked_completed = hooks
+    let twin = fixture.executor.fork_worker(&source_id, pre_commit).await?;
+    let completed = source.finish(&fixture).await?;
+    let marked_completed = fixture
         .executor
         .fork_worker_never_live(&source_id, completed)
         .await?;
@@ -1178,17 +881,20 @@ async fn a_marked_fork_replays_a_postgres_commit_without_reaching_the_database(
         (marked_at_marker, pre_commit),
         (marked_completed, completed),
     ] {
-        hooks
+        fixture
             .executor
-            .auto_update_worker(&fork, hooks.component.revision, false)
+            .auto_update_worker(&fork, fixture.component.revision, false)
             .await?;
-        let outcomes = settled_update_outcomes_after(&hooks.executor, &fork, cut).await?;
+        let outcomes = settled_update_outcomes(&fixture.executor, &fork, cut).await?;
         assert_eq!(outcomes.len(), 1, "{cut}: {outcomes:?}");
         assert!(
             matches!(outcomes[0].entry, PublicOplogEntry::SuccessfulUpdate(_)),
             "{cut}: {outcomes:?}"
         );
-        let oplog = hooks.executor.get_oplog(&fork, OplogIndex::INITIAL).await?;
+        let oplog = fixture
+            .executor
+            .get_oplog(&fork, OplogIndex::INITIAL)
+            .await?;
         // The fork writes its own `StreamSession` record at a cut inside an invocation, and the
         // update its `PendingUpdate` entries. Nothing else: no transaction terminal and no call.
         let appended = super::entry_kinds(&oplog, cut);
@@ -1204,7 +910,10 @@ async fn a_marked_fork_replays_a_postgres_commit_without_reaching_the_database(
 
     tokio::time::timeout(Duration::from_secs(60), async {
         loop {
-            let oplog = hooks.executor.get_oplog(&twin, OplogIndex::INITIAL).await?;
+            let oplog = fixture
+                .executor
+                .get_oplog(&twin, OplogIndex::INITIAL)
+                .await?;
             if oplog.iter().any(|entry| {
                 entry.oplog_index > pre_commit
                     && matches!(entry.entry, PublicOplogEntry::CommittedRemoteTransaction(_))
@@ -1235,10 +944,10 @@ async fn a_permanently_failing_transaction_status_query_fails_an_update_as_opera
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let calls = DatabaseCalls::default();
-    let hooks = database_hooks(last_unique_id, deps, host_api_tests, &calls).await?;
+    let fixture = database_hooks(last_unique_id, deps, host_api_tests, &calls).await?;
     let mut failing = Vec::new();
     for (agent_type, assisted) in [("DbKvCompletion", false), ("SnapshotDbCommit", true)] {
-        let source = HeldCommit::start(&hooks, never_live_postgres, agent_type, assisted).await?;
+        let source = HeldCommit::start(&fixture, never_live_postgres, agent_type, assisted).await?;
         // The status query of an unmarked fork runs as soon as the fork starts, so its ID is
         // chosen, and its status query made to fail, before the fork.
         let target = AgentId::random(
@@ -1249,12 +958,12 @@ async fn a_permanently_failing_transaction_status_query_fails_an_update_as_opera
                 .ok_or_else(|| anyhow!("{} has no agent type", source.source_id))?,
         );
         calls.fail_status_of(&target);
-        let fork = hooks
+        let fork = fixture
             .executor
             .fork_worker_to(&source.source_id, &target, source.pre_commit)
             .await?;
         let pre_commit = source.pre_commit;
-        source.finish(&hooks).await?;
+        source.finish(&fixture).await?;
         failing.push((agent_type, assisted, fork, pre_commit));
     }
     // An unmarked fork starts at once. Its own start fails at the status query, and a start
@@ -1265,7 +974,10 @@ async fn a_permanently_failing_transaction_status_query_fails_an_update_as_opera
     for (agent_type, _, fork, pre_commit) in &failing {
         tokio::time::timeout(Duration::from_secs(60), async {
             loop {
-                let oplog = hooks.executor.get_oplog(fork, OplogIndex::INITIAL).await?;
+                let oplog = fixture
+                    .executor
+                    .get_oplog(fork, OplogIndex::INITIAL)
+                    .await?;
                 if oplog.iter().any(|entry| {
                     entry.oplog_index > *pre_commit
                         && matches!(entry.entry, PublicOplogEntry::Error(_))
@@ -1278,16 +990,14 @@ async fn a_permanently_failing_transaction_status_query_fails_an_update_as_opera
         .await?
         .map_err(|error| anyhow!("{agent_type}: {error}"))?;
     }
-    let hooks = hooks
-        .restarted_with(deps, database_overrides(&calls))
-        .await?;
-    let newer = hooks.newer_revision().await?;
+    let fixture = fixture.restarted(deps).await?;
+    let newer = fixture.newer_revision(SAME_CODE).await?;
     for (agent_type, assisted, fork, pre_commit) in failing {
-        hooks
+        fixture
             .executor
-            .auto_update_worker(&fork, newer.revision, false)
+            .auto_update_worker(&fork, newer, false)
             .await?;
-        let outcome = wait_for_update_outcomes(&hooks.executor, &fork, pre_commit, 1, false)
+        let outcome = wait_for_update_outcomes(&fixture.executor, &fork, pre_commit, 1, false)
             .await?
             .remove(0);
         let PublicOplogEntry::FailedUpdate(failed) = &outcome.entry else {

@@ -16,16 +16,16 @@
 //! (host-api-tests), which keeps P2 and P3 sockets in named slots across invocations.
 
 use super::peers::{TcpPeer, UdpPeer};
-use super::{settled_update_outcomes, tip};
+use super::{
+    Fixture, assert_only_update_entries, assert_successes, entry_kinds, settled_update_outcomes,
+    tip, update_outcomes,
+};
 use crate::Tracing;
-use golem_common::model::component::ComponentDto;
-use golem_common::model::oplog::{PublicOplogEntry, PublicOplogEntryWithIndex};
 use golem_common::model::{OplogIndex, OwnedAgentId};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
-    WorkerExecutorTestDependencies,
+    LastUniqueId, PrecompiledComponent, TestExecutorOverrides, WorkerExecutorTestDependencies,
 };
 use pretty_assertions::assert_eq;
 use std::time::Duration;
@@ -41,113 +41,91 @@ inherit_test_dep!(Tracing);
 
 const SOCKET_SESSION: &str = "SocketSession";
 
-/// An executor that lets agents use sockets and keeps fork activation local, with the
-/// host-api-tests component.
-struct Sockets {
-    executor: TestWorkerExecutor,
-    context: TestContext,
-    component: ComponentDto,
+/// The fixture with agent sockets and the host-api-tests component.
+async fn sockets(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    host_api_tests: &PrecompiledComponent,
+) -> anyhow::Result<Fixture> {
+    Fixture::start(
+        last_unique_id,
+        deps,
+        host_api_tests,
+        TestExecutorOverrides::agent_sockets_enabled(),
+    )
+    .await
 }
 
-impl Sockets {
-    async fn start(
-        last_unique_id: &LastUniqueId,
-        deps: &WorkerExecutorTestDependencies,
-        host_api_tests: &PrecompiledComponent,
-    ) -> anyhow::Result<Self> {
-        let context = TestContext::new(last_unique_id);
-        let executor = crate::fork::start_with_local_resume_and(
-            deps,
-            &context,
-            TestExecutorOverrides::agent_sockets_enabled(),
+async fn source(fixture: &Fixture, name: &str) -> anyhow::Result<OwnedAgentId> {
+    fixture
+        .executor
+        .start_agent(
+            &fixture.component.id,
+            agent_key!(SOCKET_SESSION, name.to_string()),
         )
-        .await?;
-        let component = executor
-            .component_dep(&context.default_environment_id, host_api_tests)
-            .store()
-            .await?;
-        Ok(Self {
-            executor,
-            context,
-            component,
-        })
-    }
-
-    async fn source(&self, name: &str) -> anyhow::Result<OwnedAgentId> {
-        self.executor
-            .start_agent(
-                &self.component.id,
-                agent_key!(SOCKET_SESSION, name.to_string()),
-            )
-            .await
-    }
-
-    async fn call<T: golem_common::schema::FromSchema>(
-        &self,
-        name: &str,
-        method: &str,
-        params: golem_common::schema::TypedSchemaValue,
-    ) -> anyhow::Result<T> {
-        self.executor
-            .invoke_and_await_agent(
-                &self.component,
-                &agent_key!(SOCKET_SESSION, name.to_string()),
-                method,
-                params,
-            )
-            .await?
-            .into_typed::<T>()
-    }
-
-    /// Forks `source_id` at its tip with the never-live mark and applies an automatic update to
-    /// its own revision. Returns the fork and the index of its last entry before the update.
-    async fn marked_update(
-        &self,
-        source_id: &OwnedAgentId,
-    ) -> anyhow::Result<(OwnedAgentId, OplogIndex)> {
-        let cut = tip(&self.executor, source_id).await?;
-        let fork = self.executor.fork_worker_never_live(source_id, cut).await?;
-        let before = tip(&self.executor, &fork).await?;
-        self.executor
-            .auto_update_worker(&fork, self.component.revision, false)
-            .await?;
-        Ok((fork, before))
-    }
-
-    async fn outcomes(
-        &self,
-        fork: &OwnedAgentId,
-    ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
-        settled_update_outcomes(&self.executor, fork).await
-    }
-
-    /// The entries of the fork after `before`, which must be only its update entries.
-    async fn appended(
-        &self,
-        fork: &OwnedAgentId,
-        before: OplogIndex,
-    ) -> anyhow::Result<Vec<PublicOplogEntry>> {
-        Ok(self
-            .executor
-            .get_oplog(fork, OplogIndex::INITIAL)
-            .await?
-            .into_iter()
-            .filter(|entry| entry.oplog_index > before)
-            .map(|entry| entry.entry)
-            .collect())
-    }
+        .await
 }
 
-fn assert_only_update_entries(appended: &[PublicOplogEntry]) {
-    assert!(
-        appended.iter().all(|entry| matches!(
-            entry,
-            PublicOplogEntry::PendingUpdate(_)
-                | PublicOplogEntry::SuccessfulUpdate(_)
-                | PublicOplogEntry::FailedUpdate(_)
-        )),
-        "{appended:?}"
+async fn call<T: golem_common::schema::FromSchema>(
+    fixture: &Fixture,
+    name: &str,
+    method: &str,
+    params: golem_common::schema::TypedSchemaValue,
+) -> anyhow::Result<T> {
+    fixture
+        .executor
+        .invoke_and_await_agent(
+            &fixture.component,
+            &agent_key!(SOCKET_SESSION, name.to_string()),
+            method,
+            params,
+        )
+        .await?
+        .into_typed::<T>()
+}
+
+/// Forks `source_id` at its tip with the never-live mark and applies an automatic update to
+/// its own revision. Returns the fork and the index of its last entry before the update.
+async fn marked_update(
+    fixture: &Fixture,
+    source_id: &OwnedAgentId,
+) -> anyhow::Result<(OwnedAgentId, OplogIndex)> {
+    let cut = tip(&fixture.executor, source_id).await?;
+    let fork = fixture
+        .executor
+        .fork_worker_never_live(source_id, cut)
+        .await?;
+    let before = tip(&fixture.executor, &fork).await?;
+    fixture
+        .executor
+        .auto_update_worker(&fork, fixture.component.revision, false)
+        .await?;
+    Ok((fork, before))
+}
+
+/// Asserts that the fork, settled after its update, appended only the entries of that update
+/// after `before`, and returns those entries rendered.
+async fn assert_settled_with_update_entries_only(
+    fixture: &Fixture,
+    fork: &OwnedAgentId,
+    before: OplogIndex,
+) -> anyhow::Result<String> {
+    assert_successes(
+        &settled_update_outcomes(&fixture.executor, fork, before).await?,
+        1,
     );
+    let oplog = fixture
+        .executor
+        .get_oplog(fork, OplogIndex::INITIAL)
+        .await?;
+    assert_only_update_entries(&entry_kinds(&oplog, before));
+    Ok(format!(
+        "{:?}",
+        oplog
+            .iter()
+            .filter(|entry| entry.oplog_index > before)
+            .collect::<Vec<_>>()
+    ))
 }
 
 /// E14, and the socket half of E19, as Simon decided: a source made a P2 TCP connection and
@@ -166,84 +144,73 @@ async fn a_never_live_fork_replays_its_p2_sockets_without_reaching_a_peer(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let sockets = Sockets::start(last_unique_id, deps, host_api_tests).await?;
+    let fixture = sockets(last_unique_id, deps, host_api_tests).await?;
     let tcp = TcpPeer::silent().await?;
     let udp = UdpPeer::start().await?;
-    let source_id = sockets.source("e14").await?;
-    let connected: Result<(), String> = sockets
-        .call(
-            "e14",
-            "p2_tcp_connect",
-            data_value!("t".to_string(), tcp.port),
-        )
-        .await?;
-    assert_eq!(connected, Ok(()));
-    let bound: Result<(), String> = sockets
-        .call("e14", "p2_udp_bind", data_value!("u".to_string(), 0u16))
-        .await?;
-    assert_eq!(bound, Ok(()));
-    let sent: Result<u64, String> = sockets
-        .call(
-            "e14",
-            "p2_udp_send_to",
-            data_value!("u".to_string(), Some(udp.port), b"e14".to_vec()),
-        )
-        .await?;
-    assert_eq!(sent, Ok(1));
-    tcp.wait_for(1).await?;
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while udp.datagrams() < 1 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await?;
-
-    let (fork, before) = sockets.marked_update(&source_id).await?;
-    let outcomes = sockets.outcomes(&fork).await?;
-    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
-    assert!(
-        matches!(outcomes[0].entry, PublicOplogEntry::SuccessfulUpdate(_)),
-        "{outcomes:?}"
-    );
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(tcp.connections(), 1, "the fork connected");
-    assert_eq!(udp.datagrams(), 1, "the fork sent a datagram");
-    assert_only_update_entries(&sockets.appended(&fork, before).await?);
-    assert_eq!(sockets.outcomes(&fork).await?.len(), 1);
-    let address: Result<String, String> = sockets
-        .call("e14", "p2_tcp_local_address", data_value!("t".to_string()))
-        .await?;
-    let address = address.map_err(anyhow::Error::msg)?;
-
-    let Sockets {
-        executor,
-        context,
-        component,
-    } = sockets;
-    drop(executor);
-    let restarted = crate::fork::start_with_local_resume_and(
-        deps,
-        &context,
-        TestExecutorOverrides::agent_sockets_enabled(),
+    let source_id = source(&fixture, "e14").await?;
+    let connected: Result<(), String> = call(
+        &fixture,
+        "e14",
+        "p2_tcp_connect",
+        data_value!("t".to_string(), tcp.port),
     )
     .await?;
-    let restored: Result<String, String> = restarted
-        .invoke_and_await_agent(
-            &component,
-            &agent_key!(SOCKET_SESSION, "e14".to_string()),
-            "p2_tcp_local_address",
-            data_value!("t".to_string()),
-        )
-        .await?
-        .into_typed()?;
+    assert_eq!(connected, Ok(()));
+    let bound: Result<(), String> = call(
+        &fixture,
+        "e14",
+        "p2_udp_bind",
+        data_value!("u".to_string(), 0u16),
+    )
+    .await?;
+    assert_eq!(bound, Ok(()));
+    let sent: Result<u64, String> = call(
+        &fixture,
+        "e14",
+        "p2_udp_send_to",
+        data_value!("u".to_string(), Some(udp.port), b"e14".to_vec()),
+    )
+    .await?;
+    assert_eq!(sent, Ok(1));
+    tcp.wait_for(1).await?;
+    udp.wait_for(1).await?;
+
+    let (fork, before) = marked_update(&fixture, &source_id).await?;
+    assert_settled_with_update_entries_only(&fixture, &fork, before).await?;
+    assert_eq!(tcp.connections().await?, 1, "the fork connected");
+    assert_eq!(udp.datagrams().await?, 1, "the fork sent a datagram");
+    let address: Result<String, String> = call(
+        &fixture,
+        "e14",
+        "p2_tcp_local_address",
+        data_value!("t".to_string()),
+    )
+    .await?;
+    let address = address.map_err(anyhow::Error::msg)?;
+
+    let fixture = fixture.restarted(deps).await?;
+    let restored: Result<String, String> = call(
+        &fixture,
+        "e14",
+        "p2_tcp_local_address",
+        data_value!("t".to_string()),
+    )
+    .await?;
     assert_eq!(
         restored,
         Ok(address),
         "the restarted source did not replay its connection"
     );
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(tcp.connections(), 1, "the restarted source connected");
-    assert_eq!(udp.datagrams(), 1, "the restarted source sent a datagram");
+    assert_eq!(
+        tcp.connections().await?,
+        1,
+        "the restarted source connected"
+    );
+    assert_eq!(
+        udp.datagrams().await?,
+        1,
+        "the restarted source sent a datagram"
+    );
     Ok(())
 }
 
@@ -263,26 +230,32 @@ async fn a_replayed_p3_listen_of_a_never_live_fork_publishes_no_endpoint(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let sockets = Sockets::start(last_unique_id, deps, host_api_tests).await?;
+    let fixture = sockets(last_unique_id, deps, host_api_tests).await?;
     let port = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await?
         .local_addr()?
         .port();
-    let source_id = sockets.source("e18").await?;
-    let bound: Result<(), String> = sockets
-        .call("e18", "p3_tcp_bind", data_value!("l".to_string(), port))
-        .await?;
+    let source_id = source(&fixture, "e18").await?;
+    let bound: Result<(), String> = call(
+        &fixture,
+        "e18",
+        "p3_tcp_bind",
+        data_value!("l".to_string(), port),
+    )
+    .await?;
     assert_eq!(bound, Ok(()));
-    let refused: Result<bool, String> = sockets
-        .call("e18", "p3_tcp_listen_refused", data_value!("l".to_string()))
-        .await?;
+    let refused: Result<bool, String> = call(
+        &fixture,
+        "e18",
+        "p3_tcp_listen_refused",
+        data_value!("l".to_string()),
+    )
+    .await?;
     assert_eq!(refused, Ok(true), "an agent listened");
-    let closed: bool = sockets
-        .call("e18", "close", data_value!("l".to_string()))
-        .await?;
+    let closed: bool = call(&fixture, "e18", "close", data_value!("l".to_string())).await?;
     assert!(closed);
 
-    let (fork, before) = sockets.marked_update(&source_id).await?;
+    let (fork, before) = marked_update(&fixture, &source_id).await?;
     let mut connects = 0;
     loop {
         let refused = tokio::net::TcpStream::connect(("127.0.0.1", port))
@@ -290,25 +263,19 @@ async fn a_replayed_p3_listen_of_a_never_live_fork_publishes_no_endpoint(
             .is_err();
         assert!(refused, "a client connected to the recorded port");
         connects += 1;
-        let outcomes = super::update_outcomes(&sockets.executor, &fork).await?;
-        if !outcomes.is_empty() && !sockets.executor.worker_is_loaded(&fork).await {
+        let outcomes = update_outcomes(&fixture.executor, &fork).await?;
+        if !outcomes.is_empty() && !fixture.executor.worker_is_loaded(&fork).await {
             break;
         }
         assert!(connects < 9_000, "the update never ended");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let outcomes = sockets.outcomes(&fork).await?;
-    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
-    assert!(
-        matches!(outcomes[0].entry, PublicOplogEntry::SuccessfulUpdate(_)),
-        "{outcomes:?}"
-    );
+    assert_settled_with_update_entries_only(&fixture, &fork, before).await?;
     assert!(
         tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .is_err()
     );
-    assert_only_update_entries(&sockets.appended(&fork, before).await?);
     Ok(())
 }
 
@@ -327,62 +294,51 @@ async fn a_replayed_p2_udp_receive_of_a_never_live_fork_gets_no_fresh_datagram(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let sockets = Sockets::start(last_unique_id, deps, host_api_tests).await?;
+    let fixture = sockets(last_unique_id, deps, host_api_tests).await?;
     let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
     let port = tokio::net::UdpSocket::bind("127.0.0.1:0")
         .await?
         .local_addr()?
         .port();
-    let source_id = sockets.source("e21").await?;
-    let bound: Result<(), String> = sockets
-        .call("e21", "p2_udp_bind", data_value!("u".to_string(), port))
-        .await?;
+    let source_id = source(&fixture, "e21").await?;
+    let bound: Result<(), String> = call(
+        &fixture,
+        "e21",
+        "p2_udp_bind",
+        data_value!("u".to_string(), port),
+    )
+    .await?;
     assert_eq!(bound, Ok(()));
-    let (received, sent) = tokio::join!(
-        sockets.call::<Result<(Vec<u8>, String), String>>(
-            "e21",
-            "p2_udp_receive",
-            data_value!("u".to_string())
-        ),
-        async {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            sender.send_to(b"recorded", ("127.0.0.1", port)).await
-        }
-    );
-    sent?;
-    assert_eq!(received?.map(|(data, _)| data), Ok(b"recorded".to_vec()));
-    let closed: bool = sockets
-        .call("e21", "close", data_value!("u".to_string()))
-        .await?;
+    // The bound socket buffers the datagram until the receive takes it.
+    sender.send_to(b"recorded", ("127.0.0.1", port)).await?;
+    let received: Result<(Vec<u8>, String), String> = call(
+        &fixture,
+        "e21",
+        "p2_udp_receive",
+        data_value!("u".to_string()),
+    )
+    .await?;
+    assert_eq!(received.map(|(data, _)| data), Ok(b"recorded".to_vec()));
+    let closed: bool = call(&fixture, "e21", "close", data_value!("u".to_string())).await?;
     assert!(closed);
 
     for fresh in [true, false] {
-        let (fork, before) = sockets.marked_update(&source_id).await?;
+        let (fork, before) = marked_update(&fixture, &source_id).await?;
         tokio::time::timeout(Duration::from_secs(90), async {
             loop {
                 if fresh {
                     sender.send_to(b"fresh-e21", ("127.0.0.1", port)).await?;
                 }
-                let outcomes = super::update_outcomes(&sockets.executor, &fork).await?;
-                if !outcomes.is_empty() && !sockets.executor.worker_is_loaded(&fork).await {
+                let outcomes = update_outcomes(&fixture.executor, &fork).await?;
+                if !outcomes.is_empty() && !fixture.executor.worker_is_loaded(&fork).await {
                     break anyhow::Ok(());
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await??;
-        let outcomes = sockets.outcomes(&fork).await?;
-        assert_eq!(outcomes.len(), 1, "fresh {fresh}: {outcomes:?}");
-        assert!(
-            matches!(outcomes[0].entry, PublicOplogEntry::SuccessfulUpdate(_)),
-            "fresh {fresh}: {outcomes:?}"
-        );
-        let appended = sockets.appended(&fork, before).await?;
-        assert_only_update_entries(&appended);
-        assert!(
-            !format!("{appended:?}").contains("fresh-e21"),
-            "{appended:?}"
-        );
+        let appended = assert_settled_with_update_entries_only(&fixture, &fork, before).await?;
+        assert!(!appended.contains("fresh-e21"), "fresh {fresh}: {appended}");
     }
     Ok(())
 }

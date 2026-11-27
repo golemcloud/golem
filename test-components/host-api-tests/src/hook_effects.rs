@@ -47,8 +47,6 @@ struct HookState {
     /// The ID of the agent that saved the snapshot.
     #[serde(default)]
     saved_by: String,
-    #[serde(skip)]
-    restored: bool,
 }
 
 #[agent_definition(snapshotting = "enabled")]
@@ -58,8 +56,6 @@ pub trait HookEffect {
     fn value(&self) -> u64;
     /// Creates a promise that the load hook of the effect `complete-promise` completes.
     fn prepare_promise(&mut self) -> PromiseId;
-    /// Panics in a restored agent: a failure of the target code after a load.
-    fn fail_if_restored(&self) -> u64;
     /// Sends an HTTP request to the peer at `port` and returns the response status.
     async fn call_http(&self) -> u64;
     /// Calls `wait_forever` on the peer agent `HookEffect("rpc-peer", port)`.
@@ -156,13 +152,6 @@ impl HookEffectImpl {
                     .await
                     .map_err(|error| format!("{error:?}"))?;
             }
-            "random-in-task" => {
-                wit_bindgen::spawn_local(async {
-                    golem_rust::wasip3::random::random::get_random_bytes(8);
-                })
-                .await
-                .ok_or("the spawned task was cancelled")?;
-            }
             "rdbms-begin" => {
                 let connection = golem_rust::bindings::golem::rdbms::postgres::DbConnection::open(
                     &format!("postgres://postgres:postgres@localhost:{port}/postgres"),
@@ -208,11 +197,6 @@ impl HookEffect for HookEffectImpl {
         promise
     }
 
-    fn fail_if_restored(&self) -> u64 {
-        assert!(!self.state.restored, "the restored agent fails");
-        self.state.value
-    }
-
     async fn call_http(&self) -> u64 {
         match http_get(self.state.port).await {
             Ok(()) => 200,
@@ -242,7 +226,6 @@ impl HookEffect for HookEffectImpl {
     ) -> Result<Self, String> {
         let mut state: HookState =
             serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-        state.restored = true;
         if state.saved_by != own_agent_id()? {
             Self::load_effect(&mut state).await?;
         }

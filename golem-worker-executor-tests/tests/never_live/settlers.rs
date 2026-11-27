@@ -15,7 +15,7 @@
 //! E1c and E27: the settlers of a never-live fork, and the end of its generation.
 
 use super::peers::TcpPeer;
-use super::{settled_update_outcomes_after, tip};
+use super::{settled_update_outcomes, tip};
 use crate::Tracing;
 use golem_common::model::agent::extraction::extract_component_metadata;
 use golem_common::model::oplog::host_functions::HostFunctionName;
@@ -32,7 +32,6 @@ use golem_worker_executor_test_utils::{
 use pretty_assertions::assert_eq;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 
@@ -228,14 +227,14 @@ async fn overlapping_incomplete_calls_of_a_never_live_fork_settle_with_one_outco
         .map(|entry| entry.oplog_index)
         .collect();
     assert!(held.len() >= 3, "{held:?}");
-    let connections = http_peer.connections();
+    let connections = http_peer.connections().await?;
     let invocations = peer_invocations(&executor, &rpc_peer).await?;
 
     let fork = executor.fork_worker_never_live(&source_id, cut).await?;
     executor
         .auto_update_worker(&fork, component.revision, false)
         .await?;
-    let outcomes = settled_update_outcomes_after(&executor, &fork, cut).await?;
+    let outcomes = settled_update_outcomes(&executor, &fork, cut).await?;
     assert_eq!(outcomes.len(), 1, "{outcomes:?}");
     assert!(
         matches!(outcomes[0].entry, PublicOplogEntry::SuccessfulUpdate(_)),
@@ -258,8 +257,7 @@ async fn overlapping_incomplete_calls_of_a_never_live_fork_settle_with_one_outco
     for start in &held {
         assert!(still_incomplete.contains(start), "{start}: {appended:?}");
     }
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(http_peer.connections(), connections);
+    assert_eq!(http_peer.connections().await?, connections);
     assert_eq!(peer_invocations(&executor, &rpc_peer).await?, invocations);
     Ok(())
 }
@@ -296,7 +294,7 @@ fn non_update_entries(oplog: &[PublicOplogEntryWithIndex], cut: OplogIndex) -> V
 /// revision with the same code. Each update writes one `SuccessfulUpdate`, the second in a later
 /// generation, so the waiting work of the first generation neither keeps it from ending nor
 /// reaches the refusal state of the second. The forks append no other entry, and their replays
-/// reach no route of the server.
+/// reach no peer.
 #[test]
 #[timeout("6m")]
 async fn the_waiting_work_of_a_never_live_generation_does_not_reach_the_next_one(
@@ -305,9 +303,6 @@ async fn the_waiting_work_of_a_never_live_generation_does_not_reach_the_next_one
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use axum::Router;
-    use axum::routing::any;
-
     let context = TestContext::new(last_unique_id);
     let executor = crate::fork::start_with_local_resume_and(
         deps,
@@ -325,42 +320,10 @@ async fn the_waiting_work_of_a_never_live_generation_does_not_reach_the_next_one
         .store()
         .await?;
 
-    let cancels = Arc::new(AtomicUsize::new(0));
-    let callbacks = Arc::new(AtomicUsize::new(0));
+    // The peer answers `/cancel` for the one permit the test adds, and never answers `/callback`.
     let cancel = Arc::new(tokio::sync::Semaphore::new(0));
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
-    let port = listener.local_addr()?.port();
-    let routes = Router::new()
-        .route(
-            "/cancel",
-            any({
-                let cancels = cancels.clone();
-                let cancel = cancel.clone();
-                move || {
-                    let cancels = cancels.clone();
-                    let cancel = cancel.clone();
-                    async move {
-                        cancels.fetch_add(1, Ordering::SeqCst);
-                        cancel.acquire().await.unwrap().forget();
-                        "cancelled"
-                    }
-                }
-            }),
-        )
-        .route(
-            "/callback",
-            any({
-                let callbacks = callbacks.clone();
-                move || {
-                    let callbacks = callbacks.clone();
-                    async move {
-                        callbacks.fetch_add(1, Ordering::SeqCst);
-                        std::future::pending::<&'static str>().await
-                    }
-                }
-            }),
-        );
-    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let peer = TcpPeer::gated(cancel.clone()).await?;
+    let port = peer.port;
 
     let name = format!("e27-{}", uuid::Uuid::new_v4());
     let agent = agent_key!("CustomDurability", name.clone());
@@ -427,17 +390,12 @@ async fn the_waiting_work_of_a_never_live_generation_does_not_reach_the_next_one
         .fork_worker_never_live(&source_id, markerless)
         .await?;
 
-    // The cancel request is at the server. It answers while the custom call's `End` receipt is
+    // The cancel request is at the peer. It answers while the custom call's `End` receipt is
     // still held, so the guest's race ends with the cancel and drops the undelivered result. The
     // destructor of that result then makes its HTTP request to `/callback`, whose `Start` waits
     // for the held receipt; the source is held right after that `Start` is committed, so the
     // fork's cut leaves it without an `End`.
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while cancels.load(Ordering::SeqCst) == 0 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await?;
+    peer.wait_for_request("/cancel").await?;
     let mut held = executor
         .gate_after_next_append(&source_id.agent_id, |entry| {
             matches!(entry, golem_common::model::oplog::OplogEntry::Start { function_name, .. }
@@ -497,14 +455,8 @@ async fn the_waiting_work_of_a_never_live_generation_does_not_reach_the_next_one
         .await?;
     // The released source sends the destructor's request; only the forks are counted after it.
     drop(held);
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while callbacks.load(Ordering::SeqCst) == 0 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await?;
-    let cancels_before = cancels.load(Ordering::SeqCst);
-    let callbacks_before = callbacks.load(Ordering::SeqCst);
+    peer.wait_for_request("/callback").await?;
+    let connections_before = peer.connections().await?;
 
     // The second update targets a newer revision with the same code: the executor refuses a
     // second request for an update that is already pending.
@@ -549,10 +501,7 @@ async fn the_waiting_work_of_a_never_live_generation_does_not_reach_the_next_one
         );
     }
 
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(cancels.load(Ordering::SeqCst), cancels_before);
-    assert_eq!(callbacks.load(Ordering::SeqCst), callbacks_before);
+    assert_eq!(peer.connections().await?, connections_before);
     invocation.abort();
-    server.abort();
     Ok(())
 }

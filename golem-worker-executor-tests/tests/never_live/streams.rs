@@ -163,7 +163,6 @@ async fn a_never_live_fork_of_a_stream_consumer_forwards_no_cancellation_and_its
 
     drop(executor);
     let executor = start(deps, &context, &controls).await?;
-    tokio::time::sleep(Duration::from_secs(2)).await;
     executor
         .auto_update_worker(&fork, component.revision, false)
         .await?;
@@ -182,8 +181,8 @@ async fn a_never_live_fork_of_a_stream_consumer_forwards_no_cancellation_and_its
             .all(|outcome| matches!(outcome.entry, PublicOplogEntry::SuccessfulUpdate(_)))
     );
 
+    // The deletion returns after the fork's tasks stopped, so no later control can come from it.
     executor.delete_worker(&fork).await?;
-    tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(controls.load(Ordering::SeqCst), controls_before);
     assert_eq!(
         source_records(&executor.get_oplog(&source_id, OplogIndex::INITIAL).await?),

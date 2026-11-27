@@ -16,14 +16,17 @@
 //! which writes one outcome and stops. An update requested while a generation stops runs in a
 //! later generation, and a crash around the outcome commit leaves exactly one outcome.
 
-use super::{live_entries, tip, update_outcomes, wait_for_update_outcomes};
+use super::{
+    assert_stopped_for_good, assert_successes, live_entries, tip, update_outcomes,
+    wait_for_update_outcomes,
+};
 use crate::Tracing;
 use golem_api_grpc::proto::golem::shardmanager::{ShardEpochEntry, ShardId};
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     AssignShardsRequest, RevokeShardsRequest, assign_shards_response, revoke_shards_response,
 };
 use golem_common::model::component::ComponentDto;
-use golem_common::model::oplog::{PublicOplogEntry, PublicOplogEntryWithIndex};
+use golem_common::model::oplog::PublicOplogEntry;
 use golem_common::model::{AgentId, AgentStatus, OplogIndex, OwnedAgentId};
 use golem_common::{agent_key, data_value};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -86,13 +89,24 @@ async fn idle_fork(
     Ok(fork)
 }
 
-fn assert_all_successful(outcomes: &[PublicOplogEntryWithIndex]) {
-    assert!(
-        outcomes
+/// Waits until the oplog of `agent_id` holds an `AgentInvocationStarted` after `after`.
+async fn wait_for_invocation_started(
+    executor: &TestWorkerExecutor,
+    agent_id: &OwnedAgentId,
+    after: OplogIndex,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !executor
+            .get_oplog(agent_id, after.next())
+            .await?
             .iter()
-            .all(|outcome| matches!(outcome.entry, PublicOplogEntry::SuccessfulUpdate(_))),
-        "{outcomes:?}"
-    );
+            .any(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await?
 }
 
 async fn assert_sandboxed(
@@ -167,19 +181,8 @@ async fn every_folded_status_of_a_never_live_fork_applies_updates_also_after_sha
                 .await
         }
     });
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while !executor
-            .get_oplog(&source_id, idle_cut.next())
-            .await?
-            .iter()
-            .any(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
-        {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        anyhow::Ok(())
-    })
-    .await??;
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // A cut after the committed `AgentInvocationStarted` lies inside the invocation.
+    wait_for_invocation_started(&executor, &source_id, idle_cut).await?;
     let running_cut = tip(&executor, &source_id).await?;
     executor.interrupt(&source_id).await?;
     assert!(sleeping.await?.is_err());
@@ -207,8 +210,7 @@ async fn every_folded_status_of_a_never_live_fork_applies_updates_also_after_sha
                 .await?;
             let outcomes =
                 wait_for_update_outcomes(&executor, &fork, OplogIndex::NONE, count, true).await?;
-            assert_eq!(outcomes.len(), count, "{underlying:?}: {outcomes:?}");
-            assert_all_successful(&outcomes);
+            assert_successes(&outcomes, count);
         }
         let oplog = executor.get_oplog(&fork, OplogIndex::INITIAL).await?;
         assert_eq!(live_entries(&oplog, forked), Vec::<String>::new());
@@ -236,26 +238,25 @@ async fn every_folded_status_of_a_never_live_fork_applies_updates_also_after_sha
             .auto_update_worker(fork, component.revision, false)
             .await?;
         let outcomes = wait_for_update_outcomes(&executor, fork, OplogIndex::NONE, 3, true).await?;
-        assert_eq!(outcomes.len(), 3, "{underlying:?}: {outcomes:?}");
-        assert_all_successful(&outcomes);
+        assert_successes(&outcomes, 3);
         assert_sandboxed(&executor, fork, *underlying).await?;
     }
 
     drop(executor);
     let executor = start_with_overrides(deps, &context, overrides()).await?;
+    // The shard assignment returns after its recovery has activated every agent it restarts, so
+    // a fork that recovery started is in the active agents by then.
     push_shards(&executor, 3, 3).await?;
-    tokio::time::sleep(Duration::from_secs(1)).await;
     for (fork, underlying, forked) in &forks {
         assert!(
-            !executor.worker_is_loaded(fork).await,
+            !executor.worker_is_cached(fork).await,
             "{underlying:?}: the fork started after the restart"
         );
         executor
             .auto_update_worker(fork, component.revision, false)
             .await?;
         let outcomes = wait_for_update_outcomes(&executor, fork, OplogIndex::NONE, 4, true).await?;
-        assert_eq!(outcomes.len(), 4, "{underlying:?}: {outcomes:?}");
-        assert_all_successful(&outcomes);
+        assert_successes(&outcomes, 4);
         assert_sandboxed(&executor, fork, *underlying).await?;
         let oplog = executor.get_oplog(fork, OplogIndex::INITIAL).await?;
         let appended = super::entry_kinds(&oplog, *forked);
@@ -310,18 +311,10 @@ async fn a_crash_around_the_outcome_commit_of_a_never_live_fork_leaves_one_outco
         let executor = start_with_overrides(deps, &context, overrides()).await?;
         let outcomes =
             wait_for_update_outcomes(&executor, &fork, OplogIndex::NONE, 1, true).await?;
-        assert_eq!(
-            outcomes.len(),
-            1,
-            "after append: {after_append}: {outcomes:?}"
-        );
-        assert_all_successful(&outcomes);
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        assert_eq!(
-            update_outcomes(&executor, &fork).await?.len(),
-            1,
-            "after append: {after_append}"
-        );
+        assert_successes(&outcomes, 1);
+        // Only the restarted generation of the update that had no outcome runs, and it leaves
+        // no pending update that could apply the update a second time.
+        assert_stopped_for_good(&executor, &fork, usize::from(!after_append)).await?;
         assert_sandboxed(&executor, &fork, AgentStatus::Idle).await?;
     }
     Ok(())
@@ -385,8 +378,7 @@ async fn an_update_admitted_before_a_never_live_generation_stops_is_applied(
     let _ = release.send(());
 
     let outcomes = wait_for_update_outcomes(&executor, &fork, OplogIndex::NONE, 2, true).await?;
-    assert_eq!(outcomes.len(), 2, "{outcomes:?}");
-    assert_all_successful(&outcomes);
+    assert_successes(&outcomes, 2);
     assert_sandboxed(&executor, &fork, AgentStatus::Idle).await?;
     Ok(())
 }
@@ -555,19 +547,8 @@ async fn a_never_live_fork_is_listed_as_sandboxed_after_a_restart(
                 .await
         }
     });
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while !executor
-            .get_oplog(&source_id, before.next())
-            .await?
-            .iter()
-            .any(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
-        {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        anyhow::Ok(())
-    })
-    .await??;
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // A cut after the committed `AgentInvocationStarted` lies inside the invocation.
+    wait_for_invocation_started(&executor, &source_id, before).await?;
     let cut = tip(&executor, &source_id).await?;
     let fork = executor.fork_worker_never_live(&source_id, cut).await?;
     sleeping.abort();
