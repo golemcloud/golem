@@ -20,7 +20,7 @@ use crate::Tracing;
 use golem_common::model::agent::extraction::extract_component_metadata;
 use golem_common::model::oplog::host_functions::HostFunctionName;
 use golem_common::model::oplog::{PublicOplogEntry, PublicOplogEntryWithIndex};
-use golem_common::model::{AgentEvent, OplogIndex, OwnedAgentId};
+use golem_common::model::{AgentEvent, AgentStatus, OplogIndex, OwnedAgentId};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
@@ -320,9 +320,8 @@ async fn the_waiting_work_of_a_never_live_generation_does_not_reach_the_next_one
         .store()
         .await?;
 
-    // The peer answers `/cancel` for the one permit the test adds, and never answers `/callback`.
-    let cancel = Arc::new(tokio::sync::Semaphore::new(0));
-    let peer = TcpPeer::gated(cancel.clone()).await?;
+    // The peer answers `/cancel` once the test releases it, and never answers `/callback`.
+    let peer = TcpPeer::gated("/cancel").await?;
     let port = peer.port;
 
     let name = format!("e27-{}", uuid::Uuid::new_v4());
@@ -402,7 +401,7 @@ async fn the_waiting_work_of_a_never_live_generation_does_not_reach_the_next_one
                 if function_name.to_string() == "http::client::send")
         })
         .await;
-    cancel.add_permits(1);
+    peer.release();
     tokio::time::timeout(Duration::from_secs(30), async {
         while let Some(event) = events.recv().await {
             if matches!(AgentEvent::try_from(event), Ok(AgentEvent::Log { message, .. })
@@ -453,9 +452,19 @@ async fn the_waiting_work_of_a_never_live_generation_does_not_reach_the_next_one
     let destructor_fork = executor
         .fork_worker_never_live(&source_id, destructor_cut)
         .await?;
-    // The released source sends the destructor's request; only the forks are counted after it.
+    // The released source sends the destructor's request. The source is then interrupted, so
+    // that a resend after its first-byte timeout cannot reach the peer; only the forks are
+    // counted after it.
     drop(held);
     peer.wait_for_request("/callback").await?;
+    executor.interrupt(&source_id).await?;
+    executor
+        .wait_for_status(
+            &source_id,
+            AgentStatus::Interrupted,
+            Duration::from_secs(30),
+        )
+        .await?;
     let connections_before = peer.connections().await?;
 
     // The second update targets a newer revision with the same code: the executor refuses a

@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::Semaphore;
+use tokio::sync::watch;
 use tokio_util::task::AbortOnDropHandle;
 
 /// The source addresses of the attempts that reached a peer, in arrival order, and the
@@ -78,44 +78,59 @@ fn request_target(segment: &[u8]) -> Option<String> {
 }
 
 /// How a [`TcpPeer`] answers the HTTP requests it reads.
+#[derive(Clone)]
 enum Answer {
     /// An empty `200 OK` to each request.
     Always,
     /// No answer.
     Never,
-    /// An empty `200 OK` to each request, once the test adds a permit for it to the gate.
-    Gated(Arc<Semaphore>),
+    /// An empty `200 OK` to each request whose target starts with `path`, once the test released
+    /// the peer, and no answer to other requests.
+    Gated {
+        path: &'static str,
+        released: watch::Receiver<bool>,
+    },
 }
 
 /// A TCP peer on `127.0.0.1` that counts its connections and records the target of each HTTP
-/// request it reads.
+/// request it reads. An answer closes its connection, so each request needs a connection of its
+/// own and the connections count every request.
 pub(crate) struct TcpPeer {
     pub(crate) port: u16,
     connections: Arrivals,
     requests: Arc<Mutex<Vec<String>>>,
+    release: watch::Sender<bool>,
     _task: AbortOnDropHandle<()>,
 }
 
 impl TcpPeer {
     pub(crate) async fn answering() -> anyhow::Result<Self> {
-        Self::start(Answer::Always).await
+        Self::start(|_| Answer::Always).await
     }
 
     pub(crate) async fn silent() -> anyhow::Result<Self> {
-        Self::start(Answer::Never).await
+        Self::start(|_| Answer::Never).await
     }
 
-    /// A peer that answers a request only for a permit the test adds to `gate`.
-    pub(crate) async fn gated(gate: Arc<Semaphore>) -> anyhow::Result<Self> {
-        Self::start(Answer::Gated(gate)).await
+    /// A peer that answers the requests to `path` once [`Self::release`] is called, and never
+    /// answers other requests. A request that a client sends again after it gave up is answered
+    /// as well.
+    pub(crate) async fn gated(path: &'static str) -> anyhow::Result<Self> {
+        Self::start(|released| Answer::Gated { path, released }).await
     }
 
-    async fn start(answer: Answer) -> anyhow::Result<Self> {
+    /// Lets a gated peer answer the requests to its path, the waiting ones and the later ones.
+    pub(crate) fn release(&self) {
+        self.release.send_replace(true);
+    }
+
+    async fn start(answer: impl FnOnce(watch::Receiver<bool>) -> Answer) -> anyhow::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let connections = Arrivals::default();
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let answer = Arc::new(answer);
+        let (release, released) = watch::channel(false);
+        let answer = answer(released);
         let task = {
             let connections = connections.clone();
             let requests = requests.clone();
@@ -137,33 +152,28 @@ impl TcpPeer {
                                 let Some(target) = request_target(&segment) else {
                                     continue;
                                 };
-                                requests.lock().unwrap().push(target);
-                                match answer.as_ref() {
-                                    Answer::Never => continue,
-                                    Answer::Always => {}
-                                    // A permit goes only to a request whose client still waits:
-                                    // a client that gave up closes the connection meanwhile.
-                                    Answer::Gated(gate) => loop {
-                                        tokio::select! {
-                                            permit = gate.acquire() => match permit {
-                                                Ok(permit) => {
-                                                    permit.forget();
-                                                    break;
-                                                }
-                                                Err(_) => return,
-                                            },
-                                            read = stream.read(&mut buffer) => match read {
-                                                Ok(n @ 1..) => {
-                                                    received.extend_from_slice(&buffer[..n])
-                                                }
-                                                _ => return,
-                                            },
-                                        }
-                                    },
+                                requests.lock().unwrap().push(target.clone());
+                                let answers = match &answer {
+                                    Answer::Never => false,
+                                    Answer::Always => true,
+                                    Answer::Gated { path, released } => {
+                                        target.starts_with(path)
+                                            && released.clone().wait_for(|r| *r).await.is_ok()
+                                    }
+                                };
+                                if !answers {
+                                    continue;
                                 }
                                 let _ = stream
-                                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                                    .write_all(
+                                        b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                                    )
                                     .await;
+                                // The client closes the connection after the answer. Reading
+                                // to its end leaves no unread byte, which would reset it.
+                                let _ = stream.shutdown().await;
+                                while let Ok(1..) = stream.read(&mut buffer).await {}
+                                return;
                             }
                         }
                     });
@@ -174,6 +184,7 @@ impl TcpPeer {
             port,
             connections,
             requests,
+            release,
             _task: AbortOnDropHandle::new(task),
         })
     }

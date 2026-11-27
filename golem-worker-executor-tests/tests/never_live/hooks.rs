@@ -192,10 +192,11 @@ struct Effect {
 /// revision with the same code. The record is the baseline, so the load hook runs and makes its
 /// effect: an HTTP request, an RPC call, a promise creation or completion, a card derivation, a
 /// P3 TCP connect, a P3 UDP send or a P3 UDP receive. Each update is refused as not replayable,
-/// and no effect reaches its peer, the promise store or the card service. One source first
-/// applies a manual update, so its baseline is the promoted snapshot of that update. The
-/// controls: a fork whose hook makes no effect replays, and an unmarked fork of the HTTP cut
-/// fails by the read-only rule and reaches no peer either.
+/// and no effect reaches its peer, the promise store or the card service. Two sources, one with
+/// an HTTP and one with an RPC hook, first apply a manual update, so their baseline is the
+/// promoted snapshot of that update. The controls: a fork whose hook makes no effect replays,
+/// and unmarked forks of the HTTP, RPC and promise cuts fail by the read-only rule and reach no
+/// peer and no promise either.
 #[test]
 #[timeout("6m")]
 async fn the_effects_of_a_load_hook_of_a_never_live_fork_are_refused(
@@ -227,6 +228,7 @@ async fn the_effects_of_a_load_hook_of_a_never_live_fork_are_refused(
     let promoted_peer = TcpPeer::answering().await?;
     let udp = UdpPeer::start().await?;
     let rpc_port = 40_001;
+    let promoted_rpc_port = 40_002;
     let effects = [
         Effect {
             effect: "http",
@@ -281,18 +283,23 @@ async fn the_effects_of_a_load_hook_of_a_never_live_fork_are_refused(
     for effect in &effects {
         sources.push(source(&fixture, effect.effect, effect.port, effect.method).await?);
     }
-    let promoted_source = source(&fixture, "http", promoted_peer.port, "set").await?;
+    let promoted_sources = [
+        source(&fixture, "http", promoted_peer.port, "set").await?,
+        source(&fixture, "rpc", promoted_rpc_port, "set").await?,
+    ];
     let harmless = source(&fixture, "none", tcp.port, "set").await?;
     let promoted = fixture.newer_revision(SAME_CODE).await?;
     let target = fixture.newer_revision(SAME_CODE).await?;
-    // The manual update promotes the snapshot of the source to its baseline. The source saved
+    // The manual update promotes the snapshot of each source to its baseline. The source saved
     // the snapshot itself, so its own load makes no effect.
-    executor
-        .manual_update_worker(&promoted_source, promoted, false)
-        .await?;
-    executor
-        .wait_for_component_revision(&promoted_source, promoted, Duration::from_secs(60))
-        .await?;
+    for promoted_source in &promoted_sources {
+        executor
+            .manual_update_worker(promoted_source, promoted, false)
+            .await?;
+        executor
+            .wait_for_component_revision(promoted_source, promoted, Duration::from_secs(60))
+            .await?;
+    }
 
     let promises = (
         fixture.storage.calls("create"),
@@ -303,8 +310,11 @@ async fn the_effects_of_a_load_hook_of_a_never_live_fork_are_refused(
     let cases = effects
         .iter()
         .map(|effect| (effect.effect, effect.refused))
-        .chain([("promoted http", Some("http::client::send"))]);
-    for ((effect, refused), source_id) in cases.zip(sources.iter().chain([&promoted_source])) {
+        .chain([
+            ("promoted http", Some("http::client::send")),
+            ("promoted rpc", Some("golem::rpc::wasm-rpc::upsert")),
+        ]);
+    for ((effect, refused), source_id) in cases.zip(sources.iter().chain(&promoted_sources)) {
         let checked = async {
             let cut = tip(executor, source_id).await?;
             let (fork, outcomes) = marked_update(executor, source_id, cut, target).await?;
@@ -312,7 +322,7 @@ async fn the_effects_of_a_load_hook_of_a_never_live_fork_are_refused(
             assert_not_replayable(failed, refused);
             // The promoted baseline is the snapshot of a `SuccessfulUpdate`, not a periodic
             // snapshot record, so only the other updates are snapshot-assisted.
-            if effect != "promoted http" {
+            if !effect.starts_with("promoted") {
                 assert!(failed.snapshot_assisted_details.is_some(), "{failed:?}");
             }
             // E3d, the hook-refusal leg.
@@ -339,21 +349,18 @@ async fn the_effects_of_a_load_hook_of_a_never_live_fork_are_refused(
         "{succeeded:?}"
     );
 
-    let http_source = &sources[0];
-    assert_read_only_violation(
-        &unmarked_update(
-            executor,
-            http_source,
-            tip(executor, http_source).await?,
-            target,
-        )
-        .await?,
-    );
+    // The unmarked controls of the HTTP, RPC, create-promise and complete-promise sources.
+    for source_id in &sources[..4] {
+        assert_read_only_violation(
+            &unmarked_update(executor, source_id, tip(executor, source_id).await?, target).await?,
+        );
+    }
 
     assert_eq!(tcp.connections().await?, 0);
     assert_eq!(promoted_peer.connections().await?, 0);
     assert_eq!(udp.datagrams().await?, 0);
     assert_eq!(rpc_peer_invocations(&fixture, rpc_port).await?, 0);
+    assert_eq!(rpc_peer_invocations(&fixture, promoted_rpc_port).await?, 0);
     assert_eq!(
         (
             fixture.storage.calls("create"),
