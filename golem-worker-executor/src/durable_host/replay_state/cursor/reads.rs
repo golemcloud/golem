@@ -1328,6 +1328,56 @@ impl ReplayState {
         }
     }
 
+    /// For the replay of the busy period of an agent whose invocations overlap: waits until the
+    /// entry at the head is the next recorded `AgentInvocationStarted`, and gives `false` when
+    /// no replay remains instead. It consumes nothing but the hints that no work owns, so a
+    /// caller may drop it at any await. Every other entry at the head, such as a durable-call
+    /// `Start` or the `AgentInvocationSettled` of an invocation in flight, is left to the work
+    /// of the agent that consumes it; replay waits for cursor progress meanwhile.
+    pub async fn wait_for_agent_invocation_started_at_head(
+        &self,
+    ) -> Result<bool, WorkerExecutorError> {
+        loop {
+            let progress = self.cursor.progress.notified();
+            tokio::pin!(progress);
+            progress.as_mut().enable();
+            if !self.has_replay_remaining() {
+                return Ok(false);
+            }
+            let started_at_head = self
+                .with_tx(async |tx| {
+                    loop {
+                        let skipped = tx
+                            .try_get_oplog_entry_leaving_unclaimed_starts(|entry| {
+                                entry.is_hint()
+                                    && !matches!(entry, OplogEntry::AgentInvocationSettled { .. })
+                            })
+                            .await?;
+                        if skipped.is_none() {
+                            break Ok::<_, WorkerExecutorError>(matches!(
+                                tx.st.replay_buffer.front(),
+                                Some((_, OplogEntry::AgentInvocationStarted { .. }))
+                            ));
+                        }
+                    }
+                })
+                .await?;
+            if started_at_head {
+                return Ok(true);
+            }
+            if self.at_replay_tail() {
+                return Ok(false);
+            }
+            progress.await;
+        }
+    }
+
+    /// Which overlap mode the cursor replays in now: the mode of the revision of the last
+    /// `SuccessfulUpdate` it consumed.
+    pub async fn invocation_overlap(&self) -> InvocationOverlap {
+        self.cursor.state.lock().await.invocation_overlap
+    }
+
     /// The index and result of the `AgentInvocationFinished` for `invocation_id`, or `None`
     /// when no replay remains or at the natural replay tail. A recorded terminal naming another
     /// invocation is a divergence.

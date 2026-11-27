@@ -125,8 +125,7 @@ object OplogApi {
     request: Option[TypedSchemaValue],
     wrappedFunctionType: DurabilityApi.DurableFunctionType,
     spanStarted: Option[SpanStarted] = None,
-    denial: Option[String] = None,
-    driver: Option[OplogIndex] = None
+    denial: Option[String] = None
   )
 
   final case class EndParameters(
@@ -862,8 +861,7 @@ object OplogApi {
       request = raw.request.toOption.map(typedFromJs),
       wrappedFunctionType = DurabilityApi.DurableFunctionType.fromJs(raw.durableFunctionType),
       spanStarted = raw.spanStarted.toOption.map(parseSpanStarted),
-      denial = raw.denial.toOption,
-      driver = raw.driver.toOption.map(index => BigInt(index.toString))
+      denial = raw.denial.toOption
     )
 
   private def parseEndParameters(raw: JsEndParameters): EndParameters =

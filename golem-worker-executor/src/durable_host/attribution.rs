@@ -292,6 +292,16 @@ impl InvocationAttribution {
         self.scope().and_then(|scope| scope.key)
     }
 
+    /// Whether an export task of `key`, or a subtask of one, has not exited yet.
+    pub fn has_task_group(&self, key: InvocationKey) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .groups
+            .values()
+            .any(|group| *group == key)
+    }
+
     /// The context slot value of the task the running host code belongs to: the calling guest
     /// task's, or the value a store task captured when it was spawned.
     pub fn guest_task_context(&self) -> Option<Arc<GuestTaskContext>> {

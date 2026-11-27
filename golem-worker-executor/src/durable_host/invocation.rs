@@ -61,6 +61,24 @@ impl InvocationTerminalReader {
     }
 }
 
+/// Walks the cursor to the recorded `AgentInvocationSettled` of the invocation the loop
+/// replays, which closes its open invocation anchor.
+pub(crate) struct SettlementWalk {
+    replay_state: ReplayState,
+    anchor: OplogIndex,
+    invocation_id: golem_common::model::InvocationId,
+}
+
+impl SettlementWalk {
+    /// Where the invocation settles: at its recorded `AgentInvocationSettled`, or at the replay
+    /// tail.
+    pub(crate) async fn run(self) -> Result<replay_state::SettledAt, WorkerExecutorError> {
+        self.replay_state
+            .close_invocation_anchor(self.anchor, &self.invocation_id)
+            .await
+    }
+}
+
 impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// Opens the invocation anchor at `anchor` for the invocation `invocation_id` the loop
     /// replays, which records its result at the export's return and drains its background work
@@ -166,6 +184,12 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.state.focus_invocation(invocation);
     }
 
+    /// Makes the agent-level entry the one the invocation loop acts on, before replay begins an
+    /// invocation while other invocations are in flight.
+    pub fn focus_agent_level(&mut self) {
+        self.state.focus_agent_level();
+    }
+
     /// Marks whether the export call of the open invocation `invocation` is in flight. The
     /// beginning of another invocation keeps the entry of an invocation in flight open.
     pub fn set_invocation_in_flight(
@@ -181,36 +205,49 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.state.loop_invocation_state().result_recorded_at_return
     }
 
+    /// The walk of a replayed invocation of the loop to its recorded `AgentInvocationSettled`,
+    /// which closes its invocation anchor; `None` when the invocation has no open anchor. The
+    /// walk needs no Store, so it runs inside the event loop, where the work that recorded the
+    /// entries before the settlement can still run.
+    pub(crate) fn take_settlement_walk(&mut self) -> Option<SettlementWalk> {
+        let invocation_id = self.state.get_current_idempotency_key()?;
+        let anchor = self
+            .state
+            .loop_invocation_state_mut()
+            .open_replay_anchor
+            .take()?;
+        Some(SettlementWalk {
+            replay_state: self.state.replay_state.clone(),
+            anchor,
+            invocation_id,
+        })
+    }
+
     /// Ends an invocation whose result was recorded at the export's return, after its
-    /// background work drained, with `consumed_fuel` the fuel of the drain.
+    /// background work drained, with `consumed_fuel` the fuel of the drain. `walked` is where
+    /// the [`SettlementWalk`] of a replayed invocation found its end.
     ///
-    /// A replayed invocation closes its invocation anchor. A recorded `AgentInvocationSettled`
-    /// ends it. At the replay tail the Store switches to live and ends it as a live invocation
-    /// does: the producers are disposed, the open custom durable scopes are checked, the
-    /// retained `Start`s are released, and `AgentInvocationSettled` is appended and committed at
-    /// the level of `AgentInvocationFinished`. A live invocation of a durable agent whose next
-    /// work is a due queued invocation leaves the commit to the `AgentInvocationStarted` of that
-    /// invocation ([`crate::worker::Worker::defer_settlement_commit`]).
+    /// A recorded `AgentInvocationSettled` ends a replayed invocation. At the replay tail the
+    /// Store switches to live and ends it as a live invocation does: the producers are
+    /// disposed, the open custom durable scopes are checked, the retained `Start`s are
+    /// released, and `AgentInvocationSettled` is appended and committed at the level of
+    /// `AgentInvocationFinished`. A live invocation of a durable agent whose next work is a due
+    /// queued invocation leaves the commit to the `AgentInvocationStarted` of that invocation
+    /// ([`crate::worker::Worker::defer_settlement_commit`]).
     pub(crate) async fn on_agent_invocation_settled(
         &mut self,
         consumed_fuel: u64,
+        walked: Option<replay_state::SettledAt>,
     ) -> Result<(), WorkerExecutorError> {
         let invocation_id = self.state.get_current_idempotency_key().ok_or_else(|| {
             WorkerExecutorError::runtime("agent invocation settled without a current invocation")
         })?;
-        let loop_invocation = self.state.loop_invocation_state_mut();
-        loop_invocation.replayed_terminal = None;
-        let open_replay_anchor = loop_invocation.open_replay_anchor.take();
+        self.state.loop_invocation_state_mut().replayed_terminal = None;
         let invocation = self.invocation_key();
         let mut live_from_start = true;
-        if let Some(anchor) = open_replay_anchor {
+        if let Some(walked) = walked {
             live_from_start = false;
-            match self
-                .state
-                .replay_state
-                .close_invocation_anchor(anchor, &invocation_id)
-                .await?
-            {
+            match walked {
                 replay_state::SettledAt::Recorded(_) => {
                     self.state.close_loop_invocation();
                     return self.close_custom_durability_state(invocation);

@@ -427,6 +427,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
     pub(crate) async fn enter_primary_invocation_body(
         &self,
+        lane: crate::worker::owner_lane::PrimaryLaneUse,
     ) -> Result<Option<PrimaryInvocationBody>, WorkerExecutorError> {
         if self.runtime != OwnerRuntime::Agent {
             return Ok(None);
@@ -442,7 +443,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         let ticket = self
             .owner_execution
             .lane()
-            .enter_primary(start_index)
+            .enter_primary_as(start_index, lane)
             .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
         let permit = ticket
             .acquire()

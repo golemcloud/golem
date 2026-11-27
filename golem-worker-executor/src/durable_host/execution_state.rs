@@ -635,6 +635,14 @@ impl Invocations {
         }
     }
 
+    /// Makes the agent-level entry the one the loop acts on. Replay focuses it before it
+    /// installs the scope card and opens the replay anchor of an invocation that begins while
+    /// other invocations are in flight, so that their entries keep their own scope card and
+    /// anchor; [`Self::begin`] then moves both to the new invocation's entry.
+    pub fn focus_agent_level(&mut self) {
+        self.loop_key = InvocationKey::AgentLevel;
+    }
+
     /// Marks whether the export call of the open invocation `key` is in flight.
     pub fn set_in_flight(&mut self, key: InvocationKey, in_flight: bool) {
         if key == InvocationKey::AgentLevel {
@@ -651,12 +659,16 @@ impl Invocations {
     }
 
     /// The invocation `attributed` counts as: `attributed` while its entry is open, otherwise
-    /// the invocation the loop runs or last ran. Agent-level work counts as the loop's
-    /// invocation, as unattributed work does.
+    /// the invocation the loop runs or last ran. Agent-level work counts as agent-level work,
+    /// never as the invocation the loop focuses. Unattributed work counts as the invocation the
+    /// loop runs.
     pub fn key(&self, attributed: Option<InvocationKey>) -> InvocationKey {
-        attributed
-            .filter(|key| self.is_open(*key))
-            .unwrap_or(self.loop_key)
+        match attributed {
+            Some(InvocationKey::AgentLevel) => InvocationKey::AgentLevel,
+            attributed => attributed
+                .filter(|key| self.is_open(*key))
+                .unwrap_or(self.loop_key),
+        }
     }
 
     /// The key of the entry that `attributed` reads: the entry of [`Self::key`] while it is
@@ -756,8 +768,16 @@ mod tests {
         );
         assert_eq!(invocations.key(None), second);
 
-        // Agent-level work reads the running invocation's entry.
-        assert_eq!(invocations.key(Some(InvocationKey::AgentLevel)), second);
+        // Agent-level work reads the agent-level entry, which holds the state of the invocation
+        // that closed last, never the entry of the running one.
+        assert_eq!(
+            invocations.key(Some(InvocationKey::AgentLevel)),
+            InvocationKey::AgentLevel
+        );
+        assert_eq!(
+            invocations.get(Some(InvocationKey::AgentLevel)).start_index,
+            Some(OplogIndex::from_u64(5))
+        );
 
         // Work of the replaced invocation writes no invocation-owned state of the running one.
         assert!(invocations.own_mut(Some(first)).is_none());

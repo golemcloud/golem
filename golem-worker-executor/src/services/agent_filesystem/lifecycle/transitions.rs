@@ -51,6 +51,26 @@ impl<Adapter: SandboxFilesystemAdapter> FilesystemGenerationHandle<Adapter> {
         Ok(lease)
     }
 
+    /// Completes when no filesystem call of the handle's generation holds a lease, or when the
+    /// generation is gone. Replay waits for it before it hands invocations in flight over to the
+    /// invocation loop: the filesystem then leaves replay while the Store does not run, and the
+    /// transition does not wait for a call that only the Store's event loop can end.
+    pub fn calls_drained(&self) -> impl Future<Output = ()> + Send + 'static {
+        let generation = self.generation.clone();
+        async move {
+            if let Some(generation) = generation.upgrade() {
+                generation.registry.wait_for_calls().await;
+            }
+        }
+    }
+
+    /// Whether a filesystem call of the handle's generation holds a lease.
+    pub fn has_calls(&self) -> bool {
+        self.generation
+            .upgrade()
+            .is_some_and(|generation| generation.registry.has_calls())
+    }
+
     pub(crate) fn attach_usage_tracker(
         &self,
         tracker: &crate::services::linear_memory::LinearMemoryTracker,

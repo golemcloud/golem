@@ -26,17 +26,18 @@
 //! export's return, `AgentInvocationFinished` otherwise), breaking positional
 //! replay, or never be appended at all.
 //!
-//! A task that resumes from a park counts on the invocation the loop runs then,
-//! which drives it from then on: its entries land before that invocation
-//! settles, and a `Start` it records names that invocation as its `driver`. A
-//! parked task whose live work needs a driving invocation waits for one
-//! ([`TailActivity::park_until_driven`]). Work that starts or resumes after its
-//! invocation settled, while the loop runs no invocation, is agent-level work.
+//! A task keeps the attribution of the invocation that spawned it, also when it
+//! resumes from a park in a later invocation. It counts on that invocation while
+//! the invocation is open; work that starts or resumes after its invocation
+//! settled is agent-level work. A parked task whose live work needs an
+//! invocation that the recorded history did not close waits for the loop to run
+//! one ([`TailActivity::park_until_invocation`]).
 //!
-//! An invocation settles when its own work and the agent-level work are settled;
-//! the work of another open invocation does not hold it. The serial invocation
-//! loop drives the Store only inside an invocation, so its drain is also where
-//! agent-level work drains before the agent is idle.
+//! An invocation whose result was recorded at the export's return settles at its
+//! own end, when its export task group exited and its own work is settled, or
+//! when the agent is idle. Agent-level work and the work of another invocation
+//! never hold its settlement; they hold only idle, which the serial gate waits
+//! for before the next invocation starts.
 //!
 //! A spawned task counts as **active** from the moment it is spawned until
 //! it finishes, *except* while it is parked at a designated **safe park
@@ -79,8 +80,7 @@ use tokio::sync::watch;
 
 /// The count of active activities of one invocation, of agent-level work, or of the whole
 /// worker. An invocation's counter closes when the invocation settles: work that starts or
-/// resumes on a closed counter counts on the invocation the loop runs instead, or on agent-level
-/// work when it runs none.
+/// resumes on a closed counter counts on agent-level work instead.
 #[derive(Debug, Default)]
 struct ActivityCounter {
     active: AtomicUsize,
@@ -95,13 +95,6 @@ impl ActivityCounter {
     fn is_open(&self) -> bool {
         !self.closed.load(Ordering::Acquire)
     }
-}
-
-/// The invocation the loop runs: its `AgentInvocationStarted` index and its activity counter.
-#[derive(Clone, Debug)]
-struct CurrentInvocation {
-    started_index: OplogIndex,
-    active: Arc<ActivityCounter>,
 }
 
 /// The active work that a drain or the idle check sees, from one tracker.
@@ -126,7 +119,7 @@ impl TailWorkCounts {
         self.invocation
     }
 
-    /// The active work that counts on no open invocation and that no invocation drives.
+    /// The active work that counts on no open invocation.
     pub fn agent_level(&self) -> usize {
         self.agent_level
     }
@@ -143,18 +136,15 @@ impl TailWorkCounts {
 ///
 /// A tracker can also count on the activity of one invocation: the invocation
 /// attributed when the tracker was obtained. Every activity created from it counts
-/// on that invocation while the invocation is open. When a parked task resumes while
-/// the loop runs a later invocation, its activity counts on that later invocation, the
-/// one that drives it from then on. Work that starts or resumes after its invocation
-/// closed, while the loop runs no invocation, is agent-level work. An invocation settles
-/// on its own count and the agent-level count ([`TailWorkCounts`]), never on the work of
-/// another open invocation.
+/// on that invocation while the invocation is open, also after a park. Work that starts or
+/// resumes after its invocation closed is agent-level work ([`TailWorkCounts`]).
 #[derive(Clone, Debug)]
 pub struct TailWorkTracker {
     active: Arc<ActivityCounter>,
     invocation: Option<Arc<ActivityCounter>>,
     agent_level: Arc<ActivityCounter>,
-    current: Arc<watch::Sender<Option<CurrentInvocation>>>,
+    /// The `AgentInvocationStarted` index of the invocation the loop runs.
+    current: Arc<watch::Sender<Option<OplogIndex>>>,
 }
 
 impl Default for TailWorkTracker {
@@ -194,13 +184,9 @@ impl TailWorkTracker {
         self.active.closed.store(false, Ordering::Release);
     }
 
-    /// Records that the loop runs the invocation started at `started_index`, whose activity
-    /// `invocation` counts. Resumed tasks count on it from then on.
-    pub(crate) fn begin_invocation(&self, started_index: OplogIndex, invocation: &TailWorkTracker) {
-        self.current.send_replace(Some(CurrentInvocation {
-            started_index,
-            active: invocation.active.clone(),
-        }));
+    /// Records that the loop runs the invocation started at `started_index`.
+    pub(crate) fn begin_invocation(&self, started_index: OplogIndex) {
+        self.current.send_replace(Some(started_index));
     }
 
     /// Records that the loop runs no open invocation: it begins the next one, or the current one
@@ -211,26 +197,15 @@ impl TailWorkTracker {
 
     /// The `AgentInvocationStarted` index of the invocation the loop runs.
     pub(crate) fn current_invocation(&self) -> Option<OplogIndex> {
-        self.current
-            .borrow()
-            .as_ref()
-            .map(|current| current.started_index)
-    }
-
-    fn current_counter(&self) -> Option<Arc<ActivityCounter>> {
-        self.current
-            .borrow()
-            .as_ref()
-            .map(|current| current.active.clone())
+        *self.current.borrow()
     }
 
     /// The counter that work of `invocation` counts on now: `invocation` while it is open,
-    /// otherwise the invocation the loop runs, otherwise agent-level work.
+    /// otherwise agent-level work.
     fn counter_for(&self, invocation: Option<&Arc<ActivityCounter>>) -> Arc<ActivityCounter> {
         invocation
             .filter(|invocation| invocation.is_open())
             .cloned()
-            .or_else(|| self.current_counter())
             .unwrap_or_else(|| self.agent_level.clone())
     }
 
@@ -303,27 +278,20 @@ impl TailActivity {
     /// Awaits `fut` with this task marked inactive: use it around — and only
     /// around — safe park points (see the module documentation). The task is
     /// re-marked active before this returns, and stays balanced if the task
-    /// future is dropped mid-park. It counts on the invocation the loop runs
-    /// when it resumes.
+    /// future is dropped mid-park. It counts on its invocation when it resumes
+    /// while that is open, and on agent-level work otherwise.
     pub async fn park<F: Future>(&self, fut: F) -> F::Output {
         let _parked = ParkGuard::new(self);
         fut.await
     }
 
-    /// Parks until the loop runs an invocation that `drives` accepts, given its
-    /// `AgentInvocationStarted` index, and counts on that invocation from then on. A task that
-    /// performs live work after its spawning invocation closed waits here for the invocation that
-    /// drives that work.
-    pub async fn park_until_driven(&self, drives: impl Fn(OplogIndex) -> bool) {
+    /// Parks until the loop runs an invocation that `accepts` accepts, given its
+    /// `AgentInvocationStarted` index. The task keeps counting on its own invocation, or on
+    /// agent-level work once that closed.
+    pub async fn park_until_invocation(&self, accepts: impl Fn(OplogIndex) -> bool) {
         loop {
             let mut current = self.tracker.current.subscribe();
-            let driving = current
-                .borrow_and_update()
-                .as_ref()
-                .filter(|current| drives(current.started_index))
-                .map(|current| current.active.clone());
-            if let Some(driving) = driving {
-                self.count_on(driving);
+            if current.borrow_and_update().is_some_and(&accepts) {
                 return;
             }
             // The tracker holds the sender for as long as this activity exists.
@@ -349,26 +317,12 @@ impl TailActivity {
             .fetch_sub(1, Ordering::AcqRel);
     }
 
-    /// Moves the count of this active activity to `invocation`.
-    fn count_on(&self, invocation: Arc<ActivityCounter>) {
-        let mut counted = self.counted.lock().unwrap();
-        if Arc::ptr_eq(&counted, &invocation) {
-            return;
-        }
-        invocation.active.fetch_add(1, Ordering::AcqRel);
-        let previous = std::mem::replace(&mut *counted, invocation);
-        previous.active.fetch_sub(1, Ordering::AcqRel);
-    }
-
-    /// Counts the resumed activity on the invocation the loop runs, if it runs one, and
-    /// otherwise on its own invocation while that is open, or on agent-level work.
+    /// Counts the resumed activity on its own invocation while that is open, and on
+    /// agent-level work otherwise.
     fn resume(&self) {
         {
             let mut counted = self.counted.lock().unwrap();
-            let resumed = match self.tracker.current_counter() {
-                Some(current) => current,
-                None => self.tracker.counter_for(Some(&counted)),
-            };
+            let resumed = self.tracker.counter_for(Some(&counted));
             *counted = resumed;
         }
         self.add();
@@ -458,47 +412,61 @@ mod tests {
         assert!(!worker.has_active());
     }
 
+    /// A parked task resumed while the loop runs a later invocation keeps counting on its
+    /// spawner while the spawner is open, and on agent-level work once it closed: the later
+    /// invocation's own count never includes it.
     #[test]
-    fn resumed_parked_task_counts_on_the_driving_invocation() {
+    fn a_resumed_task_counts_on_its_spawner_and_then_on_agent_level_work() {
         let worker = TailWorkTracker::default();
         let spawner = TailWorkTracker::default();
-        let driver = TailWorkTracker::default();
-        worker.begin_invocation(OplogIndex::from_u64(10), &spawner);
+        let later = TailWorkTracker::default();
+        worker.begin_invocation(OplogIndex::from_u64(10));
 
         let activity = worker.counting_on(&spawner).activity();
-        assert_eq!(spawner.active_count(), 1);
+        let mut parked = Box::pin(activity.park(std::future::pending::<()>()));
+        futures::executor::block_on(async {
+            assert!(futures::poll!(parked.as_mut()).is_pending());
+        });
+        worker.end_invocation();
+        worker.begin_invocation(OplogIndex::from_u64(21));
+        drop(parked);
+        assert_eq!(
+            worker.counting_on(&spawner).counts(),
+            TailWorkCounts::new(1, 0, 1)
+        );
+        assert_eq!(
+            worker.counting_on(&later).counts(),
+            TailWorkCounts::new(0, 0, 1)
+        );
 
         let mut parked = Box::pin(activity.park(std::future::pending::<()>()));
         futures::executor::block_on(async {
             assert!(futures::poll!(parked.as_mut()).is_pending());
         });
-        assert!(!spawner.has_active());
-
-        worker.end_invocation();
-        worker.begin_invocation(OplogIndex::from_u64(21), &driver);
-        assert_eq!(worker.current_invocation(), Some(OplogIndex::from_u64(21)));
+        spawner.close();
         drop(parked);
-
-        assert!(!spawner.has_active());
-        assert_eq!(driver.active_count(), 1);
+        assert_eq!(
+            worker.counting_on(&later).counts(),
+            TailWorkCounts::new(0, 1, 1)
+        );
         let child = activity.tracker().activity();
-        assert_eq!(driver.active_count(), 2);
+        assert_eq!(worker.counts(), TailWorkCounts::new(0, 2, 2));
         drop(child);
         drop(activity);
-        assert!(!driver.has_active());
-        assert!(!worker.has_active());
+        assert_eq!(worker.counts(), TailWorkCounts::new(0, 0, 0));
     }
 
     #[test]
-    fn park_until_driven_waits_for_an_accepted_invocation() {
+    fn park_until_invocation_waits_for_an_accepted_invocation() {
         let worker = TailWorkTracker::default();
         let closed = TailWorkTracker::default();
-        let driver = TailWorkTracker::default();
         let closed_start = OplogIndex::from_u64(10);
-        worker.begin_invocation(closed_start, &closed);
+        worker.begin_invocation(closed_start);
 
         let activity = worker.counting_on(&closed).activity();
-        let mut waiting = Box::pin(activity.park_until_driven(|started| started != closed_start));
+        closed.close();
+        let mut waiting =
+            Box::pin(activity.park_until_invocation(|started| started != closed_start));
         futures::executor::block_on(async {
             assert!(futures::poll!(waiting.as_mut()).is_pending());
         });
@@ -510,76 +478,48 @@ mod tests {
         });
         assert!(!worker.has_active());
 
-        worker.begin_invocation(OplogIndex::from_u64(21), &driver);
+        worker.begin_invocation(OplogIndex::from_u64(21));
         futures::executor::block_on(async {
             assert!(futures::poll!(waiting.as_mut()).is_ready());
         });
-        assert!(!closed.has_active());
-        assert_eq!(driver.active_count(), 1);
+        assert_eq!(
+            worker.counts(),
+            TailWorkCounts::new(0, 1, 1),
+            "the resumed work of a closed invocation is agent-level work"
+        );
         drop(waiting);
         drop(activity);
         assert!(!worker.has_active());
     }
 
-    /// The activity counts on the accepted invocation from then on, also when that invocation
-    /// already runs when the task asks.
+    /// Work that starts on the tracker of a closed invocation is agent-level work, also while
+    /// the loop runs another invocation.
     #[test]
-    fn park_until_driven_counts_on_an_already_running_driver() {
-        let worker = TailWorkTracker::default();
-        let spawner = TailWorkTracker::default();
-        let driver = TailWorkTracker::default();
-        worker.begin_invocation(OplogIndex::from_u64(10), &spawner);
-        let activity = worker.counting_on(&spawner).activity();
-        worker.end_invocation();
-        worker.begin_invocation(OplogIndex::from_u64(21), &driver);
-
-        futures::executor::block_on(
-            activity.park_until_driven(|started| started == OplogIndex::from_u64(21)),
-        );
-        assert_eq!(
-            driver.active_count(),
-            1,
-            "the activity counts on the driving invocation"
-        );
-        assert!(
-            !spawner.has_active(),
-            "the activity no longer counts on its spawner"
-        );
-        drop(activity);
-    }
-
-    /// Work of a closed invocation counts on the invocation the loop runs, and on agent-level
-    /// work while the loop runs none, never on the closed counter that no drain reads.
-    #[test]
-    fn work_of_a_closed_invocation_counts_on_its_driver_or_on_agent_level_work() {
+    fn work_of_a_closed_invocation_is_agent_level_work() {
         let worker = TailWorkTracker::default();
         let closed = TailWorkTracker::default();
-        let driver = TailWorkTracker::default();
+        let running = TailWorkTracker::default();
         let stale = worker.counting_on(&closed);
         closed.close();
 
-        let undriven = stale.activity();
-        assert_eq!(stale.counts(), TailWorkCounts::new(0, 1, 1));
-
-        worker.begin_invocation(OplogIndex::from_u64(21), &driver);
-        let driven = stale.activity();
-        assert_eq!(driver.active_count(), 1);
+        let before = stale.activity();
+        worker.begin_invocation(OplogIndex::from_u64(21));
+        let during = stale.activity();
         assert_eq!(
-            worker.counting_on(&driver).counts(),
-            TailWorkCounts::new(1, 1, 2)
+            worker.counting_on(&running).counts(),
+            TailWorkCounts::new(0, 2, 2)
         );
-        drop(driven);
-        drop(undriven);
+        drop(during);
+        drop(before);
         assert_eq!(worker.counts(), TailWorkCounts::new(0, 0, 0));
     }
 
-    /// A task that resumes while the loop runs no invocation, after its invocation closed, is
-    /// agent-level work.
+    /// A task that resumes after its invocation closed is agent-level work.
     #[test]
-    fn a_task_resumed_after_its_invocation_closed_without_a_driver_is_agent_level_work() {
+    fn a_task_resumed_after_its_invocation_closed_is_agent_level_work() {
         let worker = TailWorkTracker::default();
         let spawner = TailWorkTracker::default();
-        worker.begin_invocation(OplogIndex::from_u64(10), &spawner);
+        worker.begin_invocation(OplogIndex::from_u64(10));
         let activity = worker.counting_on(&spawner).activity();
 
         let mut parked = Box::pin(activity.park(std::future::pending::<()>()));

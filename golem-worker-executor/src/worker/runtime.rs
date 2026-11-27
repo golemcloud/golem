@@ -417,7 +417,7 @@ impl RunningWorker {
         (
             PreparedAgent<RunningAgentRuntime<Ctx>>,
             monthly_limits::ExecutionWindow,
-            Option<RetryDecision>,
+            crate::workerctx::PreparedInstance,
         ),
         CreateWorkerInstanceError,
     > {
@@ -1227,8 +1227,8 @@ impl RunningWorker {
         }
         let prepare_result =
             Ctx::prepare_instance(&parent.owned_agent_id.agent_id, &instance, &mut store).await;
-        let decision = match prepare_result {
-            Ok(decision) => decision,
+        let prepared_instance = match prepare_result {
+            Ok(prepared_instance) => prepared_instance,
             Err(error) => {
                 drop(store);
                 return Err(
@@ -1243,7 +1243,7 @@ impl RunningWorker {
                     .map(|store| async_lock::Mutex::new(instance::PrimaryStore::new(store))),
             },
             reconstructing,
-            &decision,
+            &prepared_instance.retry_decision(),
         )
         .await
         {
@@ -1274,7 +1274,7 @@ impl RunningWorker {
                 .activate_resident_generation_handle(filesystem_generation.clone());
             filesystem_publication.commit(filesystem_generation);
         }
-        Ok((prepared, window, decision))
+        Ok((prepared, window, prepared_instance))
     }
 }
 

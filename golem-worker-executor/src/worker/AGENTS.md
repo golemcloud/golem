@@ -32,12 +32,19 @@ rewinding a cursor.
   within the invocation and tail-work time limits, and takes its fatal path. Tool children that already run, or need no admission,
   settle before the result is recorded, and their failure fails the invocation. The invocation's
   background work (spawned guest tasks, active store tasks, retained durable calls) drains after
-  the result until the agent is idle (D8), without the invocation or tail-work time limits; a
-  guest task that waits only on in-guest state does not hold it; capable tool children staged until
-  their parent ends are admitted at the end of the drain (`end_tool_parent`) and settle before
-  `AgentInvocationSettled`, the hint the end of the drain appends
-  (`invocation.rs::record_at_return_and_drain`). The next invocation starts only after
-  `Settled`. Which pending invocation starts is the admission policy's decision
+  the result until its own work ended (its export task group exited and none of its store tasks
+  is active) or the agent is idle (D8), without the invocation or tail-work time limits; a
+  guest task that waits only on in-guest state keeps the task group, so the invocation settles at
+  idle; agent-level work and work that resumes after its own invocation settled do not hold it;
+  capable tool children staged until their parent ends are admitted at the end of the drain
+  (`end_tool_parent`) and settle before `AgentInvocationSettled`, the hint the end of the drain
+  appends (`invocation.rs::InFlightInvocation`). On a serial agent the serial gate then runs the
+  Store until the agent is idle, live and in replay, and the next invocation starts only after
+  that. On an agent that is not serial, invocations overlap in a busy period
+  (`invocation_loop/busy_period.rs`, `run_busy_period`), live and in replay; on a durable agent,
+  replay hands the invocations still in flight at the replay tail over to the loop's first busy
+  period (`PreparedInstance::Ready`, `BusyInvocation::recovered`), which the loop drives before
+  it first enters idle. Which pending invocation starts is the admission policy's decision
   (`invocation_loop/admission.rs`: arrival order, the running bound, the serial gate, a
   manual update only while idle, and nothing while the constructor run has no result); do not
   pick pending work around it. A snapshot load runs while the instance is prepared, before the
@@ -60,8 +67,9 @@ rewinding a cursor.
   agent or the agent exited still returns the recorded success (a recorded failure keeps the
   refusal; a recovery failure is not a background failure). A retained
   resource can span invocations; its deferred destructor may wait passively across historical terminals and settlements, then repair
-  under its original Start when a later invocation drives the Store after replay becomes live.
-  That repair stays active until its terminal is recorded. Hint entries such as streaming-session
+  under its original Start once a later invocation runs after replay becomes live. The repair
+  stays its own invocation's work: it holds idle until its terminal is recorded, not the
+  settlement of the invocation that runs. Hint entries such as streaming-session
   completion can follow `Finished` without another invocation.
 - Reads that require the completion's fresh status must use the state actor's FIFO status read; it
   waits behind the queued fold. The separately persisted status cache remains asynchronous.

@@ -3,20 +3,22 @@
 //! Every committed `Start` gets its owner from one function of its recorded fields and of the
 //! owners of earlier entries ([`OwnerMap::record_owner`]):
 //!
-//! 1. its `driver`, the invocation whose settlement waits for the call, when it records one;
-//! 2. else the anchor of its invocation id, resolved through entity and custom `Start`s to an
-//!    invocation;
-//! 3. else its `parent_start_index` or `observational_owner`;
-//! 4. else [`InvocationOwner::AgentLevel`].
+//! 1. the anchor of its invocation id, resolved through entity and custom `Start`s to an
+//!    invocation, which may already have closed;
+//! 2. else its `parent_start_index` or `observational_owner`;
+//! 3. else [`InvocationOwner::AgentLevel`].
 //!
 //! A reference that does not resolve to an earlier committed entry is an [`Orphan`]: committing a
-//! `Start` whose owner is an orphan is a divergence, with or without a driver. A parent or
-//! observational owner that resolves to no owner counts as pruned only when it is a committed
-//! `Start` whose owner a close dropped; any other one is an orphan. A pruned reference gives way
-//! to a resolved invocation id, or, when the `Start` records no invocation id, to its driver. It
-//! belongs to a closed invocation, so every entity body on its chain ended, and a driven `Start`
-//! under it has no enclosing body. The map is resident state derived from the recorded prefix,
-//! rebuilt by every new cursor.
+//! `Start` whose owner is an orphan is a divergence. A parent or observational owner that resolves
+//! to no owner counts as pruned only when it is a committed `Start` whose owner a close dropped;
+//! any other one is an orphan. A pruned reference gives way to a resolved invocation id, or, when
+//! the `Start` records no invocation id, to agent-level work. It belongs to a closed invocation, so
+//! every entity body on its chain ended, and a `Start` under it has no enclosing body. The work of
+//! an invocation that closed counts as agent-level work for settlement: it holds idle, never the
+//! settlement of another invocation. A later close therefore keeps a retained `Start` of a closed
+//! invocation, and one that agent-level work recorded after the closing invocation started, for
+//! that work; the live end checks them. The map is resident state derived from the recorded
+//! prefix, rebuilt by every new cursor.
 //!
 //! A close drops the owners of its invocation's `Start`s except retained ones, and keeps no record
 //! of what it dropped: whether a reference that resolves to no owner is pruned is a question about
@@ -40,8 +42,8 @@ use super::cursor::{boundary_divergence, is_custom_invocation_start, is_entity_i
 pub(super) enum InvocationOwner {
     /// The invocation whose `AgentInvocationStarted` is at this index.
     Anchor(OplogIndex),
-    /// Root work that no invocation drives: recorded with no driver, invocation id, parent or
-    /// observational owner.
+    /// Root work of no invocation: recorded with no invocation id, parent or observational owner,
+    /// or under a pruned parent of an invocation that closed.
     AgentLevel,
 }
 
@@ -54,7 +56,7 @@ pub(super) struct RecordOwner {
 }
 
 impl RecordOwner {
-    const AGENT_LEVEL: Self = Self {
+    pub const AGENT_LEVEL: Self = Self {
         invocation: InvocationOwner::AgentLevel,
         body: None,
     };
@@ -191,7 +193,7 @@ pub(super) struct OwnerMap {
 impl OwnerMap {
     /// The owner of the `Start` `entry` at `index`, from its recorded fields and the owners of
     /// the entries committed before it. A parent or observational owner that resolves to no owner
-    /// gives way to a resolved invocation id, or with no invocation id to a valid driver, when it
+    /// gives way to a resolved invocation id, or with no invocation id to agent-level work, when it
     /// is `pruned`: a committed `Start` whose owner a close dropped. Any other one, such as a
     /// later entry, an entry in a deleted region or an earlier entry that is no `Start`, is an
     /// [`Orphan`].
@@ -202,7 +204,6 @@ impl OwnerMap {
         pruned: bool,
     ) -> Result<RecordOwner, Orphan> {
         let OplogEntry::Start {
-            driver,
             invocation_id,
             parent_start_index,
             observational_owner,
@@ -212,7 +213,7 @@ impl OwnerMap {
             return Err(Orphan(format!("the entry at {index} is not a Start")));
         };
         let reference = parent_start_index.or(*observational_owner);
-        let recorded = match invocation_id {
+        match invocation_id {
             Some(id) => match (self.resolve(index, id.anchor, true), reference) {
                 (Err(orphan), _) => Err(orphan),
                 (Ok(by_id), None) => Ok(by_id),
@@ -228,30 +229,12 @@ impl OwnerMap {
                 },
             },
             None => match reference {
-                Some(reference) => self.resolve(index, reference, false),
+                Some(reference) => match self.resolve(index, reference, false) {
+                    Err(_) if pruned => Ok(RecordOwner::AGENT_LEVEL),
+                    resolved => resolved,
+                },
                 None => Ok(RecordOwner::AGENT_LEVEL),
             },
-        };
-        match driver {
-            None => recorded,
-            Some(driver) if *driver < index && self.is_invocation(*driver) => {
-                // With no invocation id, a reference that resolves to no owner gives way to the
-                // driver when it is pruned. Its invocation closed, so every body on the
-                // reference's chain ended: no body encloses the Start.
-                let body = match recorded {
-                    Ok(recorded) => recorded.body,
-                    Err(_) if invocation_id.is_none() && pruned => None,
-                    Err(orphan) => return Err(orphan),
-                };
-                Ok(RecordOwner {
-                    invocation: InvocationOwner::Anchor(*driver),
-                    body,
-                })
-            }
-            Some(driver) => Err(Orphan(format!(
-                "the Start at {index} records the driver {driver}, which is no earlier committed \
-                 AgentInvocationStarted"
-            ))),
         }
     }
 
@@ -326,9 +309,8 @@ impl OwnerMap {
 
     /// The owner of the `Start` at `index`, without changing the map, where `pruned` tells
     /// whether its [`Self::unresolved_reference`] is a committed `Start`. Returns the divergence
-    /// of an [`Orphan`], of a `Start` recorded without a driver after its invocation closed, of a
-    /// root `Start` with no driver or invocation id recorded while an invocation is open, and of
-    /// a `Start` recorded after the recorded `Cancelled` of its enclosing entity body.
+    /// of an [`Orphan`], and of a `Start` recorded after the recorded `Cancelled` of its enclosing
+    /// entity body.
     pub(super) fn validate_start(
         &self,
         index: OplogIndex,
@@ -338,21 +320,6 @@ impl OwnerMap {
         let owner = self
             .record_owner(index, entry, pruned)
             .map_err(|Orphan(reason)| reason)?;
-        if self.has_open_invocation() && owner == RecordOwner::AGENT_LEVEL {
-            return Err(format!(
-                "the Start at {index} records no driver, invocation id, parent or observational \
-                 owner, but an invocation is open"
-            ));
-        }
-        if let InvocationOwner::Anchor(anchor) = owner.invocation
-            && matches!(entry, OplogEntry::Start { driver: None, .. })
-            && self.is_closed(anchor)
-        {
-            return Err(format!(
-                "the Start at {index} belongs to the invocation started at {anchor}, which closed \
-                 before it, and records no driver"
-            ));
-        }
         if let Some(body) = owner.body
             && self.is_cancelled_entity(body)
         {
@@ -474,11 +441,6 @@ impl OwnerMap {
         }
     }
 
-    /// Whether an invocation is open.
-    pub(super) fn has_open_invocation(&self) -> bool {
-        !self.open_invocations.is_empty()
-    }
-
     /// The open invocation `id`, with its anchor.
     pub(super) fn open_invocation(
         &self,
@@ -586,7 +548,9 @@ impl OwnerMap {
 /// What a close does with a retained `Start`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Class {
-    /// Another open invocation owns it: it stays retained for that owner.
+    /// Another invocation owns it, or agent-level work recorded it after the closing invocation
+    /// started: it stays retained for that work. Work of a closed invocation and agent-level work
+    /// hold only idle, so the live end checks them.
     Keep,
     /// The closing invocation owns it, and an entity body that can still consume it encloses it:
     /// the close waits for that body.
@@ -706,7 +670,7 @@ impl super::CursorState {
         for index in below {
             let class = match closing {
                 Some(closing) => {
-                    self.classify(reconstruction_claims, index, closing, Some(closing))
+                    self.classify(reconstruction_claims, index, closing, Some(closing), false)
                 }
                 None => Ok(Class::Own),
             };
@@ -725,9 +689,9 @@ impl super::CursorState {
     /// Classifies every retained `Start` for the live end of the invocation started at `ending`,
     /// whose primary guest tasks have exited, and returns the `Start`s nothing can claim anymore,
     /// and whether a `Start` that `ending` closes waits for a body. A `Start` of another open
-    /// invocation stays retained for it. A `Start` of an invocation that already closed, which its
-    /// close kept for a body that could still claim it, is classified against that invocation.
-    /// With no `ending` every retained `Start` is its own.
+    /// invocation stays retained for it. A `Start` of an invocation that already closed, which
+    /// its close or a later one kept, is classified against that invocation, and agent-level work
+    /// against `ending`. With no `ending` every retained `Start` is its own.
     pub fn classify_retained_at_live_end(
         &self,
         reconstruction_claims: &crate::durable_host::concurrent::ReconstructionClaimState,
@@ -745,7 +709,7 @@ impl super::CursorState {
                 Some(InvocationOwner::Anchor(owner)) if self.owners.is_closed(owner) => owner,
                 _ => ending,
             };
-            match self.classify(reconstruction_claims, index, closing, Some(ending)) {
+            match self.classify(reconstruction_claims, index, closing, Some(ending), true) {
                 Ok(Class::Own) => {
                     own.insert(index);
                 }
@@ -759,33 +723,22 @@ impl super::CursorState {
     }
 
     /// Classifies the retained `Start` at `index` for the close of the invocation started at
-    /// `closing`; `exited` is the invocation whose primary guest tasks have exited. An `Err` is
-    /// the divergence the `Start` is.
+    /// `closing`, or for the live end when `live_end`; `exited` is the invocation whose primary
+    /// guest tasks have exited. An `Err` is the divergence the `Start` is.
     fn classify(
         &self,
         reconstruction_claims: &crate::durable_host::concurrent::ReconstructionClaimState,
         index: OplogIndex,
         closing: OplogIndex,
         exited: Option<OplogIndex>,
+        live_end: bool,
     ) -> Result<Class, String> {
         let Some(owner) = self.owners.owner(index) else {
             return Err(format!("the Start at {index} has no recorded owner"));
         };
         match owner.invocation {
-            InvocationOwner::Anchor(other) if other != closing => {
-                if self.owners.is_open(other) {
-                    Ok(Class::Keep)
-                } else {
-                    Err(format!(
-                        "the Start at {index} belongs to the invocation started at {other}, which \
-                         closed without claiming it"
-                    ))
-                }
-            }
-            InvocationOwner::AgentLevel if index > closing => Err(format!(
-                "the Start at {index} records no invocation, but was recorded after the \
-                 invocation started at {closing}"
-            )),
+            InvocationOwner::Anchor(other) if other != closing => Ok(Class::Keep),
+            InvocationOwner::AgentLevel if index > closing && !live_end => Ok(Class::Keep),
             _ => {
                 let waits = owner
                     .body

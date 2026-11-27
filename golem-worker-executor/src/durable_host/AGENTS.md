@@ -256,23 +256,26 @@ while an invocation boundary (a terminal, an `AgentInvocationSettled` or another
 invocations is consumed in a later invocation, which cannot replay until this one settles. Cursor
 operations and waits for a marker in the current invocation remain active.
 A destructor whose terminal is missing can repair only after the natural replay-to-live transition,
-and only while an invocation that the recorded history has not closed drives the primary Store
-(`ReplayState::await_driving_invocation`); otherwise the next invocation drives that repair.
-The task becomes active before performing effects or appending a terminal, and settlement waits
-for it before settling that invocation: before `AgentInvocationSettled` for an invocation that
-records its result at the export's return, before `AgentInvocationFinished` for the others. Work
-that must survive a restart belongs in the oplog, not in a task.
-A resumed task counts on the invocation the loop runs when it resumes, not on its spawner, and so
-does work that starts on a tracker of an invocation that already settled. Work that starts or
-resumes after its invocation settled while the loop runs no invocation is agent-level work. An
-invocation settles on its own count and the agent-level count (`TailWorkTracker::counts`), never
-on the work of another open invocation; the serial loop drives the Store only inside an
-invocation, so agent-level work drains there. Every
-`Start` that code not attributed to the loop's invocation records (a resumed task of an earlier
-invocation, or agent-level work) carries `driver` = the `AgentInvocationStarted` of the loop's
-invocation (`PrivateDurableWorkerState::recording_driver`); the loop's own calls and snapshotting
-record none. Every replayed claim checks the recorded `driver` against the claiming call's; a
-mismatch is a `ReplayDivergence` whose mismatched field is `driver`.
+and only once the loop runs an invocation that the recorded history has not closed
+(`ReplayState::await_unclosed_invocation`).
+The task becomes active before performing effects or appending a terminal. A task keeps the
+attribution of the invocation that spawned it, also when it resumes in a later invocation, and
+counts on that invocation while it is open; work that starts or resumes after its invocation
+settled is agent-level work (`TailWorkTracker::counts`). An invocation whose result was recorded
+at the export's return settles at its own end, when its export task group exited and its own
+work is settled, or when the agent is idle; agent-level work and the work of other invocations
+never hold its `AgentInvocationSettled`. They hold only idle: on a serial agent the serial gate
+runs the Store until the agent is idle after `AgentInvocationSettled` and before the next
+`AgentInvocationStarted`, live and in replay, so every entry they record lies before the next
+start and replays there. On an agent that is not serial there is no serial gate: replay runs the
+busy period's event loop, which runs such work where its entries lie, and reads the next
+`AgentInvocationStarted` only when it is at the cursor's head
+(`ReplayState::wait_for_agent_invocation_started_at_head`, which consumes nothing but hints that
+no work owns). Agent-level work reads the agent-level entry, never the entry of the invocation
+the loop focuses (`Invocations::key`). Host work that the event loop polls outside any task,
+such as the consumption observer of a native stream read, still runs as the invocation the loop
+runs (`run_event_loop_until`). The settled path settles that work before `AgentInvocationFinished`.
+Work that must survive a restart belongs in the oplog, not in a task.
 
 ## Invocation anchors and the authority cut-off
 
@@ -282,7 +285,8 @@ invocation's replay anchor opens at its `AgentInvocationStarted`, replay consume
 the return, and the anchor closes at its `AgentInvocationSettled` or at the replay tail, where
 the Store settles it live. The invocation's `Start`/`End` entries may follow its terminal, so
 abandoned-`Start` checks and the closed-anchor rule run when the anchor closes, never at the
-terminal.
+terminal. The walk to the recorded `AgentInvocationSettled` runs inside the Store's event loop
+(`SettlementWalk`), so other work of the agent whose entries lie before it keeps running.
 
 The return also ends the invocation's lent authority. The export call's return signal marks the
 invocation's `ExportReturned` inside `task.return`, and the Store's `CallingHost` hook applies the

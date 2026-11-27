@@ -67,6 +67,9 @@ struct RuntimeActivity {
     activity: ActivityId,
     kind: RuntimeActivityKind,
     root: bool,
+    /// A host transfer started inside [`RuntimeStore::relays`]: it moves a value between ends
+    /// that the guest owns, so only a guest action lets it progress.
+    relay: bool,
 }
 
 #[derive(Default)]
@@ -85,12 +88,12 @@ struct DriverState {
     root_outside_waits: usize,
     /// The waker of a run whose last poll blocked while work outside this Store's runtime was
     /// open and the run waits for that work to end: a run with deadlock detection with only
-    /// its root open, or a run whose root waits in [`RuntimeStore::idle`] and that did not find
-    /// the owner idle. The end of that work wakes it, so that the run checks again.
+    /// its root open, or a run whose root waits in [`RuntimeStore::idle_or`] and that did not
+    /// end the wait. The end of that work wakes it, so that the run checks again.
     outside_recheck: Option<std::task::Waker>,
-    /// The `blocked_seq` of the last blocked poll of the run that found the owner idle
-    /// ([`RuntimeStore::idle`]).
-    idle_seq: Option<u64>,
+    /// The `blocked_seq` of the last blocked poll of the run that ended the wait of the root in
+    /// [`RuntimeStore::idle_or`]: it found the owner idle, or the root's own work ended.
+    reached_seq: Option<u64>,
 }
 
 #[derive(Default)]
@@ -98,6 +101,8 @@ struct StoreState {
     driver: DriverState,
     activities: HashMap<RuntimeActivityId, RuntimeActivity>,
     delegated: HashSet<ActivityId>,
+    /// The open [`Relays`] scopes of the Store.
+    relaying: usize,
 }
 
 #[derive(Default)]
@@ -133,8 +138,8 @@ impl OwnerSuspension {
                 .all(|activity| match activity.kind {
                     RuntimeActivityKind::Root => true,
                     RuntimeActivityKind::Background => !activity.root,
+                    RuntimeActivityKind::Transfer => activity.relay,
                     RuntimeActivityKind::Import
-                    | RuntimeActivityKind::Transfer
                     | RuntimeActivityKind::StoreRetainingFiber
                     | RuntimeActivityKind::GuestCall
                     | RuntimeActivityKind::WorkerFunction => false,
@@ -926,10 +931,24 @@ pub(crate) struct RuntimeStore {
     guest_imports: Arc<GuestImportNumbering>,
     attribution: InvocationAttribution,
     guest_blocked: tokio::sync::Notify,
-    /// The `quiet` check of the root that waits in [`Self::idle`].
-    idle_waiter: Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
-    /// Notified at a blocked poll that finds the owner idle.
+    /// What the root that waits in [`Self::idle_or`] waits for.
+    idle_waiter: Mutex<Option<Arc<IdleWait>>>,
+    /// Notified at a blocked poll that ends the wait of [`Self::idle_or`].
     idle_reached: tokio::sync::Notify,
+}
+
+/// The wait of a root in [`RuntimeStore::idle_or`]: the owner is idle and `quiet` holds, or
+/// `ended` holds.
+struct IdleWait {
+    quiet: Box<dyn Fn() -> bool + Send + Sync>,
+    ended: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
+/// What a blocked poll found for the root that waits in [`RuntimeStore::idle_or`].
+#[derive(Clone, Copy)]
+struct IdleCheck {
+    quiet: bool,
+    ended: bool,
 }
 
 impl RuntimeStore {
@@ -985,13 +1004,26 @@ impl RuntimeStore {
     /// owner be idle, so a run whose root waits here must not use deadlock detection, which
     /// would take the idle owner for a deadlock.
     pub async fn idle(&self, quiet: impl Fn() -> bool + Send + Sync + 'static) {
+        self.idle_or(quiet, || false).await
+    }
+
+    /// Completes as [`Self::idle`] does, or at the first blocked poll that finds `ended` true,
+    /// whether the owner is idle or not. The run checks `ended` at every blocked poll too.
+    pub async fn idle_or(
+        &self,
+        quiet: impl Fn() -> bool + Send + Sync + 'static,
+        ended: impl Fn() -> bool + Send + Sync + 'static,
+    ) {
         struct Waiting<'a>(&'a RuntimeStore);
         impl Drop for Waiting<'_> {
             fn drop(&mut self) {
                 *self.0.idle_waiter.lock().unwrap() = None;
             }
         }
-        *self.idle_waiter.lock().unwrap() = Some(Arc::new(quiet));
+        *self.idle_waiter.lock().unwrap() = Some(Arc::new(IdleWait {
+            quiet: Box::new(quiet),
+            ended: Box::new(ended),
+        }));
         let _waiting = Waiting(self);
         loop {
             let notified = self.idle_reached.notified();
@@ -1000,7 +1032,7 @@ impl RuntimeStore {
             {
                 let state = self.owner.state.lock().unwrap();
                 let driver = &state.stores[&self.store_id].driver;
-                if driver.idle_seq == Some(driver.blocked_seq) {
+                if driver.reached_seq == Some(driver.blocked_seq) {
                     return;
                 }
             }
@@ -1235,6 +1267,32 @@ impl RuntimeStore {
         }
     }
 
+    /// Marks every host transfer that this Store starts until the scope drops as a relay: a pipe
+    /// between ends that the guest owns, such as the transmission result of an HTTP body that a
+    /// guest-owned request or response holds. Only a guest action lets a relay progress, so it
+    /// does not keep the owner busy ([`Self::idle`], D8). Open the scope only around a host call
+    /// whose transfers do no I/O of their own; work they wait on that does I/O keeps the owner
+    /// busy through its own activity.
+    pub fn relays(self: &Arc<Self>) -> Relays {
+        self.update_store(|store| store.relaying += 1);
+        Relays {
+            store: self.clone(),
+        }
+    }
+
+    fn update_store(&self, update: impl FnOnce(&mut StoreState)) {
+        if let Some(store) = self
+            .owner
+            .state
+            .lock()
+            .unwrap()
+            .stores
+            .get_mut(&self.store_id)
+        {
+            update(store);
+        }
+    }
+
     /// Marks that the root of this Store's run waits for work outside the Store's runtime, such
     /// as a spawned cursor operation or an oplog read, until the mark drops.
     pub(crate) fn root_waits_outside(self: &Arc<Self>) -> RootOutsideWait {
@@ -1293,7 +1351,7 @@ impl RuntimeStore {
             .stores
             .get_mut(&self.store_id)
         {
-            store.driver.idle_seq = None;
+            store.driver.reached_seq = None;
         }
         let mut future = std::pin::pin!(future);
         let driver = std::pin::pin!(std::future::poll_fn(|cx| {
@@ -1316,10 +1374,13 @@ impl RuntimeStore {
                     OwnerSuspension::invalidate(&mut state);
                 }
                 let result = future.as_mut().poll(cx);
-                // Checked outside the owner state lock: `quiet` may take locks of its own.
+                // Checked outside the owner state lock: `quiet` and `ended` may take locks of
+                // their own.
                 let waiter = self.idle_waiter.lock().unwrap().clone();
-                let waits_for_idle = waiter.is_some();
-                let quiet = waiter.is_some_and(|quiet| quiet());
+                let check = waiter.map(|wait| IdleCheck {
+                    quiet: (wait.quiet)(),
+                    ended: (wait.ended)(),
+                });
                 let mut blocked = false;
                 let mut deadlocked = false;
                 let mut reached_idle = false;
@@ -1342,18 +1403,19 @@ impl RuntimeStore {
                                 && store.delegated.is_empty();
                         }
                     }
-                    if blocked {
-                        let idle = quiet && OwnerSuspension::is_idle(&state, self.store_id);
+                    if blocked && let Some(check) = check {
+                        let reached = check.ended
+                            || (check.quiet && OwnerSuspension::is_idle(&state, self.store_id));
                         if let Some(store) = state.stores.get_mut(&self.store_id) {
-                            store.driver.idle_seq = idle.then_some(store.driver.blocked_seq);
+                            store.driver.reached_seq = reached.then_some(store.driver.blocked_seq);
                             // The end of an outside wait, of an external activity, or of work in
                             // another Store does not poll this run, so it wakes the run to check
                             // for idle again.
-                            if waits_for_idle && !idle {
+                            if !reached {
                                 store.driver.outside_recheck = Some(cx.waker().clone());
                             }
                         }
-                        reached_idle = idle;
+                        reached_idle = reached;
                     }
                     deadlocked = deadlocked
                         && state.external_activities.is_empty()
@@ -1452,6 +1514,17 @@ impl RootOutsideWait {
 impl Drop for RootOutsideWait {
     fn drop(&mut self) {
         self.store.update_root_outside_waits(|waits| waits - 1);
+    }
+}
+
+/// See [`RuntimeStore::relays`].
+pub struct Relays {
+    store: Arc<RuntimeStore>,
+}
+
+impl Drop for Relays {
+    fn drop(&mut self) {
+        self.store.update_store(|store| store.relaying -= 1);
     }
 }
 
@@ -1616,6 +1689,7 @@ impl RuntimeObserver for RuntimeStore {
                         activity: id,
                         kind,
                         root: false,
+                        relay: kind == RuntimeActivityKind::Transfer && store.relaying > 0,
                     },
                 ) {
                     state.activities.remove(&old.activity);

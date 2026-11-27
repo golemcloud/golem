@@ -414,6 +414,7 @@ fn filesystem_turns_allow_pending_invocations_and_updates_to_progress() {
                 &mut turn_used,
                 &serial_policy(),
                 Occupancy::Idle,
+                false,
                 Timestamp::now_utc(),
             );
             if turn % 2 == 0 {
@@ -464,6 +465,7 @@ fn filesystem_turns_preserve_initialization_and_control_priority() {
             &mut turn_used,
             &serial_policy(),
             Occupancy::Idle,
+            false,
             Timestamp::now_utc()
         ),
         SelectedWork::Durable(_)
@@ -478,6 +480,7 @@ fn filesystem_turns_preserve_initialization_and_control_priority() {
             &mut turn_used,
             &serial_policy(),
             Occupancy::Idle,
+            false,
             Timestamp::now_utc()
         ),
         SelectedWork::Resident(_)
@@ -492,6 +495,7 @@ fn filesystem_turns_preserve_initialization_and_control_priority() {
             &mut turn_used,
             &serial_policy(),
             Occupancy::Idle,
+            false,
             Timestamp::now_utc()
         ),
         SelectedWork::Resident(QueuedWorkerInvocation::SaveSnapshot)
@@ -505,6 +509,7 @@ fn filesystem_turns_preserve_initialization_and_control_priority() {
             &mut turn_used,
             &serial_policy(),
             Occupancy::Idle,
+            false,
             Timestamp::now_utc()
         ),
         SelectedWork::Idle(_)
@@ -537,7 +542,7 @@ fn future_invocations_do_not_block_ready_work_or_idle() {
         ..Default::default()
     });
     assert!(matches!(
-        SelectedWork::next(&mut queue, status, None, &mut turn_used, &serial_policy(), Occupancy::Idle, Timestamp::from(1999)),
+        SelectedWork::next(&mut queue, status, None, &mut turn_used, &serial_policy(), Occupancy::Idle, false, Timestamp::from(1999)),
         SelectedWork::Durable(pending) if pending == ready
     ));
     let status = Arc::new(AgentStatusRecord {
@@ -552,12 +557,13 @@ fn future_invocations_do_not_block_ready_work_or_idle() {
             &mut turn_used,
             &serial_policy(),
             Occupancy::Idle,
+            false,
             Timestamp::from(1999)
         ),
         SelectedWork::Idle(_)
     ));
     assert!(matches!(
-        SelectedWork::next(&mut queue, status, None, &mut turn_used, &serial_policy(), Occupancy::Idle, deadline),
+        SelectedWork::next(&mut queue, status, None, &mut turn_used, &serial_policy(), Occupancy::Idle, false, deadline),
         SelectedWork::Durable(pending) if pending == future
     ));
 }

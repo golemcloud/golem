@@ -186,11 +186,6 @@ declare module 'golem:api/oplog@1.5.0' {
    * variants for the payload shapes.
    * `denial` is the reason the host denied the call before it ran. A denied
    * call never runs its operation, and its `end` holds the denied response.
-   * `driver` is the oplog index of the agent invocation whose settlement waits
-   * for this call. It is present in two cases: a store task that records after
-   * its spawning invocation closed records the invocation that resumed it, and
-   * agent-level work recorded while an invocation runs records that invocation,
-   * even when the call's invocation id is anchored at the same invocation.
    */
   export type StartParameters = {
     timestamp: Datetime;
@@ -198,7 +193,6 @@ declare module 'golem:api/oplog@1.5.0' {
     functionName: string;
     invocationId?: DurableInvocationId;
     observationalOwner?: OplogIndex;
-    driver?: OplogIndex;
     request?: TypedSchemaValue;
     durableFunctionType: WrappedFunctionType;
     spanStarted?: SpanStarted;
@@ -716,8 +710,6 @@ declare module 'golem:api/oplog@1.5.0' {
     parentStartIndex?: OplogIndex;
     invocationId?: DurableInvocationId;
     observationalOwner?: OplogIndex;
-    /** The invocation that drives the call when it is not the invocation the call belongs to */
-    driver?: OplogIndex;
     /** Whether the call carries a request: true for a durable call, false for a durable scope */
     carriesRequest: boolean;
     /** The request of the call, when it is known */
@@ -748,7 +740,7 @@ declare module 'golem:api/oplog@1.5.0' {
   /**
    * An identity field of a recorded `Start`, which a replayed host call must match
    */
-  export type StartIdentityField = "function-name" | "function-type" | "invocation-id" | "observational-owner" | "request-presence" | "parent" | "driver";
+  export type StartIdentityField = "function-name" | "function-type" | "invocation-id" | "observational-owner" | "request-presence" | "parent";
   /**
    * The first entry at which a replay did not reproduce the recorded execution
    */
@@ -1099,7 +1091,6 @@ declare module 'golem:api/oplog@1.5.0' {
     functionName: string;
     invocationId?: DurableInvocationId;
     observationalOwner?: OplogIndex;
-    driver?: OplogIndex;
     request?: OplogPayload;
     durableFunctionType: WrappedFunctionType;
     spanStarted?: SpanStarted;

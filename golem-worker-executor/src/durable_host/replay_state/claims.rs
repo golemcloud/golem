@@ -78,11 +78,6 @@ pub(crate) struct StartClaim {
     /// guest call at return, so its host-internal records need no reconstruction.
     #[transient(false)]
     abandon_incomplete_host_internal_calls: bool,
-    /// The `driver` the claimed `Start` must record: the invocation that drives the claiming call
-    /// when it is not the invocation the call belongs to, else `None`. Every claim checks it. The
-    /// driver is not part of the identity: a claimed `Start` with another driver is a divergence,
-    /// not a reason to look for another `Start`.
-    driver: Option<OplogIndex>,
 }
 
 impl StartClaim {
@@ -102,7 +97,6 @@ impl StartClaim {
             custom_invocation: false,
             host_internal_calls: false,
             abandon_incomplete_host_internal_calls: false,
-            driver: None,
         }
     }
 
@@ -177,36 +171,6 @@ impl StartClaim {
         self
     }
 
-    /// Requires the claimed `Start` to record `driver`, the invocation that drives the claiming
-    /// call when it is not the invocation the call is numbered under.
-    pub(crate) fn with_driver(mut self, driver: Option<OplogIndex>) -> Self {
-        self.driver = driver;
-        self
-    }
-
-    /// Checks the `driver` of the claimed `Start` at `start_index` against the driver of the
-    /// claiming call. A claimed `Start` driven by another invocation is a divergence.
-    pub(super) fn validate_driver(
-        &self,
-        start_index: OplogIndex,
-        entry: &OplogEntry,
-    ) -> Result<(), WorkerExecutorError> {
-        let Some(recorded) = RecordedStart::of(entry) else {
-            return Ok(());
-        };
-        if recorded.driver == self.driver {
-            Ok(())
-        } else {
-            Err(WorkerExecutorError::replay_divergence(ReplayDivergence {
-                oplog_index: start_index,
-                expected: ReplayStep::HostCall(recorded.replay_host_call()),
-                actual: ReplayStep::HostCall(self.replay_host_call()),
-                mismatched: vec![StartIdentityField::Driver],
-                replay_start: None,
-            }))
-        }
-    }
-
     /// Marks the call as one that makes host-internal calls under its own `Start`.
     pub(crate) fn with_host_internal_calls(mut self, host_internal_calls: bool) -> Self {
         self.host_internal_calls = host_internal_calls;
@@ -276,7 +240,6 @@ impl StartClaim {
             parent_start_index: self.parent_start_index,
             invocation_id: self.invocation_id,
             observational_owner: self.observational_owner,
-            driver: self.driver,
             carries_request: self.carries_request(),
             request: None,
         }
@@ -365,7 +328,6 @@ pub(super) struct RecordedStart {
     parent_start_index: Option<OplogIndex>,
     observational_owner: Option<OplogIndex>,
     invocation_id: Option<DurableInvocationId>,
-    driver: Option<OplogIndex>,
     carries_request: bool,
 }
 
@@ -377,7 +339,6 @@ impl RecordedStart {
             parent_start_index: self.parent_start_index,
             invocation_id: self.invocation_id,
             observational_owner: self.observational_owner,
-            driver: self.driver,
             carries_request: self.carries_request,
             request: None,
         }
@@ -392,7 +353,6 @@ impl RecordedStart {
                 request,
                 durable_function_type,
                 parent_start_index,
-                driver,
                 ..
             } => Some(Self {
                 function_name: function_name.clone(),
@@ -400,7 +360,6 @@ impl RecordedStart {
                 parent_start_index: *parent_start_index,
                 observational_owner: *observational_owner,
                 invocation_id: *invocation_id,
-                driver: *driver,
                 carries_request: request.is_some(),
             }),
             _ => None,
@@ -680,7 +639,6 @@ impl ReplayState {
                 })
                 .await?;
             if let Some(claimed) = claimed {
-                claim.validate_driver(claimed.0.start_idx(), &claimed.1)?;
                 return Ok(ReplayStartClaimOutcome::Claimed {
                     handle: claimed.0,
                     entry: claimed.1,

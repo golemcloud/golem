@@ -22170,10 +22170,6 @@ components:
         observationalOwner:
           type: integer
           format: uint64
-        driver:
-          description: The invocation that drives the call when it is not the invocation the call belongs to.
-          type: integer
-          format: uint64
         carriesRequest:
           description: |-
             Whether the call carries a request: `true` for a durable call, `false` for a durable
@@ -23921,7 +23917,6 @@ components:
       - observational-owner
       - request-presence
       - parent
-      - driver
     StoredCard:
       discriminator:
         propertyName: type
@@ -25356,9 +25351,6 @@ components:
         invocationId:
           $ref: '#/components/schemas/DurableInvocationId'
         observationalOwner:
-          type: integer
-          format: uint64
-        driver:
           type: integer
           format: uint64
         request:

@@ -54,7 +54,9 @@ use crate::worker::{
     StartupFailure, UnloadReason, UnloadRequest, Worker, WorkerCommand, WorkerDeletionHook,
     WorkerTrace,
 };
-use crate::workerctx::{PublicWorkerIo, ResultRecordedAt, UpdateManagement, WorkerCtx};
+use crate::workerctx::{
+    PreparedInstance, PublicWorkerIo, ResultRecordedAt, UpdateManagement, WorkerCtx,
+};
 use async_lock::Mutex;
 use futures::FutureExt;
 use futures::channel::oneshot::{self, Sender};
@@ -118,16 +120,20 @@ macro_rules! agent_phase_span {
 }
 
 mod admission;
+mod busy_period;
 mod commands;
 mod inner;
 mod invocation;
 mod permits;
 mod snapshots;
 mod startup;
+use invocation::BusyInvocation;
+pub use invocation::RecoveredInvocation;
 pub use startup::{EphemeralStart, ephemeral_inspection_may_start, ephemeral_start_decision};
 mod unload;
 
 use admission::{Admission, AdmissionPolicy, Occupancy};
+use busy_period::BusyPeriod;
 use commands::apply_delayed_retry_commands_after_unload;
 use commands::coalesce_delayed_retry_prefix;
 use commands::coalesce_filesystem_limit_update;
@@ -210,7 +216,7 @@ enum CreateInstanceResult<Ctx: WorkerCtx> {
     Created {
         agent: Box<PreparedAgent<RunningAgentRuntime<Ctx>>>,
         window: ExecutionWindow,
-        recovery_decision: Option<RetryDecision>,
+        prepared_instance: PreparedInstance,
     },
     /// Instance creation was interrupted by a recoverable condition, such as fuel or filesystem
     /// quota exhaustion. The worker metadata remains valid and queued work must be preserved.
@@ -506,13 +512,13 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                 .permit_state
                 .take_permit()
                 .expect("startup must hold a concurrent-agent permit");
-            let (mut prepared, window, recovery_decision) = match self.create_instance(permit).await
+            let (mut prepared, window, prepared_instance) = match self.create_instance(permit).await
             {
                 CreateInstanceResult::Created {
                     agent,
                     window,
-                    recovery_decision,
-                } => (*agent, window, recovery_decision),
+                    prepared_instance,
+                } => (*agent, window, prepared_instance),
                 CreateInstanceResult::ReacquireMemory => {
                     if let Some(interrupt) = self.pending_interrupt().await {
                         match self
@@ -624,7 +630,10 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                 *self.filesystem_activity.lock().unwrap() =
                     Some(filesystem_activity(&agent.filesystem));
             }
-            let mut final_decision = recovery_decision;
+            let (mut recovered, mut final_decision) = match prepared_instance {
+                PreparedInstance::Ready(recovered) => (recovered, None),
+                PreparedInstance::Retry(decision) => (Vec::new(), Some(decision)),
+            };
             let mut recovery_failure = None;
             let mut cleanup_failure = None;
             let mut final_interrupt = None;
@@ -716,6 +725,14 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                         idle_snapshot_task: None,
                         filesystem_turn_used: false,
                         admission_policy,
+                        busy: BusyPeriod::recovered(
+                            recovered
+                                .drain(..)
+                                .map(|recovered| {
+                                    BusyInvocation::recovered(self.parent.clone(), recovered)
+                                })
+                                .collect(),
+                        ),
                         permit_state: &mut self.permit_state,
                         idle_since_millis: self.idle_since_millis.clone(),
                         worker_trace: self.worker_trace.clone(),
@@ -1307,6 +1324,8 @@ struct InnerInvocationLoop<'a, Ctx: WorkerCtx> {
     /// Which pending invocation starts next, from the running bound and the agent type's
     /// `serial` flag in the running component revision.
     admission_policy: AdmissionPolicy,
+    /// The invocations in flight in the busy period of an agent that is not serial.
+    busy: BusyPeriod<Ctx>,
     /// Mutable reference to the concurrent-agent permit held by the outer
     /// `InvocationLoop`. Set to `None` when entering idle (releasing the
     /// permit back to the semaphore pool) and re-acquired on wake.

@@ -106,6 +106,19 @@ struct LaneInvocation {
     grant: Option<oneshot::Sender<OwnerInvocationPermit>>,
 }
 
+/// How a primary invocation uses the lane.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PrimaryLaneUse {
+    /// The invocation is filesystem-capable and holds the lane through its body, so no other
+    /// filesystem-capable body of the owner runs meanwhile: every invocation of a serial agent.
+    Exclusive,
+    /// The invocation runs off the lane, so it overlaps the other invocations of the agent and
+    /// the filesystem-capable bodies of its owner: an invocation of an agent that is not serial.
+    /// The order of their file accesses is not recorded yet, so overlapping invocations must
+    /// not share files.
+    Overlapping,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OwnerLaneMetadata {
     pub holder: Option<OwnerInvocationId>,
@@ -131,19 +144,32 @@ impl OwnerLane {
         &self.inner.owner_id
     }
 
-    /// Enters a primary invocation, which is always filesystem-capable.
+    /// Enters a primary invocation that holds the lane ([`PrimaryLaneUse::Exclusive`]).
     pub fn enter_primary(
         &self,
         start_index: OplogIndex,
     ) -> Result<OwnerInvocationTicket, OwnerLaneError> {
+        self.enter_primary_as(start_index, PrimaryLaneUse::Exclusive)
+    }
+
+    /// Enters a primary invocation, which uses the lane as `lane` says.
+    pub fn enter_primary_as(
+        &self,
+        start_index: OplogIndex,
+        lane: PrimaryLaneUse,
+    ) -> Result<OwnerInvocationTicket, OwnerLaneError> {
         if start_index == OplogIndex::NONE {
             return Err(OwnerLaneError::InvalidStartIndex);
         }
+        let filesystem = match lane {
+            PrimaryLaneUse::Exclusive => FilesystemCapability::Capable,
+            PrimaryLaneUse::Overlapping => FilesystemCapability::Incapable,
+        };
         self.register(
             OwnerInvocationId::Agent(start_index),
             None,
             EntityCallMode::Synchronous,
-            FilesystemCapability::Capable,
+            filesystem,
             true,
         )
     }

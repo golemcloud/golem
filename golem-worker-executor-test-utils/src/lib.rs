@@ -181,8 +181,8 @@ pub use golem_worker_executor::workerctx::ReplayAdmissionStage;
 use golem_worker_executor::workerctx::{
     CallCountManagement, EntityInvocationBodyHook, EntityInvocationManagement, ExternalOperations,
     FileSystemReading, FuelManagement, InvocationContextManagement, InvocationHooks,
-    InvocationManagement, LogEventEmitBehaviour, P3HttpBodyProducerHook, ResultRecordedAt,
-    StatusManagement, UpdateManagement, WorkerCtx, WorkerFilesystemContext,
+    InvocationManagement, LogEventEmitBehaviour, P3HttpBodyProducerHook, PreparedInstance,
+    ResultRecordedAt, StatusManagement, UpdateManagement, WorkerCtx, WorkerFilesystemContext,
 };
 use golem_worker_executor::{
     Bootstrap, RunDetails, bootstrap_and_run_worker_executor, derive_disjoint_sqlite_config,
@@ -4049,7 +4049,7 @@ impl ExternalOperations<TestWorkerCtx> for TestWorkerCtx {
         agent_id: &AgentId,
         instance: &Instance,
         store: &mut Store<TestWorkerCtx>,
-    ) -> Result<Option<RetryDecision>, WorkerExecutorError> {
+    ) -> Result<PreparedInstance, WorkerExecutorError> {
         let probes = store
             .data()
             .additional_test_deps
@@ -4065,7 +4065,7 @@ impl ExternalOperations<TestWorkerCtx> for TestWorkerCtx {
         };
         let result =
             DurableWorkerCtx::<TestWorkerCtx>::prepare_instance(agent_id, instance, store).await;
-        if matches!(result, Ok(None))
+        if matches!(result, Ok(PreparedInstance::Ready(_)))
             && let Some(after) = after
         {
             after(store).await?;

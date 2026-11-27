@@ -422,7 +422,7 @@ enum BoundaryKind {
 /// Where [`ReplayState::close_invocation_anchor`] found the end of an invocation's background
 /// work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SettledAt {
+pub enum SettledAt {
     /// The `AgentInvocationSettled` of the invocation is at this index.
     Recorded(OplogIndex),
     /// The replay range ends before the invocation's `AgentInvocationSettled`. The live run

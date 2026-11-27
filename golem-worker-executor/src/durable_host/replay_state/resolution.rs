@@ -329,14 +329,14 @@ impl ReplayState {
         self.await_natural_tail_exhaustion(activity).await
     }
 
-    /// Parks `activity`, a task of the primary Store, until an invocation drives its live work:
-    /// the invocation the loop runs, unless the recorded history already closed it. A task that
-    /// its invocation left parked at that invocation's recorded close resumes only in a later
-    /// invocation, so its live work follows that invocation's `AgentInvocationStarted` and
-    /// precedes its settlement.
-    pub(in crate::durable_host) async fn await_driving_invocation(&self, activity: &TailActivity) {
+    /// Parks `activity`, a task of the primary Store, until the loop runs an invocation that the
+    /// recorded history did not close. A task that its invocation left parked at that
+    /// invocation's recorded close performs its live work only in a later invocation, so the
+    /// work follows that invocation's `AgentInvocationStarted`. The work stays its own
+    /// invocation's, so it holds only idle, never that later invocation's settlement.
+    pub(in crate::durable_host) async fn await_unclosed_invocation(&self, activity: &TailActivity) {
         activity
-            .park_until_driven(|started| !self.invocation_closed_in_history(started))
+            .park_until_invocation(|started| !self.invocation_closed_in_history(started))
             .await;
     }
 

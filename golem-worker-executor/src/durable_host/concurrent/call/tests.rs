@@ -624,7 +624,6 @@ async fn direct_claim_with_a_wrong_invocation_id_does_not_consume_the_start() {
                         function_name: HostFunctionName::MonotonicClockNow,
                         invocation_id: Some(parent_invocation_id),
                         observational_owner: None,
-                        driver: None,
                         request: Some(OplogPayload::Inline(Box::new(
                             golem_common::model::oplog::HostRequestNoInput {}.into(),
                         ))),
@@ -645,7 +644,6 @@ async fn direct_claim_with_a_wrong_invocation_id_does_not_consume_the_start() {
                 function_name: GolemContextSpanFinish::HOST_FUNCTION_NAME,
                 invocation_id: Some(recorded_invocation_id),
                 observational_owner: None,
-                driver: None,
                 request: Some(OplogPayload::Inline(Box::new(request.clone().into()))),
                 durable_function_type: DurableFunctionType::ReadLocal,
                 span_started: None,
@@ -709,7 +707,6 @@ async fn direct_claim_with_a_wrong_invocation_id_does_not_consume_the_start() {
                     entity_parent_start_index: parent_start_index,
                     parent_start_index,
                     observational_owner: None,
-                    driver: None,
                     invocation_id: Some(invocation_id),
                     logical_key_position: None,
                     agent_invocation: None,
@@ -830,7 +827,6 @@ fn clock_start(
         function_name,
         invocation_id: None,
         observational_owner: None,
-        driver: None,
         request: Some(OplogPayload::Inline(Box::new(HostRequest::NoInput(
             golem_common::model::oplog::HostRequestNoInput {},
         )))),

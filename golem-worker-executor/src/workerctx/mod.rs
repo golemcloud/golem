@@ -622,21 +622,50 @@ pub trait ExternalOperations<Ctx: WorkerCtx> {
     ///
     /// If the result is:
     /// - Err() - a fatal error happened during preparation that cannot be retried
-    /// - Ok(None) - the preparation succeeded and the instance is ready to be used
-    /// - Ok(Some(RetryDecision::Immediate)) - the preparation has been interrupted by an error but should be retried immediately
-    /// - Ok(Some(RetryDecision::Delayed())) - the preparation has been interrupted by an error and should be retried after a delay
-    /// - Ok(Some(RetryDecision::ReacquirePermits)) - the preparation has been interrupted by an error, but should be retried immediately after dropping and reacquiring te permits
-    /// - Ok(Some(RetryDecision::None)) - the preparation has been interrupted and should not be retried, but it is not an error (example: suspend after resuming a previously interrupted invocation)
+    /// - Ok(PreparedInstance::Ready(..)) - the preparation succeeded and the instance is ready to be used
+    /// - Ok(PreparedInstance::Retry(RetryDecision::Immediate)) - the preparation has been interrupted by an error but should be retried immediately
+    /// - Ok(PreparedInstance::Retry(RetryDecision::Delayed())) - the preparation has been interrupted by an error and should be retried after a delay
+    /// - Ok(PreparedInstance::Retry(RetryDecision::ReacquirePermits)) - the preparation has been interrupted by an error, but should be retried immediately after dropping and reacquiring te permits
+    /// - Ok(PreparedInstance::Retry(RetryDecision::None)) - the preparation has been interrupted and should not be retried, but it is not an error (example: suspend after resuming a previously interrupted invocation)
     fn prepare_instance(
         agent_id: &AgentId,
         instance: &Instance,
         store: &mut Store<Ctx>,
-    ) -> impl Future<Output = Result<Option<RetryDecision>, WorkerExecutorError>> + Send;
+    ) -> impl Future<Output = Result<PreparedInstance, WorkerExecutorError>> + Send;
 
     /// Callback called when the executor's shard assignment has been changed
     fn on_shard_assignment_changed<T: HasAll<Ctx> + Send + Sync + 'static>(
         this: &T,
     ) -> impl Future<Output = Result<(), anyhow::Error>> + Send;
+}
+
+/// How the preparation of an instance ended ([`ExternalOperations::prepare_instance`]).
+pub enum PreparedInstance {
+    /// The instance is ready for the invocation loop. On a durable agent that is not serial,
+    /// the invocations that replay left in flight continue in the loop's busy period; the
+    /// Store keeps running them meanwhile.
+    Ready(Vec<crate::worker::RecoveredInvocation>),
+    /// The preparation stopped, and the start goes on as the decision says.
+    Retry(RetryDecision),
+}
+
+impl PreparedInstance {
+    /// The preparation that ended with `decision`, which is `None` when the instance is ready
+    /// with no invocation in flight.
+    pub fn from_decision(decision: Option<RetryDecision>) -> Self {
+        match decision {
+            None => Self::Ready(Vec::new()),
+            Some(decision) => Self::Retry(decision),
+        }
+    }
+
+    /// The retry decision of a preparation that stopped.
+    pub fn retry_decision(&self) -> Option<RetryDecision> {
+        match self {
+            Self::Ready(_) => None,
+            Self::Retry(decision) => Some(decision.clone()),
+        }
+    }
 }
 
 /// A required interface to be implemented by the worker context's public state.

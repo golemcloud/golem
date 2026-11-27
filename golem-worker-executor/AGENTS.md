@@ -59,16 +59,23 @@ background work drains first, within both `max_invocation_duration` and
 `awaits_settlement` terminal. Tool children that already run, or need no admission,
 settle before the result is recorded, and their failure fails the invocation. The background work
 of that invocation (spawned guest tasks, active store tasks, retained durable calls) then drains
-until the agent is idle (D8, `RuntimeStore::idle`), bounded by neither
+until its own work ended (its export task group exited and none of its own store tasks is
+active) or until the agent is idle (D8, `RuntimeStore::idle_or`), bounded by neither
 `max_invocation_duration` nor `tail_work_settle_timeout`; a guest task that waits only on in-guest
-state does not hold the drain; capable tool children
-staged until their parent ends are admitted at the end of the drain (`end_tool_parent`) and settle
-before `AgentInvocationSettled`. The end of the drain records the hint
-`AgentInvocationSettled { invocation_id, consumed_fuel }`, and only then does the next invocation
-start (`worker/invocation.rs::record_at_return_and_drain`). Stream inputs do not delay this terminal.
-Input reads after the return are background work. An input still open at the end of the drain
-ends consumer-cancelled before `AgentInvocationSettled`; session completion waits for every
-input terminal, including forwarded inputs. Methods whose declared result type contains a stream,
+state keeps the task group, so its invocation settles at idle. Agent-level work and work that
+resumes after its own invocation settled never hold another invocation's settlement; capable
+tool children staged until their parent ends are admitted at the end of the drain
+(`end_tool_parent`) and settle before `AgentInvocationSettled`. The end of the drain records the
+hint `AgentInvocationSettled { invocation_id, consumed_fuel }`. On a serial agent the serial gate
+then runs the Store until the agent is idle, and only then does the next invocation start
+(`worker/invocation.rs::InFlightInvocation`, `continue_at_return`). On an agent that is not
+serial (`serial = false`), the invocations that record at the return overlap in a busy period:
+each export runs as a task of the Store, and one run of the event loop drives all of them until
+one reaches its next phase (`run_busy_period`, `worker/invocation_loop/busy_period.rs`), with no
+serial gate. Stream inputs do not delay this terminal. Input reads after the return are
+background work. An input still open at the end of the drain ends consumer-cancelled before
+`AgentInvocationSettled`; session completion waits for every input terminal, including
+forwarded inputs. Methods whose declared result type contains a stream,
 snapshot save and load (including a manual update's),
 oplog-processor batches and external-tool invocations keep the settled path: their terminal comes after their work, and they write no
 `AgentInvocationSettled`.
@@ -91,7 +98,14 @@ stays inline.
 - **Replay** consumes the terminal at the return, where the live run wrote it. The invocation's
   replay anchor stays open until its `AgentInvocationSettled` or the replay tail, so its
   `Start`/`End` entries may follow its terminal; abandoned-`Start` and closed-anchor checks run
-  when the anchor closes.
+  when the anchor closes. On an agent that is not serial, replay runs the same busy period:
+  it starts each recorded invocation at its `AgentInvocationStarted`, drives the invocations in
+  flight in one event-loop run until the next `AgentInvocationStarted` is at the cursor's head,
+  and on a durable agent hands the invocations still in flight at the replay tail over to the
+  invocation loop (`PreparedInstance::Ready`), once no filesystem call holds a lease. On a
+  serial agent, replay runs the Store until the agent is idle after each
+  `AgentInvocationSettled`, before it reads the next `AgentInvocationStarted`, as the live serial
+  gate does, so the entries of work that outlived the settlement replay in place.
   Background work can continue live at the replay tail once that terminal is read, before the
   result is recorded. The consumed terminal still decides the result: a Store that switched to
   live in between records no second terminal.

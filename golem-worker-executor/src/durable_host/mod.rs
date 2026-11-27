@@ -239,8 +239,8 @@ use crate::worker::status::{StatusError, calculate_last_known_status_with_checkp
 use crate::worker::{InvocationFailureDecision, RetryDecision, Worker};
 use crate::workerctx::{
     ExternalOperations, FileSystemReading, InvocationContextManagement, InvocationHooks,
-    InvocationManagement, PublicWorkerIo, ResultRecordedAt, StatusManagement, UpdateManagement,
-    WorkerCtx,
+    InvocationManagement, PreparedInstance, PublicWorkerIo, ResultRecordedAt, StatusManagement,
+    UpdateManagement, WorkerCtx,
 };
 use anyhow::anyhow;
 use async_trait::async_trait;
@@ -1738,6 +1738,12 @@ impl PrivateDurableWorkerState {
         self.invocations.focus(invocation_key);
     }
 
+    /// Makes the agent-level entry the one the invocation loop acts on; see
+    /// [`execution_state::Invocations::focus_agent_level`].
+    fn focus_agent_level(&mut self) {
+        self.invocations.focus_agent_level();
+    }
+
     /// Marks whether the export call of the open invocation `invocation_key` is in flight; see
     /// [`execution_state::Invocations::begin`].
     fn set_invocation_in_flight(
@@ -1757,42 +1763,21 @@ impl PrivateDurableWorkerState {
         });
     }
 
-    /// Sets the `AgentInvocationStarted` index of the invocation the loop runs. Store tasks of
-    /// earlier invocations that resume from now on are driven by it.
+    /// Sets the `AgentInvocationStarted` index of the invocation the loop runs.
     pub fn set_loop_invocation_start_index(&mut self, start_index: OplogIndex) {
-        let invocation = self.invocations.loop_entry_mut();
-        invocation.start_index = Some(start_index);
-        self.tail_work
-            .begin_invocation(start_index, &invocation.tail_work);
+        self.invocations.loop_entry_mut().start_index = Some(start_index);
+        self.tail_work.begin_invocation(start_index);
     }
 
     /// Records that the invocation the loop runs closed at its `AgentInvocationSettled`. The live
-    /// work of a parked store task then waits for the next invocation to drive it
-    /// ([`tail_work::TailActivity::park_until_driven`]).
+    /// work of a parked store task that needs an invocation then waits for the next one
+    /// ([`tail_work::TailActivity::park_until_invocation`]).
     pub(crate) fn close_loop_invocation(&mut self) {
         let start_index = self.invocations.get(None).start_index;
         if start_index.is_some() && self.tail_work.current_invocation() == start_index {
             self.tail_work.end_invocation();
         }
         self.invocations.close(self.invocations.loop_key());
-    }
-
-    /// The `AgentInvocationStarted` index of the invocation that drives the running host code
-    /// when that code is not attributed to the invocation the loop runs: a store task that its
-    /// spawning invocation left behind, resumed by a later invocation, or agent-level work that
-    /// runs while an invocation is current. `None` for code of the invocation the loop runs and
-    /// for code attributed to nothing.
-    pub(crate) fn recording_driver(&self) -> Option<OplogIndex> {
-        let attributed = self.attribution.resolve()?;
-        if attributed == self.invocations.loop_key() {
-            return None;
-        }
-        let driver = self.tail_work.current_invocation();
-        debug_assert!(
-            driver.is_some(),
-            "work of {attributed:?} records while no invocation is current"
-        );
-        driver
     }
 
     /// Ends the loop's invocation without beginning another, as an entity Store does when its

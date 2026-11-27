@@ -104,6 +104,11 @@ impl AdmissionPolicy {
         }
     }
 
+    /// Whether the invocations of the agent may overlap: its agent type is not serial.
+    pub fn overlapping(&self) -> bool {
+        self.overlap == InvocationOverlap::Overlapping
+    }
+
     /// The pending invocation to start next. `pending` is in arrival order.
     pub fn next<'a>(
         &self,

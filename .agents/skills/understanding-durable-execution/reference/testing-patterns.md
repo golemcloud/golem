@@ -101,10 +101,11 @@ after its terminal (`AgentInvocationFinished` or `AgentInvocationFailed`) when i
 load including a manual update's, oplog-processor batches and external-tool invocations; hint entries such as stream-session
 completion may follow), expected `CompletionDelivered` markers present. Background work of an
 invocation appends its `Start`/`End` entries between its terminal and its `Settled`. The
-exception is the terminal of a retained call or deferred destructor that a later invocation
-drives, or a task parked at a safe park point; such a terminal lands before the driving
-invocation's `Settled`, possibly after its `AgentInvocationFinished`, and a `Start` the resumed
-task records carries that invocation as `driver`. When
+exception is the terminal of a retained call or deferred destructor that resumes in a later
+invocation, or of a task parked at a safe park point; such work keeps its own invocation's
+attribution and lands after the later invocation's `AgentInvocationStarted` and before the next
+`AgentInvocationStarted`, because the serial gate waits for idle in between. Work that outlives
+its invocation's `Settled` the same way lies before the next `AgentInvocationStarted`. When
 component
 revision, plugins or metadata matter, the restart must go through instance creation
 (`recovering_an_old_worker_after_updating_a_component`).

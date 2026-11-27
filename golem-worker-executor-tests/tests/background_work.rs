@@ -1771,8 +1771,10 @@ async fn a_method_that_deadlocks_before_its_return_fails(
 
 /// A method whose background work waits only on in-guest state settles when the agent is idle,
 /// instead of failing with the async deadlock of its drain, and the next invocation of the
-/// serial agent starts. A later invocation wakes the waiter, which then calls the host and runs
-/// to its end before the agent is idle again. A restart replays all of it.
+/// serial agent starts. A later invocation wakes the waiter, which then calls the host. The waker
+/// settles at its own end, while the waiter's timer still runs: the waiter is the work of the
+/// invocation that spawned it. The serial gate waits for the waiter before the next invocation
+/// starts. A restart replays all of it.
 #[test]
 #[timeout("180s")]
 #[tracing::instrument]
@@ -1831,20 +1833,25 @@ async fn background_work_waiting_on_guest_state_settles_at_idle(
     let oplog = executor
         .get_oplog(&agents.worker_id, OplogIndex::INITIAL)
         .await?;
-    let woke = method_starts(&oplog, "wake_waiters")[0];
-    let woke_started = oplog
-        .iter()
-        .find(|entry| {
-            matches!(
-                &entry.entry,
-                PublicOplogEntry::AgentInvocationStarted(params) if matches!(
-                    &params.invocation,
-                    PublicAgentInvocation::AgentMethodInvocation(call) if call.invocation_id == woke
+    let started_of = |invocation_id| {
+        oplog
+            .iter()
+            .find(|entry| {
+                matches!(
+                    &entry.entry,
+                    PublicOplogEntry::AgentInvocationStarted(params) if matches!(
+                        &params.invocation,
+                        PublicAgentInvocation::AgentMethodInvocation(call)
+                            if call.invocation_id == invocation_id
+                    )
                 )
-            )
-        })
-        .map(|entry| entry.oplog_index)
-        .expect("wake_waiters is started");
+            })
+            .map(|entry| entry.oplog_index)
+            .expect("the invocation is started")
+    };
+    let woke = method_starts(&oplog, "wake_waiters")[0];
+    let woke_started = started_of(woke);
+    let counted_started = started_of(*method_starts(&oplog, "completions").last().unwrap());
     assert!(
         settled_of(&oplog, &left)[0] < woke_started,
         "leave_waiter settles before the next invocation starts"
@@ -1854,7 +1861,7 @@ async fn background_work_waiting_on_guest_state_settles_at_idle(
         "the timer of the woken waiter has its terminal"
     );
     let woke_settled = settled_of(&oplog, &woke)[0];
-    let timer_entries = oplog
+    let timer_starts = oplog
         .iter()
         .filter(|entry| match &entry.entry {
             PublicOplogEntry::Start(params) => params.function_name.contains("monotonic-clock"),
@@ -1862,13 +1869,27 @@ async fn background_work_waiting_on_guest_state_settles_at_idle(
         })
         .map(|entry| entry.oplog_index)
         .collect::<Vec<_>>();
+    let timer_ends = oplog
+        .iter()
+        .filter(|entry| match &entry.entry {
+            PublicOplogEntry::End(end) => timer_starts.contains(&end.start_index),
+            _ => false,
+        })
+        .map(|entry| entry.oplog_index)
+        .collect::<Vec<_>>();
     assert!(
-        !timer_entries.is_empty()
-            && timer_entries
+        !timer_starts.is_empty()
+            && timer_starts
                 .iter()
-                .all(|index| *index > woke_started && *index < woke_settled),
-        "the woken waiter's calls lie inside wake_waiters, before its settlement at \
-         {woke_settled}: {timer_entries:?}"
+                .chain(&timer_ends)
+                .all(|index| *index > woke_started && *index < counted_started),
+        "the woken waiter's calls lie after the start of wake_waiters and before the next \
+         invocation starts at {counted_started}: {timer_starts:?}, {timer_ends:?}"
+    );
+    assert!(
+        timer_ends.iter().all(|end| woke_settled < *end),
+        "wake_waiters settles at its own end, before the waiter's timer ends: settled at \
+         {woke_settled}, timer ends at {timer_ends:?}"
     );
 
     drop(executor);

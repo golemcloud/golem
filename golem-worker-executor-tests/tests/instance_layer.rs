@@ -578,7 +578,6 @@ async fn record_entity_call(
             function_name,
             invocation_id: Some(DurableInvocationId::new(entity_start, ordinal)),
             observational_owner: None,
-            driver: None,
             request,
             durable_function_type,
             span_started: None,
@@ -1712,7 +1711,6 @@ async fn stage_entity_boundary(
             function_name: HostFunctionName::GolemEntityInvoke,
             invocation_id: None,
             observational_owner: None,
-            driver: None,
             request: Some(OplogPayload::Inline(Box::new(
                 HostRequest::EntityInvocation(HostRequestEntityInvocation {
                     metadata: desert_rust::serialize_to_byte_vec(&metadata).unwrap(),
@@ -1743,7 +1741,6 @@ async fn record_entity_self_wallet(
             function_name: HostFunctionName::GolemPermissionsSelfWallet,
             invocation_id: Some(DurableInvocationId::new(entity_start_index, ordinal)),
             observational_owner: None,
-            driver: None,
             request: Some(OplogPayload::Inline(Box::new(HostRequest::NoInput(
                 HostRequestNoInput {},
             )))),
@@ -1788,7 +1785,6 @@ async fn record_live_card_liveness(
             function_name: HostFunctionName::GolemPermissionsCardLiveness,
             invocation_id: Some(DurableInvocationId::new(entity_start, ordinal)),
             observational_owner: None,
-            driver: None,
             request: Some(OplogPayload::Inline(Box::new(
                 HostRequest::PermissionCardLiveness(HostRequestPermissionCardLiveness {
                     card_id: card.card_id().0,

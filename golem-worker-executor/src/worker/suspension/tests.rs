@@ -200,6 +200,32 @@ fn an_active_import_transfer_or_guest_call_keeps_the_owner_busy() {
 }
 
 #[test]
+fn only_a_transfer_started_inside_the_relay_scope_leaves_the_owner_idle() {
+    let relayed = RuntimeStore::new(OwnerSuspension::new());
+    let relays = relayed.relays();
+    relayed.observe(RuntimeObservation::ActivityStarted {
+        activity: runtime_ids(1)[0],
+        kind: RuntimeActivityKind::Transfer,
+    });
+    drop(relays);
+    assert!(
+        idle_after_a_blocked_poll(&relayed, &[RuntimeActivityKind::Root], &[]),
+        "a relay waits only on the guest, also after its scope closed"
+    );
+
+    let after_scope = RuntimeStore::new(OwnerSuspension::new());
+    drop(after_scope.relays());
+    assert!(
+        !idle_after_a_blocked_poll(
+            &after_scope,
+            &[RuntimeActivityKind::Root, RuntimeActivityKind::Transfer],
+            &[],
+        ),
+        "a transfer started after the scope closed keeps the owner busy"
+    );
+}
+
+#[test]
 fn a_running_export_keeps_the_owner_busy() {
     let runtime = RuntimeStore::new(OwnerSuspension::new());
     assert!(

@@ -92,6 +92,7 @@ pub(crate) mod suspension;
 pub mod target;
 pub(crate) mod tasks;
 
+pub use invocation_loop::RecoveredInvocation;
 #[cfg(test)]
 pub(crate) use invocation_loop::{MonthlyResourceAdmission, monthly_resource_admission};
 pub use lifecycle::CancelInvocationOutcome;
@@ -1338,7 +1339,7 @@ struct HydratedInvocationResultCacheEntry {
 mod tests;
 
 /// Whether method-failure settlement failed before or after its invocation outcome was recorded.
-pub(crate) enum MethodFailureSettlementError {
+pub enum MethodFailureSettlementError {
     Invocation(WorkerExecutorError),
     Recovery(WorkerExecutorError),
 }

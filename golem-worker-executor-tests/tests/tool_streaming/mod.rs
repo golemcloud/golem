@@ -16915,12 +16915,11 @@ async fn entity_http_key_recovery(
                         parent_start,
                         child_start
                     ]
-                    .contains(&id.anchor))
-                        && start.driver.is_none_or(|driver| driver == started[0]) =>
+                    .contains(&id.anchor)) =>
                     entry.oplog_index < settled[0],
                 _ => true,
             }),
-            "positional work without a later driver must precede its invocation's settlement"
+            "positional work of the invocation must precede its settlement"
         );
         assert_eq!(
             oplog
