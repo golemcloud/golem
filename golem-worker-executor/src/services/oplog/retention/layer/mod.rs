@@ -424,10 +424,9 @@ impl OplogService for RetentionOplogService {
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         stage_id: uuid::Uuid,
-        stage_token: Option<i64>,
     ) -> Result<(), String> {
         self.inner
-            .discard_staged(owned_agent_id, agent_mode, stage_id, stage_token)
+            .discard_staged(owned_agent_id, agent_mode, stage_id)
             .await
     }
 

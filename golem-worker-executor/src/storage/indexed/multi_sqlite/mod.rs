@@ -1071,7 +1071,6 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
         id: u64,
         value: Vec<u8>,
         expected_epoch: Option<ShardEpoch>,
-        stage_token: Option<i64>,
     ) -> Result<(), IndexedStorageError> {
         let db = Self::namespace_to_db(&namespace);
         let key = key.to_string();
@@ -1085,7 +1084,6 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
                 id,
                 value,
                 expected_epoch,
-                stage_token,
             )
             .await
         })
@@ -1102,7 +1100,6 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
         key: &str,
         pairs: Arc<[(u64, Bytes)]>,
         expected_epoch: Option<ShardEpoch>,
-        stage_token: Option<i64>,
     ) -> Result<(), IndexedStorageError> {
         if pairs.is_empty() {
             return Ok(());
@@ -1119,7 +1116,6 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
                 &key,
                 pairs,
                 expected_epoch,
-                stage_token,
             )
             .await
         })
@@ -1135,7 +1131,7 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
         target_namespace: IndexedStorageNamespace,
         target_key: &str,
         expected_last_id: u64,
-        stage_token: Option<i64>,
+        _expected_epoch: Option<ShardEpoch>,
     ) -> Result<bool, IndexedStorageError> {
         let source_db = Self::namespace_to_db(&source_namespace);
         let target_db = Self::namespace_to_db(&target_namespace);
@@ -1155,7 +1151,7 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
                 target_namespace,
                 &target_key,
                 expected_last_id,
-                stage_token,
+                None,
             )
             .await
         })

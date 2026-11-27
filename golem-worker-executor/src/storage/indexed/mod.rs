@@ -34,12 +34,6 @@ pub mod sqlite;
 /// Largest entry id accepted by every indexed storage backend, including signed SQL ids.
 pub const MAX_INDEXED_ID: u64 = i64::MAX as u64;
 
-pub(crate) const STAGE_RESERVATION_NAMESPACE: &str = "stage-reservation";
-
-fn fresh_stage_token() -> i64 {
-    rand::random::<i64>() & i64::MAX
-}
-
 /// The epoch change made by a successful claim, before optional absent-insert cleanup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyEpochChange {
@@ -70,8 +64,6 @@ pub enum IndexedStorageError {
     InvalidResume(String),
     /// Permanent error — data issue or schema error. Caller should not retry.
     Other(String),
-    /// The stage reservation is missing or replaced; this writer must not recreate the stage.
-    StageInvalidated { key: String },
     /// The write was refused because the epoch it asserted is not the one recorded for the key.
     Fenced {
         key: String,
@@ -111,9 +103,6 @@ impl Display for IndexedStorageError {
             IndexedStorageError::Conflict(msg) => write!(f, "Storage conflict: {msg}"),
             IndexedStorageError::InvalidResume(msg) => write!(f, "Invalid scan resume: {msg}"),
             IndexedStorageError::Other(msg) => write!(f, "Storage error: {msg}"),
-            IndexedStorageError::StageInvalidated { key } => {
-                write!(f, "Stage reservation invalidated for key {key}")
-            }
             IndexedStorageError::Fenced {
                 key,
                 expected,
@@ -146,9 +135,6 @@ impl From<String> for IndexedStorageError {
 #[derive(Debug)]
 pub(crate) enum FencedTxError {
     Repo(RepoError),
-    StageInvalidated {
-        key: String,
-    },
     Fenced {
         key: String,
         expected: ShardEpoch,
@@ -166,20 +152,6 @@ impl From<RepoError> for FencedTxError {
 }
 
 impl FencedTxError {
-    fn check_stage_token(
-        key: &str,
-        expected: Option<i64>,
-        stored: Option<i64>,
-    ) -> Result<(), Self> {
-        if expected.is_none() || expected != stored {
-            Err(Self::StageInvalidated {
-                key: key.to_string(),
-            })
-        } else {
-            Ok(())
-        }
-    }
-
     pub(crate) fn check_record(
         key: &str,
         expected: ShardEpoch,
@@ -210,9 +182,6 @@ impl FencedTxError {
     ) -> IndexedStorageError {
         match self {
             FencedTxError::Repo(err) => classify(err),
-            FencedTxError::StageInvalidated { key } => {
-                IndexedStorageError::StageInvalidated { key }
-            }
             FencedTxError::Fenced {
                 key,
                 expected,
@@ -480,12 +449,12 @@ pub enum UnsealAgentResult {
 ///
 /// Keys portable across all backends use [`OwnedAgentId::storage_key`]:
 /// `{environment-uuid}/{agent-uuid}`, with canonical lowercase, hyphenated UUIDs.
-/// In [`IndexedStorageNamespace::StagedOpLog`], a key may also have a `#{stage-uuid}` suffix,
-/// whose UUID uses the same canonical spelling. Postgres requires these formats and returns
+/// Staged indexes use `{environment-uuid}/{stage-uuid}` independently of the namespace owner.
+/// Postgres requires this canonical format and returns
 /// [`IndexedStorageError::Other`] for other keys; other backends may accept arbitrary strings.
 /// This restriction applies to index keys, not literal scan prefixes or marker bounds.
 ///
-/// Indexed data in any namespace is the agent's authority; bare epoch rows and stage reservations
+/// Indexed data in any namespace is the agent's authority; bare epoch rows
 /// are fences, not presence. Atomic release hands authority to a verified blob seal record;
 /// unseal restores it with a new marker generation. Readers compare whole-agent observations
 /// around reads to detect release/unseal ABA. Resident appends keep their exact-epoch fence.
@@ -497,44 +466,9 @@ pub trait IndexedStorage: Debug + Sync {
     /// Whether whole-agent transitions are atomic on this backend. Callers skip seal otherwise.
     fn supports_release(&self) -> bool;
 
-    /// Replaces the agent's stage token if no data exists, without claiming a shard epoch.
-    /// Tokens are not data presence or shard epochs. Refused admission returns `None`.
-    /// Backends without release support return `Some(0)` without writing a reservation.
-    async fn reserve_stage(
-        &self,
-        _svc_name: &'static str,
-        _api_name: &'static str,
-        _owned_agent_id: &OwnedAgentId,
-        _stage_id: Uuid,
-    ) -> Result<Option<i64>, IndexedStorageError> {
-        if self.supports_release() {
-            Err(IndexedStorageError::Other(
-                "stage reservations are unsupported".into(),
-            ))
-        } else {
-            Ok(Some(0))
-        }
-    }
-
-    /// Removes a reservation under the agent lock, conditionally when `token` is supplied.
-    async fn remove_stage_reservation(
-        &self,
-        _svc_name: &'static str,
-        _api_name: &'static str,
-        _owned_agent_id: &OwnedAgentId,
-        _token: Option<i64>,
-    ) -> Result<bool, IndexedStorageError> {
-        if self.supports_release() {
-            Err(IndexedStorageError::Other(
-                "stage reservation removal is unsupported".into(),
-            ))
-        } else {
-            Ok(true)
-        }
-    }
-
     /// Atomically observes data presence and both mode markers, without writes.
-    /// The presence lookup covers all namespaces, modes and staged keys.
+    /// The presence lookup covers all namespaces and modes for the agent's key.
+    /// Independent stage keys do not contribute to their target agent's presence.
     /// Any data row is presence, including a seal marker; bare epoch rows are not presence.
     /// Malformed marker payloads and backends without release support return an error.
     async fn observe_agent(
@@ -557,7 +491,8 @@ pub trait IndexedStorage: Debug + Sync {
         superseded_marker: Option<SealMarker>,
     ) -> Result<(), IndexedStorageError>;
 
-    /// Removes all indexed data and epochs in both modes, including staged keys, in one step.
+    /// Removes all indexed data and epochs at the agent's key in both modes in one step.
+    /// Independent stage keys are outside this scope.
     /// The fence must equal `epoch`, every other epoch must be at most it, primary/compressed
     /// entries must be empty, and the complete manifests must equal `state.manifests`.
     /// A state mismatch returns `NotReleased`; an epoch mismatch returns `Fenced`. Neither mutates.
@@ -654,12 +589,9 @@ pub trait IndexedStorage: Debug + Sync {
         id: u64,
         value: Vec<u8>,
         expected_epoch: Option<ShardEpoch>,
-        stage_token: Option<i64>,
     ) -> Result<(), IndexedStorageError>;
 
     /// Appends multiple entries to the given key with the given ids, all or nothing.
-    /// Staged appends on capable backends require the exact reservation token in the same atomic
-    /// step as the insert. A missing or replaced token returns `StageInvalidated`.
     async fn append_many(
         &self,
         svc_name: &'static str,
@@ -669,12 +601,14 @@ pub trait IndexedStorage: Debug + Sync {
         key: &str,
         pairs: Arc<[(u64, Bytes)]>,
         expected_epoch: Option<ShardEpoch>,
-        stage_token: Option<i64>,
     ) -> Result<(), IndexedStorageError>;
 
     /// Atomically moves a stopped source index to a previously absent target index. The source
-    /// must contain exactly ids 1..=expected_last_id. Staged publication checks the token and
-    /// removes its reservation. Returns false without mutation if the target exists.
+    /// must contain exactly ids 1..=expected_last_id. On release-capable backends, when
+    /// `expected_epoch` is supplied, the target epoch must equal it and no target data may
+    /// exist in any namespace. `None` retains the generic target-index absence check.
+    /// The move never claims an epoch. Redis and multi-SQLite ignore `expected_epoch`.
+    /// Returns false without mutation if the target exists.
     /// An indeterminate result must be reconciled against the target, not blindly retried.
     async fn move_if_absent(
         &self,
@@ -685,7 +619,7 @@ pub trait IndexedStorage: Debug + Sync {
         _target_namespace: IndexedStorageNamespace,
         _target_key: &str,
         _expected_last_id: u64,
-        _stage_token: Option<i64>,
+        _expected_epoch: Option<ShardEpoch>,
     ) -> Result<bool, IndexedStorageError> {
         Err(IndexedStorageError::Other(
             "atomic index moves are unsupported".to_string(),
@@ -701,27 +635,7 @@ pub trait IndexedStorage: Debug + Sync {
         key: &str,
     ) -> Result<u64, IndexedStorageError>;
 
-    /// Discards a stage only if its exact reservation token is still current. A missing or
-    /// replaced token is a no-op. Backends without release support delete without a token check.
-    async fn discard_stage(
-        &self,
-        svc_name: &'static str,
-        api_name: &'static str,
-        namespace: IndexedStorageNamespace,
-        key: &str,
-        _stage_token: Option<i64>,
-    ) -> Result<(), IndexedStorageError> {
-        if self.supports_release() {
-            Err(IndexedStorageError::Other(
-                "stage discard is unsupported".into(),
-            ))
-        } else {
-            self.delete(svc_name, api_name, namespace, key).await
-        }
-    }
-
     /// Deletes the index and its key existence, allowing the name to be reused.
-    /// Does not remove stage reservations; stage owners must use `discard_stage` instead.
     async fn delete(
         &self,
         svc_name: &'static str,
@@ -916,28 +830,6 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledIndexedStorage<'a, S> {
         }
     }
 
-    pub async fn reserve_stage(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        stage_id: Uuid,
-    ) -> Result<Option<i64>, IndexedStorageError> {
-        self.record("reserve_stage");
-        self.storage
-            .reserve_stage(self.svc_name, self.api_name, owned_agent_id, stage_id)
-            .await
-    }
-
-    pub async fn remove_stage_reservation(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        token: Option<i64>,
-    ) -> Result<bool, IndexedStorageError> {
-        self.record("remove_stage_reservation");
-        self.storage
-            .remove_stage_reservation(self.svc_name, self.api_name, owned_agent_id, token)
-            .await
-    }
-
     pub async fn observe_agent(
         &self,
         owned_agent_id: &OwnedAgentId,
@@ -984,7 +876,7 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledIndexedStorage<'a, S> {
         target_namespace: IndexedStorageNamespace,
         target_key: &str,
         expected_last_id: u64,
-        stage_token: Option<i64>,
+        expected_epoch: Option<ShardEpoch>,
     ) -> Result<bool, IndexedStorageError> {
         self.record("move_if_absent");
         self.storage
@@ -996,7 +888,7 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledIndexedStorage<'a, S> {
                 target_namespace,
                 target_key,
                 expected_last_id,
-                stage_token,
+                expected_epoch,
             )
             .await
     }
@@ -1029,18 +921,6 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledIndexedStorage<'a, S> {
         self.record("length");
         self.storage
             .length(self.svc_name, self.api_name, namespace, key)
-            .await
-    }
-
-    pub async fn discard_stage(
-        &self,
-        namespace: IndexedStorageNamespace,
-        key: &str,
-        stage_token: Option<i64>,
-    ) -> Result<(), IndexedStorageError> {
-        self.record("discard_stage");
-        self.storage
-            .discard_stage(self.svc_name, self.api_name, namespace, key, stage_token)
             .await
     }
 
@@ -1148,7 +1028,6 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledEntityIndexedStorage<'a, S> {
         id: u64,
         value: &V,
         expected_epoch: Option<ShardEpoch>,
-        stage_token: Option<i64>,
     ) -> Result<(), IndexedStorageError> {
         self.record("append");
         self.storage
@@ -1161,7 +1040,6 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledEntityIndexedStorage<'a, S> {
                 id,
                 serialize(value).map_err(IndexedStorageError::Other)?,
                 expected_epoch,
-                stage_token,
             )
             .await
     }
@@ -1174,7 +1052,6 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledEntityIndexedStorage<'a, S> {
         id: u64,
         value: Vec<u8>,
         expected_epoch: Option<ShardEpoch>,
-        stage_token: Option<i64>,
     ) -> Result<(), IndexedStorageError> {
         self.record("append");
         self.storage
@@ -1187,7 +1064,6 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledEntityIndexedStorage<'a, S> {
                 id,
                 value,
                 expected_epoch,
-                stage_token,
             )
             .await
     }
@@ -1200,7 +1076,6 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledEntityIndexedStorage<'a, S> {
         key: &str,
         pairs: &[(u64, &V)],
         expected_epoch: Option<ShardEpoch>,
-        stage_token: Option<i64>,
     ) -> Result<u64, IndexedStorageError> {
         let mut serialized_pairs = Vec::with_capacity(pairs.len());
         let mut total_bytes = 0u64;
@@ -1209,14 +1084,8 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledEntityIndexedStorage<'a, S> {
             total_bytes += bytes.len() as u64;
             serialized_pairs.push((*id, Bytes::from(bytes)));
         }
-        self.append_many_raw(
-            namespace,
-            key,
-            serialized_pairs.into(),
-            expected_epoch,
-            stage_token,
-        )
-        .await?;
+        self.append_many_raw(namespace, key, serialized_pairs.into(), expected_epoch)
+            .await?;
         Ok(total_bytes)
     }
 
@@ -1227,7 +1096,6 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledEntityIndexedStorage<'a, S> {
         key: &str,
         pairs: Arc<[(u64, Bytes)]>,
         expected_epoch: Option<ShardEpoch>,
-        stage_token: Option<i64>,
     ) -> Result<(), IndexedStorageError> {
         self.record("append_many");
         self.storage
@@ -1239,7 +1107,6 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledEntityIndexedStorage<'a, S> {
                 key,
                 pairs,
                 expected_epoch,
-                stage_token,
             )
             .await
     }
@@ -1482,6 +1349,7 @@ pub enum IndexedStorageNamespace {
         owned_agent_id: OwnedAgentId,
         agent_mode: AgentMode,
     },
+    /// The owner routes multi-SQLite to the target's database; the key identifies the stage.
     StagedOpLog {
         owned_agent_id: OwnedAgentId,
         agent_mode: AgentMode,
@@ -1595,7 +1463,7 @@ mod tests {
             ),
         ] {
             labelled
-                .append_raw(namespace.clone(), key, 7, bytes, None, None)
+                .append_raw(namespace.clone(), key, 7, bytes, None)
                 .await
                 .unwrap();
             assert_eq!(
@@ -1668,7 +1536,7 @@ mod tests {
             vec![(7, 37)]
         );
         labelled
-            .append_raw(namespace.clone(), "malformed", 7, vec![3], None, None)
+            .append_raw(namespace.clone(), "malformed", 7, vec![3], None)
             .await
             .unwrap();
         assert!(matches!(

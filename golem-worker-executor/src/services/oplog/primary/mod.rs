@@ -180,7 +180,6 @@ struct PrimaryOplog {
     /// The epoch the actor's state asserts on every append, copied here so that reading it does
     /// not have to go through the actor. Fixed for the oplog's lifetime.
     shard_epoch: Option<ShardEpoch>,
-    stage_token: Option<i64>,
     /// The inline payload threshold of the actor's state, copied here so that an inline upload
     /// does not wait behind the actor's queued commits. Fixed for the oplog's lifetime.
     max_payload_size: usize,
@@ -323,7 +322,6 @@ struct PrimaryOplogState {
     /// this is the value its metadata row was written with. A renewal never changes it - an epoch
     /// only moves when the shard changes owner, and then this oplog is the losing side.
     shard_epoch: Option<ShardEpoch>,
-    stage_token: Option<i64>,
     /// Set once a write has been refused, or at open when the epoch record already belonged to a
     /// newer owner. Every later write fails on it immediately: the oplog is another executor's
     /// now, so there is nothing to be gained by asking the storage again. Shared with the handle,

@@ -67,6 +67,69 @@ use uuid::Uuid;
 
 mod sealed_scan;
 
+struct TestSealScheduler;
+
+#[async_trait]
+impl crate::services::scheduler::SchedulerService for TestSealScheduler {
+    fn is_durable(&self) -> bool {
+        true
+    }
+
+    async fn schedule(
+        &self,
+        _time: jiff::Timestamp,
+        _action: golem_common::model::ScheduledAction,
+    ) -> golem_common::model::ScheduleId {
+        golem_common::model::ScheduleId::fresh()
+    }
+
+    async fn schedule_with_id(
+        &self,
+        id: golem_common::model::ScheduleId,
+        _time: jiff::Timestamp,
+        _action: golem_common::model::ScheduledAction,
+    ) -> golem_common::model::ScheduleId {
+        id
+    }
+
+    async fn cancel(&self, _id: golem_common::model::ScheduleId) {}
+}
+
+pub(crate) fn seal_service_for_tests(
+    indexed: Arc<dyn IndexedStorage + Send + Sync>,
+    blobs: Arc<dyn BlobStorage + Send + Sync>,
+) -> (
+    Arc<SealService>,
+    Arc<dyn crate::services::scheduler::SchedulerService>,
+) {
+    use crate::services::golem_config::OplogConfig;
+    use crate::services::shard::{ShardService, ShardServiceDefault};
+    use crate::storage::keyvalue::memory::InMemoryKeyValueStorage;
+    use golem_common::model::ShardId;
+
+    let shard = Arc::new(ShardServiceDefault::new());
+    shard.install_unexpiring(
+        1,
+        &std::collections::HashMap::from([(ShardId::new(0), ShardEpoch(6))]),
+    );
+    let scheduler: Arc<dyn crate::services::scheduler::SchedulerService> =
+        Arc::new(TestSealScheduler);
+    let service = Arc::new(SealService::new(
+        indexed,
+        blobs,
+        Arc::new(InMemoryKeyValueStorage::new()),
+        shard,
+        Arc::downgrade(&scheduler),
+        OplogConfig {
+            indexed_storage_layers: 2,
+            blob_storage_layers: 1,
+            ..Default::default()
+        },
+        RetryConfig::default(),
+    ));
+    (service, scheduler)
+}
+
 macro_rules! create_oplog_entry {
     ($agent_id:expr, $agent_mode:expr, $component_revision:expr, $env:expr,
      $environment_id:expr, $created_by:expr, $parent:expr, $component_size:expr,
@@ -711,7 +774,6 @@ struct HeldAppend {
     id: u64,
     value: Vec<u8>,
     shard_epoch: Option<ShardEpoch>,
-    stage_token: Option<i64>,
 }
 
 impl InjectedAppendFailure {
@@ -772,6 +834,7 @@ struct PausedIndexedRead {
 pub(crate) struct ReadCountingIndexedStorage {
     inner: InMemoryIndexedStorage,
     reads: AtomicUsize,
+    pub(crate) lifecycle_calls: StdMutex<Vec<&'static str>>,
     paused_read: StdMutex<Option<PausedIndexedRead>>,
     discard_compressed_appends: bool,
     read_error: RwLock<Option<IndexedStorageError>>,
@@ -908,7 +971,6 @@ impl ReadCountingIndexedStorage {
                     append.id,
                     append.value,
                     append.shard_epoch,
-                    append.stage_token,
                 )
                 .await?;
         }
@@ -961,49 +1023,13 @@ impl IndexedStorage for ReadCountingIndexedStorage {
         self.inner.supports_release()
     }
 
-    async fn reserve_stage(
-        &self,
-        svc_name: &'static str,
-        api_name: &'static str,
-        owned_agent_id: &OwnedAgentId,
-        stage_id: uuid::Uuid,
-    ) -> Result<Option<i64>, IndexedStorageError> {
-        self.inner
-            .reserve_stage(svc_name, api_name, owned_agent_id, stage_id)
-            .await
-    }
-
-    async fn remove_stage_reservation(
-        &self,
-        svc_name: &'static str,
-        api_name: &'static str,
-        owned_agent_id: &OwnedAgentId,
-        token: Option<i64>,
-    ) -> Result<bool, IndexedStorageError> {
-        self.inner
-            .remove_stage_reservation(svc_name, api_name, owned_agent_id, token)
-            .await
-    }
-
-    async fn discard_stage(
-        &self,
-        svc_name: &'static str,
-        api_name: &'static str,
-        namespace: IndexedStorageNamespace,
-        key: &str,
-        stage_token: Option<i64>,
-    ) -> Result<(), IndexedStorageError> {
-        self.inner
-            .discard_stage(svc_name, api_name, namespace, key, stage_token)
-            .await
-    }
-
     async fn observe_agent(
         &self,
         svc_name: &'static str,
         api_name: &'static str,
         owned_agent_id: &OwnedAgentId,
     ) -> Result<crate::storage::indexed::AgentDataObservation, IndexedStorageError> {
+        self.lifecycle_calls.lock().unwrap().push("observe_agent");
         self.inner
             .observe_agent(svc_name, api_name, owned_agent_id)
             .await
@@ -1018,6 +1044,7 @@ impl IndexedStorage for ReadCountingIndexedStorage {
         fingerprint: AgentFingerprint,
         superseded_marker: Option<crate::storage::indexed::SealMarker>,
     ) -> Result<(), IndexedStorageError> {
+        self.lifecycle_calls.lock().unwrap().push("mark_sealed");
         self.inner
             .mark_sealed(
                 svc_name,
@@ -1037,6 +1064,7 @@ impl IndexedStorage for ReadCountingIndexedStorage {
         state: &AgentIndexedState,
         epoch: ShardEpoch,
     ) -> Result<ReleaseAgentResult, IndexedStorageError> {
+        self.lifecycle_calls.lock().unwrap().push("release_agent");
         self.inner
             .release_agent(svc_name, api_name, state, epoch)
             .await
@@ -1052,6 +1080,7 @@ impl IndexedStorage for ReadCountingIndexedStorage {
         valid_until: std::time::SystemTime,
         fingerprint: AgentFingerprint,
     ) -> Result<UnsealAgentResult, IndexedStorageError> {
+        self.lifecycle_calls.lock().unwrap().push("unseal_agent");
         self.inner
             .unseal_agent(
                 svc_name,
@@ -1073,6 +1102,10 @@ impl IndexedStorage for ReadCountingIndexedStorage {
         key: &str,
         epoch: ShardEpoch,
     ) -> Result<bool, IndexedStorageError> {
+        self.lifecycle_calls
+            .lock()
+            .unwrap()
+            .push("remove_key_epoch_if_empty");
         self.inner
             .remove_key_epoch_if_empty(svc_name, api_name, namespace, key, epoch)
             .await
@@ -1088,6 +1121,7 @@ impl IndexedStorage for ReadCountingIndexedStorage {
         presence_namespaces: &[IndexedStorageNamespace],
         remove_if_absent: bool,
     ) -> Result<crate::storage::indexed::KeyEpochClaim, IndexedStorageError> {
+        self.lifecycle_calls.lock().unwrap().push("set_key_epoch");
         if let (
             Some(error),
             IndexedStorageNamespace::CompressedOpLog { .. }
@@ -1118,6 +1152,10 @@ impl IndexedStorage for ReadCountingIndexedStorage {
         expected_epoch: Option<ShardEpoch>,
         retain_epoch: bool,
     ) -> Result<(), IndexedStorageError> {
+        self.lifecycle_calls
+            .lock()
+            .unwrap()
+            .push("delete_with_epoch");
         // A whole-key delete, as `delete` is: an archive level deletes its key with its record.
         if self.fail_delete_once.swap(false, Ordering::Relaxed) {
             return Err(IndexedStorageError::Other(
@@ -1141,6 +1179,10 @@ impl IndexedStorage for ReadCountingIndexedStorage {
         svc_name: &'static str,
         api_name: &'static str,
     ) -> Result<u8, IndexedStorageError> {
+        self.lifecycle_calls
+            .lock()
+            .unwrap()
+            .push("number_of_replicas");
         self.inner.number_of_replicas(svc_name, api_name).await
     }
 
@@ -1151,6 +1193,10 @@ impl IndexedStorage for ReadCountingIndexedStorage {
         replicas: u8,
         timeout: Duration,
     ) -> Result<u8, IndexedStorageError> {
+        self.lifecycle_calls
+            .lock()
+            .unwrap()
+            .push("wait_for_replicas");
         self.inner
             .wait_for_replicas(svc_name, api_name, replicas, timeout)
             .await
@@ -1204,7 +1250,6 @@ impl IndexedStorage for ReadCountingIndexedStorage {
         id: u64,
         mut value: Vec<u8>,
         shard_epoch: Option<ShardEpoch>,
-        stage_token: Option<i64>,
     ) -> Result<(), IndexedStorageError> {
         self.append_attempts.fetch_add(1, Ordering::Relaxed);
         if self.discard_compressed_appends
@@ -1234,7 +1279,6 @@ impl IndexedStorage for ReadCountingIndexedStorage {
                         id,
                         value.clone(),
                         shard_epoch,
-                        stage_token,
                     )
                     .await?;
                 self.inner
@@ -1259,7 +1303,6 @@ impl IndexedStorage for ReadCountingIndexedStorage {
                         id,
                         value,
                         shard_epoch,
-                        stage_token,
                     )
                     .await;
             }
@@ -1270,7 +1313,6 @@ impl IndexedStorage for ReadCountingIndexedStorage {
                     id,
                     value,
                     shard_epoch,
-                    stage_token,
                 });
                 return Err(IndexedStorageError::Indeterminate(
                     "injected connection loss".to_string(),
@@ -1294,7 +1336,6 @@ impl IndexedStorage for ReadCountingIndexedStorage {
                 id,
                 value,
                 shard_epoch,
-                stage_token,
             )
             .await?;
         failure.after_write_result()
@@ -1309,7 +1350,6 @@ impl IndexedStorage for ReadCountingIndexedStorage {
         key: &str,
         pairs: Arc<[(u64, Bytes)]>,
         shard_epoch: Option<ShardEpoch>,
-        stage_token: Option<i64>,
     ) -> Result<(), IndexedStorageError> {
         self.append_many_attempts.fetch_add(1, Ordering::Relaxed);
         if self.discard_compressed_appends
@@ -1363,7 +1403,6 @@ impl IndexedStorage for ReadCountingIndexedStorage {
                 key,
                 pairs,
                 shard_epoch,
-                stage_token,
             )
             .await?;
         failure.after_write_result()
@@ -1378,8 +1417,9 @@ impl IndexedStorage for ReadCountingIndexedStorage {
         target_namespace: IndexedStorageNamespace,
         target_key: &str,
         expected_last_id: u64,
-        stage_token: Option<i64>,
+        expected_epoch: Option<ShardEpoch>,
     ) -> Result<bool, IndexedStorageError> {
+        self.lifecycle_calls.lock().unwrap().push("move_if_absent");
         self.inner
             .move_if_absent(
                 svc_name,
@@ -1389,7 +1429,7 @@ impl IndexedStorage for ReadCountingIndexedStorage {
                 target_namespace,
                 target_key,
                 expected_last_id,
-                stage_token,
+                expected_epoch,
             )
             .await
     }
@@ -1422,6 +1462,7 @@ impl IndexedStorage for ReadCountingIndexedStorage {
         namespace: IndexedStorageNamespace,
         key: &str,
     ) -> Result<(), IndexedStorageError> {
+        self.lifecycle_calls.lock().unwrap().push("delete");
         if self.fail_delete_once.swap(false, Ordering::Relaxed) {
             return Err(IndexedStorageError::Other(
                 "injected indexed delete failure".to_string(),
@@ -1569,6 +1610,7 @@ impl IndexedStorage for ReadCountingIndexedStorage {
         last_dropped_id: u64,
         expected_epoch: Option<ShardEpoch>,
     ) -> Result<(), IndexedStorageError> {
+        self.lifecycle_calls.lock().unwrap().push("drop_prefix");
         if self.fail_drop_prefix_once.swap(false, Ordering::Relaxed) {
             return Err(IndexedStorageError::Other(
                 "injected indexed drop-prefix failure".to_string(),
@@ -1594,6 +1636,10 @@ impl IndexedStorage for ReadCountingIndexedStorage {
         key: &str,
         expected_epoch: Option<ShardEpoch>,
     ) -> Result<bool, IndexedStorageError> {
+        self.lifecycle_calls
+            .lock()
+            .unwrap()
+            .push("delete_empty_with_epoch");
         self.inner
             .delete_empty_with_epoch(svc_name, api_name, namespace, key, expected_epoch)
             .await
@@ -1605,9 +1651,9 @@ impl IndexedStorage for ReadCountingIndexedStorage {
 pub(crate) struct ReadCountingBlobStorage<B = InMemoryBlobStorage> {
     inner: B,
     reads: AtomicUsize,
+    other_calls: AtomicUsize,
     seal_lists: StdMutex<Vec<(AgentMode, &'static str, &'static str)>>,
     fail_read_once: AtomicBool,
-    fail_seal_list_once: AtomicBool,
     puts: AtomicUsize,
     fail_put: Option<usize>,
     fail_delete_after: AtomicUsize,
@@ -1654,9 +1700,9 @@ impl<B> ReadCountingBlobStorage<B> {
         Self {
             inner,
             reads: AtomicUsize::new(0),
+            other_calls: AtomicUsize::new(0),
             seal_lists: StdMutex::new(Vec::new()),
             fail_read_once: AtomicBool::new(false),
-            fail_seal_list_once: AtomicBool::new(false),
             puts: AtomicUsize::new(0),
             fail_put: None,
             fail_delete_after: AtomicUsize::new(0),
@@ -1728,10 +1774,6 @@ impl<B> ReadCountingBlobStorage<B> {
         self.fail_read_once.store(true, Ordering::Relaxed);
     }
 
-    pub(crate) fn fail_next_seal_list(&self) {
-        self.fail_seal_list_once.store(true, Ordering::Relaxed);
-    }
-
     pub(crate) fn reads(&self) -> usize {
         self.reads.load(Ordering::Relaxed)
     }
@@ -1786,11 +1828,6 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCountingBlobStorage<B> {
             let _ = started.send(());
             let _ = resume.await;
         }
-        if matches!(&namespace, BlobStorageNamespace::SealRecords { .. })
-            && self.fail_seal_list_once.swap(false, Ordering::Relaxed)
-        {
-            anyhow::bail!("injected seal LIST failure");
-        }
         self.inner
             .list_page_at(
                 target_label,
@@ -1812,6 +1849,7 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCountingBlobStorage<B> {
         data: &[u8],
         timeout: std::time::Duration,
     ) -> anyhow::Result<PutIfAbsent> {
+        self.other_calls.fetch_add(1, Ordering::Relaxed);
         self.inner
             .put_raw_if_absent_once_at(target_label, op_label, namespace, path, data, timeout)
             .await
@@ -1826,6 +1864,7 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCountingBlobStorage<B> {
         to_namespace: BlobStorageNamespace,
         to: &NormalizedBlobPath<'_>,
     ) -> anyhow::Result<bool> {
+        self.other_calls.fetch_add(1, Ordering::Relaxed);
         self.inner
             .copy_between_at(
                 target_label,
@@ -1926,6 +1965,7 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCountingBlobStorage<B> {
         path: &NormalizedBlobPath<'_>,
         data: &[u8],
     ) -> Result<PutIfAbsent, anyhow::Error> {
+        self.other_calls.fetch_add(1, Ordering::Relaxed);
         self.inner
             .put_raw_if_absent_at(target_label, op_label, namespace, path, data)
             .await
@@ -1938,6 +1978,7 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCountingBlobStorage<B> {
         namespace: BlobStorageNamespace,
         path: &NormalizedBlobPath<'_>,
     ) -> Result<(), anyhow::Error> {
+        self.other_calls.fetch_add(1, Ordering::Relaxed);
         if self
             .fail_delete_after
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
@@ -1971,6 +2012,7 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCountingBlobStorage<B> {
         namespace: BlobStorageNamespace,
         path: &NormalizedBlobPath<'_>,
     ) -> Result<(), anyhow::Error> {
+        self.other_calls.fetch_add(1, Ordering::Relaxed);
         self.inner
             .create_dir_at(target_label, op_label, namespace, path)
             .await
@@ -2009,6 +2051,7 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCountingBlobStorage<B> {
         namespace: BlobStorageNamespace,
         path: &NormalizedBlobPath<'_>,
     ) -> Result<Option<u64>, anyhow::Error> {
+        self.other_calls.fetch_add(1, Ordering::Relaxed);
         if self.fail_delete_dir_once.swap(false, Ordering::Relaxed) {
             return Err(anyhow::anyhow!("injected blob directory delete failure"));
         }
@@ -2343,9 +2386,10 @@ async fn fresh_ephemeral_create_with_compressed_layers_does_not_read_storage(_tr
 #[test]
 async fn primary_fresh_ephemeral_create_does_not_read_storage(_tracing: &Tracing) {
     let indexed_storage = Arc::new(ReadCountingIndexedStorage::new());
+    let blob_storage = Arc::new(ReadCountingBlobStorage::new());
     let service = PrimaryOplogService::new(
         indexed_storage.clone(),
-        Arc::new(InMemoryBlobStorage::new()),
+        blob_storage.clone(),
         1,
         1,
         100,
@@ -2353,6 +2397,8 @@ async fn primary_fresh_ephemeral_create_does_not_read_storage(_tracing: &Tracing
         RetryConfig::default(),
     )
     .await;
+    let (seal, _scheduler) = seal_service_for_tests(indexed_storage.clone(), blob_storage.clone());
+    service.set_seal_service(seal);
     let account_id = AccountId::new();
     let environment_id = EnvironmentId::new();
     let agent_id = AgentId::from_parts(7, 4);
@@ -2370,6 +2416,9 @@ async fn primary_fresh_ephemeral_create_does_not_read_storage(_tracing: &Tracing
     metadata.agent_mode = AgentMode::Ephemeral;
 
     indexed_storage.reset();
+    indexed_storage.lifecycle_calls.lock().unwrap().clear();
+    indexed_storage.reset_append_observations();
+    blob_storage.reset();
     let oplog = service
         .create_fresh(
             &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
@@ -2385,6 +2434,22 @@ async fn primary_fresh_ephemeral_create_does_not_read_storage(_tracing: &Tracing
         .unwrap();
 
     assert_eq!(indexed_storage.reads(), 0);
+    assert!(indexed_storage.lifecycle_calls.lock().unwrap().is_empty());
+    assert_eq!(indexed_storage.append_attempts(), 1);
+    assert_eq!(indexed_storage.append_many_attempts(), 0);
+    assert_eq!(blob_storage.reads(), 0);
+    assert_eq!(blob_storage.puts.load(Ordering::Relaxed), 0);
+    assert_eq!(blob_storage.other_calls.load(Ordering::Relaxed), 0);
+
+    oplog.add(OplogEntry::suspend()).await.unwrap();
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    assert_eq!(indexed_storage.reads(), 0);
+    assert!(indexed_storage.lifecycle_calls.lock().unwrap().is_empty());
+    assert_eq!(indexed_storage.append_attempts(), 1);
+    assert_eq!(indexed_storage.append_many_attempts(), 1);
+    assert_eq!(blob_storage.reads(), 0);
+    assert_eq!(blob_storage.puts.load(Ordering::Relaxed), 0);
+    assert_eq!(blob_storage.other_calls.load(Ordering::Relaxed), 0);
 
     let entries = service
         .read_exact(
@@ -2402,14 +2467,225 @@ async fn primary_fresh_ephemeral_create_does_not_read_storage(_tracing: &Tracing
 }
 
 #[test]
+async fn cold_never_sealed_load_and_loaded_append_keep_storage_call_budgets() {
+    let indexed = Arc::new(ReadCountingIndexedStorage::new());
+    let blobs = Arc::new(ReadCountingBlobStorage::new());
+    let (seal, _scheduler) = seal_service_for_tests(indexed.clone(), blobs.clone());
+    let metadata = make_agent_metadata(
+        AgentId::from_parts(7, 2285),
+        AccountId::new(),
+        EnvironmentId::new(),
+    );
+    let target = metadata.owned_agent_id();
+    let initial = create_test_entry(
+        target.agent_id,
+        AgentMode::Durable,
+        ComponentRevision::INITIAL,
+        target.environment_id,
+        metadata.created_by,
+        metadata.fingerprint.0,
+    );
+    let creating = PrimaryOplogService::new(
+        indexed.clone(),
+        blobs.clone(),
+        100,
+        100,
+        1024,
+        32,
+        RetryConfig::default(),
+    )
+    .await;
+    creating.set_seal_service(seal.clone());
+    let writer = creating
+        .create_fresh(
+            &mut creating.lock_lifecycle(&target.agent_id).await,
+            &target,
+            AgentMode::Durable,
+            initial,
+            metadata.clone(),
+            default_last_known_status(),
+            default_execution_status(AgentMode::Durable),
+            Some(ShardEpoch(6)),
+        )
+        .await
+        .unwrap();
+    writer.stop_and_wait().await.unwrap();
+    drop(writer);
+    drop(creating);
+
+    let service = PrimaryOplogService::new(
+        indexed.clone(),
+        blobs.clone(),
+        100,
+        100,
+        1024,
+        32,
+        RetryConfig::default(),
+    )
+    .await;
+    service.set_seal_service(seal.clone());
+    indexed.reset();
+    indexed.lifecycle_calls.lock().unwrap().clear();
+    blobs.reset();
+    let attempt = seal
+        .begin_read_attempt(&target, Some(AgentMode::Durable))
+        .await
+        .unwrap();
+    assert!(attempt.is_present());
+    assert_eq!(indexed.reads(), 1);
+    assert_eq!(
+        indexed.lifecycle_calls.lock().unwrap().as_slice(),
+        ["observe_agent", "observe_agent"]
+    );
+    assert_eq!(blobs.reads(), 1);
+    assert_eq!(blobs.seal_lists().len(), 1);
+    let mut lifecycle = service.lock_lifecycle(&target.agent_id).await;
+    lifecycle.set_read_attempt(Some(Arc::new(attempt)));
+    let writer = service
+        .open(
+            &mut lifecycle,
+            &target,
+            AgentMode::Durable,
+            None,
+            metadata,
+            default_last_known_status(),
+            default_execution_status(AgentMode::Durable),
+            Some(ShardEpoch(6)),
+        )
+        .await
+        .unwrap();
+    drop(lifecycle);
+    assert_eq!(indexed.reads(), 2);
+    assert_eq!(
+        indexed.lifecycle_calls.lock().unwrap().as_slice(),
+        [
+            "observe_agent",
+            "observe_agent",
+            "set_key_epoch",
+            "observe_agent",
+        ]
+    );
+    assert_eq!(blobs.reads(), 1);
+
+    indexed.reset();
+    indexed.lifecycle_calls.lock().unwrap().clear();
+    indexed.reset_append_observations();
+    blobs.reset();
+    let puts = blobs.puts.load(Ordering::Relaxed);
+    let other_blob_calls = blobs.other_calls.load(Ordering::Relaxed);
+    writer.add(OplogEntry::suspend()).await.unwrap();
+    writer.commit(CommitLevel::Always).await.unwrap();
+    assert_eq!(indexed.reads(), 0);
+    assert!(indexed.lifecycle_calls.lock().unwrap().is_empty());
+    assert_eq!(indexed.append_attempts(), 0);
+    assert_eq!(indexed.append_many_attempts(), 1);
+    assert_eq!(blobs.reads(), 0);
+    assert_eq!(blobs.puts.load(Ordering::Relaxed), puts);
+    assert_eq!(blobs.other_calls.load(Ordering::Relaxed), other_blob_calls);
+    writer.stop_and_wait().await.unwrap();
+}
+
+#[test]
+async fn staged_create_and_write_perform_only_the_indexed_append() {
+    let indexed = Arc::new(ReadCountingIndexedStorage::new());
+    let blobs = Arc::new(ReadCountingBlobStorage::new());
+    let service = PrimaryOplogService::new(
+        indexed.clone(),
+        blobs.clone(),
+        100,
+        100,
+        1024,
+        32,
+        RetryConfig::default(),
+    )
+    .await;
+    let (seal, _scheduler) = seal_service_for_tests(indexed.clone(), blobs.clone());
+    service.set_seal_service(seal);
+    let metadata = make_agent_metadata(
+        AgentId::from_parts(7, 2284),
+        AccountId::new(),
+        EnvironmentId::new(),
+    );
+    let target = metadata.owned_agent_id();
+    let stage_id = Uuid::new_v4();
+    indexed.reset();
+    indexed.lifecycle_calls.lock().unwrap().clear();
+    indexed.reset_append_observations();
+    blobs.reset();
+
+    let stage = service
+        .create_staged(&target, AgentMode::Durable, stage_id, metadata)
+        .await
+        .unwrap();
+    assert_eq!(indexed.reads(), 0);
+    assert!(indexed.lifecycle_calls.lock().unwrap().is_empty());
+    assert_eq!(indexed.append_attempts(), 0);
+    assert_eq!(indexed.append_many_attempts(), 0);
+    stage.commit(CommitLevel::Always).await.unwrap();
+    assert_eq!(
+        indexed.append_many_attempts(),
+        0,
+        "an empty commit needs no ownership probe"
+    );
+    stage.add(OplogEntry::suspend()).await.unwrap();
+    stage.commit(CommitLevel::Always).await.unwrap();
+    assert_eq!(indexed.reads(), 0);
+    assert!(indexed.lifecycle_calls.lock().unwrap().is_empty());
+    assert_eq!(indexed.append_attempts(), 0);
+    assert_eq!(indexed.append_many_attempts(), 1);
+    assert_eq!(blobs.reads(), 0);
+    assert_eq!(blobs.puts.load(Ordering::Relaxed), 0);
+    assert_eq!(blobs.other_calls.load(Ordering::Relaxed), 0);
+
+    let namespace = IndexedStorageNamespace::StagedOpLog {
+        owned_agent_id: target.clone(),
+        agent_mode: AgentMode::Durable,
+    };
+    assert!(
+        indexed
+            .inner
+            .exists(
+                "test",
+                "synthetic_stage_key",
+                namespace.clone(),
+                &format!("{}/{stage_id}", target.environment_id.0),
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        !indexed
+            .inner
+            .exists(
+                "test",
+                "no_logical_stage_key",
+                namespace,
+                &target.storage_key(),
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        !indexed
+            .inner
+            .observe_agent("test", "no_target_data", &target)
+            .await
+            .unwrap()
+            .has_data
+    );
+    stage.stop_and_wait().await.unwrap();
+}
+
+#[test]
 async fn staged_oplog_is_hidden_through_flush_and_published_without_cache_or_blob_aliases(
     _tracing: &Tracing,
 ) {
     let indexed_storage = Arc::new(InMemoryIndexedStorage::new());
+    let blob_storage = Arc::new(InMemoryBlobStorage::new());
     let primary = Arc::new(
         PrimaryOplogService::new(
             indexed_storage.clone(),
-            Arc::new(InMemoryBlobStorage::new()),
+            blob_storage.clone(),
             1,
             1,
             16,
@@ -2419,11 +2695,13 @@ async fn staged_oplog_is_hidden_through_flush_and_published_without_cache_or_blo
         .await,
     );
     let archive: Arc<dyn OplogArchiveService> = Arc::new(CompressedOplogArchiveService::new(
-        indexed_storage,
+        indexed_storage.clone(),
         1,
         RetryConfig::default(),
     ));
     let service = MultiLayerOplogService::new(primary.clone(), nev![archive], 1, 1);
+    let (seal, _scheduler) = seal_service_for_tests(indexed_storage, blob_storage);
+    service.set_seal_service(seal);
     let agent = AgentId::from_parts(7, 5);
     let owned = OwnedAgentId::new(EnvironmentId::new(), &agent);
     let metadata = make_agent_metadata(agent, AccountId::new(), owned.environment_id);
@@ -2448,7 +2726,7 @@ async fn staged_oplog_is_hidden_through_flush_and_published_without_cache_or_blo
             .publish_staged(
                 &owned,
                 AgentMode::Ephemeral,
-                StagePublication::for_tests(stage_id, None),
+                StagePublication::for_tests(stage_id),
                 OplogIndex::INITIAL
             )
             .await
@@ -2502,13 +2780,14 @@ async fn staged_oplog_is_hidden_through_flush_and_published_without_cache_or_blo
                 .is_empty()
         );
     }
-    // Real staged entries, unlike the reservation token, exclude another admission.
-    assert!(matches!(
-        service
-            .create_staged(&owned, AgentMode::Durable, orphan_id, metadata.clone())
-            .await,
-        Err(CreateStagedError::TargetPresent)
-    ));
+    let orphan = service
+        .create_staged(&owned, AgentMode::Durable, orphan_id, metadata.clone())
+        .await
+        .unwrap();
+    orphan.add(OplogEntry::exited()).await.unwrap();
+    orphan.commit(CommitLevel::Always).await.unwrap();
+    orphan.stop_and_wait().await.unwrap();
+    drop(orphan);
     assert_eq!(
         stage
             .read_exact(OplogIndex::INITIAL, 3)
@@ -2526,19 +2805,21 @@ async fn staged_oplog_is_hidden_through_flush_and_published_without_cache_or_blo
     else {
         panic!("expected external payload")
     };
-    let stage_token = stage.stage_token();
+    stage.stop_and_wait().await.unwrap();
     drop(stage);
+    let lifecycle = service.lock_lifecycle(&owned.agent_id).await;
     assert!(
         service
             .publish_staged(
                 &owned,
                 AgentMode::Durable,
-                StagePublication::for_tests(stage_id, stage_token),
+                StagePublication::for_tests(stage_id),
                 OplogIndex::from_u64(3)
             )
             .await
             .unwrap()
     );
+    drop(lifecycle);
     assert!(
         !service
             .staged_exists(&owned, AgentMode::Durable, stage_id)
@@ -2555,7 +2836,7 @@ async fn staged_oplog_is_hidden_through_flush_and_published_without_cache_or_blo
         entries
     );
     service
-        .discard_staged(&owned, AgentMode::Durable, orphan_id, None)
+        .discard_staged(&owned, AgentMode::Durable, orphan_id)
         .await
         .unwrap();
     let reopened = service
@@ -2584,27 +2865,31 @@ async fn staged_oplog_is_hidden_through_flush_and_published_without_cache_or_blo
     );
 
     let losing_id = Uuid::new_v4();
-    assert!(matches!(
-        service
-            .create_staged(&owned, AgentMode::Durable, losing_id, metadata)
-            .await,
-        Err(CreateStagedError::TargetPresent)
-    ));
+    let losing = service
+        .create_staged(&owned, AgentMode::Durable, losing_id, metadata)
+        .await
+        .unwrap();
+    losing.add(OplogEntry::suspend()).await.unwrap();
+    losing.commit(CommitLevel::Always).await.unwrap();
+    losing.stop_and_wait().await.unwrap();
+    drop(losing);
     assert_eq!(
         reopened.current_oplog_index().await,
         OplogIndex::from_u64(3)
     );
+    let lifecycle = service.lock_lifecycle(&owned.agent_id).await;
     assert!(
         !service
             .publish_staged(
                 &owned,
                 AgentMode::Durable,
-                StagePublication::for_tests(losing_id, None),
+                StagePublication::for_tests(losing_id),
                 OplogIndex::INITIAL
             )
             .await
             .unwrap()
     );
+    drop(lifecycle);
     MultiLayerOplog::try_archive_blocking(&reopened)
         .await
         .unwrap();
@@ -2615,19 +2900,21 @@ async fn staged_oplog_is_hidden_through_flush_and_published_without_cache_or_blo
             .unwrap(),
         OplogIndex::NONE
     );
+    let lifecycle = service.lock_lifecycle(&owned.agent_id).await;
     assert!(
         !service
             .publish_staged(
                 &owned,
                 AgentMode::Durable,
-                StagePublication::for_tests(losing_id, None),
+                StagePublication::for_tests(losing_id),
                 OplogIndex::INITIAL
             )
             .await
             .unwrap()
     );
+    drop(lifecycle);
     service
-        .discard_staged(&owned, AgentMode::Durable, losing_id, None)
+        .discard_staged(&owned, AgentMode::Durable, losing_id)
         .await
         .unwrap();
     assert_eq!(
@@ -4573,7 +4860,6 @@ async fn assert_primary_decode_diagnostic(bytes: Vec<u8>, diagnostic: &str) {
             &owned_agent_id.storage_key(),
             index.into(),
             bytes,
-            None,
             None,
         )
         .await
@@ -9985,7 +10271,6 @@ async fn store_truncated_compressed_chunk(
         last_idx.into(),
         &chunk,
         None,
-        None,
     )
     .await
     .unwrap();
@@ -10103,7 +10388,6 @@ async fn invalid_archive_serialization_versions_are_corruption(_tracing: &Tracin
                     2,
                     raw,
                     None,
-                    None,
                 )
                 .await
                 .unwrap();
@@ -10145,7 +10429,7 @@ async fn invalid_blob_manifest_versions_are_corruption(_tracing: &Tracing) {
         let key = owned_agent_id.storage_key();
         storage
             .with_entity("test", "append", "manifest_entry")
-            .append_raw(namespace.clone(), &key, 2, bytes.clone(), None, None)
+            .append_raw(namespace.clone(), &key, 2, bytes.clone(), None)
             .await
             .unwrap();
         let service = blob_archive(storage.clone(), Arc::new(InMemoryBlobStorage::new()), 1);
@@ -14814,10 +15098,9 @@ async fn wait_for_replicas_does_not_report_a_fenced_flush_as_durable(_tracing: &
     );
 }
 
-// A fork stage asserts its reservation rather than a shard epoch. A newer bare epoch claim
-// does not invalidate it; a competing INITIAL insertion does.
+// A stage writes to an independent synthetic key, without asserting the target's epoch.
 #[test]
-async fn a_staged_oplog_asserts_its_reservation_not_the_shard_epoch(_tracing: &Tracing) {
+async fn a_staged_oplog_is_independent_of_the_target_shard_epoch(_tracing: &Tracing) {
     let tempdir = tempfile::TempDir::new().unwrap();
     let account_id = AccountId::new();
     let environment_id = EnvironmentId::new();
@@ -15817,7 +16100,6 @@ async fn ephemeral_archive_ownership_needs_no_primary_epoch_or_seal_service(_tra
                     1,
                     vec![1],
                     Some(ShardEpoch(5)),
-                    None,
                 )
                 .await
             {
@@ -16940,7 +17222,6 @@ fn a_read_that_outlives_the_blocking_pool_parks_instead_of_failing() {
                     idx,
                     value,
                     None,
-                    None,
                 )
                 .await
                 .unwrap();
@@ -17002,8 +17283,8 @@ fn test_invocation_id(value: String) -> InvocationId {
 
 #[test]
 #[test_r::timeout("30s")]
-async fn indeterminate_stage_commit_preserves_reservation_refusals() {
-    for reuse_stage_id in [false, true] {
+async fn indeterminate_stage_commit_is_independent_of_another_stage() {
+    {
         let indexed = Arc::new(ReadCountingIndexedStorage::new());
         let service = append_reconciliation_service(indexed.clone()).await;
         let metadata = make_agent_metadata(
@@ -17017,8 +17298,7 @@ async fn indeterminate_stage_commit_preserves_reservation_refusals() {
             .create_staged(&id, AgentMode::Durable, stage_id, metadata.clone())
             .await
             .unwrap();
-        // Empty commits still validate ownership, and a lost reply to that check is retryable.
-        indexed.inject_append_many_failure(InjectedAppendFailure::IndeterminateBeforeWrite);
+        // Empty commits do not need to validate ownership of a synthetic stage key.
         old.commit(CommitLevel::Always).await.unwrap();
         let namespace = IndexedStorageNamespace::StagedOpLog {
             owned_agent_id: id.clone(),
@@ -17030,32 +17310,20 @@ async fn indeterminate_stage_commit_preserves_reservation_refusals() {
         let committing = tokio::spawn(async move { old.commit(CommitLevel::Always).await });
         waiting.await.unwrap();
         let replacement = service
-            .create_staged(
-                &id,
-                AgentMode::Durable,
-                if reuse_stage_id {
-                    stage_id
-                } else {
-                    Uuid::new_v4()
-                },
-                metadata,
-            )
+            .create_staged(&id, AgentMode::Durable, Uuid::new_v4(), metadata)
             .await
             .unwrap();
         replacement.add(OplogEntry::exited()).await.unwrap();
         replacement.commit(CommitLevel::Always).await.unwrap();
         resume.send(()).unwrap();
-        let actual = committing.await.unwrap();
-        assert!(
-            matches!(actual, Err(OplogError::StageInvalidated { .. })),
-            "a superseded stage must return its typed refusal: {actual:?}"
-        );
+        committing.await.unwrap().unwrap();
+        assert_eq!(replacement.length().await.unwrap(), 1);
     }
 }
 
 #[test]
 #[test_r::timeout("30s")]
-async fn discarded_stage_report_returns_invalidation_instead_of_a_gap_panic() {
+async fn discarding_one_stage_does_not_remove_another_stage() {
     let indexed = Arc::new(ReadCountingIndexedStorage::new());
     let service = PrimaryOplogService::new(
         indexed.clone(),
@@ -17075,28 +17343,37 @@ async fn discarded_stage_report_returns_invalidation_instead_of_a_gap_panic() {
     let id = metadata.owned_agent_id();
     let stage_id = Uuid::new_v4();
     let stage = service
-        .create_staged(&id, AgentMode::Durable, stage_id, metadata)
+        .create_staged(&id, AgentMode::Durable, stage_id, metadata.clone())
         .await
         .unwrap();
-    let token = stage.stage_token();
+    let other_id = Uuid::new_v4();
+    let other = service
+        .create_staged(&id, AgentMode::Durable, other_id, metadata)
+        .await
+        .unwrap();
     stage.add(OplogEntry::suspend()).await.unwrap();
     stage.add(OplogEntry::exited()).await.unwrap();
-    let (reading, resume) = indexed.pause_next_read(
-        IndexedStorageNamespace::StagedOpLog {
-            owned_agent_id: id.clone(),
-            agent_mode: AgentMode::Durable,
-        },
-        false,
-    );
-    let reporting = tokio::spawn(async move { stage.commit(CommitLevel::ReportOnly).await });
-    reading.await.unwrap();
+    stage.commit(CommitLevel::Always).await.unwrap();
+    stage.stop_and_wait().await.unwrap();
+    other.add(OplogEntry::suspend()).await.unwrap();
+    other.commit(CommitLevel::Always).await.unwrap();
     service
-        .discard_staged(&id, AgentMode::Durable, stage_id, token)
+        .discard_staged(&id, AgentMode::Durable, stage_id)
         .await
         .unwrap();
-    resume.send(()).unwrap();
-    assert!(matches!(
-        reporting.await.unwrap(),
-        Err(OplogError::StageInvalidated { .. })
-    ));
+    assert!(
+        !service
+            .staged_exists(&id, AgentMode::Durable, stage_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        service
+            .staged_exists(&id, AgentMode::Durable, other_id)
+            .await
+            .unwrap()
+    );
+    other.add(OplogEntry::exited()).await.unwrap();
+    other.commit(CommitLevel::Always).await.unwrap();
+    assert_eq!(other.length().await.unwrap(), 2);
 }

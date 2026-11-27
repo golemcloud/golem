@@ -122,29 +122,6 @@ impl SealService {
             .lease_valid_until(&id.agent_id, epoch, self.config.skew_margin)
     }
 
-    pub(crate) async fn admit_stage(
-        &self,
-        id: &OwnedAgentId,
-        stage: Uuid,
-    ) -> Result<i64, CreateStagedError> {
-        let token = self
-            .indexed
-            .reserve_stage("oplog_seal", "reserve_stage", id, stage)
-            .await
-            .map_err(|error| Self::indexed_error(id, error))?
-            .ok_or(CreateStagedError::TargetPresent)?;
-        let refusal = match self.record(id).await {
-            Ok(None) => return Ok(token),
-            Ok(Some(_)) => CreateStagedError::TargetSealed,
-            Err(error) => CreateStagedError::Retryable(error.to_string()),
-        };
-        self.indexed
-            .remove_stage_reservation("oplog_seal", "refuse_stage", id, Some(token))
-            .await
-            .map_err(|error| CreateStagedError::Retryable(error.to_string()))?;
-        Err(refusal)
-    }
-
     fn target_epoch(&self, id: &OwnedAgentId) -> Result<ShardEpoch, CreateStagedError> {
         let assignment = self.shard.current_assignment()?;
         let shard =
@@ -158,12 +135,12 @@ impl SealService {
     pub(crate) async fn check_target(
         &self,
         id: &OwnedAgentId,
-    ) -> Result<Option<ShardEpoch>, CreateStagedError> {
+    ) -> Result<(ShardEpoch, bool), CreateStagedError> {
         let epoch = self.target_epoch(id)?;
         let claim = self.claim(id, epoch).await?;
         let inserted = (claim.change == KeyEpochChange::Inserted).then_some(epoch);
         let refusal = match self.record(id).await {
-            Ok(None) => return Ok(inserted),
+            Ok(None) => return Ok((epoch, inserted.is_some())),
             Ok(Some(_)) => CreateStagedError::TargetSealed,
             Err(error) => CreateStagedError::Retryable(error.to_string()),
         };

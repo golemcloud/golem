@@ -217,7 +217,6 @@ impl OplogConstructor for CreateOplogConstructor {
         Ok(Arc::new(PrimaryOplog::new(
             self.shard_epoch,
             fence,
-            None,
             self.indexed_storage,
             self.blob_storage,
             self.replicas,

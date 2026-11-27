@@ -48,7 +48,6 @@ async fn assert_fence(f: &Fixture, namespace: IndexedStorageNamespace, actual: O
             1000,
             vec![],
             Some(ShardEpoch(1)),
-            None,
         )
         .await;
     assert!(
@@ -200,7 +199,6 @@ async fn write_primary_entry(
             OplogIndex::INITIAL.as_u64(),
             serialize(entry).unwrap(),
             Some(epoch),
-            None,
         )
         .await
         .unwrap();
@@ -241,18 +239,14 @@ async fn refused_create_and_publication_preserve_equal_epoch_deletion_fence_befo
             assert_fence(&f, pending.state.fence_namespace(), Some(ShardEpoch(7))).await;
 
             let stage_id = Uuid::new_v4();
-            let token = if publication {
+            if publication {
                 let stage = oplog
                     .create_staged(&f.id(), AgentMode::Durable, stage_id, f.metadata.clone())
                     .await
                     .unwrap();
                 stage.stop_and_wait().await.unwrap();
-                let token = stage.stage_token();
                 drop(stage);
-                token
-            } else {
-                None
-            };
+            }
             // A newer sealed target appears after admission, before publication or create.
             let newer = put_seal(&f, &pending.record, AgentFingerprint::new(), 8, 0).await;
             let before = record_bytes(&f, &newer.path()).await.unwrap();
@@ -264,7 +258,7 @@ async fn refused_create_and_publication_preserve_equal_epoch_deletion_fence_befo
                             .publish_staged(
                                 &f.id(),
                                 AgentMode::Durable,
-                                StagePublication::for_tests(stage_id, token),
+                                StagePublication::for_tests(stage_id),
                                 OplogIndex::INITIAL,
                             )
                             .await
@@ -287,6 +281,12 @@ async fn refused_create_and_publication_preserve_equal_epoch_deletion_fence_befo
                         Err(WorkerExecutorError::AgentAlreadyExists { .. })
                     ));
                 }
+            }
+            if publication {
+                oplog
+                    .discard_staged(&f.id(), AgentMode::Durable, stage_id)
+                    .await
+                    .unwrap();
             }
             assert_fence(&f, pending.state.fence_namespace(), Some(ShardEpoch(7))).await;
             assert!(stale.deadline(&f.id(), ShardEpoch(6)).is_some());

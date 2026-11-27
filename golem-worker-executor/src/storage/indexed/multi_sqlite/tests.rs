@@ -54,7 +54,6 @@ async fn cancelled_warm_read_poisons_before_exclusive_admission() {
             3,
             vec![37],
             None,
-            None,
         )
         .await
         .unwrap();
@@ -114,7 +113,6 @@ async fn cancelled_warm_read_poisons_before_exclusive_admission() {
             5,
             vec![53],
             None,
-            None,
         )
         .await
         .unwrap();
@@ -153,7 +151,6 @@ async fn cancelling_read_before_admission_does_not_poison() {
             "key",
             7,
             vec![71],
-            None,
             None,
         )
         .await
@@ -276,7 +273,6 @@ async fn retirement_wait_includes_earlier_evicted_generation() {
                 3,
                 vec![37],
                 Some(ShardEpoch(11)),
-                None,
             )
             .await
             .unwrap();
@@ -362,7 +358,6 @@ async fn retirement_wait_includes_earlier_evicted_generation() {
                         4,
                         vec![8],
                         Some(ShardEpoch(11)),
-                        None
                     )
                     .await,
                 Err(IndexedStorageError::Fenced {
@@ -588,7 +583,6 @@ async fn append_many_preserves_per_agent_database_routing() {
             "shared-key",
             vec![(1, Bytes::from_static(b"first-agent-value"))].into(),
             None,
-            None,
         )
         .await
         .unwrap();
@@ -600,7 +594,6 @@ async fn append_many_preserves_per_agent_database_routing() {
             &second_namespace,
             "shared-key",
             vec![(1, Bytes::from_static(b"second-agent-value"))].into(),
-            None,
             None,
         )
         .await
@@ -656,7 +649,6 @@ async fn staging_publication_and_fencing_survive_reclamation() {
             1,
             vec![1],
             None,
-            None,
         )
         .await
         .unwrap();
@@ -698,7 +690,6 @@ async fn staging_publication_and_fencing_survive_reclamation() {
                 2,
                 vec![2],
                 Some(ShardEpoch(6)),
-                None
             )
             .await,
         Err(IndexedStorageError::Fenced { .. })
@@ -741,7 +732,6 @@ async fn failed_staging_move_rolls_back_and_later_drain_reclaims() {
                     id,
                     vec![id as u8],
                     None,
-                    None,
                 )
                 .await
                 .unwrap();
@@ -783,7 +773,7 @@ async fn failed_staging_move_rolls_back_and_later_drain_reclaims() {
             vec![(1, vec![1]), (3, vec![3])]
         );
         storage
-            .discard_stage("test", "drain", stage, "source", None)
+            .delete("test", "drain", stage, "source")
             .await
             .unwrap();
         for suffix in ["", "-wal", "-shm", "-journal"] {
@@ -831,7 +821,6 @@ async fn reclamation_churn_does_not_retain_empty_epoch_snapshots() {
                 1,
                 vec![37],
                 epoch,
-                None,
             )
             .await
             .unwrap();
@@ -893,7 +882,6 @@ async fn deleting_last_snapshot_epoch_cleans_residual_files_before_metadata() {
                 "key",
                 1,
                 vec![53],
-                None,
                 None,
             )
             .await
@@ -962,7 +950,6 @@ async fn trailing_read_cleans_empty_snapshot_after_interrupted_unlink_handoff() 
                     1,
                     vec![97],
                     None,
-                    None,
                 )
                 .await
                 .unwrap();
@@ -996,17 +983,7 @@ async fn scan_counts_empty_files_and_reads_each_file_whole() {
     let ns = oplog_namespace("scan");
     for key in ["a", "b", "c"] {
         storage
-            .append(
-                "test",
-                "append",
-                "entry",
-                ns.clone(),
-                key,
-                1,
-                vec![1],
-                None,
-                None,
-            )
+            .append("test", "append", "entry", ns.clone(), key, 1, vec![1], None)
             .await
             .unwrap();
     }
@@ -1083,7 +1060,6 @@ async fn reclamation_drains_pools_and_preserves_all_epochs_for_recreation() {
             1,
             vec![9],
             Some(ShardEpoch(31)),
-            None,
         )
         .await
         .unwrap();
@@ -1200,7 +1176,6 @@ async fn reclamation_drains_pools_and_preserves_all_epochs_for_recreation() {
                 1,
                 vec![3],
                 Some(ShardEpoch(31)),
-                None
             )
             .await,
         Err(IndexedStorageError::Fenced {
@@ -1218,7 +1193,6 @@ async fn reclamation_drains_pools_and_preserves_all_epochs_for_recreation() {
             1,
             vec![4],
             Some(ShardEpoch(41)),
-            None,
         )
         .await
         .unwrap();
@@ -1233,7 +1207,6 @@ async fn reclamation_drains_pools_and_preserves_all_epochs_for_recreation() {
                 1,
                 vec![8],
                 Some(ShardEpoch(41)),
-                None
             )
             .await,
         Err(IndexedStorageError::Fenced {
@@ -1291,9 +1264,7 @@ async fn staged_rows_other_keys_and_presence_markers_prevent_reclamation() {
         (ns.clone(), "other", vec![11]),
     ] {
         storage
-            .append(
-                "test", "append", "entry", namespace, key, 1, bytes, None, None,
-            )
+            .append("test", "append", "entry", namespace, key, 1, bytes, None)
             .await
             .unwrap();
     }
@@ -1305,7 +1276,7 @@ async fn staged_rows_other_keys_and_presence_markers_prevent_reclamation() {
         .unwrap();
     assert!(path.exists());
     storage
-        .discard_stage("test", "delete", stage, "stage", None)
+        .delete("test", "delete", stage, "stage")
         .await
         .unwrap();
     assert!(path.exists());
@@ -1367,7 +1338,6 @@ async fn compressed_prefix_reclaims_and_retains_writer_epoch() {
             5,
             vec![99],
             Some(ShardEpoch(17)),
-            None,
         )
         .await
         .unwrap();
@@ -1416,7 +1386,6 @@ async fn compressed_prefix_reclaims_and_retains_writer_epoch() {
             6,
             vec![101],
             Some(ShardEpoch(17)),
-            None,
         )
         .await
         .unwrap();
@@ -1451,7 +1420,6 @@ async fn snapshots_are_authoritative_over_leftovers_including_empty_and_partial_
                 "leftover",
                 1,
                 vec![6],
-                None,
                 None,
             )
             .await
@@ -1488,7 +1456,6 @@ async fn snapshots_are_authoritative_over_leftovers_including_empty_and_partial_
                 "new",
                 1,
                 vec![12],
-                None,
                 None,
             )
             .await
@@ -1738,7 +1705,6 @@ async fn committed_snapshot_save_error_evicts_cache_and_keeps_snapshot_authority
             1,
             vec![15],
             None,
-            None,
         )
         .await
         .unwrap();
@@ -1776,7 +1742,6 @@ async fn committed_snapshot_save_error_evicts_cache_and_keeps_snapshot_authority
             "key",
             2,
             vec![91],
-            None,
             None,
         )
         .await
@@ -1835,7 +1800,6 @@ async fn restored_snapshot_delete_failures_do_not_publish_or_append() {
                     1,
                     vec![3],
                     Some(ShardEpoch(67)),
-                    None
                 )
                 .await
                 .is_err()
@@ -1872,7 +1836,6 @@ async fn restored_snapshot_delete_failures_do_not_publish_or_append() {
                         2,
                         vec![4],
                         Some(ShardEpoch(67)),
-                        None
                     )
                     .await
                     .is_err()
@@ -1892,7 +1855,6 @@ async fn restored_snapshot_delete_failures_do_not_publish_or_append() {
                         2,
                         vec![4],
                         Some(ShardEpoch(66)),
-                        None
                     )
                     .await,
                 Err(IndexedStorageError::Fenced {
@@ -1910,7 +1872,6 @@ async fn restored_snapshot_delete_failures_do_not_publish_or_append() {
                     2,
                     vec![5],
                     Some(ShardEpoch(67)),
-                    None,
                 )
                 .await
                 .unwrap();
@@ -1939,7 +1900,6 @@ async fn metadata_save_failure_evicts_before_poison_and_never_unlinks() {
             "key",
             1,
             vec![15],
-            None,
             None,
         )
         .await
@@ -1982,7 +1942,6 @@ async fn restoration_failure_keeps_snapshot_and_registered_unpublished_pools() {
                 1,
                 vec![3],
                 None,
-                None
             )
             .await
             .is_err()
@@ -2002,7 +1961,7 @@ async fn restoration_failure_keeps_snapshot_and_registered_unpublished_pools() {
     );
     assert!(
         storage
-            .append("test", "append", "entry", ns, "key", 1, vec![4], None, None)
+            .append("test", "append", "entry", ns, "key", 1, vec![4], None)
             .await
             .is_err()
     );
@@ -2017,7 +1976,7 @@ async fn deletion_dirty_listing_is_stable_for_resume_and_refreshes_next_walk() {
     let second = oplog_namespace("listing-second");
     for (ns, key) in [(first.clone(), "alpha"), (second.clone(), "zeta")] {
         storage
-            .append("test", "append", "entry", ns, key, 1, vec![1], None, None)
+            .append("test", "append", "entry", ns, key, 1, vec![1], None)
             .await
             .unwrap();
     }
@@ -2110,4 +2069,90 @@ fn every_database_file_maps_to_the_listing_of_its_namespace() {
             );
         }
     }
+}
+
+#[test]
+async fn canonical_stage_key_uses_target_database_and_move_ignores_epoch() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false);
+    let primary = oplog_namespace("stage-routing-target");
+    let IndexedStorageNamespace::OpLog {
+        owned_agent_id: owned,
+        agent_mode,
+    } = primary.clone()
+    else {
+        unreachable!()
+    };
+    let staged = IndexedStorageNamespace::StagedOpLog {
+        owned_agent_id: owned.clone(),
+        agent_mode,
+    };
+    let stage_owner = OwnedAgentId::new(owned.environment_id, &AgentId::from_parts(3, 17));
+    let source_key = stage_owner.storage_key();
+    let target_key = owned.storage_key();
+    let target_db = MultiSqliteIndexedStorage::namespace_to_db(&primary);
+    let stage_db =
+        MultiSqliteIndexedStorage::namespace_to_db(&IndexedStorageNamespace::StagedOpLog {
+            owned_agent_id: stage_owner,
+            agent_mode,
+        });
+    assert_ne!(target_db, stage_db);
+    assert_eq!(
+        MultiSqliteIndexedStorage::namespace_to_db(&staged),
+        target_db
+    );
+    storage
+        .append(
+            "test",
+            "stage",
+            "entry",
+            staged.clone(),
+            &source_key,
+            1,
+            vec![42],
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(storage.root.root_dir.join(&target_db).exists());
+    assert!(!storage.root.root_dir.join(&stage_db).exists());
+    assert!(
+        !storage
+            .exists("test", "hidden", primary.clone(), &target_key)
+            .await
+            .unwrap()
+    );
+    assert!(
+        storage
+            .move_if_absent(
+                "test",
+                "publish",
+                staged.clone(),
+                &source_key,
+                primary.clone(),
+                &target_key,
+                1,
+                Some(ShardEpoch(99))
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        !storage
+            .exists("test", "moved", staged.clone(), &source_key)
+            .await
+            .unwrap()
+    );
+    storage
+        .delete("test", "discard", staged, &source_key)
+        .await
+        .unwrap();
+    assert_eq!(
+        storage
+            .read("test", "published", "entry", primary, &target_key, 1, 1)
+            .await
+            .unwrap(),
+        vec![(1, vec![42])]
+    );
+    assert!(!storage.root.root_dir.join(stage_db).exists());
 }

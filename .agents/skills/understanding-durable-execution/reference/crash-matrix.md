@@ -232,7 +232,7 @@ stages do not.
 
 ## Seal, unseal and tombstone GC (`services/oplog/seal/`, `worker/persistence.rs`)
 
-Indexed data presence wins over records. Bare epoch rows and stage reservations are not presence. Reads revalidate presence and both marker generations around a whole authority attempt; a changed observation retries instead of accepting a release/unseal ABA gap.
+Indexed data presence wins over records. Bare epoch rows are not presence. Staged rows use a synthetic stage key and neither count as target presence nor match target release. A crashed stage can leave only stage-keyed rows, which do not block target creation or publication. Reads revalidate presence and both marker generations around a whole authority attempt; a changed observation retries instead of accepting a release/unseal ABA gap.
 
 | Crash window | Durable state | Recovery and invariant |
 |---|---|---|

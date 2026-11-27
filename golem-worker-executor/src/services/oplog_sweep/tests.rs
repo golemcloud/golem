@@ -531,43 +531,6 @@ impl IndexedStorage for FixedPages {
         self.inner.supports_release()
     }
 
-    async fn reserve_stage(
-        &self,
-        svc_name: &'static str,
-        api_name: &'static str,
-        owned_agent_id: &OwnedAgentId,
-        stage_id: uuid::Uuid,
-    ) -> Result<Option<i64>, IndexedStorageError> {
-        self.inner
-            .reserve_stage(svc_name, api_name, owned_agent_id, stage_id)
-            .await
-    }
-
-    async fn remove_stage_reservation(
-        &self,
-        svc_name: &'static str,
-        api_name: &'static str,
-        owned_agent_id: &OwnedAgentId,
-        token: Option<i64>,
-    ) -> Result<bool, IndexedStorageError> {
-        self.inner
-            .remove_stage_reservation(svc_name, api_name, owned_agent_id, token)
-            .await
-    }
-
-    async fn discard_stage(
-        &self,
-        svc_name: &'static str,
-        api_name: &'static str,
-        namespace: IndexedStorageNamespace,
-        key: &str,
-        stage_token: Option<i64>,
-    ) -> Result<(), IndexedStorageError> {
-        self.inner
-            .discard_stage(svc_name, api_name, namespace, key, stage_token)
-            .await
-    }
-
     async fn observe_agent(
         &self,
         svc_name: &'static str,
@@ -729,7 +692,6 @@ impl IndexedStorage for FixedPages {
         id: u64,
         value: Vec<u8>,
         expected_epoch: Option<golem_common::model::ShardEpoch>,
-        stage_token: Option<i64>,
     ) -> Result<(), IndexedStorageError> {
         self.inner
             .append(
@@ -741,7 +703,6 @@ impl IndexedStorage for FixedPages {
                 id,
                 value,
                 expected_epoch,
-                stage_token,
             )
             .await
     }
@@ -755,7 +716,6 @@ impl IndexedStorage for FixedPages {
         key: &str,
         pairs: Arc<[(u64, bytes::Bytes)]>,
         expected_epoch: Option<golem_common::model::ShardEpoch>,
-        stage_token: Option<i64>,
     ) -> Result<(), IndexedStorageError> {
         self.inner
             .append_many(
@@ -766,7 +726,6 @@ impl IndexedStorage for FixedPages {
                 key,
                 pairs,
                 expected_epoch,
-                stage_token,
             )
             .await
     }
@@ -780,7 +739,7 @@ impl IndexedStorage for FixedPages {
         target_namespace: IndexedStorageNamespace,
         target_key: &str,
         expected_last_id: u64,
-        stage_token: Option<i64>,
+        expected_epoch: Option<golem_common::model::ShardEpoch>,
     ) -> Result<bool, IndexedStorageError> {
         self.inner
             .move_if_absent(
@@ -791,7 +750,7 @@ impl IndexedStorage for FixedPages {
                 target_namespace,
                 target_key,
                 expected_last_id,
-                stage_token,
+                expected_epoch,
             )
             .await
     }

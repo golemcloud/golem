@@ -4,10 +4,7 @@
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at http://license.golem.cloud/LICENSE
 
-use super::{
-    CopiedSourceOplog, DefaultWorkerFork, StageAdmission, StageError, admission,
-    admission::Admission, stream_cut,
-};
+use super::{CopiedSourceOplog, DefaultWorkerFork, admission, admission::Admission, stream_cut};
 use crate::durable_host::durable_stream::DurableStreamStore;
 use crate::filesystem_snapshot::AgentSnapshots;
 use crate::services::HasOplog;
@@ -49,16 +46,6 @@ pub(super) use golem_common::model::durable_stream::StreamExportForkCandidate as
 enum Error {
     Rejected(ForkStreamSlotRejection),
     Worker(WorkerExecutorError),
-    StageInvalidated { key: String },
-}
-
-impl From<StageError> for Error {
-    fn from(error: StageError) -> Self {
-        match error {
-            StageError::Invalidated { key } => Self::StageInvalidated { key },
-            StageError::Worker(error) => Self::Worker(error),
-        }
-    }
 }
 
 impl From<WorkerExecutorError> for Error {
@@ -86,7 +73,7 @@ impl From<DurableStreamRemoteError<WorkerExecutorError>> for Error {
 
 impl From<crate::services::oplog::OplogError> for Error {
     fn from(error: crate::services::oplog::OplogError) -> Self {
-        StageError::from(error).into()
+        Self::Worker(error.into())
     }
 }
 
@@ -106,10 +93,6 @@ pub(super) async fn fork<Ctx: WorkerCtx>(
         Ok(success) => fork_stream_slot_response::Result::Success(success),
         Err(Error::Rejected(rejection)) => fork_stream_slot_response::Result::Rejected(rejection),
         Err(Error::Worker(error)) => fork_stream_slot_response::Result::Failure(error.into()),
-        Err(Error::StageInvalidated { key }) => fork_stream_slot_response::Result::Failure(
-            WorkerExecutorError::from(crate::services::oplog::OplogError::StageInvalidated { key })
-                .into(),
-        ),
     };
     ForkStreamSlotResponse {
         result: Some(result),
@@ -272,10 +255,9 @@ async fn execute<Ctx: WorkerCtx>(
         return Ok(success);
     }
     let mut stage_id = Uuid::new_v4();
-    let mut stage_token = None;
     let result = async {
         // Stage before charging limits. A rejected byte budget never consumes admission.
-        let staged = stage(
+        let (mut oplog, copied_bytes, mut target_fingerprint, mut baseline) = stage(
             service,
             &source,
             &target_id,
@@ -285,16 +267,8 @@ async fn execute<Ctx: WorkerCtx>(
             &candidate,
             request.max_copied_bytes,
             &fork_request,
-            &mut stage_token,
         )
         .await?;
-        let (mut oplog, copied_bytes, mut target_fingerprint, mut baseline) = match staged {
-            StageAdmission::Created(copied) => copied,
-            StageAdmission::Refused => {
-                return refused_stage(service.oplog_service.as_ref(), &target, request, &source_id)
-                    .await;
-            }
-        };
         // A source without the snapshot of the baseline holds no reservation.
         if let Some(refused) = source_baseline_refusal(
             service,
@@ -338,18 +312,10 @@ async fn execute<Ctx: WorkerCtx>(
         };
         if winner != candidate {
             drop(oplog);
-            super::discard_stage(
-                service.oplog_service.as_ref(),
-                &target,
-                stage_id,
-                stage_token,
-            )
-            .await
-            .map_err(WorkerExecutorError::runtime)?;
+            super::discard_stage(service.oplog_service.as_ref(), &target, stage_id).await;
             stage_id = Uuid::new_v4();
-            stage_token = None;
             candidate = winner;
-            let staged = stage(
+            (oplog, _, target_fingerprint, baseline) = stage(
                 service,
                 &source,
                 &target_id,
@@ -359,21 +325,8 @@ async fn execute<Ctx: WorkerCtx>(
                 &candidate,
                 request.max_copied_bytes,
                 &fork_request,
-                &mut stage_token,
             )
             .await?;
-            (oplog, _, target_fingerprint, baseline) = match staged {
-                StageAdmission::Created(copied) => copied,
-                StageAdmission::Refused => {
-                    return refused_stage(
-                        service.oplog_service.as_ref(),
-                        &target,
-                        request,
-                        &source_id,
-                    )
-                    .await;
-                }
-            };
             if let Some(refused) = source_baseline_refusal(
                 service,
                 &source_snapshots,
@@ -436,7 +389,6 @@ async fn execute<Ctx: WorkerCtx>(
         .await?;
         oplog.commit(CommitLevel::Always).await?;
         let last = oplog.current_oplog_index().await;
-        let stage_token = oplog.stage_token();
         drop(oplog);
         let candidate = &candidate;
         let target = &target;
@@ -447,12 +399,7 @@ async fn execute<Ctx: WorkerCtx>(
                     async move {
                         let outcome = service
                             .oplog_service
-                            .publish_staged(
-                                target,
-                                AgentMode::Durable,
-                                publication.with_stage_token(stage_token),
-                                last,
-                            )
+                            .publish_staged(target, AgentMode::Durable, publication, last)
                             .await;
                         if let Ok(true) = outcome {
                             return PublishFound::Published(Ok(response(
@@ -497,23 +444,8 @@ async fn execute<Ctx: WorkerCtx>(
         published
     }
     .await;
-    let result = reconcile_invalidated_stage(
-        result,
-        service.oplog_service.as_ref(),
-        &target,
-        request,
-        &source_id,
-    )
-    .await;
-    let cleanup = super::discard_stage(
-        service.oplog_service.as_ref(),
-        &target,
-        stage_id,
-        stage_token,
-    )
-    .await;
+    super::discard_stage(service.oplog_service.as_ref(), &target, stage_id).await;
     let success = result?;
-    cleanup.map_err(WorkerExecutorError::runtime)?;
     resume(service, &target, &auth).await?;
     Ok(success)
 }
@@ -538,44 +470,6 @@ fn receipt_answer(
         true,
         &receipt.initialized.session_key,
     ))
-}
-
-async fn reconcile_invalidated_stage(
-    result: Result<ForkStreamSlotSuccess, Error>,
-    service: &dyn OplogService,
-    target: &OwnedAgentId,
-    request: &ForkStreamSlotRequest,
-    source: &AgentId,
-) -> Result<ForkStreamSlotSuccess, Error> {
-    match result {
-        Err(Error::StageInvalidated { .. }) => {
-            refused_stage(service, target, request, source).await
-        }
-        result => result,
-    }
-}
-
-async fn refused_stage(
-    service: &dyn OplogService,
-    target: &OwnedAgentId,
-    request: &ForkStreamSlotRequest,
-    source: &AgentId,
-) -> Result<ForkStreamSlotSuccess, Error> {
-    if let Some(receipt) = creation_receipt(service, target).await? {
-        return receipt_answer(&receipt, request, source, Reason::Conflict);
-    }
-    if service.exists(target, AgentMode::Durable).await?
-        || service.exists(target, AgentMode::Ephemeral).await?
-    {
-        if let Some(receipt) = creation_receipt(service, target).await? {
-            return receipt_answer(&receipt, request, source, Reason::Conflict);
-        }
-        return Err(reject(Reason::Conflict));
-    }
-    Err(WorkerExecutorError::recovery_required(format!(
-        "Export fork stage admission for {target} was refused without a visible target"
-    ))
-    .into())
 }
 
 /// The answer of a fork whose source does not hold the snapshot `baseline` of the baseline of
@@ -692,8 +586,7 @@ async fn stage<Ctx: WorkerCtx>(
     candidate: &Candidate,
     max_bytes: u64,
     fork_request: &CreateRequest,
-    stage_token: &mut Option<i64>,
-) -> Result<StageAdmission<CopiedSourceOplog>, Error> {
+) -> Result<CopiedSourceOplog, Error> {
     service
         .copy_source_oplog(
             account,
@@ -707,11 +600,10 @@ async fn stage<Ctx: WorkerCtx>(
             Some(max_bytes),
             Some(candidate),
             fork_request,
-            stage_token,
         )
         .await
         .map_err(|error| match error {
-            StageError::Worker(error) if error.to_string().contains("fork copied bytes") => {
+            error if error.to_string().contains("fork copied bytes") => {
                 Error::Rejected(ForkStreamSlotRejection {
                     reason: Reason::TooLarge as i32,
                     copied_bytes: max_bytes.saturating_add(1),
@@ -1208,8 +1100,9 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
-    async fn export_stage_refusal_reconciles_publication_after_preflight() {
+    async fn export_publication_receipt_survives_parallel_stage_writes_and_cleanup() {
         use super::super::tests::StageRace;
+        use crate::services::oplog::StagePublication;
         for (matching, expired) in [(true, false), (false, false), (true, true)] {
             for write in [None, Some("receipt"), Some("commit")] {
                 let race = StageRace::new().await;
@@ -1284,11 +1177,13 @@ mod tests {
                     retained_through: None,
                     initial: None,
                 };
-                let answer = if let Some(write) = write {
-                    let (stage_id, stage) = race.hidden_stage().await;
+                let (stage_id, stage) = race.hidden_stage().await;
+                if write.is_some() {
                     stage.add(OplogEntry::suspend()).await.unwrap();
-                    race.discard(stage_id, stage.stage_token()).await;
-                    race.publish(hash, Some(export), Some(initialized)).await;
+                    stage.commit(CommitLevel::Always).await.unwrap();
+                }
+                race.publish(hash, Some(export), Some(initialized)).await;
+                if let Some(write) = write {
                     let result: Result<ForkStreamSlotSuccess, Error> = async {
                         if write == "receipt" {
                             append_target_initialization(
@@ -1309,27 +1204,29 @@ mod tests {
                         ))
                     }
                     .await;
+                    result.unwrap();
+                    stage.commit(CommitLevel::Always).await.unwrap();
+                    let _lifecycle = race.service.lock_lifecycle(&race.target.agent_id).await;
                     assert!(
-                        matches!(&result, Err(Error::StageInvalidated { key }) if !key.is_empty()),
-                        "{write}: {result:?}"
-                    );
-                    reconcile_invalidated_stage(
-                        result,
-                        &race.service,
-                        &race.target,
-                        &request,
-                        &source,
-                    )
-                    .await
-                } else {
-                    assert!(matches!(
-                        race.admit_after(race.publish(hash, Some(export), Some(initialized)))
+                        !race
+                            .service
+                            .publish_staged(
+                                &race.target,
+                                AgentMode::Durable,
+                                StagePublication::for_tests(stage_id),
+                                stage.current_oplog_index().await,
+                            )
                             .await
-                            .unwrap(),
-                        StageAdmission::Refused
-                    ));
-                    refused_stage(&race.service, &race.target, &request, &source).await
-                };
+                            .unwrap()
+                    );
+                }
+                drop(stage);
+                race.discard(stage_id).await;
+                let published = creation_receipt(&race.service, &race.target)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let answer = receipt_answer(&published, &request, &source, Reason::Conflict);
                 if matching && !expired {
                     let success = answer.unwrap();
                     assert!(success.replayed);
@@ -1341,17 +1238,7 @@ mod tests {
                         )),
                         Error::from(WorkerExecutorError::recovery_required("unrelated recovery")),
                     ] {
-                        assert!(matches!(
-                            reconcile_invalidated_stage(
-                                Err(error),
-                                &race.service,
-                                &race.target,
-                                &request,
-                                &source
-                            )
-                            .await,
-                            Err(Error::Worker(_))
-                        ));
+                        assert!(matches!(error, Error::Worker(_)));
                     }
                 } else {
                     assert_eq!(rejected(answer), Some(Reason::Conflict as i32));
@@ -1361,53 +1248,42 @@ mod tests {
     }
 
     #[test]
-    async fn export_stage_admission_without_a_visible_target_remains_retryable() {
+    async fn parallel_export_stages_do_not_create_a_visible_receipt() {
         use super::super::tests::StageRace;
         let race = StageRace::new().await;
-        let StageAdmission::Created(hidden) = race.admit_after(async {}).await.unwrap() else {
-            panic!("the first stage must be admitted");
-        };
+        let (stage_id, hidden) = race.hidden_stage().await;
         hidden.add(OplogEntry::suspend()).await.unwrap();
         hidden.commit(CommitLevel::Always).await.unwrap();
-        assert!(matches!(
-            race.admit_after(async {}).await.unwrap(),
-            StageAdmission::Refused
-        ));
-        let answer = refused_stage(
-            &race.service,
-            &race.target,
-            &ForkStreamSlotRequest::default(),
-            &AgentId::from_parts(7, 2),
-        )
-        .await;
-        assert!(matches!(
-            answer,
-            Err(Error::Worker(WorkerExecutorError::RecoveryRequired { .. }))
-        ));
+        let (parallel_id, parallel) = race.hidden_stage().await;
+        parallel.add(OplogEntry::suspend()).await.unwrap();
+        parallel.commit(CommitLevel::Always).await.unwrap();
+        assert!(
+            creation_receipt(&race.service, &race.target)
+                .await
+                .unwrap()
+                .is_none()
+        );
         drop(hidden);
+        drop(parallel);
+        race.discard(stage_id).await;
+        race.discard(parallel_id).await;
     }
 
     #[test]
-    async fn export_stage_invalidation_without_a_visible_target_remains_retryable() {
+    async fn discarded_export_stage_does_not_create_a_visible_receipt() {
         use super::super::tests::StageRace;
         let race = StageRace::new().await;
         let (stage_id, stage) = race.hidden_stage().await;
         stage.add(OplogEntry::suspend()).await.unwrap();
-        race.discard(stage_id, stage.stage_token()).await;
-        let error = stage.commit(CommitLevel::Always).await.unwrap_err();
-        let error = Error::from(error);
-        assert!(matches!(&error, Error::StageInvalidated { .. }));
-        assert!(matches!(
-            reconcile_invalidated_stage(
-                Err(error),
-                &race.service,
-                &race.target,
-                &ForkStreamSlotRequest::default(),
-                &AgentId::from_parts(7, 2),
-            )
-            .await,
-            Err(Error::Worker(WorkerExecutorError::RecoveryRequired { .. })),
-        ));
+        stage.commit(CommitLevel::Always).await.unwrap();
+        drop(stage);
+        race.discard(stage_id).await;
+        assert!(
+            creation_receipt(&race.service, &race.target)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// A creation receipt of no export, which is `live` or not.
@@ -1503,7 +1379,6 @@ mod tests {
                 .map(|answer| match answer {
                     Err(Error::Rejected(rejection)) => format!("rejected {}", rejection.reason),
                     Err(Error::Worker(error)) => format!("{error}"),
-                    Err(Error::StageInvalidated { key }) => format!("invalidated {key}"),
                     Ok(_) => "success".to_string(),
                 })
         };
@@ -1551,7 +1426,6 @@ mod tests {
         ) {
             Err(Error::Rejected(rejection)) => format!("rejected {}", rejection.reason),
             Err(Error::Worker(error)) => format!("{error}"),
-            Err(Error::StageInvalidated { key }) => format!("invalidated {key}"),
             Ok(_) => "success".to_string(),
         };
 

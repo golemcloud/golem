@@ -182,30 +182,12 @@ impl PostgresIndexedStorage {
         }
     }
 
-    fn key(namespace: &mut String, key: &str) -> Result<(Uuid, Uuid), IndexedStorageError> {
-        let (key, stage) = match key.split_once('#') {
-            Some((key, stage)) if namespace.ends_with("-worker-staged-oplog") => {
-                let parsed = Uuid::parse_str(stage).map_err(|_| {
-                    IndexedStorageError::Other("invalid Postgres staged oplog key".into())
-                })?;
-                if parsed.to_string() != stage {
-                    return Err(IndexedStorageError::Other(
-                        "noncanonical Postgres stage UUID".into(),
-                    ));
-                }
-                (key, Some(parsed))
-            }
-            _ => (key, None),
-        };
+    fn key(_namespace: &mut String, key: &str) -> Result<(Uuid, Uuid), IndexedStorageError> {
         let owned = golem_common::model::OwnedAgentId::from_storage_key(key).ok_or_else(|| {
             IndexedStorageError::Other(
                 "Postgres indexed storage requires a canonical env/agent key".into(),
             )
         })?;
-        if let Some(stage) = stage {
-            namespace.push('#');
-            namespace.push_str(&stage.to_string());
-        }
         Ok((owned.environment_id.0, owned.agent_id.as_uuid()))
     }
 
@@ -408,7 +390,7 @@ impl PostgresIndexedStorage {
     ) -> Result<Vec<(String, i64)>, RepoError> {
         tx.fetch_all_as(
             sqlx::query_as(
-                "SELECT namespace, epoch FROM indexed_key_epoch WHERE env = $1 AND agent = $2 AND (namespace LIKE 'durable-worker-%' OR namespace LIKE 'ephemeral-worker-%') ORDER BY namespace FOR UPDATE;",
+                "SELECT namespace, epoch FROM indexed_key_epoch WHERE env = $1 AND agent = $2 ORDER BY namespace FOR UPDATE;",
             ).bind(env).bind(agent),
         ).await
     }
@@ -452,51 +434,6 @@ impl PostgresIndexedStorage {
 impl IndexedStorage for PostgresIndexedStorage {
     fn supports_release(&self) -> bool {
         true
-    }
-
-    async fn reserve_stage(
-        &self,
-        svc_name: &'static str,
-        api_name: &'static str,
-        owned_agent_id: &OwnedAgentId,
-        _stage_id: Uuid,
-    ) -> Result<Option<i64>, IndexedStorageError> {
-        let _permit = self.acquire_permit().await;
-        let env = owned_agent_id.environment_id.0;
-        let agent = owned_agent_id.agent_id.as_uuid();
-        let token = super::fresh_stage_token();
-        self.pool.with_tx_err::<Option<i64>, FencedTxError, _>(svc_name, api_name, |tx| {
-            async move {
-                Self::lock_agent(tx, env, agent).await?;
-                // Resident fenced writes hold their epoch row, not the advisory lock.
-                Self::locked_agent_epochs(tx, env, agent).await?;
-                let (present,): (bool,) = tx.fetch_one_as(sqlx::query_as(
-                    "SELECT EXISTS(SELECT 1 FROM index_storage WHERE env = $1 AND agent = $2);"
-                ).bind(env).bind(agent)).await?;
-                if present { return Ok(None); }
-                tx.execute(sqlx::query("INSERT INTO indexed_key_epoch (namespace, env, agent, epoch) VALUES ($1, $2, $3, $4) ON CONFLICT (namespace, env, agent) DO UPDATE SET epoch = EXCLUDED.epoch;")
-                    .bind(super::STAGE_RESERVATION_NAMESPACE).bind(env).bind(agent).bind(token)).await?;
-                Ok(Some(token))
-            }.boxed()
-        }).await.map_err(|err| err.into_indexed_storage_error(Self::classify_repo_error_general))
-    }
-
-    async fn remove_stage_reservation(
-        &self,
-        svc_name: &'static str,
-        api_name: &'static str,
-        owned_agent_id: &OwnedAgentId,
-        token: Option<i64>,
-    ) -> Result<bool, IndexedStorageError> {
-        let _permit = self.acquire_permit().await;
-        let env = owned_agent_id.environment_id.0;
-        let agent = owned_agent_id.agent_id.as_uuid();
-        self.pool.with_tx(svc_name, api_name, |tx| Box::pin(async move {
-            Self::lock_agent(tx, env, agent).await?;
-            let result = tx.execute(sqlx::query("DELETE FROM indexed_key_epoch WHERE namespace = $1 AND env = $2 AND agent = $3 AND ($4::bigint IS NULL OR epoch = $4);")
-                .bind(super::STAGE_RESERVATION_NAMESPACE).bind(env).bind(agent).bind(token)).await?;
-            Ok(result.rows_affected() > 0)
-        })).await.map_err(Self::classify_repo_error_general)
     }
 
     async fn observe_agent(
@@ -582,7 +519,6 @@ impl IndexedStorage for PostgresIndexedStorage {
                     sqlx::query_as("SELECT namespace, id, value FROM index_storage WHERE env = $1 AND agent = $2 ORDER BY namespace, id;")
                         .bind(env).bind(agent)).await?;
                 if rows.is_empty() && epochs.is_empty() {
-                    tx.execute(sqlx::query("DELETE FROM indexed_key_epoch WHERE namespace = $1 AND env = $2 AND agent = $3;").bind(super::STAGE_RESERVATION_NAMESPACE).bind(env).bind(agent)).await?;
                     return Ok(ReleaseAgentResult::Released);
                 }
                 FencedTxError::check_record(&key, epoch,
@@ -613,9 +549,8 @@ impl IndexedStorage for PostgresIndexedStorage {
                 }
                 tx.execute(sqlx::query(Self::DELETE_AGENT_ROWS_QUERY)
                     .bind(env).bind(agent)).await?;
-                tx.execute(sqlx::query("DELETE FROM indexed_key_epoch WHERE env = $1 AND agent = $2 AND (namespace LIKE 'durable-worker-%' OR namespace LIKE 'ephemeral-worker-%');")
+                tx.execute(sqlx::query("DELETE FROM indexed_key_epoch WHERE env = $1 AND agent = $2;")
                     .bind(env).bind(agent)).await?;
-                tx.execute(sqlx::query("DELETE FROM indexed_key_epoch WHERE namespace = $1 AND env = $2 AND agent = $3;").bind(super::STAGE_RESERVATION_NAMESPACE).bind(env).bind(agent)).await?;
                 Ok(ReleaseAgentResult::Released)
             }.boxed()
         }).await.map_err(|err| err.into_indexed_storage_error(Self::classify_repo_error_general))
@@ -679,9 +614,6 @@ impl IndexedStorage for PostgresIndexedStorage {
                     if rows == expected_rows && epochs.iter().all(|(_, stored)| *stored == epoch_i64)
                         && configured.iter().all(|namespace| epochs.iter().any(|(stored, _)| stored == namespace))
                     {
-                        if Self::stored_epoch(tx, super::STAGE_RESERVATION_NAMESPACE, env, agent).await?.is_some() {
-                            tx.execute(sqlx::query("DELETE FROM indexed_key_epoch WHERE namespace = $1 AND env = $2 AND agent = $3;").bind(super::STAGE_RESERVATION_NAMESPACE).bind(env).bind(agent)).await?;
-                        }
                         return Ok(UnsealAgentResult::Unsealed);
                     }
                     return Ok(UnsealAgentResult::AlreadyPresent);
@@ -714,7 +646,6 @@ impl IndexedStorage for PostgresIndexedStorage {
                     tx.execute(sqlx::query("INSERT INTO index_storage (namespace, env, agent, id, value) VALUES ($1, $2, $3, 0, $4);")
                         .bind(namespace).bind(env).bind(agent).bind(value)).await?;
                 }
-                tx.execute(sqlx::query("DELETE FROM indexed_key_epoch WHERE namespace = $1 AND env = $2 AND agent = $3;").bind(super::STAGE_RESERVATION_NAMESPACE).bind(env).bind(agent)).await?;
                 let (in_time,): (bool,) = tx.fetch_one_as(sqlx::query_as("SELECT clock_timestamp() < $1;").bind(deadline)).await?;
                 if !in_time {
                     return Err(UnsealTxError::Expired);
@@ -884,7 +815,6 @@ impl IndexedStorage for PostgresIndexedStorage {
         id: u64,
         value: Vec<u8>,
         expected_epoch: Option<ShardEpoch>,
-        stage_token: Option<i64>,
     ) -> Result<(), IndexedStorageError> {
         self.append_many(
             svc_name,
@@ -894,7 +824,6 @@ impl IndexedStorage for PostgresIndexedStorage {
             key,
             vec![(id, Bytes::from(value))].into(),
             expected_epoch,
-            stage_token,
         )
         .await
     }
@@ -908,12 +837,8 @@ impl IndexedStorage for PostgresIndexedStorage {
         key: &str,
         pairs: Arc<[(u64, Bytes)]>,
         expected_epoch: Option<ShardEpoch>,
-        stage_token: Option<i64>,
     ) -> Result<(), IndexedStorageError> {
-        let staged = matches!(namespace, IndexedStorageNamespace::StagedOpLog { .. });
-        let initial = matches!(namespace, IndexedStorageNamespace::OpLog { .. })
-            && pairs.iter().any(|(id, _)| *id == 1);
-        if pairs.is_empty() && !staged {
+        if pairs.is_empty() {
             return Ok(());
         }
         let _permit = self.acquire_permit().await;
@@ -935,7 +860,7 @@ impl IndexedStorage for PostgresIndexedStorage {
             Self::to_i64(*id, "id")?;
         }
 
-        if expected_epoch.is_none() && !staged && !initial {
+        if expected_epoch.is_none() {
             return self
                 .pool
                 .with_tx(svc_name, api_name, |tx| {
@@ -964,8 +889,6 @@ impl IndexedStorage for PostgresIndexedStorage {
 
         if let Some(expected) = expected_epoch
             && pairs.len() <= Self::APPEND_MANY_CHUNK_SIZE
-            && !staged
-            && !initial
         {
             // The implicit transaction holds the epoch row through the insert and commit.
             // Materialize the locked row before filtering so refusals retain the stored epoch.
@@ -1018,13 +941,6 @@ impl IndexedStorage for PostgresIndexedStorage {
                     // Inside the insert transaction, and holding the row, so a writer that has
                     // lost the shard cannot slip a batch in between the check and the insert.
                     // `FOR UPDATE` is what serialises two executors racing over the same oplog.
-                    if staged || initial {
-                        Self::lock_agent(tx, env, agent).await?;
-                    }
-                    if staged {
-                        let stored = Self::stored_epoch(tx, super::STAGE_RESERVATION_NAMESPACE, env, agent).await?;
-                        FencedTxError::check_stage_token(&key, stage_token, stored)?;
-                    }
                     if let Some(expected) = expected_epoch {
                         Self::check_epoch(tx, &namespace, &key, env, agent, expected).await?;
                     }
@@ -1047,9 +963,6 @@ impl IndexedStorage for PostgresIndexedStorage {
                         tx.execute(query).await?;
                     }
 
-                    if initial {
-                        tx.execute(sqlx::query("DELETE FROM indexed_key_epoch WHERE namespace = $1 AND env = $2 AND agent = $3;").bind(super::STAGE_RESERVATION_NAMESPACE).bind(env).bind(agent)).await?;
-                    }
                     Ok(())
                 }
                 .boxed()
@@ -1082,13 +995,7 @@ impl IndexedStorage for PostgresIndexedStorage {
         let epoch = Self::to_i64(new_epoch.0, "epoch")?;
         let mut presence = vec![namespace.clone(), format!("{namespace}-present")];
         for candidate in presence_namespaces {
-            let mut candidate = Self::namespace(candidate.clone());
-            if candidate.ends_with("-worker-staged-oplog")
-                && let Some((_, stage)) = namespace.split_once('#')
-            {
-                candidate.push('#');
-                candidate.push_str(stage);
-            }
+            let candidate = Self::namespace(candidate.clone());
             presence.push(format!("{candidate}-present"));
             presence.push(candidate);
         }
@@ -1162,14 +1069,13 @@ impl IndexedStorage for PostgresIndexedStorage {
                 )
             }
         };
-        let staged = matches!(&namespace, IndexedStorageNamespace::StagedOpLog { .. });
         let mut namespace = Self::namespace(namespace);
         let (env, agent) = Self::key(&mut namespace, key)?;
         let key = key.to_string();
         self.pool
             .with_tx_err::<(), FencedTxError, _>(svc_name, api_name, |tx| {
                 async move {
-                    if expected_epoch.is_none() || staged {
+                    if expected_epoch.is_none() {
                         Self::lock_agent(tx, env, agent).await?;
                     } else if retain_epoch {
                         Self::prepare_agent_transaction(tx).await?;
@@ -1312,7 +1218,7 @@ impl IndexedStorage for PostgresIndexedStorage {
         target_namespace: IndexedStorageNamespace,
         target_key: &str,
         expected_last_id: u64,
-        stage_token: Option<i64>,
+        expected_epoch: Option<ShardEpoch>,
     ) -> Result<bool, IndexedStorageError> {
         if expected_last_id == 0 {
             return Err(IndexedStorageError::Other(
@@ -1320,16 +1226,12 @@ impl IndexedStorage for PostgresIndexedStorage {
             ));
         }
         let expected = Self::to_i64(expected_last_id, "expected_last_id")?;
-        let staged = matches!(
-            &source_namespace,
-            IndexedStorageNamespace::StagedOpLog { .. }
-        );
         let mut source_namespace = Self::namespace(source_namespace);
         let mut target_namespace = Self::namespace(target_namespace);
         let (source_env, source_agent) = Self::key(&mut source_namespace, source_key)?;
         let (target_env, target_agent) = Self::key(&mut target_namespace, target_key)?;
         let _permit = self.acquire_permit().await;
-        let source_key = source_key.to_string();
+        let target_key = target_key.to_string();
         let result = self.pool.with_tx_err::<bool, FencedTxError, _>(svc_name, api_name, |tx| async move {
             Self::prepare_agent_transaction(tx).await?;
             let mut locks = vec![Self::agent_lock_key(source_env, source_agent), Self::agent_lock_key(target_env, target_agent)];
@@ -1338,9 +1240,17 @@ impl IndexedStorage for PostgresIndexedStorage {
             for key in locks {
                 Self::lock_agent_key(tx, key).await?;
             }
-            if staged {
-                let stored = Self::stored_epoch(tx, super::STAGE_RESERVATION_NAMESPACE, source_env, source_agent).await?;
-                FencedTxError::check_stage_token(&source_key, stage_token, stored)?;
+            if let Some(expected) = expected_epoch {
+                // Lock every target epoch before the presence check: resident fenced writes
+                // hold their epoch row rather than the advisory lock.
+                let epochs = Self::locked_agent_epochs(tx, target_env, target_agent).await?;
+                FencedTxError::check_record(&target_key, expected,
+                    epochs.iter().find(|(namespace, _)| namespace == &target_namespace).map(|(_, epoch)| *epoch),
+                    Self::negative_epoch_message)?;
+                let (present,): (bool,) = tx.fetch_one_as(sqlx::query_as(
+                    "SELECT EXISTS(SELECT 1 FROM index_storage WHERE env = $1 AND agent = $2);"
+                ).bind(target_env).bind(target_agent)).await?;
+                if present { return Ok(false); }
             }
             let target_exists: (bool,) = tx.fetch_one_as(
                 sqlx::query_as("SELECT EXISTS(SELECT 1 FROM index_storage WHERE namespace IN ($1, $2) AND env = $3 AND agent = $4);")
@@ -1360,9 +1270,6 @@ impl IndexedStorage for PostgresIndexedStorage {
                 .bind(&target_namespace).bind(target_env).bind(target_agent).bind(&source_namespace).bind(source_env).bind(source_agent)).await?;
             tx.execute(sqlx::query("DELETE FROM index_storage WHERE namespace IN ($1, $2) AND env = $3 AND agent = $4;")
                 .bind(&source_namespace).bind(format!("{source_namespace}-present")).bind(source_env).bind(source_agent)).await?;
-            if staged {
-                tx.execute(sqlx::query("DELETE FROM indexed_key_epoch WHERE namespace = $1 AND env = $2 AND agent = $3;").bind(super::STAGE_RESERVATION_NAMESPACE).bind(source_env).bind(source_agent)).await?;
-            }
             Ok(true)
         }.boxed()).await;
         match result {
@@ -1396,30 +1303,6 @@ impl IndexedStorage for PostgresIndexedStorage {
             .await
             .map(|row| row.0 as u64)
             .map_err(Self::classify_repo_error_general)
-    }
-
-    async fn discard_stage(
-        &self,
-        svc_name: &'static str,
-        api_name: &'static str,
-        namespace: IndexedStorageNamespace,
-        key: &str,
-        stage_token: Option<i64>,
-    ) -> Result<(), IndexedStorageError> {
-        let _permit = self.acquire_permit().await;
-        let mut namespace = Self::namespace(namespace);
-        let (env, agent) = Self::key(&mut namespace, key)?;
-        self.pool.with_tx(svc_name, api_name, |tx| async move {
-            Self::lock_agent(tx, env, agent).await?;
-            let stored = Self::stored_epoch(tx, super::STAGE_RESERVATION_NAMESPACE, env, agent).await?;
-            if stage_token.is_some() && stored == stage_token {
-                tx.execute(sqlx::query("DELETE FROM index_storage WHERE namespace IN ($1, $2) AND env = $3 AND agent = $4;")
-                    .bind(format!("{namespace}-present")).bind(namespace).bind(env).bind(agent)).await?;
-                tx.execute(sqlx::query("DELETE FROM indexed_key_epoch WHERE namespace = $1 AND env = $2 AND agent = $3;")
-                    .bind(super::STAGE_RESERVATION_NAMESPACE).bind(env).bind(agent)).await?;
-            }
-            Ok(())
-        }.boxed()).await.map_err(Self::classify_repo_error_general)
     }
 
     async fn delete(
@@ -1600,7 +1483,6 @@ impl IndexedStorage for PostgresIndexedStorage {
             IndexedStorageNamespace::CompressedOpLog { .. }
                 | IndexedStorageNamespace::BlobOplogManifest { .. }
         );
-        let staged = matches!(&namespace, IndexedStorageNamespace::StagedOpLog { .. });
         let mut namespace = Self::namespace(namespace);
         let (env, agent) = Self::key(&mut namespace, key)?;
         let key = key.to_string();
@@ -1616,9 +1498,6 @@ impl IndexedStorage for PostgresIndexedStorage {
                     // Holding the row, as an append does: the whole trim happens inside one
                     // ownership generation, so a stale executor's archive transfer cannot
                     // destroy entries the new owner accepted.
-                    if staged && expected_epoch.is_some() {
-                        Self::lock_agent(tx, env, agent).await?;
-                    }
                     if let Some(expected) = expected_epoch {
                         Self::check_epoch(tx, &namespace, &key, env, agent, expected).await?;
                     } else {

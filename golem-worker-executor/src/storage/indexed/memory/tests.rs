@@ -44,21 +44,16 @@ fn primary_namespace() -> IndexedStorageNamespace {
     }
 }
 
-async fn reserve(storage: &super::InMemoryIndexedStorage) -> (String, i64) {
-    let owned = OwnedAgentId::new(EnvironmentId(Uuid::new_v4()), &AgentId::from_parts(7, 1));
+fn stage_key() -> String {
+    let owned = test_owned_agent_id();
     let stage = Uuid::new_v4();
-    let token = storage
-        .reserve_stage("test", "reserve", &owned, stage)
-        .await
-        .unwrap()
-        .unwrap();
-    (format!("{}#{stage}", owned.storage_key()), token)
+    format!("{}/{stage}", owned.environment_id)
 }
 
 #[test]
 async fn staged_publication_is_atomic_validated_and_hidden() {
     let storage = super::InMemoryIndexedStorage::new();
-    let (stage, token) = reserve(&storage).await;
+    let stage = stage_key();
     for (id, value) in [(1, b"one"), (2, b"two")] {
         storage
             .append(
@@ -70,7 +65,6 @@ async fn staged_publication_is_atomic_validated_and_hidden() {
                 id,
                 value.to_vec(),
                 None,
-                Some(token),
             )
             .await
             .unwrap();
@@ -102,7 +96,7 @@ async fn staged_publication_is_atomic_validated_and_hidden() {
                 primary_namespace(),
                 "target",
                 2,
-                Some(token),
+                None,
             )
             .await
             .unwrap()
@@ -137,7 +131,7 @@ async fn staged_publication_is_atomic_validated_and_hidden() {
         ("gap", vec![(1, b"one".to_vec()), (3, b"three".to_vec())], 3),
         ("tip", vec![(1, b"one".to_vec())], 2),
     ] {
-        let (stage, token) = reserve(&storage).await;
+        let stage = stage_key();
         for (id, value) in pairs {
             storage
                 .append(
@@ -149,7 +143,6 @@ async fn staged_publication_is_atomic_validated_and_hidden() {
                     id,
                     value,
                     None,
-                    Some(token),
                 )
                 .await
                 .unwrap();
@@ -164,7 +157,7 @@ async fn staged_publication_is_atomic_validated_and_hidden() {
                     primary_namespace(),
                     key,
                     tip,
-                    Some(token),
+                    None,
                 )
                 .await
                 .is_err()
@@ -189,12 +182,9 @@ async fn staged_publication_is_atomic_validated_and_hidden() {
 #[test]
 async fn staged_publication_never_overwrites_and_has_one_concurrent_winner() {
     let storage = std::sync::Arc::new(super::InMemoryIndexedStorage::new());
-    let (first, first_token) = reserve(&storage).await;
-    let (second, second_token) = reserve(&storage).await;
-    for (stage, value, token) in [
-        (&first, "first", first_token),
-        (&second, "second", second_token),
-    ] {
+    let first = stage_key();
+    let second = stage_key();
+    for (stage, value) in [(&first, "first"), (&second, "second")] {
         storage
             .append(
                 "test",
@@ -205,7 +195,6 @@ async fn staged_publication_never_overwrites_and_has_one_concurrent_winner() {
                 1,
                 value.as_bytes().to_vec(),
                 None,
-                Some(token),
             )
             .await
             .unwrap();
@@ -223,7 +212,7 @@ async fn staged_publication_never_overwrites_and_has_one_concurrent_winner() {
                     primary_namespace(),
                     "target",
                     1,
-                    Some(first_token),
+                    None,
                 )
                 .await
                 .unwrap()
@@ -242,7 +231,7 @@ async fn staged_publication_never_overwrites_and_has_one_concurrent_winner() {
                     primary_namespace(),
                     "target",
                     1,
-                    Some(second_token),
+                    None,
                 )
                 .await
                 .unwrap()
@@ -278,11 +267,7 @@ async fn staged_publication_never_overwrites_and_has_one_concurrent_winner() {
                 primary_namespace(),
                 "target",
                 1,
-                Some(if before[0].1 == b"first" {
-                    second_token
-                } else {
-                    first_token
-                }),
+                None,
             )
             .await
             .unwrap()
@@ -306,7 +291,7 @@ async fn staged_publication_never_overwrites_and_has_one_concurrent_winner() {
         before
     );
 
-    let (third, third_token) = reserve(&storage).await;
+    let third = stage_key();
     storage
         .append(
             "test",
@@ -317,7 +302,6 @@ async fn staged_publication_never_overwrites_and_has_one_concurrent_winner() {
             1,
             b"staged".to_vec(),
             None,
-            Some(third_token),
         )
         .await
         .unwrap();
@@ -333,7 +317,7 @@ async fn staged_publication_never_overwrites_and_has_one_concurrent_winner() {
                     primary_namespace(),
                     "ordinary-race",
                     1,
-                    Some(third_token),
+                    None,
                 )
                 .await
                 .unwrap()
@@ -354,7 +338,6 @@ async fn staged_publication_never_overwrites_and_has_one_concurrent_winner() {
                     "ordinary-race",
                     1,
                     b"ordinary".to_vec(),
-                    None,
                     None,
                 )
                 .await
@@ -379,7 +362,6 @@ async fn scan_stable_pages_in_order_and_hands_a_key_back_once() {
             key,
             1,
             &100,
-            None,
             None,
         )
         .await
@@ -438,7 +420,6 @@ async fn a_scan_of_a_type_prefix_gives_the_storage_key_of_its_agent() {
         1,
         &100,
         None,
-        None,
     )
     .await
     .unwrap();
@@ -451,7 +432,6 @@ async fn a_scan_of_a_type_prefix_gives_the_storage_key_of_its_agent() {
         &key,
         1,
         &100,
-        None,
         None,
     )
     .await
@@ -516,7 +496,6 @@ async fn closest_exact_match() {
         1,
         &100,
         None,
-        None,
     )
     .await
     .unwrap();
@@ -528,7 +507,6 @@ async fn closest_exact_match() {
         key,
         2,
         &200,
-        None,
         None,
     )
     .await
@@ -542,7 +520,6 @@ async fn closest_exact_match() {
         3,
         &300,
         None,
-        None,
     )
     .await
     .unwrap();
@@ -554,7 +531,6 @@ async fn closest_exact_match() {
         key,
         4,
         &400,
-        None,
         None,
     )
     .await
@@ -590,7 +566,6 @@ async fn closest_no_match() {
         1,
         &100,
         None,
-        None,
     )
     .await
     .unwrap();
@@ -602,7 +577,6 @@ async fn closest_no_match() {
         key,
         2,
         &200,
-        None,
         None,
     )
     .await
@@ -616,7 +590,6 @@ async fn closest_no_match() {
         3,
         &300,
         None,
-        None,
     )
     .await
     .unwrap();
@@ -628,7 +601,6 @@ async fn closest_no_match() {
         key,
         4,
         &400,
-        None,
         None,
     )
     .await
@@ -664,7 +636,6 @@ async fn closest_match() {
         10,
         &100,
         None,
-        None,
     )
     .await
     .unwrap();
@@ -676,7 +647,6 @@ async fn closest_match() {
         key,
         20,
         &200,
-        None,
         None,
     )
     .await
@@ -690,7 +660,6 @@ async fn closest_match() {
         30,
         &300,
         None,
-        None,
     )
     .await
     .unwrap();
@@ -702,7 +671,6 @@ async fn closest_match() {
         key,
         40,
         &400,
-        None,
         None,
     )
     .await
@@ -738,7 +706,6 @@ async fn read() {
         10,
         &100,
         None,
-        None,
     )
     .await
     .unwrap();
@@ -750,7 +717,6 @@ async fn read() {
         key,
         20,
         &200,
-        None,
         None,
     )
     .await
@@ -764,7 +730,6 @@ async fn read() {
         30,
         &300,
         None,
-        None,
     )
     .await
     .unwrap();
@@ -776,7 +741,6 @@ async fn read() {
         key,
         40,
         &400,
-        None,
         None,
     )
     .await
@@ -813,7 +777,6 @@ async fn read_wider() {
         10,
         &100,
         None,
-        None,
     )
     .await
     .unwrap();
@@ -825,7 +788,6 @@ async fn read_wider() {
         key,
         20,
         &200,
-        None,
         None,
     )
     .await
@@ -839,7 +801,6 @@ async fn read_wider() {
         30,
         &300,
         None,
-        None,
     )
     .await
     .unwrap();
@@ -851,7 +812,6 @@ async fn read_wider() {
         key,
         40,
         &400,
-        None,
         None,
     )
     .await
@@ -888,7 +848,6 @@ async fn first() {
         10,
         &100,
         None,
-        None,
     )
     .await
     .unwrap();
@@ -900,7 +859,6 @@ async fn first() {
         key,
         20,
         &200,
-        None,
         None,
     )
     .await
@@ -935,7 +893,6 @@ async fn last() {
         10,
         &100,
         None,
-        None,
     )
     .await
     .unwrap();
@@ -947,7 +904,6 @@ async fn last() {
         key,
         20,
         &200,
-        None,
         None,
     )
     .await
@@ -982,7 +938,6 @@ async fn drop_prefix() {
         1,
         &100,
         None,
-        None,
     )
     .await
     .unwrap();
@@ -994,7 +949,6 @@ async fn drop_prefix() {
         key,
         2,
         &200,
-        None,
         None,
     )
     .await
@@ -1008,7 +962,6 @@ async fn drop_prefix() {
         3,
         &300,
         None,
-        None,
     )
     .await
     .unwrap();
@@ -1020,7 +973,6 @@ async fn drop_prefix() {
         key,
         4,
         &400,
-        None,
         None,
     )
     .await
@@ -1079,7 +1031,6 @@ fn an_unfenced_append_racing_delete_empty_is_never_lost() {
                     1,
                     b"one".to_vec(),
                     None,
-                    None,
                 )
                 .await
                 .unwrap();
@@ -1101,7 +1052,6 @@ fn an_unfenced_append_racing_delete_empty_is_never_lost() {
                             &key,
                             2,
                             b"two".to_vec(),
-                            None,
                             None,
                         )
                         .await

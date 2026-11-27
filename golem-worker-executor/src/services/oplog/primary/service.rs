@@ -76,7 +76,7 @@ impl PrimaryOplogService {
     }
 
     fn staged_oplog_key(owned_agent_id: &OwnedAgentId, stage_id: uuid::Uuid) -> String {
-        format!("{}#{stage_id}", Self::oplog_key(owned_agent_id))
+        format!("{}/{stage_id}", owned_agent_id.environment_id.0)
     }
 
     pub(super) fn namespace(
@@ -127,7 +127,6 @@ impl PrimaryOplogService {
             &key,
             SerializedOplogAppend::Entry((1, value)),
             shard_epoch,
-            None,
         )
         .await
         .unwrap_or_else(|err| {
@@ -385,28 +384,12 @@ impl OplogService for PrimaryOplogService {
                 "Only durable agents can have staged oplogs".into(),
             ));
         }
-        let stage_token =
-            if let Some(service) = self.seal_service().filter(|service| service.enabled()) {
-                Some(service.admit_stage(owned_agent_id, stage_id).await?)
-            } else {
-                Some(
-                    self.indexed_storage
-                        .reserve_stage("oplog", "reserve_stage", owned_agent_id, stage_id)
-                        .await
-                        .map_err(|error| {
-                            crate::services::oplog::CreateStagedError::Storage(error.to_string())
-                        })?
-                        .ok_or(crate::services::oplog::CreateStagedError::TargetPresent)?,
-                )
-            };
         let key = Self::staged_oplog_key(owned_agent_id, stage_id);
         let namespace = Self::staged_namespace(owned_agent_id, agent_mode);
         Ok(Arc::new(PrimaryOplog::new(
-            // The stage's reservation, not an epoch, admits its one writer. Publication moves
-            // only committed entries; release or discard invalidates subsequent writes.
+            // The synthetic key isolates this writer from the target until publication.
             None,
             None,
-            stage_token,
             self.indexed_storage.clone(),
             self.blob_storage.clone(),
             self.replicas,
@@ -449,16 +432,15 @@ impl OplogService for PrimaryOplogService {
     ) -> Result<bool, String> {
         record_oplog_call("publish_staged");
         let stage_id = publication.stage_id();
-        let stage_token = publication.stage_token();
         if agent_mode != AgentMode::Durable {
             return Err("Only durable agents can publish staged oplogs".into());
         }
         let stage_key = Self::staged_oplog_key(owned_agent_id, stage_id);
         let target_key = Self::oplog_key(owned_agent_id);
         let service = self.seal_service().filter(|service| service.enabled());
-        let inserted_claim = if let Some(service) = &service {
+        let claim = if let Some(service) = &service {
             match service.check_target(owned_agent_id).await {
-                Ok(inserted) => inserted,
+                Ok(claim) => Some(claim),
                 Err(
                     crate::services::oplog::CreateStagedError::TargetPresent
                     | crate::services::oplog::CreateStagedError::TargetSealed,
@@ -488,17 +470,12 @@ impl OplogService for PrimaryOplogService {
                 },
                 &target_key,
                 expected_last_index.into(),
-                stage_token,
+                claim.map(|(epoch, _)| epoch),
             )
             .await
-            .or_else(|error| match error {
-                crate::storage::indexed::IndexedStorageError::StageInvalidated { .. } => Ok(false),
-                error => Err(format!(
-                    "Failed publishing staged oplog {stage_key}: {error}"
-                )),
-            });
+            .map_err(|error| format!("Failed publishing staged oplog {stage_key}: {error}"));
         if !matches!(result, Ok(true))
-            && let (Some(service), Some(epoch)) = (service, inserted_claim)
+            && let (Some(service), Some((epoch, true))) = (service, claim)
         {
             service
                 .remove_claim(owned_agent_id, epoch)
@@ -513,17 +490,12 @@ impl OplogService for PrimaryOplogService {
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         stage_id: uuid::Uuid,
-        stage_token: Option<i64>,
     ) -> Result<(), String> {
         record_oplog_call("discard_staged");
         let key = Self::staged_oplog_key(owned_agent_id, stage_id);
         self.indexed_storage
             .with("oplog", "discard_staged")
-            .discard_stage(
-                Self::staged_namespace(owned_agent_id, agent_mode),
-                &key,
-                stage_token,
-            )
+            .delete(Self::staged_namespace(owned_agent_id, agent_mode), &key)
             .await
             .map_err(|error| format!("Failed discarding staged oplog {key}: {error}"))
     }

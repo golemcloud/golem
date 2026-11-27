@@ -122,9 +122,11 @@ fn request_identity_binds_source_generation_exact_cut_and_result_kind() {
 
 #[test]
 async fn published_fork_reconciles_after_advancing_but_never_matches_another_request() {
+    let indexed = Arc::new(InMemoryIndexedStorage::new());
+    let blobs = Arc::new(InMemoryBlobStorage::new());
     let service = PrimaryOplogService::new(
-        Arc::new(InMemoryIndexedStorage::new()),
-        Arc::new(InMemoryBlobStorage::new()),
+        indexed.clone(),
+        blobs.clone(),
         1,
         1,
         1,
@@ -132,6 +134,8 @@ async fn published_fork_reconciles_after_advancing_but_never_matches_another_req
         RetryConfig::default(),
     )
     .await;
+    let (seal, _scheduler) = crate::services::oplog::tests::seal_service_for_tests(indexed, blobs);
+    service.set_seal_service(seal);
     let source = owner(2);
     let target = owner(4);
     let cut = OplogIndex::from_u64(2);
@@ -247,20 +251,22 @@ async fn published_fork_reconciles_after_advancing_but_never_matches_another_req
     stage.add(OplogEntry::suspend()).await.unwrap();
     stage.commit(CommitLevel::Always).await.unwrap();
     let last = stage.current_oplog_index().await;
-    let stage_token = stage.stage_token();
+    stage.stop_and_wait().await.unwrap();
     drop(stage);
     let before = existing_fork(&service, &target, cut, hash).await.unwrap();
+    let lifecycle = service.lock_lifecycle(&target.agent_id).await;
     assert!(
         service
             .publish_staged(
                 &target,
                 AgentMode::Durable,
-                crate::services::oplog::StagePublication::for_tests(stage_id, stage_token),
+                crate::services::oplog::StagePublication::for_tests(stage_id),
                 last
             )
             .await
             .unwrap()
     );
+    drop(lifecycle);
     let live = fingerprint;
     // Each read of the `Create` gives the instance id of the target, also for another request.
     assert_eq!(

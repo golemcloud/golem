@@ -111,10 +111,8 @@ impl OplogService for OplogFixtureService {
         stage: uuid::Uuid,
         metadata: AgentMetadata,
     ) -> Result<Arc<dyn Oplog>, golem_worker_executor::services::oplog::CreateStagedError> {
-        Ok(self.handle(
-            id,
-            self.inner.create_staged(id, mode, stage, metadata).await?,
-        ))
+        let writer = self.inner.create_staged(id, mode, stage, metadata).await?;
+        Ok(self.handle(id, writer))
     }
 
     async fn staged_exists(
@@ -141,11 +139,8 @@ impl OplogService for OplogFixtureService {
         id: &OwnedAgentId,
         mode: AgentMode,
         stage: uuid::Uuid,
-        stage_token: Option<i64>,
     ) -> Result<(), String> {
-        self.inner
-            .discard_staged(id, mode, stage, stage_token)
-            .await
+        self.inner.discard_staged(id, mode, stage).await
     }
 
     async fn create(

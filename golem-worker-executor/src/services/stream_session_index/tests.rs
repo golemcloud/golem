@@ -204,7 +204,6 @@ async fn an_exact_lookup_over_corrupt_coverage_reads_its_own_horizon_below_an_un
             u64::from(unreadable),
             vec![0xff, 0xff, 0xff],
             None,
-            None,
         )
         .await
         .unwrap();
@@ -441,7 +440,6 @@ async fn an_exact_lookup_answers_its_horizon_when_coverage_becomes_corrupt_after
             &fixture.id.storage_key(),
             u64::from(tail.next()),
             vec![0xff, 0xff, 0xff],
-            None,
             None,
         )
         .await

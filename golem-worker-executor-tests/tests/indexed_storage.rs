@@ -85,7 +85,6 @@ async fn epoch_claim_reports_insert_raise_and_unchanged(
             1,
             vec![1],
             Some(ShardEpoch(5)),
-            None,
         )
         .await
         .unwrap();
@@ -189,7 +188,6 @@ async fn absent_lifecycle_claim_preserves_existing_deletion_fence(
                 1,
                 vec![1],
                 Some(ShardEpoch(8)),
-                None,
             )
             .await
             .unwrap();
@@ -238,7 +236,6 @@ async fn absent_lifecycle_claim_preserves_existing_deletion_fence(
                         1,
                         vec![1],
                         Some(ShardEpoch(epoch - 1)),
-                        None,
                     )
                     .await,
                 epoch - 1,
@@ -255,7 +252,6 @@ async fn absent_lifecycle_claim_preserves_existing_deletion_fence(
                     1,
                     vec![1],
                     Some(ShardEpoch(epoch)),
-                    None,
                 )
                 .await
                 .unwrap();
@@ -315,7 +311,6 @@ async fn absent_lifecycle_claim_removes_epoch(
             1,
             vec![9],
             Some(ShardEpoch(8)),
-            None,
         )
         .await;
     assert!(
@@ -346,7 +341,6 @@ async fn lifecycle_claim_reports_explicit_namespace_presence(
             &key,
             1,
             vec![9],
-            None,
             None,
         )
         .await
@@ -708,20 +702,15 @@ async fn read_records(
         .unwrap()
 }
 
-async fn reserve_test_stage(storage: &dyn IndexedStorage) -> (String, i64) {
+fn test_stage_key() -> String {
     let owned = crate::fresh_owned_agent_id();
     let stage = Uuid::new_v4();
-    let token = storage
-        .reserve_stage("test", "reserve", &owned, stage)
-        .await
-        .unwrap()
-        .unwrap();
-    (format!("{}#{stage}", owned.storage_key()), token)
+    format!("{}/{stage}", owned.environment_id)
 }
 
 #[test]
 #[test_r::timeout("120s")]
-async fn stage_reservation_admits_only_an_agent_without_any_data(
+async fn staged_publication_refuses_any_target_namespace(
     #[dimension(is)] is: &Arc<dyn GetIndexedStorage + Send + Sync>,
 ) {
     let storage = is.get_indexed_storage().await;
@@ -729,7 +718,7 @@ async fn stage_reservation_admits_only_an_agent_without_any_data(
         return;
     }
     for mode in [AgentMode::Durable, AgentMode::Ephemeral] {
-        for family in 0..4 {
+        for family in 0..5 {
             let owned = crate::fresh_owned_agent_id();
             let key = owned.storage_key();
             let namespace = match family {
@@ -747,7 +736,11 @@ async fn stage_reservation_admits_only_an_agent_without_any_data(
                     agent_mode: mode,
                     level: 99,
                 },
-                _ => IndexedStorageNamespace::SealedPresent {
+                3 => IndexedStorageNamespace::SealedPresent {
+                    owned_agent_id: owned.clone(),
+                    agent_mode: mode,
+                },
+                _ => IndexedStorageNamespace::StagedOpLog {
                     owned_agent_id: owned.clone(),
                     agent_mode: mode,
                 },
@@ -763,28 +756,62 @@ async fn stage_reservation_admits_only_an_agent_without_any_data(
                     id,
                     vec![71],
                     None,
-                    None,
                 )
                 .await
                 .unwrap();
             let stage_id = Uuid::new_v4();
-            assert!(
-                storage
-                    .reserve_stage("test", "refuse", &owned, stage_id)
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
             let staged = IndexedStorageNamespace::StagedOpLog {
                 owned_agent_id: owned.clone(),
                 agent_mode: AgentMode::Durable,
             };
-            let stage_key = format!("{key}#{stage_id}");
+            let stage_key = format!("{}/{stage_id}", owned.environment_id);
+            storage
+                .append(
+                    "test",
+                    "stage",
+                    "entry",
+                    staged.clone(),
+                    &stage_key,
+                    1,
+                    vec![42],
+                    None,
+                )
+                .await
+                .unwrap();
+            let primary = IndexedStorageNamespace::OpLog {
+                owned_agent_id: owned.clone(),
+                agent_mode: AgentMode::Durable,
+            };
+            storage
+                .set_key_epoch(
+                    "test",
+                    "claim",
+                    primary.clone(),
+                    &key,
+                    ShardEpoch(8),
+                    &[],
+                    false,
+                )
+                .await
+                .unwrap();
             assert!(
                 !storage
-                    .exists("test", "no_reservation", staged, &stage_key)
+                    .move_if_absent(
+                        "test",
+                        "publish",
+                        staged.clone(),
+                        &stage_key,
+                        primary,
+                        &key,
+                        1,
+                        Some(ShardEpoch(8))
+                    )
                     .await
                     .unwrap()
+            );
+            assert_eq!(
+                read_records(storage.as_ref(), &staged, &stage_key).await,
+                vec![(1, vec![42])]
             );
             assert_eq!(
                 storage
@@ -801,48 +828,28 @@ async fn stage_reservation_admits_only_an_agent_without_any_data(
                     .unwrap(),
                 vec![(id, vec![71])]
             );
-            // Refused admission leaves the data and does not claim an epoch.
-            assert!(
-                storage
-                    .reserve_stage("test", "repeat_refused", &owned, stage_id)
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
             storage
                 .delete("test", "clear", namespace, &key)
                 .await
                 .unwrap();
-            assert!(
-                storage
-                    .reserve_stage("test", "admit", &owned, stage_id)
-                    .await
-                    .unwrap()
-                    .is_some()
-            );
         }
     }
 
     let owned = crate::fresh_owned_agent_id();
     let first = Uuid::new_v4();
-    let second = Uuid::new_v4();
-    let (a, b) = tokio::join!(
-        storage.reserve_stage("test", "race", &owned, first),
-        storage.reserve_stage("test", "race", &owned, second),
-    );
-    let a = a.unwrap().unwrap();
-    let b = b.unwrap().unwrap();
-    assert_ne!(a, b);
     let staged = IndexedStorageNamespace::StagedOpLog {
         owned_agent_id: owned.clone(),
         agent_mode: AgentMode::Durable,
     };
-    let stage_key = format!("{}#{first}", owned.storage_key());
+    let stage_key = format!("{}/{first}", owned.environment_id);
+    append_record(storage.as_ref(), &staged, &stage_key, 1, &[42], None)
+        .await
+        .unwrap();
     assert_eq!(
         storage
             .read(
                 "test",
-                "reservation",
+                "independent_stage",
                 "entry",
                 staged.clone(),
                 &stage_key,
@@ -851,7 +858,7 @@ async fn stage_reservation_admits_only_an_agent_without_any_data(
             )
             .await
             .unwrap(),
-        vec![]
+        vec![(1, vec![42])]
     );
     assert!(
         !storage
@@ -860,14 +867,7 @@ async fn stage_reservation_admits_only_an_agent_without_any_data(
             .unwrap()
             .has_data
     );
-    assert!(
-        storage
-            .reserve_stage("test", "repeat", &owned, first)
-            .await
-            .unwrap()
-            .is_some()
-    );
-    // Stage admission must not claim a primary epoch. Tokens are not indexed data.
+    // A stage must not claim a primary epoch.
     for mode in [AgentMode::Durable, AgentMode::Ephemeral] {
         let primary = IndexedStorageNamespace::OpLog {
             owned_agent_id: owned.clone(),
@@ -884,829 +884,230 @@ async fn stage_reservation_admits_only_an_agent_without_any_data(
                     1,
                     vec![1],
                     Some(ShardEpoch(0)),
-                    None
                 )
                 .await,
             Err(IndexedStorageError::Fenced { actual: None, .. })
         ));
     }
-    assert!(
-        storage
-            .remove_stage_reservation("test", "reservation_survives", &owned, None)
-            .await
-            .unwrap()
-    );
 }
 
 #[test]
 #[test_r::timeout("120s")]
-async fn discarded_and_published_stages_cannot_be_recreated_by_old_writers(
+async fn staged_publication_requires_exact_existing_epoch(
     #[dimension(is)] is: &Arc<dyn GetIndexedStorage + Send + Sync>,
 ) {
     let storage = is.get_indexed_storage().await;
     if !storage.supports_release() {
         return;
     }
-    for publish in [false, true] {
+    for actual in [
+        None,
+        Some(ShardEpoch(7)),
+        Some(ShardEpoch(9)),
+        Some(ShardEpoch(8)),
+    ] {
         let owned = crate::fresh_owned_agent_id();
-        let stage_id = Uuid::new_v4();
         let key = owned.storage_key();
-        let stage_key = format!("{key}#{stage_id}");
-        let staged = IndexedStorageNamespace::StagedOpLog {
-            owned_agent_id: owned.clone(),
-            agent_mode: AgentMode::Durable,
-        };
         let primary = IndexedStorageNamespace::OpLog {
             owned_agent_id: owned.clone(),
             agent_mode: AgentMode::Durable,
         };
-        assert!(matches!(
+        let staged = IndexedStorageNamespace::StagedOpLog {
+            owned_agent_id: owned,
+            agent_mode: AgentMode::Durable,
+        };
+        let source_key = test_stage_key();
+        append_record(storage.as_ref(), &staged, &source_key, 1, &[42], None)
+            .await
+            .unwrap();
+        if let Some(epoch) = actual {
             storage
-                .append(
+                .set_key_epoch("test", "claim", primary.clone(), &key, epoch, &[], false)
+                .await
+                .unwrap();
+        }
+        for _ in 0..2 {
+            let result = storage
+                .move_if_absent(
                     "test",
-                    "unreserved",
-                    "entry",
+                    "publish",
                     staged.clone(),
-                    &stage_key,
+                    &source_key,
+                    primary.clone(),
+                    &key,
                     1,
-                    vec![1],
-                    None,
-                    None
+                    Some(ShardEpoch(8)),
                 )
-                .await,
-            Err(IndexedStorageError::StageInvalidated { .. })
-        ));
-        let token = storage
-            .reserve_stage("test", "reserve", &owned, stage_id)
-            .await
-            .unwrap()
-            .unwrap();
-        storage
-            .append(
-                "test",
-                "stage",
-                "entry",
-                staged.clone(),
-                &stage_key,
-                1,
-                vec![71],
-                None,
-                Some(token),
-            )
-            .await
-            .unwrap();
-        if publish {
-            assert!(
-                storage
-                    .move_if_absent(
-                        "test",
-                        "publish",
-                        staged.clone(),
-                        &stage_key,
-                        primary.clone(),
-                        &key,
-                        1,
-                        Some(token)
-                    )
+                .await;
+            if actual == Some(ShardEpoch(8)) {
+                assert!(result.unwrap());
+                assert_eq!(
+                    read_records(storage.as_ref(), &primary, &key).await,
+                    vec![(1, vec![42])]
+                );
+                assert!(
+                    read_records(storage.as_ref(), &staged, &source_key)
+                        .await
+                        .is_empty()
+                );
+                append_record(storage.as_ref(), &primary, &key, 2, &[43], actual)
                     .await
-                    .unwrap()
+                    .unwrap();
+                break;
+            }
+            assert!(
+                matches!(result, Err(IndexedStorageError::Fenced { expected: ShardEpoch(8), actual: stored, .. }) if stored == actual)
             );
             assert_eq!(
-                storage
-                    .read("test", "published", "entry", primary.clone(), &key, 0, 99)
-                    .await
-                    .unwrap(),
-                vec![(1, vec![71])]
+                read_records(storage.as_ref(), &staged, &source_key).await,
+                vec![(1, vec![42])]
             );
-        } else {
-            storage
-                .discard_stage("test", "discard", staged.clone(), &stage_key, Some(token))
-                .await
-                .unwrap();
-        }
-        for epoch in [None, Some(ShardEpoch(8))] {
             assert!(
-                matches!(storage.append("test", "late_append", "entry", staged.clone(), &stage_key, 2, vec![99], epoch, Some(token)).await,
-                Err(IndexedStorageError::StageInvalidated { key: invalidated }) if invalidated == stage_key)
+                read_records(storage.as_ref(), &primary, &key)
+                    .await
+                    .is_empty()
             );
-            let batches: [Arc<[(u64, Bytes)]>; 2] = [
-                Arc::from([]),
-                Arc::from([
-                    (2, Bytes::from_static(b"late")),
-                    (3, Bytes::from_static(b"batch")),
-                ]),
-            ];
-            for pairs in batches {
-                assert!(matches!(
-                    storage
-                        .append_many(
-                            "test",
-                            "late_batch",
-                            "entry",
-                            &staged,
-                            &stage_key,
-                            pairs,
-                            epoch,
-                            Some(token)
-                        )
-                        .await,
-                    Err(IndexedStorageError::StageInvalidated { .. })
-                ));
-            }
         }
-        assert!(matches!(
-            storage
-                .move_if_absent(
-                    "test",
-                    "late_publish",
-                    staged.clone(),
-                    &stage_key,
-                    primary,
-                    &key,
-                    1,
-                    Some(token)
-                )
-                .await,
-            Err(IndexedStorageError::StageInvalidated { .. })
-        ));
-        assert!(
-            !storage
-                .exists("test", "not_recreated", staged, &stage_key)
-                .await
-                .unwrap()
-        );
-        assert_eq!(
-            storage
-                .observe_agent("test", "remaining_presence", &owned)
-                .await
-                .unwrap()
-                .has_data,
-            publish
-        );
     }
 }
 
 #[test]
 #[test_r::timeout("120s")]
-async fn stage_discard_only_mutates_the_current_admission(
+async fn fenced_staged_publication_requires_exact_source_sequence(
     #[dimension(is)] is: &Arc<dyn GetIndexedStorage + Send + Sync>,
 ) {
     let storage = is.get_indexed_storage().await;
     if !storage.supports_release() {
+        return;
+    }
+    for ids in [
+        vec![],
+        vec![0, 1],
+        vec![2],
+        vec![1, 3],
+        vec![1, 2, 3],
+        vec![1, 2],
+    ] {
         let owned = crate::fresh_owned_agent_id();
+        let key = owned.storage_key();
+        let primary = IndexedStorageNamespace::OpLog {
+            owned_agent_id: owned.clone(),
+            agent_mode: AgentMode::Durable,
+        };
         let staged = IndexedStorageNamespace::StagedOpLog {
             owned_agent_id: owned.clone(),
             agent_mode: AgentMode::Durable,
         };
-        let key = format!("{}#{}", owned.storage_key(), Uuid::new_v4());
-        storage
-            .append(
-                "test",
-                "stage",
-                "entry",
-                staged.clone(),
-                &key,
-                1,
-                vec![1],
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-        storage
-            .discard_stage("test", "discard", staged.clone(), &key, None)
-            .await
-            .unwrap();
-        assert!(
-            !storage
-                .exists("test", "discarded", staged, &key)
-                .await
-                .unwrap()
-        );
-        return;
-    }
-    for mode in [AgentMode::Durable, AgentMode::Ephemeral] {
-        let owned = crate::fresh_owned_agent_id();
-        let key = owned.storage_key();
-        let a = Uuid::new_v4();
-        let b = Uuid::new_v4();
-        let a_key = format!("{key}#{a}");
-        let b_key = format!("{key}#{b}");
-        let staged = IndexedStorageNamespace::StagedOpLog {
-            owned_agent_id: owned.clone(),
-            agent_mode: mode,
-        };
-        let primary = IndexedStorageNamespace::OpLog {
-            owned_agent_id: owned.clone(),
-            agent_mode: mode,
-        };
-        let a_token = storage
-            .reserve_stage("test", "admit_a", &owned, a)
-            .await
-            .unwrap()
-            .unwrap();
-        storage
-            .append(
-                "test",
-                "a_commit",
-                "entry",
-                staged.clone(),
-                &a_key,
-                1,
-                vec![71],
-                None,
-                Some(a_token),
-            )
-            .await
-            .unwrap();
-        assert!(
-            storage
-                .reserve_stage("test", "refuse_b", &owned, b)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        storage
-            .delete("test", "generic_delete_keeps_token", staged.clone(), &b_key)
-            .await
-            .unwrap();
-        // Unadmitted cleanup owns neither the token nor rows, even if it reuses A's UUID.
-        for cleanup_key in [&b_key, &a_key] {
-            storage
-                .with("test", "unadmitted_cleanup")
-                .discard_stage(staged.clone(), cleanup_key, None)
+        let source_key = test_stage_key();
+        for id in &ids {
+            append_record(storage.as_ref(), &staged, &source_key, *id, &[42], None)
                 .await
                 .unwrap();
         }
-        assert_eq!(
-            storage
-                .read("test", "a_preserved", "entry", staged.clone(), &a_key, 0, 9)
-                .await
-                .unwrap(),
-            vec![(1, vec![71])]
-        );
         storage
-            .append(
+            .set_key_epoch(
                 "test",
-                "a_still_writable",
-                "entry",
-                staged.clone(),
-                &a_key,
-                2,
-                vec![72],
-                None,
-                Some(a_token),
+                "claim",
+                primary.clone(),
+                &key,
+                ShardEpoch(8),
+                &[],
+                false,
             )
             .await
             .unwrap();
-        assert!(
-            storage
-                .move_if_absent(
-                    "test",
-                    "a_publishes",
-                    staged,
-                    &a_key,
-                    primary.clone(),
-                    &key,
-                    2,
-                    Some(a_token)
-                )
-                .await
-                .unwrap()
-        );
-        assert_eq!(
-            storage
-                .read("test", "published", "entry", primary, &key, 0, 9)
-                .await
-                .unwrap(),
-            vec![(1, vec![71]), (2, vec![72])]
-        );
-
-        let owned = crate::fresh_owned_agent_id();
-        let key = owned.storage_key();
-        let stage = Uuid::new_v4();
-        let stage_key = format!("{key}#{stage}");
-        let staged = IndexedStorageNamespace::StagedOpLog {
-            owned_agent_id: owned.clone(),
-            agent_mode: mode,
-        };
-        let a_token = storage
-            .reserve_stage("test", "empty_a", &owned, stage)
-            .await
-            .unwrap()
-            .unwrap();
-        let b_token = storage
-            .reserve_stage("test", "replacement_b", &owned, stage)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_ne!(a_token, b_token);
-        storage
-            .append(
-                "test",
-                "b_commit",
-                "entry",
-                staged.clone(),
-                &stage_key,
-                1,
-                vec![81],
-                None,
-                Some(b_token),
-            )
-            .await
-            .unwrap();
-        storage
-            .discard_stage(
-                "test",
-                "stale_a_cleanup",
-                staged.clone(),
-                &stage_key,
-                Some(a_token),
-            )
-            .await
-            .unwrap();
-        storage
-            .append(
-                "test",
-                "b_still_writable",
-                "entry",
-                staged.clone(),
-                &stage_key,
-                2,
-                vec![82],
-                None,
-                Some(b_token),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            storage
-                .read(
-                    "test",
-                    "replacement_rows_preserved",
-                    "entry",
-                    staged.clone(),
-                    &stage_key,
-                    0,
-                    9
-                )
-                .await
-                .unwrap(),
-            vec![(1, vec![81]), (2, vec![82])]
-        );
-        storage
-            .discard_stage(
-                "test",
-                "current_b_cleanup",
-                staged.clone(),
-                &stage_key,
-                Some(b_token),
-            )
-            .await
-            .unwrap();
-        assert!(
-            !storage
-                .exists("test", "b_discarded", staged.clone(), &stage_key)
-                .await
-                .unwrap()
-        );
-        assert!(matches!(
-            storage
-                .append(
-                    "test",
-                    "b_invalidated",
-                    "entry",
-                    staged,
-                    &stage_key,
-                    3,
-                    vec![83],
-                    None,
-                    Some(b_token)
-                )
-                .await,
-            Err(IndexedStorageError::StageInvalidated { .. })
-        ));
-    }
-}
-
-#[test]
-#[test_r::timeout("120s")]
-async fn stage_tokens_replace_bare_admissions_and_require_exact_matches(
-    #[dimension(is)] is: &Arc<dyn GetIndexedStorage + Send + Sync>,
-) {
-    let storage = is.get_indexed_storage().await;
-    if !storage.supports_release() {
-        return;
-    }
-    let owned = crate::fresh_owned_agent_id();
-    let key = owned.storage_key();
-    let stage_id = Uuid::new_v4();
-    let stage_key = format!("{key}#{stage_id}");
-    let staged = IndexedStorageNamespace::StagedOpLog {
-        owned_agent_id: owned.clone(),
-        agent_mode: AgentMode::Ephemeral,
-    };
-    let primary = IndexedStorageNamespace::OpLog {
-        owned_agent_id: owned.clone(),
-        agent_mode: AgentMode::Durable,
-    };
-    let first = storage
-        .reserve_stage("test", "first", &owned, stage_id)
-        .await
-        .unwrap()
-        .unwrap();
-    storage
-        .append_many(
-            "test",
-            "empty",
-            "entry",
-            &staged,
-            &stage_key,
-            Arc::from([]),
-            None,
-            Some(first),
-        )
-        .await
-        .unwrap();
-    assert!(
-        !storage
-            .observe_agent("test", "token_not_data", &owned)
-            .await
-            .unwrap()
-            .has_data
-    );
-    // The same stage UUID gets a fresh token; it cannot identify the admission by itself.
-    let second = storage
-        .reserve_stage("test", "replace", &owned, stage_id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(first >= 0 && second >= 0);
-    assert_ne!(first, second);
-    assert!(
-        !storage
-            .remove_stage_reservation("test", "old_cleanup", &owned, Some(first))
-            .await
-            .unwrap()
-    );
-    for token in [None, Some(first)] {
-        assert!(matches!(
-            storage
-                .append(
-                    "test",
-                    "stale",
-                    "entry",
-                    staged.clone(),
-                    &stage_key,
-                    1,
-                    vec![1],
-                    None,
-                    token
-                )
-                .await,
-            Err(IndexedStorageError::StageInvalidated { .. })
-        ));
-        assert!(matches!(
-            storage
-                .append_many(
-                    "test",
-                    "stale_empty",
-                    "entry",
-                    &staged,
-                    &stage_key,
-                    Arc::from([]),
-                    None,
-                    token
-                )
-                .await,
-            Err(IndexedStorageError::StageInvalidated { .. })
-        ));
-        assert!(matches!(
-            storage
-                .move_if_absent(
-                    "test",
-                    "stale_publish",
-                    staged.clone(),
-                    &stage_key,
-                    primary.clone(),
-                    &key,
-                    1,
-                    token
-                )
-                .await,
-            Err(IndexedStorageError::StageInvalidated { .. })
-        ));
-    }
-    storage
-        .append(
-            "test",
-            "current",
-            "entry",
-            staged.clone(),
-            &stage_key,
-            1,
-            vec![71],
-            None,
-            Some(second),
-        )
-        .await
-        .unwrap();
-    assert!(
-        storage
-            .reserve_stage("test", "staged_data_refuses", &owned, Uuid::new_v4())
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        storage
+        let result = storage
             .move_if_absent(
                 "test",
                 "publish",
                 staged.clone(),
-                &stage_key,
+                &source_key,
                 primary.clone(),
                 &key,
-                1,
-                Some(second)
+                2,
+                Some(ShardEpoch(8)),
             )
-            .await
-            .unwrap()
-    );
-    assert_eq!(
-        storage
-            .read(
-                "test",
-                "no_token_row",
-                "entry",
-                primary.clone(),
-                &key,
-                0,
-                99
-            )
-            .await
-            .unwrap(),
-        vec![(1, vec![71])]
-    );
-    assert!(
-        !storage
-            .remove_stage_reservation("test", "already_published", &owned, Some(second))
-            .await
-            .unwrap()
-    );
-    assert!(matches!(
-        storage
-            .move_if_absent(
-                "test",
-                "late_publish",
-                staged.clone(),
-                &stage_key,
-                primary,
-                &key,
-                1,
-                Some(second)
-            )
-            .await,
-        Err(IndexedStorageError::StageInvalidated { .. })
-    ));
-
-    let owned = crate::fresh_owned_agent_id();
-    let stage_key = format!("{}#{stage_id}", owned.storage_key());
-    let token = storage
-        .reserve_stage("test", "cleanup", &owned, stage_id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        storage
-            .with("test", "cleanup")
-            .remove_stage_reservation(&owned, Some(token))
-            .await
-            .unwrap()
-    );
-    assert!(
-        !storage
-            .remove_stage_reservation("test", "cleanup_retry", &owned, None)
-            .await
-            .unwrap()
-    );
-    assert!(matches!(
-        storage
-            .append(
-                "test",
-                "cleaned_writer",
-                "entry",
-                staged,
-                &stage_key,
-                1,
-                vec![1],
-                None,
-                Some(token)
-            )
-            .await,
-        Err(IndexedStorageError::StageInvalidated { .. })
-    ));
-}
-
-#[test]
-#[test_r::timeout("120s")]
-async fn initial_append_invalidates_the_stage_token_atomically(
-    #[dimension(is)] is: &Arc<dyn GetIndexedStorage + Send + Sync>,
-) {
-    let storage = is.get_indexed_storage().await;
-    if !storage.supports_release() {
-        return;
-    }
-    for mode in [AgentMode::Durable, AgentMode::Ephemeral] {
-        for epoch in [None, Some(ShardEpoch(8))] {
-            for batch in [false, true] {
-                let owned = crate::fresh_owned_agent_id();
-                let key = owned.storage_key();
-                let stage_id = Uuid::new_v4();
-                let stage_key = format!("{key}#{stage_id}");
-                let staged = IndexedStorageNamespace::StagedOpLog {
-                    owned_agent_id: owned.clone(),
-                    agent_mode: AgentMode::Durable,
-                };
-                let primary = IndexedStorageNamespace::OpLog {
-                    owned_agent_id: owned.clone(),
-                    agent_mode: mode,
-                };
-                let token = storage
-                    .reserve_stage("test", "reserve", &owned, stage_id)
+            .await;
+        if ids == vec![1, 2] {
+            assert!(result.unwrap());
+            assert_eq!(
+                read_records(storage.as_ref(), &primary, &key).await,
+                vec![(1, vec![42]), (2, vec![42])]
+            );
+            assert!(
+                read_records(storage.as_ref(), &staged, &source_key)
+                    .await
+                    .is_empty()
+            );
+        } else {
+            assert!(matches!(result, Err(IndexedStorageError::Other(_))));
+            assert!(
+                !storage
+                    .observe_agent("test", "no_target", &owned)
                     .await
                     .unwrap()
-                    .unwrap();
-                if let Some(epoch) = epoch {
-                    storage
-                        .set_key_epoch("test", "claim", primary.clone(), &key, epoch, &[], false)
-                        .await
-                        .unwrap();
-                }
-                if batch {
-                    storage
-                        .append_many(
-                            "test",
-                            "initial_batch",
-                            "entry",
-                            &primary,
-                            &key,
-                            Arc::from([
-                                (1, Bytes::from_static(b"initial")),
-                                (2, Bytes::from_static(b"next")),
-                            ]),
-                            epoch,
-                            None,
-                        )
-                        .await
-                        .unwrap();
-                } else {
-                    storage
-                        .append(
-                            "test",
-                            "initial",
-                            "entry",
-                            primary.clone(),
-                            &key,
-                            1,
-                            b"initial".to_vec(),
-                            epoch,
-                            None,
-                        )
-                        .await
-                        .unwrap();
-                }
-                assert!(
-                    !storage
-                        .remove_stage_reservation("test", "invalidated", &owned, Some(token))
-                        .await
-                        .unwrap()
-                );
-                assert!(matches!(
-                    storage
-                        .append(
-                            "test",
-                            "late_stage",
-                            "entry",
-                            staged.clone(),
-                            &stage_key,
-                            1,
-                            vec![1],
-                            None,
-                            Some(token)
-                        )
-                        .await,
-                    Err(IndexedStorageError::StageInvalidated { .. })
-                ));
-                assert!(matches!(
-                    storage
-                        .move_if_absent(
-                            "test",
-                            "late_publish",
-                            staged,
-                            &stage_key,
-                            primary,
-                            &key,
-                            1,
-                            Some(token)
-                        )
-                        .await,
-                    Err(IndexedStorageError::StageInvalidated { .. })
-                ));
-            }
+                    .has_data
+            );
+            assert_eq!(
+                storage
+                    .read(
+                        "test",
+                        "source_preserved",
+                        "entry",
+                        staged,
+                        &source_key,
+                        0,
+                        10
+                    )
+                    .await
+                    .unwrap(),
+                ids.into_iter().map(|id| (id, vec![42])).collect::<Vec<_>>()
+            );
         }
     }
 }
 
 #[test]
 #[test_r::timeout("120s")]
-async fn stranded_stage_tokens_are_not_shard_epochs_or_transition_presence(
+async fn independent_stages_append_and_discard_in_parallel(
     #[dimension(is)] is: &Arc<dyn GetIndexedStorage + Send + Sync>,
 ) {
-    use golem_worker_executor::storage::indexed::{ReleaseAgentResult, UnsealAgentResult};
-    use std::time::{Duration, SystemTime};
     let storage = is.get_indexed_storage().await;
-    if !storage.supports_release() {
-        return;
-    }
-    for mode in [AgentMode::Durable, AgentMode::Ephemeral] {
-        let state = sealed_index_state(mode);
-        let owned = &state.owned_agent_id;
-        let stage_id = Uuid::new_v4();
-        let token = storage
-            .reserve_stage("test", "stranded", owned, stage_id)
+    let owned = crate::fresh_owned_agent_id();
+    let staged = IndexedStorageNamespace::StagedOpLog {
+        owned_agent_id: owned.clone(),
+        agent_mode: AgentMode::Durable,
+    };
+    let first = test_stage_key();
+    let second = test_stage_key();
+    append_record(storage.as_ref(), &staged, &first, 1, &[41], None)
+        .await
+        .unwrap();
+    append_record(storage.as_ref(), &staged, &second, 1, &[42], None)
+        .await
+        .unwrap();
+    let (append, discard) = tokio::join!(
+        append_record(storage.as_ref(), &staged, &first, 2, &[43], None),
+        storage.delete("test", "discard", staged.clone(), &second)
+    );
+    append.unwrap();
+    discard.unwrap();
+    assert_eq!(
+        read_records(storage.as_ref(), &staged, &first).await,
+        vec![(1, vec![41]), (2, vec![43])]
+    );
+    assert!(
+        read_records(storage.as_ref(), &staged, &second)
             .await
-            .unwrap()
-            .unwrap();
+            .is_empty()
+    );
+    if storage.supports_release() {
         assert!(
             !storage
-                .observe_agent("test", "absent", owned)
+                .observe_agent("test", "hidden_stages", &owned)
                 .await
                 .unwrap()
                 .has_data
-        );
-        assert_eq!(
-            storage
-                .release_agent("test", "empty_release", &state, ShardEpoch(6))
-                .await
-                .unwrap(),
-            ReleaseAgentResult::Released
-        );
-        assert!(
-            !storage
-                .remove_stage_reservation("test", "removed_by_release", owned, Some(token))
-                .await
-                .unwrap()
-        );
-
-        let token = storage
-            .reserve_stage("test", "stranded_again", owned, stage_id)
-            .await
-            .unwrap()
-            .unwrap();
-        let deadline = SystemTime::now() + Duration::from_secs(30);
-        assert_eq!(
-            storage
-                .unseal_agent(
-                    "test",
-                    "unseal",
-                    &state,
-                    ShardEpoch(8),
-                    ShardEpoch(6),
-                    deadline,
-                    sealed_fingerprint(),
-                )
-                .await
-                .unwrap(),
-            UnsealAgentResult::Unsealed
-        );
-        assert!(
-            !storage
-                .remove_stage_reservation("test", "removed_by_unseal", owned, Some(token))
-                .await
-                .unwrap()
-        );
-        assert_eq!(
-            storage
-                .unseal_agent(
-                    "test",
-                    "retry",
-                    &state,
-                    ShardEpoch(8),
-                    ShardEpoch(6),
-                    deadline,
-                    sealed_fingerprint(),
-                )
-                .await
-                .unwrap(),
-            UnsealAgentResult::Unsealed
-        );
-        assert_eq!(
-            storage
-                .release_agent("test", "release", &state, ShardEpoch(8))
-                .await
-                .unwrap(),
-            ReleaseAgentResult::Released
         );
     }
 }
@@ -1718,7 +1119,6 @@ async fn append_record(
     id: u64,
     value: &[u8],
     epoch: Option<ShardEpoch>,
-    stage_token: Option<i64>,
 ) -> Result<(), IndexedStorageError> {
     storage
         .append(
@@ -1730,7 +1130,6 @@ async fn append_record(
             id,
             value.to_vec(),
             epoch,
-            stage_token,
         )
         .await
 }
@@ -1742,7 +1141,7 @@ async fn publish_staged_records(
     visible: &IndexedStorageNamespace,
     target_key: &str,
     last_id: u64,
-    stage_token: Option<i64>,
+    expected_epoch: Option<ShardEpoch>,
 ) -> bool {
     storage
         .with("test", "publish")
@@ -1752,7 +1151,7 @@ async fn publish_staged_records(
             visible.clone(),
             target_key,
             last_id,
-            stage_token,
+            expected_epoch,
         )
         .await
         .unwrap()
@@ -1771,7 +1170,7 @@ async fn committed_oplog_records_survive_cold_reopen(
     let owned = metadata.owned_agent_id();
     let stage_id = Uuid::new_v4();
     let target_key = owned.storage_key();
-    let key = format!("{target_key}#{stage_id}");
+    let key = format!("{}/{stage_id}", owned.environment_id);
     let staged = IndexedStorageNamespace::StagedOpLog {
         owned_agent_id: owned.clone(),
         agent_mode: AgentMode::Durable,
@@ -1782,14 +1181,12 @@ async fn committed_oplog_records_survive_cold_reopen(
     };
     let first = OplogEntry::suspend().rounded();
     let second = OplogEntry::restart().rounded();
-    let stage_token;
     {
         let service = primary_oplog_service(open().await).await;
         let writer = service
             .create_staged(&owned, AgentMode::Durable, stage_id, metadata)
             .await
             .unwrap();
-        stage_token = writer.stage_token();
         writer.add(first.clone()).await.unwrap();
         writer.add(second.clone()).await.unwrap();
         assert_eq!(writer.commit(CommitLevel::Always).await.unwrap().len(), 2);
@@ -1818,7 +1215,7 @@ async fn committed_oplog_records_survive_cold_reopen(
 
     // Independent clients race to publish different complete stages into the same target.
     let competitor = open().await;
-    let (competitor_key, competitor_token) = reserve_test_stage(competitor.as_ref()).await;
+    let competitor_key = test_stage_key();
     append_record(
         competitor.as_ref(),
         &staged,
@@ -1826,7 +1223,6 @@ async fn committed_oplog_records_survive_cold_reopen(
         1,
         b"other",
         None,
-        Some(competitor_token),
     )
     .await
     .unwrap();
@@ -1838,7 +1234,7 @@ async fn committed_oplog_records_survive_cold_reopen(
             &visible,
             &target_key,
             2,
-            stage_token
+            None
         ),
         publish_staged_records(
             competitor.as_ref(),
@@ -1847,7 +1243,7 @@ async fn committed_oplog_records_survive_cold_reopen(
             &visible,
             &target_key,
             1,
-            Some(competitor_token)
+            None
         ),
     );
     assert_ne!(published, other, "exactly one publication must win");
@@ -1856,10 +1252,10 @@ async fn committed_oplog_records_survive_cold_reopen(
     } else {
         vec![(1, b"other".to_vec())]
     };
-    let (loser, tip, loser_token) = if published {
-        (competitor_key.as_str(), 1, Some(competitor_token))
+    let (loser, tip) = if published {
+        (competitor_key.as_str(), 1)
     } else {
-        (key.as_str(), 2, stage_token)
+        (key.as_str(), 2)
     };
     assert!(
         !publish_staged_records(
@@ -1869,7 +1265,7 @@ async fn committed_oplog_records_survive_cold_reopen(
             &visible,
             &target_key,
             tip,
-            loser_token
+            None
         )
         .await
     );
@@ -1911,7 +1307,6 @@ async fn committed_oplog_records_survive_cold_reopen(
             3,
             b"stale",
             Some(ShardEpoch(7)),
-            None,
         )
         .await,
         7,
@@ -1933,7 +1328,6 @@ async fn committed_oplog_records_survive_cold_reopen(
             3,
             b"stale",
             Some(ShardEpoch(7)),
-            None,
         )
         .await,
         7,
@@ -1946,7 +1340,6 @@ async fn committed_oplog_records_survive_cold_reopen(
         3,
         b"current",
         Some(ShardEpoch(8)),
-        None,
     )
     .await
     .unwrap();
@@ -1981,7 +1374,7 @@ async fn staged_publication_preserves_atomic_visibility(
         ("wrong-tip", vec![1, 2, 3], 2),
         ("zero-tip", vec![1], 0),
     ] {
-        let (key, token) = reserve_test_stage(storage.as_ref()).await;
+        let key = test_stage_key();
         let key = key.as_str();
         let target = crate::fresh_owned_agent_id().storage_key();
         for id in ids {
@@ -1995,7 +1388,6 @@ async fn staged_publication_preserves_atomic_visibility(
                     id,
                     vec![id as u8],
                     None,
-                    Some(token),
                 )
                 .await
                 .unwrap();
@@ -2010,7 +1402,7 @@ async fn staged_publication_preserves_atomic_visibility(
                     visible.clone(),
                     &target,
                     expected,
-                    Some(token),
+                    None,
                 )
                 .await
                 .is_err()
@@ -2022,12 +1414,9 @@ async fn staged_publication_preserves_atomic_visibility(
                 .unwrap()
         );
     }
-    let (first_stage, first_token) = reserve_test_stage(storage.as_ref()).await;
-    let (second_stage, second_token) = reserve_test_stage(storage.as_ref()).await;
-    for (key, token, value) in [
-        (first_stage.as_str(), first_token, 17u8),
-        (second_stage.as_str(), second_token, 39),
-    ] {
+    let first_stage = test_stage_key();
+    let second_stage = test_stage_key();
+    for (key, value) in [(first_stage.as_str(), 17u8), (second_stage.as_str(), 39)] {
         storage
             .append_many(
                 "test",
@@ -2040,7 +1429,6 @@ async fn staged_publication_preserves_atomic_visibility(
                     .collect::<Vec<_>>()
                     .into(),
                 None,
-                Some(token),
             )
             .await
             .unwrap();
@@ -2069,7 +1457,7 @@ async fn staged_publication_preserves_atomic_visibility(
             visible.clone(),
             KEY1,
             3,
-            Some(first_token),
+            None,
         ),
         storage.move_if_absent(
             "test",
@@ -2079,20 +1467,15 @@ async fn staged_publication_preserves_atomic_visibility(
             visible.clone(),
             KEY1,
             3,
-            Some(second_token),
+            None,
         ),
     );
     let first = first.unwrap();
     assert_ne!(first, second.unwrap());
-    let (winner, loser, loser_token, value) = if first {
-        (
-            first_stage.as_str(),
-            second_stage.as_str(),
-            second_token,
-            17,
-        )
+    let (winner, loser, value) = if first {
+        (first_stage.as_str(), second_stage.as_str(), 17)
     } else {
-        (second_stage.as_str(), first_stage.as_str(), first_token, 39)
+        (second_stage.as_str(), first_stage.as_str(), 39)
     };
     let expected: Vec<_> = (1..=3).map(|id| (id, vec![value, id as u8])).collect();
     assert_eq!(
@@ -2124,13 +1507,13 @@ async fn staged_publication_preserves_atomic_visibility(
                 visible.clone(),
                 KEY1,
                 3,
-                Some(loser_token),
+                None,
             )
             .await
             .unwrap()
     );
     storage
-        .discard_stage("test", "discard", staged.clone(), loser, Some(loser_token))
+        .delete("test", "discard", staged.clone(), loser)
         .await
         .unwrap();
     assert_eq!(
@@ -2142,7 +1525,7 @@ async fn staged_publication_preserves_atomic_visibility(
     );
 
     for (key, first_id) in [(KEY2, 1), (KEY3, 17)] {
-        let (stage, token) = reserve_test_stage(storage.as_ref()).await;
+        let stage = test_stage_key();
         storage
             .append(
                 "test",
@@ -2152,7 +1535,6 @@ async fn staged_publication_preserves_atomic_visibility(
                 key,
                 first_id,
                 vec![61],
-                None,
                 None,
             )
             .await
@@ -2198,7 +1580,6 @@ async fn staged_publication_preserves_atomic_visibility(
                 1,
                 vec![23],
                 None,
-                Some(token),
             )
             .await
             .unwrap();
@@ -2212,7 +1593,7 @@ async fn staged_publication_preserves_atomic_visibility(
                     visible.clone(),
                     key,
                     1,
-                    Some(token),
+                    None,
                 )
                 .await
                 .unwrap()
@@ -2237,7 +1618,7 @@ async fn staged_publication_preserves_atomic_visibility(
                     visible.clone(),
                     key,
                     1,
-                    Some(token),
+                    None,
                 )
                 .await
                 .unwrap()
@@ -2262,7 +1643,7 @@ async fn staged_publication_preserves_atomic_visibility(
             .unwrap()
     );
 
-    let (race, token) = reserve_test_stage(storage.as_ref()).await;
+    let race = test_stage_key();
     let ordinary_key = crate::fresh_owned_agent_id().storage_key();
     storage
         .append(
@@ -2274,7 +1655,6 @@ async fn staged_publication_preserves_atomic_visibility(
             1,
             vec![51],
             None,
-            Some(token),
         )
         .await
         .unwrap();
@@ -2287,7 +1667,7 @@ async fn staged_publication_preserves_atomic_visibility(
             visible.clone(),
             &ordinary_key,
             1,
-            Some(token),
+            None,
         ),
         storage.append(
             "test",
@@ -2297,7 +1677,6 @@ async fn staged_publication_preserves_atomic_visibility(
             &ordinary_key,
             1,
             vec![77],
-            None,
             None,
         ),
     );
@@ -2340,7 +1719,6 @@ async fn postgres_singleton_append_many_preserves_storage_contract(
                     key,
                     Arc::from([]),
                     shard_epoch,
-                    None,
                 )
                 .await
                 .unwrap();
@@ -2359,7 +1737,6 @@ async fn postgres_singleton_append_many_preserves_storage_contract(
                     key,
                     Arc::from([(17, value.clone())]),
                     shard_epoch,
-                    None,
                 )
                 .await
                 .unwrap();
@@ -2399,7 +1776,6 @@ async fn postgres_singleton_append_many_preserves_storage_contract(
                         key,
                         Arc::from([(u64::MAX, value.clone())]),
                         shard_epoch,
-                        None,
                     )
                     .await,
                 Err(IndexedStorageError::Other(_))
@@ -2422,7 +1798,6 @@ async fn postgres_singleton_append_many_preserves_storage_contract(
                     key,
                     Arc::from([(17, Bytes::from_static(b"replacement"))]),
                     shard_epoch,
-                    None,
                 )
                 .await,
             Err(IndexedStorageError::Conflict(_))
@@ -2462,7 +1837,6 @@ async fn postgres_append_many_rolls_back_across_statement_chunks(
                     count,
                     b"original".to_vec(),
                     epoch,
-                    None,
                 )
                 .await
                 .unwrap();
@@ -2472,7 +1846,7 @@ async fn postgres_append_many_rolls_back_across_statement_chunks(
                 .into();
             assert!(matches!(
                 storage
-                    .append_many("svc", "api", "entity", &ns.ns, &key, pairs, epoch, None)
+                    .append_many("svc", "api", "entity", &ns.ns, &key, pairs, epoch)
                     .await,
                 Err(IndexedStorageError::Conflict(_))
             ));
@@ -2519,7 +1893,6 @@ async fn postgres_fenced_append_observes_locked_epoch_and_commit_errors(
                     1,
                     vec![17],
                     Some(ShardEpoch(u64::MAX)),
-                    None,
                 )
                 .await,
             u64::MAX,
@@ -2556,7 +1929,6 @@ async fn postgres_fenced_append_observes_locked_epoch_and_commit_errors(
                     1,
                     vec![23],
                     Some(ShardEpoch(7)),
-                    None,
                 )
                 .await
         });
@@ -2616,7 +1988,6 @@ async fn postgres_fenced_append_observes_locked_epoch_and_commit_errors(
                 1,
                 vec![31],
                 Some(ShardEpoch(7)),
-                None
             )
             .await,
         Err(IndexedStorageError::Conflict(_))
@@ -2778,19 +2149,9 @@ async fn exists_append(
     let value1 = "value1".as_bytes().to_vec();
 
     let result1 = is.exists("svc", "api", ns.ns.clone(), key1).await.unwrap();
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        1,
-        value1,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    is.append("svc", "api", "entity", ns.ns.clone(), key1, 1, value1, None)
+        .await
+        .unwrap();
     let result2 = is.exists("svc", "api", ns.ns.clone(), key1).await.unwrap();
 
     assert_eq!(result1, false);
@@ -2818,7 +2179,6 @@ async fn namespaces_are_separate(
         key1,
         1,
         value1,
-        None,
         None,
     )
     .await
@@ -2852,7 +2212,6 @@ async fn can_append_and_get(
         1,
         value1.clone(),
         None,
-        None,
     )
     .await
     .unwrap();
@@ -2865,7 +2224,6 @@ async fn can_append_and_get(
         2,
         value2.clone(),
         None,
-        None,
     )
     .await
     .unwrap();
@@ -2877,7 +2235,6 @@ async fn can_append_and_get(
         key1,
         3,
         value3.clone(),
-        None,
         None,
     )
     .await
@@ -2905,31 +2262,11 @@ async fn append_cannot_overwrite(
     let value1 = "value1".as_bytes().to_vec();
     let value2 = "value2".as_bytes().to_vec();
 
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        1,
-        value1,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    is.append("svc", "api", "entity", ns.ns.clone(), key1, 1, value1, None)
+        .await
+        .unwrap();
     let result1 = is
-        .append(
-            "svc",
-            "api",
-            "entity",
-            ns.ns.clone(),
-            key1,
-            1,
-            value2,
-            None,
-            None,
-        )
+        .append("svc", "api", "entity", ns.ns.clone(), key1, 1, value2, None)
         .await;
 
     assert!(result1.is_err());
@@ -2958,7 +2295,6 @@ async fn append_can_skip(
         4,
         value1.clone(),
         None,
-        None,
     )
     .await
     .unwrap();
@@ -2970,7 +2306,6 @@ async fn append_can_skip(
         key1,
         8,
         value2.clone(),
-        None,
         None,
     )
     .await
@@ -2999,33 +2334,13 @@ async fn length(
     let value2 = "value2".as_bytes().to_vec();
 
     let result1 = is.length("svc", "api", ns.ns.clone(), key1).await.unwrap();
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        4,
-        value1,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    is.append("svc", "api", "entity", ns.ns.clone(), key1, 4, value1, None)
+        .await
+        .unwrap();
     let result2 = is.length("svc", "api", ns.ns.clone(), key1).await.unwrap();
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        8,
-        value2,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    is.append("svc", "api", "entity", ns.ns.clone(), key1, 8, value2, None)
+        .await
+        .unwrap();
     let result3 = is.length("svc", "api", ns.ns.clone(), key1).await.unwrap();
 
     assert_eq!(result1, 0);
@@ -3075,32 +2390,12 @@ async fn scan_with_no_pattern_single_paged(
     let value1 = "value1".as_bytes().to_vec();
     let value2 = "value2".as_bytes().to_vec();
 
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        1,
-        value1,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key2,
-        1,
-        value2,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    is.append("svc", "api", "entity", ns.ns.clone(), key1, 1, value1, None)
+        .await
+        .unwrap();
+    is.append("svc", "api", "entity", ns.ns.clone(), key2, 1, value2, None)
+        .await
+        .unwrap();
 
     let mut result: Vec<String> = Vec::new();
     let mut resume = None;
@@ -3147,7 +2442,6 @@ async fn scan_with_no_pattern_paginated(
         1,
         value1.clone(),
         None,
-        None,
     )
     .await
     .unwrap();
@@ -3159,7 +2453,6 @@ async fn scan_with_no_pattern_paginated(
         key1,
         2,
         value2.clone(),
-        None,
         None,
     )
     .await
@@ -3173,7 +2466,6 @@ async fn scan_with_no_pattern_paginated(
         1,
         value2.clone(),
         None,
-        None,
     )
     .await
     .unwrap();
@@ -3185,7 +2477,6 @@ async fn scan_with_no_pattern_paginated(
         key3,
         3,
         value3.clone(),
-        None,
         None,
     )
     .await
@@ -3292,7 +2583,6 @@ async fn scan_stable_resumes_past_deleted_keys(
             1,
             b"v".to_vec(),
             None,
-            None,
         )
         .await
         .unwrap();
@@ -3304,7 +2594,6 @@ async fn scan_stable_resumes_past_deleted_keys(
             key,
             1,
             b"v".to_vec(),
-            None,
             None,
         )
         .await
@@ -3409,7 +2698,6 @@ async fn multi_sqlite_scan_stable_does_not_reopen_drained_files() {
             1,
             b"v".to_vec(),
             None,
-            None,
         )
         .await
         .unwrap();
@@ -3486,7 +2774,6 @@ async fn multi_sqlite_scan_stable_sees_files_created_after_a_walk() {
             1,
             b"v".to_vec(),
             None,
-            None,
         )
         .await
         .unwrap();
@@ -3543,7 +2830,6 @@ async fn last_id_matches_last_without_the_value(
             id,
             format!("value-{id}").into_bytes(),
             None,
-            None,
         )
         .await
         .unwrap();
@@ -3580,45 +2866,15 @@ async fn scan_with_prefix_pattern_single_paged(
     let value2 = "value2".as_bytes().to_vec();
     let value3 = "value3".as_bytes().to_vec();
 
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        1,
-        value1,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key2,
-        1,
-        value2,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key3,
-        1,
-        value3,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    is.append("svc", "api", "entity", ns.ns.clone(), key1, 1, value1, None)
+        .await
+        .unwrap();
+    is.append("svc", "api", "entity", ns.ns.clone(), key2, 1, value2, None)
+        .await
+        .unwrap();
+    is.append("svc", "api", "entity", ns.ns.clone(), key3, 1, value3, None)
+        .await
+        .unwrap();
 
     let mut result: Vec<String> = Vec::new();
     let mut resume = None;
@@ -3664,17 +2920,7 @@ async fn sql_scan_prefix_is_literal_bounded_and_deletion_safe(
     ];
     for key in keys {
         storage
-            .append(
-                "svc",
-                "api",
-                "entity",
-                ns.ns.clone(),
-                key,
-                1,
-                vec![1],
-                None,
-                None,
-            )
+            .append("svc", "api", "entity", ns.ns.clone(), key, 1, vec![1], None)
             .await
             .unwrap();
     }
@@ -3687,7 +2933,6 @@ async fn sql_scan_prefix_is_literal_bounded_and_deletion_safe(
             "aa",
             2,
             vec![2],
-            None,
             None,
         )
         .await
@@ -3995,13 +3240,8 @@ async fn postgres_rejects_noncanonical_keys_and_isolates_staged_epochs(
     let owned = crate::fresh_owned_agent_id();
     let first_id = Uuid::new_v4();
     let second_id = Uuid::new_v4();
-    let first = format!("{}#{first_id}", owned.storage_key());
-    let second = format!("{}#{second_id}", owned.storage_key());
-    let first_token = storage
-        .reserve_stage("test", "reserve", &owned, first_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let first = format!("{}/{first_id}", owned.environment_id);
+    let second = format!("{}/{second_id}", owned.environment_id);
     storage
         .set_key_epoch(
             "svc",
@@ -4033,7 +3273,6 @@ async fn postgres_rejects_noncanonical_keys_and_isolates_staged_epochs(
         1,
         b"1",
         Some(ShardEpoch(7)),
-        Some(first_token),
     )
     .await
     .unwrap();
@@ -4048,11 +3287,6 @@ async fn postgres_rejects_noncanonical_keys_and_isolates_staged_epochs(
         )
         .await
         .unwrap();
-    let second_token = storage
-        .reserve_stage("test", "reserve", &owned, second_id)
-        .await
-        .unwrap()
-        .unwrap();
     assert_fenced(
         append_record(
             storage.as_ref(),
@@ -4061,7 +3295,6 @@ async fn postgres_rejects_noncanonical_keys_and_isolates_staged_epochs(
             1,
             b"1",
             Some(ShardEpoch(7)),
-            Some(second_token),
         )
         .await,
         7,
@@ -4074,7 +3307,6 @@ async fn postgres_rejects_noncanonical_keys_and_isolates_staged_epochs(
         1,
         b"1",
         Some(ShardEpoch(11)),
-        Some(second_token),
     )
     .await
     .unwrap();
@@ -4097,45 +3329,15 @@ async fn scan_with_prefix_pattern_paginated(
     let value2 = "value2".as_bytes().to_vec();
     let value3 = "value3".as_bytes().to_vec();
 
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        1,
-        value1,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key2,
-        1,
-        value2,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key3,
-        1,
-        value3,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    is.append("svc", "api", "entity", ns.ns.clone(), key1, 1, value1, None)
+        .await
+        .unwrap();
+    is.append("svc", "api", "entity", ns.ns.clone(), key2, 1, value2, None)
+        .await
+        .unwrap();
+    is.append("svc", "api", "entity", ns.ns.clone(), key3, 1, value3, None)
+        .await
+        .unwrap();
 
     let mut r1: Vec<String> = Vec::new();
     let mut resume = None;
@@ -4192,19 +3394,9 @@ async fn exists_append_delete(
     let value1 = "value1".as_bytes().to_vec();
 
     let result1 = is.exists("svc", "api", ns.ns.clone(), key1).await.unwrap();
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        1,
-        value1,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    is.append("svc", "api", "entity", ns.ns.clone(), key1, 1, value1, None)
+        .await
+        .unwrap();
     is.delete("svc", "api", ns.ns.clone(), key1).await.unwrap();
     let result2 = is.exists("svc", "api", ns.ns.clone(), key1).await.unwrap();
 
@@ -4233,7 +3425,6 @@ async fn delete_is_per_namespace(
         key1,
         1,
         value1,
-        None,
         None,
     )
     .await
@@ -4288,7 +3479,6 @@ async fn first(
         5,
         value1.clone(),
         None,
-        None,
     )
     .await
     .unwrap();
@@ -4300,7 +3490,6 @@ async fn first(
         key1,
         7,
         value2.clone(),
-        None,
         None,
     )
     .await
@@ -4341,7 +3530,6 @@ async fn last(
         5,
         value1.clone(),
         None,
-        None,
     )
     .await
     .unwrap();
@@ -4353,7 +3541,6 @@ async fn last(
         key1,
         7,
         value2.clone(),
-        None,
         None,
     )
     .await
@@ -4394,7 +3581,6 @@ async fn closest_low(
         5,
         value1.clone(),
         None,
-        None,
     )
     .await
     .unwrap();
@@ -4406,7 +3592,6 @@ async fn closest_low(
         key1,
         7,
         value2.clone(),
-        None,
         None,
     )
     .await
@@ -4447,7 +3632,6 @@ async fn closest_match(
         5,
         value1.clone(),
         None,
-        None,
     )
     .await
     .unwrap();
@@ -4459,7 +3643,6 @@ async fn closest_match(
         key1,
         7,
         value2.clone(),
-        None,
         None,
     )
     .await
@@ -4500,7 +3683,6 @@ async fn closest_mid(
         5,
         value1.clone(),
         None,
-        None,
     )
     .await
     .unwrap();
@@ -4512,7 +3694,6 @@ async fn closest_mid(
         key1,
         7,
         value2.clone(),
-        None,
         None,
     )
     .await
@@ -4544,32 +3725,12 @@ async fn closest_high(
         .closest("svc", "api", "entity", ns.ns.clone(), key1, 10)
         .await
         .unwrap();
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        5,
-        value1,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        7,
-        value2,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    is.append("svc", "api", "entity", ns.ns.clone(), key1, 5, value1, None)
+        .await
+        .unwrap();
+    is.append("svc", "api", "entity", ns.ns.clone(), key1, 7, value2, None)
+        .await
+        .unwrap();
     let result2 = is
         .closest("svc", "api", "entity", ns.ns.clone(), key1, 10)
         .await
@@ -4603,7 +3764,6 @@ async fn drop_prefix_no_match(
         10,
         value1.clone(),
         None,
-        None,
     )
     .await
     .unwrap();
@@ -4616,7 +3776,6 @@ async fn drop_prefix_no_match(
         11,
         value2.clone(),
         None,
-        None,
     )
     .await
     .unwrap();
@@ -4628,7 +3787,6 @@ async fn drop_prefix_no_match(
         key1,
         12,
         value3.clone(),
-        None,
         None,
     )
     .await
@@ -4669,7 +3827,6 @@ async fn drop_prefix_partial(
         10,
         value1.clone(),
         None,
-        None,
     )
     .await
     .unwrap();
@@ -4682,7 +3839,6 @@ async fn drop_prefix_partial(
         11,
         value2.clone(),
         None,
-        None,
     )
     .await
     .unwrap();
@@ -4694,7 +3850,6 @@ async fn drop_prefix_partial(
         key1,
         12,
         value3.clone(),
-        None,
         None,
     )
     .await
@@ -4735,7 +3890,6 @@ async fn drop_prefix_full(
         10,
         value1,
         None,
-        None,
     )
     .await
     .unwrap();
@@ -4748,7 +3902,6 @@ async fn drop_prefix_full(
         11,
         value2,
         None,
-        None,
     )
     .await
     .unwrap();
@@ -4760,7 +3913,6 @@ async fn drop_prefix_full(
         key1,
         12,
         value3,
-        None,
         None,
     )
     .await
@@ -4825,7 +3977,6 @@ async fn append_with_the_recorded_epoch_is_accepted(
             (3, Bytes::from_static(b"c")),
         ]),
         Some(ShardEpoch(7)),
-        None,
     )
     .await
     .unwrap();
@@ -4862,7 +4013,6 @@ async fn a_stale_epoch_append_is_refused_and_writes_nothing(
                 (3, Bytes::from_static(b"c")),
             ]),
             Some(ShardEpoch(7)),
-            None,
         )
         .await;
 
@@ -4898,7 +4048,6 @@ async fn an_owner_re_opens_at_the_epoch_it_holds(
         key,
         Arc::from([(1, Bytes::from_static(b"a"))]),
         Some(ShardEpoch(4)),
-        None,
     )
     .await
     .unwrap();
@@ -4933,7 +4082,6 @@ async fn a_higher_epoch_takes_the_oplog_over(
             key,
             Arc::from([(1, Bytes::from_static(b"a"))]),
             Some(ShardEpoch(5)),
-            None,
         )
         .await
         .unwrap();
@@ -4947,7 +4095,6 @@ async fn a_higher_epoch_takes_the_oplog_over(
             key,
             Arc::from([(2, Bytes::from_static(b"b"))]),
             Some(ShardEpoch(4)),
-            None,
         )
         .await;
     match refused {
@@ -4988,7 +4135,6 @@ async fn an_append_ahead_of_the_recorded_epoch_is_refused(
                 (3, Bytes::from_static(b"c")),
             ]),
             Some(ShardEpoch(6)),
-            None,
         )
         .await;
     let batch_length = is.length("svc", "api", ns.ns.clone(), key).await.unwrap();
@@ -5002,7 +4148,6 @@ async fn an_append_ahead_of_the_recorded_epoch_is_refused(
             4,
             b"d".to_vec(),
             Some(ShardEpoch(6)),
-            None,
         )
         .await;
     let length = is.length("svc", "api", ns.ns.clone(), key).await.unwrap();
@@ -5038,7 +4183,6 @@ async fn an_append_without_a_recorded_epoch_is_refused(
             1,
             b"a".to_vec(),
             Some(ShardEpoch(0)),
-            None,
         )
         .await;
 
@@ -5069,7 +4213,6 @@ async fn an_unfenced_append_ignores_the_recorded_epoch(
         key,
         1,
         b"a".to_vec(),
-        None,
         None,
     )
     .await
@@ -5119,7 +4262,6 @@ async fn the_recorded_epoch_only_ever_climbs(
         1,
         b"a".to_vec(),
         Some(ShardEpoch(9)),
-        None,
     )
     .await
     .unwrap();
@@ -5133,7 +4275,6 @@ async fn the_recorded_epoch_only_ever_climbs(
             2,
             b"b".to_vec(),
             Some(ShardEpoch(8)),
-            None,
         )
         .await,
         8,
@@ -5172,7 +4313,6 @@ async fn deleting_the_recorded_epoch_fences_later_writes(
             1,
             b"a".to_vec(),
             Some(ShardEpoch(3)),
-            None,
         )
         .await;
 
@@ -5211,7 +4351,6 @@ async fn a_deleted_record_does_not_remember_its_epoch(
         1,
         b"a".to_vec(),
         Some(ShardEpoch(8)),
-        None,
     )
     .await
     .unwrap();
@@ -5233,17 +4372,8 @@ async fn append_fenced(
         .iter()
         .map(|id| (*id, Bytes::from(id.to_string())))
         .collect();
-    is.append_many(
-        "svc",
-        "api",
-        "entity",
-        ns,
-        key,
-        Arc::from(pairs),
-        epoch,
-        None,
-    )
-    .await
+    is.append_many("svc", "api", "entity", ns, key, Arc::from(pairs), epoch)
+        .await
 }
 
 #[test]
@@ -5470,7 +4600,7 @@ async fn a_repeated_id_in_a_staged_batch_is_a_conflict(
         owned_agent_id: crate::fresh_owned_agent_id(),
         agent_mode: AgentMode::Durable,
     };
-    let (key, token) = reserve_test_stage(is.as_ref()).await;
+    let key = test_stage_key();
     let key = key.as_str();
 
     is.append_many(
@@ -5481,7 +4611,6 @@ async fn a_repeated_id_in_a_staged_batch_is_a_conflict(
         key,
         Arc::from([(1, Bytes::from_static(b"1")), (2, Bytes::from_static(b"2"))]),
         None,
-        Some(token),
     )
     .await
     .unwrap();
@@ -5497,7 +4626,6 @@ async fn a_repeated_id_in_a_staged_batch_is_a_conflict(
             key,
             Arc::from([(2, Bytes::from_static(b"2")), (3, Bytes::from_static(b"3"))]),
             None,
-            Some(token),
         )
         .await
     {
@@ -5549,7 +4677,6 @@ async fn a_held_index_in_the_blob_manifest_is_a_conflict(
                 1,
                 b"again".to_vec(),
                 epoch,
-                None,
             )
             .await;
         assert!(
@@ -5593,7 +4720,6 @@ async fn a_failed_batch_leaves_no_partial_write(
         key,
         Arc::from([(1, Bytes::from_static(b"a")), (2, Bytes::from_static(b"b"))]),
         Some(ShardEpoch(1)),
-        None,
     )
     .await
     .unwrap();
@@ -5612,7 +4738,6 @@ async fn a_failed_batch_leaves_no_partial_write(
                 (4, Bytes::from_static(b"d")),
             ]),
             Some(ShardEpoch(1)),
-            None,
         )
         .await;
 
@@ -5642,7 +4767,6 @@ async fn append_three_fenced(
             (3, Bytes::from_static(b"c")),
         ]),
         Some(ShardEpoch(epoch)),
-        None,
     )
     .await
     .unwrap();
@@ -5728,7 +4852,6 @@ async fn a_trim_asserting_an_epoch_on_a_key_without_a_record_is_refused(
             id,
             value.to_vec(),
             None,
-            None,
         )
         .await
         .unwrap();
@@ -5805,7 +4928,6 @@ async fn deleting_an_emptied_key_keeps_its_recorded_epoch(
         4,
         b"d".to_vec(),
         Some(ShardEpoch(7)),
-        None,
     )
     .await
     .unwrap();
@@ -5819,7 +4941,6 @@ async fn deleting_an_emptied_key_keeps_its_recorded_epoch(
             5,
             b"e".to_vec(),
             Some(ShardEpoch(6)),
-            None,
         )
         .await;
     assert_fenced(stale, 6, Some(7));
@@ -6073,7 +5194,6 @@ async fn seed_sealed_index(
                 &key,
                 entries.clone(),
                 Some(ShardEpoch(epoch)),
-                None,
             )
             .await
             .unwrap();
@@ -6458,7 +5578,6 @@ async fn indexed_agent_observation_tracks_read_generations(
                 0,
                 vec![1, 2, 3],
                 None,
-                None,
             )
             .await
             .unwrap();
@@ -6512,17 +5631,12 @@ async fn indexed_agent_transitions_round_trip_and_lost_reply_retries(
         let state = sealed_index_state(mode);
         let key = state.owned_agent_id.storage_key();
         let stage_id = Uuid::new_v4();
-        let stage_token = storage
-            .reserve_stage("test", "reserve", &state.owned_agent_id, stage_id)
-            .await
-            .unwrap()
-            .unwrap();
         seed_sealed_index(&storage, &state, 6).await;
         let stage = IndexedStorageNamespace::StagedOpLog {
             owned_agent_id: state.owned_agent_id.clone(),
             agent_mode: AgentMode::Durable,
         };
-        let stage_key = format!("{key}#{stage_id}");
+        let stage_key = format!("{}/{stage_id}", state.owned_agent_id.environment_id);
         storage
             .append(
                 "test",
@@ -6533,7 +5647,6 @@ async fn indexed_agent_transitions_round_trip_and_lost_reply_retries(
                 1,
                 vec![71],
                 None,
-                Some(stage_token),
             )
             .await
             .unwrap();
@@ -6573,7 +5686,6 @@ async fn indexed_agent_transitions_round_trip_and_lost_reply_retries(
                         45,
                         vec![99],
                         Some(ShardEpoch(6)),
-                        None,
                     )
                     .await,
                 6,
@@ -6581,27 +5693,28 @@ async fn indexed_agent_transitions_round_trip_and_lost_reply_retries(
             );
         }
         assert!(
-            !storage
-                .exists("test", "stage_absent", stage.clone(), &stage_key)
+            storage
+                .exists("test", "stage_preserved", stage.clone(), &stage_key)
                 .await
                 .unwrap()
         );
-        assert!(matches!(
-            storage
-                .append(
-                    "test",
-                    "old_stage",
-                    "entry",
-                    stage,
-                    &stage_key,
-                    2,
-                    vec![99],
-                    None,
-                    Some(stage_token)
-                )
-                .await,
-            Err(IndexedStorageError::StageInvalidated { .. })
-        ));
+        storage
+            .append(
+                "test",
+                "old_stage",
+                "entry",
+                stage.clone(),
+                &stage_key,
+                2,
+                vec![99],
+                None,
+            )
+            .await
+            .unwrap();
+        storage
+            .delete("test", "discard", stage, &stage_key)
+            .await
+            .unwrap();
         assert_fenced(
             storage
                 .unseal_agent(
@@ -6765,7 +5878,6 @@ async fn indexed_agent_transitions_round_trip_and_lost_reply_retries(
                     1,
                     vec![1],
                     Some(ShardEpoch(8)),
-                    None,
                 )
                 .await,
             8,
@@ -6883,7 +5995,6 @@ async fn indexed_agent_transitions_refuse_without_removing_history(
                 &key,
                 3,
                 vec![19],
-                None,
                 None,
             )
             .await
@@ -7240,7 +6351,6 @@ async fn indexed_agent_transitions_retained_deletion_and_conditional_collection(
             1,
             vec![81],
             Some(ShardEpoch(12)),
-            None,
         )
         .await
         .unwrap();
@@ -7294,7 +6404,6 @@ async fn indexed_agent_transitions_retained_deletion_and_conditional_collection(
                 1,
                 vec![82],
                 Some(ShardEpoch(11)),
-                None,
             )
             .await,
         11,
@@ -7348,7 +6457,6 @@ async fn indexed_agent_transitions_retained_deletion_and_conditional_collection(
                     1,
                     vec![83],
                     Some(ShardEpoch(12)),
-                    None,
                 )
                 .await,
             12,
@@ -7536,6 +6644,98 @@ async fn wait_for_indexed_sql_wait(pool: &sqlx::PgPool, query_fragment: &str) {
 
 #[test]
 #[test_r::timeout("120s")]
+async fn postgres_stage_publication_commit_wins_discard_waiting_on_source_lock() {
+    let wrapper = PostgresIndexedStorageWrapper {
+        postgres: DockerPostgresRdb::new(&Uuid::new_v4().to_string(), false).await,
+    };
+    let config = wrapper.fresh_database().await;
+    let storage: Arc<dyn IndexedStorage + Send + Sync> =
+        Arc::new(PostgresIndexedStorage::configured(&config).await.unwrap());
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(config.postgres.connect_options())
+        .await
+        .unwrap();
+    let metadata = test_agent_metadata();
+    let owned = metadata.owned_agent_id();
+    let staged = IndexedStorageNamespace::StagedOpLog {
+        owned_agent_id: owned.clone(),
+        agent_mode: AgentMode::Durable,
+    };
+    let primary = IndexedStorageNamespace::OpLog {
+        owned_agent_id: owned.clone(),
+        agent_mode: AgentMode::Durable,
+    };
+    let key = owned.storage_key();
+    let stage_key = test_stage_key();
+    append_record(storage.as_ref(), &staged, &stage_key, 1, &[42], None)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE publication_gate (id INT PRIMARY KEY);
+         INSERT INTO publication_gate VALUES (1);
+         CREATE FUNCTION hold_stage_publication() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+         IF NEW.namespace = 'durable-worker-oplog-present' THEN
+         PERFORM id FROM publication_gate WHERE id = 1 FOR UPDATE;
+         END IF; RETURN NEW; END $$;
+         CREATE TRIGGER hold_stage_publication BEFORE INSERT ON index_storage
+         FOR EACH ROW EXECUTE FUNCTION hold_stage_publication();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut gate = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM publication_gate WHERE id = 1 FOR UPDATE")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let publisher = storage.clone();
+    let source = staged.clone();
+    let target = primary.clone();
+    let source_key = stage_key.clone();
+    let target_key = key.clone();
+    let publication = tokio::spawn(async move {
+        publisher
+            .move_if_absent(
+                "test",
+                "publication",
+                source,
+                &source_key,
+                target,
+                &target_key,
+                1,
+                None,
+            )
+            .await
+    });
+    // Publication holds both source and target agent locks before inserting rows.
+    wait_for_indexed_sql_wait(&pool, "INSERT INTO index_storage").await;
+    let discarder = storage.clone();
+    let source = staged.clone();
+    let source_key = stage_key.clone();
+    let discard = tokio::spawn(async move {
+        discarder
+            .delete("test", "discard", source, &source_key)
+            .await
+    });
+    wait_for_indexed_sql_wait(&pool, "pg_advisory_xact_lock").await;
+    gate.commit().await.unwrap();
+    assert!(publication.await.unwrap().unwrap());
+    discard.await.unwrap().unwrap();
+    assert_eq!(
+        read_records(storage.as_ref(), &primary, &key).await,
+        vec![(1, vec![42])]
+    );
+    assert!(
+        !storage
+            .exists("test", "stage_moved", staged, &stage_key)
+            .await
+            .unwrap()
+    );
+}
+
+#[test]
+#[test_r::timeout("120s")]
 async fn postgres_agent_transitions_serialize_fenced_writes_without_blocking_other_agents() {
     use golem_worker_executor::storage::indexed::ReleaseAgentResult;
     use std::time::Duration;
@@ -7582,7 +6782,6 @@ async fn postgres_agent_transitions_serialize_fenced_writes_without_blocking_oth
                 2,
                 vec![42],
                 Some(ShardEpoch(6)),
-                None,
             )
             .await
     });
@@ -7664,7 +6863,6 @@ async fn postgres_agent_transitions_serialize_fenced_writes_without_blocking_oth
                 2,
                 vec![43],
                 Some(ShardEpoch(6)),
-                None,
             )
             .await
     });

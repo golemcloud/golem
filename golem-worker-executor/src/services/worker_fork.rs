@@ -37,9 +37,7 @@ use crate::services::agent_filesystem_snapshots::{
 };
 use crate::services::events::Events;
 use crate::services::oplog::plugin::OplogProcessorPlugin;
-use crate::services::oplog::{
-    CommitLevel, CreateStagedError, Oplog, OplogError, OplogOps, UnreadableOplog,
-};
+use crate::services::oplog::{CommitLevel, Oplog, OplogOps, UnreadableOplog};
 use crate::services::resource_limits::ResourceLimits;
 use crate::services::rpc::Rpc;
 use crate::services::shard::ShardService;
@@ -99,101 +97,17 @@ type CopiedSourceOplog = (
     Option<FilesystemSnapshotName>,
 );
 
-enum StageAdmission<T> {
-    Created(T),
-    Refused,
-}
-
-#[derive(Debug)]
-enum StageError {
-    Invalidated { key: String },
-    Worker(WorkerExecutorError),
-}
-
-impl From<WorkerExecutorError> for StageError {
-    fn from(error: WorkerExecutorError) -> Self {
-        Self::Worker(error)
-    }
-}
-
-impl From<UnreadableOplog> for StageError {
-    fn from(error: UnreadableOplog) -> Self {
-        Self::Worker(error.into())
-    }
-}
-
-impl From<OplogError> for StageError {
-    fn from(error: OplogError) -> Self {
-        match error {
-            OplogError::StageInvalidated { key } => Self::Invalidated { key },
-            error => Self::Worker(error.into()),
-        }
-    }
-}
-
-impl From<StreamStoreError> for StageError {
-    fn from(error: StreamStoreError) -> Self {
-        match error {
-            StreamStoreError::StageInvalidated { key } => Self::Invalidated { key },
-            error => Self::Worker(WorkerExecutorError::runtime(error.to_string())),
-        }
-    }
-}
-
-fn stage_admission<T>(
-    target: &OwnedAgentId,
-    result: Result<T, CreateStagedError>,
-) -> Result<StageAdmission<T>, WorkerExecutorError> {
-    match result {
-        Ok(stage) => Ok(StageAdmission::Created(stage)),
-        Err(CreateStagedError::TargetPresent | CreateStagedError::TargetSealed) => {
-            Ok(StageAdmission::Refused)
-        }
-        Err(CreateStagedError::Retryable(error)) => Err(WorkerExecutorError::recovery_required(
-            format!("Fork stage admission for {target} failed: {error}"),
-        )),
-        Err(CreateStagedError::Storage(error)) => Err(WorkerExecutorError::runtime(error)),
-    }
-}
-
-fn refused_stage_answer(
-    target: &OwnedAgentId,
-    existing: publication::ExistingFork,
-) -> Result<(), WorkerExecutorError> {
-    if existing.matches(target)? {
-        Ok(())
-    } else {
-        Err(WorkerExecutorError::recovery_required(format!(
-            "Fork stage admission for {target} was refused without a visible target"
-        )))
-    }
-}
-
-async fn discard_stage(
-    service: &dyn oplog::OplogService,
-    target: &OwnedAgentId,
-    stage_id: Uuid,
-    stage_token: Option<i64>,
-) -> Result<(), String> {
-    service
-        .discard_staged(target, AgentMode::Durable, stage_id, stage_token)
+async fn discard_stage(service: &dyn oplog::OplogService, target: &OwnedAgentId, stage_id: Uuid) {
+    if let Err(error) = service
+        .discard_staged(target, AgentMode::Durable, stage_id)
         .await
-}
-
-async fn reconcile_invalidated_stage(
-    result: Result<(), StageError>,
-    service: &dyn oplog::OplogService,
-    target: &OwnedAgentId,
-    cut: OplogIndex,
-    hash: [u8; 32],
-) -> Result<(), WorkerExecutorError> {
-    match result {
-        Ok(()) => Ok(()),
-        Err(StageError::Invalidated { .. }) => refused_stage_answer(
-            target,
-            publication::existing_fork(service, target, cut, hash).await?,
-        ),
-        Err(StageError::Worker(error)) => Err(error),
+    {
+        tracing::warn!(
+            agent_id = %target,
+            stage_id = %stage_id,
+            error = %error,
+            "Failed to discard hidden fork stage"
+        );
     }
 }
 
@@ -711,8 +625,7 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
         max_copied_bytes: Option<u64>,
         export: Option<&export::Candidate>,
         fork_request: &CreateRequest,
-        stage_token: &mut Option<i64>,
-    ) -> Result<StageAdmission<CopiedSourceOplog>, StageError> {
+    ) -> Result<CopiedSourceOplog, WorkerExecutorError> {
         record_worker_call("fork");
 
         tracing::debug!(
@@ -740,17 +653,17 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
             })?;
         let initial_source_worker_metadata = source.initial_worker_metadata;
         if initial_source_worker_metadata.fingerprint != source_fingerprint {
-            return Err(WorkerExecutorError::invalid_request("Fork source was recreated").into());
+            return Err(WorkerExecutorError::invalid_request(
+                "Fork source was recreated",
+            ));
         }
         let agent_mode = initial_source_worker_metadata.agent_mode;
         if agent_mode != AgentMode::Durable {
-            return Err(
-                WorkerExecutorError::invalid_request("Only durable agents can be forked").into(),
-            );
+            return Err(WorkerExecutorError::invalid_request(
+                "Only durable agents can be forked",
+            ));
         }
-        // The stage id also identifies the target incarnation while it is hidden. This lets
-        // scheduled work for that incarnation distinguish publication in progress from a target
-        // that genuinely does not exist.
+        // The stage id also identifies the incarnation that publication installs at the target.
         let instance_id = stage_id;
         let source_oplog_metadata = initial_source_worker_metadata.clone();
 
@@ -780,21 +693,16 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
             standalone_tool: None,
         };
 
-        let new_oplog = match stage_admission(
-            &owned_target_agent_id,
-            self.oplog_service
-                .create_staged(
-                    &owned_target_agent_id,
-                    agent_mode,
-                    stage_id,
-                    target_worker_metadata,
-                )
-                .await,
-        )? {
-            StageAdmission::Created(oplog) => oplog,
-            StageAdmission::Refused => return Ok(StageAdmission::Refused),
-        };
-        *stage_token = new_oplog.stage_token();
+        let new_oplog = self
+            .oplog_service
+            .create_staged(
+                &owned_target_agent_id,
+                agent_mode,
+                stage_id,
+                target_worker_metadata,
+            )
+            .await
+            .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
 
         let mut source_lifecycle = self
             .oplog_service
@@ -808,7 +716,9 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
                 WorkerExecutorError::worker_not_found(owned_source_agent_id.agent_id())
             })?;
         if source.initial_worker_metadata.fingerprint != source_fingerprint {
-            return Err(WorkerExecutorError::invalid_request("Fork source was recreated").into());
+            return Err(WorkerExecutorError::invalid_request(
+                "Fork source was recreated",
+            ));
         }
         let source_status = calculate_last_known_status_with_checkpoint(
             self,
@@ -876,15 +786,14 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
         let readable_end = committed_end.min(source_oplog.current_oplog_index().await);
         let source_oplog_end = export.map_or(readable_end, |candidate| candidate.horizon);
         if source_oplog_end > readable_end {
-            return Err(
-                WorkerExecutorError::invalid_request("Fork source horizon is unavailable").into(),
-            );
+            return Err(WorkerExecutorError::invalid_request(
+                "Fork source horizon is unavailable",
+            ));
         }
         if oplog_index_cut_off > source_oplog_end {
             return Err(WorkerExecutorError::invalid_request(
                 "Fork cut exceeds committed source history",
-            )
-            .into());
+            ));
         }
         let source_skipped_regions = crate::worker::status::skipped_regions_at(
             self,
@@ -903,7 +812,7 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
         {
             return Err(WorkerExecutorError::invalid_request(format!(
                 "Cannot fork worker at oplog index {oplog_index_cut_off}: the cut point is inside {spanning}"
-            )).into());
+            )));
         }
 
         let mut fork_cut = DurableStreamStore::prepare_fork_cut(
@@ -919,9 +828,9 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
         .await
         .map_err(|error| match error {
             StreamStoreError::InvalidOffset(_) | StreamStoreError::UnknownStream(_) => {
-                StageError::from(WorkerExecutorError::invalid_request(error.to_string()))
+                WorkerExecutorError::invalid_request(error.to_string())
             }
-            error => StageError::from(error),
+            error => WorkerExecutorError::runtime(error.to_string()),
         })?;
         fork_cut.export = export.map(|candidate| candidate.export.clone());
 
@@ -1002,8 +911,7 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
             if max_copied_bytes.is_some_and(|limit| counted_bytes > limit) {
                 return Err(WorkerExecutorError::invalid_request(format!(
                     "fork copied bytes {counted_bytes} exceed limit"
-                ))
-                .into());
+                )));
             }
             // The append-time session fold needs a decoded value even when its durable bytes
             // remain external. Read the new target reference, never trust the source's cache.
@@ -1134,7 +1042,7 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
         }
 
         futures::stream::iter(cancellations)
-            .map(Ok::<_, StageError>)
+            .map(Ok::<_, WorkerExecutorError>)
             .try_for_each(|cancellation| {
                 tracing::debug!("Cancelling a pending update in forked worker: {cancellation:?}");
                 let new_oplog = &new_oplog;
@@ -1143,7 +1051,7 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
                         .add(cancellation)
                         .await
                         .map(|_| ())
-                        .map_err(StageError::from)
+                        .map_err(WorkerExecutorError::from)
                 }
             })
             .await?;
@@ -1162,7 +1070,7 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
                 None,
             )
             .await
-            .map_err(StageError::from)?;
+            .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
             let mapping = producer
                 .materialize_binding(&golem_common::model::durable_stream::StreamBindingRecord {
                     transport_stream_id: 0,
@@ -1172,7 +1080,7 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
                     role: golem_common::model::durable_stream::SessionStreamRole::Input,
                 })
                 .await
-                .map_err(StageError::from)?;
+                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
             let result = producer
                 .append_external_input(
                     None,
@@ -1186,24 +1094,24 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
                     None,
                 )
                 .await
-                .map_err(StageError::from)?;
+                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
             if !matches!(
                 result,
                 crate::durable_host::durable_stream::ExternalAppendOutcome::Accepted(_)
             ) {
-                return Err(
-                    WorkerExecutorError::runtime("Fork initial input was not accepted").into(),
-                );
+                return Err(WorkerExecutorError::runtime(
+                    "Fork initial input was not accepted",
+                ));
             }
         }
         drop(source_oplog);
         drop(source_lifecycle);
-        Ok(StageAdmission::Created((
+        Ok((
             new_oplog,
             copied_bytes.saturating_add(external_payload_bytes.load(Ordering::Relaxed)),
             AgentFingerprint(instance_id),
             baseline,
-        )))
+        ))
     }
 
     async fn perform_fork(
@@ -1296,9 +1204,8 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
         let reconcile =
             || publication::existing_fork(self.oplog_service.as_ref(), target, cut, hash);
         let stage_id = Uuid::new_v4();
-        let mut stage_token = None;
-        let result: Result<(), StageError> = async {
-            let staged = self
+        let result = async {
+            let (oplog, _, _, baseline) = self
                 .copy_source_oplog(
                     fork_account_id,
                     source,
@@ -1311,22 +1218,13 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
                     None,
                     None,
                     fork_request,
-                    &mut stage_token,
                 )
                 .await?;
-            let (oplog, _, _, baseline) = match staged {
-                StageAdmission::Created(copied) => copied,
-                StageAdmission::Refused => {
-                    return refused_stage_answer(target, reconcile().await?)
-                        .map_err(StageError::from);
-                }
-            };
             if let Some(owner) = guest_result {
                 publication::write_guest_result(oplog.as_ref(), owner, &target.agent_id).await?;
             }
             oplog.commit(CommitLevel::Always).await?;
             let last = oplog.current_oplog_index().await;
-            let stage_token = oplog.stage_token();
             drop(oplog);
             let copied = fork
                 .copy(target, stage_id, baseline.as_ref())
@@ -1342,7 +1240,7 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
                 if let Some(live) = lost_to {
                     copied.lost_to(live);
                 }
-                return answer.map_err(StageError::from);
+                return answer;
             }
             let target_lifecycle = self.oplog_service.lock_lifecycle(&target.agent_id).await;
             let published = copied
@@ -1351,12 +1249,7 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
                         async move {
                             let outcome = self
                                 .oplog_service
-                                .publish_staged(
-                                    target,
-                                    AgentMode::Durable,
-                                    publication.with_stage_token(stage_token),
-                                    last,
-                                )
+                                .publish_staged(target, AgentMode::Durable, publication, last)
                                 .await;
                             match outcome {
                                 Ok(true) => PublishFound::Published(Ok(())),
@@ -1372,23 +1265,10 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
                 .await
                 .and_then(|published| published);
             drop(target_lifecycle);
-            published.map_err(StageError::from)
+            published
         }
         .await;
-        let result =
-            reconcile_invalidated_stage(result, self.oplog_service.as_ref(), target, cut, hash)
-                .await;
-        // Each attempt has its own writer. Cleanup must never remove the winner's payloads.
-        let cleanup =
-            discard_stage(self.oplog_service.as_ref(), target, stage_id, stage_token).await;
-        if let Err(error) = cleanup {
-            tracing::warn!(
-                agent_id = %target,
-                stage_id = %stage_id,
-                error = %error,
-                "Failed to discard hidden fork stage"
-            );
-        }
+        discard_stage(self.oplog_service.as_ref(), target, stage_id).await;
         result
     }
 
@@ -1710,6 +1590,7 @@ mod tests {
         pub(super) service: crate::services::oplog::PrimaryOplogService,
         pub(super) target: OwnedAgentId,
         metadata: AgentMetadata,
+        indexed: Arc<crate::storage::indexed::memory::InMemoryIndexedStorage>,
         _scheduler: Arc<UnusedScheduler>,
     }
 
@@ -1780,7 +1661,7 @@ mod tests {
             let scheduler_ref: Arc<dyn crate::services::scheduler::SchedulerService> =
                 scheduler.clone();
             service.set_seal_service(Arc::new(SealService::new(
-                indexed,
+                indexed.clone(),
                 blobs,
                 Arc::new(crate::storage::keyvalue::memory::InMemoryKeyValueStorage::new()),
                 shard,
@@ -1822,25 +1703,9 @@ mod tests {
                 service,
                 target,
                 metadata,
+                indexed,
                 _scheduler: scheduler,
             }
-        }
-
-        pub(super) async fn admit_after(
-            &self,
-            before_admission: impl std::future::Future<Output = ()>,
-        ) -> Result<StageAdmission<Arc<dyn Oplog>>, WorkerExecutorError> {
-            use crate::services::oplog::OplogService;
-            before_admission.await;
-            let stage_id = Uuid::new_v4();
-            let mut metadata = self.metadata.clone();
-            metadata.fingerprint = AgentFingerprint(stage_id);
-            stage_admission(
-                &self.target,
-                self.service
-                    .create_staged(&self.target, AgentMode::Durable, stage_id, metadata)
-                    .await,
-            )
         }
 
         pub(super) async fn hidden_stage(&self) -> (Uuid, Arc<dyn Oplog>) {
@@ -1856,10 +1721,33 @@ mod tests {
             (stage_id, stage)
         }
 
-        pub(super) async fn discard(&self, stage_id: Uuid, stage_token: Option<i64>) {
-            discard_stage(&self.service, &self.target, stage_id, stage_token)
-                .await
-                .unwrap();
+        pub(super) async fn discard(&self, stage_id: Uuid) {
+            discard_stage(&self.service, &self.target, stage_id).await;
+        }
+
+        fn create_entry(&self, instance_id: Uuid) -> OplogEntry {
+            OplogEntry::create(Box::new(golem_common::model::oplog::CreateParameters {
+                agent_id: self.target.agent_id,
+                component_id: self.metadata.component_id,
+                agent_type_name: None,
+                canonical_key: None,
+                constructor_parameters: None,
+                owner_kind: OwnerKind::ComponentAgent,
+                agent_mode: AgentMode::Durable,
+                component_revision: ComponentRevision::INITIAL,
+                env: vec![],
+                environment_id: self.target.environment_id,
+                created_by: self.metadata.created_by,
+                parent: None,
+                component_size: 100,
+                initial_total_linear_memory_size: 100,
+                initial_active_plugins: Default::default(),
+                local_agent_config: vec![],
+                instance_id,
+                create_request: self.metadata.create_request.clone(),
+                never_live: false,
+                standalone_tool: self.metadata.standalone_tool.clone(),
+            }))
         }
 
         pub(super) async fn publish(
@@ -1895,33 +1783,7 @@ mod tests {
                 .create_staged(&self.target, AgentMode::Durable, stage_id, metadata.clone())
                 .await
                 .unwrap();
-            stage
-                .add(OplogEntry::create(Box::new(
-                    golem_common::model::oplog::CreateParameters {
-                        agent_id: self.target.agent_id,
-                        component_id: metadata.component_id,
-                        agent_type_name: None,
-                        canonical_key: None,
-                        constructor_parameters: None,
-                        owner_kind: OwnerKind::ComponentAgent,
-                        agent_mode: AgentMode::Durable,
-                        component_revision: ComponentRevision::INITIAL,
-                        env: vec![],
-                        environment_id: self.target.environment_id,
-                        created_by: metadata.created_by,
-                        parent: None,
-                        component_size: 100,
-                        initial_total_linear_memory_size: 100,
-                        initial_active_plugins: Default::default(),
-                        local_agent_config: vec![],
-                        instance_id: stage_id,
-                        create_request: metadata.create_request.clone(),
-                        never_live: false,
-                        standalone_tool: metadata.standalone_tool.clone(),
-                    },
-                )))
-                .await
-                .unwrap();
+            stage.add(self.create_entry(stage_id)).await.unwrap();
             stage.add(OplogEntry::suspend()).await.unwrap();
             let cut = StreamSessionRecord::ForkCut(StreamForkCutRecord {
                 format_version: 1,
@@ -1951,24 +1813,27 @@ mod tests {
             stage.commit(CommitLevel::Always).await.unwrap();
             before_publication(stage.clone()).await;
             let last = stage.current_oplog_index().await;
-            let stage_token = stage.stage_token();
             drop(stage);
+            let _lifecycle = self.service.lock_lifecycle(&self.target.agent_id).await;
             assert!(
                 self.service
                     .publish_staged(
                         &self.target,
                         AgentMode::Durable,
-                        crate::services::oplog::StagePublication::for_tests(stage_id, stage_token),
+                        crate::services::oplog::StagePublication::for_tests(stage_id),
                         last,
                     )
                     .await
                     .unwrap()
             );
+            self.discard(stage_id).await;
         }
     }
 
     #[test]
-    async fn fork_stage_refusal_reconciles_publication_after_preflight() {
+    async fn fork_publication_reconciles_a_target_created_after_preflight() {
+        use crate::services::oplog::{OplogService, StagePublication};
+
         for matching in [true, false] {
             let race = StageRace::new().await;
             let cut = OplogIndex::from_u64(2);
@@ -1980,41 +1845,72 @@ mod tests {
                 publication::ExistingFork::Absent
             );
             let winner_hash = if matching { hash } else { [8; 32] };
-            assert!(matches!(
-                race.admit_after(race.publish(winner_hash, None, None))
+            race.publish(winner_hash, None, None).await;
+            let (stage_id, stage) = race.hidden_stage().await;
+            stage.add(OplogEntry::suspend()).await.unwrap();
+            stage.commit(CommitLevel::Always).await.unwrap();
+            let last = stage.current_oplog_index().await;
+            let _lifecycle = race.service.lock_lifecycle(&race.target.agent_id).await;
+            assert!(
+                !race
+                    .service
+                    .publish_staged(
+                        &race.target,
+                        AgentMode::Durable,
+                        StagePublication::for_tests(stage_id),
+                        last
+                    )
                     .await
-                    .unwrap(),
-                StageAdmission::Refused
-            ));
-            let answer = refused_stage_answer(
-                &race.target,
-                publication::existing_fork(&race.service, &race.target, cut, hash)
-                    .await
-                    .unwrap(),
+                    .unwrap()
             );
+            let answer = publication::existing_fork(&race.service, &race.target, cut, hash)
+                .await
+                .unwrap()
+                .matches(&race.target);
             if matching {
-                answer.unwrap();
+                assert!(answer.unwrap());
             } else {
                 assert!(matches!(
                     answer,
                     Err(WorkerExecutorError::AgentAlreadyExists { .. })
                 ));
             }
+            drop(stage);
+            race.discard(stage_id).await;
         }
     }
 
     #[test]
-    async fn fork_stage_refusal_without_a_visible_target_remains_retryable() {
+    async fn parallel_stages_are_hidden_and_independently_writable() {
+        use crate::services::oplog::OplogService;
+        use crate::storage::indexed::{IndexedStorageLabelledApi, IndexedStorageNamespace};
+
         let race = StageRace::new().await;
-        let StageAdmission::Created(hidden) = race.admit_after(async {}).await.unwrap() else {
-            panic!("the first stage must be admitted");
-        };
-        hidden.add(OplogEntry::suspend()).await.unwrap();
-        hidden.commit(CommitLevel::Always).await.unwrap();
-        assert!(matches!(
-            race.admit_after(async {}).await.unwrap(),
-            StageAdmission::Refused
-        ));
+        let (first_id, first) = race.hidden_stage().await;
+        let (second_id, second) = race.hidden_stage().await;
+        assert_ne!(first_id, second_id);
+        for stage in [&first, &second] {
+            stage.add(OplogEntry::suspend()).await.unwrap();
+            stage.commit(CommitLevel::Always).await.unwrap();
+        }
+        for stage_id in [first_id, second_id] {
+            assert!(
+                race.indexed
+                    .with("test", "stage_isolation")
+                    .exists(
+                        IndexedStorageNamespace::StagedOpLog {
+                            owned_agent_id: race.target.clone(),
+                            agent_mode: AgentMode::Durable,
+                        },
+                        &format!("{}/{stage_id}", race.target.environment_id.0),
+                    )
+                    .await
+                    .unwrap()
+            );
+        }
+        for mode in [AgentMode::Durable, AgentMode::Ephemeral] {
+            assert!(!race.service.exists(&race.target, mode).await.unwrap());
+        }
         let existing = publication::existing_fork(
             &race.service,
             &race.target,
@@ -2024,108 +1920,168 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(existing, publication::ExistingFork::Absent);
-        assert!(matches!(
-            refused_stage_answer(&race.target, existing),
-            Err(WorkerExecutorError::RecoveryRequired { .. })
-        ));
-        drop(hidden);
+        drop(first);
+        race.discard(first_id).await;
+        assert!(
+            race.service
+                .staged_exists(&race.target, AgentMode::Durable, second_id)
+                .await
+                .unwrap()
+        );
+        second.add(OplogEntry::suspend()).await.unwrap();
+        second.commit(CommitLevel::Always).await.unwrap();
+        drop(second);
+        race.discard(second_id).await;
     }
 
     #[test]
-    async fn refused_attempt_cleanup_keeps_committed_hidden_stage_writable_and_publishable() {
+    async fn ordinary_create_over_abandoned_stage_rows_keeps_the_target_after_cleanup() {
         use crate::services::oplog::OplogService;
 
-        for same_stage_id in [false, true] {
-            let race = StageRace::new().await;
-            let race = &race;
-            let hash = [7; 32];
-            race.publish_after(hash, None, None, |stage| async move {
-                let stage_id = if same_stage_id {
-                    race.metadata.fingerprint.0
-                } else {
-                    Uuid::new_v4()
-                };
-                let mut metadata = race.metadata.clone();
-                metadata.fingerprint = AgentFingerprint(stage_id);
-                let admission = race
-                    .service
-                    .create_staged(&race.target, AgentMode::Durable, stage_id, metadata)
-                    .await;
-                assert!(matches!(&admission, Err(CreateStagedError::TargetPresent)));
-                assert!(matches!(
-                    stage_admission(&race.target, admission).unwrap(),
-                    StageAdmission::Refused
-                ));
-                discard_stage(&race.service, &race.target, stage_id, None)
-                    .await
-                    .unwrap();
-                stage.add(OplogEntry::suspend()).await.unwrap();
-                stage.commit(CommitLevel::Always).await.unwrap();
-            })
-            .await;
-            assert!(
-                publication::existing_fork(
-                    &race.service,
-                    &race.target,
-                    OplogIndex::from_u64(2),
-                    hash,
-                )
+        let race = StageRace::new().await;
+        let (stage_id, stage) = race.hidden_stage().await;
+        stage.add(OplogEntry::suspend()).await.unwrap();
+        stage.commit(CommitLevel::Always).await.unwrap();
+        drop(stage);
+        let initial = race.create_entry(race.metadata.fingerprint.0).rounded();
+        let oplog = race
+            .service
+            .create(
+                &mut race.service.lock_lifecycle(&race.target.agent_id).await,
+                &race.target,
+                AgentMode::Durable,
+                initial.clone(),
+                race.metadata.clone(),
+                read_only_lock::arc_swap::ReadOnlyView::new(Arc::new(
+                    arc_swap::ArcSwap::from_pointee(race.metadata.last_known_status.clone()),
+                )),
+                read_only_lock::std::ReadOnlyLock::new(Arc::new(std::sync::RwLock::new(
+                    ExecutionStatus::Suspended {
+                        agent_mode: AgentMode::Durable,
+                        timestamp: Timestamp::now_utc(),
+                    },
+                ))),
+                Some(golem_common::model::ShardEpoch(1)),
+            )
+            .await
+            .unwrap();
+        race.discard(stage_id).await;
+        assert_eq!(
+            oplog
+                .read_exact(OplogIndex::INITIAL, 1)
+                .await
+                .unwrap()
+                .get(&OplogIndex::INITIAL),
+            Some(&initial)
+        );
+        oplog.add(OplogEntry::suspend()).await.unwrap();
+        oplog.commit(CommitLevel::Always).await.unwrap();
+    }
+
+    #[test]
+    async fn fork_publication_over_abandoned_stage_rows_is_isolated_from_cleanup() {
+        let race = StageRace::new().await;
+        let (abandoned_id, abandoned) = race.hidden_stage().await;
+        abandoned.add(OplogEntry::suspend()).await.unwrap();
+        abandoned.commit(CommitLevel::Always).await.unwrap();
+        drop(abandoned);
+        let hash = [7; 32];
+        race.publish(hash, None, None).await;
+        race.discard(abandoned_id).await;
+        assert!(
+            publication::existing_fork(&race.service, &race.target, OplogIndex::from_u64(2), hash)
                 .await
                 .unwrap()
                 .matches(&race.target)
                 .unwrap()
-            );
-        }
+        );
     }
 
     #[test]
-    async fn stale_empty_stage_cleanup_keeps_replacement_token_including_reused_stage_id() {
+    #[test_r::timeout("30s")]
+    async fn stage_admission_and_discard_do_not_wait_for_the_target_guard() {
         use crate::services::oplog::OplogService;
 
-        for same_stage_id in [false, true] {
-            let race = StageRace::new().await;
-            let (first_id, first) = race.hidden_stage().await;
-            let first_token = first.stage_token();
-            let second_id = if same_stage_id {
-                first_id
-            } else {
-                Uuid::new_v4()
-            };
-            let mut metadata = race.metadata.clone();
-            metadata.fingerprint = AgentFingerprint(second_id);
-            let second = race
-                .service
-                .create_staged(&race.target, AgentMode::Durable, second_id, metadata)
+        let race = StageRace::new().await;
+        let target_guard = race.service.lock_lifecycle(&race.target.agent_id).await;
+        let (stage_id, stage) = race.hidden_stage().await;
+        stage.add(OplogEntry::suspend()).await.unwrap();
+        stage.commit(CommitLevel::Always).await.unwrap();
+        let closed = stage.closed();
+        drop(stage);
+        closed.await.unwrap();
+        assert!(
+            race.service
+                .staged_exists(&race.target, AgentMode::Durable, stage_id)
                 .await
-                .unwrap();
-            assert!(first_token.is_some());
-            assert_ne!(first_token, second.stage_token());
-            race.discard(first_id, first_token).await;
-            second.add(OplogEntry::suspend()).await.unwrap();
-            second.commit(CommitLevel::Always).await.unwrap();
-            race.discard(first_id, first_token).await;
-            second.add(OplogEntry::suspend()).await.unwrap();
-            second.commit(CommitLevel::Always).await.unwrap();
-            let stale_write: Result<(), OplogError> = async {
-                first.add(OplogEntry::suspend()).await?;
-                first.commit(CommitLevel::Always).await?;
-                Ok(())
-            }
-            .await;
-            assert!(matches!(
-                stale_write,
-                Err(OplogError::StageInvalidated { .. })
-            ));
-        }
+                .unwrap()
+        );
+
+        race.discard(stage_id).await;
+        assert!(
+            !race
+                .service
+                .staged_exists(&race.target, AgentMode::Durable, stage_id)
+                .await
+                .unwrap()
+        );
+        drop(target_guard);
     }
 
     #[test]
-    async fn empty_stage_reservation_is_absent_and_replaced_without_visible_conflict() {
+    #[test_r::timeout("30s")]
+    async fn independent_service_stage_cleanup_keeps_parallel_stage_publishable() {
+        use crate::services::oplog::{OplogService, PrimaryOplogService};
+
+        let race = StageRace::new().await;
+        let old_service = PrimaryOplogService::new(
+            race.indexed.clone(),
+            Arc::new(golem_service_base::storage::blob::memory::InMemoryBlobStorage::new()),
+            1,
+            1,
+            1,
+            32,
+            golem_common::model::RetryConfig::default(),
+        )
+        .await;
+        let old_id = Uuid::new_v4();
+        let mut metadata = race.metadata.clone();
+        metadata.fingerprint = AgentFingerprint(old_id);
+        let old = old_service
+            .create_staged(&race.target, AgentMode::Durable, old_id, metadata)
+            .await
+            .unwrap();
+        old.add(OplogEntry::suspend()).await.unwrap();
+        old.commit(CommitLevel::Always).await.unwrap();
+        let closed = old.closed();
+        drop(old);
+        closed.await.unwrap();
+        let hash = [7; 32];
+        let target = race.target.clone();
+        race.publish_after(hash, None, None, |replacement| async move {
+            old_service
+                .discard_staged(&target, AgentMode::Durable, old_id)
+                .await
+                .unwrap();
+            replacement.add(OplogEntry::suspend()).await.unwrap();
+            replacement.commit(CommitLevel::Always).await.unwrap();
+        })
+        .await;
+        assert!(
+            publication::existing_fork(&race.service, &race.target, OplogIndex::from_u64(2), hash,)
+                .await
+                .unwrap()
+                .matches(&race.target)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    async fn empty_stage_admission_has_no_target_presence_or_seal_side_effects() {
         use crate::services::oplog::{OplogService, seal::AgentSealState};
 
         let race = StageRace::new().await;
         let (first_id, first) = race.hidden_stage().await;
-        let first_token = first.stage_token().expect("the stage has a reservation");
         assert!(matches!(
             race.service
                 .seal_service()
@@ -2141,8 +2097,6 @@ mod tests {
 
         let (second_id, second) = race.hidden_stage().await;
         assert_ne!(first_id, second_id);
-        let second_token = second.stage_token().expect("the stage has a reservation");
-        assert_ne!(first_token, second_token);
         assert!(matches!(
             race.service
                 .seal_service()
@@ -2152,51 +2106,33 @@ mod tests {
                 .unwrap(),
             AgentSealState::Absent
         ));
-        let result: Result<(), OplogError> = async {
-            first.add(OplogEntry::suspend()).await?;
-            first.commit(CommitLevel::Always).await?;
-            Ok(())
+        for stage_id in [first_id, second_id] {
+            assert!(
+                !race
+                    .service
+                    .staged_exists(&race.target, AgentMode::Durable, stage_id)
+                    .await
+                    .unwrap()
+            );
         }
-        .await;
-        assert!(matches!(result, Err(OplogError::StageInvalidated { .. })));
-
-        second.add(OplogEntry::suspend()).await.unwrap();
-        second.commit(CommitLevel::Always).await.unwrap();
-        assert!(matches!(
-            race.admit_after(async {}).await.unwrap(),
-            StageAdmission::Refused
-        ));
-        let answer = refused_stage_answer(
-            &race.target,
-            publication::existing_fork(
-                &race.service,
-                &race.target,
-                OplogIndex::from_u64(2),
-                [7; 32],
-            )
-            .await
-            .unwrap(),
-        );
-        assert!(matches!(
-            answer,
-            Err(WorkerExecutorError::RecoveryRequired { .. })
-        ));
+        drop((first, second));
+        race.discard(first_id).await;
+        race.discard(second_id).await;
     }
 
     #[test]
-    async fn invalidated_stage_appends_commits_and_guest_results_reconcile_only_typed_loss() {
+    async fn stage_appends_commits_and_guest_results_are_isolated_from_publication() {
         for winner in [None, Some(true), Some(false)] {
             for operation in ["append", "commit", "guest-result"] {
                 let race = StageRace::new().await;
                 let (stage_id, stage) = race.hidden_stage().await;
                 stage.add(OplogEntry::suspend()).await.unwrap();
-                race.discard(stage_id, stage.stage_token()).await;
                 let hash = [7; 32];
                 if let Some(matching) = winner {
                     race.publish(if matching { hash } else { [8; 32] }, None, None)
                         .await;
                 }
-                let result: Result<(), StageError> = async {
+                let result: Result<(), WorkerExecutorError> = async {
                     match operation {
                         "append" => {
                             stage.add(OplogEntry::suspend()).await?;
@@ -2217,70 +2153,35 @@ mod tests {
                     Ok(())
                 }
                 .await;
-                assert!(
-                    matches!(&result, Err(StageError::Invalidated { key }) if !key.is_empty()),
-                    "{operation}: {result:?}"
-                );
-                let answer = reconcile_invalidated_stage(
-                    result,
+                result.unwrap();
+                stage.commit(CommitLevel::Always).await.unwrap();
+                drop(stage);
+                race.discard(stage_id).await;
+                let answer = publication::existing_fork(
                     &race.service,
                     &race.target,
                     OplogIndex::from_u64(2),
                     hash,
                 )
-                .await;
+                .await
+                .unwrap()
+                .matches(&race.target);
                 match winner {
-                    Some(true) => answer.unwrap(),
+                    Some(true) => assert!(answer.unwrap()),
                     Some(false) => assert!(matches!(
                         answer,
                         Err(WorkerExecutorError::AgentAlreadyExists { .. })
                     )),
-                    None => assert!(matches!(
-                        answer,
-                        Err(WorkerExecutorError::RecoveryRequired { .. })
-                    )),
+                    None => assert!(!answer.unwrap()),
                 }
             }
         }
     }
 
     #[test]
-    async fn stage_backend_and_unrelated_recovery_errors_do_not_reconcile_as_invalidation() {
-        let race = StageRace::new().await;
-        let hash = [7; 32];
-        race.publish(hash, None, None).await;
-        for error in [
-            StageError::from(OplogError::Maintenance("backend failure".into())),
-            StageError::from(WorkerExecutorError::recovery_required("unrelated recovery")),
-            StageError::from(StreamStoreError::Oplog("backend failure".into())),
-            StageError::from(StreamStoreError::RecoveryRequired),
-        ] {
-            assert!(matches!(&error, StageError::Worker(_)));
-            assert!(
-                reconcile_invalidated_stage(
-                    Err(error),
-                    &race.service,
-                    &race.target,
-                    OplogIndex::from_u64(2),
-                    hash
-                )
-                .await
-                .is_err()
-            );
-        }
-        let stream_error = StreamStoreError::from(OplogError::StageInvalidated {
-            key: "stage-key".into(),
-        });
-        assert!(
-            matches!(StageError::from(stream_error), StageError::Invalidated { key } if key == "stage-key")
-        );
-    }
-
-    #[test]
     #[test_r::timeout("30s")]
-    async fn invalidated_export_input_and_terminal_commits_keep_typed_stage_loss() {
-        use crate::durable_host::durable_stream::{DurableStreamCommit, tests as stream_tests};
-        use crate::services::oplog::OplogService;
+    async fn export_input_and_terminal_commits_are_isolated_from_other_stages() {
+        use crate::durable_host::durable_stream::tests as stream_tests;
         use golem_common::model::durable_stream::{
             StreamInvocationId, StreamItemsPayload, StreamRegistrationCoordinate, StreamRootKind,
             StreamSourceKind,
@@ -2289,40 +2190,6 @@ mod tests {
             for winner in [None, Some(true), Some(false)] {
                 let race = StageRace::new().await;
                 let (stage_id, stage) = race.hidden_stage().await;
-                let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let commit: DurableStreamCommit = Arc::new({
-                    let armed = armed.clone();
-                    let service = race.service.clone();
-                    let target = race.target.clone();
-                    let stage = stage.clone();
-                    move |committed| {
-                        let armed = armed.clone();
-                        let service = service.clone();
-                        let target = target.clone();
-                        let stage = stage.clone();
-                        Box::pin(async move {
-                            if armed.swap(false, Ordering::SeqCst) {
-                                service
-                                    .discard_staged(
-                                        &target,
-                                        AgentMode::Durable,
-                                        stage_id,
-                                        stage.stage_token(),
-                                    )
-                                    .await
-                                    .unwrap();
-                            }
-                            let result = stage
-                                .commit(CommitLevel::Always)
-                                .await
-                                .map(|_| ())
-                                .map_err(|error| error.into_refusal().unwrap());
-                            if let Some(committed) = committed {
-                                let _ = committed.send(result);
-                            }
-                        })
-                    }
-                });
                 let fingerprint = AgentFingerprint(stage_id);
                 let invocation = StreamInvocationId {
                     callee_environment_id: race.target.environment_id,
@@ -2336,13 +2203,12 @@ mod tests {
                     fingerprint,
                     invocation: invocation.clone(),
                 };
-                let producer = DurableStreamStore::load_with_commit(
-                    stage,
+                let producer = DurableStreamStore::load(
+                    stage.clone(),
                     race.target.environment_id,
                     race.target.agent_id,
                     fingerprint,
                     None,
-                    commit,
                 )
                 .await
                 .unwrap();
@@ -2362,8 +2228,12 @@ mod tests {
                     .await
                     .unwrap()
                     .value;
-                armed.store(true, Ordering::SeqCst);
-                let error = producer
+                let (other_id, other) = race.hidden_stage().await;
+                other.add(OplogEntry::suspend()).await.unwrap();
+                other.commit(CommitLevel::Always).await.unwrap();
+                drop(other);
+                race.discard(other_id).await;
+                let result = producer
                     .append_external_input(
                         None,
                         &invocation,
@@ -2374,61 +2244,39 @@ mod tests {
                         None,
                     )
                     .await
-                    .unwrap_err();
-                assert!(
-                    matches!(&error, StreamStoreError::StageInvalidated { key } if !key.is_empty()),
-                    "{error:?}"
-                );
+                    .unwrap();
+                assert!(matches!(
+                    result,
+                    crate::durable_host::durable_stream::ExternalAppendOutcome::Accepted(_)
+                ));
+                stage.commit(CommitLevel::Always).await.unwrap();
                 let hash = [7; 32];
                 if let Some(matching) = winner {
                     race.publish(if matching { hash } else { [8; 32] }, None, None)
                         .await;
                 }
-                let answer = reconcile_invalidated_stage(
-                    Err(StageError::from(error)),
+                drop(producer);
+                drop(stage);
+                race.discard(stage_id).await;
+                let answer = publication::existing_fork(
                     &race.service,
                     &race.target,
                     OplogIndex::from_u64(2),
                     hash,
                 )
-                .await;
+                .await
+                .unwrap()
+                .matches(&race.target);
                 match winner {
-                    Some(true) => answer.unwrap(),
+                    Some(true) => assert!(answer.unwrap()),
                     Some(false) => assert!(matches!(
                         answer,
                         Err(WorkerExecutorError::AgentAlreadyExists { .. })
                     )),
-                    None => assert!(matches!(
-                        answer,
-                        Err(WorkerExecutorError::RecoveryRequired { .. })
-                    )),
+                    None => assert!(!answer.unwrap()),
                 }
             }
         }
-    }
-
-    #[test]
-    fn stage_admission_keeps_storage_failures_separate_and_hidden_contention_retryable() {
-        let target = owned_agent_id("hidden-target");
-        for refusal in [
-            CreateStagedError::TargetPresent,
-            CreateStagedError::TargetSealed,
-        ] {
-            assert!(matches!(
-                stage_admission::<()>(&target, Err(refusal)).unwrap(),
-                StageAdmission::Refused
-            ));
-            assert!(matches!(
-                refused_stage_answer(&target, publication::ExistingFork::Absent),
-                Err(WorkerExecutorError::RecoveryRequired { .. })
-            ));
-        }
-        assert!(
-            matches!(stage_admission::<()>(&target, Err(CreateStagedError::Storage("storage unavailable".into()))), Err(WorkerExecutorError::Runtime { details }) if details == "storage unavailable")
-        );
-        assert!(
-            matches!(stage_admission::<()>(&target, Err(CreateStagedError::Retryable("seal LIST unavailable".into()))), Err(WorkerExecutorError::RecoveryRequired { details, .. }) if details == format!("Fork stage admission for {target} failed: seal LIST unavailable"))
-        );
     }
 
     fn holder(owned_agent_id: &OwnedAgentId) -> CardHolder {

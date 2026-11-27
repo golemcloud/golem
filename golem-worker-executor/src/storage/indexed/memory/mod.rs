@@ -27,13 +27,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 use tokio::sync::Mutex;
-use uuid::Uuid;
 
 #[derive(Debug, Default)]
 struct MemoryState {
     data: HashMap<String, BTreeMap<u64, Vec<u8>>>,
     key_epochs: HashMap<String, ShardEpoch>,
-    stage_reservations: HashMap<String, i64>,
 }
 
 #[derive(Debug, Default)]
@@ -89,11 +87,6 @@ impl InMemoryIndexedStorage {
     fn belongs_to_agent(composite_key: &str, key: &str) -> bool {
         let suffix = format!("/{key}");
         composite_key.ends_with(&suffix)
-            || (composite_key.starts_with("durable/staged-oplog/")
-                || composite_key.starts_with("ephemeral/staged-oplog/"))
-                && composite_key
-                    .split_once('#')
-                    .is_some_and(|(base, _)| base.ends_with(&suffix))
     }
 
     #[cfg(test)]
@@ -160,7 +153,6 @@ impl InMemoryIndexedStorage {
         key: &str,
         pairs: &[(u64, Vec<u8>)],
         expected_epoch: Option<ShardEpoch>,
-        stage_token: Option<i64>,
     ) -> Result<(), IndexedStorageError> {
         let conflict_on_held_index = matches!(
             &namespace,
@@ -169,22 +161,7 @@ impl InMemoryIndexedStorage {
                 | IndexedStorageNamespace::BlobOplogManifest { .. }
                 | IndexedStorageNamespace::SealedPresent { .. }
         );
-        let staged = matches!(&namespace, IndexedStorageNamespace::StagedOpLog { .. });
-        let initial = matches!(&namespace, IndexedStorageNamespace::OpLog { .. })
-            && pairs.iter().any(|(id, _)| *id == 1);
         let composite_key = Self::composite_key(namespace, key);
-        if staged
-            && (stage_token.is_none()
-                || state
-                    .stage_reservations
-                    .get(key.split('#').next().unwrap_or(key))
-                    .copied()
-                    != stage_token)
-        {
-            return Err(IndexedStorageError::StageInvalidated {
-                key: key.to_string(),
-            });
-        }
         Self::check_epoch(state, &composite_key, key, expected_epoch)?;
         if pairs.is_empty() {
             return Ok(());
@@ -198,9 +175,6 @@ impl InMemoryIndexedStorage {
             });
         }
         entry.extend(pairs.iter().cloned());
-        if initial {
-            state.stage_reservations.remove(key);
-        }
         Ok(())
     }
 }
@@ -210,42 +184,6 @@ impl InMemoryIndexedStorage {
 impl IndexedStorage for InMemoryIndexedStorage {
     fn supports_release(&self) -> bool {
         true
-    }
-
-    async fn reserve_stage(
-        &self,
-        _svc_name: &'static str,
-        _api_name: &'static str,
-        owned_agent_id: &OwnedAgentId,
-        _stage_id: Uuid,
-    ) -> Result<Option<i64>, IndexedStorageError> {
-        let mut state = self.state.lock().await;
-        let key = owned_agent_id.storage_key();
-        if state
-            .data
-            .keys()
-            .any(|stored| Self::belongs_to_agent(stored, &key))
-        {
-            return Ok(None);
-        }
-        let token = super::fresh_stage_token();
-        state.stage_reservations.insert(key, token);
-        Ok(Some(token))
-    }
-
-    async fn remove_stage_reservation(
-        &self,
-        _svc_name: &'static str,
-        _api_name: &'static str,
-        owned_agent_id: &OwnedAgentId,
-        token: Option<i64>,
-    ) -> Result<bool, IndexedStorageError> {
-        let mut state = self.state.lock().await;
-        let key = owned_agent_id.storage_key();
-        if token.is_some() && state.stage_reservations.get(&key).copied() != token {
-            return Ok(false);
-        }
-        Ok(state.stage_reservations.remove(&key).is_some())
     }
 
     async fn observe_agent(
@@ -344,7 +282,6 @@ impl IndexedStorage for InMemoryIndexedStorage {
             .chain(state.key_epochs.keys())
             .any(|stored_key| Self::belongs_to_agent(stored_key, &key))
         {
-            state.stage_reservations.remove(&key);
             return Ok(ReleaseAgentResult::Released);
         }
         Self::check_epoch(
@@ -399,7 +336,6 @@ impl IndexedStorage for InMemoryIndexedStorage {
         state
             .key_epochs
             .retain(|stored_key, _| !Self::belongs_to_agent(stored_key, &key));
-        state.stage_reservations.remove(&key);
         Ok(ReleaseAgentResult::Released)
     }
 
@@ -483,7 +419,6 @@ impl IndexedStorage for InMemoryIndexedStorage {
                     state.key_epochs.get(&Self::composite_key(namespace, &key)) == Some(&epoch)
                 });
             if own_rows && own_epochs {
-                state.stage_reservations.remove(&key);
                 return Ok(UnsealAgentResult::Unsealed);
             }
             return Ok(UnsealAgentResult::AlreadyPresent);
@@ -502,7 +437,6 @@ impl IndexedStorage for InMemoryIndexedStorage {
                 .insert(Self::composite_key(namespace, &key), epoch);
         }
         state.data.extend(restored);
-        state.stage_reservations.remove(&key);
         Ok(UnsealAgentResult::Unsealed)
     }
 
@@ -515,11 +449,7 @@ impl IndexedStorage for InMemoryIndexedStorage {
         epoch: ShardEpoch,
     ) -> Result<bool, IndexedStorageError> {
         let mut state = self.state.lock().await;
-        let agent_key = if matches!(&namespace, IndexedStorageNamespace::StagedOpLog { .. }) {
-            key.split('#').next().unwrap_or(key)
-        } else {
-            key
-        };
+        let agent_key = key;
         let composite_key = Self::composite_key(namespace, key);
         if state.key_epochs.get(&composite_key) != Some(&epoch)
             || state
@@ -610,17 +540,9 @@ impl IndexedStorage for InMemoryIndexedStorage {
         id: u64,
         value: Vec<u8>,
         expected_epoch: Option<ShardEpoch>,
-        stage_token: Option<i64>,
     ) -> Result<(), IndexedStorageError> {
         let mut state = self.state.lock().await;
-        Self::append_checked(
-            &mut state,
-            namespace,
-            key,
-            &[(id, value)],
-            expected_epoch,
-            stage_token,
-        )
+        Self::append_checked(&mut state, namespace, key, &[(id, value)], expected_epoch)
     }
 
     async fn append_many(
@@ -632,9 +554,8 @@ impl IndexedStorage for InMemoryIndexedStorage {
         key: &str,
         pairs: Arc<[(u64, bytes::Bytes)]>,
         expected_epoch: Option<ShardEpoch>,
-        stage_token: Option<i64>,
     ) -> Result<(), IndexedStorageError> {
-        if pairs.is_empty() && !matches!(namespace, IndexedStorageNamespace::StagedOpLog { .. }) {
+        if pairs.is_empty() {
             return Ok(());
         }
         let pairs: Vec<_> = pairs
@@ -642,14 +563,7 @@ impl IndexedStorage for InMemoryIndexedStorage {
             .map(|(id, bytes)| (*id, bytes.to_vec()))
             .collect();
         let mut state = self.state.lock().await;
-        Self::append_checked(
-            &mut state,
-            namespace.clone(),
-            key,
-            &pairs,
-            expected_epoch,
-            stage_token,
-        )
+        Self::append_checked(&mut state, namespace.clone(), key, &pairs, expected_epoch)
     }
 
     async fn set_key_epoch(
@@ -715,11 +629,7 @@ impl IndexedStorage for InMemoryIndexedStorage {
             | IndexedStorageNamespace::SealedPresent { agent_mode, .. } => *agent_mode,
         };
         let mut state = self.state.lock().await;
-        let agent_key = if matches!(&namespace, IndexedStorageNamespace::StagedOpLog { .. }) {
-            key.split('#').next().unwrap_or(key)
-        } else {
-            key
-        };
+        let agent_key = key;
         let composite_key = Self::composite_key(namespace, key);
         let missing = !state.key_epochs.contains_key(&composite_key)
             && !state.data.contains_key(&composite_key);
@@ -753,23 +663,20 @@ impl IndexedStorage for InMemoryIndexedStorage {
         target_namespace: IndexedStorageNamespace,
         target_key: &str,
         expected_last_id: u64,
-        stage_token: Option<i64>,
+        expected_epoch: Option<ShardEpoch>,
     ) -> Result<bool, IndexedStorageError> {
-        let staged = matches!(
-            &source_namespace,
-            IndexedStorageNamespace::StagedOpLog { .. }
-        );
         let source = Self::composite_key(source_namespace, source_key);
         let target = Self::composite_key(target_namespace, target_key);
         let mut state = self.state.lock().await;
-        let agent_key = source_key.split('#').next().unwrap_or(source_key);
-        if staged
-            && (stage_token.is_none()
-                || state.stage_reservations.get(agent_key).copied() != stage_token)
-        {
-            return Err(IndexedStorageError::StageInvalidated {
-                key: source_key.to_string(),
-            });
+        if let Some(expected) = expected_epoch {
+            Self::check_epoch(&state, &target, target_key, Some(expected))?;
+            if state
+                .data
+                .keys()
+                .any(|stored| Self::belongs_to_agent(stored, target_key))
+            {
+                return Ok(false);
+            }
         }
         if state.data.contains_key(&target) {
             return Ok(false);
@@ -787,9 +694,6 @@ impl IndexedStorage for InMemoryIndexedStorage {
             ));
         }
         let entries = state.data.remove(&source).unwrap();
-        if staged {
-            state.stage_reservations.remove(agent_key);
-        }
         state.data.insert(target, entries);
         Ok(true)
     }
@@ -808,24 +712,6 @@ impl IndexedStorage for InMemoryIndexedStorage {
             .data
             .get(&Self::composite_key(namespace, key))
             .map_or(0, |entries| entries.len() as u64))
-    }
-
-    async fn discard_stage(
-        &self,
-        _svc_name: &'static str,
-        _api_name: &'static str,
-        namespace: IndexedStorageNamespace,
-        key: &str,
-        stage_token: Option<i64>,
-    ) -> Result<(), IndexedStorageError> {
-        let mut state = self.state.lock().await;
-        let agent_key = key.split('#').next().unwrap_or(key);
-        if stage_token.is_some() && state.stage_reservations.get(agent_key).copied() == stage_token
-        {
-            state.data.remove(&Self::composite_key(namespace, key));
-            state.stage_reservations.remove(agent_key);
-        }
-        Ok(())
     }
 
     async fn delete(

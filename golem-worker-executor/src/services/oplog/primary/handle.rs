@@ -28,7 +28,6 @@ impl PrimaryOplog {
     pub(super) fn new(
         shard_epoch: Option<ShardEpoch>,
         fence: Option<OplogFence>,
-        stage_token: Option<i64>,
         indexed_storage: Arc<dyn IndexedStorage + Send + Sync>,
         blob_storage: Arc<dyn BlobStorage + Send + Sync>,
         replicas: u8,
@@ -52,7 +51,6 @@ impl PrimaryOplog {
         let auto_commit_listener = AutoCommitListener::default();
         let mut state = PrimaryOplogState {
             shard_epoch,
-            stage_token,
             fence: fence.clone(),
             indexed_storage,
             blob_storage,
@@ -265,11 +263,7 @@ impl PrimaryOplog {
                     OplogJob::Flush { done } => {
                         let result = match state.auto_commit().await {
                             result @ (Ok(())
-                            | Err(
-                                OplogError::Fenced(_)
-                                | OplogError::Unreadable(_)
-                                | OplogError::StageInvalidated { .. },
-                            )) => result,
+                            | Err(OplogError::Fenced(_) | OplogError::Unreadable(_))) => result,
                             Err(error) => panic!("oplog write: {error}"),
                         };
                         let _ = done.send(result);
@@ -377,7 +371,6 @@ impl PrimaryOplog {
             agent_mode,
             fingerprint,
             shard_epoch,
-            stage_token,
             max_payload_size,
             fence,
             stream_session_index,
@@ -742,10 +735,6 @@ impl Oplog for PrimaryOplog {
 
     fn shard_epoch(&self) -> Option<ShardEpoch> {
         self.shard_epoch
-    }
-
-    fn stage_token(&self) -> Option<i64> {
-        self.stage_token
     }
 
     fn fence(&self) -> Option<OplogFence> {

@@ -1051,6 +1051,248 @@ inherit_test_dep!(Tracing);
 
 #[test]
 #[timeout("120s")]
+async fn cancelling_fork_during_source_copy_preserves_source_and_leaves_target_absent(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_common::model::AgentStatus;
+    use golem_common::model::agent::AgentMode;
+    use golem_common::model::oplog::{CreateRequest, CreateRequestKind};
+    use golem_worker_executor::derive_disjoint_sqlite_config;
+    use golem_worker_executor::services::{HasOplogService, HasWorkerForkService};
+    use golem_worker_executor::storage::indexed::IndexedStorage;
+    use golem_worker_executor::storage::indexed::sqlite::SqliteIndexedStorage;
+    use golem_worker_executor_test_utils::sqlite_storage_config;
+    use std::time::Duration;
+
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_local_resume(deps, &context, false).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let source_name = agent_key!("Counter", "cancel-fork-source-copy");
+    let source = executor
+        .start_agent(&component.id, source_name.clone())
+        .await?;
+    for expected in [1, 2] {
+        assert_eq!(
+            executor
+                .invoke_and_await_agent(&component, &source_name, "increment", data_value!())
+                .await?
+                .into_typed::<u32>()?,
+            expected
+        );
+    }
+    executor
+        .wait_for_status(&source, AgentStatus::Idle, Duration::from_secs(10))
+        .await?;
+    executor.commit_oplog(&source.agent_id).await?;
+    let before = executor.stored_oplog(&source.agent_id).await;
+    let cut = OplogIndex::from_u64(before.len() as u64);
+    let target = fresh_fork_target(&source);
+    let worker = executor.active_agent(&source).await.unwrap().primary();
+    let oplog_service = worker.oplog_service();
+    // Read the same database as start_with_local_resume, without going through oplog caches.
+    let indexed = SqliteIndexedStorage::configured(&derive_disjoint_sqlite_config(
+        &sqlite_storage_config(deps, &context),
+        "indexed",
+    ))
+    .await?;
+    let (copy_entered, release_copy) =
+        executor.gate_next_oplog_read(&source.agent_id, OplogIndex::INITIAL);
+    let fork = tokio::spawn({
+        let service = worker.worker_fork_service();
+        let source = source.clone();
+        let target = target.clone();
+        let auth_ctx = executor.auth_ctx();
+        let account_id = context.account_id;
+        async move {
+            service
+                .fork(
+                    account_id,
+                    &source,
+                    &target.agent_id,
+                    cut,
+                    &auth_ctx,
+                    CreateRequest::new(
+                        CreateRequestKind::Fork,
+                        None,
+                        callers::anonymous(),
+                        &InvocationContextStack::fresh(),
+                    ),
+                    None,
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), copy_entered).await??;
+    // Abort the service future itself, not a client request whose server task could continue.
+    fork.abort();
+    assert!(matches!(fork.await, Err(error) if error.is_cancelled()));
+    assert!(
+        release_copy.is_closed(),
+        "the cancelled copy must drop its read gate"
+    );
+    drop(release_copy);
+    assert!(!oplog_service.exists(&target, AgentMode::Durable).await?);
+    assert!(
+        !indexed
+            .observe_agent("test", "cancelled_fork_target", &target)
+            .await?
+            .has_data,
+        "a cancelled stage must not count as target presence"
+    );
+    assert_eq!(executor.stored_oplog(&source.agent_id).await, before);
+    assert_eq!(
+        executor
+            .invoke_and_await_agent(&component, &source_name, "increment", data_value!())
+            .await?
+            .into_typed::<u32>()?,
+        3,
+        "cancelling the copy must release the source lifecycle guard"
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn cancelling_fork_waiting_for_target_guard_leaves_retry_unblocked(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_common::model::AgentStatus;
+    use golem_common::model::agent::AgentMode;
+    use golem_common::model::oplog::{CreateRequest, CreateRequestKind};
+    use golem_service_base::db::PoolApi;
+    use golem_service_base::db::sqlite::SqlitePool;
+    use golem_worker_executor::derive_disjoint_sqlite_config;
+    use golem_worker_executor::services::{HasOplogService, HasWorkerForkService};
+    use golem_worker_executor::storage::indexed::IndexedStorage;
+    use golem_worker_executor::storage::indexed::sqlite::SqliteIndexedStorage;
+    use golem_worker_executor_test_utils::sqlite_storage_config;
+    use std::time::Duration;
+
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_local_resume(deps, &context, false).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let source_name = agent_key!("Counter", "cancel-fork-target-guard");
+    let source = executor
+        .start_agent(&component.id, source_name.clone())
+        .await?;
+    for expected in [1, 2] {
+        assert_eq!(
+            executor
+                .invoke_and_await_agent(&component, &source_name, "increment", data_value!())
+                .await?
+                .into_typed::<u32>()?,
+            expected
+        );
+    }
+    executor
+        .wait_for_status(&source, AgentStatus::Idle, Duration::from_secs(10))
+        .await?;
+    executor.commit_oplog(&source.agent_id).await?;
+    let before = executor.stored_oplog(&source.agent_id).await;
+    let cut = OplogIndex::from_u64(before.len() as u64);
+    let target = fresh_fork_target(&source);
+    let worker = executor.active_agent(&source).await.unwrap().primary();
+    let oplog_service = worker.oplog_service();
+    let sqlite_config =
+        derive_disjoint_sqlite_config(&sqlite_storage_config(deps, &context), "indexed");
+    let indexed = SqliteIndexedStorage::configured(&sqlite_config).await?;
+    let pool = SqlitePool::configured(&sqlite_config).await?;
+    let stage_rows = || async {
+        pool.with_ro("test", "fork_stage_rows")
+            .fetch_one_as(sqlx::query_as::<_, (i64,)>(
+                "SELECT COUNT(*) FROM index_storage WHERE namespace = 'durable-worker-staged-oplog'",
+            ))
+            .await
+    };
+
+    // Acquire the real guard before arming the wrapper, so only the fork can enter the gate.
+    let target_guard = oplog_service.lock_lifecycle(&target.agent_id).await;
+    let (publication_entered, release_publication) =
+        executor.gate_next_oplog_lifecycle(&target.agent_id);
+    let fork_service = worker.worker_fork_service();
+    let auth_ctx = executor.auth_ctx();
+    let mut fork = Box::pin(fork_service.fork(
+        context.account_id,
+        &source,
+        &target.agent_id,
+        cut,
+        &auth_ctx,
+        CreateRequest::new(
+            CreateRequestKind::Fork,
+            None,
+            callers::anonymous(),
+            &InvocationContextStack::fresh(),
+        ),
+        None,
+    ));
+    tokio::select! {
+        result = &mut fork => panic!("fork completed before target lifecycle acquisition: {result:?}"),
+        entered = tokio::time::timeout(Duration::from_secs(10), publication_entered) => entered??,
+    }
+    release_publication.send(()).unwrap();
+    assert!(
+        futures::poll!(fork.as_mut()).is_pending(),
+        "the actual fork must wait for the held target guard after the wrapper resumes"
+    );
+    let (staged_before,) = stage_rows().await?;
+    assert!(
+        staged_before > 0,
+        "the hidden copy must already be committed"
+    );
+    assert!(!oplog_service.exists(&target, AgentMode::Durable).await?);
+
+    // Drop the actual service future while it awaits publication's target guard.
+    drop(fork);
+    assert!(
+        !indexed
+            .observe_agent("test", "cancelled_target_guard", &target)
+            .await?
+            .has_data
+    );
+    assert!(!oplog_service.exists(&target, AgentMode::Durable).await?);
+    assert_eq!(executor.stored_oplog(&source.agent_id).await, before);
+    drop(target_guard);
+    fork_service
+        .fork(
+            context.account_id,
+            &source,
+            &target.agent_id,
+            cut,
+            &auth_ctx,
+            CreateRequest::new(
+                CreateRequestKind::Fork,
+                None,
+                callers::anonymous(),
+                &InvocationContextStack::fresh(),
+            ),
+            None,
+        )
+        .await?;
+    assert!(oplog_service.exists(&target, AgentMode::Durable).await?);
+    assert_eq!(
+        executor
+            .invoke_and_await_agent(&component, &source_name, "increment", data_value!())
+            .await?
+            .into_typed::<u32>()?,
+        3
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
 async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,

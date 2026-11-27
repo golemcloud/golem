@@ -273,7 +273,6 @@ impl OplogService for IndexTestOplogService {
                     })
                     .unwrap(),
                     None,
-                    None,
                 )
                 .await
                 .unwrap();
@@ -754,7 +753,6 @@ impl ColdSealFixture {
                 })
                 .unwrap(),
                 None,
-                None,
             )
             .await
             .unwrap();
@@ -776,7 +774,6 @@ impl ColdSealFixture {
                     &self.id().storage_key(),
                     index.as_u64(),
                     serialize(chunk).unwrap(),
-                    None,
                     None,
                 )
                 .await

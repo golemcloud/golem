@@ -694,7 +694,6 @@ impl Fixture {
                     1000,
                     vec![],
                     Some(ShardEpoch(1)),
-                    None,
                 )
                 .await
                 .unwrap_err();
@@ -1002,7 +1001,6 @@ async fn record_lookup_revalidates_absence_before_using_the_frozen_last_index() 
                 })
                 .unwrap(),
                 Some(ShardEpoch(6)),
-                None,
             )
             .await
             .unwrap();
@@ -1705,7 +1703,7 @@ async fn trimmed_source_ranges_preserve_resident_suffix_semantics_after_sealing(
 }
 
 #[test]
-async fn staging_refuses_sealed_targets_and_accepts_absent_targets() {
+async fn staging_is_independent_of_present_and_sealed_targets() {
     use crate::services::oplog::CommitLevel;
     use crate::services::oplog::tests::{default_execution_status, default_last_known_status};
 
@@ -1733,54 +1731,34 @@ async fn staging_refuses_sealed_targets_and_accepts_absent_targets() {
             );
 
             let stage_id = Uuid::new_v4();
-            let refusal = service
+            let stage = service
                 .create_staged(&f.id(), AgentMode::Durable, stage_id, f.metadata.clone())
-                .await;
-            assert!(matches!(
-                (&refusal, sealed),
-                (Err(CreateStagedError::TargetSealed), true)
-                    | (Err(CreateStagedError::TargetPresent), false)
-            ));
-            if sealed {
+                .await
+                .unwrap();
+            stage.add(OplogEntry::suspend()).await.unwrap();
+            stage.commit(CommitLevel::Always).await.unwrap();
+            stage.stop_and_wait().await.unwrap();
+            drop(stage);
+            {
+                let _lifecycle = service.lock_lifecycle(&f.id().agent_id).await;
                 assert!(
                     !service
-                        .staged_exists(&f.id(), AgentMode::Durable, stage_id)
+                        .publish_staged(
+                            &f.id(),
+                            AgentMode::Durable,
+                            crate::services::oplog::StagePublication::for_tests(stage_id),
+                            OplogIndex::INITIAL,
+                        )
                         .await
                         .unwrap()
                 );
-                assert!(
-                    !f.indexed
-                        .observe_agent("test", "refused_stage", &f.id())
-                        .await
-                        .unwrap()
-                        .has_data
-                );
-                assert!(
-                    !f.indexed
-                        .remove_stage_reservation("test", "refused_reservation", &f.id(), None)
-                        .await
-                        .unwrap()
-                );
-                let state = f
-                    .service()
-                    .indexed_state(
-                        &f.id(),
-                        AgentMode::Durable,
-                        &BTreeMap::from([(0, BTreeMap::new()), (1, BTreeMap::new())]),
-                    )
-                    .unwrap();
-                f.assert_epoch(&state, None).await;
-                assert_eq!(
-                    service
-                        .read_exact(&f.id(), AgentMode::Durable, OplogIndex::INITIAL, 9)
-                        .await
-                        .unwrap(),
-                    f.original
-                );
-                continue;
             }
+            service
+                .discard_staged(&f.id(), AgentMode::Durable, stage_id)
+                .await
+                .unwrap();
             let mut metadata = f.metadata.clone();
-            metadata.agent_id = AgentId::from_parts(7, 2126);
+            metadata.agent_id = AgentId::from_parts(7, Uuid::new_v4().as_u128() & ((1 << 90) - 1));
             let target = metadata.owned_agent_id();
             let stage = service
                 .create_staged(&target, AgentMode::Durable, stage_id, metadata.clone())
@@ -1807,17 +1785,16 @@ async fn staging_refuses_sealed_targets_and_accepts_absent_targets() {
                     Some(ShardEpoch(6)),
                 )
                 .await;
-            assert!(matches!(
-                create,
-                Err(WorkerExecutorError::AgentAlreadyExists { .. })
-            ));
+            let create = create.unwrap();
+            create.stop_and_wait().await.unwrap();
 
             // A stage is hidden until publication; it cannot change the visible target history.
             let actual = service
                 .read_exact(&f.id(), AgentMode::Durable, OplogIndex::INITIAL, 9)
                 .await;
+            drop(stage);
             service
-                .discard_staged(&target, AgentMode::Durable, stage_id, stage.stage_token())
+                .discard_staged(&target, AgentMode::Durable, stage_id)
                 .await
                 .unwrap();
             assert_eq!(
@@ -1841,7 +1818,7 @@ async fn staging_refuses_sealed_targets_and_accepts_absent_targets() {
 
 #[test]
 #[test_r::timeout("30s")]
-async fn plain_initial_create_invalidates_an_admitted_stages_first_write_before_release() {
+async fn release_preserves_independent_stage_and_publication_refuses_sealed_target() {
     use crate::services::oplog::CommitLevel;
     use crate::services::oplog::tests::{default_execution_status, default_last_known_status};
 
@@ -1878,12 +1855,9 @@ async fn plain_initial_create_invalidates_an_admitted_stages_first_write_before_
         };
         let oplog = creating.await.unwrap().unwrap();
         oplog.stop_and_wait().await.unwrap();
-        // The competing create invalidates the token before the stage's first stored entry.
+        // The target create must not affect the independent stage's writes.
         stage.add(OplogEntry::suspend()).await.unwrap();
-        assert!(matches!(
-            stage.commit(CommitLevel::Always).await,
-            Err(OplogError::StageInvalidated { .. })
-        ));
+        stage.commit(CommitLevel::Always).await.unwrap();
         // Use real chunk and manifest writes, then trim the primary as archive transfer does.
         for (level, first, last) in [(1, 1, 3), (1, 4, 6), (0, 7, 9)] {
             let archive = f.archive(level);
@@ -1926,16 +1900,15 @@ async fn plain_initial_create_invalidates_an_admitted_stages_first_write_before_
                 .unwrap(),
             f.original
         );
-        assert!(matches!(
-            stage.commit(CommitLevel::Always).await,
-            Err(OplogError::StageInvalidated { .. })
-        ));
-        assert!(matches!(
-            stage.wait_for_replicas(1, Duration::from_secs(1)).await,
-            Err(OplogError::StageInvalidated { .. })
-        ));
+        assert!(
+            service
+                .staged_exists(&target, AgentMode::Durable, stage_id)
+                .await
+                .unwrap()
+        );
+        stage.add(OplogEntry::exited()).await.unwrap();
+        stage.commit(CommitLevel::Always).await.unwrap();
         stage.stop_and_wait().await.unwrap();
-        let token = stage.stage_token();
         drop(stage);
         f.assert_epoch(&pending.state, None).await;
         {
@@ -1945,17 +1918,17 @@ async fn plain_initial_create_invalidates_an_admitted_stages_first_write_before_
                     .publish_staged(
                         &target,
                         AgentMode::Durable,
-                        crate::services::oplog::StagePublication::for_tests(stage_id, token),
-                        OplogIndex::INITIAL,
+                        crate::services::oplog::StagePublication::for_tests(stage_id),
+                        OplogIndex::from_u64(2),
                     )
                     .await
                     .unwrap()
             );
         }
-        // Publication inserted a claim after release, then removed only that claim on refusal.
+        // Publication removes its newly inserted epoch claim on refusal, not the stage.
         assert!(
-            !f.indexed
-                .remove_stage_reservation("test", "released_reservation", &target, None)
+            service
+                .staged_exists(&target, AgentMode::Durable, stage_id)
                 .await
                 .unwrap()
         );
@@ -1974,12 +1947,171 @@ async fn plain_initial_create_invalidates_an_admitted_stages_first_write_before_
                 .unwrap(),
             f.original
         );
+        service
+            .discard_staged(&target, AgentMode::Durable, stage_id)
+            .await
+            .unwrap();
+    }
+}
+
+#[test]
+async fn publication_refuses_newer_target_epoch_and_preserves_stage() {
+    use crate::services::oplog::CommitLevel;
+
+    let root = tempfile::TempDir::new().unwrap();
+    for indexed in storages(&root).await {
+        let mut f = Fixture::new(indexed).await;
+        f.metadata.agent_id = AgentId::from_parts(7, 2287);
+        let target = f.id();
+        let service = f.oplog_service().await;
+        let stage_id = Uuid::new_v4();
+        let stage = service
+            .create_staged(&target, AgentMode::Durable, stage_id, f.metadata.clone())
+            .await
+            .unwrap();
+        stage
+            .add(Fixture::initial_entry(&f.metadata))
+            .await
+            .unwrap();
+        stage.commit(CommitLevel::Always).await.unwrap();
+        stage.stop_and_wait().await.unwrap();
+        drop(stage);
+        f.indexed
+            .set_key_epoch(
+                "test",
+                "new_owner",
+                IndexedStorageNamespace::OpLog {
+                    owned_agent_id: target.clone(),
+                    agent_mode: AgentMode::Durable,
+                },
+                &target.storage_key(),
+                ShardEpoch(7),
+                &[],
+                false,
+            )
+            .await
+            .unwrap();
+        let _lifecycle = service.lock_lifecycle(&target.agent_id).await;
+        assert!(
+            service
+                .publish_staged(
+                    &target,
+                    AgentMode::Durable,
+                    crate::services::oplog::StagePublication::for_tests(stage_id),
+                    OplogIndex::INITIAL,
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            service
+                .staged_exists(&target, AgentMode::Durable, stage_id)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !f.indexed
+                .observe_agent("test", "no_published_data", &target)
+                .await
+                .unwrap()
+                .has_data
+        );
+        let claim = f
+            .indexed
+            .set_key_epoch(
+                "test",
+                "preserved_epoch",
+                IndexedStorageNamespace::OpLog {
+                    owned_agent_id: target.clone(),
+                    agent_mode: AgentMode::Durable,
+                },
+                &target.storage_key(),
+                ShardEpoch(6),
+                &[],
+                false,
+            )
+            .await;
+        assert!(matches!(
+            claim,
+            Err(IndexedStorageError::Fenced {
+                actual: Some(ShardEpoch(7)),
+                ..
+            })
+        ));
+        service
+            .discard_staged(&target, AgentMode::Durable, stage_id)
+            .await
+            .unwrap();
+    }
+}
+
+#[test]
+async fn staging_leaves_absent_target_unclaimed_until_publication_admission() {
+    use crate::services::oplog::CommitLevel;
+
+    let root = tempfile::TempDir::new().unwrap();
+    for indexed in storages(&root).await {
+        let mut f = Fixture::new(indexed).await;
+        f.metadata.agent_id = AgentId::from_parts(7, 2286);
+        let target = f.id();
+        let seal = f.service();
+        let state = seal
+            .indexed_state(
+                &target,
+                AgentMode::Durable,
+                &BTreeMap::from([(0, BTreeMap::new()), (1, BTreeMap::new())]),
+            )
+            .unwrap();
+        let service = f.oplog_service().await;
+        let stage_id = Uuid::new_v4();
+        let stage = service
+            .create_staged(&target, AgentMode::Durable, stage_id, f.metadata.clone())
+            .await
+            .unwrap();
+        f.assert_epoch(&state, None).await;
+        stage
+            .add(Fixture::initial_entry(&f.metadata))
+            .await
+            .unwrap();
+        stage.commit(CommitLevel::Always).await.unwrap();
+        f.assert_epoch(&state, None).await;
+        stage.stop_and_wait().await.unwrap();
+        drop(stage);
+        let _lifecycle = service.lock_lifecycle(&target.agent_id).await;
+        assert_eq!(
+            seal.check_target(&target).await.unwrap(),
+            (ShardEpoch(6), true)
+        );
+        assert_eq!(
+            seal.check_target(&target).await.unwrap(),
+            (ShardEpoch(6), false)
+        );
+        seal.remove_claim(&target, ShardEpoch(6)).await.unwrap();
+        f.assert_epoch(&state, None).await;
+        assert!(
+            service
+                .publish_staged(
+                    &target,
+                    AgentMode::Durable,
+                    crate::services::oplog::StagePublication::for_tests(stage_id),
+                    OplogIndex::INITIAL,
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            f.indexed
+                .observe_agent("test", "published", &target)
+                .await
+                .unwrap()
+                .has_data
+        );
     }
 }
 
 #[test]
 #[test_r::timeout("30s")]
-async fn staging_reservation_keeps_sealed_history_readable_during_admission() {
+async fn staging_does_not_probe_target_blobs_or_claim_an_epoch() {
     let root = tempfile::TempDir::new().unwrap();
     for indexed in storages(&root).await {
         let f = Fixture::new(indexed).await;
@@ -1991,30 +2123,19 @@ async fn staging_reservation_keeps_sealed_history_readable_during_admission() {
             .unwrap();
         assert!(seal.release(&pending).await.unwrap());
         let service = Arc::new(f.oplog_service().await);
-        let (reserved, resume) = f.blobs.pause_seal_list_after(0);
-        let admission = {
-            let service = service.clone();
-            let metadata = f.metadata.clone();
-            tokio::spawn(async move {
-                service
-                    .create_staged(
-                        &metadata.owned_agent_id(),
-                        AgentMode::Durable,
-                        Uuid::new_v4(),
-                        metadata.clone(),
-                    )
-                    .await
-            })
-        };
-        reserved.await.unwrap();
-        let during_admission = service
-            .read_exact(&f.id(), AgentMode::Durable, OplogIndex::INITIAL, 9)
-            .await;
-        resume.send(()).unwrap();
-        assert!(matches!(
-            admission.await.unwrap(),
-            Err(CreateStagedError::TargetSealed)
-        ));
+        f.blobs.reset();
+        let stage = service
+            .create_staged(
+                &f.id(),
+                AgentMode::Durable,
+                Uuid::new_v4(),
+                f.metadata.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(f.blobs.reads(), 0);
+        f.assert_epoch(&pending.state, None).await;
+        stage.stop_and_wait().await.unwrap();
         assert_eq!(
             service
                 .read_exact(&f.id(), AgentMode::Durable, OplogIndex::INITIAL, 9)
@@ -2022,96 +2143,65 @@ async fn staging_reservation_keeps_sealed_history_readable_during_admission() {
                 .unwrap(),
             f.original
         );
-        assert_eq!(during_admission.unwrap(), f.original);
     }
 }
 
 #[test]
 #[test_r::timeout("30s")]
-async fn failed_admission_removes_its_token_and_cancellation_leaves_no_shard_epoch() {
+async fn dropping_staged_writer_keeps_stage_usable_for_publication() {
+    use crate::services::oplog::{CommitLevel, StagePublication};
+
     let root = tempfile::TempDir::new().unwrap();
     for indexed in storages(&root).await {
-        for cancel in [false, true] {
-            let f = Fixture::new(indexed.clone()).await;
-            let seal = f.service();
-            let pending = seal
-                .prepare(f.metadata.clone(), ShardEpoch(6))
+        let mut f = Fixture::new(indexed).await;
+        f.metadata.agent_id = AgentId::from_parts(7, 2281);
+        let target = f.id();
+        let service = f.oplog_service().await;
+        let stage_id = Uuid::new_v4();
+        let stage = service
+            .create_staged(&target, AgentMode::Durable, stage_id, f.metadata.clone())
+            .await
+            .unwrap();
+        let initial = Fixture::initial_entry(&f.metadata);
+        stage.add(initial.clone()).await.unwrap();
+        stage.commit(CommitLevel::Always).await.unwrap();
+        stage.stop_and_wait().await.unwrap();
+        drop(stage);
+        // Give any erroneous writer-drop cleanup a chance to run before publication.
+        tokio::task::yield_now().await;
+        assert!(
+            service
+                .staged_exists(&target, AgentMode::Durable, stage_id)
                 .await
                 .unwrap()
-                .unwrap();
-            assert!(seal.release(&pending).await.unwrap());
-            let service = Arc::new(f.oplog_service().await);
-            if cancel {
-                let (reserved, resume) = f.blobs.pause_seal_list_after(0);
-                let admission = {
-                    let service = service.clone();
-                    let metadata = f.metadata.clone();
-                    tokio::spawn(async move {
-                        service
-                            .create_staged(
-                                &metadata.owned_agent_id(),
-                                AgentMode::Durable,
-                                Uuid::new_v4(),
-                                metadata.clone(),
-                            )
-                            .await
-                    })
-                };
-                reserved.await.unwrap();
-                admission.abort();
-                assert!(admission.await.unwrap_err().is_cancelled());
-                assert!(resume.is_closed());
-            } else {
-                f.blobs.fail_next_seal_list();
-                assert!(matches!(
-                    service
-                        .create_staged(
-                            &f.id(),
-                            AgentMode::Durable,
-                            Uuid::new_v4(),
-                            f.metadata.clone()
-                        )
-                        .await,
-                    Err(CreateStagedError::Retryable(_))
-                ));
-            }
+        );
+        {
+            let _lifecycle = service.lock_lifecycle(&target.agent_id).await;
             assert!(
-                !f.indexed
-                    .observe_agent("test", "admission_absent", &f.id())
+                service
+                    .publish_staged(
+                        &target,
+                        AgentMode::Durable,
+                        StagePublication::for_tests(stage_id),
+                        OplogIndex::INITIAL,
+                    )
                     .await
                     .unwrap()
-                    .has_data
-            );
-            f.assert_epoch(&pending.state, None).await;
-            if cancel {
-                assert!(
-                    f.indexed
-                        .remove_stage_reservation("test", "cancelled_reservation", &f.id(), None)
-                        .await
-                        .unwrap()
-                );
-            } else {
-                assert!(
-                    !f.indexed
-                        .remove_stage_reservation("test", "cleanup_complete", &f.id(), None)
-                        .await
-                        .unwrap()
-                );
-            }
-            assert_eq!(
-                service
-                    .read_exact(&f.id(), AgentMode::Durable, OplogIndex::INITIAL, 9)
-                    .await
-                    .unwrap(),
-                f.original
             );
         }
+        assert_eq!(
+            service
+                .read_exact(&target, AgentMode::Durable, OplogIndex::INITIAL, 1)
+                .await
+                .unwrap(),
+            BTreeMap::from([(OplogIndex::INITIAL, initial)])
+        );
     }
 }
 
 #[test]
 #[test_r::timeout("30s")]
-async fn discard_superseded_empty_stage_preserves_current_stage_writer() {
+async fn discard_independent_stage_preserves_current_stage_writer() {
     use crate::services::oplog::CommitLevel;
 
     let root = tempfile::TempDir::new().unwrap();
@@ -2127,14 +2217,17 @@ async fn discard_superseded_empty_stage_preserves_current_stage_writer() {
             .create_staged(&target, AgentMode::Durable, old_id, metadata.clone())
             .await
             .unwrap();
+        let current_id = Uuid::new_v4();
         let current = service
-            .create_staged(&target, AgentMode::Durable, Uuid::new_v4(), metadata)
+            .create_staged(&target, AgentMode::Durable, current_id, metadata)
             .await
             .unwrap();
-        // An empty reservation may be superseded. Cleanup of its old attempt must
-        // not withdraw the independent, successfully admitted replacement.
+        old.add(OplogEntry::exited()).await.unwrap();
+        old.commit(CommitLevel::Always).await.unwrap();
+        old.stop_and_wait().await.unwrap();
+        drop(old);
         service
-            .discard_staged(&target, AgentMode::Durable, old_id, old.stage_token())
+            .discard_staged(&target, AgentMode::Durable, old_id)
             .await
             .unwrap();
         current.add(OplogEntry::suspend()).await.unwrap();
@@ -2142,11 +2235,16 @@ async fn discard_superseded_empty_stage_preserves_current_stage_writer() {
         if let Err(error) = result {
             failures.push(format!("backend={backend}: {error:?}"));
         }
-        drop(old);
+        current.stop_and_wait().await.unwrap();
+        drop(current);
+        service
+            .discard_staged(&target, AgentMode::Durable, current_id)
+            .await
+            .unwrap();
     }
     assert!(
         failures.is_empty(),
-        "discarding a superseded stage invalidated the current writer: {failures:?}"
+        "discarding an independent stage affected the current writer: {failures:?}"
     );
 }
 
@@ -2232,88 +2330,84 @@ async fn stale_seal_cleanup_preserves_rejections_persisted_by_a_new_owner() {
 
 #[test]
 #[test_r::timeout("30s")]
-async fn failed_stage_admission_does_not_fence_a_competing_create() {
+async fn crashed_stage_does_not_block_create_or_another_fork() {
     use crate::services::oplog::CommitLevel;
     use crate::services::oplog::tests::{default_execution_status, default_last_known_status};
 
     let root = tempfile::TempDir::new().unwrap();
     for indexed in storages(&root).await {
-        for create_first in [false, true] {
+        for publish in [false, true] {
             let mut f = Fixture::new(indexed.clone()).await;
-            f.metadata.agent_id = AgentId::from_parts(7, 2267);
+            f.metadata.agent_id =
+                AgentId::from_parts(7, Uuid::new_v4().as_u128() & ((1 << 90) - 1));
             let target = f.id();
-            let service = Arc::new(f.oplog_service().await);
-            let (probed, resume) = f
-                .blobs
-                .pause_seal_list_after(if create_first { 1 } else { 0 });
-            let creating = async {
-                service
+            let crashed = f.oplog_service().await;
+            let orphan_id = Uuid::new_v4();
+            let stage = crashed
+                .create_staged(&target, AgentMode::Durable, orphan_id, f.metadata.clone())
+                .await
+                .unwrap();
+            stage.add(OplogEntry::exited()).await.unwrap();
+            stage.commit(CommitLevel::Always).await.unwrap();
+            stage.stop_and_wait().await.unwrap();
+            drop(stage);
+            drop(crashed);
+
+            let service = f.oplog_service().await;
+            if publish {
+                let stage_id = Uuid::new_v4();
+                let stage = service
+                    .create_staged(&target, AgentMode::Durable, stage_id, f.metadata.clone())
+                    .await
+                    .unwrap();
+                stage
+                    .add(Fixture::initial_entry(&f.metadata))
+                    .await
+                    .unwrap();
+                stage.commit(CommitLevel::Always).await.unwrap();
+                stage.stop_and_wait().await.unwrap();
+                drop(stage);
+                let _lifecycle = service.lock_lifecycle(&target.agent_id).await;
+                assert!(
+                    service
+                        .publish_staged(
+                            &target,
+                            AgentMode::Durable,
+                            crate::services::oplog::StagePublication::for_tests(stage_id),
+                            OplogIndex::INITIAL,
+                        )
+                        .await
+                        .unwrap()
+                );
+            } else {
+                let oplog = service
                     .create(
                         &mut service.lock_lifecycle(&target.agent_id).await,
                         &target,
                         AgentMode::Durable,
-                        OplogEntry::suspend(),
+                        Fixture::initial_entry(&f.metadata),
                         f.metadata.clone(),
                         default_last_known_status(),
                         default_execution_status(AgentMode::Durable),
                         Some(ShardEpoch(6)),
                     )
                     .await
-            };
-            let admission = service.create_staged(
-                &target,
-                AgentMode::Durable,
-                Uuid::new_v4(),
-                f.metadata.clone(),
-            );
-            tokio::pin!(creating, admission);
-            let oplog = if create_first {
-                tokio::select! {
-                    result = &mut creating => panic!("create did not pause: {result:?}"),
-                    _ = probed => {}
-                }
-                // Admission can fail while create holds its lifecycle guard and epoch.
-                f.blobs.fail_next_seal_list();
-                assert!(matches!(
-                    (&mut admission).await,
-                    Err(CreateStagedError::Retryable(_))
-                ));
-                resume.send(()).unwrap();
-                creating.await.unwrap()
-            } else {
-                tokio::select! {
-                    result = &mut admission => panic!("admission did not pause: {result:?}"),
-                    _ = probed => {}
-                }
-                // Create must finish before the admission LIST is allowed to resume.
-                let oplog = creating.await.unwrap();
-                f.blobs.fail_next_seal_list();
-                resume.send(()).unwrap();
-                assert!(matches!(
-                    (&mut admission).await,
-                    Err(CreateStagedError::Retryable(_))
-                ));
-                oplog
-            };
+                    .unwrap();
+                oplog.stop_and_wait().await.unwrap();
+            }
             assert!(
-                !f.indexed
-                    .remove_stage_reservation("test", "failed_admission_token", &target, None)
+                service
+                    .staged_exists(&target, AgentMode::Durable, orphan_id)
                     .await
                     .unwrap()
-            );
-            oplog.add(OplogEntry::exited()).await.unwrap();
-            let committed = oplog.commit(CommitLevel::Always).await;
-            assert!(
-                committed.is_ok(),
-                "failed stage admission fenced the concurrent create although the shard stayed at epoch 6: {committed:?}"
             );
             assert_eq!(
                 service
-                    .read_exact(&target, AgentMode::Durable, OplogIndex::INITIAL, 2)
+                    .read_exact(&target, AgentMode::Durable, OplogIndex::INITIAL, 1)
                     .await
                     .unwrap()
                     .len(),
-                2
+                1
             );
         }
     }
@@ -2579,7 +2673,6 @@ async fn fresh_ephemeral_create_supersedes_stale_marker_identity_when_sealed() {
                 &f.id().storage_key(),
                 0,
                 serialize(&stale_marker).unwrap(),
-                None,
                 None,
             )
             .await

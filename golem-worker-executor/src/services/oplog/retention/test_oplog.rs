@@ -687,7 +687,6 @@ impl OplogService for RecordingOplogService {
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         stage_id: uuid::Uuid,
-        _stage_token: Option<i64>,
     ) -> Result<(), String> {
         self.record(format!(
             "discard_staged({owned_agent_id}, {agent_mode:?}, {stage_id})"
