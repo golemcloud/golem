@@ -586,6 +586,7 @@ impl DurableInputProducer {
                 guest_order: ctx.guest_read_order(),
                 runtime: ctx.runtime_suspension.clone(),
                 activity: ctx.tail_work_tracker().activity(),
+                incomplete_body: ctx.incomplete_entity_body(),
                 result,
                 runtime_teardown: self.runtime_teardown.clone(),
                 cleanup_sink: ctx
@@ -859,9 +860,12 @@ impl<Ctx: WorkerCtx> StreamProducer<Ctx> for DurableInputProducer {
             (item, None)
         };
         if let Some(observer) = observer {
+            // Wasmtime runs the observer later, outside the reading task: it records the read
+            // for the invocation that made it (Rule 18).
+            let reader = store.data().durable_ctx().attribution.capture();
             destination.register_read_observer(&mut store, move |consumption| {
                 // A mismatched replay consumption already poisons the shared cursor.
-                let _ = observer(consumption);
+                let _ = reader.with(|| observer(consumption));
             })?;
         }
         let value = match item {
@@ -929,9 +933,12 @@ impl<Ctx: WorkerCtx> StreamProducer<Ctx> for DurableByteInputProducer {
             )
         };
         if let Some(observer) = observer {
+            // Wasmtime runs the observer later, outside the reading task: it records the read
+            // for the invocation that made it (Rule 18).
+            let reader = store.data().durable_ctx().attribution.capture();
             destination.register_read_observer(&mut store, move |consumption| {
                 // A mismatched replay consumption already poisons the shared cursor.
-                let _ = observer(consumption);
+                let _ = reader.with(|| observer(consumption));
             })?;
         }
         match item {
@@ -1027,9 +1034,12 @@ impl<Ctx: WorkerCtx> StreamProducer<Ctx> for DurableToolStdinProducer {
             ),
         };
         if let Some(observer) = observer {
+            // Wasmtime runs the observer later, outside the reading task: it records the read
+            // for the invocation that made it (Rule 18).
+            let reader = store.data().durable_ctx().attribution.capture();
             destination.register_read_observer(&mut store, move |consumption| {
                 // A mismatched replay consumption already poisons the shared cursor.
-                let _ = observer(consumption);
+                let _ = reader.with(|| observer(consumption));
             })?;
         }
         match tool_stdin_delivery(item, self.producer_cancel.get()) {

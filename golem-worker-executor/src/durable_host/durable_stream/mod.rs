@@ -30,7 +30,7 @@ mod terminals;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub use catch_up::DurableCatchUpReader;
+pub use catch_up::{DurableCatchUpReader, SourceWaitWake};
 pub use items::StreamHead;
 pub use metadata::{
     ProducerMetadataKey, ProducerMetadataRow, ProducerSessionMetadata, ProducerStreamMetadata,
@@ -806,6 +806,8 @@ pub(crate) type DurableStreamCommit = Arc<
 /// Returns the oplog index through which the owner's entries are committed and folded into its
 /// published status, or `None` when no such index is known.
 pub(crate) type DurableStreamPublishedHorizon = Arc<dyn Fn() -> Option<OplogIndex> + Send + Sync>;
+/// Wakes the owner when external input is appended, so a suspended consumer resumes to read it.
+pub type DurableStreamInputWake = Arc<dyn Fn() + Send + Sync>;
 
 /// Owns one agent's persisted stream journal, indexes, and disposable live publication state.
 /// Session-specific transport and consumer behavior belongs to `StreamSession` instead.
@@ -816,6 +818,7 @@ pub struct DurableStreamStore {
     applied_fork_cuts: BTreeMap<OplogIndex, Arc<HashSet<StreamId>>>,
     commit: DurableStreamCommit,
     published_horizon: std::sync::OnceLock<DurableStreamPublishedHorizon>,
+    input_wake: std::sync::OnceLock<DurableStreamInputWake>,
     worker_tasks: std::sync::OnceLock<crate::worker::tasks::WorkerTasks>,
     control_metadata_provider:
         std::sync::OnceLock<(Arc<dyn WorkerService>, AgentMode, AgentFingerprint)>,
@@ -890,6 +893,17 @@ impl DurableStreamStore {
     /// earlier commit already made durable and published.
     pub(crate) fn set_published_horizon(&self, horizon: DurableStreamPublishedHorizon) {
         assert!(self.published_horizon.set(horizon).is_ok());
+    }
+
+    /// Installs the owner's wake for appended external input.
+    pub fn set_input_wake(&self, wake: DurableStreamInputWake) {
+        assert!(self.input_wake.set(wake).is_ok());
+    }
+
+    fn wake_for_input(&self) {
+        if let Some(wake) = self.input_wake.get() {
+            wake();
+        }
     }
 
     pub(crate) fn tasks(&self) -> &crate::worker::tasks::WorkerTasks {
@@ -1246,6 +1260,7 @@ impl DurableStreamStore {
             applied_fork_cuts,
             commit,
             published_horizon: std::sync::OnceLock::new(),
+            input_wake: std::sync::OnceLock::new(),
             worker_tasks: std::sync::OnceLock::new(),
             control_metadata_provider: std::sync::OnceLock::new(),
             environment_id,

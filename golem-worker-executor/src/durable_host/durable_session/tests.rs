@@ -697,6 +697,7 @@ async fn recorded_input_observation() -> (
             guest_order: None,
             runtime: None,
             activity: crate::durable_host::tail_work::TailWorkTracker::new().activity(),
+            incomplete_body: None,
             result,
             runtime_teardown: Arc::new(|| false),
             cleanup_sink,
@@ -763,7 +764,7 @@ async fn durable_read_wait_late_binding_preserves_source_and_revokes_on_ready_or
         let (tx, rx) = oneshot::channel();
         let starts = Arc::new(AtomicU64::new(0));
         let source_starts = starts.clone();
-        let mut future = Box::pin(wait.wait(async move {
+        let mut future = Box::pin(wait.wait(SourceWaitWake::Recheck, async move {
             source_starts.fetch_add(1, Ordering::Relaxed);
             rx.await.unwrap()
         }));
@@ -812,7 +813,7 @@ async fn durable_read_wait_explicit_interrupt_wins_committed_suspension() {
         recheck: Duration::from_secs(30),
         interrupt: Box::pin(async move { rx.await.unwrap() }),
     };
-    let mut future = Box::pin(wait.wait(std::future::pending::<()>()));
+    let mut future = Box::pin(wait.wait(SourceWaitWake::Recheck, std::future::pending::<()>()));
     let mut cx = Context::from_waker(futures::task::noop_waker_ref());
     assert!(future.as_mut().poll(&mut cx).is_pending());
     assert!(commit_now(&owner));
@@ -886,9 +887,12 @@ async fn fork_consumer_payloads_preserve_observations_under_new_identities() {
     assert_fork_consumer_payloads(true).await;
 }
 
-async fn assert_local_source_wait_provenance(source_kind: StreamSourceKind, expected: bool) {
+async fn assert_local_source_wait_provenance(
+    source_kind: StreamSourceKind,
+    expected: SourceWaitWake,
+) {
     use crate::worker::suspension::OwnerSuspension;
-    use crate::worker::suspension::tests::{blocked_timer, eligible_now};
+    use crate::worker::suspension::tests::{blocked_timer, eligible_now, resume_deadline_now};
     use wasmtime::component::{RuntimeActivityKind, RuntimeObservation, RuntimeObserver};
 
     let identity = identity();
@@ -1012,7 +1016,7 @@ async fn assert_local_source_wait_provenance(source_kind: StreamSourceKind, expe
                     .await
                     .unwrap();
                 let reader = session.stream_reader(mapping, *after).await.unwrap();
-                assert_eq!(reader.source_wait_can_suspend(), expected);
+                assert_eq!(reader.source_wait_wake(), expected);
                 let mut endpoint = session
                     .endpoint(handle.clone(), index as u64, SessionStreamRole::Input)
                     .await
@@ -1034,11 +1038,16 @@ async fn assert_local_source_wait_provenance(source_kind: StreamSourceKind, expe
                     recheck: Duration::from_secs(30),
                     interrupt: Box::pin(std::future::pending()),
                 };
+                let started = Instant::now();
                 let mut receive = endpoint.receive(None, Some(wait));
                 assert!(futures::poll!(&mut receive).is_pending());
+                // The blocked timer resumes the owner after 60 s; a recheck resumes it sooner.
+                let resume = resume_deadline_now(&owner).unwrap_or_else(|| {
+                    panic!("depth {index}, reconstructed={reconstructed}, forwarded={forwarded}")
+                });
                 assert_eq!(
-                    eligible_now(&owner),
-                    expected,
+                    resume >= started + Duration::from_secs(59),
+                    expected == SourceWaitWake::OnInput,
                     "depth {index}, reconstructed={reconstructed}, forwarded={forwarded}"
                 );
                 drop(receive);
@@ -1050,20 +1059,32 @@ async fn assert_local_source_wait_provenance(source_kind: StreamSourceKind, expe
 
 #[test]
 #[test_r::timeout("10s")]
-async fn external_inline_local_readers_and_nested_descendants_do_not_suspend() {
-    assert_local_source_wait_provenance(StreamSourceKind::ExternalInlineInput, false).await;
+async fn external_inline_local_readers_and_nested_descendants_suspend_until_input() {
+    assert_local_source_wait_provenance(
+        StreamSourceKind::ExternalInlineInput,
+        SourceWaitWake::OnInput,
+    )
+    .await;
 }
 
 #[test]
 #[test_r::timeout("10s")]
 async fn agent_hosted_local_readers_and_nested_descendants_can_suspend() {
-    assert_local_source_wait_provenance(StreamSourceKind::AgentHostedInput, true).await;
+    assert_local_source_wait_provenance(
+        StreamSourceKind::AgentHostedInput,
+        SourceWaitWake::Recheck,
+    )
+    .await;
 }
 
 #[test]
 #[test_r::timeout("10s")]
 async fn invocation_output_local_readers_and_nested_descendants_can_suspend() {
-    assert_local_source_wait_provenance(StreamSourceKind::InvocationOutput, true).await;
+    assert_local_source_wait_provenance(
+        StreamSourceKind::InvocationOutput,
+        SourceWaitWake::Recheck,
+    )
+    .await;
 }
 
 async fn assert_fork_consumer_payloads(overlay_before_fork: bool) {
@@ -3371,7 +3392,7 @@ async fn assert_local_nested_stream_drains_after_root_admission(root_kind: Strea
 
     for (handle, expected) in [(first_handle, 17), (second_handle, 29)] {
         let mut reader = DurableStreamReader::Owned {
-            source_wait_can_suspend: producer.source_wait_can_suspend(&handle).await.unwrap(),
+            source_wait_wake: producer.source_wait_wake(&handle).await.unwrap(),
             reader: Box::new(producer.catch_up(handle.clone(), None).await.unwrap()),
             source: producer.clone(),
             handle: Box::new(handle),
@@ -6956,7 +6977,7 @@ async fn owned_tail_backlog_uses_source_history() {
         .unwrap()
         .value;
     let mut reader = DurableStreamReader::Owned {
-        source_wait_can_suspend: producer.source_wait_can_suspend(&handle).await.unwrap(),
+        source_wait_wake: producer.source_wait_wake(&handle).await.unwrap(),
         reader: Box::new(producer.catch_up(handle.clone(), None).await.unwrap()),
         source: producer.clone(),
         handle: Box::new(handle.clone()),
@@ -8078,6 +8099,7 @@ async fn guest_byte_journal_covers_only_observed_bytes_after_reconstruction() {
         guest_order: None,
         runtime: None,
         activity: crate::durable_host::tail_work::TailWorkTracker::new().activity(),
+        incomplete_body: None,
         result,
         runtime_teardown: Arc::new(|| false),
         cleanup_sink: cleanup_sink.clone(),
@@ -8161,6 +8183,7 @@ async fn guest_byte_journal_covers_only_observed_bytes_after_reconstruction() {
         guest_order: None,
         runtime: None,
         activity: crate::durable_host::tail_work::TailWorkTracker::new().activity(),
+        incomplete_body: None,
         result,
         runtime_teardown: Arc::new(|| false),
         cleanup_sink,
@@ -10734,7 +10757,7 @@ async fn projected_durable_store_loss_only_publishes_a_selected_body_trap() {
         let before = oplog.current_oplog_index().await;
         let (sender, mut receiver) = mpsc::unbounded_channel();
         let (drop_event_sink, mut drop_events) = mpsc::unbounded_channel();
-        let mut body = crate::durable_host::stream_outcome::ProducerOutcomeScope::default();
+        let mut body = crate::durable_host::stream_outcome::InvocationProducers::default();
         let mut projection = ExecutorProjectionStreams {
             capacity: 1,
             runtime_teardown: Arc::new(|| false),
@@ -16504,7 +16527,10 @@ async fn external_inline_source_for_test() -> (StreamSession, DurableInputProduc
         .unwrap();
     endpoint.reader_id.clone().await.unwrap();
     endpoint.reader = Some(streams.stream_reader(mapping, None).await.unwrap());
-    assert!(!endpoint.reader.as_ref().unwrap().source_wait_can_suspend());
+    assert_eq!(
+        endpoint.reader.as_ref().unwrap().source_wait_wake(),
+        SourceWaitWake::OnInput
+    );
     assert!(!endpoint.opens_source());
     assert!(endpoint.journal.is_empty());
     assert_eq!(endpoint.consumer_read_ordinal, 0);
@@ -16521,7 +16547,7 @@ async fn first_source_wait_real_reader_pending_interrupt_and_drop() {
     guard.interrupt = Some(Box::pin(async move { signal.await.unwrap() }));
     let mut guard = Some(guard);
     let reader = input.input.reader.as_mut().unwrap();
-    assert!(!reader.source_wait_can_suspend());
+    assert_eq!(reader.source_wait_wake(), SourceWaitWake::OnInput);
     let (native, counts) = SourceFutureProbe::new(reader.next());
     let mut wait = Box::pin(await_first_durable_source(native, &mut guard));
     let mut cx = Context::from_waker(futures::task::noop_waker_ref());
@@ -16667,11 +16693,16 @@ async fn external_inline_demand_interrupt_preserves_ordinal_and_journal() {
     let (mut guard, live_calls) = receive_guard_counts();
     let (stop, signal) = oneshot::channel();
     let kind = InterruptKind::Suspend(Timestamp::from(62_u64));
-    guard.interrupt = Some(Box::pin(async move { signal.await.unwrap() }));
-    let (mut suspension, owner, _timer) = receive_wait_for_test();
+    // The external input wait is a classified passive wait, so the wait's interrupt applies and
+    // the guard's is never polled.
     let wait_polls = Arc::new(AtomicU64::new(0));
     let wait_drops = Arc::new(AtomicU64::new(0));
-    suspension.interrupt = ignored_wait_interrupt(wait_polls.clone(), wait_drops.clone());
+    guard.interrupt = Some(ignored_wait_interrupt(
+        wait_polls.clone(),
+        wait_drops.clone(),
+    ));
+    let (mut suspension, owner, _timer) = receive_wait_for_test();
+    suspension.interrupt = Box::pin(async move { signal.await.unwrap() });
     input.pending = Some(input.input.receive_observed(
         Some(guard),
         Some(suspension),
@@ -16691,7 +16722,7 @@ async fn external_inline_demand_interrupt_preserves_ordinal_and_journal() {
     assert_eq!(live_calls.load(Ordering::Acquire), 1);
     assert_eq!(wait_polls.load(Ordering::SeqCst), 0);
     assert_eq!(wait_drops.load(Ordering::SeqCst), 0);
-    assert!(!crate::worker::suspension::tests::eligible_now(&owner));
+    assert!(crate::worker::suspension::tests::eligible_now(&owner));
     stop.send(kind).unwrap();
     let result = input.pending.take().unwrap().await;
     let error = input.finish_receive(result).unwrap_err();
@@ -16858,11 +16889,14 @@ async fn external_inline_demand_interrupt_preserves_ordinal_and_journal() {
         .unwrap();
     let (mut guard, live_calls) = receive_guard_counts();
     let (stop, signal) = oneshot::channel();
-    guard.interrupt = Some(Box::pin(async move { signal.await.unwrap() }));
-    let (mut suspension, _owner, _timer) = receive_wait_for_test();
     let wait_polls = Arc::new(AtomicU64::new(0));
     let wait_drops = Arc::new(AtomicU64::new(0));
-    suspension.interrupt = ignored_wait_interrupt(wait_polls.clone(), wait_drops.clone());
+    guard.interrupt = Some(ignored_wait_interrupt(
+        wait_polls.clone(),
+        wait_drops.clone(),
+    ));
+    let (mut suspension, _owner, _timer) = receive_wait_for_test();
+    suspension.interrupt = Box::pin(async move { signal.await.unwrap() });
     let mut receive = input.input.receive(Some(guard), Some(suspension));
     tokio::select! {
         biased;
@@ -16872,7 +16906,8 @@ async fn external_inline_demand_interrupt_preserves_ordinal_and_journal() {
     assert_eq!(live_calls.load(Ordering::Acquire), 1);
     assert_eq!(wait_polls.load(Ordering::SeqCst), 0);
     assert_eq!(wait_drops.load(Ordering::SeqCst), 0);
-    stop.send(kind).unwrap();
+    // Source selection ends the wait and drops its interrupt, so nothing can cancel the commit.
+    assert!(stop.send(kind).is_err());
     assert!(receive.as_mut().poll(&mut cx).is_pending());
     assert_eq!(live_calls.load(Ordering::Acquire), 1);
     assert_eq!(wait_drops.load(Ordering::SeqCst), 0);

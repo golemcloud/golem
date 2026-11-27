@@ -875,51 +875,69 @@ pub(crate) fn fold_invocation_result_entries(
                     requests.cancelled = pending_request.map(|request| (*invocation_id, request));
                 }
             }
+            // A rejection names the invocation it rejects, and fails only that one.
+            OplogEntry::Error {
+                kind: OplogErrorKind::Invocation,
+                invocation_id: Some(invocation_id),
+                entity_parent_start_index: None,
+                error: AgentError::InvalidRequest(_) | AgentError::PermissionDenied(_),
+                ..
+            } => {
+                if requests.running.is_executing(invocation_id)
+                    || requests.withdrawn_again.as_ref() != Some(invocation_id)
+                {
+                    observe_result(
+                        invocation_id,
+                        position(InvocationEnd::Failed, requests.request_of(invocation_id)),
+                    );
+                    requests.running.end(invocation_id, None);
+                }
+            }
+            // A failure inside the named invocation, which the invocation retries alone: the
+            // trap of an entity body it runs, or an in-function retry of one of its host calls.
             OplogEntry::Error {
                 kind: OplogErrorKind::Invocation,
                 invocation_id: Some(invocation_id),
                 entity_parent_start_index,
-                error,
+                retry_at,
                 ..
-            } if requests.running.is_executing(invocation_id)
-                || (entity_parent_start_index.is_none()
-                    && requests.withdrawn_again.as_ref() != Some(invocation_id)
-                    && matches!(
-                        error,
-                        AgentError::InvalidRequest(_) | AgentError::PermissionDenied(_)
-                    )) =>
-            {
-                let rejection = entity_parent_start_index.is_none()
-                    && matches!(
-                        error,
-                        AgentError::InvalidRequest(_) | AgentError::PermissionDenied(_)
+            } if entity_parent_start_index.is_some() || retry_at.is_some() => {
+                if requests.running.is_executing(invocation_id) {
+                    observe_result(
+                        invocation_id,
+                        position(InvocationEnd::Retrying, requests.request_of(invocation_id)),
                     );
-                let end = if rejection {
-                    InvocationEnd::Failed
-                } else {
-                    InvocationEnd::Retrying
-                };
-                observe_result(
-                    invocation_id,
-                    position(end, requests.request_of(invocation_id)),
-                );
-                if rejection {
-                    requests.running.end(invocation_id, None);
-                } else {
                     requests
                         .running
                         .record_change(invocation_id, *oplog_idx, changed_at);
                 }
             }
+            // A trap of the agent stops every running invocation, whichever one it names: each
+            // invocation without a result retries with the agent, and a give-up fails the
+            // background work of each invocation that recorded its result.
             OplogEntry::Error {
                 kind: OplogErrorKind::Invocation,
-                invocation_id: None,
                 entity_parent_start_index: None,
-                retry_policy_state: Some(retry_policy_state),
+                retry_at: None,
+                retry_policy_state,
                 ..
-            } if retry_policy_state.is_exhausted() => {
-                for (key, result) in requests.running.fail_settling(*oplog_idx, changed_at) {
-                    observe_result(&key, result);
+            } => {
+                for running in requests.running.executing() {
+                    observe_result(
+                        running.key(),
+                        position(InvocationEnd::Retrying, Some(running.request())),
+                    );
+                }
+                requests
+                    .running
+                    .record_change_of_all(*oplog_idx, changed_at);
+                if retry_policy_state
+                    .as_ref()
+                    .is_some_and(|state| state.is_exhausted())
+                {
+                    for (key, result) in requests.running.fail_settling(*oplog_idx, changed_at) {
+                        observe_result(&key, result);
+                    }
                 }
             }
             OplogEntry::Exited { .. } => {

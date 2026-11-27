@@ -27,6 +27,7 @@
 
 use super::attribution::InvocationKey;
 use super::durability::{ImportOrdinals, RetryPolicyScope};
+use super::stream_outcome::InvocationStreams;
 use super::tail_work::TailWorkTracker;
 use super::{InvocationStrictness, authority_snapshot_is_current_at};
 use crate::model::InvocationContext;
@@ -485,6 +486,8 @@ pub struct InvocationExecutionState {
     pub replayed_terminal: Option<Result<(OplogIndex, OplogEntry), WorkerExecutorError>>,
     /// The ordinals of the invocation's guest import calls.
     pub import_ordinals: ImportOrdinals,
+    /// The schema stream state of the invocation. It is not carried to the next invocation.
+    streams: InvocationStreams,
     /// Whether the export call of the invocation runs: from the start of the call until the
     /// invocation loop ends it. The beginning of another invocation does not close the entry of
     /// an invocation in flight.
@@ -501,6 +504,14 @@ impl InvocationExecutionState {
     /// of an oplog-processor batch.
     pub fn authorize_by_operator(&mut self, authorized: bool) {
         self.operator_authorized = authorized;
+    }
+
+    pub fn streams(&self) -> &InvocationStreams {
+        &self.streams
+    }
+
+    pub fn streams_mut(&mut self) -> &mut InvocationStreams {
+        &mut self.streams
     }
 }
 
@@ -530,6 +541,7 @@ impl Default for InvocationExecutionState {
             open_replay_anchor: None,
             replayed_terminal: None,
             import_ordinals: ImportOrdinals::default(),
+            streams: InvocationStreams::default(),
             in_flight: false,
         }
     }
@@ -605,6 +617,7 @@ impl Invocations {
             entry.trap_retry_scopes.clear();
             entry.authority.rebind_scope();
             entry.replayed_terminal = None;
+            entry.streams = InvocationStreams::default();
         }
         self.entries.insert(key, entry);
     }
@@ -613,7 +626,8 @@ impl Invocations {
     /// that settles it. Its state becomes the agent-level entry: work that runs before the next
     /// invocation begins, and work still attributed to the closed invocation, reads it there.
     /// Its tail-work counter closes, so such work counts on the invocation that drives it, or on
-    /// agent-level work.
+    /// agent-level work. The schema producers of agent-level work stay in the agent-level entry
+    /// until a settlement settles them.
     pub fn close(&mut self, key: InvocationKey) {
         if key == InvocationKey::AgentLevel {
             return;
@@ -621,7 +635,14 @@ impl Invocations {
         if let Some(mut entry) = self.entries.remove(&key) {
             entry.tail_work.close();
             entry.in_flight = false;
-            self.entries.insert(InvocationKey::AgentLevel, entry);
+            let agent_level = self
+                .entries
+                .get_mut(&InvocationKey::AgentLevel)
+                .expect("the agent-level entry always exists");
+            let previous = std::mem::replace(agent_level, entry);
+            agent_level
+                .streams
+                .keep_agent_level_producers(previous.streams);
         }
     }
 
@@ -651,6 +672,20 @@ impl Invocations {
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.in_flight = in_flight;
         }
+    }
+
+    /// The open invocations that a failure of the agent stops, with their entries: those whose
+    /// export calls are in flight, and the invocation the loop acts on, whose call ends with the
+    /// failure before the failure is recorded.
+    pub fn stopped_by_failure(
+        &self,
+    ) -> impl Iterator<Item = (InvocationKey, &InvocationExecutionState)> {
+        self.entries
+            .iter()
+            .filter(|(key, entry)| {
+                **key != InvocationKey::AgentLevel && (entry.in_flight || **key == self.loop_key)
+            })
+            .map(|(key, entry)| (*key, entry))
     }
 
     /// Whether the entry of `key` is open.
@@ -730,6 +765,22 @@ impl Invocations {
     /// The entry of the loop's invocation, for the invocation loop's own code.
     pub fn loop_entry_mut(&mut self) -> &mut InvocationExecutionState {
         self.get_mut(None)
+    }
+
+    /// Settles with `result` the schema producers of the invocation the loop acts on, and those
+    /// that agent-level work registered. A trap (`Err`) stops every invocation in flight, so it
+    /// settles their producers too.
+    pub fn settle_producers(&mut self, result: Result<(), String>) {
+        let loop_key = self.entry_key(None);
+        let trapped = result.is_err();
+        for (key, entry) in &mut self.entries {
+            if *key == InvocationKey::AgentLevel || *key == loop_key || (trapped && entry.in_flight)
+            {
+                let producers = entry.streams.producers_mut();
+                producers.settle(result.clone());
+                producers.release();
+            }
+        }
     }
 }
 

@@ -224,6 +224,7 @@ impl<U: 'static, Ctx: WorkerCtx> StreamProducer<U> for AttachmentInputProducer<U
                     guest_order: ctx.guest_read_order(),
                     runtime: ctx.runtime_suspension.clone(),
                     activity: ctx.tail_work_tracker().activity(),
+                    incomplete_body: ctx.incomplete_entity_body(),
                     runtime_teardown: ctx.stream_runtime_teardown_probe(),
                     cleanup_sink: ctx
                         .state
@@ -632,6 +633,7 @@ impl NativeAttachmentInput {
                         guest_order: None,
                         runtime: ctx.runtime_suspension.clone(),
                         activity: ctx.tail_work_tracker().activity(),
+                        incomplete_body: ctx.incomplete_entity_body(),
                         runtime_teardown: ctx.stream_runtime_teardown_probe(),
                         cleanup_sink: ctx
                             .state

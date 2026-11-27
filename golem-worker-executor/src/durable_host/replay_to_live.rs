@@ -182,6 +182,16 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 == Some(InvocationExecutionMode::ReplayingCompleted)
     }
 
+    /// The entity body that this Store reconstructs from an incomplete recorded run. Live input
+    /// reaches such a body only after the body claimed every call it recorded: the cursor moves
+    /// past a recorded `Start` that nothing claimed yet, so the replay tail can come before the
+    /// body issued its recorded calls again.
+    pub fn incomplete_entity_body(&self) -> Option<OplogIndex> {
+        self.entity_invocation_scope()
+            .filter(|scope| scope.mode() == InvocationExecutionMode::ReplayingIncomplete)
+            .map(|scope| scope.invocation_id().start_index())
+    }
+
     /// Run before a rejected live continuation is reported: when this Store is a replaying entity
     /// body with a recorded `Cancelled`, waits until the body is aborted. Such a body is aborted
     /// once it claimed its recorded calls, and a read past them would follow its recorded

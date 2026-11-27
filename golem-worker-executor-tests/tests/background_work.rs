@@ -1321,15 +1321,15 @@ async fn an_interrupt_during_the_drain_keeps_the_result(
 }
 
 /// The URL of a [`FlakyHttpServer`] and what it saw.
-struct FlakyHttpServer {
-    url: String,
-    connections: Arc<AtomicUsize>,
-    answered: Arc<AtomicUsize>,
+pub struct FlakyHttpServer {
+    pub url: String,
+    pub connections: Arc<AtomicUsize>,
+    pub answered: Arc<AtomicUsize>,
 }
 
 /// Starts an HTTP server that drops each of the first `failures` connections without a response,
 /// which is a transient failure of the request, and answers every later request with `200 OK`.
-async fn start_flaky_http_server(failures: usize) -> FlakyHttpServer {
+pub async fn start_flaky_http_server(failures: usize) -> FlakyHttpServer {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let connections = Arc::new(AtomicUsize::new(0));
@@ -1369,7 +1369,7 @@ async fn start_flaky_http_server(failures: usize) -> FlakyHttpServer {
 
 /// A fixed retry delay of `delay`, above the in-function retry limit, so that every transient
 /// failure falls back to a trap and a reconstruction.
-fn trap_retry_overrides(delay: Duration) -> TestExecutorOverrides {
+pub fn trap_retry_overrides(delay: Duration) -> TestExecutorOverrides {
     TestExecutorOverrides {
         configure: Some(Arc::new(move |config| {
             config.retry = RetryConfig {

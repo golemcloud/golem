@@ -2498,8 +2498,9 @@ fn invocation_error_naming_a_finished_invocation_keeps_its_result() {
     let finished = InvocationId(Uuid::new_v4());
     let running = InvocationId(Uuid::new_v4());
 
-    // A background retry of `finished` records its error while `running` runs. It must neither
-    // replace the finished result nor be attributed to `running`.
+    // A trap in the background work of `finished` records its error while `running` runs. It
+    // does not replace the finished result, and like every trap of the agent it stops `running`,
+    // which retries.
     let (results, current) = fold_results(vec![
         started_invocation(&finished),
         finished_invocation(&finished),
@@ -2512,6 +2513,7 @@ fn invocation_error_naming_a_finished_invocation_keeps_its_result() {
         results,
         vec![
             (finished, result(2, Some(1))),
+            (running, result(4, Some(3))),
             (running, result(5, Some(3))),
         ]
     );
@@ -2863,6 +2865,87 @@ fn a_give_up_folded_on_a_stored_status_fails_the_settling_result() {
         Some(InvocationEnd::Completed)
     );
     assert_eq!(status.status, AgentStatus::Failed);
+}
+
+fn agent_trap(named: Option<InvocationId>, retry: RetryPolicyState) -> OplogEntry {
+    OplogEntry::error(
+        None,
+        OplogErrorKind::Invocation,
+        named,
+        AgentError::InternalError("trapped".to_string()),
+        OplogIndex::INITIAL,
+        Some(retry),
+        None,
+        None,
+    )
+}
+
+/// A trap of the agent stops every running invocation, whichever one its `Error` names: each
+/// invocation without a result retries, and a give-up fails the background work of each one that
+/// recorded its result. An in-function retry stays the retry of the invocation it names.
+#[test]
+fn a_trap_of_the_agent_stops_every_running_invocation() {
+    let recorded = InvocationId(Uuid::new_v4());
+    let trapping = InvocationId(Uuid::new_v4());
+    let other = InvocationId(Uuid::new_v4());
+    let index = OplogIndex::from_u64;
+    let mut requests = InvocationRequests::default();
+    assert_eq!(
+        fold_ends(
+            &mut requests,
+            1,
+            vec![
+                started_invocation(&recorded),
+                started_invocation(&trapping),
+                started_invocation(&other),
+                finished_awaiting(&recorded),
+            ]
+        ),
+        vec![(recorded, InvocationEnd::Completed, index(4))]
+    );
+    let in_function_retry = OplogEntry::error(
+        None,
+        OplogErrorKind::Invocation,
+        Some(other),
+        AgentError::TransientError("in-function retry".to_string()),
+        OplogIndex::INITIAL,
+        Some(RetryPolicyState::Counter(1)),
+        Some(Timestamp::from(2_500)),
+        Some(index(3)),
+    );
+    assert_eq!(
+        fold_ends(&mut requests, 5, vec![in_function_retry]),
+        vec![(other, InvocationEnd::Retrying, index(5))]
+    );
+    assert_eq!(
+        fold_ends(
+            &mut requests,
+            6,
+            vec![agent_trap(Some(trapping), RetryPolicyState::Counter(1))]
+        ),
+        vec![
+            (trapping, InvocationEnd::Retrying, index(6)),
+            (other, InvocationEnd::Retrying, index(6)),
+        ]
+    );
+    for key in [trapping, other] {
+        assert!(requests.running.get(&key).is_some_and(|running| matches!(
+            running.phase(),
+            RunningPhase::Executing { last_change, .. } if *last_change == index(6)
+        )));
+    }
+    assert_eq!(
+        fold_ends(
+            &mut requests,
+            7,
+            vec![agent_trap(None, RetryPolicyState::Terminal)]
+        ),
+        vec![
+            (trapping, InvocationEnd::Retrying, index(7)),
+            (other, InvocationEnd::Retrying, index(7)),
+            (recorded, background_failed(7), index(4)),
+        ]
+    );
 }
 
 /// Invocations that overlap stay running independently: each result is attributed to its own

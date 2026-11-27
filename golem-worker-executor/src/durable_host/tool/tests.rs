@@ -2199,7 +2199,7 @@ async fn streamed_tool_response_publishes_mappings_before_body_outcome() {
     use crate::durable_host::durable_stream::{
         CommittedProducerStreamEventPayload, DurableStreamStore,
     };
-    use crate::durable_host::stream_outcome::ProducerOutcomeScope;
+    use crate::durable_host::stream_outcome::{InvocationProducers, ProducerOutcomeScope};
     use crate::durable_host::stream_transport::accounted_output_stream_pair;
     use crate::worker::tasks::{NativeReconstructionTasks, WorkerTasks};
     use golem_common::model::durable_stream::{StreamError, StreamRegistrationInvocation};
@@ -2226,7 +2226,8 @@ async fn streamed_tool_response_publishes_mappings_before_body_outcome() {
         let tasks = WorkerTasks::default();
         let mut outputs = NativeReconstructionTasks::new(&tasks).unwrap();
         let mut producers = ProducerOutcomeScope::new(tasks);
-        let producer = producers.register();
+        let mut producers_body = InvocationProducers::default();
+        let producer = producers.register(&mut producers_body);
         let (_consumer, stream) = accounted_output_stream_pair(
             1,
             Arc::new(|| false),
@@ -2280,13 +2281,13 @@ async fn streamed_tool_response_publishes_mappings_before_body_outcome() {
         assert_eq!(restored.is_err(), custom_error);
         let handle = streams.materialized_mappings()[0].handle.clone();
         let terminal = if custom_error {
-            producers.settle(Err("body trapped".into()));
+            producers_body.settle(Err("body trapped".into()));
             StreamTerminal::Failed(StreamError::Trapped("body trapped".into()))
         } else {
-            producers.settle(Ok(()));
+            producers_body.settle(Ok(()));
             StreamTerminal::Failed(StreamError::Abandoned)
         };
-        producers.release();
+        producers_body.release();
         first.await.unwrap().unwrap();
         second.await.unwrap().unwrap();
         outputs.seal_and_drain().await.unwrap();
@@ -2311,7 +2312,7 @@ async fn schema_output_fence_interrupts_a_parked_body_after_mapping_publication(
     use crate::durable_host::durable_session::StreamSession;
     use crate::durable_host::durable_stream::DurableStreamStore;
     use crate::durable_host::durable_stream::tests::{TestOplog, identity, test_fence};
-    use crate::durable_host::stream_outcome::ProducerOutcomeScope;
+    use crate::durable_host::stream_outcome::{InvocationProducers, ProducerOutcomeScope};
     use crate::durable_host::stream_transport::accounted_output_stream_pair;
     use crate::worker::tasks::{NativeReconstructionTasks, WorkerTasks};
     use golem_common::model::durable_stream::StreamRegistrationInvocation;
@@ -2337,7 +2338,8 @@ async fn schema_output_fence_interrupts_a_parked_body_after_mapping_publication(
     let tasks = WorkerTasks::default();
     let mut outputs = NativeReconstructionTasks::new(&tasks).unwrap();
     let mut producers = ProducerOutcomeScope::new(tasks);
-    let producer = producers.register();
+    let mut producers_body = InvocationProducers::default();
+    let producer = producers.register(&mut producers_body);
     let (_consumer, stream) = accounted_output_stream_pair(
         1,
         Arc::new(|| false),

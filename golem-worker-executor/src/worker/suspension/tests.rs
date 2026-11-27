@@ -614,6 +614,15 @@ pub(crate) fn eligible_now(owner: &OwnerSuspension) -> bool {
     owner.prepare(Instant::now(), Duration::ZERO).is_some()
 }
 
+/// When an attempt that suspends now would resume the owner by itself: `None` when nothing is
+/// eligible or only an activation resumes it.
+pub fn resume_deadline_now(owner: &OwnerSuspension) -> Option<Instant> {
+    match owner.prepare(Instant::now(), Duration::ZERO)?.wakeup {
+        Wakeup::At(deadline) => Some(deadline),
+        Wakeup::OnActivation => None,
+    }
+}
+
 pub(crate) fn commit_now(owner: &OwnerSuspension) -> bool {
     owner
         .prepare(Instant::now(), Duration::ZERO)

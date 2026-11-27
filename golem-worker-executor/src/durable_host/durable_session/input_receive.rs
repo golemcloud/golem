@@ -15,13 +15,12 @@
 use super::*;
 
 impl DurableStreamReader {
-    pub(super) fn source_wait_can_suspend(&self) -> bool {
+    pub fn source_wait_wake(&self) -> SourceWaitWake {
         match self {
             Self::Owned {
-                source_wait_can_suspend,
-                ..
-            } => *source_wait_can_suspend,
-            Self::Attached(_) => true,
+                source_wait_wake, ..
+            } => *source_wait_wake,
+            Self::Attached(_) => SourceWaitWake::Recheck,
         }
     }
 
@@ -214,7 +213,11 @@ where
 }
 
 impl DurableReadWait {
-    pub(super) async fn wait<F: Future + Send>(self, future: F) -> Result<F::Output, InterruptKind>
+    pub async fn wait<F: Future + Send>(
+        self,
+        wake: SourceWaitWake,
+        future: F,
+    ) -> Result<F::Output, InterruptKind>
     where
         F::Output: Send,
     {
@@ -226,7 +229,12 @@ impl DurableReadWait {
             // subsequent poll, without restarting the read or its logical grace period.
             if classified.is_none()
                 && let Some(activity) = self.activity.get()
-                && let Some(wait) = self.runtime.rpc_wait(*activity, self.grace, self.recheck)
+                && let Some(wait) = match wake {
+                    SourceWaitWake::OnInput => self.runtime.promise(*activity),
+                    SourceWaitWake::Recheck => {
+                        self.runtime.rpc_wait(*activity, self.grace, self.recheck)
+                    }
+                }
             {
                 let source = source.take().unwrap();
                 classified = Some(Box::pin(
@@ -313,6 +321,7 @@ impl PrepareInputObservation {
             guest_order: self.guest_order,
             runtime: self.runtime,
             activity: self.activity,
+            incomplete_body: self.incomplete_body,
             runtime_teardown: self.runtime_teardown,
             cleanup_sink: self.cleanup_sink,
             trap_context: self.trap_context,
@@ -603,11 +612,11 @@ impl DurableInputEndpoint {
                     }
                     let result = match reader.as_mut() {
                         Some(reader) => {
-                            let can_suspend = reader.source_wait_can_suspend();
+                            let wake = reader.source_wait_wake();
                             let native = reader.next();
                             match suspension {
-                                Some(wait) if can_suspend => wait.wait(native).await?,
-                                _ => await_first_durable_source(native, &mut guard).await?,
+                                Some(wait) => wait.wait(wake, native).await?,
+                                None => await_first_durable_source(native, &mut guard).await?,
                             }
                         }
                         None => Ok(None),

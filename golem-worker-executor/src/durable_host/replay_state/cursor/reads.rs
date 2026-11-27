@@ -1329,11 +1329,11 @@ impl ReplayState {
     }
 
     /// For the replay of the busy period of an agent whose invocations overlap: waits until the
-    /// entry at the head is the next recorded `AgentInvocationStarted`, and gives `false` when
-    /// no replay remains instead. It consumes nothing but the hints that no work owns, so a
-    /// caller may drop it at any await. Every other entry at the head, such as a durable-call
-    /// `Start` or the `AgentInvocationSettled` of an invocation in flight, is left to the work
-    /// of the agent that consumes it; replay waits for cursor progress meanwhile.
+    /// entry at the head is the next recorded `AgentInvocationStarted`, and gives `false` once
+    /// the replay is drained instead (`replay_drained`). It consumes nothing but the hints that
+    /// no work owns, so a caller may drop it at any await. Every other entry at the head, such as
+    /// a durable-call `Start` or the `AgentInvocationSettled` of an invocation in flight, is left
+    /// to the work of the agent that consumes it; replay waits for cursor progress meanwhile.
     pub async fn wait_for_agent_invocation_started_at_head(
         &self,
     ) -> Result<bool, WorkerExecutorError> {
@@ -1341,7 +1341,7 @@ impl ReplayState {
             let progress = self.cursor.progress.notified();
             tokio::pin!(progress);
             progress.as_mut().enable();
-            if !self.has_replay_remaining() {
+            if self.replay_drained().await {
                 return Ok(false);
             }
             let started_at_head = self
@@ -1365,11 +1365,24 @@ impl ReplayState {
             if started_at_head {
                 return Ok(true);
             }
-            if self.at_replay_tail() {
+            if self.replay_drained().await {
                 return Ok(false);
             }
             progress.await;
         }
+    }
+
+    /// Whether the replay of the busy period has nothing left: the cursor read the last entry,
+    /// no entry waits buffered at the head (such as a guest stream observation that its reader
+    /// has not reached), no guest delivery of a consumed entry is in progress (a reader
+    /// consumed its observation, and the guest has not received it yet), and no read of an
+    /// invocation terminal is in progress (the read consumed the terminal, and the invocation
+    /// has not received it yet).
+    async fn replay_drained(&self) -> bool {
+        self.at_replay_tail()
+            && !self.cursor.delivery_in_progress.load(Ordering::Acquire)
+            && self.cursor.terminal_reads.load(Ordering::Acquire) == 0
+            && self.cursor.state.lock().await.replay_buffer.is_empty()
     }
 
     /// Which overlap mode the cursor replays in now: the mode of the revision of the last
@@ -1624,18 +1637,22 @@ impl CursorTx<'_> {
     async fn try_get_open_anchor_terminal(
         &mut self,
         invocation_id: golem_common::model::InvocationId,
+        read: TerminalRead,
     ) -> Result<Option<(OplogIndex, OplogEntry)>, WorkerExecutorError> {
-        let Some((anchor, export_returned)) = self
-            .st
-            .owners
-            .open_invocation(&invocation_id)
-            .and_then(|(anchor, open)| Some((anchor, open.export_returned()?)))
-        else {
+        let Some((anchor, open)) = self.st.owners.open_invocation(&invocation_id) else {
             return Err(WorkerExecutorError::runtime(format!(
                 "the invocation {invocation_id} has no open invocation anchor"
             )));
         };
-        export_returned.mark();
+        if read == TerminalRead::AtReturn {
+            let Some(export_returned) = open.export_returned() else {
+                return Err(WorkerExecutorError::runtime(format!(
+                    "the invocation {invocation_id} does not record its result at the export's \
+                     return"
+                )));
+            };
+            export_returned.mark();
+        }
         // When invocations overlap, another invocation may settle before this one's terminal.
         let other_settles = self.overlapping_invocations();
         let settled_before = |cursor: &ReplayCursor, bound: Option<OplogIndex>| {
@@ -1655,7 +1672,7 @@ impl CursorTx<'_> {
         if let Some(settled) = settled_before(self.cursor, None) {
             return Err(settled_first(settled));
         }
-        let read = self
+        let terminal = self
             .try_get_oplog_entry_inner(
                 None,
                 None,
@@ -1664,25 +1681,41 @@ impl CursorTx<'_> {
                 |entry| is_invocation_terminal_of(entry, &invocation_id),
             )
             .await?;
-        if let Some(settled) = settled_before(self.cursor, read.as_ref().map(|(index, _)| *index)) {
+        if let Some(settled) =
+            settled_before(self.cursor, terminal.as_ref().map(|(index, _)| *index))
+        {
             return Err(settled_first(settled));
         }
-        if read.is_some() {
-            return Ok(read);
+        if let Some((index, entry)) = &terminal {
+            if read == TerminalRead::AfterOwnWork {
+                let mut abandoned = AbandonedStarts::default();
+                self.close_at_invocation_terminal(&mut abandoned, *index, entry)?;
+                abandoned.finish(&self.cursor.owned_agent_id)?;
+            }
+            return Ok(terminal);
         }
         if self.head_waits_for_another_invocation(Some(anchor)) {
             return Ok(None);
         }
-        if !self.blocked_on_completion_delivery
-            && let Some((index, head)) = self.st.replay_buffer.front()
-            && (matches!(head, OplogEntry::AgentInvocationStarted { .. })
-                || primary_invocation_terminal_id(head).is_some())
-        {
-            // No background work consumes an invocation boundary, so waiting would hang.
-            return Err(boundary_divergence(
-                *index,
-                format!("{head:?} at {index}, before the terminal of invocation {invocation_id}"),
-            ));
+        if let Some((index, head)) = self.st.replay_buffer.front() {
+            let boundary = matches!(head, OplogEntry::AgentInvocationStarted { .. })
+                || primary_invocation_terminal_id(head).is_some();
+            let diverges = match read {
+                // No background work consumes an invocation boundary, so waiting would hang.
+                TerminalRead::AtReturn => !self.blocked_on_completion_delivery && boundary,
+                // The invocation's own work ended, and no other invocation consumes this head.
+                TerminalRead::AfterOwnWork => {
+                    boundary || self.head_invocation(*index, head) == Some(anchor)
+                }
+            };
+            if diverges {
+                return Err(boundary_divergence(
+                    *index,
+                    format!(
+                        "{head:?} at {index}, before the terminal of invocation {invocation_id}"
+                    ),
+                ));
+            }
         }
         self.check_parked_positional_read(PositionalReader::Ordinary)
             .await?;
@@ -1913,30 +1946,37 @@ impl ReplayState {
     }
 
     /// The index and entry of the `AgentInvocationFinished` or `AgentInvocationFailed` of the
-    /// open-anchor invocation `invocation_id`, or `None` at the replay tail.
+    /// open-anchor invocation `invocation_id`, read where `read` says it lies, or `None` at the
+    /// replay tail.
     ///
-    /// The background work of the invocation replays concurrently and may consume entries
-    /// recorded before the terminal. An unclaimed `Start` is retained for it, and every other
-    /// entry its owner can still consume (a reserved delivery marker, an agent entry, an entity
-    /// body entry) is left at the head while the reader waits for cursor progress. Another
-    /// invocation's terminal, an `AgentInvocationStarted` or an `AgentInvocationSettled` before
-    /// the terminal is a divergence. Consuming the terminal keeps the retained `Start`s and the
-    /// wallet replay of the invocation open for its background work.
+    /// Work that is not the reader's replays concurrently and may consume entries recorded before
+    /// the terminal. An unclaimed `Start` is retained for it, and every other entry its owner can
+    /// still consume (a reserved delivery marker, an agent entry, an entity body entry, an entry
+    /// of another open invocation) is left at the head while the reader waits for cursor
+    /// progress. Another invocation's terminal, an `AgentInvocationStarted` or an
+    /// `AgentInvocationSettled` of the invocation before the terminal is a divergence.
     ///
-    /// The driver calls this only after the export returned, and the first call marks the
-    /// anchor's [`ExportReturned`] if the driver did not mark it already: from then on the other
-    /// readers leave the terminal at the head, and a claim that finds no `Start` before it waits
-    /// for this read instead of reporting a divergence.
+    /// At [`TerminalRead::AtReturn`] the background work of the invocation is part of that
+    /// concurrent work. Consuming the terminal keeps the retained `Start`s and the wallet replay
+    /// of the invocation open for its background work. The driver calls this only after the
+    /// export returned, and the first call marks the anchor's [`ExportReturned`] if the driver did
+    /// not mark it already: from then on the other readers leave the terminal at the head, and a
+    /// claim that finds no `Start` before it waits for this read instead of reporting a
+    /// divergence. Like the ordinary reader, it waits on an agent-attributed or unattributed head
+    /// that a background task may still consume. Once every guest task exited, the driver's
+    /// deadlock detection turns a wait on a head nobody consumes into an error.
     ///
-    /// Like the ordinary reader, it waits on an agent-attributed or unattributed head that a
-    /// background task may still consume. Once every guest task exited, the driver's deadlock
-    /// detection turns a wait on a head nobody consumes into an error.
+    /// At [`TerminalRead::AfterOwnWork`] the invocation's own work ended, and the anchor closes at
+    /// the terminal: the invocation's own retained `Start`s are live-only abandoned progress,
+    /// which the close validates and drops, and an entry of the invocation's own that is left at
+    /// the head before the terminal is a divergence.
     ///
     /// The reader holds the value `park` returns while it waits for cursor progress, and only
     /// then.
-    pub(crate) async fn get_oplog_entry_agent_invocation_terminal_in_open_anchor<P>(
+    pub async fn get_oplog_entry_agent_invocation_terminal_in_open_anchor<P>(
         &self,
         invocation_id: &golem_common::model::InvocationId,
+        read: TerminalRead,
         park: impl Fn() -> P,
     ) -> Result<Option<(OplogIndex, OplogEntry)>, WorkerExecutorError> {
         let invocation_id = *invocation_id;
@@ -1947,7 +1987,9 @@ impl ReplayState {
             let read = self
                 .run_owned_cursor_op(move |state| async move {
                     state
-                        .with_tx(async |tx| tx.try_get_open_anchor_terminal(invocation_id).await)
+                        .with_tx(async |tx| {
+                            tx.try_get_open_anchor_terminal(invocation_id, read).await
+                        })
                         .await
                 })
                 .await?;

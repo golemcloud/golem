@@ -18,7 +18,7 @@ use crate::durable_host::durability::{
     ClassifiedHostError, DurabilityHost, DurableCallTrapContextMarker, DurableRecoveryFailure,
     DurableRecoveryFailureKind, SemanticTrapRetryOverrideMarker,
 };
-use crate::durable_host::replay_state::InvocationOverlap;
+use crate::durable_host::replay_state::{InvocationOverlap, TerminalRead};
 use crate::durable_host::schema_value_stream::StoreValueResolver;
 use crate::durable_host::tail_work::TailWorkCounts;
 use crate::durable_host::tool::operation::OwnerFailureWinner;
@@ -345,16 +345,16 @@ pub enum OverlappingStart {
     Declined,
     /// The export of the invocation runs as a task of the Store, in the busy period of the agent.
     InFlight(InFlightInvocation),
-    /// The invocation ended before its export started, or does not record its result at the
-    /// export's return and ran to its end alone.
+    /// The invocation ended before its export started, or is neither the constructor nor an
+    /// agent method and ran to its end alone.
     Ended(Result<InvokeResult, WorkerExecutorError>),
 }
 
 /// Admits a pending invocation of an agent that is not serial, and starts it in the busy period
-/// of the agent: an invocation that records its result at the export's return leaves its export
-/// running as a task of the Store, and the invocation loop drives it to its end with the other
-/// invocations of the busy period ([`run_busy_period`]). Any other invocation runs to its end
-/// alone; the loop starts it only when no other invocation is in flight.
+/// of the agent: the constructor and an agent method, with or without streams, leave their
+/// export running as a task of the Store, and the invocation loop drives them to their end with
+/// the other invocations of the busy period ([`run_busy_period`]). Any other invocation runs to
+/// its end alone; the loop starts it only when no other invocation is in flight.
 pub async fn start_overlapping_invocation<Ctx: WorkerCtx>(
     lowered: LoweredInvocation,
     store: &mut impl AsContextMut<Data = Ctx>,
@@ -367,7 +367,7 @@ pub async fn start_overlapping_invocation<Ctx: WorkerCtx>(
     let Some(lowered) = start_live_invocation(lowered, &mut store, invocation).await? else {
         return Ok(OverlappingStart::Declined);
     };
-    if !lowered.records_result_at_return() {
+    if !lowered.runs_in_busy_period(stream_session) {
         return Ok(OverlappingStart::Ended(
             invoke_observed_and_traced(
                 lowered,
@@ -385,6 +385,7 @@ pub async fn start_overlapping_invocation<Ctx: WorkerCtx>(
             &mut store,
             instance,
             InvocationOverlap::Overlapping,
+            stream_session.is_some(),
         )
         .await
         {
@@ -533,6 +534,7 @@ async fn invoke_observed<Ctx: WorkerCtx>(
             &mut store,
             instance,
             InvocationOverlap::Serial,
+            false,
         )
         .await
         {
@@ -571,7 +573,9 @@ async fn invoke_observed<Ctx: WorkerCtx>(
     let call_outcome = std::panic::AssertUnwindSafe(call_future)
         .catch_unwind()
         .await;
-    invocation_call.end(&mut store, call_outcome).await
+    invocation_call
+        .end(&mut store, InvocationOverlap::Serial, call_outcome)
+        .await
 }
 
 /// What an invocation call installs in the Store before its export runs, and removes when the
@@ -687,10 +691,13 @@ impl InvocationCall {
 
     /// Ends the call with `call_outcome`, the outcome of its export call: removes what
     /// [`Self::begin`] installed, settles the schema producers and tool children of the call,
-    /// and turns a fired deadline into the timeout failure.
+    /// and turns a fired deadline into the timeout failure. A call that overlaps other
+    /// invocations of the agent (`overlap`) waits only for its own work, never for every guest
+    /// task of the Store.
     async fn end<Ctx: WorkerCtx>(
         mut self,
         store: &mut StoreContextMut<'_, Ctx>,
+        overlap: InvocationOverlap,
         call_outcome: std::thread::Result<Result<InvokeResult, WorkerExecutorError>>,
     ) -> Result<InvokeResult, WorkerExecutorError> {
         let durable_ctx = store.data_mut().durable_ctx_mut();
@@ -772,7 +779,10 @@ impl InvocationCall {
                 })
             );
         if watch_schema_outputs {
-            let outputs = store.data().durable_ctx().schema_output_drain_monitor()?;
+            let outputs = store
+                .data_mut()
+                .durable_ctx_mut()
+                .schema_output_drain_monitor()?;
             let runtime = store.data().durable_ctx().runtime_suspension.clone();
             crate::durable_host::stream_outcome::supervise_schema_outputs(
                 store,
@@ -792,12 +802,7 @@ impl InvocationCall {
 
         drop(output_watch_guard);
         if watch_schema_outputs
-            && let Some(error) = store
-                .data()
-                .durable_ctx()
-                .schema_output_drain_monitor()?
-                .wait_for_failure()
-                .now_or_never()
+            && let Some(error) = store.data().durable_ctx().schema_output_failure()?
         {
             apply_selected_owner_failure(
                 &mut call_result,
@@ -809,11 +814,14 @@ impl InvocationCall {
             && let Ok(InvokeResult::Succeeded { consumed_fuel, .. }) = &call_result
         {
             let consumed_fuel = *consumed_fuel;
-            match run_guest_call_settled(store, async |accessor| {
+            let drain = async |accessor: &Accessor<Ctx>| {
                 crate::durable_host::stream_outcome::drain_schema_outputs(accessor).await
-            })
-            .await
-            {
+            };
+            let drained = match overlap {
+                InvocationOverlap::Overlapping => run_event_loop_until(store, drain, false).await,
+                InvocationOverlap::Serial => run_guest_call_settled(store, drain).await,
+            };
+            match drained {
                 Ok(Ok(())) => {}
                 Ok(Err(error @ WorkerExecutorError::Interrupted { .. })) => {
                     call_result =
@@ -851,7 +859,10 @@ impl InvocationCall {
         {
             // Settled schema lanes and trapped projections no longer require Store progress.
             // Join before replay failure bookkeeping can finish their durable session.
-            let outputs = store.data().durable_ctx().schema_output_drain_monitor()?;
+            let outputs = store
+                .data_mut()
+                .durable_ctx_mut()
+                .schema_output_drain_monitor()?;
             let interrupt = store.data().durable_ctx().create_interrupt_signal();
             if let Err(error) = outputs.drain_interruptibly(interrupt).await {
                 call_result = Err(error);
@@ -872,21 +883,24 @@ enum Started {
     Ended(Result<InvokeResult, WorkerExecutorError>),
 }
 
-/// An invocation that records its result at the export's return (the constructor, or an agent
-/// method that uses no streams), from the start of its export until the end of its call.
+/// An invocation whose export runs as a task of the Store, from the start of its export until
+/// the end of its call: an invocation that records its result at the export's return (the
+/// constructor, or an agent method that uses no streams), or, in the busy period of an agent that
+/// is not serial, an agent method whose declared result holds a stream, which records its result after its own work
+/// ended.
 ///
-/// The export runs as a task of the Store, so it progresses whenever the Store's event loop runs,
-/// also while the loop waits for another invocation. The entry of the invocation stays open while
-/// it is in flight ([`crate::durable_host::execution_state::Invocations`]).
+/// The export progresses whenever the Store's event loop runs, also while the loop waits for
+/// another invocation. The entry of the invocation stays open while it is in flight
+/// ([`crate::durable_host::execution_state::Invocations`]).
 ///
 /// The invocation is a state machine. In each phase it waits for one thing ([`Waited`]): the
-/// return of its export, in replay its recorded terminal, the end of its own background work,
-/// and in replay its recorded `AgentInvocationSettled`. Each of these waits needs the event loop
-/// to run, and [`Self::step`] takes the invocation to its next phase when the wait completed. An
-/// invocation of a serial agent waits alone, phase after phase ([`Self::continue_at_return`]).
-/// The invocations of the busy period of an agent that is not serial wait together in one run
-/// of the event loop, which stops at the first wait that completes ([`run_busy_period`]), so no
-/// invocation's wait holds back another's.
+/// return of its export, in replay its recorded terminal, the end of its own work, in replay its
+/// recorded `AgentInvocationSettled`, and for a method whose declared result holds a stream the materialization of
+/// its result. Each of these waits needs the event loop to run, and [`Self::step`] takes the
+/// invocation to its next phase when the wait completed. An invocation of a serial agent waits
+/// alone, phase after phase ([`Self::continue_at_return`]). The invocations of the busy period of
+/// an agent that is not serial wait together in one run of the event loop, which stops at the
+/// first wait that completes ([`run_busy_period`]), so no invocation's wait holds back another's.
 ///
 /// Its state lives on the heap, so the invocation moves cheaply between the busy period and
 /// its steps.
@@ -899,6 +913,10 @@ struct InFlightState {
     /// Whether the agent's invocations may overlap. The settlement of an invocation of a serial
     /// agent waits until the agent is idle before its call ends: the serial gate.
     overlap: InvocationOverlap,
+    /// Whether the invocation is a method whose declared result holds a stream, in the durable
+    /// streaming session of its own invocation. Such a method records its result after its own
+    /// work ended, not at the export's return, and writes no `AgentInvocationSettled`.
+    uses_streams: bool,
     phase: InFlightPhase,
 }
 
@@ -906,21 +924,20 @@ struct InFlightState {
 enum InFlightPhase {
     /// The return of its export.
     Running(InFlightExport),
-    /// In replay, after its export returned with `result`: its recorded terminal. The background
-    /// work and the tool children of the invocation keep replaying meanwhile and consume the
-    /// entries recorded before the terminal.
+    /// In replay, after its export returned with `result`, or after the own work of a method
+    /// that uses streams ended with `result`: its recorded terminal. The other work of the
+    /// agent (the background work and the tool children of the invocation, and the other
+    /// invocations in flight) keeps replaying meanwhile and consumes the entries recorded before
+    /// the terminal.
     ReadingTerminal {
         result: Result<InvokeResult, WorkerExecutorError>,
         read: WaitFor<Result<Option<(OplogIndex, OplogEntry)>, WorkerExecutorError>>,
     },
-    /// After its result was recorded: the end of its own work, or the agent's idle. `own`
+    /// The end of its own work, or the agent's idle; then it continues with `then`. `own`
     /// counts the tail work of the invocation.
     Draining {
-        result: InvokeResult,
         own: crate::durable_host::tail_work::TailWorkTracker,
-        /// Whether the invocation has a durable streaming session, which the end of the drain
-        /// completes or fails with the recorded result.
-        uses_streams: bool,
+        then: AfterOwnWork,
     },
     /// In replay, after its background work drained: its recorded `AgentInvocationSettled`. The
     /// walk to it runs in the event loop: the entries before it may belong to other work of the
@@ -930,7 +947,42 @@ enum InFlightPhase {
         settled_fuel: u64,
         walk: WaitFor<Result<crate::durable_host::replay_state::SettledAt, WorkerExecutorError>>,
     },
+    /// A method whose declared result holds a stream, in the busy period of an agent that is not serial, after its
+    /// export returned with `consumed_fuel`: the materialization of its result in its durable
+    /// streaming session, by a task of the Store. `watch` stops the supervisor of the
+    /// invocation's schema outputs when it is dropped.
+    Materializing {
+        consumed_fuel: u64,
+        output_has_streams: bool,
+        materialized: MaterializedReceiver,
+        watch: tokio_util::sync::DropGuard,
+    },
 }
+
+/// What an invocation does when its own work ended.
+enum AfterOwnWork {
+    /// Its result was recorded at the export's return: it settles, and records its
+    /// `AgentInvocationSettled`. With `uses_streams`, the end of the drain completes or fails the
+    /// invocation's durable streaming session with the recorded result.
+    Settle {
+        result: InvokeResult,
+        uses_streams: bool,
+    },
+    /// A method whose declared result holds a stream maps the agent error its export returned with: the producers
+    /// of the streams in the error ran first.
+    MapError {
+        export: InFlightExport,
+        returned: ReturnedExport,
+    },
+    /// A method whose declared result holds a stream settles its schema producers and ends with the result.
+    SettleProducers(InvokeResult),
+}
+
+/// The result of materializing the result of a method whose declared result holds a stream, or the interrupt that
+/// stopped it.
+type Materialized = Result<Result<SchemaValue, WorkerExecutorError>, InterruptKind>;
+
+type MaterializedReceiver = futures::channel::oneshot::Receiver<Materialized>;
 
 /// A wait of an invocation in flight that needs no Store.
 type WaitFor<T> = Pin<Box<dyn Future<Output = T> + Send + Sync>>;
@@ -945,6 +997,8 @@ pub enum Waited {
     Drained,
     /// It reached its recorded `AgentInvocationSettled`, or the replay tail.
     Walked(Result<crate::durable_host::replay_state::SettledAt, WorkerExecutorError>),
+    /// The result of a method whose declared result holds a stream was materialized.
+    Materialized(Materialized),
 }
 
 /// How an invocation in flight continued after a step ([`InFlightInvocation::step`]).
@@ -969,7 +1023,11 @@ impl InFlightInvocation {
         store: &mut StoreContextMut<'_, Ctx>,
         instance: &wasmtime::component::Instance,
         overlap: InvocationOverlap,
+        uses_streams: bool,
     ) -> Started {
+        // A method whose declared result holds no stream records its result at the return like
+        // any other; its streaming session only completes at the end of its drain.
+        let uses_streams = uses_streams && !lowered.records_result_at_return();
         let LoweredInvocation {
             display_name,
             read_only_method,
@@ -985,7 +1043,7 @@ impl InFlightInvocation {
                 Err(error) => return Started::Ended(Err(error)),
             };
         if let Err(error) = invocation_identity {
-            return Started::Ended(call.end(store, Ok(Err(error))).await);
+            return Started::Ended(call.end(store, overlap, Ok(Err(error))).await);
         }
         store
             .data_mut()
@@ -996,22 +1054,32 @@ impl InFlightInvocation {
                 call,
                 usage,
                 overlap,
+                uses_streams,
                 phase: InFlightPhase::Running(export),
             }))),
-            Err(error) => Started::Ended(call.end(store, Ok(Err(error))).await),
+            Err(error) => Started::Ended(call.end(store, overlap, Ok(Err(error))).await),
         }
     }
 
-    /// Starts a replayed invocation of an agent that is not serial, which records its result at
-    /// the export's return, in the busy period of the agent: its export runs as a task of the
-    /// Store, and replay drives it to its end with the other invocations of the busy period
-    /// ([`run_busy_period`]).
+    /// Starts a replayed invocation of an agent that is not serial in the busy period of the
+    /// agent: an invocation that records its result at the export's return, or a method that
+    /// uses streams (`uses_streams`). Its export runs as a task of the Store, and replay drives
+    /// it to its end with the other invocations of the busy period ([`run_busy_period`]).
     pub async fn start_replayed<Ctx: WorkerCtx>(
         lowered: LoweredInvocation,
         store: &mut StoreContextMut<'_, Ctx>,
         instance: &wasmtime::component::Instance,
+        uses_streams: bool,
     ) -> Stepped {
-        match Self::start(lowered, store, instance, InvocationOverlap::Overlapping).await {
+        match Self::start(
+            lowered,
+            store,
+            instance,
+            InvocationOverlap::Overlapping,
+            uses_streams,
+        )
+        .await
+        {
             Started::InFlight(in_flight) => Stepped::Waiting(in_flight),
             Started::Ended(result) => Stepped::Ended(result),
         }
@@ -1063,6 +1131,11 @@ impl InFlightInvocation {
                     .await
                     .map(Waited::Walked)
             }
+            InFlightPhase::Materializing { .. } => {
+                unreachable!(
+                    "only a method whose declared result holds a stream materializes, in a busy period"
+                )
+            }
         }
     }
 
@@ -1088,6 +1161,7 @@ impl InFlightInvocation {
             mut call,
             usage,
             overlap,
+            uses_streams,
             phase,
         } = *self.0;
         store
@@ -1100,6 +1174,29 @@ impl InFlightInvocation {
         let primary_body = &mut call.primary_body;
         let next = std::panic::AssertUnwindSafe(async {
             match phase {
+                InFlightPhase::Running(export) if uses_streams => {
+                    let returned = waited.map(|waited| match waited {
+                        Waited::Returned(returned) => returned,
+                        _ => unreachable!("a running export waits for its return"),
+                    });
+                    match returned {
+                        // The producers of the streams in the error run before it is mapped.
+                        Ok(returned) if returned.is_agent_error() => {
+                            Next::Phase(InFlightPhase::Draining {
+                                own: store.data().durable_ctx().tail_work_tracker(),
+                                then: AfterOwnWork::MapError { export, returned },
+                            })
+                        }
+                        returned => {
+                            match export.finish(store, key, &display_name, returned).await {
+                                Ok(result @ InvokeResult::Succeeded { .. }) => {
+                                    start_materializing(store, key, &display_name, result)
+                                }
+                                other => Next::End(other),
+                            }
+                        }
+                    }
+                }
                 InFlightPhase::Running(export) => {
                     let initializes = matches!(export.kind, ExportKind::Initialize);
                     let returned = waited.map(|waited| match waited {
@@ -1115,7 +1212,7 @@ impl InFlightInvocation {
                     match store
                         .data()
                         .durable_ctx()
-                        .invocation_terminal_reader()
+                        .invocation_terminal_reader(TerminalRead::AtReturn)
                         .filter(|_| returned)
                     {
                         Some(reader) => Next::Phase(InFlightPhase::ReadingTerminal {
@@ -1161,56 +1258,88 @@ impl InFlightInvocation {
                             result = invoke_result_from_trap(store, consumed_fuel, error).await;
                         }
                     }
-                    record_after_terminal(
-                        store,
-                        &display_name,
-                        result,
-                        true,
-                        primary_body,
-                        deadline,
-                        recorder,
-                    )
-                    .await
+                    if uses_streams {
+                        Next::End(result)
+                    } else {
+                        record_after_terminal(
+                            store,
+                            &display_name,
+                            result,
+                            true,
+                            primary_body,
+                            deadline,
+                            recorder,
+                        )
+                        .await
+                    }
                 }
-                InFlightPhase::Draining {
-                    result,
-                    uses_streams,
-                    ..
-                } => {
+                InFlightPhase::Draining { then, .. } => {
                     let drained = waited.map(|waited| match waited {
                         Waited::Drained => (),
                         _ => unreachable!("a draining invocation waits for its own end"),
                     });
-                    match settle_drained(
-                        store,
-                        &display_name,
-                        result,
-                        drained,
-                        primary_body,
-                        uses_streams,
-                    )
-                    .await
-                    {
-                        Err(failure) => Next::End(failure),
-                        Ok((result, settled_fuel)) => {
-                            match store.data_mut().durable_ctx_mut().take_settlement_walk() {
-                                Some(walk) => Next::Phase(InFlightPhase::Walking {
-                                    result,
-                                    settled_fuel,
-                                    walk: Box::pin(walk.run()),
-                                }),
-                                None => Next::End(
-                                    record_settlement(
-                                        store,
-                                        &display_name,
-                                        result,
-                                        settled_fuel,
-                                        None,
-                                        overlap,
-                                    )
-                                    .await,
-                                ),
+                    match (then, drained) {
+                        (
+                            AfterOwnWork::Settle {
+                                result,
+                                uses_streams,
+                            },
+                            drained,
+                        ) => {
+                            match settle_drained(
+                                store,
+                                &display_name,
+                                result,
+                                drained,
+                                primary_body,
+                                uses_streams,
+                            )
+                            .await
+                            {
+                                Err(failure) => Next::End(failure),
+                                Ok((result, settled_fuel)) => {
+                                    match store.data_mut().durable_ctx_mut().take_settlement_walk()
+                                    {
+                                        Some(walk) => Next::Phase(InFlightPhase::Walking {
+                                            result,
+                                            settled_fuel,
+                                            walk: Box::pin(walk.run()),
+                                        }),
+                                        None => Next::End(
+                                            record_settlement(
+                                                store,
+                                                &display_name,
+                                                result,
+                                                settled_fuel,
+                                                None,
+                                                overlap,
+                                            )
+                                            .await,
+                                        ),
+                                    }
+                                }
                             }
+                        }
+                        (AfterOwnWork::MapError { export, returned }, Ok(())) => {
+                            let result =
+                                export.finish(store, key, &display_name, Ok(returned)).await;
+                            terminal_after_own_work(store, result)
+                        }
+                        (AfterOwnWork::MapError { export, .. }, Err(failure)) => {
+                            Next::End(export.finish(store, key, &display_name, Err(failure)).await)
+                        }
+                        (AfterOwnWork::SettleProducers(result), Ok(())) => {
+                            settle_after_own_work(store, result)
+                        }
+                        (AfterOwnWork::SettleProducers(result), Err(failure)) => {
+                            Next::End(match failure {
+                                GuestCallSettlementError::Infrastructure(error) => Err(error),
+                                GuestCallSettlementError::Trap(error)
+                                | GuestCallSettlementError::Interrupted(error) => {
+                                    invoke_result_from_trap(store, result.consumed_fuel(), error)
+                                        .await
+                                }
+                            })
                         }
                     }
                 }
@@ -1238,6 +1367,22 @@ impl InFlightInvocation {
                         | GuestCallSettlementError::Interrupted(error),
                     ) => invoke_result_from_trap(store, settled_fuel, error).await,
                 }),
+                InFlightPhase::Materializing {
+                    consumed_fuel,
+                    output_has_streams,
+                    watch,
+                    ..
+                } => {
+                    drop(watch);
+                    match materialized_result(store, consumed_fuel, waited).await {
+                        Ok(result) if output_has_streams => Next::Phase(InFlightPhase::Draining {
+                            own: store.data().durable_ctx().tail_work_tracker(),
+                            then: AfterOwnWork::SettleProducers(result),
+                        }),
+                        Ok(result) => settle_after_own_work(store, result),
+                        Err(ended) => Next::End(ended),
+                    }
+                }
             }
         })
         .catch_unwind()
@@ -1247,24 +1392,30 @@ impl InFlightInvocation {
                 call,
                 usage,
                 overlap,
+                uses_streams,
                 phase,
             }))),
             Ok(Next::End(result)) => {
                 drop(usage);
-                Stepped::Ended(call.end(store, Ok(result)).await)
+                Stepped::Ended(call.end(store, overlap, Ok(result)).await)
             }
-            Err(panic) => Stepped::Ended(call.end(store, Err(panic)).await),
+            Err(panic) => Stepped::Ended(call.end(store, overlap, Err(panic)).await),
         }
     }
 
     /// Whether the draining invocation ended its own work: no export task of the invocation, or
     /// subtask of one, is left, and none of its tail work is active.
     fn own_work_ended(&self, attribution: &crate::durable_host::InvocationAttribution) -> bool {
+        self.own_work().is_some_and(|own| {
+            !attribution.has_task_group(self.0.call.key) && own.counts().invocation() == 0
+        })
+    }
+
+    /// The tail work of the invocation, while it waits for the end of its own work.
+    fn own_work(&self) -> Option<&crate::durable_host::tail_work::TailWorkTracker> {
         match &self.0.phase {
-            InFlightPhase::Draining { own, .. } => {
-                !attribution.has_task_group(self.0.call.key) && own.counts().invocation() == 0
-            }
-            _ => false,
+            InFlightPhase::Draining { own, .. } => Some(own),
+            _ => None,
         }
     }
 }
@@ -1297,11 +1448,213 @@ async fn record_after_terminal<Ctx: WorkerCtx>(
     let uses_streams = recorder.uses_streams();
     match record_at_return(store, display_name, result, recorder, deadline).await {
         Ok((result, own)) => Next::Phase(InFlightPhase::Draining {
-            result,
             own,
-            uses_streams,
+            then: AfterOwnWork::Settle {
+                result,
+                uses_streams,
+            },
         }),
         Err(result) => Next::End(result),
+    }
+}
+
+/// Starts the materialization of `result`, the successful result of the method that uses
+/// streams `key`, in the durable streaming session of its invocation: a task of the Store
+/// materializes it while the Store's event loop runs, and a supervisor task watches the
+/// invocation's schema outputs until the materialization ended.
+fn start_materializing<Ctx: WorkerCtx>(
+    store: &mut StoreContextMut<'_, Ctx>,
+    key: crate::durable_host::InvocationKey,
+    display_name: &str,
+    result: InvokeResult,
+) -> Next {
+    let InvokeResult::Succeeded {
+        result: invocation_result,
+        consumed_fuel,
+    } = result
+    else {
+        unreachable!("only a successful result materializes");
+    };
+    let AgentInvocationResult::AgentMethod { output } = *invocation_result else {
+        unreachable!("only an agent method has a streaming session");
+    };
+    let Some(session) = key.invocation_id() else {
+        unreachable!("an agent method runs as an invocation of its own");
+    };
+    if let Some(interrupt_kind) = store.data().check_interrupt() {
+        return Next::End(Ok(InvokeResult::Interrupted {
+            consumed_fuel,
+            interrupt_kind,
+        }));
+    }
+    store.data().durable_ctx().activate_live_resource_usage();
+    let output_has_streams = crate::durable_host::schema_value_stream::contains_stream(&output);
+    let (materialize, watch) =
+        match prepare_materialization(store, key, display_name, session, output) {
+            Ok(prepared) => prepared,
+            Err(error) => return Next::End(Err(error)),
+        };
+    let runtime = store.data().durable_ctx().runtime_suspension.clone();
+    let (sender, materialized) = futures::channel::oneshot::channel();
+    match store
+        .as_context_mut()
+        .spawn(async move |accessor: &Accessor<Ctx>| {
+            if let (Some(runtime), Some(activity)) = (&runtime, accessor.runtime_activity()) {
+                runtime.certify_root(activity);
+            }
+            let _ = sender.send(materialize.await);
+            Ok(())
+        }) {
+        Ok(_) => Next::Phase(InFlightPhase::Materializing {
+            consumed_fuel,
+            output_has_streams,
+            materialized,
+            watch,
+        }),
+        Err(error) => Next::End(Err(WorkerExecutorError::runtime(format!("{error:#}")))),
+    }
+}
+
+/// Prepares the materialization of `output`, the result of the agent method `display_name`, in
+/// the durable streaming session `session`: starts a supervisor task that watches the schema
+/// outputs of the invocation until the returned guard is dropped, and gives back the
+/// materialization, which runs under the attribution of the invocation `key` until the Store is
+/// interrupted.
+fn prepare_materialization<Ctx: WorkerCtx>(
+    store: &mut StoreContextMut<'_, Ctx>,
+    key: crate::durable_host::InvocationKey,
+    display_name: &str,
+    session: InvocationId,
+    output: SchemaValue,
+) -> Result<
+    (
+        impl Future<Output = Materialized> + Send + 'static,
+        tokio_util::sync::DropGuard,
+    ),
+    WorkerExecutorError,
+> {
+    let (graph, root, component_revision) = streaming_result_schema(store, display_name)?;
+    let worker = store.data().get_public_state().worker();
+    let interrupt = store.data().durable_ctx().create_interrupt_signal();
+    let runtime = store.data().durable_ctx().runtime_suspension.clone();
+    let preparation = runtime.as_ref().map(|runtime| runtime.external_activity());
+    let output_tasks = store.data_mut().durable_ctx_mut().schema_output_spawner()?;
+    let output_monitor = store
+        .data_mut()
+        .durable_ctx_mut()
+        .schema_output_drain_monitor()?;
+    let watch = tokio_util::sync::CancellationToken::new();
+    crate::durable_host::stream_outcome::supervise_schema_outputs(
+        store,
+        output_monitor,
+        runtime.clone(),
+        watch.clone(),
+    )
+    .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+    let attribution = store.data().durable_ctx().attribution.clone();
+    let materialize = async move {
+        tokio::select! {
+            biased;
+            result = worker.materialize_durable_streaming_result(
+                &session,
+                output,
+                &graph,
+                &root,
+                component_revision,
+                runtime.as_ref().map(|runtime| runtime.source()),
+                preparation,
+                &output_tasks,
+            ) => Ok(result),
+            interrupt_kind = interrupt => Err(interrupt_kind),
+        }
+    };
+    Ok((
+        async move { attribution.scoped(Some(key), materialize).await },
+        watch.drop_guard(),
+    ))
+}
+
+/// The result of the materialization of a method's result that `waited` completed, or the result
+/// the invocation ends with: a failure of the materialization, of a schema output task, or of
+/// the run of the event loop that waited for it.
+async fn materialized_result<Ctx: WorkerCtx>(
+    store: &mut StoreContextMut<'_, Ctx>,
+    consumed_fuel: u64,
+    waited: Result<Waited, GuestCallSettlementError>,
+) -> Result<InvokeResult, Result<InvokeResult, WorkerExecutorError>> {
+    match store.data().durable_ctx().schema_output_failure() {
+        Ok(None) => {}
+        Ok(Some(error)) | Err(error) => return Err(Err(error)),
+    }
+    match waited {
+        Ok(Waited::Materialized(Ok(Ok(output)))) => Ok(InvokeResult::Succeeded {
+            result: Box::new(AgentInvocationResult::AgentMethod { output }),
+            consumed_fuel,
+        }),
+        Ok(Waited::Materialized(Ok(Err(error)))) => Err(Err(error)),
+        Ok(Waited::Materialized(Err(interrupt_kind))) => Err(Ok(InvokeResult::Interrupted {
+            consumed_fuel,
+            interrupt_kind,
+        })),
+        Ok(_) => unreachable!("a materializing invocation waits for its materialization"),
+        Err(GuestCallSettlementError::Infrastructure(error)) => Err(Err(error)),
+        Err(
+            GuestCallSettlementError::Trap(error) | GuestCallSettlementError::Interrupted(error),
+        ) => Err(invoke_result_from_trap(store, consumed_fuel, error).await),
+    }
+}
+
+/// What the materialization task sent, or its loss.
+fn materialized_or_lost(
+    received: Result<Materialized, futures::channel::oneshot::Canceled>,
+) -> Materialized {
+    received.unwrap_or_else(|_| {
+        Ok(Err(WorkerExecutorError::runtime(
+            "the materialization task ended without a result",
+        )))
+    })
+}
+
+/// Settles the schema producers of a method whose declared result holds a stream whose own work ended with
+/// `result`, and continues to its terminal.
+fn settle_after_own_work<Ctx: WorkerCtx>(
+    store: &mut StoreContextMut<'_, Ctx>,
+    result: InvokeResult,
+) -> Next {
+    if matches!(result, InvokeResult::Succeeded { .. }) && store.data().check_interrupt().is_none()
+    {
+        store
+            .data_mut()
+            .durable_ctx_mut()
+            .settle_schema_producers(Ok(()));
+    }
+    match store.data().durable_ctx().schema_output_failure() {
+        Ok(None) => terminal_after_own_work(store, Ok(result)),
+        Ok(Some(error)) | Err(error) => Next::End(Err(error)),
+    }
+}
+
+/// Ends a method whose declared result holds a stream with `result` after its own work ended; in replay, a result
+/// to record waits for its recorded terminal first.
+fn terminal_after_own_work<Ctx: WorkerCtx>(
+    store: &mut StoreContextMut<'_, Ctx>,
+    result: Result<InvokeResult, WorkerExecutorError>,
+) -> Next {
+    let records = matches!(
+        &result,
+        Ok(InvokeResult::Succeeded { .. } | InvokeResult::MethodFailed { .. })
+    );
+    match store
+        .data()
+        .durable_ctx()
+        .invocation_terminal_reader(TerminalRead::AfterOwnWork)
+        .filter(|_| records)
+    {
+        Some(reader) => Next::Phase(InFlightPhase::ReadingTerminal {
+            result,
+            read: Box::pin(async move { reader.read().await }),
+        }),
+        None => Next::End(result),
     }
 }
 
@@ -1309,8 +1662,10 @@ async fn record_after_terminal<Ctx: WorkerCtx>(
 pub enum BusyStop<W> {
     /// What the invocation at this index waited for completed.
     Waited(usize, Waited),
-    /// The draining invocation at this index ended its own work, and no older one did; or the
-    /// agent is idle, and it is the oldest draining invocation.
+    /// The invocation at this index, which waits for the end of its own work (it drains after
+    /// its recorded result, or produces the streams of a method whose declared result holds a stream), ended its
+    /// own work, and no older one did; or the agent is idle, and it is the oldest such
+    /// invocation.
     Drained(usize),
     /// `wake` completed.
     Woken(W),
@@ -1332,22 +1687,22 @@ pub async fn run_busy_period<Ctx: WorkerCtx, W>(
     invocations: &mut [&mut InFlightInvocation],
     wake: impl Future<Output = W> + Send,
 ) -> Result<BusyStop<W>, GuestCallSettlementError> {
-    let runtime = store
-        .data()
-        .durable_ctx()
-        .runtime_suspension
-        .clone()
-        .expect("the primary Store of an agent has a runtime observer");
+    let Some(runtime) = store.data().durable_ctx().runtime_suspension.clone() else {
+        return Err(GuestCallSettlementError::Infrastructure(
+            WorkerExecutorError::runtime(
+                "the busy period runs in a Store without a runtime observer",
+            ),
+        ));
+    };
+    let interrupt = store.data().durable_ctx().create_interrupt_signal();
     let tracker = store.data().durable_ctx().tail_work_tracker();
     let attribution = store.data().durable_ctx().attribution.clone();
     let draining = invocations
         .iter()
         .enumerate()
-        .filter_map(|(index, invocation)| match &invocation.0.phase {
-            InFlightPhase::Draining { own, .. } => {
-                Some((index, invocation.0.call.key, own.clone()))
-            }
-            _ => None,
+        .filter_map(|(index, invocation)| {
+            let own = invocation.own_work()?;
+            Some((index, invocation.0.call.key, own.clone()))
         })
         .collect::<Vec<_>>();
     let oldest_draining = draining.first().map(|(index, _, _)| *index);
@@ -1358,6 +1713,9 @@ pub async fn run_busy_period<Ctx: WorkerCtx, W>(
             InFlightPhase::Running(export) => Some((index, Wait::Return(&mut export.returned))),
             InFlightPhase::ReadingTerminal { read, .. } => Some((index, Wait::Terminal(read))),
             InFlightPhase::Walking { walk, .. } => Some((index, Wait::Walk(walk))),
+            InFlightPhase::Materializing { materialized, .. } => {
+                Some((index, Wait::Materialize(materialized)))
+            }
             InFlightPhase::Draining { .. } => None,
         })
         .collect::<Vec<_>>();
@@ -1365,28 +1723,37 @@ pub async fn run_busy_period<Ctx: WorkerCtx, W>(
     let stop = run_event_loop_until(
         store,
         async move |_accessor: &Accessor<Ctx>| {
-            let mut drained = (!draining.is_empty()).then(|| {
-                Box::pin(runtime.idle_or(
-                    move || tracker.counts().total() == 0,
-                    move || {
-                        draining.iter().any(|(_, key, own)| {
-                            !ended_attribution.has_task_group(*key)
-                                && own.counts().invocation() == 0
-                        })
-                    },
-                ))
+            let mut interrupt = interrupt;
+            let mut drained = oldest_draining.map(|oldest| {
+                (
+                    oldest,
+                    Box::pin(runtime.idle_or(
+                        move || tracker.counts().total() == 0,
+                        move || {
+                            draining.iter().any(|(_, key, own)| {
+                                !ended_attribution.has_task_group(*key)
+                                    && own.counts().invocation() == 0
+                            })
+                        },
+                    )),
+                )
             });
             let mut wake = std::pin::pin!(wake);
             std::future::poll_fn(|cx| {
+                // An interrupt stops the run also when every export waits on in-guest state,
+                // where no host call sees it.
+                if let std::task::Poll::Ready(kind) = interrupt.as_mut().poll(cx) {
+                    return std::task::Poll::Ready(Stop::Interrupted(kind));
+                }
                 for (index, wait) in waits.iter_mut() {
                     if let std::task::Poll::Ready(waited) = wait.poll(cx) {
                         return std::task::Poll::Ready(Stop::Waited(*index, waited));
                     }
                 }
-                if let Some(drained) = drained.as_mut()
+                if let Some((oldest, drained)) = drained.as_mut()
                     && drained.as_mut().poll(cx).is_ready()
                 {
-                    return std::task::Poll::Ready(Stop::Drained);
+                    return std::task::Poll::Ready(Stop::Drained(*oldest));
                 }
                 wake.as_mut().poll(cx).map(Stop::Woken)
             })
@@ -1398,14 +1765,18 @@ pub async fn run_busy_period<Ctx: WorkerCtx, W>(
     Ok(match stop {
         Stop::Waited(index, waited) => BusyStop::Waited(index, waited),
         Stop::Woken(woken) => BusyStop::Woken(woken),
-        Stop::Drained => BusyStop::Drained(
+        Stop::Drained(oldest) => BusyStop::Drained(
             invocations
                 .iter()
                 .position(|invocation| invocation.own_work_ended(&attribution))
                 // None ended its own work, so the agent is idle.
-                .or(oldest_draining)
-                .expect("only a run with a draining invocation stops at a drain"),
+                .unwrap_or(oldest),
         ),
+        Stop::Interrupted(kind) => {
+            return Err(GuestCallSettlementError::Interrupted(
+                wasmtime::Error::from_anyhow(anyhow::Error::from(kind)),
+            ));
+        }
     })
 }
 
@@ -1416,6 +1787,7 @@ enum Wait<'a> {
     Walk(
         &'a mut WaitFor<Result<crate::durable_host::replay_state::SettledAt, WorkerExecutorError>>,
     ),
+    Materialize(&'a mut MaterializedReceiver),
 }
 
 impl Wait<'_> {
@@ -1426,6 +1798,9 @@ impl Wait<'_> {
                 .map(|received| Waited::Returned(ReturnedExport::received(received))),
             Self::Terminal(read) => read.as_mut().poll(cx).map(Waited::TerminalRead),
             Self::Walk(walk) => walk.as_mut().poll(cx).map(Waited::Walked),
+            Self::Materialize(materialized) => Pin::new(&mut **materialized)
+                .poll(cx)
+                .map(|received| Waited::Materialized(materialized_or_lost(received))),
         }
     }
 }
@@ -1433,8 +1808,12 @@ impl Wait<'_> {
 /// What the root of a busy-period run returns, before the drained invocations are known.
 enum Stop<W> {
     Waited(usize, Waited),
-    Drained,
+    /// A draining invocation ended its own work, or the agent is idle; the index is the oldest
+    /// draining invocation.
+    Drained(usize),
     Woken(W),
+    /// The agent is interrupted.
+    Interrupted(InterruptKind),
 }
 
 /// Ends the primary body's tool parent: releases its deferred tool admissions, waits for its tool
@@ -1594,34 +1973,14 @@ async fn materialize_streaming_result<Ctx: WorkerCtx>(
     }
     let _usage = store.data().durable_ctx().begin_guest_resource_usage();
     store.data().durable_ctx().activate_live_resource_usage();
-    let component = store.data().component_metadata();
-    let agent_id = store.data().parsed_agent_id();
-    let agent_type = agent_id
-        .as_ref()
-        .and_then(|id| {
-            component
-                .metadata
-                .find_agent_type_by_name_ref(&id.agent_type)
-        })
-        .ok_or_else(|| {
-            WorkerExecutorError::runtime("durable invocation result schema is unavailable")
-        })?;
-    let method = agent_type
-        .methods
-        .iter()
-        .find(|method| method.name == display_name)
-        .ok_or_else(|| {
-            WorkerExecutorError::runtime("durable invocation result method schema is unavailable")
-        })?;
-    let graph = agent_type.schema.clone();
-    let root = method
-        .output_schema
-        .schema()
-        .cloned()
-        .unwrap_or_else(|| SchemaType::tuple(Vec::new()));
-    let component_revision = component.revision;
-    let worker = store.data().get_public_state().worker();
-    let interrupt = store.data().durable_ctx().create_interrupt_signal();
+    let invocation_key = store.data().durable_ctx().invocation_key();
+    let (materialize, output_watch_guard) = prepare_materialization(
+        &mut store,
+        invocation_key,
+        display_name,
+        *idempotency_key,
+        output,
+    )?;
     let runtime = store.data().durable_ctx().runtime_suspension.clone();
     let entity_invocation = store
         .data()
@@ -1630,13 +1989,6 @@ async fn materialize_streaming_result<Ctx: WorkerCtx>(
         .map(|scope| scope.invocation_id().clone());
     let policy = store.data().durable_ctx().suspension_policy();
     let runtime_for_call = runtime.clone();
-    let preparation = runtime.as_ref().map(|runtime| runtime.external_activity());
-    let output_tasks = store.data().durable_ctx().schema_output_spawner()?;
-    let output_monitor = store.data().durable_ctx().schema_output_drain_monitor()?;
-    let output_watch = tokio_util::sync::CancellationToken::new();
-    let output_watch_guard = output_watch.clone().drop_guard();
-    let attribution = store.data().durable_ctx().attribution.clone();
-    let invocation_key = store.data().durable_ctx().invocation_key();
     let future = store
         .as_context_mut()
         .run_concurrent(async move |accessor| {
@@ -1645,33 +1997,7 @@ async fn materialize_streaming_result<Ctx: WorkerCtx>(
             {
                 runtime.certify_root(activity);
             }
-            let materialize = async move {
-                if let Err(error) = accessor.with(|mut access| {
-                    crate::durable_host::stream_outcome::supervise_schema_outputs(
-                        &mut access,
-                        output_monitor,
-                        runtime_for_call.clone(),
-                        output_watch,
-                    )
-                }) {
-                    return Ok(Err(WorkerExecutorError::runtime(error.to_string())));
-                }
-                tokio::select! {
-                    biased;
-                    result = worker.materialize_durable_streaming_result(
-                        idempotency_key,
-                        output,
-                        &graph,
-                        &root,
-                        component_revision,
-                        runtime_for_call.as_ref().map(|runtime| runtime.source()),
-                        preparation,
-                        &output_tasks,
-                    ) => Ok(result),
-                    interrupt_kind = interrupt => Err(interrupt_kind),
-                }
-            };
-            attribution.scoped(Some(invocation_key), materialize).await
+            materialize.await
         });
     let materialized = match runtime {
         Some(runtime) => {
@@ -1682,13 +2008,7 @@ async fn materialize_streaming_result<Ctx: WorkerCtx>(
         None => future.await,
     };
     drop(output_watch_guard);
-    if let Some(error) = store
-        .data()
-        .durable_ctx()
-        .schema_output_drain_monitor()?
-        .wait_for_failure()
-        .now_or_never()
-    {
+    if let Some(error) = store.data().durable_ctx().schema_output_failure()? {
         return Err(error);
     }
     let interrupted = store.data().durable_ctx().is_interrupting();
@@ -1713,7 +2033,10 @@ async fn materialize_streaming_result<Ctx: WorkerCtx>(
             return invoke_result_from_trap(&mut store, consumed_fuel, error).await;
         }
     };
-    let output_monitor = store.data().durable_ctx().schema_output_drain_monitor()?;
+    let output_monitor = store
+        .data_mut()
+        .durable_ctx_mut()
+        .schema_output_drain_monitor()?;
     let output_runtime = store.data().durable_ctx().runtime_suspension.clone();
     let output_watch = tokio_util::sync::CancellationToken::new();
     let output_watch_guard = output_watch.clone().drop_guard();
@@ -1729,13 +2052,7 @@ async fn materialize_streaming_result<Ctx: WorkerCtx>(
     })
     .await;
     drop(output_watch_guard);
-    if let Some(error) = store
-        .data()
-        .durable_ctx()
-        .schema_output_drain_monitor()?
-        .wait_for_failure()
-        .now_or_never()
-    {
+    if let Some(error) = store.data().durable_ctx().schema_output_failure()? {
         return Err(error);
     }
     match settled {
@@ -1755,6 +2072,46 @@ async fn materialize_streaming_result<Ctx: WorkerCtx>(
         result: Box::new(AgentInvocationResult::AgentMethod { output }),
         consumed_fuel,
     })
+}
+
+/// The schema of the result of the agent method `display_name`, with the component revision,
+/// for its materialization in a durable streaming session.
+fn streaming_result_schema<Ctx: WorkerCtx>(
+    store: &mut StoreContextMut<'_, Ctx>,
+    display_name: &str,
+) -> Result<
+    (
+        SchemaGraph,
+        SchemaType,
+        golem_common::model::component::ComponentRevision,
+    ),
+    WorkerExecutorError,
+> {
+    let component = store.data().component_metadata();
+    let agent_id = store.data().parsed_agent_id();
+    let agent_type = agent_id
+        .as_ref()
+        .and_then(|id| {
+            component
+                .metadata
+                .find_agent_type_by_name_ref(&id.agent_type)
+        })
+        .ok_or_else(|| {
+            WorkerExecutorError::runtime("durable invocation result schema is unavailable")
+        })?;
+    let method = agent_type
+        .methods
+        .iter()
+        .find(|method| method.name == display_name)
+        .ok_or_else(|| {
+            WorkerExecutorError::runtime("durable invocation result method schema is unavailable")
+        })?;
+    let root = method
+        .output_schema
+        .schema()
+        .cloned()
+        .unwrap_or_else(|| SchemaType::tuple(Vec::new()));
+    Ok((agent_type.schema.clone(), root, component.revision))
 }
 
 /// Converts the synthetic interrupt raised by an exceeded invocation deadline into a typed
@@ -2580,7 +2937,7 @@ async fn spawn_export<Ctx: WorkerCtx>(
             input,
             expected_output,
             ..
-        } if !expected_output.uses_streams() => {
+        } => {
             let (sender, receiver) = futures::channel::oneshot::channel();
             store
                 .as_context_mut()
@@ -2605,7 +2962,7 @@ async fn spawn_export<Ctx: WorkerCtx>(
         }
         _ => {
             return Err(WorkerExecutorError::runtime(
-                "only the constructor and an agent method without streams record their result at the export's return",
+                "only the constructor and agent methods run as tasks of the Store",
             ));
         }
     };
@@ -2638,6 +2995,14 @@ type ExportReturn = futures::channel::oneshot::Receiver<wasmtime::Result<ExportO
 pub struct ReturnedExport(wasmtime::Result<ExportOutput>);
 
 impl ReturnedExport {
+    /// Whether the export returned an agent error.
+    fn is_agent_error(&self) -> bool {
+        matches!(
+            &self.0,
+            Ok(ExportOutput::Initialize(Err(_)) | ExportOutput::Invoke(Err(_)))
+        )
+    }
+
     fn received(
         received: Result<wasmtime::Result<ExportOutput>, futures::channel::oneshot::Canceled>,
     ) -> Self {
@@ -2828,9 +3193,7 @@ async fn settle_drained<Ctx: WorkerCtx>(
             .durable_ctx_mut()
             .settle_schema_producers(Ok(()));
     }
-    if uses_streams
-        && let Some(key) = store.data().get_current_idempotency_key().await
-    {
+    if uses_streams && let Some(key) = store.data().get_current_idempotency_key().await {
         let worker = store.data().get_public_state().worker();
         let failure = match &result {
             InvokeResult::Succeeded { .. } => None,
@@ -3747,6 +4110,15 @@ pub struct LoweredInvocation {
 }
 
 impl LoweredInvocation {
+    /// Whether the invocation of an agent that is not serial runs in the busy period of the
+    /// agent, as an export that is a task of the Store: an invocation that records its result at
+    /// the export's return, or an agent method in the durable streaming session
+    /// `stream_session`. Any other invocation runs alone.
+    pub fn runs_in_busy_period(&self, stream_session: Option<&InvocationId>) -> bool {
+        self.records_result_at_return()
+            || (stream_session.is_some() && matches!(&self.call, LoweredCall::Invoke { .. }))
+    }
+
     /// Whether the invocation records its result at the export's return, before its background
     /// work drains, when its caller supplies a [`ReturnRecorder`]: the constructor and an agent
     /// method whose declared result type contains no stream in the component the Store executes. A stream-free method

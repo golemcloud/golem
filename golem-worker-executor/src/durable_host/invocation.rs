@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::durable_host::replay_state::TerminalRead;
 use golem_common::model::durable_stream::SessionFailure;
 use golem_common::schema::SchemaValue;
 
@@ -32,12 +33,13 @@ pub(super) fn stream_session_failure(
     }
 }
 
-/// Reads the recorded terminal of the invocation the loop replays from its open invocation
-/// anchor, while the background work of the invocation replays.
-pub(crate) struct InvocationTerminalReader {
+/// Reads the recorded terminal of the invocation the loop replays, inside the event loop, while
+/// other work of the agent replays.
+pub struct InvocationTerminalReader {
     replay_state: ReplayState,
     invocation_id: golem_common::model::InvocationId,
     runtime: Option<Arc<crate::worker::suspension::RuntimeStore>>,
+    read: TerminalRead,
 }
 
 impl InvocationTerminalReader {
@@ -45,18 +47,23 @@ impl InvocationTerminalReader {
     ///
     /// The read runs cursor operations and oplog reads outside the Store's runtime. Only while
     /// it waits for cursor progress, which only the owner's runtime makes, can the driver of
-    /// the Store report a deadlock.
+    /// the Store report a deadlock. Until it returns, the replay of the busy period does not
+    /// reach its end, so the invocation receives a terminal the read consumed before replay
+    /// hands it over.
     pub(crate) async fn read(
         &self,
     ) -> Result<Option<(OplogIndex, OplogEntry)>, WorkerExecutorError> {
+        let _reading = self.replay_state.begin_terminal_read();
         let outside = self
             .runtime
             .as_ref()
             .map(|runtime| runtime.root_waits_outside());
         self.replay_state
-            .get_oplog_entry_agent_invocation_terminal_in_open_anchor(&self.invocation_id, || {
-                outside.as_ref().map(|outside| outside.parked())
-            })
+            .get_oplog_entry_agent_invocation_terminal_in_open_anchor(
+                &self.invocation_id,
+                self.read,
+                || outside.as_ref().map(|outside| outside.parked()),
+            )
             .await
     }
 }
@@ -99,16 +106,24 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         Ok(())
     }
 
-    /// The reader of the recorded terminal of the invocation the loop replays, when the Store
-    /// replays and the invocation has an open invocation anchor.
-    pub(crate) fn invocation_terminal_reader(&self) -> Option<InvocationTerminalReader> {
-        if self.state.is_live() || self.state.invocation_state().open_replay_anchor.is_none() {
+    /// The reader of the recorded terminal of the invocation the loop replays, which lies where
+    /// `read` says, when the Store replays. A terminal at the export's return needs an open
+    /// invocation anchor of the invocation.
+    pub fn invocation_terminal_reader(
+        &self,
+        read: TerminalRead,
+    ) -> Option<InvocationTerminalReader> {
+        if self.state.is_live()
+            || (read == TerminalRead::AtReturn
+                && self.state.invocation_state().open_replay_anchor.is_none())
+        {
             return None;
         }
         Some(InvocationTerminalReader {
             replay_state: self.state.replay_state.clone(),
             invocation_id: self.state.get_current_idempotency_key()?,
             runtime: self.runtime_suspension.clone(),
+            read,
         })
     }
 
@@ -203,6 +218,35 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// Whether the loop's invocation recorded its result at the export's return.
     pub(crate) fn result_recorded_at_return(&self) -> bool {
         self.state.loop_invocation_state().result_recorded_at_return
+    }
+
+    /// The invocations in flight that a failure of the agent stops now, when more than one is.
+    fn overlapping_failure(&self) -> Option<OverlappingFailure> {
+        let stopped = self
+            .state
+            .invocations
+            .stopped_by_failure()
+            .collect::<Vec<_>>();
+        if stopped.len() < 2 {
+            return None;
+        }
+        let trapped = self
+            .state
+            .attribution
+            .trapped()
+            .filter(|trapped| stopped.iter().any(|(key, _)| key == trapped))
+            .and_then(|trapped| trapped.invocation_id());
+        let oldest_start = stopped
+            .iter()
+            .filter_map(|(_, entry)| entry.start_index)
+            .min()?;
+        Some(OverlappingFailure {
+            trapped,
+            oldest_start,
+            result_recorded: stopped
+                .iter()
+                .any(|(_, entry)| entry.result_recorded_at_return),
+        })
     }
 
     /// The walk of a replayed invocation of the loop to its recorded `AgentInvocationSettled`,
@@ -1135,6 +1179,11 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
         let trap_type = monthly_trap.as_ref().unwrap_or(trap_type);
         let suspend_trap = ephemeral_suspend_trap(self.agent_mode(), trap_type, retry_from);
         let trap_type = suspend_trap.as_ref().unwrap_or(trap_type);
+        let overlapping = self.overlapping_failure();
+        let agent_trap = overlapping
+            .as_ref()
+            .and_then(|overlapping| overlapping.agent_trap(trap_type));
+        let trap_type = agent_trap.as_ref().unwrap_or(trap_type);
 
         if let TrapType::Error { error, .. } = trap_type {
             match error {
@@ -1186,12 +1235,22 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
         let decision = terminal_decision;
 
         let after_result = self.result_recorded_at_return();
-        let retry_policy_state =
-            drain_give_up_retry_state(after_result, &decision, retry_policy_state);
+        let retry_policy_state = drain_give_up_retry_state(
+            after_result
+                || overlapping
+                    .as_ref()
+                    .is_some_and(|overlapping| overlapping.result_recorded),
+            &decision,
+            retry_policy_state,
+        );
+        let attribution = failure_attribution(current_idempotency_key, trap_type, after_result);
         let FailureAttribution {
             failed_invocation,
             rejection,
-        } = failure_attribution(current_idempotency_key, trap_type, after_result);
+        } = match &overlapping {
+            Some(overlapping) => overlapping.attribute(attribution),
+            None => attribution,
+        };
 
         let entity_parent_start_index = self.entity_parent_start_index();
         // A rejected invocation is recorded as its cancellation followed by the rejection error,
@@ -1807,6 +1866,52 @@ pub(crate) fn terminal_entry_refusal(
         }
         Some(error) => TerminalEntryRefusal::OplogFailed(error),
         None => TerminalEntryRefusal::Unpublished,
+    }
+}
+
+/// The invocations in flight that a failure of the agent stops, when more than one is in flight.
+/// A trap stops every running invocation, and the retry policy applies to the agent: the
+/// failure entry names the invocation whose code trapped when Wasmtime can tell, and none
+/// otherwise.
+struct OverlappingFailure {
+    /// The invocation in flight whose code trapped the Store, when Wasmtime could tell.
+    trapped: Option<golem_common::model::InvocationId>,
+    /// The `AgentInvocationStarted` index of the oldest invocation in flight.
+    oldest_start: OplogIndex,
+    /// Whether an invocation in flight recorded its result at the export's return, so that a
+    /// give-up fails its background work.
+    result_recorded: bool,
+}
+
+impl OverlappingFailure {
+    /// `trap_type` with the retry point of the agent's retries: the start of the oldest
+    /// invocation in flight, which stays the same whichever invocation traps, so that the
+    /// retries of the agent count against one retry state. `None` for a rejection, which fails
+    /// only its own invocation, and for a failure that is not an error.
+    fn agent_trap(&self, trap_type: &TrapType) -> Option<TrapType> {
+        if trap_type.is_invocation_rejection() {
+            return None;
+        }
+        let mut trap_type = trap_type.clone();
+        match &mut trap_type {
+            TrapType::Error { retry_from, .. } => *retry_from = self.oldest_start,
+            _ => return None,
+        }
+        Some(trap_type)
+    }
+
+    /// Narrows `attribution` to the invocation whose code trapped. A rejection keeps its own
+    /// invocation.
+    fn attribute(&self, attribution: FailureAttribution) -> FailureAttribution {
+        if attribution.rejection {
+            return attribution;
+        }
+        FailureAttribution {
+            failed_invocation: attribution
+                .failed_invocation
+                .filter(|failed| self.trapped == Some(*failed)),
+            rejection: false,
+        }
     }
 }
 

@@ -381,7 +381,16 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
             self.parent.parsed_agent_id.as_ref().map(|_| {
                 InvocationId::constructor(self.parent.initial_worker_metadata.fingerprint)
             });
-        if self.busy.admission_waits() {
+        // An interrupt stops the busy period at its next run, so nothing starts before it.
+        let interrupting = !self.busy.is_empty()
+            && self
+                .store
+                .lock()
+                .await
+                .data()
+                .durable_ctx()
+                .is_interrupting();
+        if self.busy.admission_waits() || interrupting {
             return Ok(SelectedWork::Idle(status));
         }
         let occupancy = Occupancy::new(&status.running, background_work_active);

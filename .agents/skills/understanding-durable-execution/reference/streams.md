@@ -268,10 +268,16 @@ observation's parent, and `has_visible_scope_descendant` consults the cursor's d
 for less would cut a recorded chunk in another place. In the replay of a completed body a read past
 the recorded journal stays pending (`with_pending_reads_past_a_completed_record`), because a read
 with no record delivered nothing before the body's `End`; the body gives it up again as it did in
-the first run. A cancel by the client reads as one `cancelled` item and then the end; a clean end
-gives no item. A reader that is dropped cancels nothing, also when a failed attempt drops it, so a
-later attempt of the call finds the stdin as the client left it; the end of the session cancels
-what nobody read. The cost: a dropped reader gives no backpressure, because its bus subscription is
+the first run. In the replay of an incomplete body a read past the recorded journal takes live
+input only after the natural replay tail and after the body claimed every call it recorded
+(`InputObservationDelivery::incomplete_body`, `ReplayState::await_body_records_claimed`). The
+cursor moves past a recorded `Start` that nothing claimed yet, such as the `now` that
+`monotonic-clock::wait-for` reads after it resolves its own incomplete `Start`, so the tail alone
+can come before such a call; a body that races its stdin against that wait would then take the
+stdin branch that the first run did not take. A cancel by the client reads as one `cancelled`
+item and then the end; a clean end gives no item. A reader that is dropped cancels nothing, also
+when a failed attempt drops it, so a later attempt of the call finds the stdin as the client left
+it; the end of the session cancels what nobody read. The cost: a dropped reader gives no backpressure, because its bus subscription is
 gone, so every byte that the client still sends is journaled in the oplog until the call ends. A
 reader that is kept and not read holds the client back as usual. A native body reads an in-memory
 attachment that a host task fills, and its reads are host records.

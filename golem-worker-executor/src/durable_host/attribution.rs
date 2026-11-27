@@ -88,6 +88,8 @@ struct GroupState {
     next_import_before_cut_off: Option<bool>,
     /// The guest imports in progress that were made before the cut-off of their invocation.
     imports_before_cut_off: HashSet<RuntimeActivityId>,
+    /// The invocation whose code trapped the Store, when Wasmtime could tell its task group.
+    trapped: Option<InvocationKey>,
 }
 
 /// The attribution state of one Store, shared by its [`TaskGroupHook`] and its host code.
@@ -280,16 +282,33 @@ impl InvocationAttribution {
 
     /// The invocation the currently running host code is attributed to.
     pub fn resolve(&self) -> Option<InvocationKey> {
-        {
-            let state = self.state.lock().unwrap();
-            if let Some(key) = state
-                .current
-                .and_then(|group| state.groups.get(&group).copied())
-            {
-                return Some(key);
-            }
-        }
-        self.scope().and_then(|scope| scope.key)
+        self.guest_thread_key()
+            .or_else(|| self.scope().and_then(|scope| scope.key))
+    }
+
+    /// The invocation of the guest thread the running host code is called from, if any.
+    fn guest_thread_key(&self) -> Option<InvocationKey> {
+        let state = self.state.lock().unwrap();
+        state
+            .current
+            .and_then(|group| state.groups.get(&group).copied())
+    }
+
+    /// The invocation whose code trapped the Store: a guest thread of one of its tasks trapped,
+    /// or a host call that one of its tasks made failed. `None` when the Store did not trap, or
+    /// when Wasmtime could not tell which task trapped it.
+    pub fn trapped(&self) -> Option<InvocationKey> {
+        self.state.lock().unwrap().trapped
+    }
+
+    /// The position in `keys`, the invocations of a busy period in the order they started, of
+    /// the one whose code trapped the Store: the one a failed run stops. The oldest one, at 0,
+    /// when Wasmtime could not tell which task trapped it, or the trapping task belongs to none
+    /// of `keys`. The live loop and replay share it, so replay stops the same invocation.
+    pub fn trapped_among(&self, keys: impl IntoIterator<Item = InvocationKey>) -> usize {
+        self.trapped()
+            .and_then(|trapped| keys.into_iter().position(|key| key == trapped))
+            .unwrap_or(0)
     }
 
     /// Whether an export task of `key`, or a subtask of one, has not exited yet.
@@ -536,10 +555,17 @@ impl TaskGroupHook for AttributionHook {
         }
         Ok(())
     }
+
+    fn handle_trap(&mut self, id: TaskGroupId) -> wasmtime::Result<()> {
+        let mut state = self.0.state.lock().unwrap();
+        state.trapped = state.groups.get(&id).copied();
+        Ok(())
+    }
 }
 
-/// Wraps a host stream producer or consumer so polls after its first one, which the event loop
-/// makes outside any guest thread, keep the attribution of the read or write that started.
+/// Wraps a host stream producer or consumer, or a host future producer, so polls after its first
+/// one, which the event loop makes outside any guest thread, keep the attribution of the read or
+/// write that started.
 pub struct Attributed<P> {
     attribution: InvocationAttribution,
     last: Option<InvocationKey>,
@@ -563,8 +589,12 @@ impl<P> Attributed<P> {
         f: impl FnOnce(Pin<&mut P>, wasmtime::StoreContextMut<'s, D>) -> R,
     ) -> R {
         let this = self.get_mut();
-        if let Some(key) = this.attribution.resolve() {
-            this.last = Some(key);
+        // A poll from a guest thread names the invocation that reads or writes. A later poll
+        // that the event loop makes keeps that invocation, whichever invocation the loop runs.
+        match this.attribution.guest_thread_key() {
+            Some(key) => this.last = Some(key),
+            None if this.last.is_none() => this.last = this.attribution.resolve(),
+            None => {}
         }
         if this.attribution.state.lock().unwrap().current.is_some() {
             this.context = store
@@ -618,6 +648,22 @@ where
                 inner,
             })
         })
+    }
+}
+
+impl<D, P> wasmtime::component::FutureProducer<D> for Attributed<P>
+where
+    P: wasmtime::component::FutureProducer<D>,
+{
+    type Item = P::Item;
+
+    fn poll_produce(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        store: wasmtime::StoreContextMut<D>,
+        finish: bool,
+    ) -> Poll<wasmtime::Result<Option<Self::Item>>> {
+        self.poll_attributed(store, |inner, store| inner.poll_produce(cx, store, finish))
     }
 }
 

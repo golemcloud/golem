@@ -151,6 +151,7 @@ impl ReplayState {
             owner_tool_operations,
             advance_gate: Arc::new(tokio::sync::Mutex::new(())),
             delivery_in_progress: AtomicBool::new(false),
+            terminal_reads: AtomicUsize::new(0),
             delivery_failure: std::sync::Mutex::new(None),
             stream_observations: std::sync::Mutex::new(stream_observations),
             overlap,

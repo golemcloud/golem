@@ -574,7 +574,7 @@ impl<Ctx: WorkerCtx> RetainedEntityStore for RetainedDisposedContext<Ctx> {
             if self.drain_schema_outputs {
                 let interrupt = self.context.durable_ctx().create_interrupt_signal();
                 self.context
-                    .durable_ctx()
+                    .durable_ctx_mut()
                     .schema_output_drain_monitor()?
                     .drain_interruptibly(interrupt)
                     .await?;

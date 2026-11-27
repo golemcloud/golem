@@ -1,4 +1,4 @@
-use golem_rust::agentic::{Principal, spawn_local};
+use golem_rust::agentic::{AgentStream, Principal, spawn_local};
 use golem_rust::golem_agentic::golem::agent::invocation_context;
 use golem_rust::schema::wit::wire::InvocationOwner;
 use golem_rust::{
@@ -28,6 +28,23 @@ pub trait SharedTally {
     /// attributes to this call after the wait: `<invocation id> <original caller>`, where the
     /// invocation id is `<agent uuid>.<id>`.
     async fn observe_when_released(&self, release: Option<PromiseId>, amount: u64) -> String;
+
+    /// Waits `secs` seconds on a durable timer, then adds `amount` and returns the new total.
+    async fn add_after_sleep(&self, secs: u64, amount: u64) -> u64;
+
+    /// Waits for `release` when it is given, then panics, which traps the agent.
+    async fn trap_when_released(&self, release: Option<PromiseId>) -> u64;
+
+    /// Sends a `POST` to `url` and reads the response, then adds `amount` and returns the new
+    /// total.
+    async fn add_after_http(&self, url: String, amount: u64) -> u64;
+
+    /// Reads `input` to its end, then adds the sum of its items and returns the new total.
+    async fn add_stream(&self, input: AgentStream<u64>) -> u64;
+
+    /// Returns a stream at once. Its producer waits for `release` when it is given, writes
+    /// `1..=n` and closes the stream, then adds `n`.
+    fn count_to(&self, release: Option<PromiseId>, n: u64) -> AgentStream<u64>;
 
     fn total(&self) -> u64;
 
@@ -99,11 +116,130 @@ impl SharedTally for SharedTallyImpl {
         )
     }
 
+    async fn add_after_sleep(&self, secs: u64, amount: u64) -> u64 {
+        golem_rust::wasip3::clocks::monotonic_clock::wait_for(secs.saturating_mul(1_000_000_000))
+            .await;
+        Self::add(&self.total, &self.additions, amount)
+    }
+
+    async fn trap_when_released(&self, release: Option<PromiseId>) -> u64 {
+        if let Some(release) = release {
+            await_promise(&release).await;
+        }
+        panic!("trap_when_released traps")
+    }
+
+    async fn add_after_http(&self, url: String, amount: u64) -> u64 {
+        let request = golem_rust::http::Request::post(url)
+            .body(Vec::new())
+            .expect("the request is valid");
+        let response = golem_rust::http::send(request)
+            .await
+            .expect("the request succeeds");
+        golem_rust::http::response_bytes(response)
+            .await
+            .expect("the response body is read");
+        Self::add(&self.total, &self.additions, amount)
+    }
+
+    async fn add_stream(&self, mut input: AgentStream<u64>) -> u64 {
+        let mut sum = 0;
+        while let Some(item) = input.next().await {
+            sum += item.expect("the input stream fails");
+        }
+        Self::add(&self.total, &self.additions, sum)
+    }
+
+    fn count_to(&self, release: Option<PromiseId>, n: u64) -> AgentStream<u64> {
+        let (mut writer, output) = AgentStream::new();
+        let total = self.total.clone();
+        let additions = self.additions.clone();
+        spawn_local(async move {
+            if let Some(release) = release {
+                await_promise(&release).await;
+            }
+            writer
+                .write_all(1..=n)
+                .await
+                .expect("the output stream accepts the items");
+            writer.close().await.expect("the output stream closes");
+            Self::add(&total, &additions, n);
+        });
+        output
+    }
+
     fn total(&self) -> u64 {
         self.total.get()
     }
 
     fn additions(&self) -> Vec<u64> {
         self.additions.borrow().clone()
+    }
+}
+
+/// A serial agent that calls the `SharedTally` methods that take or return streams.
+#[agent_definition]
+pub trait SharedTallyStreamCaller {
+    fn new(name: String) -> Self;
+
+    /// Creates a promise that `add_stream` can wait for.
+    fn create_release(&self) -> PromiseId;
+
+    /// Calls `add_stream` on `SharedTally(tally)` with an input stream that sends `first`, waits
+    /// for `release`, then sends `rest` and closes. Returns the tally's result.
+    async fn add_stream(
+        &self,
+        tally: String,
+        first: u64,
+        release: PromiseId,
+        rest: Vec<u64>,
+    ) -> u64;
+
+    /// Calls `count_to` on `SharedTally(tally)` and collects the stream it returns.
+    async fn collect_count(&self, tally: String, release: Option<PromiseId>, n: u64) -> Vec<u64>;
+}
+
+struct SharedTallyStreamCallerImpl;
+
+#[agent_implementation]
+impl SharedTallyStreamCaller for SharedTallyStreamCallerImpl {
+    fn new(_name: String) -> Self {
+        Self
+    }
+
+    fn create_release(&self) -> PromiseId {
+        create_promise()
+    }
+
+    async fn add_stream(
+        &self,
+        tally: String,
+        first: u64,
+        release: PromiseId,
+        rest: Vec<u64>,
+    ) -> u64 {
+        let (mut writer, input) = AgentStream::new();
+        spawn_local(async move {
+            writer
+                .write_one(first)
+                .await
+                .expect("the input stream accepts the first item");
+            await_promise(&release).await;
+            writer
+                .write_all(rest)
+                .await
+                .expect("the input stream accepts the other items");
+            writer.close().await.expect("the input stream closes");
+        });
+        SharedTallyClient::upsert(tally).add_stream(input).await
+    }
+
+    async fn collect_count(&self, tally: String, release: Option<PromiseId>, n: u64) -> Vec<u64> {
+        SharedTallyClient::upsert(tally)
+            .count_to(release, n)
+            .await
+            .collect()
+            .await
+            .expect("the output stream is read to its end")
     }
 }

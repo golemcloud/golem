@@ -31,6 +31,8 @@ pub(super) struct InputObservationDelivery {
     pub guest_order: Option<GuestReadOrder>,
     pub runtime: Option<Arc<crate::worker::suspension::RuntimeStore>>,
     pub activity: TailActivity,
+    /// The incomplete entity body that must claim its recorded calls before a live observation.
+    pub incomplete_body: Option<OplogIndex>,
     pub runtime_teardown: Arc<dyn Fn() -> bool + Send + Sync>,
     pub cleanup_sink: mpsc::UnboundedSender<DropEvent>,
     pub trap_context: DurableCallTrapContext,
@@ -94,6 +96,11 @@ impl InputObservationDelivery {
                 self.replay
                     .await_natural_tail_end(Some(&self.activity))
                     .await?;
+                if let Some(body) = self.incomplete_body {
+                    self.activity
+                        .park(self.replay.await_body_records_claimed(body))
+                        .await?;
+                }
                 (None, Some(prepare_live.await?))
             };
             if completed.is_none()

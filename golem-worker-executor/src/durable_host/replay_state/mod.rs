@@ -430,6 +430,17 @@ pub enum SettledAt {
     ReplayTail,
 }
 
+/// Where the recorded terminal of a replayed invocation lies
+/// ([`ReplayState::get_oplog_entry_agent_invocation_terminal_in_open_anchor`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalRead {
+    /// At the export's return: the background work of the invocation replays meanwhile.
+    AtReturn,
+    /// After the invocation's own work ended (a method that uses streams), while other
+    /// invocations of the agent may still replay.
+    AfterOwnWork,
+}
+
 /// The recovery metadata that one scan of a visible oplog range collects.
 struct ScannedRecoveryMetadata {
     completion_markers: CompletionMarkers,
@@ -707,6 +718,10 @@ struct ReplayCursor {
     advance_gate: Arc<tokio::sync::Mutex<()>>,
     /// Distinguishes an unacknowledged guest delivery from an ordinary cursor transaction.
     delivery_in_progress: AtomicBool,
+    /// The reads of invocation terminals in progress ([`TerminalReadInProgress`]). A read can
+    /// consume its terminal, and with it the hints after it, before its invocation receives the
+    /// terminal, so the replay of a busy period is not drained while one runs.
+    terminal_reads: AtomicUsize,
     /// Set when replay cannot reproduce a recorded successful delivery (for example, the guest
     /// cancels the completion after its delivery marker was consumed). Every subsequent cursor
     /// transaction fails with this same deterministic replay error.
@@ -837,6 +852,25 @@ pub(in crate::durable_host) struct ReplayDeliveryBarrier {
     replay_state: ReplayState,
     boundary: String,
     gate: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+/// A read of an invocation terminal in progress, from its start until the read returns the
+/// terminal to its invocation.
+pub struct TerminalReadInProgress(ReplayState);
+
+impl Drop for TerminalReadInProgress {
+    fn drop(&mut self) {
+        self.0.cursor.terminal_reads.fetch_sub(1, Ordering::AcqRel);
+        self.0.cursor.progress.notify_waiters();
+    }
+}
+
+impl ReplayState {
+    /// Marks a read of an invocation terminal in progress until the returned value is dropped.
+    pub fn begin_terminal_read(&self) -> TerminalReadInProgress {
+        self.cursor.terminal_reads.fetch_add(1, Ordering::AcqRel);
+        TerminalReadInProgress(self.clone())
+    }
 }
 
 impl ReplayDeliveryBarrier {

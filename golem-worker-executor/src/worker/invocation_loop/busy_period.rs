@@ -19,12 +19,13 @@
 //! loop with a root that stops at the first thing that needs the loop: an export returned, a
 //! draining invocation ended its own work (or the agent is idle), or a command arrived that may
 //! admit new work ([`run_busy_period`]). Between runs, the loop takes that invocation's step with
-//! the Store, then asks the admission policy again. A run that fails stops the oldest invocation
-//! of the busy period with the failure.
+//! the Store, then asks the admission policy again. A run that fails stops every invocation of
+//! the busy period: the step of the invocation whose code trapped, or of the oldest one when
+//! that is not known, takes the failure.
 //!
 //! While the busy period lasts, resident requests and a pending update wait for its end, and so
-//! does an invocation that runs alone (a method that uses streams, an external tool or an
-//! oplog-processor batch); admission stops behind it.
+//! does an invocation that runs alone (an external tool or an oplog-processor batch); admission
+//! stops behind it.
 
 use super::invocation::{AgentStart, BusyInvocation, BusyStep, StartIn};
 use super::*;
@@ -136,9 +137,23 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
             }
             Ok(BusyStop::Waited(index, waited)) => self.busy_step(index, Ok(waited)).await,
             Ok(BusyStop::Drained(index)) => self.busy_step(index, Ok(Waited::Drained)).await,
-            // A failed run stops the oldest invocation of the busy period.
-            Err(error) => self.busy_step(0, Err(error)).await,
+            Err(error) => {
+                let index = self.trapped_invocation().await;
+                self.busy_step(index, Err(error)).await
+            }
         }
+    }
+
+    /// The index of the invocation that a failed run stops
+    /// ([`crate::durable_host::InvocationAttribution::trapped_among`]).
+    async fn trapped_invocation(&self) -> usize {
+        self.store
+            .lock()
+            .await
+            .data()
+            .durable_ctx()
+            .attribution
+            .trapped_among(self.busy.invocations.iter().map(BusyInvocation::key))
     }
 
     /// Takes the step of the invocation of the busy period at `index` with `waited`.

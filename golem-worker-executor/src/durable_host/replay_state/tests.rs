@@ -16248,7 +16248,11 @@ async fn read_open_anchor_terminal(
 ) -> Result<Option<(OplogIndex, OplogEntry)>, WorkerExecutorError> {
     tokio::time::timeout(
         Duration::from_secs(2),
-        rs.get_oplog_entry_agent_invocation_terminal_in_open_anchor(&invocation_id, || ()),
+        rs.get_oplog_entry_agent_invocation_terminal_in_open_anchor(
+            &invocation_id,
+            TerminalRead::AtReturn,
+            || (),
+        ),
     )
     .await
     .expect("the open-anchor terminal read must not hang")
@@ -16310,6 +16314,43 @@ async fn open_anchor_keeps_retained_starts_claimable_after_the_invocation_termin
 
 #[test]
 #[test_r::timeout("30s")]
+async fn replay_does_not_end_while_a_terminal_read_is_in_progress() {
+    // A terminal read consumes the terminal and the hints after it before its invocation
+    // receives the terminal. Until the read returns, the replay of the busy period must not end:
+    // the invocation would continue live with a terminal that replay already consumed, and
+    // record its settlement a second time.
+    let rs = replay_state_over(vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        invocation_finished(),
+        invocation_settled_for(replayed_invocation_id()),
+    ])
+    .await;
+    start_open_invocation(&rs).await;
+    let reading = rs.begin_terminal_read();
+    read_open_anchor_terminal(&rs, replayed_invocation_id())
+        .await
+        .unwrap()
+        .expect("the invocation terminal is recorded");
+    assert!(rs.at_replay_tail());
+
+    let mut head = Box::pin(rs.wait_for_agent_invocation_started_at_head());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), head.as_mut())
+            .await
+            .is_err(),
+        "the replay ended while a terminal read was in progress"
+    );
+    drop(reading);
+    let started_at_head = tokio::time::timeout(Duration::from_secs(2), head)
+        .await
+        .expect("the replay ends once the terminal read returned")
+        .unwrap();
+    assert!(!started_at_head);
+}
+
+#[test]
+#[test_r::timeout("30s")]
 async fn ordinary_reader_waits_for_the_open_anchor_terminal_once_the_export_returned() {
     // After the export returned, background work replaying past an agent entry cannot consume
     // the terminal of its own open invocation: its positional read waits until the primary
@@ -16325,9 +16366,11 @@ async fn ordinary_reader_waits_for_the_open_anchor_terminal_once_the_export_retu
     .await;
     let anchor = start_open_invocation(&rs).await;
     let invocation_id = replayed_invocation_id();
-    let mut terminal = Box::pin(
-        rs.get_oplog_entry_agent_invocation_terminal_in_open_anchor(&invocation_id, || ()),
-    );
+    let mut terminal = Box::pin(rs.get_oplog_entry_agent_invocation_terminal_in_open_anchor(
+        &invocation_id,
+        TerminalRead::AtReturn,
+        || (),
+    ));
     assert_pending(&mut terminal, "the terminal read behind an agent entry").await;
 
     let (index, _) = rs.get_oplog_entry(None).await.unwrap();
@@ -16649,8 +16692,11 @@ async fn overlapping_invocations_read_their_own_terminals_and_settlements() {
     );
 
     let invocation_a = replayed_invocation_id();
-    let mut terminal_a =
-        Box::pin(rs.get_oplog_entry_agent_invocation_terminal_in_open_anchor(&invocation_a, || ()));
+    let mut terminal_a = Box::pin(rs.get_oplog_entry_agent_invocation_terminal_in_open_anchor(
+        &invocation_a,
+        TerminalRead::AtReturn,
+        || (),
+    ));
     assert_pending(&mut terminal_a, "A's terminal read at B's terminal").await;
     let (index, _) = read_open_anchor_terminal(&rs, other_invocation_id())
         .await
@@ -16691,6 +16737,7 @@ async fn a_serial_agent_reading_another_invocations_terminal_is_a_divergence() {
         Duration::from_secs(2),
         rs.get_oplog_entry_agent_invocation_terminal_in_open_anchor(
             &replayed_invocation_id(),
+            TerminalRead::AtReturn,
             || (),
         ),
     )
@@ -16741,8 +16788,11 @@ async fn invocations_overlap_after_an_update_that_makes_the_agent_type_not_seria
     let anchor_a = start_open_invocation(&rs).await;
     let anchor_b = start_open_invocation(&rs).await;
     let invocation_a = replayed_invocation_id();
-    let mut terminal_a =
-        Box::pin(rs.get_oplog_entry_agent_invocation_terminal_in_open_anchor(&invocation_a, || ()));
+    let mut terminal_a = Box::pin(rs.get_oplog_entry_agent_invocation_terminal_in_open_anchor(
+        &invocation_a,
+        TerminalRead::AtReturn,
+        || (),
+    ));
     assert_pending(&mut terminal_a, "A's terminal read at B's terminal").await;
     let (index, _) = read_open_anchor_terminal(&rs, other_invocation_id())
         .await
@@ -16784,6 +16834,7 @@ async fn invocations_after_an_update_that_makes_the_agent_type_serial_must_not_o
         Duration::from_secs(2),
         rs.get_oplog_entry_agent_invocation_terminal_in_open_anchor(
             &replayed_invocation_id(),
+            TerminalRead::AtReturn,
             || (),
         ),
     )
@@ -17119,9 +17170,11 @@ async fn a_missing_background_start_waits_for_the_open_terminal_then_diverges() 
     .await;
     start_open_invocation(&rs).await;
     let invocation_id = replayed_invocation_id();
-    let mut terminal = Box::pin(
-        rs.get_oplog_entry_agent_invocation_terminal_in_open_anchor(&invocation_id, || ()),
-    );
+    let mut terminal = Box::pin(rs.get_oplog_entry_agent_invocation_terminal_in_open_anchor(
+        &invocation_id,
+        TerminalRead::AtReturn,
+        || (),
+    ));
     assert_pending(&mut terminal, "the terminal read behind an agent entry").await;
     let (index, _) = rs.get_oplog_entry(None).await.unwrap();
     assert_eq!(index, OplogIndex::from_u64(3));
@@ -17165,9 +17218,11 @@ async fn a_background_start_after_the_open_terminal_resolves_once_the_terminal_i
     .await;
     let anchor = start_open_invocation(&rs).await;
     let invocation_id = replayed_invocation_id();
-    let mut terminal = Box::pin(
-        rs.get_oplog_entry_agent_invocation_terminal_in_open_anchor(&invocation_id, || ()),
-    );
+    let mut terminal = Box::pin(rs.get_oplog_entry_agent_invocation_terminal_in_open_anchor(
+        &invocation_id,
+        TerminalRead::AtReturn,
+        || (),
+    ));
     assert_pending(&mut terminal, "the terminal read behind an agent entry").await;
     rs.get_oplog_entry(None).await.unwrap();
 

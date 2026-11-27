@@ -109,9 +109,9 @@ pub enum AgentStart<Ctx: WorkerCtx> {
     Ended(CommandOutcome),
     /// The export of the invocation runs in the busy period of the agent.
     InFlight(BusyInvocation<Ctx>),
-    /// The invocation runs alone (a method that uses streams, an external tool or an
-    /// oplog-processor batch), and other invocations of the busy period are in flight, so it
-    /// waits for the end of the busy period. Nothing about it was recorded.
+    /// The invocation runs alone (an external tool or an oplog-processor batch), and other
+    /// invocations of the busy period are in flight, so it waits for the end of the busy
+    /// period. Nothing about it was recorded.
     WaitsForIdle,
 }
 
@@ -132,6 +132,10 @@ pub struct BusyInvocation<Ctx: WorkerCtx> {
 impl<Ctx: WorkerCtx> BusyInvocation<Ctx> {
     pub fn in_flight_mut(&mut self) -> &mut InFlightInvocation {
         &mut self.in_flight
+    }
+
+    pub fn key(&self) -> crate::durable_host::InvocationKey {
+        crate::durable_host::InvocationKey::Invocation(self.idempotency_key)
     }
 
     /// The invocation that replay left in flight, continued as a live invocation of the busy
@@ -422,11 +426,10 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                 Err(error) => return AgentStart::Ended(self.invocation_failure_recovery(&error)),
             }
         }
-        let runs_alone = self.uses_streams
-            || !matches!(
-                invocation.invocation,
-                AgentInvocation::AgentInitialization { .. } | AgentInvocation::AgentMethod { .. }
-            );
+        let runs_alone = !matches!(
+            invocation.invocation,
+            AgentInvocation::AgentInitialization { .. } | AgentInvocation::AgentMethod { .. }
+        );
         if runs_alone
             && start_in
                 == (StartIn::BusyPeriod {
@@ -565,6 +568,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             span_ids,
             span,
         } = busy;
+        self.uses_streams = recorder.uses_streams;
         let stepped = in_flight
             .step(&mut self.store.as_context_mut(), waited, &mut recorder)
             .instrument(span.clone())
@@ -1174,13 +1178,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         result: Result<InvokeResult, WorkerExecutorError>,
     ) -> CommandOutcome {
         let mut result = result;
-        if let Ok(outputs) = self
-            .store
-            .data()
-            .durable_ctx()
-            .schema_output_drain_monitor()
-            && let Some(error) = outputs.wait_for_failure().now_or_never()
-        {
+        if let Ok(Some(error)) = self.store.data().durable_ctx().schema_output_failure() {
             result = Err(error);
         }
         if let Ok(InvokeResult::Failed {
@@ -1208,8 +1206,8 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                 .dispose_trapped_guest_resources();
             match self
                 .store
-                .data()
-                .durable_ctx()
+                .data_mut()
+                .durable_ctx_mut()
                 .schema_output_drain_monitor()
             {
                 Ok(outputs) => {

@@ -2902,7 +2902,12 @@ runs. `InFlightInvocation::continue_at_return` runs the event loop until the gue
 `task.return` (`run_until_export_returns`); the export's task and its work stay in the Store, so
 the drain, a later event-loop run, continues them, and `InvocationCall::end` removes what the
 start installed. A busy period of the agent is a series of such runs, with
-the result recording, the `Settled` commit and admission done between them. The export's task
+the result recording, the `Settled` commit and admission done between them. A run that fails
+stops every invocation of the busy period: the step of the invocation whose code trapped
+(`InvocationAttribution::trapped`, from the fork's `TaskGroupHook::handle_trap`) takes the
+failure, or the oldest one when that is not known. Each invocation without a result then shows
+`retrying` under the agent's one retry state (the `Error` retries from the oldest invocation's
+`AgentInvocationStarted`), and a give-up fails all of them. The export's task
 certifies its runtime activity as a root (`RuntimeStore::certify_root`), so suspension and the
 deadlock check treat it as the root of the run. Then the invocation deadline is disarmed. Each
 invocation arms its own deadline (`InvocationDeadline`, a small `Armed`/`Fired`/`Disarmed` state
@@ -2966,7 +2971,23 @@ constructor and agent methods whose declared result contains no stream can recor
 (`records_result_at_return`): methods whose declared result contains a stream, snapshot save and load
 (including a manual update's), oplog-processor batches and external-tool invocations keep the
 settled path: their work settles before their terminal, and they write no
-`AgentInvocationSettled`. Of a constructor, only a success is recorded at the return. On a
+`AgentInvocationSettled`. On an agent that is not serial, methods that use streams do not take
+the settled path, which runs the whole Store until every guest task exited: they run in the busy
+period. After the export's return, `InFlightPhase::Draining` waits until the
+invocation's own work ended (its export task group, which holds the guest tasks that produce its
+streams, and its own store tasks) or the agent is idle; an agent error waits there first, so the
+producers of streams in the error run before it is mapped. `InFlightPhase::Materializing` then
+materializes the result in the invocation's streaming session as a task of the Store, and a result
+with streams produces again before `settle_after_own_work` settles the invocation's own schema
+producers and checks its schema outputs. The producers and output tasks are per invocation
+(`InvocationStreams` in `InvocationExecutionState`), so one invocation's settlement never settles a
+sibling's. A trap stops every invocation in flight, so it settles the producers of each of them as
+trapped, and the producers that agent-level work registered settle with the next settlement of an
+invocation (`Invocations::settle_producers`). In replay the terminal is read at that point
+(`ReplayState::get_oplog_entry_agent_invocation_terminal_in_open_anchor` with
+`TerminalRead::AfterOwnWork`), which waits while the head belongs to another open invocation. That
+wait for the invocation's own work is bounded by the agent's idle, not by
+`tail_work_settle_timeout`; on a serial agent the settled path keeps that bound. Of a constructor, only a success is recorded at the return. On a
 constructor error, `dispatch_call` first drains the background work through
 `run_guest_call_settled`, within the invocation deadline and `tail_work_settle_timeout`; the error
 then takes the constructor's fatal path (`unrecorded_at_return`) with no `awaits_settlement`
@@ -3176,9 +3197,14 @@ Owned async RPC activities become eligible after their grace period; the owner r
 other work vetoes. Owned timers (including the narrow P2 timer-only poll/block dispatcher) and
 promises provide deadline/activation evidence. This is not general P2 readiness adaptation.
 Durable source reads bind to their exact runtime transfer activity and retain the read future.
-Only an established source wait can be passive: locally registered external inline input and
-its descendants veto suspension; agent-hosted input, invocation output and attached downstream
-waits can qualify with a durable timed recheck. Active journaling, publication and settlement
+Only an established source wait can be passive. A wait for locally registered external inline
+input and its descendants (session-protocol input over gRPC or WebSocket, Durable Streams input
+slots) is a promise-like wait with no deadline of its own (`SourceWaitWake::OnInput`): every
+accepted external append wakes the owner through `DurableStreamStore::set_input_wake` and
+`ExactExistingDelivery::Resume`, and replay reads the committed input. Agent-hosted input,
+invocation output and attached downstream waits qualify with a durable timed recheck
+(`SourceWaitWake::Recheck`). The invocation has not returned, so a serial agent stays busy and its
+other calls stay pending. Active journaling, publication and settlement
 are not passive waits. Root/result return alone is not idle.
 `RuntimeStore::drive` persists the earliest timed wake, then revalidates the same activity revision
 and eligibility before committing timestamped suspension. Activity changes invalidate stale

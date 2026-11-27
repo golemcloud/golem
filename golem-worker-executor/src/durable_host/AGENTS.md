@@ -182,11 +182,13 @@ not add a feature-specific recovery path or immediate restart.
   not put a host task or a buffer between that durable input and the guest: what a host takes ahead
   of the body has no place among the body's recorded calls, and a replay then hands it over too
   early or, after a restart, in another order. In completed replay a read past the recorded journal
-  stays pending. A reader that is dropped cancels nothing; the end of the session cancels the unread
-  input. The records keep the session's attribution, so `has_visible_scope_descendant` consults the
-  cursor's `stream_observations` to see that such a body has started; do not send it through the
-  empty-scope shortcut. Only a native body (`EntityActivationSource::Host`) gets an attachment that
-  a host task fills.
+  stays pending. In incomplete replay it takes live input only after the natural replay tail and
+  after the body claimed every call it recorded: the cursor moves past an unclaimed `Start`, so the
+  tail alone can come before a call that the body still makes. A reader that is dropped cancels
+  nothing; the end of the session cancels the unread input. The records keep the session's
+  attribution, so `has_visible_scope_descendant` consults the cursor's `stream_observations` to see
+  that such a body has started; do not send it through the empty-scope shortcut. Only a native
+  body (`EntityActivationSource::Host`) gets an attachment that a host task fills.
 
 ## Entity bodies and tool invocations
 
@@ -272,8 +274,11 @@ busy period's event loop, which runs such work where its entries lie, and reads 
 `AgentInvocationStarted` only when it is at the cursor's head
 (`ReplayState::wait_for_agent_invocation_started_at_head`, which consumes nothing but hints that
 no work owns). Agent-level work reads the agent-level entry, never the entry of the invocation
-the loop focuses (`Invocations::key`). Host work that the event loop polls outside any task,
-such as the consumption observer of a native stream read, still runs as the invocation the loop
+the loop focuses (`Invocations::key`). A stream read observer, which Wasmtime runs later and
+outside the reading task, runs under the attribution captured when the read registered it, and a
+host stream that the event loop polls keeps the invocation of the guest thread that last polled it
+(`Attributed`), so a read records for the invocation that made it, whichever invocation the loop
+runs. Other host work that the event loop polls outside any task runs as the invocation the loop
 runs (`run_event_loop_until`). The settled path settles that work before `AgentInvocationFinished`.
 Work that must survive a restart belongs in the oplog, not in a task.
 

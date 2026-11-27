@@ -383,9 +383,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             tool_frontends,
             host_initiations: None,
             schema_producers: stream_outcome::ProducerOutcomeScope::new(worker.tasks.clone()),
-            schema_output_tasks: Mutex::new(Some(
-                crate::worker::tasks::NativeReconstructionTasks::new(&worker.tasks)?,
-            )),
+            schema_output_tasks: Mutex::new(Some(Vec::new())),
             owner_execution,
             runtime_suspension: None,
             guest_imports: Default::default(),

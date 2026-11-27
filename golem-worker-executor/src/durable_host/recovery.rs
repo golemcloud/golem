@@ -60,9 +60,6 @@ struct BegunReplay<Ctx: WorkerCtx> {
     kind: AgentInvocationKind,
     worker: Arc<Worker<Ctx>>,
     uses_streams: bool,
-    /// Whether it records its result at the export's return. In the overlapping mode such an
-    /// invocation replays in the busy period of the agent.
-    records_at_return: bool,
     recorded_local_failure: Option<OplogIndex>,
     /// The spans of its invocation context, which replay removes at its end.
     span_ids: Vec<SpanId>,
@@ -290,8 +287,18 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                         Ok(BusyStop::Drained(index)) => {
                             ReplayNext::Step(index, Ok(Waited::Drained))
                         }
-                        // A failed run stops the oldest invocation of the busy period.
-                        Err(error) if !busy.is_empty() => ReplayNext::Step(0, Err(error)),
+                        // A failed run stops the invocation whose code trapped, as live.
+                        Err(error) if !busy.is_empty() => {
+                            let index = store
+                                .as_context()
+                                .data()
+                                .durable_ctx()
+                                .attribution
+                                .trapped_among(busy.iter().map(|invocation| {
+                                    InvocationKey::Invocation(invocation.replay.idempotency_key)
+                                }));
+                            ReplayNext::Step(index, Err(error))
+                        }
                         Err(GuestCallSettlementError::Infrastructure(error)) => break Err(error),
                         Err(
                             GuestCallSettlementError::Trap(error)
@@ -344,15 +351,17 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                         };
                         let span = replay.span.clone();
                         let live_at_start = store.as_context().data().durable_ctx().is_live();
+                        let stream_session = replay.uses_streams.then_some(replay.idempotency_key);
                         // The read of the start can consume a `SuccessfulUpdate` that changes
                         // the mode, so the invocation runs in the mode after its start.
                         let overlapping = replay_state.invocation_overlap().await
                             == InvocationOverlap::Overlapping;
-                        if overlapping && replay.records_at_return {
+                        if overlapping && lowered.runs_in_busy_period(stream_session.as_ref()) {
                             match InFlightInvocation::start_replayed(
                                 lowered,
                                 &mut store.as_context_mut(),
                                 instance,
+                                replay.uses_streams,
                             )
                             .instrument(span)
                             .await
@@ -371,13 +380,11 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                                 }
                             }
                         } else {
-                            let stream_session =
-                                replay.uses_streams.then_some(&replay.idempotency_key);
                             let result = invoke_observed_and_traced(
                                 lowered,
                                 store,
                                 instance,
-                                stream_session,
+                                stream_session.as_ref(),
                                 Some(&mut replay.recorder),
                             )
                             .instrument(span)
@@ -636,7 +643,6 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 kind,
                 worker,
                 uses_streams,
-                records_at_return,
                 recorded_local_failure,
                 span_ids: local_span_ids
                     .into_iter()

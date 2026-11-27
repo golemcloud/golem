@@ -25,8 +25,8 @@ use crate::durable_host::durable_stream::{
     ProducerOutputRegistration, ProducerOutputSource, ProducerRegistrationRequest,
     RecoveredMappings, ResultMaterializationState, ResultStreamRegistration,
     RoutedAttachedStreamSegmentSource, RoutedStreamAttachmentControl, SessionControlMetadata,
-    SessionError, StreamAttachmentConsumerProbe, StreamAttachmentControl, StreamSegmentSource,
-    StreamStoreError, StreamWriteAdmission, StreamWriteContext,
+    SessionError, SourceWaitWake, StreamAttachmentConsumerProbe, StreamAttachmentControl,
+    StreamSegmentSource, StreamStoreError, StreamWriteAdmission, StreamWriteContext,
 };
 use crate::durable_host::input_observation::{
     EnqueueInputObservation, InputObservationDelivery, InputReadObserver as StreamReadObserver,
@@ -738,7 +738,7 @@ enum ForwardedDurableInputReference {
 
 enum DurableStreamReader {
     Owned {
-        source_wait_can_suspend: bool,
+        source_wait_wake: SourceWaitWake,
         reader: Box<DurableCatchUpReader>,
         source: Arc<DurableStreamStore>,
         handle: Box<DurableStreamHandle>,
@@ -873,6 +873,7 @@ struct PrepareInputObservation {
     guest_order: Option<super::replay_state::GuestReadOrder>,
     runtime: Option<Arc<crate::worker::suspension::RuntimeStore>>,
     activity: TailActivity,
+    incomplete_body: Option<OplogIndex>,
     result: oneshot::Sender<Result<StreamReadObserver, WorkerExecutorError>>,
     runtime_teardown: Arc<dyn Fn() -> bool + Send + Sync>,
     cleanup_sink: mpsc::UnboundedSender<DropEvent>,

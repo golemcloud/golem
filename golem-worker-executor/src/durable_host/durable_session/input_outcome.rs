@@ -5,6 +5,7 @@
 // You may obtain a copy of the License at http://license.golem.cloud/LICENSE
 
 use super::*;
+use crate::durable_host::attribution::Attributed;
 use crate::durable_host::stream_outcome::encode_outcome;
 use wasmtime::component::{FutureProducer, FutureReader, TerminalConsumption};
 
@@ -63,8 +64,8 @@ impl DurableInputProducer {
     ) -> wasmtime::Result<(Self, FutureReader<wire::StreamOutcome>)> {
         let (sender, completion) = oneshot::channel();
         let observer: Arc<std::sync::Mutex<Option<StreamReadObserver>>> = Default::default();
-        let mut future = FutureReader::new(
-            &mut *store,
+        let producer = Attributed::new(
+            store.data().durable_ctx().attribution.clone(),
             InputOutcomeProducer {
                 completion: Some(completion),
                 streams: self.input.streams.clone(),
@@ -75,7 +76,8 @@ impl DurableInputProducer {
                 observer: observer.clone(),
                 runtime_teardown: self.runtime_teardown.clone(),
             },
-        )?;
+        );
+        let mut future = FutureReader::new(&mut *store, producer)?;
         future.register_terminal_observer(&mut *store, move |consumption| {
             if let Some(observer) = observer.lock().expect("input outcome observer lock").take() {
                 let _ = observer(if consumption == TerminalConsumption::Delivered {
@@ -191,6 +193,7 @@ impl<Ctx: WorkerCtx> FutureProducer<Ctx> for InputOutcomeProducer {
             let guest_order = ctx.guest_read_order();
             let runtime = ctx.runtime_suspension.clone();
             let activity = ctx.tail_work_tracker().activity();
+            let incomplete_body = ctx.incomplete_entity_body();
             let runtime_teardown = self.runtime_teardown.clone();
             let cleanup_sink = ctx
                 .state
@@ -226,6 +229,7 @@ impl<Ctx: WorkerCtx> FutureProducer<Ctx> for InputOutcomeProducer {
                             guest_order,
                             runtime,
                             activity,
+                            incomplete_body,
                             result,
                             runtime_teardown,
                             cleanup_sink,
@@ -252,7 +256,13 @@ impl<Ctx: WorkerCtx> FutureProducer<Ctx> for InputOutcomeProducer {
                 .fail_stream_observation(index)
                 .into()));
         }
-        *self.observer.lock().expect("input outcome observer lock") = Some(observer);
+        // Wasmtime runs the terminal observer later, outside the reading task: it records the
+        // read for the invocation that made it (Rule 18).
+        let reader = ctx.attribution.capture();
+        *self.observer.lock().expect("input outcome observer lock") =
+            Some(Box::new(move |consumption| {
+                reader.with(|| observer(consumption))
+            }));
         Poll::Ready(Ok(self.outcome.take()))
     }
 }

@@ -53,9 +53,16 @@ rewinding a cursor.
   the loop commits a deferred `Settled` itself before other work, before it waits for a command
   or a permit, and when it exits (`commit_deferred_settlement`). The start of the next
   invocation (payload hydration, scope card, instance lock) runs with `Settled` buffered and the
-  status `Running`. Stream inputs do not delay the terminal: reads after the return are background work, and an input still open at the drain's end ends consumer-cancelled before `Settled`. Session completion waits for every input terminal, including forwarded inputs. Methods whose declared result type contains a stream, snapshot save and load (including a manual update's),
-  oplog-processor batches and external-tool invocations keep the settled path: they settle their
-  active durable-call work before their terminal (`tail_work.rs`) and write no `Settled`. A
+  status `Running`. Stream inputs do not delay the terminal: reads after the return are
+  background work, and an input still open at the drain's end ends consumer-cancelled before
+  `Settled`. Session completion waits for every input terminal, including forwarded inputs.
+  Snapshot save and load (including a manual update's), oplog-processor
+  batches and external-tool invocations keep the settled path: they settle their active
+  durable-call work before their terminal (`tail_work.rs`) and write no `Settled`. Methods whose
+  declared result type contains a stream keep the settled path on a serial agent; on an
+  agent that is not serial they run in the busy period and record their terminal after their own
+  work, the materialization of their result and the settlement of their own schema producers
+  (`InFlightPhase::Draining`, `Materializing`), and write no `Settled` either. A
   failure during the drain never replaces the recorded result: a trap reconstructs under the retry
   policy, and an interrupt or suspension stops the agent until it resumes and reconstructs; giving
   up fails the agent and the queued invocations, an interrupt fails the queued invocations, and

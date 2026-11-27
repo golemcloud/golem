@@ -399,8 +399,9 @@ pub struct DurableWorkerCtx<Ctx: WorkerCtx> {
     producer_disposal_tasks: Option<crate::worker::tasks::NativeReconstructionTasks>,
     pub(crate) tool_frontends: Option<Arc<stream_transport::ToolFrontendScope>>,
     pub(crate) host_initiations: Option<Arc<concurrent::initiation_owner::InitiationOwner<Ctx>>>,
-    pub(crate) schema_producers: stream_outcome::ProducerOutcomeScope,
-    schema_output_tasks: Mutex<Option<crate::worker::tasks::NativeReconstructionTasks>>,
+    schema_producers: stream_outcome::ProducerOutcomeScope,
+    /// The owners of the invocations' schema output tasks; teardown takes and stops them.
+    schema_output_tasks: Mutex<Option<Vec<Arc<crate::worker::tasks::NativeReconstructionTasks>>>>,
     owner_execution: Arc<OwnerExecution>,
     pub(crate) runtime_suspension: Option<Arc<crate::worker::suspension::RuntimeStore>>,
     pub(crate) guest_imports: Arc<durability::GuestImportNumbering>,

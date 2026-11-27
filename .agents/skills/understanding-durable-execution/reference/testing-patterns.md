@@ -773,8 +773,10 @@ permit through selected packed reads, consumer-journal commit and nested mapping
 adding polls or wakes. It distinguishes entered Pending from never-polled Drop and keeps ordinal
 zero through interruption. Other body tests distinguish source errors, real End and missing-terminal
 failure. `external_inline_demand_interrupt_preserves_ordinal_and_journal` exercises the full
-ExternalInlineInput branch that cannot suspend, including an ignored suspension wait and mandatory
-journal completion after source selection. These tests do not change native read cancellation or replay.
+ExternalInlineInput branch, including mandatory journal completion after source selection.
+`tests/rpc.rs::consumed_input_boundary` shows the agent suspending while external input is
+outstanding and the next item reloading it; `a_stream_input_wait_on_a_serial_agent_keeps_a_second_call_pending`
+shows that the suspended wait keeps a serial agent busy. These tests do not change native read cancellation or replay.
 
 The native `durable_native_stdin_memory_quota_preserves_accepted_session` has a different scope.
 Accepted can precede remaining ingress startup calls. Before applying exhaustion, the test subscribes
