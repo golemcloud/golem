@@ -55,7 +55,10 @@ pub use golem_test_framework::dsl::invocation_session::{
 };
 pub use local_http_server::LocalHttpServer;
 pub use oplog_shape::OplogShape;
-pub use oplog_view::{CallRecord, InvocationRecord, OplogView};
+pub use oplog_view::{
+    CallRecord, InvocationCounts, InvocationRecord, OplogView, StoredInvocationRecord,
+    StoredOplogView,
+};
 pub use restart::Teardown;
 pub use rpc_decorator::{DecoratedRpc, RpcDecorator};
 pub use tool_deployment::ToolDeployment;

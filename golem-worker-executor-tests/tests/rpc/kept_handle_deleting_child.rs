@@ -281,7 +281,7 @@ async fn kept_call_during_gated_deletion(
     let mut results = Vec::new();
     for method in KEPT_RPC_CALLS {
         let result = within(
-            TERMINAL_TIMEOUT,
+            CALL_TIMEOUT,
             format!("{method} while the deletion is gated"),
             executor.invoke_and_await_typed::<Result<(), String>>(
                 &caller_component,
@@ -296,7 +296,7 @@ async fn kept_call_during_gated_deletion(
     // The pinned schedule path reads the child's status after it resolves the cached
     // generation, whose state actor the deletion may have stopped.
     let schedule = match within(
-        TERMINAL_TIMEOUT,
+        CALL_TIMEOUT,
         "kept_agent_rpc_schedule_result while the deletion is gated",
         executor.invoke_and_await_agent(
             &caller_component,
@@ -514,7 +514,7 @@ async fn pinned_call_racing_deletion(
         data_value!("increment"),
     );
     within(
-        TERMINAL_TIMEOUT,
+        CALL_TIMEOUT,
         "the pinned call to reach its gate",
         gate.entered.acquire(),
     )
@@ -536,7 +536,7 @@ async fn pinned_call_racing_deletion(
         async move { executor.delete_worker(&counter_worker).await }.in_current_span()
     });
     within(
-        TERMINAL_TIMEOUT,
+        CALL_TIMEOUT,
         "the deletion to reach the gated stage",
         hook.entered.acquire(),
     )
@@ -545,7 +545,7 @@ async fn pinned_call_racing_deletion(
 
     gate.release.add_permits(1);
     let result = within(
-        TERMINAL_TIMEOUT,
+        CALL_TIMEOUT,
         format!("{method} while the deletion is gated"),
         call,
     )

@@ -46,8 +46,8 @@ use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::SpanId;
 use golem_common::model::oplog::payload::HostRequestGolemRpcInvoke;
 use golem_common::model::oplog::{
-    CreateRequest, OplogEntry, OplogIndex, PublicAgentInvocation, PublicOplogEntry,
-    PublicOplogEntryWithIndex, PublicSpanOutcome,
+    OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
+    PublicSpanOutcome,
 };
 use golem_common::model::{
     AgentEvent, AgentFingerprint, AgentId, AgentStatus, IdempotencyKey, InvocationId,
@@ -63,7 +63,7 @@ use golem_schema::proto::golem::schema::{
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
 use golem_test_framework::dsl::{
-    AgentResult, GATE_TIMEOUT, OutputLedger, SETTLE_TIMEOUT, TestDsl, within,
+    AgentResult, CALL_TIMEOUT, GATE_TIMEOUT, OutputLedger, SETTLE_TIMEOUT, TestDsl, within,
 };
 use golem_worker_executor::model::ExecutionStatus;
 use golem_worker_executor::services::direct_invocation_auth::{
@@ -74,8 +74,8 @@ use golem_worker_executor::services::rpc::RpcError;
 use golem_worker_executor::worker::EvictionClass;
 use golem_worker_executor_test_utils::{
     DecoratedRpc, ExecutorTest, LastUniqueId, OplogView, PrecompiledComponent, RecordingRpc,
-    RemoteRpcEvidence, RpcCheckpoint, RpcDecorator, Teardown, TestContext, TestExecutorOverrides,
-    TestWorkerExecutor, WorkerExecutorTestDependencies, start,
+    RemoteRpcEvidence, RpcCheckpoint, RpcDecorator, StoredOplogView, Teardown, TestContext,
+    TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies, start,
     start_with_concurrent_agent_limit_and_overrides, start_with_overrides,
 };
 use golem_worker_executor_test_utils::{
@@ -140,8 +140,6 @@ const RESULT_TIMEOUT: Duration = Duration::from_secs(45);
 const RECOVERY_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long an unloaded agent may take to be loaded again by its own wake-up.
 const RELOAD_TIMEOUT: Duration = Duration::from_secs(15);
-/// How long a session may take to deliver a result or a terminal.
-const TERMINAL_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a short step, such as an interrupt or a first stream frame, may take.
 const SHORT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The pause between two polls of an agent, oplog or counter condition.
@@ -2215,22 +2213,6 @@ async fn expect_snapshot_rejected(
         }
     }
     panic!("missing divergence rejection of snapshot {at:?}");
-}
-
-/// The `Create` requests in the stored oplog of `agent_id`.
-async fn stored_create_requests(
-    executor: &TestWorkerExecutor,
-    agent_id: &AgentId,
-) -> Vec<CreateRequest> {
-    executor
-        .stored_oplog(agent_id)
-        .await
-        .into_iter()
-        .filter_map(|entry| match entry {
-            OplogEntry::Create { parameters, .. } => Some(parameters.create_request),
-            _ => None,
-        })
-        .collect()
 }
 
 /// The caller that a callee sees when an agent calls it: `root`, the caller of the root
@@ -5013,7 +4995,7 @@ async fn joined_origin_observer_receives_result_before_original_protocol_failure
     );
     let mut original = executor.open_unvalidated_session(start.clone()).await?;
     let original_accepted = original.accepted().await?;
-    let original_result = within(TERMINAL_TIMEOUT, "the original's Result", async {
+    let original_result = within(CALL_TIMEOUT, "the original's Result", async {
         loop {
             let response = original
                 .next()
@@ -5032,7 +5014,7 @@ async fn joined_origin_observer_receives_result_before_original_protocol_failure
     original
         .send_unvalidated(invocation_request::Request::Start(start))
         .await?;
-    within(TERMINAL_TIMEOUT, "the original's failed Finished", async {
+    within(CALL_TIMEOUT, "the original's failed Finished", async {
         loop {
             let response = original
                 .next()
@@ -5062,7 +5044,7 @@ async fn joined_origin_observer_receives_result_before_original_protocol_failure
     assert!(observer_accepted.joined_origin_observer);
     assert!(observer_accepted.attachment_id.is_none());
     let mut saw_result = false;
-    let failure = within(TERMINAL_TIMEOUT, "the observer's failed Finished", async {
+    let failure = within(CALL_TIMEOUT, "the observer's failed Finished", async {
         loop {
             let response = observer
                 .next()
@@ -5242,7 +5224,7 @@ async fn joined_origin_observer_disconnect_and_control_do_not_detach_original(
         }
         original.send_input(1, 0, SchemaValue::U32(7)).await?;
         original.finish_input(1, 1).await?;
-        let result = within(TERMINAL_TIMEOUT, "the original's Result", async {
+        let result = within(CALL_TIMEOUT, "the original's Result", async {
             loop {
                 let response = original
                     .next()
@@ -7048,7 +7030,7 @@ async fn forks_of_agent_rpc_outputs_finish_without_inherited_attachments(
         // This queued invocation can finish only after the fork's open output has drained.
         assert_eq!(
             within(
-                TERMINAL_TIMEOUT,
+                CALL_TIMEOUT,
                 "the queued invocation on the fork",
                 crate::agent::invoke_and_await_agent_by_id(
                     &executor,
@@ -8591,7 +8573,7 @@ async fn rpc_suspension_retries_after_concurrent_http_wait_finishes(
     executor
         .wait_for_oplog(
             &caller,
-            TERMINAL_TIMEOUT,
+            CALL_TIMEOUT,
             "the RPC suspension retry after HTTP completed",
             |oplog| {
                 oplog

@@ -1318,6 +1318,10 @@ pub fn stdout_events(events: impl Iterator<Item = LogEvent>) -> Vec<String> {
 /// How long a test waits for a gate or signal it armed itself; such a wait ends almost at once.
 pub const GATE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a test waits for one executor call, a status change or a gate entry that the
+/// executor reaches on its own.
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// How long a test waits for an agent or oplog state that needs a reconstruction or a full
 /// invocation to reach.
 pub const SETTLE_TIMEOUT: Duration = Duration::from_secs(30);

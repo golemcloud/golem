@@ -24,15 +24,15 @@ use golem_api_grpc::proto::golem::worker::{
 use golem_api_grpc::proto::golem::workerexecutor;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     CancelInvocationRequest, CompletePromiseRequest, ConnectWorkerRequest, CreateWorkerRequest,
-    DeleteWorkerRequest, ForkWorkerRequest, GetAgentMetadataRequest, GetFileContentsRequest,
-    GetFileSystemNodeRequest, GetOplogEntryRequest, GetWorkersMetadataRequest,
-    GetWorkersMetadataSuccessResponse, InterruptWorkerRequest, ResolveRevertLastInvocationsRequest,
-    ResumeWorkerRequest, RevertWorkerRequest, SearchOplogRequest, UpdateWorkerRequest,
-    cancel_invocation_response, complete_promise_response, create_worker_response,
-    delete_worker_response, get_oplog_entry_response, get_oplog_response,
-    get_workers_metadata_response, interrupt_worker_response,
-    resolve_revert_last_invocations_response, resume_worker_response, revert_worker_response,
-    search_oplog_response, update_worker_response,
+    CreateWorkerResponse, CreateWorkerSuccessResponse, DeleteWorkerRequest, ForkWorkerRequest,
+    GetAgentMetadataRequest, GetFileContentsRequest, GetFileSystemNodeRequest,
+    GetOplogEntryRequest, GetWorkersMetadataRequest, GetWorkersMetadataSuccessResponse,
+    InterruptWorkerRequest, ResolveRevertLastInvocationsRequest, ResumeWorkerRequest,
+    RevertWorkerRequest, SearchOplogRequest, UpdateWorkerRequest, cancel_invocation_response,
+    complete_promise_response, create_worker_response, delete_worker_response,
+    get_oplog_entry_response, get_oplog_response, get_workers_metadata_response,
+    interrupt_worker_response, resolve_revert_last_invocations_response, resume_worker_response,
+    revert_worker_response, search_oplog_response, update_worker_response,
 };
 use golem_common::base_model::component_metadata::AgentTypeProvisionConfig;
 use golem_common::base_model::worker::TypedAgentConfigEntry;
@@ -1464,6 +1464,37 @@ impl TestWorkerExecutor {
         })
     }
 
+    /// Sends `request` to `create_worker` as it is. A success gives its success record, a
+    /// failure its typed error. Fails when the response has no result.
+    pub async fn send_create_worker(
+        &self,
+        request: CreateWorkerRequest,
+    ) -> anyhow::Result<Result<CreateWorkerSuccessResponse, WorkerExecutorError>> {
+        create_worker_outcome(
+            "create_worker",
+            self.client
+                .clone()
+                .create_worker(request)
+                .await?
+                .into_inner(),
+        )
+    }
+
+    /// As [`TestWorkerExecutor::send_create_worker`], for `prepare_worker`.
+    pub async fn send_prepare_worker(
+        &self,
+        request: CreateWorkerRequest,
+    ) -> anyhow::Result<Result<CreateWorkerSuccessResponse, WorkerExecutorError>> {
+        create_worker_outcome(
+            "prepare_worker",
+            self.client
+                .clone()
+                .prepare_worker(request)
+                .await?
+                .into_inner(),
+        )
+    }
+
     /// Creates an agent without a key from `constructor`, with the `env` overrides, as the worker
     /// service does after it issued the ID. `agent_id` must carry the type tag of the
     /// constructor's agent type; without it the agent gets a fresh ID.
@@ -1708,5 +1739,18 @@ impl TestWorkerExecutor {
         }
 
         Ok(result)
+    }
+}
+
+fn create_worker_outcome(
+    rpc: &str,
+    response: CreateWorkerResponse,
+) -> anyhow::Result<Result<CreateWorkerSuccessResponse, WorkerExecutorError>> {
+    match response.result {
+        None => Err(anyhow!("{rpc} returned no result")),
+        Some(create_worker_response::Result::Success(success)) => Ok(Ok(success)),
+        Some(create_worker_response::Result::Failure(error)) => Ok(Err(
+            WorkerExecutorError::try_from(error).map_err(anyhow::Error::msg)?,
+        )),
     }
 }

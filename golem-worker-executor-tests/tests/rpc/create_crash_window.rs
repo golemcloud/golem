@@ -162,7 +162,8 @@ async fn guest_create_without_a_key_reaches_the_same_agent_after_a_crash_before_
 
     // The child has one unkeyed create. It keeps the root caller of the invocation, here
     // anonymous, as the original caller, and has the creating agent as the immediate caller.
-    let creates = stored_create_requests(&executor, &child).await;
+    let child_oplog = executor.stored_oplog(&child).await;
+    let creates = child_oplog.create_requests();
     assert_eq!(creates.len(), 1);
     assert_eq!(creates[0].kind, CreateRequestKind::Unkeyed);
     assert_eq!(

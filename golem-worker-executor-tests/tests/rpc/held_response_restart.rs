@@ -701,7 +701,8 @@ async fn durable_rpc_activation_repeats_its_key_after_restart(
         activations[1], activations[0],
         "the repaired activation must reuse the key of the activation whose result was lost"
     );
-    let create_requests = stored_create_requests(&executor, &target.agent_id).await;
+    let target_oplog = executor.stored_oplog(&target.agent_id).await;
+    let create_requests = target_oplog.create_requests();
     assert_eq!(create_requests.len(), 1);
     assert_eq!(
         create_requests[0].kind,
