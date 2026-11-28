@@ -1,57 +1,34 @@
 use super::invocation::StartIn;
 use super::*;
 use crate::worker::persistence::starts_with_a_committed_start;
-use golem_common::model::InvocationId;
 
 impl SelectedWork {
-    /// The next work of the loop. While a busy period lasts (`busy`), resident requests and a
-    /// pending update wait for its end, and only the admission policy selects work.
-    #[allow(clippy::too_many_arguments)]
+    /// The next work of the loop. While a busy period lasts (`busy`), resident requests that
+    /// only read the Store run beside its invocations, a guest snapshot and a pending update
+    /// wait for its end, and nothing new starts while an update waits, so the busy period ends.
     pub(super) fn next(
-        queue: &mut VecDeque<QueuedWorkerInvocation>,
+        queue: &mut ResidentQueue,
         status: Arc<AgentStatusRecord>,
-        constructor_key: Option<&InvocationId>,
-        filesystem_turn_used: &mut bool,
         policy: &AdmissionPolicy,
         occupancy: Occupancy,
         busy: bool,
         now: Timestamp,
     ) -> Self {
         if busy {
+            if let Some(invocation) = queue.pop_work_beside_invocations() {
+                return Self::Resident(invocation);
+            }
+            if !status.pending_updates.is_empty() {
+                return Self::Idle(status);
+            }
             return match policy.next(&status.pending_invocations, occupancy, now) {
                 Admission::Start(pending) => Self::Durable(pending.clone()),
                 Admission::Wait(_) | Admission::NothingDue => Self::Idle(status),
             };
         }
-        let next_pending = status
-            .pending_invocations
-            .iter()
-            .find(|pending| pending.is_due(now));
-        let filesystem_request = matches!(
-            queue.front(),
-            Some(
-                QueuedWorkerInvocation::ReadFile { .. }
-                    | QueuedWorkerInvocation::GetFileSystemNode { .. }
-            )
-        );
-        // Creation reserves the constructor before ordinary invocation admission. A started
-        // constructor completes during replay instead of remaining in the pending queue.
-        let needs_initialization = filesystem_request
-            && constructor_key.is_some_and(|key| {
-                next_pending.is_some_and(|pending| pending.has_idempotency_key(key))
-            });
-        let pending_work = status.has_pending_work(now);
-        let yield_filesystem_turn = filesystem_request && *filesystem_turn_used && pending_work;
-        if !needs_initialization
-            && !yield_filesystem_turn
-            && let Some(invocation) = queue.pop_front()
-        {
-            if filesystem_request {
-                *filesystem_turn_used = true;
-            }
+        if let Some(invocation) = queue.pop_work() {
             return Self::Resident(invocation);
         }
-        *filesystem_turn_used = false;
         if !status.pending_updates.is_empty() {
             return Self::ApplyPendingUpdate;
         }
@@ -80,6 +57,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
     pub async fn run(&mut self) -> InnerInvocationLoopResult {
         let agent_id = self.owned_agent_id.agent_id;
         debug!(%agent_id, "Invocation queue loop started");
+        let _residency = EndResidencyOnDrop(self.parent.external_reads.clone());
 
         let mut final_decision = None;
         let mut unloaded_interrupt = None;
@@ -123,6 +101,11 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                 cleanup_failure: None,
                 filesystem_limit_update: None,
             };
+        }
+        {
+            let status = self.parent.get_last_known_status().await;
+            let mut queue = self.active.write().await;
+            self.publish_residency_once_initialized(&status, &mut queue);
         }
         if recovered_in_flight {
             self.deferred_wakeups
@@ -363,7 +346,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                 .active_count()
                 != 0;
         let mut queue = self.active.write().await;
-        queue.retain(|invocation| !invocation.is_abandoned());
+        queue.prune_abandoned();
         if let Err(error) = Worker::<Ctx>::ensure_not_failed(
             &self.parent.deps,
             &self.parent.owned_agent_id,
@@ -372,15 +355,10 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         )
         .await
         {
-            for invocation in queue.drain(..) {
-                invocation.fail(&error);
-            }
+            queue.fail_all(&error);
         }
 
-        let constructor_key =
-            self.parent.parsed_agent_id.as_ref().map(|_| {
-                InvocationId::constructor(self.parent.initial_worker_metadata.fingerprint)
-            });
+        self.publish_residency_once_initialized(&status, &mut queue);
         // An interrupt stops the busy period at its next run, so nothing starts before it.
         let interrupting = !self.busy.is_empty()
             && self
@@ -397,13 +375,42 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         Ok(SelectedWork::next(
             &mut queue,
             status,
-            constructor_key.as_ref(),
-            &mut self.filesystem_turn_used,
             &self.admission_policy,
             occupancy,
             !self.busy.is_empty(),
             Timestamp::now_utc(),
         ))
+    }
+
+    /// Publishes the resident filesystem generation for external reads and listings once the agent
+    /// is initialized: no constructor is pending and no constructor run is without a result. The
+    /// residency waits in `queue` get the publication as their answer; the caller holds the queue
+    /// lock, so no request queues a wait after it.
+    pub(super) fn publish_residency_once_initialized(
+        &self,
+        status: &AgentStatusRecord,
+        queue: &mut ResidentQueue,
+    ) {
+        let external_reads = &self.parent.external_reads;
+        if external_reads.resident().is_some() {
+            return;
+        }
+        let constructor_pending = self.parent.parsed_agent_id.is_some() && {
+            let key = golem_common::model::InvocationId::constructor(
+                self.parent.initial_worker_metadata.fingerprint,
+            );
+            status
+                .pending_invocations
+                .iter()
+                .any(|pending| pending.has_idempotency_key(&key))
+        };
+        if constructor_pending || Occupancy::new(&status.running, false) == Occupancy::Constructing
+        {
+            return;
+        }
+        if external_reads.publish(resident_generation_handle(self.filesystem)) {
+            queue.answer_residency_waits();
+        }
     }
 
     /// What the loop does when the oplog does not give what the next work needs: the status

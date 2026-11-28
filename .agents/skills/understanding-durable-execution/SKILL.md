@@ -15,7 +15,7 @@ Deeper material lives in `reference/`: `timelines.md` (worked oplog timelines), 
 (what recovery does for each crash window), `testing-patterns.md` (tests that fail under a wrong
 model), `streams.md` (durable streams and streaming invocations), `tools.md` (tool invocations
 and entity bodies), `retries.md` (in-function versus trap-based retries), and
-`filesystem-inspection.md` (exact-path live reads, shared scheduling and generation-pinned production).
+`filesystem-inspection.md` (exact-path live reads beside invocations and generation-pinned production).
 
 ## Three axioms
 

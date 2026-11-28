@@ -52,10 +52,9 @@ use crate::services::worker_proxy::WorkerProxy;
 use crate::services::{HasAll, NoAdditionalDeps, worker_enumeration};
 use crate::worker::{InvocationFailureDecision, Worker};
 use crate::workerctx::{
-    CallCountManagement, EntityInvocationManagement, ExternalOperations, FileSystemReading,
-    FuelManagement, InvocationContextManagement, InvocationHooks, InvocationManagement,
-    PreparedInstance, ResultRecordedAt, StatusManagement, UpdateManagement, WorkerCtx,
-    WorkerFilesystemContext,
+    CallCountManagement, EntityInvocationManagement, ExternalOperations, FuelManagement,
+    InvocationContextManagement, InvocationHooks, InvocationManagement, PreparedInstance,
+    ResultRecordedAt, StatusManagement, UpdateManagement, WorkerCtx, WorkerFilesystemContext,
 };
 use anyhow::Error;
 use async_trait::async_trait;
@@ -66,7 +65,7 @@ use golem_common::model::InterruptKind;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::account_usage::AccountUsagePeriod;
 use golem_common::model::agent::{AgentMode, ParsedAgentKey, ResolvedOwnerContext};
-use golem_common::model::component::{CanonicalFilePath, ComponentRevision};
+use golem_common::model::component::ComponentRevision;
 use golem_common::model::entity::{
     EntityInvocationScope, FilesystemCapability, InvocationExecutionMode, OwnerRuntime,
 };
@@ -83,7 +82,6 @@ use golem_common::resource_runtime::Uri;
 use golem_common::resource_runtime::{ResourceStore, ResourceTypeId};
 use golem_common::schema::SchemaValue;
 use golem_service_base::error::worker_executor::{GolemSpecificWasmTrap, WorkerExecutorError};
-use golem_service_base::model::GetFileSystemNodeResult;
 use golem_service_base::model::component::Component;
 use std::collections::HashSet;
 use std::future::Future;
@@ -905,15 +903,6 @@ impl UpdateManagement for Context {
                 bootstrap,
             )
             .await
-    }
-}
-
-impl FileSystemReading for Context {
-    async fn get_file_system_node(
-        &self,
-        path: &CanonicalFilePath,
-    ) -> Result<GetFileSystemNodeResult, WorkerExecutorError> {
-        self.durable_ctx.get_file_system_node(path).await
     }
 }
 

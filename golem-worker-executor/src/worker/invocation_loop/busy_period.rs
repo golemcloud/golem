@@ -21,11 +21,12 @@
 //! admit new work ([`run_busy_period`]). Between runs, the loop takes that invocation's step with
 //! the Store, then asks the admission policy again. A run that fails stops every invocation of
 //! the busy period: the step of the invocation whose code trapped, or of the oldest one when
-//! that is not known, takes the failure.
+//! that is not known, takes the failure, live and in replay.
 //!
-//! While the busy period lasts, resident requests and a pending update wait for its end, and so
-//! does an invocation that runs alone (an external tool or an oplog-processor batch); admission
-//! stops behind it.
+//! While the busy period lasts, resident requests that only read the Store run between its runs.
+//! A guest snapshot, a pending update and an invocation that runs alone (an external tool or an
+//! oplog-processor batch) wait for its end; admission stops behind a pending update and behind
+//! an invocation that runs alone, so the busy period ends. An interrupt stops it at its next run.
 
 use super::invocation::{AgentStart, BusyInvocation, BusyStep, StartIn};
 use super::*;

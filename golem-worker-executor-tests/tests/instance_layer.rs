@@ -4038,7 +4038,7 @@ async fn middleware_and_nested_tool_invocations_use_generic_slots_scopes_and_met
 #[test]
 #[timeout("120s")]
 #[tracing::instrument]
-async fn entity_filesystem_streams_share_root_and_block_executor_inspection(
+async fn entity_filesystem_streams_share_root_and_run_beside_executor_inspection(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
@@ -4131,28 +4131,20 @@ async fn entity_filesystem_streams_share_root_and_block_executor_inspection(
         .await
         .expect("filesystem-capable entity body must start")?;
 
-    let inspecting_executor = executor.clone();
-    let inspecting_worker = worker_id.clone();
-    let mut inspection = tokio::spawn(async move {
-        inspecting_executor
-            .get_file_contents(&inspecting_worker, "/entity-stream.bin")
-            .await
-    });
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(100), &mut inspection)
-            .await
-            .is_err(),
-        "executor filesystem inspection must not overlap a capable entity body"
-    );
+    // The inspection runs while the capable entity body holds the lane, and sees what it wrote
+    // in the owner's root.
+    let contents = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        executor.get_file_contents(&worker_id, "/entity-stream.bin"),
+    )
+    .await
+    .expect("executor filesystem inspection must not wait for a capable entity body")?;
+    assert_eq!(contents.len(), 131_072);
+    assert!(contents.iter().all(|byte| *byte == 0));
 
     let _ = release_body.send(());
     body.await_result(&root_id).await?;
     drop(root);
-    let contents = tokio::time::timeout(std::time::Duration::from_secs(10), inspection)
-        .await
-        .expect("inspection must resume after the entity returns the lane")??;
-    assert_eq!(contents.len(), 131_072);
-    assert!(contents.iter().all(|byte| *byte == 0));
     Ok(())
 }
 

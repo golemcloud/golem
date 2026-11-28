@@ -14,76 +14,89 @@
 
 use super::*;
 
-impl<Ctx: WorkerCtx> FileSystemReading for DurableWorkerCtx<Ctx> {
-    async fn get_file_system_node(
-        &self,
-        path: &CanonicalFilePath,
-    ) -> Result<GetFileSystemNodeResult, WorkerExecutorError> {
-        use crate::services::agent_filesystem as agent_fs;
+/// Lists the node at `path` in the filesystem generation of `generation_handle`: the node itself for
+/// a file, its entries for a directory. Symlinks are followed.
+pub async fn get_file_system_node<Adapter: crate::filesystem::sandbox::SandboxFilesystemAdapter>(
+    generation_handle: &FilesystemGenerationHandle<Adapter>,
+    path: &CanonicalFilePath,
+) -> Result<GetFileSystemNodeResult, WorkerExecutorError> {
+    use crate::services::agent_filesystem as agent_fs;
 
-        let generation_handle = self.filesystem_generation_handle();
-        let relative = PathBuf::from(path.to_rel_string());
-        let target = agent_fs::PathTarget::at_root(&generation_handle, relative.clone())
+    let relative = PathBuf::from(path.to_rel_string());
+    let target = agent_fs::PathTarget::at_root(generation_handle, relative.clone())
+        .map_err(|error| filesystem_read_error(path, error))?;
+    let attributes = match agent_fs::attributes(
+        generation_handle,
+        agent_fs::Target::Path(&target, agent_fs::Follow::Yes),
+    )
+    .map_err(|error| filesystem_read_error(path, error))?
+    .await
+    {
+        Ok(attributes) => attributes,
+        Err(error) if filesystem_error_is_not_found(&error) => {
+            return Ok(GetFileSystemNodeResult::NotFound);
+        }
+        Err(error) => return Err(filesystem_read_error(path, error)),
+    };
+
+    if attributes.kind == agent_fs::ObjectKind::File {
+        return Ok(GetFileSystemNodeResult::File(component_file_node(
+            relative, attributes,
+        )?));
+    }
+    if attributes.kind != agent_fs::ObjectKind::Directory {
+        return Ok(GetFileSystemNodeResult::NotFound);
+    }
+
+    let opened = agent_fs::open(
+        generation_handle,
+        target,
+        agent_fs::OpenOptions::Existing {
+            expected: agent_fs::ObjectKind::Directory,
+            access: agent_fs::AccessMode::Read,
+            follow: agent_fs::Follow::Yes,
+        },
+    )
+    .map_err(|error| filesystem_read_error(path, error))?
+    .await;
+    // The listing runs beside invocations, which may remove the directory meanwhile.
+    let opened = match opened {
+        Ok(opened) => opened,
+        Err(error) if filesystem_error_is_not_found(&error) => {
+            return Ok(GetFileSystemNodeResult::NotFound);
+        }
+        Err(error) => return Err(filesystem_read_error(path, error)),
+    };
+    let agent_fs::OpenNode::Directory(directory) = opened.node else {
+        return Err(filesystem_read_error(
+            path,
+            "the directory open returned a node that is not a directory",
+        ));
+    };
+    let entries = agent_fs::list_directory(generation_handle, &directory)
+        .map_err(|error| filesystem_read_error(path, error))?
+        .await
+        .map_err(|error| filesystem_read_error(path, error))?;
+    let mut result = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let entry_relative = relative.join(&entry.name);
+        let entry_target = agent_fs::PathTarget::at_root(generation_handle, entry_relative.clone())
             .map_err(|error| filesystem_read_error(path, error))?;
         let attributes = match agent_fs::attributes(
-            &generation_handle,
-            agent_fs::Target::Path(&target, agent_fs::Follow::Yes),
+            generation_handle,
+            agent_fs::Target::Path(&entry_target, agent_fs::Follow::Yes),
         )
         .map_err(|error| filesystem_read_error(path, error))?
         .await
         {
             Ok(attributes) => attributes,
-            Err(error) if filesystem_error_is_not_found(&error) => {
-                return Ok(GetFileSystemNodeResult::NotFound);
-            }
+            // An invocation removed the entry after the directory was read.
+            Err(error) if filesystem_error_is_not_found(&error) => continue,
             Err(error) => return Err(filesystem_read_error(path, error)),
         };
-
-        if attributes.kind == agent_fs::ObjectKind::File {
-            return Ok(GetFileSystemNodeResult::File(component_file_node(
-                relative, attributes,
-            )?));
-        }
-        if attributes.kind != agent_fs::ObjectKind::Directory {
-            return Ok(GetFileSystemNodeResult::NotFound);
-        }
-
-        let opened = agent_fs::open(
-            &generation_handle,
-            target,
-            agent_fs::OpenOptions::Existing {
-                expected: agent_fs::ObjectKind::Directory,
-                access: agent_fs::AccessMode::Read,
-                follow: agent_fs::Follow::Yes,
-            },
-        )
-        .map_err(|error| filesystem_read_error(path, error))?
-        .await
-        .map_err(|error| filesystem_read_error(path, error))?;
-        let agent_fs::OpenNode::Directory(directory) = opened.node else {
-            unreachable!("directory open returned a non-directory node")
-        };
-        let entries = agent_fs::list_directory(&generation_handle, &directory)
-            .map_err(|error| filesystem_read_error(path, error))?
-            .await
-            .map_err(|error| filesystem_read_error(path, error))?;
-        let mut result = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let entry_relative = relative.join(&entry.name);
-            let entry_target =
-                agent_fs::PathTarget::at_root(&generation_handle, entry_relative.clone())
-                    .map_err(|error| filesystem_read_error(path, error))?;
-            let attributes = agent_fs::attributes(
-                &generation_handle,
-                agent_fs::Target::Path(&entry_target, agent_fs::Follow::Yes),
-            )
-            .map_err(|error| filesystem_read_error(path, error))?
-            .await
-            .map_err(|error| filesystem_read_error(path, error))?;
-            result.push(component_file_node(entry_relative, attributes)?);
-        }
-        Ok(GetFileSystemNodeResult::Ok(result))
+        result.push(component_file_node(entry_relative, attributes)?);
     }
+    Ok(GetFileSystemNodeResult::Ok(result))
 }
 
 fn filesystem_error_is_not_found(error: &crate::services::agent_filesystem::Error) -> bool {

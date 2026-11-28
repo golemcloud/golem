@@ -668,42 +668,32 @@ fn scheduled_archive_remains_valid_after_the_oplog_advances() {
 
 #[test]
 fn cancelled_resident_requests_are_pruned_without_dropping_snapshots() {
-    let (sender, receiver) = tokio::sync::oneshot::channel();
-    let read = QueuedWorkerInvocation::ReadFile {
-        path: CanonicalFilePath::from_abs_str("/file").unwrap(),
-        selection: FileByteSelection::Full,
-        sender,
-    };
-    assert!(!read.is_abandoned());
-    drop(receiver);
-    let mut queue = VecDeque::from([read, QueuedWorkerInvocation::SaveSnapshot]);
-    queue.retain(|invocation| !invocation.is_abandoned());
+    let mut queue = resident_queue::ResidentQueue::default();
+    let wait = queue.wait_for_residency();
+    let (sender, wallet) = oneshot::channel();
+    queue.push_back(QueuedWorkerInvocation::GetWalletCards { sender });
+    queue.push_back(QueuedWorkerInvocation::SaveSnapshot);
+    assert_eq!(queue.len(), 3);
+    drop(wait);
+    drop(wallet);
+    queue.prune_abandoned();
     assert_eq!(queue.len(), 1);
-    assert!(matches!(queue[0], QueuedWorkerInvocation::SaveSnapshot));
+    assert!(matches!(
+        queue.pop_work(),
+        Some(QueuedWorkerInvocation::SaveSnapshot)
+    ));
 }
 
 #[test]
-async fn resident_filesystem_requests_receive_lifecycle_failures() {
+async fn residency_waits_receive_lifecycle_failures_and_survive_readiness_resolution() {
+    let mut queue = resident_queue::ResidentQueue::default();
+    let kept = queue.wait_for_residency();
+    queue.resolve_readiness_awaiters(None);
+    assert_eq!(queue.len(), 1);
     let error = WorkerExecutorError::runtime("initialization failed");
-    let (sender, receiver) = tokio::sync::oneshot::channel();
-    QueuedWorkerInvocation::ReadFile {
-        path: CanonicalFilePath::from_abs_str("/file").unwrap(),
-        selection: FileByteSelection::Full,
-        sender,
-    }
-    .fail(&error);
-    assert!(matches!(
-        receiver.await.unwrap(),
-        Err(FileReadError::Lifecycle)
-    ));
-
-    let (sender, receiver) = oneshot::channel();
-    QueuedWorkerInvocation::GetFileSystemNode {
-        path: CanonicalFilePath::from_abs_str("/file").unwrap(),
-        sender,
-    }
-    .fail(&error);
-    assert!(matches!(receiver.await.unwrap(), Err(actual) if actual == error));
+    queue.resolve_readiness_awaiters(Some(&error));
+    assert!(queue.is_empty());
+    assert!(matches!(kept.await.unwrap(), Err(actual) if actual == error));
 }
 
 #[test]

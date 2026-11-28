@@ -52,6 +52,7 @@ use authorization::context::{
 pub(crate) use error_history::{last_error, recover_stderr_logs};
 #[cfg(test)]
 use filesystem::component_file_node;
+pub(crate) use filesystem::get_file_system_node;
 #[cfg(test)]
 use invocation::{
     FailureAttribution, drain_give_up_retry_state, ephemeral_terminal_decision,
@@ -238,9 +239,9 @@ use crate::worker::start_outcome::{self, BaselineRole, SnapshotRecoveryResult};
 use crate::worker::status::{StatusError, calculate_last_known_status_with_checkpoint};
 use crate::worker::{InvocationFailureDecision, RetryDecision, Worker};
 use crate::workerctx::{
-    ExternalOperations, FileSystemReading, InvocationContextManagement, InvocationHooks,
-    InvocationManagement, PreparedInstance, PublicWorkerIo, ResultRecordedAt, StatusManagement,
-    UpdateManagement, WorkerCtx,
+    ExternalOperations, InvocationContextManagement, InvocationHooks, InvocationManagement,
+    PreparedInstance, PublicWorkerIo, ResultRecordedAt, StatusManagement, UpdateManagement,
+    WorkerCtx,
 };
 use anyhow::anyhow;
 use async_trait::async_trait;
@@ -799,12 +800,6 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
     pub fn filesystem_capability(&self) -> FilesystemCapability {
         self.filesystem
-    }
-
-    pub(crate) async fn acquire_owner_filesystem_inspection(
-        &self,
-    ) -> Result<crate::worker::owner_lane::OwnerLaneExclusiveGuard, WorkerExecutorError> {
-        Ok(self.owner_execution.lane().acquire_exclusive().await)
     }
 
     pub fn created_by(&self) -> AccountId {

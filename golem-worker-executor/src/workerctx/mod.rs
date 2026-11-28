@@ -50,7 +50,7 @@ use golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId
 use golem_common::model::InterruptKind;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::{AgentMode, ParsedAgentKey, ResolvedOwnerContext};
-use golem_common::model::component::{CanonicalFilePath, ComponentRevision};
+use golem_common::model::component::ComponentRevision;
 use golem_common::model::entity::{
     EntityInvocationScope, FilesystemCapability, InvocationExecutionMode, OwnerRuntime,
 };
@@ -65,7 +65,6 @@ use golem_common::model::{
 use golem_common::resource_runtime::ResourceStore;
 use golem_common::schema::SchemaValue;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
-use golem_service_base::model::GetFileSystemNodeResult;
 use golem_service_base::model::component::Component;
 use std::collections::HashSet;
 use std::sync::{Arc, Weak};
@@ -200,7 +199,6 @@ pub trait WorkerCtx:
     + ExternalOperations<Self>
     + ResourceStore
     + UpdateManagement
-    + FileSystemReading
     + InvocationContextManagement
     + EntityInvocationManagement
     + DurableWorkerCtxView<Self>
@@ -675,15 +673,6 @@ pub trait PublicWorkerIo {
     /// Gets the event service created for the worker, which can be used to
     /// subscribe to worker events.
     fn event_service(&self) -> Arc<dyn WorkerEventService + Send + Sync>;
-}
-
-/// Trait used for reading worker filesystem. The worker will not be running any invocations when methods of this trait are called,
-/// so not locking is needed in the implementation.
-pub trait FileSystemReading {
-    fn get_file_system_node(
-        &self,
-        path: &CanonicalFilePath,
-    ) -> impl Future<Output = Result<GetFileSystemNodeResult, WorkerExecutorError>> + Send;
 }
 
 /// Functions to manipulate and query the current invocation context

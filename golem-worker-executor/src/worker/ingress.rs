@@ -1671,16 +1671,21 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
         result
     }
+    /// Lists the node at `path`. The listing runs on the caller's task beside the invocations of the
+    /// agent and sees its files as they are, partial writes included.
     pub async fn get_file_system_node(
         self: &Arc<Self>,
         path: CanonicalFilePath,
     ) -> Result<GetFileSystemNodeResult, WorkerExecutorError> {
-        let (sender, receiver) = oneshot::channel();
-        self.enqueue_filesystem_request(QueuedWorkerInvocation::GetFileSystemNode { path, sender })
-            .await?;
-        receiver
-            .await
-            .map_err(|_| WorkerExecutorError::runtime("Filesystem inspection stopped"))?
+        loop {
+            let reads = self.await_resident_reads().await?;
+            let result = crate::durable_host::get_file_system_node(reads.generation(), &path).await;
+            // A residency that ended under the listing leaves it for the next residency.
+            if result.is_err() && self.external_reads.ended(&reads) {
+                continue;
+            }
+            return result;
+        }
     }
     /// Refuses an inspection that would be the first start of an ephemeral agent: it would run
     /// the constructor before a schedule whose commit the caller may still be repairing. A
@@ -1711,47 +1716,56 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
     }
 
-    pub(in crate::worker) async fn enqueue_filesystem_request(
+    /// The published residency that an external read or listing runs against. Without one the
+    /// request waits in the queue, which starts an unloaded worker, until the invocation loop
+    /// publishes one. The loop publishes under the queue lock, so a request either finds the
+    /// residency or is answered by its publication.
+    async fn await_resident_reads(
         self: &Arc<Self>,
-        invocation: QueuedWorkerInvocation,
-    ) -> Result<(), WorkerExecutorError> {
-        let instance_guard = self.lock_non_stopping_worker().await;
+    ) -> Result<external_reads::ResidentReads, WorkerExecutorError> {
+        loop {
+            let instance_guard = self.lock_non_stopping_worker().await;
 
-        if instance_guard.ensure_not_deleting().is_err() {
-            return Err(WorkerExecutorError::invalid_request(
-                "Cannot access filesystem of a deleting worker",
-            ));
-        };
-        if self.owner_retirement_requested.is_cancelled() {
-            return Err(self.retirement_error());
+            if instance_guard.ensure_not_deleting().is_err() {
+                return Err(WorkerExecutorError::invalid_request(
+                    "Cannot access filesystem of a deleting worker",
+                ));
+            };
+            if self.owner_retirement_requested.is_cancelled() {
+                return Err(self.retirement_error());
+            }
+
+            if let Some(err) = instance_guard.startup_failure() {
+                return Err(err.clone());
+            }
+
+            let status = self.state_actor.try_status().await?;
+            Self::ensure_not_failed(&self.deps, &self.owned_agent_id, self.agent_mode(), &status)
+                .await?;
+
+            let mut queue = self.queue.write().await;
+            if let Some(reads) = self.external_reads.resident() {
+                return Ok(reads);
+            }
+            let receiver = queue.wait_for_residency();
+            drop(queue);
+
+            if let WorkerInstance::Running(running) = instance_guard.state() {
+                running.sender.send(WorkerCommand::WorkAvailable).unwrap();
+            };
+
+            let needs_start = matches!(instance_guard.state(), WorkerInstance::Unloaded { .. });
+            drop(instance_guard);
+            if needs_start {
+                Self::start_if_needed(self.clone()).await?;
+            }
+            receiver
+                .await
+                .map_err(|_| WorkerExecutorError::runtime("Filesystem inspection stopped"))??;
         }
-
-        if let Some(err) = instance_guard.startup_failure() {
-            return Err(err.clone());
-        }
-
-        let status = self.state_actor.try_status().await?;
-        Self::ensure_not_failed(&self.deps, &self.owned_agent_id, self.agent_mode(), &status)
-            .await?;
-
-        let mut queue = self.queue.write().await;
-        queue.retain(|invocation| !invocation.is_abandoned());
-        queue.push_back(invocation);
-        drop(queue);
-
-        if let WorkerInstance::Running(running) = instance_guard.state() {
-            running.sender.send(WorkerCommand::WorkAvailable).unwrap();
-        };
-
-        let needs_start = matches!(instance_guard.state(), WorkerInstance::Unloaded { .. });
-        drop(instance_guard);
-        if needs_start {
-            Self::start_if_needed(self.clone()).await?;
-        }
-        Ok(())
     }
-    /// The number of transient commands, such as file reads, listings and wallet reads, that
-    /// wait in the worker's queue.
+    /// The number of transient commands, such as wallet reads and the residency waits of file
+    /// reads and listings, that wait in the worker's queue.
     #[doc(hidden)]
     pub async fn queued_command_count_for_test(&self) -> usize {
         self.queue.read().await.len()
@@ -1771,10 +1785,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
         let (sender, receiver) = oneshot::channel();
 
-        let mut queue = self.queue.write().await;
-        queue.retain(|invocation| !invocation.is_abandoned());
-        queue.push_back(QueuedWorkerInvocation::GetWalletCards { sender });
-        drop(queue);
+        self.queue
+            .write()
+            .await
+            .push_back(QueuedWorkerInvocation::GetWalletCards { sender });
 
         if let WorkerInstance::Running(running) = instance_guard.state() {
             running.sender.send(WorkerCommand::WorkAvailable).unwrap();
@@ -1809,6 +1823,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         wallet.retain(|card| !revoked_cards.contains(&card.card_id()));
         Ok(wallet)
     }
+    /// Reads the file at `path`. The read runs beside the invocations of the agent and sees its
+    /// files as they are, partial writes included. A worker task copies the selected bytes into the
+    /// bounded body of the response, which streams after the head is returned.
     pub async fn read_file(
         self: &Arc<Self>,
         path: CanonicalFilePath,
@@ -1816,16 +1833,30 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     ) -> Result<FileReadResponse, FileReadError> {
         validate_file_read_path(path.as_abs_str())?;
         selection.validate()?;
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        self.enqueue_filesystem_request(QueuedWorkerInvocation::ReadFile {
-            path,
-            selection,
-            sender,
-        })
-        .await
-        .map_err(|_| FileReadError::Lifecycle)?;
-
-        receiver.await.map_err(|_| FileReadError::Lifecycle)?
+        loop {
+            let reads = self
+                .await_resident_reads()
+                .await
+                .map_err(|_| FileReadError::Lifecycle)?;
+            let (sender, head) = tokio::sync::oneshot::channel();
+            let generation = reads.generation().clone();
+            let read_path = path.clone();
+            self.tasks.spawn(async move {
+                crate::services::agent_filesystem::produce_file_read(
+                    &generation,
+                    read_path.as_abs_str(),
+                    selection,
+                    sender,
+                )
+                .await;
+            });
+            match head.await {
+                // A residency that ended before the head leaves the read for the next residency.
+                Ok(Err(FileReadError::Lifecycle)) if self.external_reads.ended(&reads) => continue,
+                Ok(head) => return head,
+                Err(_) => return Err(FileReadError::Lifecycle),
+            }
+        }
     }
     pub async fn await_ready_to_process_commands(&self) -> Result<(), WorkerExecutorError> {
         let instance_guard = self.lock_non_stopping_worker().await;
@@ -1850,10 +1881,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
         let (sender, receiver) = oneshot::channel();
 
-        let mut queue = self.queue.write().await;
-        queue.retain(|invocation| !invocation.is_abandoned());
-        queue.push_back(QueuedWorkerInvocation::AwaitReadyToProcessCommands { sender });
-        drop(queue);
+        self.queue
+            .write()
+            .await
+            .push_back(QueuedWorkerInvocation::AwaitReadyToProcessCommands { sender });
 
         if let WorkerInstance::Running(running) = instance_guard.state() {
             running.sender.send(WorkerCommand::WorkAvailable).unwrap();

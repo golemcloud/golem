@@ -264,7 +264,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 impl RunningWorker {
     pub async fn new<Ctx: WorkerCtx>(
         owned_agent_id: OwnedAgentId,
-        queue: Arc<RwLock<VecDeque<QueuedWorkerInvocation>>>,
+        queue: Arc<RwLock<resident_queue::ResidentQueue>>,
         parent: Arc<Worker<Ctx>>,
         memory_grant: MemoryGrant,
         component_charge: WorkerComponentCharge,
@@ -378,7 +378,7 @@ impl RunningWorker {
     }
     pub(in crate::worker) async fn invocation_loop<Ctx: WorkerCtx>(
         receiver: UnboundedReceiver<WorkerCommand>,
-        active: Arc<RwLock<VecDeque<QueuedWorkerInvocation>>>,
+        active: Arc<RwLock<resident_queue::ResidentQueue>>,
         owned_agent_id: OwnedAgentId,
         parent: Arc<Worker<Ctx>>, // parent must not be dropped until the invocation_loop is running
         waiting_for_command: Arc<AtomicBool>,

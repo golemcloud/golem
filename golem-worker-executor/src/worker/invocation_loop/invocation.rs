@@ -257,10 +257,6 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
     /// Process a queued worker invocation
     pub(super) async fn process(&mut self, message: QueuedWorkerInvocation) -> CommandOutcome {
         match message {
-            QueuedWorkerInvocation::GetFileSystemNode { path, sender, .. } => {
-                self.get_file_system_node(path, sender).await;
-                CommandOutcome::Continue
-            }
             QueuedWorkerInvocation::GetWalletCards { sender } => {
                 let wallet = self
                     .store
@@ -269,15 +265,6 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                     .active_agent_wallet_cards_snapshot()
                     .await;
                 let _ = sender.send(wallet);
-                CommandOutcome::Continue
-            }
-            QueuedWorkerInvocation::ReadFile {
-                path,
-                selection,
-                sender,
-                ..
-            } => {
-                self.read_file(path, selection, sender).await;
                 CommandOutcome::Continue
             }
             QueuedWorkerInvocation::AwaitReadyToProcessCommands { sender } => {

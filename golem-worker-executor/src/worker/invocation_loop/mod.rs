@@ -21,7 +21,7 @@ use crate::services::agent_filesystem::{
     CaptureError, CaptureOutcome, DeleteFailure, InitialFilesCheck, LimitTransition,
     ResidentFilesystem, ResidentFilesystemActivity, SealedFilesystem, TreeMark, WholeCapture,
     capture, capture_whole, check_initial_files, drain_sealed_filesystem, filesystem_activity,
-    seal, set_limits,
+    resident_generation_handle, seal, set_limits,
 };
 use crate::services::agent_filesystem_snapshots::Confirm;
 use crate::services::golem_config::SnapshotPolicy;
@@ -34,6 +34,7 @@ use crate::services::{
     HasActiveAgents, HasAgentFilesystemSnapshots, HasConfig, HasExtraDeps, HasOplog,
     HasOplogService, HasShardService, HasWorker,
 };
+use crate::worker::external_reads::EndResidencyOnDrop;
 use crate::worker::filesystem_snapshots::{
     ConfirmedFilesystemSnapshot, PeriodicFailure, PeriodicResult, PeriodicSnapshotHost,
     SnapshotSlot, UpdateSnapshot, UpdateSnapshotHost, confirm_by, periodic_snapshot,
@@ -46,6 +47,7 @@ use crate::worker::invocation::{
     invoke_observed_and_traced, lower_invocation,
 };
 use crate::worker::monthly_limits::ExecutionWindow;
+use crate::worker::resident_queue::ResidentQueue;
 use crate::worker::status_checkpointer;
 use crate::worker::{
     CreateWorkerInstanceError, FinalWorkerState, HydratedInvocation, InvocationFailureDecision,
@@ -63,8 +65,7 @@ use futures::channel::oneshot::{self, Sender};
 use futures::future::{BoxFuture, Shared};
 use golem_common::model::InterruptKind;
 use golem_common::model::agent::{AgentMode, OwnerKind, ParsedAgentKey};
-use golem_common::model::component::{CanonicalFilePath, ComponentRevision};
-use golem_common::model::filesystem::{FileByteSelection, FileReadError};
+use golem_common::model::component::ComponentRevision;
 use golem_common::model::oplog::{
     AgentError, EphemeralCannotSuspendError, EphemeralFuelExhaustedError, FilesystemSnapshotName,
     OplogEntry,
@@ -79,8 +80,6 @@ use golem_common::model::{
 };
 use golem_common::retries::get_delay;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
-use golem_service_base::model::FileReadResponse;
-use golem_service_base::model::GetFileSystemNodeResult;
 use uuid::Uuid;
 
 use golem_common::model::agent::structural_format::format_structural_typed;
@@ -178,7 +177,7 @@ use unload::unload_sealed_agent_ownership;
 /// Context of a running worker's invocation loop
 pub struct InvocationLoop<Ctx: WorkerCtx> {
     pub receiver: UnboundedReceiver<WorkerCommand>,
-    pub active: Arc<tokio::sync::RwLock<VecDeque<QueuedWorkerInvocation>>>,
+    pub active: Arc<tokio::sync::RwLock<ResidentQueue>>,
     pub owned_agent_id: OwnedAgentId,
     pub parent: Arc<Worker<Ctx>>, // parent must not be dropped until the invocation_loop is running
     pub waiting_for_command: Arc<AtomicBool>,
@@ -386,11 +385,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
 
         let mut retry_was_live = false;
         'outer: loop {
-            self.parent
-                .queue
-                .write()
-                .await
-                .retain(|invocation| !invocation.is_abandoned());
+            self.parent.queue.write().await.prune_abandoned();
             self.release_terminal_interrupt().await;
             // ADMISSION: gates the start of a generation, so
             // fencing refuses new generations and never interrupts a running one.
@@ -723,7 +718,6 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                         last_state_change,
                         invocations_since_snapshot: 0,
                         idle_snapshot_task: None,
-                        filesystem_turn_used: false,
                         admission_policy,
                         busy: BusyPeriod::recovered(
                             recovered
@@ -1299,7 +1293,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
 struct InnerInvocationLoop<'a, Ctx: WorkerCtx> {
     start_attempt: Uuid,
     receiver: &'a mut UnboundedReceiver<WorkerCommand>,
-    active: Arc<tokio::sync::RwLock<VecDeque<QueuedWorkerInvocation>>>,
+    active: Arc<tokio::sync::RwLock<ResidentQueue>>,
     owned_agent_id: OwnedAgentId,
     parent: Arc<Worker<Ctx>>, // parent must not be dropped until the invocation_loop is running
     waiting_for_command: Arc<AtomicBool>,
@@ -1320,7 +1314,6 @@ struct InnerInvocationLoop<'a, Ctx: WorkerCtx> {
     last_state_change: Option<OplogIndex>,
     invocations_since_snapshot: u64,
     idle_snapshot_task: Option<JoinHandle<()>>,
-    filesystem_turn_used: bool,
     /// Which pending invocation starts next, from the running bound and the agent type's
     /// `serial` flag in the running component revision.
     admission_policy: AdmissionPolicy,

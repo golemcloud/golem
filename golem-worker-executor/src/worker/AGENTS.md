@@ -47,7 +47,12 @@ rewinding a cursor.
   it first enters idle. Which pending invocation starts is the admission policy's decision
   (`invocation_loop/admission.rs`: arrival order, the running bound, the serial gate, a
   manual update only while idle, and nothing while the constructor run has no result); do not
-  pick pending work around it. A snapshot load runs while the instance is prepared, before the
+  pick pending work around it. While a busy period lasts, resident requests that only read the
+  Store run between its runs (`QueuedWorkerInvocation::waits_for_idle` is false for all but a
+  guest snapshot); a guest snapshot and a pending update wait for its end, and nothing new
+  starts while an update waits, so the busy period ends. An interrupt stops the busy period at
+  its next run (`Stop::Interrupted`), also when every invocation waits on in-guest state, and
+  nothing starts while it is pending. A snapshot load runs while the instance is prepared, before the
   loop selects work; keep it there, or give the policy a rule for it. When a due queued invocation is the loop's next work, `Settled` is not committed on
   its own: the next `AgentInvocationStarted` commit stores both (`defer_settlement_commit`), and
   the loop commits a deferred `Settled` itself before other work, before it waits for a command
