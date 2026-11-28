@@ -2,7 +2,7 @@ use super::*;
 use golem_common::model::ScanCursor;
 use golem_common::model::agent::{AgentConfigEntryDto, AgentTypeName};
 use golem_common::model::invocation_context::InvocationContextStack;
-use golem_common::model::oplog::{CreateRequestKind, OplogEntry};
+use golem_common::model::oplog::CreateRequestKind;
 use golem_worker_executor::services::rpc::{Rpc, RpcDemand};
 use golem_worker_executor::worker::target::ResolvedTarget;
 use pretty_assertions::assert_eq;
@@ -16,6 +16,8 @@ inherit_test_dep!(
     #[tagged_as("host_api_tests")]
     PrecompiledComponent
 );
+
+const CREATE_UNKEYED: &str = "outbound_agent_rpc_create_unkeyed_result";
 
 /// While armed, the first `create_and_initialize` creates the agent and then never returns, so
 /// the caller's `create` has a `Start` and no `End` after the agent exists.
@@ -95,68 +97,59 @@ async fn guest_create_without_a_key_reaches_the_same_agent_after_a_crash_before_
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let hang_after_create = Arc::new(AtomicBool::new(true));
-    let created = Arc::new(tokio::sync::Notify::new());
-    let created_ids = Arc::new(Mutex::new(Vec::new()));
+    let hang = Arc::new(CreateThenHangRpc {
+        hang_after_create: Arc::new(AtomicBool::new(true)),
+        created: Arc::new(tokio::sync::Notify::new()),
+        created_ids: Arc::new(Mutex::new(Vec::new())),
+    });
     let overrides = TestExecutorOverrides {
-        wrap_rpc: Some(
-            Arc::new(CreateThenHangRpc {
-                hang_after_create: hang_after_create.clone(),
-                created: created.clone(),
-                created_ids: created_ids.clone(),
-            })
-            .wrap_rpc(),
-        ),
+        wrap_rpc: Some(hang.clone().wrap_rpc()),
         ..Default::default()
     };
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_overrides(deps, last_unique_id, host_api_tests, overrides).await?;
     let caller_key = agent_key!("GolemHostApi", "create-crash-caller");
     let caller = executor
         .start_agent(&component.id, caller_key.clone())
         .await?;
     let key = IdempotencyKey::fresh();
-    let invocation = {
-        let executor = executor.clone();
-        let component = component.clone();
-        let caller_key = caller_key.clone();
-        let key = key.clone();
-        tokio::spawn(async move {
-            executor
-                .invoke_and_await_agent_with_key(
-                    &component,
-                    &caller_key,
-                    &key,
-                    "outbound_agent_rpc_create_unkeyed_result",
-                    data_value!("GolemHostApi", "unkeyed-child"),
-                )
-                .await
-        })
-    };
-    tokio::time::timeout(Duration::from_secs(30), created.notified()).await?;
-    let child = created_ids.lock().unwrap()[0];
+    let create_unkeyed = || data_value!("GolemHostApi", "unkeyed-child");
+
+    // The first call creates the child, then hangs before the caller's `End`.
+    let invocation = executor.spawn_invoke_and_await_with_key(
+        &component,
+        &caller_key,
+        &key,
+        CREATE_UNKEYED,
+        create_unkeyed(),
+    );
+    within(
+        SETTLE_TIMEOUT,
+        "the child to be created",
+        hang.created.notified(),
+    )
+    .await?;
+    let child = hang.created_ids.lock().unwrap()[0];
     assert_ne!(child, caller.agent_id);
     assert_eq!(
         host_api_agent_ids(&executor, &component).await?,
         BTreeSet::from([caller.agent_id, child])
     );
-    executor.shutdown_and_wait_for_invocation_loops().await?;
-    invocation.abort();
-    let _ = invocation.await;
-    drop(executor);
+    let executor = executor
+        .abort_and_restart(invocation, Teardown::Shutdown)
+        .await?;
 
-    let executor = start_with_overrides(deps, &context, overrides).await?;
+    // Recovery of the same call reaches the child it created.
     let recovered = executor
         .invoke_and_await_agent_with_key(
             &component,
             &caller_key,
             &key,
-            "outbound_agent_rpc_create_unkeyed_result",
-            data_value!("GolemHostApi", "unkeyed-child"),
+            CREATE_UNKEYED,
+            create_unkeyed(),
         )
         .await?
         .into_typed::<Result<String, String>>()?;
@@ -166,40 +159,26 @@ async fn guest_create_without_a_key_reaches_the_same_agent_after_a_crash_before_
         BTreeSet::from([caller.agent_id, child]),
         "recovery must not create a second agent"
     );
-    let creates = executor
-        .stored_oplog(&child)
-        .await
-        .into_iter()
-        .filter_map(|entry| match entry {
-            OplogEntry::Create { parameters, .. } => Some(parameters.create_request),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
+
+    // The child has one unkeyed create. It keeps the root caller of the invocation, here
+    // anonymous, as the original caller, and has the creating agent as the immediate caller.
+    let creates = stored_create_requests(&executor, &child).await;
     assert_eq!(creates.len(), 1);
     assert_eq!(creates[0].kind, CreateRequestKind::Unkeyed);
-    // The create keeps the root caller of the invocation, here anonymous, as the original caller,
-    // and has the creating agent as the immediate caller.
     assert_eq!(
         creates[0].caller,
-        Caller {
-            immediate: callers::agent_in(
-                caller.agent_id,
-                caller_key.agent_type.clone(),
-                executor.get_worker_metadata(&caller).await?.fingerprint,
-                caller.environment_id
-            )
-            .immediate,
-            ..callers::anonymous()
-        }
+        agent_caller(
+            callers::anonymous(),
+            caller.agent_id,
+            caller_key.agent_type.clone(),
+            executor.get_worker_metadata(&caller).await?.fingerprint,
+            caller.environment_id,
+        )
     );
 
+    // A new call allocates a new agent.
     let fresh = executor
-        .invoke_and_await_agent(
-            &component,
-            &caller_key,
-            "outbound_agent_rpc_create_unkeyed_result",
-            data_value!("GolemHostApi", "unkeyed-child"),
-        )
+        .invoke_and_await_agent(&component, &caller_key, CREATE_UNKEYED, create_unkeyed())
         .await?
         .into_typed::<Result<String, String>>()?
         .map_err(|error| anyhow::anyhow!(error))?;

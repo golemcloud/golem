@@ -20,10 +20,10 @@ use axum::routing::post;
 use futures::{SinkExt, StreamExt};
 use golem_api_grpc::proto::golem::worker::{
     InputStreamItem, InvocationAccepted, InvocationContext, InvocationFailureKind,
-    InvocationRequest, InvocationResponse, InvocationStart, ResumeAttach, ResumeOperation,
-    StreamCursor, StreamDirection, StreamEnd, StreamInvocationIdentity, StreamTerminalAuthor,
-    input_stream_item, invocation_request, invocation_response, invocation_session_completion,
-    invocation_session_result, log_event, stream_terminal,
+    InvocationRequest, InvocationResponse, InvocationStart, LogEvent, ResumeAttach,
+    ResumeOperation, StreamCursor, StreamDirection, StreamEnd, StreamInvocationIdentity,
+    StreamTerminalAuthor, input_stream_item, invocation_request, invocation_response,
+    invocation_session_completion, invocation_session_result, log_event, stream_terminal,
 };
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     ForkStreamSlotRequest, ReadStreamSlotRequest, StreamSlotReadAdmission,
@@ -46,12 +46,12 @@ use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::SpanId;
 use golem_common::model::oplog::payload::HostRequestGolemRpcInvoke;
 use golem_common::model::oplog::{
-    OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
-    PublicSpanOutcome,
+    CreateRequest, OplogEntry, OplogIndex, PublicAgentInvocation, PublicOplogEntry,
+    PublicOplogEntryWithIndex, PublicSpanOutcome,
 };
 use golem_common::model::{
-    AgentFingerprint, AgentId, AgentStatus, IdempotencyKey, InvocationId, InvocationRequestKey,
-    OwnedAgentId, PromiseId,
+    AgentEvent, AgentFingerprint, AgentId, AgentStatus, IdempotencyKey, InvocationId,
+    InvocationRequestKey, OwnedAgentId, PromiseId,
 };
 use golem_common::retriable_error::is_grpc_message_size_limit;
 use golem_common::schema::schema_value::ResultValuePayload;
@@ -69,7 +69,7 @@ use golem_worker_executor::model::ExecutionStatus;
 use golem_worker_executor::services::direct_invocation_auth::{
     DirectInvocationAuthService, EnvironmentOwnerAccountId,
 };
-use golem_worker_executor::services::golem_config::GolemConfig;
+use golem_worker_executor::services::golem_config::{GolemConfig, SnapshotPolicy};
 use golem_worker_executor::services::rpc::RpcError;
 use golem_worker_executor::worker::EvictionClass;
 use golem_worker_executor_test_utils::{
@@ -90,7 +90,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tracing::Instrument;
@@ -2147,6 +2147,105 @@ fn finished_count(oplog: &[PublicOplogEntryWithIndex], method_name: &str) -> usi
                 if finished.method_name.as_deref() == Some(method_name))
         })
         .count()
+}
+
+/// Overrides that take an automatic snapshot after every `count`th invocation.
+fn snapshot_every_nth_invocation(count: u16) -> TestExecutorOverrides {
+    TestExecutorOverrides {
+        configure: Some(Arc::new(move |config| {
+            config.oplog.default_snapshotting = SnapshotPolicy::EveryNInvocation { count };
+            config.suspend.wait_suspend_check_interval = Duration::from_millis(100);
+        })),
+        ..Default::default()
+    }
+}
+
+/// Reads `events` until the `InvocationFinished` of `before_function`, and checks that the agent
+/// loaded a snapshot before it, the one at `at` when given, and rejected none.
+async fn expect_snapshot_loaded(
+    events: &mut UnboundedReceiver<LogEvent>,
+    at: Option<OplogIndex>,
+    before_function: &str,
+) {
+    let mut loaded = false;
+    while let Some(event) = events.recv().await {
+        match AgentEvent::try_from(event) {
+            Ok(AgentEvent::SnapshotRecoveryFailed { error, .. }) => {
+                panic!("no snapshot may be rejected: {error}")
+            }
+            Ok(AgentEvent::SnapshotRecoverySucceeded { snapshot_index, .. }) => {
+                if let Some(at) = at {
+                    assert_eq!(snapshot_index, at, "the loaded snapshot");
+                }
+                loaded = true;
+            }
+            Ok(AgentEvent::InvocationFinished { function, .. }) if function == before_function => {
+                assert!(
+                    loaded,
+                    "a snapshot must load before {before_function} finishes"
+                );
+                return;
+            }
+            _ => {}
+        }
+    }
+    panic!("missing snapshot recovery result");
+}
+
+/// Reads `events` until the agent rejects the snapshot at `at`, or any snapshot when `at` is
+/// `None`, and checks that every rejection until then is a replay divergence.
+async fn expect_snapshot_rejected(
+    events: &mut UnboundedReceiver<LogEvent>,
+    at: Option<OplogIndex>,
+) {
+    while let Some(event) = events.recv().await {
+        if let Ok(AgentEvent::SnapshotRecoveryFailed {
+            snapshot_index,
+            error,
+            ..
+        }) = AgentEvent::try_from(event)
+        {
+            assert!(
+                error.contains("Unexpected oplog entry"),
+                "the snapshot must be rejected for replay divergence: {error}"
+            );
+            if at.is_none_or(|at| at == snapshot_index) {
+                return;
+            }
+        }
+    }
+    panic!("missing divergence rejection of snapshot {at:?}");
+}
+
+/// The `Create` requests in the stored oplog of `agent_id`.
+async fn stored_create_requests(
+    executor: &TestWorkerExecutor,
+    agent_id: &AgentId,
+) -> Vec<CreateRequest> {
+    executor
+        .stored_oplog(agent_id)
+        .await
+        .into_iter()
+        .filter_map(|entry| match entry {
+            OplogEntry::Create { parameters, .. } => Some(parameters.create_request),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The caller that a callee sees when an agent calls it: `root`, the caller of the root
+/// invocation, as the original caller, and the calling agent as the immediate caller.
+fn agent_caller(
+    root: Caller,
+    agent_id: AgentId,
+    agent_type: AgentTypeName,
+    fingerprint: AgentFingerprint,
+    environment_id: EnvironmentId,
+) -> Caller {
+    Caller {
+        immediate: callers::agent_in(agent_id, agent_type, fingerprint, environment_id).immediate,
+        ..root
+    }
 }
 
 #[test]
@@ -9622,6 +9721,11 @@ async fn completed_fire_and_forget_rpc_replays_span_before_result(
     Ok(())
 }
 
+/// Whether the guest answered with the text of an `RpcError::NotFound`.
+fn is_rpc_not_found<T>(result: &Result<T, String>) -> bool {
+    matches!(result, Err(error) if error.starts_with("RpcError::NotFound("))
+}
+
 const KEPT_RPC_CALLS: [&str; 3] = [
     "kept_agent_rpc_invoke_and_await_result",
     "kept_agent_rpc_async_invoke_and_await_result",
@@ -9643,7 +9747,7 @@ async fn assert_kept_rpc_call_is_not_found(
         )
         .await?;
     assert!(
-        matches!(&result, Err(error) if error.starts_with("RpcError::NotFound(")),
+        is_rpc_not_found(&result),
         "{method} through a handle to a deleted incarnation must fail as not found: {result:?}"
     );
     Ok(())
@@ -9668,10 +9772,52 @@ impl KeptHandle {
         host_api_tests: &PrecompiledComponent,
         target: &PrecompiledComponent,
         caller_name: &str,
-        (target_type, target_name, method): (&str, &str, &str),
+        target_call: (&str, &str, &str),
     ) -> anyhow::Result<Self> {
         let context = TestContext::new(last_unique_id);
         let executor = start(deps, &context).await?;
+        Self::keep_on(
+            context,
+            executor,
+            host_api_tests,
+            target,
+            caller_name,
+            target_call,
+        )
+        .await
+    }
+
+    /// As [`KeptHandle::keep`], on an executor started with `overrides`.
+    async fn keep_with(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        host_api_tests: &PrecompiledComponent,
+        target: &PrecompiledComponent,
+        caller_name: &str,
+        target_call: (&str, &str, &str),
+        overrides: TestExecutorOverrides,
+    ) -> anyhow::Result<Self> {
+        let context = TestContext::new(last_unique_id);
+        let executor = start_with_overrides(deps, &context, overrides).await?;
+        Self::keep_on(
+            context,
+            executor,
+            host_api_tests,
+            target,
+            caller_name,
+            target_call,
+        )
+        .await
+    }
+
+    async fn keep_on(
+        context: TestContext,
+        executor: TestWorkerExecutor,
+        host_api_tests: &PrecompiledComponent,
+        target: &PrecompiledComponent,
+        caller_name: &str,
+        (target_type, target_name, method): (&str, &str, &str),
+    ) -> anyhow::Result<Self> {
         let caller_component = executor
             .component_dep(&context.default_environment_id, host_api_tests)
             .store()
@@ -9902,7 +10048,7 @@ async fn rpc_handle_does_not_recreate_a_deleted_child_through_a_streaming_call(
             )
             .await?;
         assert!(
-            matches!(&result, Err(error) if error.starts_with("RpcError::NotFound(")),
+            is_rpc_not_found(&result),
             "a streaming call through a handle to a deleted child must fail as not found \
              (restarted: {restarted}): {result:?}"
         );
@@ -10000,7 +10146,7 @@ async fn rpc_handle_does_not_reach_a_recreated_child_through_a_streaming_call(
             )
             .await?;
         assert!(
-            matches!(&result, Err(error) if error.starts_with("RpcError::NotFound(")),
+            is_rpc_not_found(&result),
             "a stream through the old handle must fail as not found (restarted: {restarted}): {result:?}"
         );
         let value = executor
@@ -11080,29 +11226,39 @@ async fn assert_names_the_capture_invocation(
     Ok(())
 }
 
-/// Decodes a promise ID returned by the TS `agent-rpc` component, whose schema encodes each UUID
-/// as a `{highBits, lowBits}` record.
-fn promise_id_from_ts_value(agent_id: &AgentId, value: &SchemaValue) -> PromiseId {
-    let SchemaValue::Record { fields } = value else {
-        panic!("Expected a record for PromiseId");
-    };
-    let [
-        _,
-        SchemaValue::Record {
-            fields: fingerprint,
-        },
-        SchemaValue::U64(oplog_idx),
-    ] = fields.as_slice()
-    else {
-        panic!("Expected agentId, fingerprint and oplogIdx PromiseId fields");
-    };
-    let [SchemaValue::U64(high_bits), SchemaValue::U64(low_bits)] = fingerprint.as_slice() else {
-        panic!("Expected highBits and lowBits fingerprint fields");
-    };
-    PromiseId {
-        agent_id: *agent_id,
-        fingerprint: AgentFingerprint(uuid::Uuid::from_u64_pair(*high_bits, *low_bits)),
-        oplog_idx: OplogIndex::from_u64(*oplog_idx),
+/// A promise ID as the TS `agent-rpc` component encodes it, with each UUID as a
+/// `{highBits, lowBits}` record.
+#[derive(Clone, FromSchema, IntoSchema)]
+#[schema(rename_all = "camelCase")]
+struct TsPromiseId {
+    agent_id: TsAgentId,
+    fingerprint: TsUuid,
+    oplog_idx: u64,
+}
+
+#[derive(Clone, FromSchema, IntoSchema)]
+struct TsAgentId {
+    uuid: TsUuid,
+}
+
+#[derive(Clone, FromSchema, IntoSchema)]
+#[schema(rename_all = "camelCase")]
+struct TsUuid {
+    high_bits: u64,
+    low_bits: u64,
+}
+
+impl TsPromiseId {
+    /// The promise ID of the promise that `agent_id` created.
+    fn promise_id(&self, agent_id: AgentId) -> PromiseId {
+        PromiseId {
+            agent_id,
+            fingerprint: AgentFingerprint(uuid::Uuid::from_u64_pair(
+                self.fingerprint.high_bits,
+                self.fingerprint.low_bits,
+            )),
+            oplog_idx: OplogIndex::from_u64(self.oplog_idx),
+        }
     }
 }
 
@@ -11203,12 +11359,15 @@ impl TsCancelledCall {
         let b_worker_id = executor
             .start_agent(&component.id, b_agent_id.clone())
             .await?;
-        let promise_id_value = executor
-            .invoke_and_await_agent(component, &b_agent_id, "prepareBlock", data_value!())
+        let promise_id = executor
+            .invoke_and_await_typed::<TsPromiseId>(
+                component,
+                &b_agent_id,
+                "prepareBlock",
+                data_value!(),
+            )
             .await?
-            .into_return_value()
-            .expect("Expected a single return value from prepareBlock");
-        let promise_id = promise_id_from_ts_value(&b_worker_id.agent_id, &promise_id_value);
+            .promise_id(b_worker_id.agent_id);
 
         let a_agent_id = agent_key!("TsCancelCallerAgent", a_name);
         executor
