@@ -119,10 +119,14 @@ async fn identical_keyed_record_config_retry_is_admitted(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start_with_overrides(
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_overrides(
         deps,
-        &context,
+        last_unique_id,
+        component,
         TestExecutorOverrides {
             wrap_component_service: Some(Arc::new(|inner| {
                 Arc::new(RecordConfigComponentService(inner))
@@ -131,10 +135,6 @@ async fn identical_keyed_record_config_retry_is_admitted(
         },
     )
     .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, component)
-        .store()
-        .await?;
     let seed = seed_worker(&executor, &component).await?;
     let mut failures = Vec::new();
     for (case, value) in [

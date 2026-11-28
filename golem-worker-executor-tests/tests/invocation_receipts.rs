@@ -60,12 +60,17 @@ async fn same_key_callers_are_not_accepted_before_a_pending_commit_that_is_fence
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     // Phase 1: establish a live Worker with counter value 1.
-    let context = TestContext::new(last_unique_id);
-    let executor = start_with_overrides(deps, &context, commit_barrier_overrides()).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, component)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        context,
+    } = ExecutorTest::start_with_overrides(
+        deps,
+        last_unique_id,
+        component,
+        commit_barrier_overrides(),
+    )
+    .await?;
     let name = agent_key!("Counter", "fenced-pending-receipt");
     let id = executor
         .start_agent(&component.id, name.clone())
@@ -118,11 +123,10 @@ async fn same_key_callers_are_not_accepted_before_a_pending_commit_that_is_fence
     pending_commit_gate.release();
 
     // Phase 5: every caller is rejected, the Worker retires, and no execution was attempted.
-    let (first, follower, another_follower) =
-        tokio::time::timeout(Duration::from_secs(20), async {
-            tokio::join!(accepting, same_key_accepting, another_same_key_accepting)
-        })
-        .await?;
+    let (first, follower, another_follower) = within(CALL_TIMEOUT, "the three callers", async {
+        tokio::join!(accepting, same_key_accepting, another_same_key_accepting)
+    })
+    .await?;
     for error in [first.err(), follower.err(), another_follower.err()] {
         let error = error.expect("a refused Pending commit must reject every same-key caller");
         assert!(
@@ -133,7 +137,7 @@ async fn same_key_callers_are_not_accepted_before_a_pending_commit_that_is_fence
             "expected a reroutable shard-loss error, got {error:?}"
         );
     }
-    tokio::time::timeout(Duration::from_secs(20), async {
+    within(CALL_TIMEOUT, "the worker to retire", async {
         while executor.worker_is_cached(&owned).await {
             tokio::task::yield_now().await;
         }
@@ -155,14 +159,8 @@ async fn same_key_callers_are_not_accepted_before_a_pending_commit_that_is_fence
     );
     // No method (including a duplicate under a different key) ran after the baseline increment.
     assert_eq!(
-        after
-            .iter()
-            .filter(|entry| matches!(entry, OplogEntry::AgentInvocationStarted { .. }))
-            .count(),
-        before
-            .iter()
-            .filter(|entry| matches!(entry, OplogEntry::AgentInvocationStarted { .. }))
-            .count()
+        after.invocation_counts().started,
+        before.invocation_counts().started
     );
     Ok(())
 }
@@ -176,12 +174,17 @@ async fn finished_commit_receipt_gates_success_and_same_key_result_survives_reco
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     // Phase 1: establish a live Worker with counter value 1.
-    let context = TestContext::new(last_unique_id);
-    let executor = start_with_overrides(deps, &context, commit_barrier_overrides()).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, component)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        context,
+    } = ExecutorTest::start_with_overrides(
+        deps,
+        last_unique_id,
+        component,
+        commit_barrier_overrides(),
+    )
+    .await?;
     let name = agent_key!("Counter", "finished-receipt");
     let id = executor
         .start_agent(&component.id, name.clone())
@@ -252,13 +255,16 @@ async fn finished_commit_receipt_gates_success_and_same_key_result_survives_reco
         matches!(lookup_while_held, Err(_) | Ok(LookupResult::Pending)),
         "lookup must block or report Pending before commit, got {lookup_while_held:?}"
     );
-    let held = executor.stored_oplog(&id).await;
-    assert_eq!(held.iter().filter(|entry| matches!(entry, OplogEntry::AgentInvocationStarted { invocation_id, .. } if *invocation_id == key)).count(), 1);
-    assert!(!held.iter().any(|entry| matches!(entry, OplogEntry::AgentInvocationFinished { invocation_id, .. } if *invocation_id == key)));
+    let held = executor.stored_oplog(&id).await.invocation(&key);
+    assert_eq!(
+        (held.started.len(), held.finished.len()),
+        (1, 0),
+        "the held invocation started and has no committed Finished"
+    );
 
     // Phase 4: release the Finished commit; only now may all three readers receive value 2.
     finished_commit_gate.release();
-    let (original, follower) = tokio::time::timeout(Duration::from_secs(20), async {
+    let (original, follower) = within(CALL_TIMEOUT, "the released readers", async {
         tokio::join!(original, follower)
     })
     .await?;
@@ -275,12 +281,10 @@ async fn finished_commit_receipt_gates_success_and_same_key_result_survives_reco
 
     // Phase 5: discard the resident Worker and executor after completion is delivered.
     drop(worker);
-    executor.shutdown_and_wait_for_invocation_loops().await?;
-    drop(executor);
 
     // Phase 6: reconstruct over the same storage and recover the same-key result.
     // This is a new executor and Worker, not a resident resume or cursor reset.
-    let executor = start_with_overrides(deps, &context, commit_barrier_overrides()).await?;
+    let executor = executor.restart(Teardown::Shutdown).await?;
     executor.resume(&owned, false).await?;
     let worker = executor.active_agent(&owned).await.unwrap().primary();
     Worker::start_if_needed(worker.clone()).await?;
@@ -296,9 +300,12 @@ async fn finished_commit_receipt_gates_success_and_same_key_result_survives_reco
         3,
         "same-key callers and completed replay must not increment the counter again"
     );
-    let history = executor.stored_oplog(&id).await;
-    assert_eq!(history.iter().filter(|entry| matches!(entry, OplogEntry::AgentInvocationStarted { invocation_id, .. } if *invocation_id == key)).count(), 1);
-    assert_eq!(history.iter().filter(|entry| matches!(entry, OplogEntry::AgentInvocationFinished { invocation_id, .. } if *invocation_id == key)).count(), 1);
+    let history = executor.stored_oplog(&id).await.invocation(&key);
+    assert_eq!(
+        (history.started.len(), history.finished.len()),
+        (1, 1),
+        "the invocation started and finished once"
+    );
     Ok(())
 }
 
@@ -313,12 +320,17 @@ async fn commit_gate_observes_either_entry_from_both_pair_append_apis(
     use golem_common::model::oplog::LogLevel;
     use golem_worker_executor::services::oplog::CommitLevel;
 
-    let context = TestContext::new(last_unique_id);
-    let executor = start_with_overrides(deps, &context, commit_barrier_overrides()).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, component)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        context,
+    } = ExecutorTest::start_with_overrides(
+        deps,
+        last_unique_id,
+        component,
+        commit_barrier_overrides(),
+    )
+    .await?;
     let name = agent_key!("Counter", "pair-commit-gate");
     let id = executor
         .start_agent(&component.id, name.clone())
@@ -331,11 +343,7 @@ async fn commit_gate_observes_either_entry_from_both_pair_append_apis(
     // The result is delivered at the export's return; the invocation's `AgentInvocationSettled`
     // follows, and only then does the oplog stay still.
     executor
-        .wait_for_status(
-            &owned,
-            golem_common::model::AgentStatus::Idle,
-            Duration::from_secs(20),
-        )
+        .wait_for_status(&owned, golem_common::model::AgentStatus::Idle, CALL_TIMEOUT)
         .await?;
     let worker = executor.active_agent(&owned).await.unwrap().primary();
     let oplog = worker.oplog();
