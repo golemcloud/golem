@@ -959,11 +959,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             if expected_method.is_some_and(|expected| expected != method_name) {
                 return Ok(None);
             }
-            if let LookupResult::Complete(Err(error)) =
-                self.try_lookup_invocation_result(session_key).await?
-            {
-                return Err(error);
-            }
+            let cancelled = match self.try_lookup_invocation_result(session_key).await? {
+                LookupResult::Complete(Err(WorkerExecutorError::InvocationCancelled)) => true,
+                LookupResult::Complete(Err(error)) => return Err(error),
+                _ => false,
+            };
             return Ok(Some(Slot {
                 session: StreamRegistrationInvocation::Local(*session_key).qualify(
                     self.owned_agent_id.environment_id,
@@ -976,7 +976,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 writable: false,
                 bytes: false,
                 source: SlotSource::Pending {
-                    finished: status.expired,
+                    finished: status.expired || status.cancellation_requested || cancelled,
                 },
                 queued: true,
             }));
