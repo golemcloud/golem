@@ -2776,6 +2776,12 @@ which also pins the read-only/cache/principal policy. A mismatch or failed owner
 unpersisted follower through its own cache-bypassing durable admission; recheck its own key first.
 Do not copy an owner's failure or durable identity to a follower. Release lifecycle exclusion
 before waiting for admission or completion. Cache hits/followers persist no invocation or alias.
+On an agent that is not serial a miss starts like any other invocation, alongside writers. A
+writer's changes reach the epoch only when it records its result, and its background work can
+change the state after that, so a miss is cached only if it also ran alone: no writer was in
+flight at any point while it ran and no background work of a settled invocation was alive at its
+start (`read_only_cache/misses.rs`). The Store reports each start from its own state
+(`InvocationCall::begin`), live and in replay; only a live result ends the miss's window.
 
 ### Cancelled invocations and the invocation listing
 

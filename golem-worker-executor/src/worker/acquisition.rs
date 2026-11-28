@@ -1285,6 +1285,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             current_component,
             read_only_cache,
             read_only_cache_epoch: Arc::new(AtomicU64::new(0)),
+            read_only_misses: Arc::default(),
             durable_stream_producer: Arc::default(),
             export_fork_receipt: tokio::sync::OnceCell::new(),
             owner_retirement: Arc::new(std::sync::OnceLock::new()),

@@ -186,6 +186,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             None
         };
 
+        let watch = read_only_ctx
+            .as_ref()
+            .map(|_| self.read_only_misses.watch(idempotency_key));
         let output = async { self.lookup_matching_invocation(&invocation).await }
             .instrument(span!(
                 Level::INFO,
@@ -225,7 +228,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         // Only populate the cache when this call owns the enqueue (only then
         // do we have a valid epoch).
         if let Some(ro) = read_only_ctx
-            && let (Some(mut obs_sub), Some(epoch)) = (observer_sub, enqueue_epoch)
+            && let (Some(mut obs_sub), Some(epoch), Some(watch)) =
+                (observer_sub, enqueue_epoch, watch)
         {
             // Do not capture `Arc<Self>` - a never-completing invocation would
             // otherwise pin the worker.
@@ -251,6 +255,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 if let Ok(result) = wait_result
                     && let Ok(output) = *result
                     && matches!(output.result, AgentInvocationResult::AgentMethod { .. })
+                    && watch.ran_alone()
                 {
                     populate_read_only_cache(&cache, &read_only_cache_epoch, &ro, epoch, output)
                         .await;
@@ -713,6 +718,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             let read_only_cache::PendingReadOnlyCacheEntry::Invocation(pending) = pending.clone() else {
                                 unreachable!("coalesced invocation created an immediate pending entry")
                             };
+                        let watch = worker.read_only_misses.watch(idem_for_closure);
                         let span = related_span!(
                             origin,
                             Level::INFO,
@@ -737,7 +743,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                                     "read-only invocation produced a non-AgentMethod result",
                                 ));
                             }
-                            Ok(build_read_only_cache_entry(&ro_for_closure, output))
+                            Ok(build_read_only_cache_entry(&ro_for_closure, output, watch.ran_alone()))
                             }.instrument(span))
                         },
                     )
@@ -820,10 +826,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
                 // Stale-populate guard: if the epoch bumped while the owner ran,
                 // the entry we just inserted is keyed on the old epoch and is
-                // already unreachable for any future lookup. We could leave it
-                // for the LRU; explicitly removing it keeps the cache tidy.
-                if self.read_only_cache_epoch.load(Ordering::SeqCst) != cur_epoch
-                    && let Ok(entry) = &entry_result
+                // already unreachable for any future lookup; a miss that ran
+                // alongside a writer inserted an entry that is already expired.
+                // We could leave either for the LRU; explicitly removing it keeps
+                // the cache tidy.
+                if let Ok(entry) = &entry_result
+                    && (self.read_only_cache_epoch.load(Ordering::SeqCst) != cur_epoch
+                        || entry.is_expired(tokio::time::Instant::now()))
                 {
                     let me = entry.clone();
                     let _ = self

@@ -736,6 +736,8 @@ pub struct ResolvedWorkerData<Ctx: WorkerCtx> {
     /// invocation's pending oplog entry becomes visible, so stale entries
     /// are invalidated lazily on the next lookup.
     read_only_cache_epoch: Arc<AtomicU64>,
+    /// The read-only cache misses that callers watch, and whether each one ran alone.
+    read_only_misses: Arc<read_only_cache::ReadOnlyMisses>,
     durable_stream_producer: Arc<durable_stream_producer::DurableStreamProducerSlot>,
     export_fork_receipt: tokio::sync::OnceCell<
         Option<golem_api_grpc::proto::golem::workerexecutor::v1::ForkStreamSlotSuccess>,

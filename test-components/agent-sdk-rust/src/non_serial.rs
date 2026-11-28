@@ -2,7 +2,7 @@ use golem_rust::agentic::{AgentStream, Principal, spawn_local};
 use golem_rust::golem_agentic::golem::agent::invocation_context;
 use golem_rust::schema::wit::wire::InvocationOwner;
 use golem_rust::{
-    PromiseId, agent_definition, agent_implementation, await_promise, create_promise,
+    PromiseId, agent_definition, agent_implementation, await_promise, create_promise, read_only,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -47,6 +47,10 @@ pub trait SharedTally {
     fn count_to(&self, release: Option<PromiseId>, n: u64) -> AgentStream<u64>;
 
     fn total(&self) -> u64;
+
+    /// The total, as a read-only method whose result the executor may cache.
+    #[read_only]
+    fn read_total(&self) -> u64;
 
     /// The amounts added, in the order they were added.
     fn additions(&self) -> Vec<u64>;
@@ -169,6 +173,10 @@ impl SharedTally for SharedTallyImpl {
     }
 
     fn total(&self) -> u64 {
+        self.total.get()
+    }
+
+    fn read_total(&self) -> u64 {
         self.total.get()
     }
 

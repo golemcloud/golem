@@ -313,12 +313,18 @@ impl InvocationAttribution {
 
     /// Whether an export task of `key`, or a subtask of one, has not exited yet.
     pub fn has_task_group(&self, key: InvocationKey) -> bool {
+        self.has_task_group_of(|group| group == key)
+    }
+
+    /// Whether an export task, or a subtask of one, of an invocation that `of` accepts has not
+    /// exited yet.
+    pub fn has_task_group_of(&self, of: impl Fn(InvocationKey) -> bool) -> bool {
         self.state
             .lock()
             .unwrap()
             .groups
             .values()
-            .any(|group| *group == key)
+            .any(|group| of(*group))
     }
 
     /// The context slot value of the task the running host code belongs to: the calling guest

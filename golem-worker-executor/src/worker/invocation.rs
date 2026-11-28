@@ -605,6 +605,7 @@ impl InvocationCall {
         lane: crate::worker::owner_lane::PrimaryLaneUse,
     ) -> Result<(Self, PreparedCall, Result<(), WorkerExecutorError>), WorkerExecutorError> {
         let operator_authorized = matches!(&call, LoweredCall::ProcessOplogEntries { .. });
+        let reads_only = read_only_method.is_some() && matches!(&call, LoweredCall::Invoke { .. });
 
         // The invocation start records the authority that admits any secret handles
         // carried by the input. Materialize those handles only after that admission.
@@ -673,6 +674,9 @@ impl InvocationCall {
         let durable_ctx = store.data_mut().durable_ctx_mut();
         durable_ctx.set_invocation_caller(Some(invocation_caller));
         let invocation_identity = durable_ctx.set_invocation_id(call.has_invocation_id());
+        durable_ctx
+            .report_start_to_read_only_misses(reads_only)
+            .await;
         let key = durable_ctx.invocation_key();
         Ok((
             Self {

@@ -688,6 +688,17 @@ impl Invocations {
             .map(|(key, entry)| (*key, entry))
     }
 
+    /// Whether an open invocation other than `key` is a writer: an invocation that is not
+    /// restricted to read-only side effects. A read-only method keeps its strictness until its
+    /// call ends, after its drain.
+    pub fn writer_open_besides(&self, key: InvocationKey) -> bool {
+        self.entries.iter().any(|(open, entry)| {
+            *open != InvocationKey::AgentLevel
+                && *open != key
+                && entry.strictness != InvocationStrictness::ReadOnly
+        })
+    }
+
     /// Whether the entry of `key` is open.
     pub fn is_open(&self, key: InvocationKey) -> bool {
         key != InvocationKey::AgentLevel && self.entries.contains_key(&key)

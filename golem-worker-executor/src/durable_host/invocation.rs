@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::*;
-use crate::durable_host::replay_state::TerminalRead;
+use crate::durable_host::replay_state::{InvocationOverlap, TerminalRead};
 use golem_common::model::durable_stream::SessionFailure;
 use golem_common::schema::SchemaValue;
 
@@ -213,6 +213,36 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         in_flight: bool,
     ) {
         self.state.set_invocation_in_flight(invocation, in_flight);
+    }
+
+    /// Reports the start of the loop's invocation to the read-only cache misses that callers
+    /// watch: a read-only method (`reads_only`) with whether it starts alongside a writer in
+    /// flight or background work of a settled invocation (task groups that outlived their
+    /// invocation, or active agent-level store tasks); any other invocation as a writer, which
+    /// every running miss then ran alongside. A serial agent starts an invocation only at idle
+    /// (D8), where a task group that outlived its invocation waits on in-guest state, which is
+    /// not background work, so only an agent that is not serial counts those task groups.
+    pub async fn report_start_to_read_only_misses(&self, reads_only: bool) {
+        let worker = self.public_state.worker();
+        let misses = worker.read_only_misses();
+        if !reads_only {
+            misses.writer_started();
+            return;
+        }
+        let key = self.invocation_key();
+        if let Some(id) = key.invocation_id() {
+            let overlapping = self.state.replay_state.invocation_overlap().await
+                == InvocationOverlap::Overlapping;
+            let invocations = &self.state.invocations;
+            let overlapped = invocations.writer_open_besides(key)
+                || (overlapping
+                    && self
+                        .state
+                        .attribution
+                        .has_task_group_of(|group| !invocations.is_open(group)))
+                || self.state.tail_work.counts().agent_level() > 0;
+            misses.started(&id, overlapped);
+        }
     }
 
     /// Whether the loop's invocation recorded its result at the export's return.
@@ -1760,6 +1790,11 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                 .await?;
             self.public_state.worker().notify_stream_invocation_result();
             self.close_loop_invocation_at_settled_terminal(at_return);
+            // Before the result is published, so a caller that caches it sees the miss ended.
+            self.public_state
+                .worker()
+                .read_only_misses()
+                .ended(&invocation_id);
 
             // Bump the read-only cache epoch after the
             // `AgentInvocationFinished` entry is committed, but *before*

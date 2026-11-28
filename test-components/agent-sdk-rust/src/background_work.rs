@@ -1,7 +1,7 @@
 use futures::FutureExt;
 use golem_rust::agentic::spawn_local;
 use golem_rust::{
-    PromiseId, agent_definition, agent_implementation, await_promise, create_promise,
+    PromiseId, agent_definition, agent_implementation, await_promise, create_promise, read_only,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -115,6 +115,11 @@ pub trait BackgroundWork {
 
     /// The number of background runs that completed.
     fn completions(&self) -> u64;
+
+    /// The number of background runs that completed, as a read-only method whose result the
+    /// executor may cache.
+    #[read_only]
+    fn read_completions(&self) -> u64;
 }
 
 struct BackgroundWorkImpl {
@@ -262,6 +267,10 @@ impl BackgroundWork for BackgroundWorkImpl {
     }
 
     fn completions(&self) -> u64 {
+        self.completions.get()
+    }
+
+    fn read_completions(&self) -> u64 {
         self.completions.get()
     }
 }
