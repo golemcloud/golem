@@ -14,7 +14,7 @@
 
 use crate::Tracing;
 use crate::instance_layer::{
-    activation, owner_component_metadata, run_synchronous_entity_invocation,
+    ToolActivation, owner_component_metadata, run_synchronous_entity_invocation,
 };
 use golem_common::model::OwnedAgentId;
 use golem_common::model::entity::{AgentEntity, ExecutableTarget, FilesystemCapability};
@@ -119,14 +119,17 @@ async fn same_tool_has_fresh_stores_and_owner_isolated_durable_state_after_recon
             .await
             .expect("owner is active");
         let metadata = owner_component_metadata(&active, component.id, component.revision).await?;
-        let activation = Arc::new(activation(
-            ExecutableTarget::new(component.id, component.revision),
-            "test:owner-isolation-probe",
-            owner.agent_type.clone(),
-            tool_name.clone(),
-            context.account_id,
-            FilesystemCapability::Incapable,
-        ));
+        let activation = Arc::new(
+            ToolActivation::new(
+                ExecutableTarget::new(component.id, component.revision),
+                "test:owner-isolation-probe",
+                owner.agent_type.clone(),
+                tool_name.clone(),
+                context.account_id,
+            )
+            .filesystem(FilesystemCapability::Incapable)
+            .build(),
+        );
         let barrier = barrier.clone();
         let active = active.clone();
         let owner_id = owner_id.clone();
@@ -182,14 +185,17 @@ async fn same_tool_has_fresh_stores_and_owner_isolated_durable_state_after_recon
             .await
             .expect("reconstructed owner remains active");
         let metadata = owner_component_metadata(&active, component.id, component.revision).await?;
-        let activation = Arc::new(activation(
-            ExecutableTarget::new(component.id, component.revision),
-            "test:owner-isolation-probe",
-            owner.agent_type.clone(),
-            tool_name.clone(),
-            context.account_id,
-            FilesystemCapability::Incapable,
-        ));
+        let activation = Arc::new(
+            ToolActivation::new(
+                ExecutableTarget::new(component.id, component.revision),
+                "test:owner-isolation-probe",
+                owner.agent_type.clone(),
+                tool_name.clone(),
+                context.account_id,
+            )
+            .filesystem(FilesystemCapability::Incapable)
+            .build(),
+        );
         let second = run_synchronous_entity_invocation(
             &active,
             metadata,
