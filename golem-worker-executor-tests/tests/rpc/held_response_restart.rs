@@ -30,7 +30,6 @@ enum Hold {
 /// `hold_first_cancel`, the first scheduled invocation cancellation is held the same way after
 /// the target commits it.
 struct HoldResponseRpc {
-    inner: Arc<dyn Rpc>,
     hold: Hold,
     activations: Arc<Mutex<Vec<Option<IdempotencyKey>>>>,
     attempts: Arc<Mutex<Vec<Option<IdempotencyKey>>>>,
@@ -42,9 +41,10 @@ struct HoldResponseRpc {
 }
 
 #[async_trait]
-impl Rpc for HoldResponseRpc {
+impl RpcDecorator for HoldResponseRpc {
     async fn create_and_initialize(
         &self,
+        inner: &dyn Rpc,
         target: ResolvedTarget,
         exclusive: bool,
         self_created_by: AccountId,
@@ -66,8 +66,7 @@ impl Rpc for HoldResponseRpc {
             activations.push(Some(idempotency_key.clone()));
             matches!(self.hold, Hold::Activation) && activations.len() == 1
         };
-        let demand = self
-            .inner
+        let demand = inner
             .create_and_initialize(
                 target,
                 exclusive,
@@ -87,17 +86,16 @@ impl Rpc for HoldResponseRpc {
         }
         demand
     }
-
     async fn cancel_scheduled_invocation(
         &self,
+        inner: &dyn Rpc,
         target: &OwnedAgentId,
         key: golem_common::model::InvocationId,
         receipt: golem_common::model::ScheduleId,
         canceller: &golem_common::model::caller::Principal,
         auth: &AuthCtx,
     ) -> Result<bool, RpcError> {
-        let result = self
-            .inner
+        let result = inner
             .cancel_scheduled_invocation(target, key, receipt, canceller, auth)
             .await;
         let hold = {
@@ -113,32 +111,9 @@ impl Rpc for HoldResponseRpc {
         }
         result
     }
-
-    async fn schedule_invocation(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        expected_fingerprint: golem_common::model::AgentFingerprint,
-        request_key: golem_common::model::InvocationRequestKey,
-        invocation: golem_common::model::AgentInvocation,
-        scheduled_at: jiff::Timestamp,
-        self_agent_id: &golem_common::model::AgentId,
-        auth_ctx: &AuthCtx,
-    ) -> Result<golem_common::model::ScheduleId, RpcError> {
-        self.inner
-            .schedule_invocation(
-                owned_agent_id,
-                expected_fingerprint,
-                request_key,
-                invocation,
-                scheduled_at,
-                self_agent_id,
-                auth_ctx,
-            )
-            .await
-    }
-
     async fn create_demand(
         &self,
+        inner: &dyn Rpc,
         agent: ResolvedTarget,
         method: &str,
         invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
@@ -161,8 +136,7 @@ impl Rpc for HoldResponseRpc {
             activations.push(key.clone());
             matches!(self.hold, Hold::Activation) && activations.len() == 1
         };
-        let demand = self
-            .inner
+        let demand = inner
             .create_demand(
                 agent,
                 method,
@@ -184,9 +158,9 @@ impl Rpc for HoldResponseRpc {
         }
         demand
     }
-
     async fn invoke_and_await(
         &self,
+        inner: &dyn Rpc,
         agent: ResolvedTarget,
         key: Option<IdempotencyKey>,
         freshness: InvocationFreshnessDisposition,
@@ -213,8 +187,7 @@ impl Rpc for HoldResponseRpc {
             attempts.push(key.clone());
             matches!(self.hold, Hold::Response(held) if attempts.len() == held + 1)
         };
-        let result = self
-            .inner
+        let result = inner
             .invoke_and_await(
                 agent,
                 key,
@@ -237,41 +210,6 @@ impl Rpc for HoldResponseRpc {
             std::future::pending::<()>().await;
         }
         result
-    }
-
-    async fn invoke(
-        &self,
-        agent: ResolvedTarget,
-        key: Option<IdempotencyKey>,
-        freshness: InvocationFreshnessDisposition,
-        expected_callee_fingerprint: Option<golem_common::model::AgentFingerprint>,
-        method: String,
-        input: SchemaValue,
-        created_by: AccountId,
-        caller: &AgentId,
-        env: &[(String, String)],
-        stack: InvocationContextStack,
-        callee_caller: &Caller,
-        config: Vec<AgentConfigEntryDto>,
-        auth: &AuthCtx,
-    ) -> Result<(), RpcError> {
-        self.inner
-            .invoke(
-                agent,
-                key,
-                freshness,
-                expected_callee_fingerprint,
-                method,
-                input,
-                created_by,
-                caller,
-                env,
-                stack,
-                callee_caller,
-                config,
-                auth,
-            )
-            .await
     }
 }
 
@@ -394,16 +332,18 @@ async fn held_response_restart_case(
             let callee_callers = callee_callers.clone();
             let effect_applied = effect_applied.clone();
             move |rpc| {
-                Arc::new(HoldResponseRpc {
-                    inner: rpc,
-                    hold: Hold::Response(held),
-                    activations: Arc::default(),
-                    attempts: attempts.clone(),
-                    callee_callers: callee_callers.clone(),
-                    effect_applied: effect_applied.clone(),
-                    hold_first_cancel: false,
-                    cancel_results: Arc::default(),
-                })
+                Arc::new(DecoratedRpc::new(
+                    Arc::new(HoldResponseRpc {
+                        hold: Hold::Response(held),
+                        activations: Arc::default(),
+                        attempts: attempts.clone(),
+                        callee_callers: callee_callers.clone(),
+                        effect_applied: effect_applied.clone(),
+                        hold_first_cancel: false,
+                        cancel_results: Arc::default(),
+                    }),
+                    rpc,
+                ))
             }
         })),
         ..Default::default()
@@ -554,16 +494,18 @@ async fn committed_scheduled_cancellation_completes_after_caller_restart(
             let effect_applied = effect_applied.clone();
             let cancel_results = cancel_results.clone();
             move |rpc| {
-                Arc::new(HoldResponseRpc {
-                    inner: rpc,
-                    hold: Hold::Response(0),
-                    activations: Arc::default(),
-                    attempts: Arc::default(),
-                    callee_callers: Arc::default(),
-                    effect_applied: effect_applied.clone(),
-                    hold_first_cancel: true,
-                    cancel_results: cancel_results.clone(),
-                })
+                Arc::new(DecoratedRpc::new(
+                    Arc::new(HoldResponseRpc {
+                        hold: Hold::Response(0),
+                        activations: Arc::default(),
+                        attempts: Arc::default(),
+                        callee_callers: Arc::default(),
+                        effect_applied: effect_applied.clone(),
+                        hold_first_cancel: true,
+                        cancel_results: cancel_results.clone(),
+                    }),
+                    rpc,
+                ))
             }
         })),
         ..Default::default()
@@ -704,16 +646,18 @@ async fn durable_rpc_activation_repeats_its_key_after_restart(
             let callee_callers = callee_callers.clone();
             let created = created.clone();
             move |rpc| {
-                Arc::new(HoldResponseRpc {
-                    inner: rpc,
-                    hold: Hold::Activation,
-                    activations: activations.clone(),
-                    attempts: Arc::default(),
-                    callee_callers: callee_callers.clone(),
-                    effect_applied: created.clone(),
-                    hold_first_cancel: false,
-                    cancel_results: Arc::default(),
-                })
+                Arc::new(DecoratedRpc::new(
+                    Arc::new(HoldResponseRpc {
+                        hold: Hold::Activation,
+                        activations: activations.clone(),
+                        attempts: Arc::default(),
+                        callee_callers: callee_callers.clone(),
+                        effect_applied: created.clone(),
+                        hold_first_cancel: false,
+                        cancel_results: Arc::default(),
+                    }),
+                    rpc,
+                ))
             }
         })),
         ..Default::default()

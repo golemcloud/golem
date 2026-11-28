@@ -14,7 +14,9 @@ use golem_service_base::error::worker_executor::InterruptKind;
 use golem_worker_executor::services::{HasActiveAgents, HasOplog, HasPromiseService, UsesAllDeps};
 use golem_worker_executor::worker::Worker;
 use golem_worker_executor_test_utils::callers;
-use golem_worker_executor_test_utils::{RecordingRpc, start_with_resource_limits_and_overrides};
+use golem_worker_executor_test_utils::{
+    RecordingRpc, RpcDecorator, start_with_resource_limits_and_overrides,
+};
 use test_r::test;
 
 const METHOD: &str = "await_counter";
@@ -197,16 +199,9 @@ async fn pending_rpc_scenario(
                 config.suspend.rpc_suspend_after = Duration::from_secs(300);
                 config.suspend.wait_suspend_grace = Duration::from_secs(300);
             })),
-            wrap_rpc: Some(Arc::new({
-                let dispatches = dispatches.clone();
-                move |rpc| {
-                    Arc::new(RecordingRpc::new(
-                        rpc,
-                        "inc_after_promise",
-                        dispatches.clone(),
-                    ))
-                }
-            })),
+            wrap_rpc: Some(
+                Arc::new(RecordingRpc::new("inc_after_promise", dispatches.clone())).wrap_rpc(),
+            ),
             ..Default::default()
         },
     )

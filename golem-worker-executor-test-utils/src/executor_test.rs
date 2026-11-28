@@ -163,6 +163,15 @@ impl TestWorkerExecutor {
             .await
     }
 
+    /// Commits the agent's oplog, then reads it from the start.
+    pub async fn committed_oplog(
+        &self,
+        agent_id: &OwnedAgentId,
+    ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
+        self.commit_oplog(&agent_id.agent_id).await?;
+        self.get_oplog(agent_id, OplogIndex::INITIAL).await
+    }
+
     /// Waits until the agent's status is `Suspended` and the executor has unloaded it. Fails
     /// after `timeout`, which covers both waits.
     pub async fn wait_for_suspended_unload(

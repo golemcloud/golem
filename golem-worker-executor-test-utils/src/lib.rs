@@ -32,6 +32,7 @@ pub mod local_http_server;
 pub mod oplog_shape;
 pub mod oplog_view;
 pub mod restart;
+pub mod rpc_decorator;
 pub mod standalone_tool;
 pub mod tool_deployment;
 
@@ -56,6 +57,7 @@ pub use local_http_server::LocalHttpServer;
 pub use oplog_shape::OplogShape;
 pub use oplog_view::{CallRecord, InvocationRecord, OplogView};
 pub use restart::Teardown;
+pub use rpc_decorator::{DecoratedRpc, RpcDecorator};
 pub use tool_deployment::ToolDeployment;
 
 use self::agent_deployments_service::{
@@ -9632,13 +9634,74 @@ impl BlobStoreService for FailingBlobStoreService {
     }
 }
 
+/// Fails the first `failure_count` `invoke_and_await` calls with a transient remote error, and
+/// forwards every other call.
 pub struct FailingRpc {
-    inner: Arc<dyn Rpc>,
     remaining_failures: AtomicU32,
 }
 
+impl FailingRpc {
+    pub fn new(failure_count: u32) -> Self {
+        Self {
+            remaining_failures: AtomicU32::new(failure_count),
+        }
+    }
+}
+
+#[async_trait]
+impl RpcDecorator for FailingRpc {
+    async fn invoke_and_await(
+        &self,
+        inner: &dyn Rpc,
+        target: ResolvedTarget,
+        idempotency_key: Option<IdempotencyKey>,
+        freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
+        expected_callee_fingerprint: Option<golem_common::model::AgentFingerprint>,
+        method_name: String,
+        method_parameters: SchemaValue,
+        self_created_by: AccountId,
+        self_agent_id: &AgentId,
+        self_env: &[(String, String)],
+        self_stack: InvocationContextStack,
+        caller: &Caller,
+        config: Vec<AgentConfigEntryDto>,
+        auth_ctx: &AuthCtx,
+        scope_card: Option<golem_common::model::card::ScopeCard>,
+    ) -> Result<SchemaValue, ServiceRpcError> {
+        if self
+            .remaining_failures
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            Err(ServiceRpcError::RemoteInternalError {
+                details: "transient test failure".to_string(),
+            })
+        } else {
+            inner
+                .invoke_and_await(
+                    target,
+                    idempotency_key,
+                    freshness_disposition,
+                    expected_callee_fingerprint,
+                    method_name,
+                    method_parameters,
+                    self_created_by,
+                    self_agent_id,
+                    self_env,
+                    self_stack,
+                    caller,
+                    config,
+                    auth_ctx,
+                    scope_card,
+                )
+                .await
+        }
+    }
+}
+
+/// Counts every RPC call, and records the idempotency key of each `invoke_and_await` of
+/// `method_name` in `attempts`.
 pub struct RecordingRpc {
-    inner: Arc<dyn Rpc>,
     method_name: String,
     attempts: Arc<Mutex<Vec<Option<IdempotencyKey>>>>,
     call_count: Arc<AtomicUsize>,
@@ -9646,12 +9709,10 @@ pub struct RecordingRpc {
 
 impl RecordingRpc {
     pub fn new(
-        inner: Arc<dyn Rpc>,
         method_name: impl Into<String>,
         attempts: Arc<Mutex<Vec<Option<IdempotencyKey>>>>,
     ) -> Self {
         Self {
-            inner,
             method_name: method_name.into(),
             attempts,
             call_count: Arc::default(),
@@ -9661,21 +9722,57 @@ impl RecordingRpc {
     pub fn call_count(&self) -> Arc<AtomicUsize> {
         self.call_count.clone()
     }
-}
 
-impl FailingRpc {
-    pub fn new(inner: Arc<dyn Rpc>, failure_count: u32) -> Self {
-        Self {
-            inner,
-            remaining_failures: AtomicU32::new(failure_count),
-        }
+    fn count(&self) {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 #[async_trait]
-impl Rpc for RecordingRpc {
+impl RpcDecorator for RecordingRpc {
+    async fn cancel_scheduled_invocation(
+        &self,
+        inner: &dyn Rpc,
+        target: &OwnedAgentId,
+        key: golem_common::model::InvocationId,
+        receipt: golem_common::model::ScheduleId,
+        canceller: &golem_common::model::caller::Principal,
+        auth: &AuthCtx,
+    ) -> Result<bool, ServiceRpcError> {
+        self.count();
+        inner
+            .cancel_scheduled_invocation(target, key, receipt, canceller, auth)
+            .await
+    }
+
+    async fn schedule_invocation(
+        &self,
+        inner: &dyn Rpc,
+        owned_agent_id: &OwnedAgentId,
+        expected_fingerprint: golem_common::model::AgentFingerprint,
+        request_key: golem_common::model::InvocationRequestKey,
+        invocation: golem_common::model::AgentInvocation,
+        scheduled_at: jiff::Timestamp,
+        self_agent_id: &AgentId,
+        auth_ctx: &AuthCtx,
+    ) -> Result<golem_common::model::ScheduleId, ServiceRpcError> {
+        self.count();
+        inner
+            .schedule_invocation(
+                owned_agent_id,
+                expected_fingerprint,
+                request_key,
+                invocation,
+                scheduled_at,
+                self_agent_id,
+                auth_ctx,
+            )
+            .await
+    }
+
     async fn create_and_initialize(
         &self,
+        inner: &dyn Rpc,
         target: ResolvedTarget,
         exclusive: bool,
         self_created_by: AccountId,
@@ -9687,8 +9784,8 @@ impl Rpc for RecordingRpc {
         auth_ctx: &AuthCtx,
         idempotency_key: IdempotencyKey,
     ) -> Result<Box<dyn RpcDemand>, WorkerExecutorError> {
-        self.call_count.fetch_add(1, Ordering::Relaxed);
-        self.inner
+        self.count();
+        inner
             .create_and_initialize(
                 target,
                 exclusive,
@@ -9704,46 +9801,9 @@ impl Rpc for RecordingRpc {
             .await
     }
 
-    async fn cancel_scheduled_invocation(
-        &self,
-        target: &OwnedAgentId,
-        key: golem_common::model::InvocationId,
-        receipt: golem_common::model::ScheduleId,
-        canceller: &golem_common::model::caller::Principal,
-        auth: &AuthCtx,
-    ) -> Result<bool, ServiceRpcError> {
-        self.call_count.fetch_add(1, Ordering::Relaxed);
-        self.inner
-            .cancel_scheduled_invocation(target, key, receipt, canceller, auth)
-            .await
-    }
-
-    async fn schedule_invocation(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        expected_fingerprint: golem_common::model::AgentFingerprint,
-        request_key: golem_common::model::InvocationRequestKey,
-        invocation: golem_common::model::AgentInvocation,
-        scheduled_at: jiff::Timestamp,
-        self_agent_id: &golem_common::model::AgentId,
-        auth_ctx: &AuthCtx,
-    ) -> Result<golem_common::model::ScheduleId, ServiceRpcError> {
-        self.call_count.fetch_add(1, Ordering::Relaxed);
-        self.inner
-            .schedule_invocation(
-                owned_agent_id,
-                expected_fingerprint,
-                request_key,
-                invocation,
-                scheduled_at,
-                self_agent_id,
-                auth_ctx,
-            )
-            .await
-    }
-
     async fn create_demand(
         &self,
+        inner: &dyn Rpc,
         target: ResolvedTarget,
         method_name: &str,
         invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
@@ -9757,8 +9817,8 @@ impl Rpc for RecordingRpc {
         idempotency_key: Option<IdempotencyKey>,
         freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
     ) -> Result<Box<dyn RpcDemand>, ServiceRpcError> {
-        self.call_count.fetch_add(1, Ordering::Relaxed);
-        self.inner
+        self.count();
+        inner
             .create_demand(
                 target,
                 method_name,
@@ -9778,6 +9838,7 @@ impl Rpc for RecordingRpc {
 
     async fn invoke_and_await(
         &self,
+        inner: &dyn Rpc,
         target: ResolvedTarget,
         idempotency_key: Option<IdempotencyKey>,
         freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
@@ -9793,11 +9854,11 @@ impl Rpc for RecordingRpc {
         auth_ctx: &AuthCtx,
         scope_card: Option<golem_common::model::card::ScopeCard>,
     ) -> Result<SchemaValue, ServiceRpcError> {
-        self.call_count.fetch_add(1, Ordering::Relaxed);
+        self.count();
         if method_name == self.method_name {
             self.attempts.lock().unwrap().push(idempotency_key.clone());
         }
-        self.inner
+        inner
             .invoke_and_await(
                 target,
                 idempotency_key,
@@ -9819,6 +9880,7 @@ impl Rpc for RecordingRpc {
 
     async fn invoke(
         &self,
+        inner: &dyn Rpc,
         target: ResolvedTarget,
         idempotency_key: Option<IdempotencyKey>,
         freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
@@ -9833,191 +9895,8 @@ impl Rpc for RecordingRpc {
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
     ) -> Result<(), ServiceRpcError> {
-        self.call_count.fetch_add(1, Ordering::Relaxed);
-        self.inner
-            .invoke(
-                target,
-                idempotency_key,
-                freshness_disposition,
-                expected_callee_fingerprint,
-                method_name,
-                method_parameters,
-                self_created_by,
-                self_agent_id,
-                self_env,
-                self_stack,
-                caller,
-                config,
-                auth_ctx,
-            )
-            .await
-    }
-}
-
-#[async_trait]
-impl Rpc for FailingRpc {
-    async fn create_and_initialize(
-        &self,
-        target: ResolvedTarget,
-        exclusive: bool,
-        self_created_by: AccountId,
-        self_agent_id: &AgentId,
-        self_env: &[(String, String)],
-        self_stack: InvocationContextStack,
-        caller: &Caller,
-        config: Vec<AgentConfigEntryDto>,
-        auth_ctx: &AuthCtx,
-        idempotency_key: IdempotencyKey,
-    ) -> Result<Box<dyn RpcDemand>, WorkerExecutorError> {
-        self.inner
-            .create_and_initialize(
-                target,
-                exclusive,
-                self_created_by,
-                self_agent_id,
-                self_env,
-                self_stack,
-                caller,
-                config,
-                auth_ctx,
-                idempotency_key,
-            )
-            .await
-    }
-
-    async fn cancel_scheduled_invocation(
-        &self,
-        target: &OwnedAgentId,
-        key: golem_common::model::InvocationId,
-        receipt: golem_common::model::ScheduleId,
-        canceller: &golem_common::model::caller::Principal,
-        auth: &AuthCtx,
-    ) -> Result<bool, ServiceRpcError> {
-        self.inner
-            .cancel_scheduled_invocation(target, key, receipt, canceller, auth)
-            .await
-    }
-
-    async fn schedule_invocation(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        expected_fingerprint: golem_common::model::AgentFingerprint,
-        request_key: golem_common::model::InvocationRequestKey,
-        invocation: golem_common::model::AgentInvocation,
-        scheduled_at: jiff::Timestamp,
-        self_agent_id: &golem_common::model::AgentId,
-        auth_ctx: &AuthCtx,
-    ) -> Result<golem_common::model::ScheduleId, ServiceRpcError> {
-        self.inner
-            .schedule_invocation(
-                owned_agent_id,
-                expected_fingerprint,
-                request_key,
-                invocation,
-                scheduled_at,
-                self_agent_id,
-                auth_ctx,
-            )
-            .await
-    }
-
-    async fn create_demand(
-        &self,
-        target: ResolvedTarget,
-        method_name: &str,
-        invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
-        self_created_by: AccountId,
-        self_agent_id: &AgentId,
-        self_env: &[(String, String)],
-        self_stack: InvocationContextStack,
-        caller: &Caller,
-        config: Vec<AgentConfigEntryDto>,
-        auth_ctx: &AuthCtx,
-        idempotency_key: Option<IdempotencyKey>,
-        freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
-    ) -> Result<Box<dyn RpcDemand>, ServiceRpcError> {
-        self.inner
-            .create_demand(
-                target,
-                method_name,
-                invocation,
-                self_created_by,
-                self_agent_id,
-                self_env,
-                self_stack,
-                caller,
-                config,
-                auth_ctx,
-                idempotency_key,
-                freshness_disposition,
-            )
-            .await
-    }
-
-    async fn invoke_and_await(
-        &self,
-        target: ResolvedTarget,
-        idempotency_key: Option<IdempotencyKey>,
-        freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
-        expected_callee_fingerprint: Option<golem_common::model::AgentFingerprint>,
-        method_name: String,
-        method_parameters: SchemaValue,
-        self_created_by: AccountId,
-        self_agent_id: &AgentId,
-        self_env: &[(String, String)],
-        self_stack: InvocationContextStack,
-        caller: &Caller,
-        config: Vec<golem_common::model::agent::AgentConfigEntryDto>,
-        auth_ctx: &AuthCtx,
-        scope_card: Option<golem_common::model::card::ScopeCard>,
-    ) -> Result<SchemaValue, ServiceRpcError> {
-        if self
-            .remaining_failures
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok()
-        {
-            Err(ServiceRpcError::RemoteInternalError {
-                details: "transient test failure".to_string(),
-            })
-        } else {
-            self.inner
-                .invoke_and_await(
-                    target,
-                    idempotency_key,
-                    freshness_disposition,
-                    expected_callee_fingerprint,
-                    method_name,
-                    method_parameters,
-                    self_created_by,
-                    self_agent_id,
-                    self_env,
-                    self_stack,
-                    caller,
-                    config,
-                    auth_ctx,
-                    scope_card,
-                )
-                .await
-        }
-    }
-
-    async fn invoke(
-        &self,
-        target: ResolvedTarget,
-        idempotency_key: Option<IdempotencyKey>,
-        freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
-        expected_callee_fingerprint: Option<golem_common::model::AgentFingerprint>,
-        method_name: String,
-        method_parameters: SchemaValue,
-        self_created_by: AccountId,
-        self_agent_id: &AgentId,
-        self_env: &[(String, String)],
-        self_stack: InvocationContextStack,
-        caller: &Caller,
-        config: Vec<golem_common::model::agent::AgentConfigEntryDto>,
-        auth_ctx: &AuthCtx,
-    ) -> Result<(), ServiceRpcError> {
-        self.inner
+        self.count();
+        inner
             .invoke(
                 target,
                 idempotency_key,

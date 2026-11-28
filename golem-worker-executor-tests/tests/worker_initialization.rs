@@ -1775,7 +1775,7 @@ async fn rpc_create_replays_completed_success_and_failure_without_contacting_the
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
     use golem_common::model::{AgentEvent, PromiseId};
-    use golem_worker_executor_test_utils::RecordingRpc;
+    use golem_worker_executor_test_utils::{DecoratedRpc, RecordingRpc};
     use std::sync::OnceLock;
     use std::sync::atomic::Ordering;
 
@@ -1856,9 +1856,9 @@ async fn rpc_create_replays_completed_success_and_failure_without_contacting_the
                 wrap_rpc: Some(Arc::new({
                     let replay_call_count = replay_call_count.clone();
                     move |rpc| {
-                        let rpc = RecordingRpc::new(rpc, "", Arc::default());
-                        replay_call_count.set(rpc.call_count()).unwrap();
-                        Arc::new(rpc)
+                        let recording = Arc::new(RecordingRpc::new("", Arc::default()));
+                        replay_call_count.set(recording.call_count()).unwrap();
+                        Arc::new(DecoratedRpc::new(recording, rpc))
                     }
                 })),
                 ..Default::default()

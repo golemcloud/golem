@@ -75,6 +75,12 @@ pub trait OplogView {
     /// oplog order.
     fn method_starts(&self, method_name: &str) -> Vec<&PublicOplogEntryWithIndex>;
 
+    /// The `AgentInvocationStarted` entries of every invocation, in oplog order.
+    fn invocation_starts(&self) -> Vec<&PublicOplogEntryWithIndex>;
+
+    /// The index of the last entry that `predicate` accepts.
+    fn last_index_of(&self, predicate: impl Fn(&PublicOplogEntry) -> bool) -> Option<OplogIndex>;
+
     /// The `Start` and the terminals and completion markers of the call that starts at `start`.
     fn call(&self, start: OplogIndex) -> CallRecord<'_>;
 
@@ -107,6 +113,19 @@ impl OplogView for [PublicOplogEntryWithIndex] {
                             if method.method_name == method_name))
             })
             .collect()
+    }
+
+    fn invocation_starts(&self) -> Vec<&PublicOplogEntryWithIndex> {
+        self.iter()
+            .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
+            .collect()
+    }
+
+    fn last_index_of(&self, predicate: impl Fn(&PublicOplogEntry) -> bool) -> Option<OplogIndex> {
+        self.iter()
+            .rev()
+            .find(|entry| predicate(&entry.entry))
+            .map(|entry| entry.oplog_index)
     }
 
     fn call(&self, start: OplogIndex) -> CallRecord<'_> {

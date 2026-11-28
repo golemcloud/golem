@@ -2,7 +2,7 @@ use super::*;
 use golem_common::model::agent::{AgentConfigEntryDto, InvocationFreshnessDisposition};
 use golem_common::model::card::ScopeCard;
 use golem_common::model::invocation_context::InvocationContextStack;
-use golem_worker_executor::services::rpc::{Rpc, RpcDemand};
+use golem_worker_executor::services::rpc::Rpc;
 use golem_worker_executor::worker::target::ResolvedTarget;
 use pretty_assertions::assert_eq;
 use std::sync::atomic::AtomicBool;
@@ -20,7 +20,6 @@ inherit_test_dep!(
 /// reaches the target and then never returns, so the caller's `Start` stays without `End`
 /// after the target has run.
 struct DispatchThenHangRpc {
-    inner: Arc<dyn Rpc>,
     hang_after_dispatch: Arc<AtomicBool>,
     dispatched: Arc<tokio::sync::Notify>,
     attempts: Arc<Mutex<Vec<Option<IdempotencyKey>>>>,
@@ -42,108 +41,10 @@ impl DispatchThenHangRpc {
 }
 
 #[async_trait]
-impl Rpc for DispatchThenHangRpc {
-    async fn create_and_initialize(
-        &self,
-        target: ResolvedTarget,
-        exclusive: bool,
-        self_created_by: AccountId,
-        self_agent_id: &AgentId,
-        self_env: &[(String, String)],
-        self_stack: InvocationContextStack,
-        caller: &Caller,
-        config: Vec<AgentConfigEntryDto>,
-        auth_ctx: &AuthCtx,
-        idempotency_key: IdempotencyKey,
-    ) -> Result<Box<dyn RpcDemand>, golem_service_base::error::worker_executor::WorkerExecutorError>
-    {
-        self.inner
-            .create_and_initialize(
-                target,
-                exclusive,
-                self_created_by,
-                self_agent_id,
-                self_env,
-                self_stack,
-                caller,
-                config,
-                auth_ctx,
-                idempotency_key,
-            )
-            .await
-    }
-
-    async fn cancel_scheduled_invocation(
-        &self,
-        target: &OwnedAgentId,
-        key: golem_common::model::InvocationId,
-        receipt: golem_common::model::ScheduleId,
-        canceller: &golem_common::model::caller::Principal,
-        auth: &AuthCtx,
-    ) -> Result<bool, RpcError> {
-        self.inner
-            .cancel_scheduled_invocation(target, key, receipt, canceller, auth)
-            .await
-    }
-
-    async fn schedule_invocation(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        expected_fingerprint: golem_common::model::AgentFingerprint,
-        request_key: golem_common::model::InvocationRequestKey,
-        invocation: golem_common::model::AgentInvocation,
-        scheduled_at: jiff::Timestamp,
-        self_agent_id: &golem_common::model::AgentId,
-        auth_ctx: &AuthCtx,
-    ) -> Result<golem_common::model::ScheduleId, RpcError> {
-        self.inner
-            .schedule_invocation(
-                owned_agent_id,
-                expected_fingerprint,
-                request_key,
-                invocation,
-                scheduled_at,
-                self_agent_id,
-                auth_ctx,
-            )
-            .await
-    }
-
-    async fn create_demand(
-        &self,
-        agent: ResolvedTarget,
-        method: &str,
-        invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
-        created_by: AccountId,
-        caller: &AgentId,
-        env: &[(String, String)],
-        stack: InvocationContextStack,
-        callee_caller: &Caller,
-        config: Vec<AgentConfigEntryDto>,
-        auth: &AuthCtx,
-        key: Option<IdempotencyKey>,
-        freshness: InvocationFreshnessDisposition,
-    ) -> Result<Box<dyn RpcDemand>, RpcError> {
-        self.inner
-            .create_demand(
-                agent,
-                method,
-                invocation,
-                created_by,
-                caller,
-                env,
-                stack,
-                callee_caller,
-                config,
-                auth,
-                key,
-                freshness,
-            )
-            .await
-    }
-
+impl RpcDecorator for DispatchThenHangRpc {
     async fn invoke_and_await(
         &self,
+        inner: &dyn Rpc,
         agent: ResolvedTarget,
         key: Option<IdempotencyKey>,
         freshness: InvocationFreshnessDisposition,
@@ -160,8 +61,7 @@ impl Rpc for DispatchThenHangRpc {
         card: Option<ScopeCard>,
     ) -> Result<SchemaValue, RpcError> {
         let hang = self.record(&method, &key);
-        let result = self
-            .inner
+        let result = inner
             .invoke_and_await(
                 agent,
                 key,
@@ -184,9 +84,9 @@ impl Rpc for DispatchThenHangRpc {
         }
         result
     }
-
     async fn invoke(
         &self,
+        inner: &dyn Rpc,
         agent: ResolvedTarget,
         key: Option<IdempotencyKey>,
         freshness: InvocationFreshnessDisposition,
@@ -202,8 +102,7 @@ impl Rpc for DispatchThenHangRpc {
         auth: &AuthCtx,
     ) -> Result<(), RpcError> {
         let hang = self.record(&method, &key);
-        let result = self
-            .inner
+        let result = inner
             .invoke(
                 agent,
                 key,
@@ -277,19 +176,14 @@ async fn repair_after_stdout_hint_executes_target_once(
     let dispatched = Arc::new(tokio::sync::Notify::new());
     let attempts = Arc::new(Mutex::new(Vec::new()));
     let overrides = TestExecutorOverrides {
-        wrap_rpc: Some(Arc::new({
-            let hang_after_dispatch = hang_after_dispatch.clone();
-            let dispatched = dispatched.clone();
-            let attempts = attempts.clone();
-            move |inner| {
-                Arc::new(DispatchThenHangRpc {
-                    inner,
-                    hang_after_dispatch: hang_after_dispatch.clone(),
-                    dispatched: dispatched.clone(),
-                    attempts: attempts.clone(),
-                })
-            }
-        })),
+        wrap_rpc: Some(
+            Arc::new(DispatchThenHangRpc {
+                hang_after_dispatch: hang_after_dispatch.clone(),
+                dispatched: dispatched.clone(),
+                attempts: attempts.clone(),
+            })
+            .wrap_rpc(),
+        ),
         ..Default::default()
     };
     let executor = start_with_overrides(deps, &context, overrides.clone()).await?;

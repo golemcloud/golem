@@ -1,9 +1,6 @@
 use super::*;
 use golem_common::model::ScanCursor;
-use golem_common::model::agent::{
-    AgentConfigEntryDto, AgentTypeName, InvocationFreshnessDisposition,
-};
-use golem_common::model::card::ScopeCard;
+use golem_common::model::agent::{AgentConfigEntryDto, AgentTypeName};
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::oplog::{CreateRequestKind, OplogEntry};
 use golem_worker_executor::services::rpc::{Rpc, RpcDemand};
@@ -23,16 +20,16 @@ inherit_test_dep!(
 /// While armed, the first `create_and_initialize` creates the agent and then never returns, so
 /// the caller's `create` has a `Start` and no `End` after the agent exists.
 struct CreateThenHangRpc {
-    inner: Arc<dyn Rpc>,
     hang_after_create: Arc<AtomicBool>,
     created: Arc<tokio::sync::Notify>,
     created_ids: Arc<Mutex<Vec<AgentId>>>,
 }
 
 #[async_trait]
-impl Rpc for CreateThenHangRpc {
+impl RpcDecorator for CreateThenHangRpc {
     async fn create_and_initialize(
         &self,
+        inner: &dyn Rpc,
         target: ResolvedTarget,
         exclusive: bool,
         self_created_by: AccountId,
@@ -46,8 +43,7 @@ impl Rpc for CreateThenHangRpc {
     ) -> Result<Box<dyn RpcDemand>, golem_service_base::error::worker_executor::WorkerExecutorError>
     {
         let agent_id = target.owned_agent_id.agent_id;
-        let result = self
-            .inner
+        let result = inner
             .create_and_initialize(
                 target,
                 exclusive,
@@ -67,147 +63,6 @@ impl Rpc for CreateThenHangRpc {
             std::future::pending::<()>().await;
         }
         result
-    }
-
-    async fn cancel_scheduled_invocation(
-        &self,
-        target: &OwnedAgentId,
-        key: golem_common::model::InvocationId,
-        receipt: golem_common::model::ScheduleId,
-        canceller: &golem_common::model::caller::Principal,
-        auth: &AuthCtx,
-    ) -> Result<bool, RpcError> {
-        self.inner
-            .cancel_scheduled_invocation(target, key, receipt, canceller, auth)
-            .await
-    }
-
-    async fn schedule_invocation(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        expected_fingerprint: AgentFingerprint,
-        request_key: InvocationRequestKey,
-        invocation: golem_common::model::AgentInvocation,
-        scheduled_at: jiff::Timestamp,
-        self_agent_id: &AgentId,
-        auth_ctx: &AuthCtx,
-    ) -> Result<golem_common::model::ScheduleId, RpcError> {
-        self.inner
-            .schedule_invocation(
-                owned_agent_id,
-                expected_fingerprint,
-                request_key,
-                invocation,
-                scheduled_at,
-                self_agent_id,
-                auth_ctx,
-            )
-            .await
-    }
-
-    async fn create_demand(
-        &self,
-        agent: ResolvedTarget,
-        method: &str,
-        invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
-        created_by: AccountId,
-        caller: &AgentId,
-        env: &[(String, String)],
-        stack: InvocationContextStack,
-        callee_caller: &Caller,
-        config: Vec<AgentConfigEntryDto>,
-        auth: &AuthCtx,
-        key: Option<IdempotencyKey>,
-        freshness: InvocationFreshnessDisposition,
-    ) -> Result<Box<dyn RpcDemand>, RpcError> {
-        self.inner
-            .create_demand(
-                agent,
-                method,
-                invocation,
-                created_by,
-                caller,
-                env,
-                stack,
-                callee_caller,
-                config,
-                auth,
-                key,
-                freshness,
-            )
-            .await
-    }
-
-    async fn invoke_and_await(
-        &self,
-        agent: ResolvedTarget,
-        key: Option<IdempotencyKey>,
-        freshness: InvocationFreshnessDisposition,
-        expected_callee_fingerprint: Option<AgentFingerprint>,
-        method: String,
-        input: SchemaValue,
-        created_by: AccountId,
-        caller: &AgentId,
-        env: &[(String, String)],
-        stack: InvocationContextStack,
-        callee_caller: &Caller,
-        config: Vec<AgentConfigEntryDto>,
-        auth: &AuthCtx,
-        card: Option<ScopeCard>,
-    ) -> Result<SchemaValue, RpcError> {
-        self.inner
-            .invoke_and_await(
-                agent,
-                key,
-                freshness,
-                expected_callee_fingerprint,
-                method,
-                input,
-                created_by,
-                caller,
-                env,
-                stack,
-                callee_caller,
-                config,
-                auth,
-                card,
-            )
-            .await
-    }
-
-    async fn invoke(
-        &self,
-        agent: ResolvedTarget,
-        key: Option<IdempotencyKey>,
-        freshness: InvocationFreshnessDisposition,
-        expected_callee_fingerprint: Option<AgentFingerprint>,
-        method: String,
-        input: SchemaValue,
-        created_by: AccountId,
-        caller: &AgentId,
-        env: &[(String, String)],
-        stack: InvocationContextStack,
-        callee_caller: &Caller,
-        config: Vec<AgentConfigEntryDto>,
-        auth: &AuthCtx,
-    ) -> Result<(), RpcError> {
-        self.inner
-            .invoke(
-                agent,
-                key,
-                freshness,
-                expected_callee_fingerprint,
-                method,
-                input,
-                created_by,
-                caller,
-                env,
-                stack,
-                callee_caller,
-                config,
-                auth,
-            )
-            .await
     }
 }
 
@@ -245,19 +100,14 @@ async fn guest_create_without_a_key_reaches_the_same_agent_after_a_crash_before_
     let created = Arc::new(tokio::sync::Notify::new());
     let created_ids = Arc::new(Mutex::new(Vec::new()));
     let overrides = TestExecutorOverrides {
-        wrap_rpc: Some(Arc::new({
-            let hang_after_create = hang_after_create.clone();
-            let created = created.clone();
-            let created_ids = created_ids.clone();
-            move |inner| {
-                Arc::new(CreateThenHangRpc {
-                    inner,
-                    hang_after_create: hang_after_create.clone(),
-                    created: created.clone(),
-                    created_ids: created_ids.clone(),
-                })
-            }
-        })),
+        wrap_rpc: Some(
+            Arc::new(CreateThenHangRpc {
+                hang_after_create: hang_after_create.clone(),
+                created: created.clone(),
+                created_ids: created_ids.clone(),
+            })
+            .wrap_rpc(),
+        ),
         ..Default::default()
     };
     let executor = start_with_overrides(deps, &context, overrides.clone()).await?;

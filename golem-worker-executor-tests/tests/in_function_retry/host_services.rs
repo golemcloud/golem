@@ -23,8 +23,8 @@ use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor::services::resource_limits::{AtomicResourceEntry, ResourceLimits};
 use golem_worker_executor_test_utils::{
     BlobStoreMutationCall, BlobStoreMutationRecorder, FailingBlobStoreService,
-    FailingKeyValueService, FailingRpc, LastUniqueId, PrecompiledComponent, TestContext,
-    TestExecutorOverrides, WorkerExecutorTestDependencies, start_with_overrides,
+    FailingKeyValueService, FailingRpc, LastUniqueId, PrecompiledComponent, RpcDecorator,
+    TestContext, TestExecutorOverrides, WorkerExecutorTestDependencies, start_with_overrides,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -1071,7 +1071,7 @@ async fn async_rpc_inline_retry_on_transient_remote_error(
             };
             config.max_in_function_retry_delay = Duration::from_secs(1);
         })),
-        wrap_rpc: Some(Arc::new(|inner| Arc::new(FailingRpc::new(inner, 2)))),
+        wrap_rpc: Some(Arc::new(FailingRpc::new(2)).wrap_rpc()),
         ..Default::default()
     };
 

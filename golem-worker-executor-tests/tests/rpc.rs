@@ -73,10 +73,10 @@ use golem_worker_executor::services::golem_config::GolemConfig;
 use golem_worker_executor::services::rpc::RpcError;
 use golem_worker_executor::worker::EvictionClass;
 use golem_worker_executor_test_utils::{
-    ExecutorTest, LastUniqueId, OplogView, PrecompiledComponent, RecordingRpc, RemoteRpcEvidence,
-    RpcCheckpoint, Teardown, TestContext, TestExecutorOverrides, TestWorkerExecutor,
-    WorkerExecutorTestDependencies, start, start_with_concurrent_agent_limit_and_overrides,
-    start_with_overrides,
+    DecoratedRpc, ExecutorTest, LastUniqueId, OplogView, PrecompiledComponent, RecordingRpc,
+    RemoteRpcEvidence, RpcCheckpoint, RpcDecorator, Teardown, TestContext, TestExecutorOverrides,
+    TestWorkerExecutor, WorkerExecutorTestDependencies, start,
+    start_with_concurrent_agent_limit_and_overrides, start_with_overrides,
 };
 use golem_worker_executor_test_utils::{
     InvocationError, InvocationSession, InvocationSessionResultExt, LocalHttpServer,
@@ -325,13 +325,13 @@ async fn raw_sync_rpc_vetoes_pending_timer_suspension_temporarily(
         fixture,
         TestExecutorOverrides {
             configure: Some(Arc::new(fast_rpc_suspension)),
-            wrap_rpc: Some(Arc::new(move |rpc| {
+            wrap_rpc: Some(
                 Arc::new(RecordingRpc::new(
-                    rpc,
                     "inc_after_promise",
                     recorded_attempts.clone(),
                 ))
-            })),
+                .wrap_rpc(),
+            ),
             ..Default::default()
         },
     )
@@ -529,10 +529,7 @@ async fn raw_sync_rpc_local_denial_replays_without_span_or_dispatch(
     let context = TestContext::new(last_unique_id);
     let attempts = Arc::new(Mutex::new(Vec::new()));
     let overrides = TestExecutorOverrides {
-        wrap_rpc: Some(Arc::new({
-            let attempts = attempts.clone();
-            move |rpc| Arc::new(RecordingRpc::new(rpc, "spin", attempts.clone()))
-        })),
+        wrap_rpc: Some(Arc::new(RecordingRpc::new("spin", attempts.clone())).wrap_rpc()),
         ..Default::default()
     };
     let executor = start_with_overrides(deps, &context, overrides).await?;
@@ -598,16 +595,13 @@ async fn invalid_async_rpc_closes_span_before_unused_future_is_dropped(
 ) -> anyhow::Result<()> {
     let attempts = Arc::new(Mutex::new(Vec::new()));
     let overrides = TestExecutorOverrides {
-        wrap_rpc: Some(Arc::new({
-            let attempts = attempts.clone();
-            move |rpc| {
-                Arc::new(RecordingRpc::new(
-                    rpc,
-                    "method-that-does-not-exist",
-                    attempts.clone(),
-                ))
-            }
-        })),
+        wrap_rpc: Some(
+            Arc::new(RecordingRpc::new(
+                "method-that-does-not-exist",
+                attempts.clone(),
+            ))
+            .wrap_rpc(),
+        ),
         ..Default::default()
     };
     let ExecutorTest {
@@ -716,10 +710,7 @@ async fn rpc_local_denial_prefix_case(
     let context = TestContext::new(last_unique_id);
     let attempts = Arc::new(Mutex::new(Vec::new()));
     let overrides = TestExecutorOverrides {
-        wrap_rpc: Some(Arc::new({
-            let attempts = attempts.clone();
-            move |rpc| Arc::new(RecordingRpc::new(rpc, "spin", attempts.clone()))
-        })),
+        wrap_rpc: Some(Arc::new(RecordingRpc::new("spin", attempts.clone())).wrap_rpc()),
         ..Default::default()
     };
     let executor = start_with_overrides(deps, &context, overrides).await?;
@@ -856,10 +847,7 @@ async fn raw_sync_rpc_recovers_from_committed_crash_prefixes(
     for checkpoint in [RpcCheckpoint::Start, RpcCheckpoint::End] {
         let attempts = Arc::new(Mutex::new(Vec::new()));
         let overrides = TestExecutorOverrides {
-            wrap_rpc: Some(Arc::new({
-                let attempts = attempts.clone();
-                move |rpc| Arc::new(RecordingRpc::new(rpc, "inc_by", attempts.clone()))
-            })),
+            wrap_rpc: Some(Arc::new(RecordingRpc::new("inc_by", attempts.clone())).wrap_rpc()),
             ..Default::default()
         };
         let ExecutorTest {
@@ -986,13 +974,13 @@ async fn raw_rpc_suspension_case(
             config.suspend.rpc_suspend_after = Duration::from_secs(2);
             config.suspend.rpc_resume_after = Duration::from_secs(1);
         })),
-        wrap_rpc: Some(Arc::new(move |rpc| {
+        wrap_rpc: Some(
             Arc::new(RecordingRpc::new(
-                rpc,
                 "inc_after_promise",
                 recorded_attempts.clone(),
             ))
-        })),
+            .wrap_rpc(),
+        ),
         ..Default::default()
     };
     let ExecutorTest {
@@ -8407,16 +8395,13 @@ async fn rpc_suspension_retries_after_concurrent_http_wait_finishes(
         &context,
         1,
         TestExecutorOverrides {
-            wrap_rpc: Some(Arc::new({
-                let rpc_attempt_keys = rpc_attempt_keys.clone();
-                move |rpc| {
-                    Arc::new(RecordingRpc::new(
-                        rpc,
-                        "increment_scalar",
-                        rpc_attempt_keys.clone(),
-                    ))
-                }
-            })),
+            wrap_rpc: Some(
+                Arc::new(RecordingRpc::new(
+                    "increment_scalar",
+                    rpc_attempt_keys.clone(),
+                ))
+                .wrap_rpc(),
+            ),
             ..Default::default()
         },
     )
@@ -10691,13 +10676,13 @@ async fn dropping_polled_pending_async_rpc_get_closes_embedded_span(
     let attempts = Arc::new(Mutex::new(Vec::new()));
     let recorded_attempts = attempts.clone();
     let overrides = TestExecutorOverrides {
-        wrap_rpc: Some(Arc::new(move |rpc| {
+        wrap_rpc: Some(
             Arc::new(RecordingRpc::new(
-                rpc,
                 "inc_after_promise",
                 recorded_attempts.clone(),
             ))
-        })),
+            .wrap_rpc(),
+        ),
         ..Default::default()
     };
     let executor = start_with_overrides(deps, &context, overrides.clone()).await?;

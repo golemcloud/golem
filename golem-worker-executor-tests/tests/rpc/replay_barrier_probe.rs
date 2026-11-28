@@ -25,13 +25,9 @@ async fn real_rpc_retained_start_reconstruction_probe(
         configure: Some(Arc::new(|config| {
             config.suspend.rpc_suspend_after = Duration::from_secs(120);
         })),
-        wrap_rpc: Some(Arc::new(move |rpc| {
-            Arc::new(RecordingRpc::new(
-                rpc,
-                "inc_after_promise",
-                recorded.clone(),
-            ))
-        })),
+        wrap_rpc: Some(
+            Arc::new(RecordingRpc::new("inc_after_promise", recorded.clone())).wrap_rpc(),
+        ),
         ..Default::default()
     };
     let executor = start_with_overrides(deps, &context, overrides.clone()).await?;

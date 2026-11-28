@@ -765,10 +765,7 @@ async fn assert_divergent_snapshot_rejected(
         .oplog_index;
     let attempts = Arc::new(Mutex::new(Vec::new()));
     let overrides = TestExecutorOverrides {
-        wrap_rpc: Some(Arc::new({
-            let attempts = attempts.clone();
-            move |rpc| Arc::new(RecordingRpc::new(rpc, "increment", attempts.clone()))
-        })),
+        wrap_rpc: Some(Arc::new(RecordingRpc::new("increment", attempts.clone())).wrap_rpc()),
         ..snapshot_every_invocation()
     };
     let caller = caller.restart(deps, &context, overrides).await?;

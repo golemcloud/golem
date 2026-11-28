@@ -23,6 +23,7 @@ use golem_common::model::RetryConfig;
 use golem_worker_executor::services::golem_config::{
     HttpClientConfig, OplogConfig, SnapshotPolicy,
 };
+use tokio::task::JoinHandle;
 
 /// How [`TestWorkerExecutor::restart`] tears the old executor down before it starts the new one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +127,35 @@ impl TestWorkerExecutor {
         let context = self.context.clone();
         self.tear_down(teardown).await?;
         Box::pin(start_with_overrides(&deps, &context, overrides)).await
+    }
+
+    /// Ends a crash window: aborts the test's own task of a running `invocation` and waits for
+    /// it, then restarts as [`TestWorkerExecutor::restart`] does. With [`Teardown::Shutdown`],
+    /// the executor shuts down before the task is aborted, so the invocation cannot finish
+    /// after the window; with the other teardowns, the abort comes first.
+    pub async fn abort_and_restart<T>(
+        self,
+        invocation: JoinHandle<T>,
+        teardown: Teardown,
+    ) -> anyhow::Result<Self> {
+        let started_with = self.started_with.clone().ok_or_else(|| {
+            anyhow!(
+                "restart does not know the start function of this executor; \
+                 tear it down and call that function again"
+            )
+        })?;
+        let deps = self.deps.clone();
+        let context = self.context.clone();
+        let teardown = if teardown == Teardown::Shutdown {
+            self.shutdown_and_wait_for_invocation_loops().await?;
+            Teardown::Drop
+        } else {
+            teardown
+        };
+        invocation.abort();
+        let _ = invocation.await;
+        self.tear_down(teardown).await?;
+        Box::pin(started_with.start(&deps, &context)).await
     }
 
     async fn tear_down(self, teardown: Teardown) -> anyhow::Result<()> {

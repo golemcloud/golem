@@ -8,20 +8,16 @@
 
 use super::*;
 use crate::panic_watch::{panics_naming, watch_panics_naming};
-use golem_common::model::agent::{
-    AgentConfigEntryDto, InvocationFreshnessDisposition, ParsedAgentKey,
-};
+use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::component::ComponentId;
-use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::{AgentInvocation, ScheduleId};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_worker_executor::services::component::ComponentService;
-use golem_worker_executor::services::rpc::{Rpc, RpcDemand};
+use golem_worker_executor::services::rpc::Rpc;
 use golem_worker_executor::storage::keyvalue::KeyValueStorageError;
 use golem_worker_executor::storage::keyvalue::fault_injecting::{
     FaultInjectingKeyValueStorage, KeyValueStorageFaults,
 };
-use golem_worker_executor::worker::target::ResolvedTarget;
 use golem_worker_executor::worker::{WorkerDeletionHook, WorkerDeletionStage};
 use pretty_assertions::assert_eq;
 use std::sync::atomic::AtomicBool;
@@ -161,57 +157,14 @@ impl ComponentService for GatedMetadata {
 /// Holds the first schedule of the gate's target agent where the caller's schedule enters the
 /// executor's RPC, before the executor acquires the target and reads its status.
 struct GatedSchedule {
-    inner: Arc<dyn Rpc>,
     gate: Arc<RaceGate>,
 }
 
 #[async_trait]
-impl Rpc for GatedSchedule {
-    async fn create_and_initialize(
-        &self,
-        target: ResolvedTarget,
-        exclusive: bool,
-        self_created_by: AccountId,
-        self_agent_id: &AgentId,
-        self_env: &[(String, String)],
-        self_stack: InvocationContextStack,
-        caller: &Caller,
-        config: Vec<AgentConfigEntryDto>,
-        auth_ctx: &AuthCtx,
-        idempotency_key: IdempotencyKey,
-    ) -> Result<Box<dyn RpcDemand>, golem_service_base::error::worker_executor::WorkerExecutorError>
-    {
-        self.inner
-            .create_and_initialize(
-                target,
-                exclusive,
-                self_created_by,
-                self_agent_id,
-                self_env,
-                self_stack,
-                caller,
-                config,
-                auth_ctx,
-                idempotency_key,
-            )
-            .await
-    }
-
-    async fn cancel_scheduled_invocation(
-        &self,
-        target: &OwnedAgentId,
-        key: golem_common::model::InvocationId,
-        receipt: ScheduleId,
-        canceller: &golem_common::model::caller::Principal,
-        auth: &AuthCtx,
-    ) -> Result<bool, RpcError> {
-        self.inner
-            .cancel_scheduled_invocation(target, key, receipt, canceller, auth)
-            .await
-    }
-
+impl RpcDecorator for GatedSchedule {
     async fn schedule_invocation(
         &self,
+        inner: &dyn Rpc,
         owned_agent_id: &OwnedAgentId,
         expected_fingerprint: golem_common::model::AgentFingerprint,
         request_key: golem_common::model::InvocationRequestKey,
@@ -225,7 +178,7 @@ impl Rpc for GatedSchedule {
             self.gate.entered.add_permits(1);
             self.gate.release.acquire().await.unwrap().forget();
         }
-        self.inner
+        inner
             .schedule_invocation(
                 owned_agent_id,
                 expected_fingerprint,
@@ -234,111 +187,6 @@ impl Rpc for GatedSchedule {
                 scheduled_at,
                 self_agent_id,
                 auth_ctx,
-            )
-            .await
-    }
-
-    async fn create_demand(
-        &self,
-        target: ResolvedTarget,
-        method: &str,
-        invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
-        created_by: AccountId,
-        caller: &AgentId,
-        env: &[(String, String)],
-        stack: InvocationContextStack,
-        callee_caller: &Caller,
-        config: Vec<AgentConfigEntryDto>,
-        auth: &AuthCtx,
-        key: Option<IdempotencyKey>,
-        freshness: InvocationFreshnessDisposition,
-    ) -> Result<Box<dyn RpcDemand>, RpcError> {
-        self.inner
-            .create_demand(
-                target,
-                method,
-                invocation,
-                created_by,
-                caller,
-                env,
-                stack,
-                callee_caller,
-                config,
-                auth,
-                key,
-                freshness,
-            )
-            .await
-    }
-
-    async fn invoke_and_await(
-        &self,
-        target: ResolvedTarget,
-        key: Option<IdempotencyKey>,
-        freshness: InvocationFreshnessDisposition,
-        expected_callee_fingerprint: Option<golem_common::model::AgentFingerprint>,
-        method: String,
-        input: SchemaValue,
-        created_by: AccountId,
-        caller: &AgentId,
-        env: &[(String, String)],
-        stack: InvocationContextStack,
-        callee_caller: &Caller,
-        config: Vec<AgentConfigEntryDto>,
-        auth: &AuthCtx,
-        card: Option<golem_common::model::card::ScopeCard>,
-    ) -> Result<SchemaValue, RpcError> {
-        self.inner
-            .invoke_and_await(
-                target,
-                key,
-                freshness,
-                expected_callee_fingerprint,
-                method,
-                input,
-                created_by,
-                caller,
-                env,
-                stack,
-                callee_caller,
-                config,
-                auth,
-                card,
-            )
-            .await
-    }
-
-    async fn invoke(
-        &self,
-        target: ResolvedTarget,
-        key: Option<IdempotencyKey>,
-        freshness: InvocationFreshnessDisposition,
-        expected_callee_fingerprint: Option<golem_common::model::AgentFingerprint>,
-        method: String,
-        input: SchemaValue,
-        created_by: AccountId,
-        caller: &AgentId,
-        env: &[(String, String)],
-        stack: InvocationContextStack,
-        callee_caller: &Caller,
-        config: Vec<AgentConfigEntryDto>,
-        auth: &AuthCtx,
-    ) -> Result<(), RpcError> {
-        self.inner
-            .invoke(
-                target,
-                key,
-                freshness,
-                expected_callee_fingerprint,
-                method,
-                input,
-                created_by,
-                caller,
-                env,
-                stack,
-                callee_caller,
-                config,
-                auth,
             )
             .await
     }
@@ -637,15 +485,7 @@ async fn pinned_call_racing_deletion(
                     })
                 }
             })),
-            wrap_rpc: Some(Arc::new({
-                let gate = gate.clone();
-                move |inner| {
-                    Arc::new(GatedSchedule {
-                        inner,
-                        gate: gate.clone(),
-                    })
-                }
-            })),
+            wrap_rpc: Some(Arc::new(GatedSchedule { gate: gate.clone() }).wrap_rpc()),
             ..Default::default()
         },
     )

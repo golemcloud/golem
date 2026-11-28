@@ -25,8 +25,8 @@ use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor_test_utils::{
     FailingBlobStoreService, FailingKeyValueService, FailingRpc, LastUniqueId,
-    PrecompiledComponent, TestContext, TestExecutorOverrides, WorkerExecutorTestDependencies,
-    start_with_overrides,
+    PrecompiledComponent, RpcDecorator, TestContext, TestExecutorOverrides,
+    WorkerExecutorTestDependencies, start_with_overrides,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1091,7 +1091,7 @@ async fn async_rpc_inline_retry_on_transient_remote_error(
             };
             config.max_in_function_retry_delay = Duration::from_secs(1);
         })),
-        wrap_rpc: Some(Arc::new(|inner| Arc::new(FailingRpc::new(inner, 2)))),
+        wrap_rpc: Some(Arc::new(FailingRpc::new(2)).wrap_rpc()),
         ..Default::default()
     };
 
@@ -1166,7 +1166,7 @@ async fn async_rpc_waits_out_backoff_above_threshold(
                 inner: Box::new(RetryPolicy::Periodic(Duration::from_secs(2))),
             },
         }]),
-        wrap_rpc: Some(Arc::new(|inner| Arc::new(FailingRpc::new(inner, 1)))),
+        wrap_rpc: Some(Arc::new(FailingRpc::new(1)).wrap_rpc()),
         ..Default::default()
     };
 
@@ -1257,7 +1257,7 @@ async fn async_rpc_long_backoff_suspends_the_idle_agent_and_wakes_at_its_deadlin
             config.suspend.suspend_after = Duration::from_secs(1);
             config.suspend.wait_suspend_check_interval = Duration::from_millis(100);
         })),
-        wrap_rpc: Some(Arc::new(|inner| Arc::new(FailingRpc::new(inner, 1)))),
+        wrap_rpc: Some(Arc::new(FailingRpc::new(1)).wrap_rpc()),
         ..Default::default()
     };
 
