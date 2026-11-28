@@ -3160,6 +3160,18 @@ impl TestExecutorOverrides {
             ..self
         }
     }
+
+    /// Gives the executor `service` as its environment state service, on each start including
+    /// `restart`.
+    pub fn with_environment_state<S: EnvironmentStateService + 'static>(
+        self,
+        service: &Arc<S>,
+    ) -> Self {
+        Self {
+            environment_state_service: Some(service.clone()),
+            ..self
+        }
+    }
 }
 
 fn make_base_test_config(deps: &WorkerExecutorTestDependencies) -> GolemConfig {
