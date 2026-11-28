@@ -1338,6 +1338,19 @@ pub async fn within<F: Future>(
         .map_err(|_| anyhow!("timed out after {timeout:?} waiting for {what}"))
 }
 
+/// How long [`assert_pending`] watches a future. A pending future proves only "not yet", so
+/// the window is short.
+pub const PENDING_WINDOW: Duration = Duration::from_millis(100);
+
+/// Asserts that `future` does not finish within [`PENDING_WINDOW`]. Panics with `what` when it
+/// does. The future stays usable afterwards.
+pub async fn assert_pending<F: Future + Unpin>(future: &mut F, what: impl Display) {
+    assert!(
+        tokio::time::timeout(PENDING_WINDOW, future).await.is_err(),
+        "{what}: finished within {PENDING_WINDOW:?}"
+    );
+}
+
 pub fn stdout_event_matching(event: &LogEvent, s: &str) -> bool {
     if let LogEvent {
         event: Some(log_event::Event::Stdout(StdOutLog { message, .. })),
