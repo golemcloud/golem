@@ -141,6 +141,7 @@ mod chunk_f_policy_acceptance;
 mod chunk_m_stream_deltas;
 mod dropped_waits;
 mod durable_entity_blob;
+mod file_locks;
 mod gol40_k1_audit_acceptance;
 mod held_http_crash_recovery;
 mod live_cancellation_open_calls;

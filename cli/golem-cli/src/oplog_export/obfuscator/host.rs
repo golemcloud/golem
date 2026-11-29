@@ -291,6 +291,9 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
         HostFunctionName::GolemNetworkDnsResolve => {
             pair::<host_functions::GolemNetworkDnsResolve>(Bare::Neither)
         }
+        HostFunctionName::GolemFileLockAcquire => {
+            pair::<host_functions::GolemFileLockAcquire>(Bare::Neither)
+        }
         HostFunctionName::GolemAgentGetAllAgentTypes => {
             pair::<host_functions::GolemAgentGetAllAgentTypes>(Bare::Neither)
         }

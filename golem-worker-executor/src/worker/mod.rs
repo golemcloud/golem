@@ -69,6 +69,7 @@ pub use durable_stream_slots::{
 };
 pub mod entity_invocation;
 pub mod entity_slot;
+pub mod file_locks;
 pub(crate) mod filesystem_snapshots;
 pub mod instance;
 mod interrupt;

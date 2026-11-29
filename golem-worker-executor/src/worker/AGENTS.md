@@ -139,6 +139,10 @@ and which waits on which. It returns `WouldDeadlock` for a synchronous call back
 owner and never serializes bodies: filesystem-capable and incapable bodies start at their
 acceptance and run at once, and the recorded order of their file operations makes replay
 deterministic. Do not add a second scheduler or move admission into the slot.
+`OwnerFileLocks` (`file_locks.rs`), also in `OwnerExecution`, holds the owner's `golem:file-lock`
+locks: exclusive between Stores, granted in arrival order, and refused at once with `Cycle` when a
+wait would close a cycle of lock waits. Only lock waits form such cycles, because a lock wait is a
+synchronous import; keep waits on the call graph out of it.
 
 ## Cut points
 

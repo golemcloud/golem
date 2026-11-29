@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::entity_slot::{EntitySlot, EntitySlotRegistration};
+use super::file_locks::OwnerFileLocks;
 use super::invocation::{interrupt_kind_in, resource_capacity_error};
 use super::owner_lane::OwnerLane;
 use super::owner_wallet::{OwnerWallet, WalletBaseline};
@@ -297,6 +298,7 @@ pub struct OwnerExecution {
     append_tasks: Arc<Mutex<Arc<RuntimeAppendTasks>>>,
     commit: Arc<OwnerCommitController>,
     lane: OwnerLane,
+    file_locks: OwnerFileLocks,
     primary_tail_work: crate::durable_host::tail_work::TailWorkTracker,
     tool_operations: Arc<OwnerToolOperations>,
     #[cfg(any(test, feature = "test-utils"))]
@@ -367,6 +369,7 @@ impl OwnerExecution {
             append_tasks,
             commit,
             lane,
+            file_locks: OwnerFileLocks::default(),
             tool_operations: OwnerToolOperations::new(),
             primary_tail_work,
             #[cfg(any(test, feature = "test-utils"))]
@@ -388,6 +391,10 @@ impl OwnerExecution {
 
     pub fn lane(&self) -> OwnerLane {
         self.lane.clone()
+    }
+
+    pub fn file_locks(&self) -> &OwnerFileLocks {
+        &self.file_locks
     }
 
     pub fn tool_operation_metadata(&self) -> crate::durable_host::tool::ToolOperationSetMetadata {

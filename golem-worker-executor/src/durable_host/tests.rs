@@ -1331,6 +1331,13 @@ fn snapshot_boundary_each_condition_blocks_alone() {
             },
             SnapshotBoundaryBlocker::OpenToolAttachment,
         ),
+        (
+            SnapshotBoundaryConditions {
+                held_file_lock: true,
+                ..Default::default()
+            },
+            SnapshotBoundaryBlocker::HeldFileLock,
+        ),
     ];
     for (conditions, expected) in cases {
         assert_eq!(
@@ -1343,14 +1350,15 @@ fn snapshot_boundary_each_condition_blocks_alone() {
 
 #[test]
 fn snapshot_boundary_any_condition_combination_blocks() {
-    // Exhaustive truth table over the four conditions: a snapshot is admitted iff every
+    // Exhaustive truth table over the five conditions: a snapshot is admitted iff every
     // condition is clear, and the reported blocker is always one of the set conditions.
-    for bits in 0u32..16 {
+    for bits in 0u32..32 {
         let conditions = SnapshotBoundaryConditions {
             replaying: bits & 1 != 0,
             in_flight_host_call: bits & 2 != 0,
             snapshotting: bits & 4 != 0,
             open_tool_attachment: bits & 8 != 0,
+            held_file_lock: bits & 16 != 0,
         };
         let blocker = conditions.blocker();
         assert_eq!(
@@ -1364,6 +1372,7 @@ fn snapshot_boundary_any_condition_combination_blocks() {
                 SnapshotBoundaryBlocker::Snapshotting => conditions.snapshotting,
                 SnapshotBoundaryBlocker::InFlightHostCall => conditions.in_flight_host_call,
                 SnapshotBoundaryBlocker::OpenToolAttachment => conditions.open_tool_attachment,
+                SnapshotBoundaryBlocker::HeldFileLock => conditions.held_file_lock,
             };
             assert!(
                 named_condition_is_set,
@@ -1398,13 +1407,15 @@ fn checkpoint_boundary_truth_table() {
 #[test]
 fn snapshot_boundary_is_checkpoint_boundary_without_live_resources() {
     // The documented sync invariant between the two predicates: `blocker() == None` is
-    // equivalent to a clean checkpoint without in-flight calls or open tool attachments.
-    for bits in 0u32..16 {
+    // equivalent to a clean checkpoint without in-flight calls, open tool attachments or held
+    // file locks.
+    for bits in 0u32..32 {
         let conditions = SnapshotBoundaryConditions {
             replaying: bits & 1 != 0,
             in_flight_host_call: bits & 2 != 0,
             snapshotting: bits & 4 != 0,
             open_tool_attachment: bits & 8 != 0,
+            held_file_lock: bits & 16 != 0,
         };
         let at_checkpoint_boundary = PrivateDurableWorkerState::clean_checkpoint_boundary(
             conditions.replaying,
@@ -1415,8 +1426,9 @@ fn snapshot_boundary_is_checkpoint_boundary_without_live_resources() {
             conditions.blocker().is_none(),
             at_checkpoint_boundary
                 && !conditions.in_flight_host_call
-                && !conditions.open_tool_attachment,
-            "snapshot admission requires a checkpoint without live calls or attachments; \
+                && !conditions.open_tool_attachment
+                && !conditions.held_file_lock,
+            "snapshot admission requires a checkpoint without live calls, attachments or locks; \
              conditions: {conditions:?}"
         );
     }

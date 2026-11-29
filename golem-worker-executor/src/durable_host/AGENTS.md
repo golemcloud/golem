@@ -150,6 +150,18 @@ effect outside it, and do not record file data. Check the permission first and t
 kind inside the effect, so a denied guest gets `NotPermitted`. A file stream keeps no generation
 handle or lease between operations.
 
+## File locks
+
+`golem:file-lock` gives the Stores of an agent the file locks that WASI lacks; the Golem SQLite VFS
+takes them where SQLite would take an operating-system lock. The owner's table
+(`worker/file_locks.rs`) holds them, and each Store holds its own in a `FileLockHolder` that
+releases them when the Store ends, also when it traps. `acquire` is one `ReadLocal` call: the live
+call waits in the table up to `file_lock_wait_timeout`, and a replayed call returns the recorded
+result without waiting. After the call, a grant makes the Store a holder in both cases, so a
+recovered Store keeps the locks its history holds and a live waiter waits for them. `release`
+records nothing: it has no result, and the guest releases at the same points in every run. A
+Store that holds a file lock is not at a snapshot boundary (`SnapshotBoundaryBlocker::HeldFileLock`).
+
 ## Durable streams
 
 - The producer's oplog (`StreamRegistered`/`StreamItems`/`StreamTerminal`) and the

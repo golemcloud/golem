@@ -4341,6 +4341,31 @@ Tests: `non_serial::overlapping_filesystem_effects_replay_in_their_recorded_orde
 `a_recovered_invocation_keeps_writing_through_its_open_file_streams`, and the
 constructed-oplog units in `replay_state`.
 
+### File locks between Stores
+
+WASI has no file locks, so an embedded database in two Stores of one agent (the agent and a tool
+body, or two tool bodies) would corrupt a shared file. `golem:file-lock/locks` gives them locks
+that the Golem SQLite VFS in the rusqlite fork (`sqlite3/golem/golem_vfs.c`) takes where SQLite
+takes an operating-system lock: acquire at the first SHARED lock of a file, release at the last
+unlock. Inside one Store the VFS keeps SQLite's own lock levels, as the unix VFS does between
+threads, so a second connection of the same Store gets `SQLITE_BUSY` at once.
+
+- **The table.** `OwnerFileLocks` (`worker/file_locks.rs`) in `OwnerExecution`: one exclusive
+  lock per normalized path, granted in arrival order. A request whose wait would close a cycle of
+  Stores that each wait for a lock another one holds gets `Cycle` at once. Only lock waits form
+  such cycles: a lock wait is a synchronous import, so the waiting Store runs no guest code.
+- **The call.** `acquire` is a `ReadLocal` accessor call (`durable_host/file_lock.rs`). Live, it
+  waits in the table up to `file_lock_wait_timeout` and records `Granted`, `Cycle` or `Timeout`;
+  replay returns the recorded result without waiting. A grant then makes the Store a holder in
+  both cases (`FileLockHolder::restore`), so a recovered Store holds what its history holds and a
+  live repair of an incomplete acquire waits for it. `release` records nothing.
+- **Lifetime.** A Store's `FileLockHolder` releases its locks when it is dropped, and
+  `dispose_trapped_guest_resources` drops it when a trapped body's Store is destroyed while its
+  `Ctx` is retained. A Store that holds a lock is not at a snapshot boundary
+  (`SnapshotBoundaryBlocker::HeldFileLock`).
+
+Tests: `tool_streaming::file_locks`, and the units in `worker::file_locks`.
+
 ## Streaming invocations
 
 A streaming RPC is an ordinary durable RPC whose method carries input or output streams

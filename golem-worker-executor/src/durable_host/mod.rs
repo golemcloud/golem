@@ -24,6 +24,7 @@ mod construction;
 mod entity_context;
 mod error_history;
 mod execution_state;
+mod file_lock;
 mod filesystem;
 mod invocation;
 mod recovery;
@@ -426,6 +427,8 @@ pub struct DurableWorkerCtx<Ctx: WorkerCtx> {
     /// Per-instance cache of resolved typed guest export handles, populated
     /// lazily on first use during invocation dispatch.
     agent_export_funcs: AgentExportFuncs,
+    /// The Store's file locks; dropping the context releases them.
+    file_locks: Option<crate::worker::file_locks::FileLockHolder>,
     _store_alive_guard: StoreAliveGuard,
 }
 
@@ -699,6 +702,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         drop(self.filesystem_preopen.take());
         self.state.open_filesystem_input_streams.clear();
         self.state.open_filesystem_output_streams.clear();
+        drop(self.file_locks.take());
     }
 
     /// The idempotency key of an accessor call. It takes the next entity logical position, so an
@@ -1870,6 +1874,9 @@ struct SnapshotBoundaryConditions {
     in_flight_host_call: bool,
     /// Attachment endpoints or pending regeneration need history that the snapshot would skip.
     open_tool_attachment: bool,
+    /// The Store holds a file lock: a recovery from the snapshot would restore a guest that
+    /// believes it holds the lock while no Store holds it.
+    held_file_lock: bool,
 }
 
 /// A single condition that blocks taking a snapshot, used in snapshot rejection diagnostics.
@@ -1880,6 +1887,7 @@ pub enum SnapshotBoundaryBlocker {
     Snapshotting,
     InFlightHostCall,
     OpenToolAttachment,
+    HeldFileLock,
 }
 
 impl Display for SnapshotBoundaryBlocker {
@@ -1891,6 +1899,7 @@ impl Display for SnapshotBoundaryBlocker {
             Self::OpenToolAttachment => {
                 write!(f, "a tool attachment still requires replay history")
             }
+            Self::HeldFileLock => write!(f, "the agent holds a file lock"),
         }
     }
 }

@@ -981,6 +981,21 @@ pub enum SerializableDnsError {
     golem_schema_derive::FromSchema,
 )]
 #[desert(evolution())]
+pub enum SerializableFileLockError {
+    Cycle,
+    Timeout,
+}
+
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
 pub enum SerializableP3SocketErrorCode {
     AccessDenied,
     NotSupported,

@@ -406,6 +406,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             resource_limits,
             linear_memory,
             agent_export_funcs: AgentExportFuncs::default(),
+            file_locks: None,
             _store_alive_guard: store_alive_guard,
         })
     }

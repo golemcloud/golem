@@ -724,6 +724,7 @@ pub trait ToolStreamingCaller {
     async fn native_modes_stream_cancel_overlap(&self) -> Vec<String>;
     fn native_veto_gate(&self) -> golem_rust::PromiseId;
     async fn native_veto_with_long_clock(&self, gate: golem_rust::PromiseId) -> Vec<String>;
+    async fn sqlite_scenario(&self, scenario: String) -> Vec<String>;
     async fn native_effect_count(&self) -> String;
     async fn native_config(&self, key: String) -> String;
     async fn native_replay_upgrade_rejection(&self) -> Vec<String>;
@@ -3620,6 +3621,10 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         golem_rust::create_promise()
     }
 
+    async fn sqlite_scenario(&self, scenario: String) -> Vec<String> {
+        sqlite_scenario(&scenario).await
+    }
+
     async fn native_veto_with_long_clock(&self, gate: golem_rust::PromiseId) -> Vec<String> {
         let rpc = ToolRpc::create("native-streaming").expect("native tool RPC creation");
         let native = rpc.async_invoke_and_await(
@@ -5873,5 +5878,194 @@ impl RustResourceToolStreamingCaller for RustResourceToolStreamingCallerImpl {
             typed_values: typed.typed_values,
             ..empty_matrix_resource_observation()
         }
+    }
+}
+
+/// The outcome of a SQLite statement: `ok`, or `busy` when the database was locked.
+fn sqlite_outcome(result: rusqlite::Result<usize>) -> String {
+    match result {
+        Ok(_) => "ok".to_string(),
+        Err(rusqlite::Error::SqliteFailure(error, _))
+            if error.code == rusqlite::ErrorCode::DatabaseBusy =>
+        {
+            "busy".to_string()
+        }
+        Err(error) => panic!("SQLite statement failed: {error}"),
+    }
+}
+
+fn sqlite_database(path: &str) -> rusqlite::Connection {
+    let connection = rusqlite::Connection::open(path).expect("open the SQLite database");
+    connection
+        .execute("CREATE TABLE IF NOT EXISTS t (v TEXT)", ())
+        .expect("create the table");
+    connection
+}
+
+fn sqlite_rows(path: &str) -> String {
+    let connection = rusqlite::Connection::open(path).expect("open the SQLite database");
+    let mut statement = connection
+        .prepare("SELECT v FROM t ORDER BY rowid")
+        .expect("prepare the row query");
+    statement
+        .query_map((), |row| row.get::<_, String>(0))
+        .expect("query the rows")
+        .map(|row| row.expect("read a row"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+async fn sqlite_sleep_ms(millis: u64) {
+    golem_rust::wasip3::clocks::monotonic_clock::wait_for(millis * 1_000_000).await;
+}
+
+/// The outcome a SQLite tool call returned, or `error` when the call failed.
+fn sqlite_tool_outcome<E>(result: Result<String, E>) -> String {
+    result.unwrap_or_else(|_| "error".to_string())
+}
+
+/// The file-lock scenarios. Each uses its own database files, and returns what the agent and
+/// its tool calls observed.
+async fn sqlite_scenario(scenario: &str) -> Vec<String> {
+    let tool = || CapableStreamingClient::default();
+    match scenario {
+        // The agent holds a write transaction while a tool body inserts into the same file: the
+        // tool waits until the agent commits.
+        "agent-holds-tool-waits" => {
+            let path = "/sqlite-agent-holds.db";
+            let connection = sqlite_database(path);
+            assert_eq!(sqlite_outcome(connection.execute("BEGIN IMMEDIATE", ())), "ok");
+            assert_eq!(
+                sqlite_outcome(connection.execute("INSERT INTO t VALUES ('agent')", ())),
+                "ok"
+            );
+            let commit = async {
+                sqlite_sleep_ms(500).await;
+                sqlite_outcome(connection.execute("COMMIT", ()))
+            };
+            let (tool_outcome, commit) =
+                (tool().sqlite(path.to_string(), "insert:tool".to_string()), commit)
+                    .join()
+                    .await;
+            vec![sqlite_tool_outcome(tool_outcome), commit, sqlite_rows(path)]
+        }
+        // Like the first scenario, with the agent's commit after a promise checkpoint, so the
+        // test can restart the executor while the tool waits.
+        "restart-while-tool-waits" => {
+            let path = "/sqlite-restart.db";
+            let connection = sqlite_database(path);
+            assert_eq!(sqlite_outcome(connection.execute("BEGIN IMMEDIATE", ())), "ok");
+            assert_eq!(
+                sqlite_outcome(connection.execute("INSERT INTO t VALUES ('agent')", ())),
+                "ok"
+            );
+            let commit = async {
+                wait_at_promise_checkpoint("sqlite-agent-holds").await;
+                sqlite_outcome(connection.execute("COMMIT", ()))
+            };
+            let (tool_outcome, commit) =
+                (tool().sqlite(path.to_string(), "insert:tool".to_string()), commit)
+                    .join()
+                    .await;
+            vec![sqlite_tool_outcome(tool_outcome), commit, sqlite_rows(path)]
+        }
+        // A tool body traps with a transaction open: its lock ends with its Store, and the
+        // agent's next write rolls the transaction back.
+        "trapped-tool" => {
+            let path = "/sqlite-trapped.db";
+            drop(sqlite_database(path));
+            let trapped = sqlite_tool_outcome(
+                tool()
+                    .sqlite(path.to_string(), "trap:lost".to_string())
+                    .await,
+            );
+            let connection = rusqlite::Connection::open(path).expect("open the SQLite database");
+            connection
+                .busy_timeout(std::time::Duration::ZERO)
+                .expect("set the busy timeout");
+            let after =
+                sqlite_outcome(connection.execute("INSERT INTO t VALUES ('after')", ()));
+            vec![trapped, after, sqlite_rows(path)]
+        }
+        // Two connections of the agent's own Store: the second writer is refused at once instead
+        // of sleeping through the busy timeout.
+        "two-connections" => {
+            let path = "/sqlite-two-connections.db";
+            let first = sqlite_database(path);
+            let second = rusqlite::Connection::open(path).expect("open the second connection");
+            assert_eq!(sqlite_outcome(first.execute("BEGIN IMMEDIATE", ())), "ok");
+            assert_eq!(sqlite_outcome(first.execute("INSERT INTO t VALUES ('a')", ())), "ok");
+            let started = std::time::Instant::now();
+            let refused = sqlite_outcome(second.execute("INSERT INTO t VALUES ('b')", ()));
+            let waited = if started.elapsed() < std::time::Duration::from_secs(1) {
+                "fast"
+            } else {
+                "slow"
+            };
+            let reader = second
+                .query_row("SELECT count(*) FROM t", (), |row| row.get::<_, i64>(0))
+                .expect("a reader shares the file with the writer");
+            assert_eq!(sqlite_outcome(first.execute("COMMIT", ())), "ok");
+            let accepted = sqlite_outcome(second.execute("INSERT INTO t VALUES ('b')", ()));
+            vec![
+                refused,
+                waited.to_string(),
+                reader.to_string(),
+                accepted,
+                sqlite_rows(path),
+            ]
+        }
+        // Two tool bodies each hold one file and then ask for the other's: the request that
+        // closes the cycle is refused at once, and the other body completes.
+        "cycle" => {
+            let (a, b) = ("/sqlite-cycle-a.db", "/sqlite-cycle-b.db");
+            drop((sqlite_database(a), sqlite_database(b)));
+            let started = std::time::Instant::now();
+            let (first, second) = (
+                tool().sqlite(a.to_string(), format!("cross:500:{b}:x")),
+                tool().sqlite(b.to_string(), format!("cross:500:{a}:y")),
+            )
+                .join()
+                .await;
+            let mut outcomes = vec![sqlite_tool_outcome(first), sqlite_tool_outcome(second)];
+            outcomes.sort();
+            outcomes.push(
+                if started.elapsed() < std::time::Duration::from_secs(4) {
+                    "fast"
+                } else {
+                    "slow"
+                }
+                .to_string(),
+            );
+            outcomes
+        }
+        // A tool body holds the file longer than the executor's wait bound: the agent's write
+        // is refused after the bound.
+        "timeout" => {
+            let path = "/sqlite-timeout.db";
+            drop(sqlite_database(path));
+            let agent = async {
+                sqlite_sleep_ms(500).await;
+                let connection =
+                    rusqlite::Connection::open(path).expect("open the SQLite database");
+                let started = std::time::Instant::now();
+                let outcome =
+                    sqlite_outcome(connection.execute("INSERT INTO t VALUES ('agent')", ()));
+                (outcome, started.elapsed())
+            };
+            let (tool_outcome, (agent_outcome, waited)) = (
+                tool().sqlite(path.to_string(), "hold:8000:tool".to_string()),
+                agent,
+            )
+                .join()
+                .await;
+            vec![
+                sqlite_tool_outcome(tool_outcome),
+                agent_outcome,
+                (waited.as_secs() >= 4 && waited.as_secs() < 7).to_string(),
+                sqlite_rows(path),
+            ]
+        }
+        _ => panic!("unknown SQLite scenario {scenario}"),
     }
 }
