@@ -19,7 +19,6 @@ use axum::extract::Query;
 use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use bytes::Bytes;
-use futures::{StreamExt, TryStreamExt};
 use futures_concurrency::future::Join;
 use golem_api_grpc::proto::golem::worker::{LogEvent, log_event};
 use golem_client::api::{AgentClient, AgentError, RegistryServiceClient};
@@ -562,7 +561,6 @@ async fn dynamic_worker_creation(
 pub(crate) async fn counter_resource_test_1(
     deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
-    compilation_http_port: u16,
 ) -> anyhow::Result<()> {
     if std::env::var("GOLEM_TEST_GATEWAY_SESSION_STORAGE").as_deref() == Ok("sqlite") {
         let data_dir = match deps.rdb().info() {
@@ -605,52 +603,32 @@ pub(crate) async fn counter_resource_test_1(
         .store()
         .await?;
 
-    // The compiler increments this counter only after the blob write finishes.
-    let http = reqwest::Client::new();
-    let metrics_url = format!("http://127.0.0.1:{compilation_http_port}/metrics");
-    let completed = tokio_stream::wrappers::IntervalStream::new(tokio::time::interval(
-        Duration::from_millis(50),
-    ))
-    .then(|_| async {
-        Ok::<_, anyhow::Error>(
-            http.get(&metrics_url)
-                .send()
-                .await?
-                .error_for_status()?
-                .text()
-                .await?,
-        )
-    })
-    .try_filter(|metrics| {
-        std::future::ready(metrics.lines().any(|line| {
-            let mut fields = line.split_whitespace();
-            fields.next() == Some("golem_compilation_cache_objects_written_total")
-                && fields
-                    .next()
-                    .and_then(|value| value.parse::<f64>().ok())
-                    .is_some_and(|count| count > 0.0)
-        }))
-    });
-    futures::pin_mut!(completed);
-    tokio::time::timeout(Duration::from_secs(90), completed.next())
-        .await
-        .context("compiler did not finish the selected blob write")?
-        .context("compilation polling stream ended")??;
+    const ARTIFACT_TIMEOUT: Duration = Duration::from_secs(90);
     let compiled_path = PathBuf::from(component.wasm_hash.to_string());
-    let artifacts = deps
-        .blob_storage()
-        .list_blobs_below(
-            "settings-test",
-            "compiler-write",
-            BlobStorageNamespace::CompilationCache,
-            &compiled_path,
+    let blob_storage = deps.blob_storage();
+    tokio::time::timeout(ARTIFACT_TIMEOUT, async {
+        loop {
+            let artifacts = blob_storage
+                .list_blobs_below(
+                    "settings-test",
+                    "compiler-write",
+                    BlobStorageNamespace::CompilationCache,
+                    &compiled_path,
+                )
+                .await?;
+            if !artifacts.is_empty() && artifacts.iter().all(|blob| blob.size > 0) {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .with_context(|| {
+        format!(
+            "compiler did not write a nonempty artifact for {} to the selected blob root",
+            component.wasm_hash
         )
-        .await?;
-    assert!(
-        !artifacts.is_empty(),
-        "compiler did not write the selected blob root"
-    );
-    assert!(artifacts.iter().all(|blob| blob.size > 0));
+    })??;
 
     let parsed_agent_id = agent_key!("RpcCounter", "counter1");
     let agent_id = user
