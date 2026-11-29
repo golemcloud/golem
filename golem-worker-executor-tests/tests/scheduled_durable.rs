@@ -601,14 +601,13 @@ async fn constructor_schedule_on_itself_is_accepted_and_runs(
     let component = executor
         .component_dep(&context.default_environment_id, agent_rpc_rust)
         .without_default_host_permissions("ConstructorSelfScheduler")
-        .update_agent_provision_config("ConstructorSelfScheduler", |config| {
-            config.initial_permissions.lower_bound.positive.push(
-                golem_common::model::card::parse_polymorphic_permission(
-                    "agent(?agent) @ * : invoke : inc_global_by",
-                )
-                .expect("valid self-method permission"),
-            );
-        })
+        .grant(
+            "ConstructorSelfScheduler",
+            [golem_common::model::card::parse_polymorphic_permission(
+                "agent(?agent) @ * : invoke : inc_global_by",
+            )
+            .expect("valid self-method permission")],
+        )
         .store()
         .await?;
     let mut targets = Vec::new();

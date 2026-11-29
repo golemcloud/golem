@@ -16,8 +16,8 @@
 //! `permissions` API in `test-components/agent-sdk-ts/src/permissions.ts`.
 
 use crate::Tracing;
-use golem_common::model::agent::{AgentTypeName, ParsedAgentKey};
-use golem_common::model::card::{StoredCard, parse_polymorphic_permission};
+use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::card::parse_polymorphic_permission;
 use golem_common::model::component::ComponentDto;
 use golem_common::schema::FromSchema;
 use golem_common::{agent_key, data_value};
@@ -25,7 +25,7 @@ use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor_test_utils::{
     EmulatedRegistryService, EmulatedWorkerService, LastUniqueId, PrecompiledComponent,
     TestContext, TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies,
-    WorkerServiceOptions, start_with_overrides,
+    WorkerServiceOptions, initial_card, start_with_overrides,
 };
 use pretty_assertions::assert_eq;
 use test_r::{inherit_test_dep, test, timeout};
@@ -71,13 +71,7 @@ async fn start_scenario(
     .map(|grant| parse_polymorphic_permission(grant).expect("valid scenario grant"));
     let component = executor
         .component_dep(&context.default_environment_id, agent_sdk_ts)
-        .update_agent_provision_config(CALLER, |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .extend(caller_grants);
-        })
+        .grant(CALLER, caller_grants)
         .without_default_host_permissions(CALLEE)
         .with_env(
             CALLEE,
@@ -88,14 +82,7 @@ async fn start_scenario(
         .await?;
 
     for agent_type in [CALLER, CALLEE, NO_AUTHORITY] {
-        let card = component
-            .metadata
-            .agent_type_provision_configs
-            .get(&AgentTypeName(agent_type.to_string()))
-            .map(|config| &config.initial_permissions)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("missing {agent_type} initial permission card"))?;
-        registry.add_card(StoredCard::Polymorphic(card));
+        registry.add_card(initial_card(&component, agent_type)?);
     }
 
     let caller = agent_key!(CALLER, caller_name);

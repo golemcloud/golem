@@ -18,16 +18,13 @@
 //! the authority it holds, and the kinds of its wallet cards, after each step.
 
 use crate::Tracing;
-use golem_common::model::agent::AgentTypeName;
-use golem_common::model::card::{
-    PolymorphicPermissionPattern, StoredCard, parse_polymorphic_permission,
-};
+use golem_common::model::card::{PolymorphicPermissionPattern, parse_polymorphic_permission};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor_test_utils::{
     EmulatedRegistryService, EmulatedWorkerService, LastUniqueId, PrecompiledComponent,
     TestContext, TestExecutorOverrides, WorkerExecutorTestDependencies, WorkerServiceOptions,
-    start_with_overrides,
+    initial_card, start_with_overrides,
 };
 use test_r::{inherit_test_dep, test, timeout};
 
@@ -71,13 +68,10 @@ async fn go_permission_cards_derive_lend_install_and_revoke(
     let component = executor
         .component_dep(&context.default_environment_id, agent_sdk_go)
         .unique()
-        .update_agent_provision_config("CardIssuer", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .extend(["derive", "inspect", "install", "revoke"].map(card_grant));
-        })
+        .grant(
+            "CardIssuer",
+            ["derive", "inspect", "install", "revoke"].map(card_grant),
+        )
         .update_agent_provision_config("CardReceiver", |config| {
             config
                 .initial_permissions
@@ -88,14 +82,7 @@ async fn go_permission_cards_derive_lend_install_and_revoke(
         .store()
         .await?;
     for agent_type in ["CardIssuer", "CardReceiver"] {
-        let card = component
-            .metadata
-            .agent_type_provision_configs
-            .get(&AgentTypeName(agent_type.to_string()))
-            .map(|config| &config.initial_permissions)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("{agent_type} has no initial card"))?;
-        registry.add_card(StoredCard::Polymorphic(card));
+        registry.add_card(initial_card(&component, agent_type)?);
     }
 
     let issuer = agent_key!("CardIssuer", "go-card-issuer");

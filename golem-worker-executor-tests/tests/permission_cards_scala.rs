@@ -15,17 +15,14 @@
 //! Runs the shared permission-card scenario through the typed Scala SDK API.
 
 use crate::Tracing;
-use golem_common::model::agent::AgentTypeName;
-use golem_common::model::card::{
-    PolymorphicPermissionPattern, StoredCard, parse_polymorphic_permission,
-};
+use golem_common::model::card::{PolymorphicPermissionPattern, parse_polymorphic_permission};
 use golem_common::schema::SchemaType;
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor_test_utils::{
     EmulatedRegistryService, EmulatedWorkerService, LastUniqueId, PrecompiledComponent,
     TestContext, TestExecutorOverrides, WorkerExecutorTestDependencies, WorkerServiceOptions,
-    start_with_overrides,
+    initial_card, start_with_overrides,
 };
 use test_r::{inherit_test_dep, test, timeout};
 
@@ -70,13 +67,7 @@ async fn scala_sdk_runs_the_shared_permission_card_scenario(
     let component = executor
         .component_dep(&context.default_environment_id, tool_streaming_scala)
         .unique()
-        .update_agent_provision_config("ScalaPermissionCardAgent", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .extend(card_management_permissions());
-        })
+        .grant("ScalaPermissionCardAgent", card_management_permissions())
         .update_agent_provision_config("ScalaPermissionCardTarget", |config| {
             config
                 .initial_permissions
@@ -114,14 +105,7 @@ async fn scala_sdk_runs_the_shared_permission_card_scenario(
     // The registry knows the initial card of every agent type, as in production: the card
     // service treats a card that the registry does not have as revoked.
     for agent_type in ["ScalaPermissionCardAgent", "ScalaPermissionCardTarget"] {
-        let card = component
-            .metadata
-            .agent_type_provision_configs
-            .get(&AgentTypeName(agent_type.to_string()))
-            .map(|config| &config.initial_permissions)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("missing initial card for {agent_type}"))?;
-        registry.add_card(StoredCard::Polymorphic(card));
+        registry.add_card(initial_card(&component, agent_type)?);
     }
 
     let caller = agent_key!("ScalaPermissionCardAgent", "scenario");

@@ -1027,12 +1027,13 @@ async fn rdbms_postgres_incomplete_statement_and_stream_report_typed_loss(
     let executor = start(deps, &context).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
-        .update_agent_provision_config("RelationalDatabases", |config| {
-            config.initial_permissions.lower_bound.positive.push(
+        .grant(
+            "RelationalDatabases",
+            [
                 parse_polymorphic_permission("rdbms(?env) @ * : unanalyzed : database(postgres)")
                     .unwrap(),
-            );
-        })
+            ],
+        )
         .store()
         .await?;
     let address = postgres.public_connection_string();

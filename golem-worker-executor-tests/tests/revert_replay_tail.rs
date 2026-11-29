@@ -26,7 +26,7 @@ use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor::services::card::{CardService, CardState};
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestCardService, TestContext, TestExecutorOverrides,
-    WorkerExecutorTestDependencies, start_with_overrides,
+    WorkerExecutorTestDependencies, initial_card, start_with_overrides,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -128,14 +128,7 @@ async fn replay_tail_revert_records_and_authorizes_the_resolved_index(
         .store()
         .await?;
     let caller = agent_key!("GolemHostApi", "revert-index-caller");
-    let card = component
-        .metadata
-        .agent_type_provision_configs
-        .get(&caller.agent_type)
-        .map(|config| &config.initial_permissions)
-        .cloned()
-        .expect("initial permission card");
-    *authority.0.write().unwrap() = Some(StoredCard::Polymorphic(card));
+    *authority.0.write().unwrap() = Some(initial_card(&component, "GolemHostApi")?);
     let caller_id = executor.start_agent(&component.id, caller.clone()).await?;
     let denied = executor
         .invoke_and_await_agent(

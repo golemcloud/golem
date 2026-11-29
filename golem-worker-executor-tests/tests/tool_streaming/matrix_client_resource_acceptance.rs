@@ -384,13 +384,10 @@ async fn run_resource_contract(
             executor.component_dep(&context.default_environment_id, caller.component);
         if matches!(contract, ResourceContract::Permission) {
             // The Rust issuer tool derives its card from the calling agent's wallet.
-            component = component.update_agent_provision_config(caller.agent_type, |config| {
-                config
-                    .initial_permissions
-                    .lower_bound
-                    .positive
-                    .push(parse_polymorphic_permission("card(*) @ * : derive : *").unwrap());
-            });
+            component = component.grant(
+                caller.agent_type,
+                [parse_polymorphic_permission("card(*) @ * : derive : *").unwrap()],
+            );
         }
         stored_callers.push(component.store().await?);
     }
@@ -950,13 +947,10 @@ async fn gol838_entity_install_definitions_survive_next_primary_pin_reconstructi
     let caller_component = executor
         .component_dep(&context.default_environment_id, caller)
         // The Rust issuer tool derives its card from the calling agent's wallet.
-        .update_agent_provision_config("RustResourceToolStreamingCaller", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .push(parse_polymorphic_permission("card(*) @ * : derive : *").unwrap());
-        })
+        .grant(
+            "RustResourceToolStreamingCaller",
+            [parse_polymorphic_permission("card(*) @ * : derive : *").unwrap()],
+        )
         .store()
         .await?;
     let metadata = extract_component_metadata(

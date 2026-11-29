@@ -13,16 +13,13 @@
 // limitations under the License.
 
 use crate::Tracing;
-use golem_common::model::agent::AgentTypeName;
-use golem_common::model::card::{
-    PolymorphicPermissionPattern, StoredCard, parse_polymorphic_permission,
-};
+use golem_common::model::card::{PolymorphicPermissionPattern, parse_polymorphic_permission};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor_test_utils::{
     EmulatedRegistryService, EmulatedWorkerService, LastUniqueId, PrecompiledComponent,
     TestContext, TestExecutorOverrides, WorkerExecutorTestDependencies, WorkerServiceOptions,
-    start_with_overrides,
+    initial_card, start_with_overrides,
 };
 use serde_json::{Value, json};
 use test_r::{inherit_test_dep, test, timeout};
@@ -66,26 +63,20 @@ async fn effect_sdk_manages_permission_cards_end_to_end(
     let component = executor
         .component_dep(&context.default_environment_id, permissions_effect)
         .unique()
-        .update_agent_provision_config("EffectPermissionCaller", |config| {
-            config.initial_permissions.lower_bound.positive.extend([
+        .grant(
+            "EffectPermissionCaller",
+            [
                 permission("card(*) @ * : derive : *"),
                 permission("card(*) @ * : inspect : *"),
                 permission("card(*) @ * : revoke : *"),
                 permission("card(*) @ * : install : *"),
-            ]);
-        })
+            ],
+        )
         .without_default_host_permissions("EffectPermissionCallee")
         .store()
         .await?;
     for agent_type in ["EffectPermissionCaller", "EffectPermissionCallee"] {
-        let card = component
-            .metadata
-            .agent_type_provision_configs
-            .get(&AgentTypeName(agent_type.to_string()))
-            .map(|config| &config.initial_permissions)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("missing initial card for {agent_type}"))?;
-        registry.add_card(StoredCard::Polymorphic(card));
+        registry.add_card(initial_card(&component, agent_type)?);
     }
 
     let caller = agent_key!("EffectPermissionCaller", "caller");

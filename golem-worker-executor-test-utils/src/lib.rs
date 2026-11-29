@@ -9948,6 +9948,20 @@ pub fn registry_test_card() -> StoredCard {
     })
 }
 
+/// The initial permission card of `agent_type` in a stored component, as the `StoredCard` that a
+/// card service or registry knows.
+pub fn initial_card(
+    component: &golem_common::model::component::ComponentDto,
+    agent_type: &str,
+) -> anyhow::Result<StoredCard> {
+    component
+        .metadata
+        .agent_type_provision_configs
+        .get(&AgentTypeName(agent_type.to_string()))
+        .map(|config| StoredCard::Polymorphic(config.initial_permissions.clone()))
+        .ok_or_else(|| anyhow!("the component has no initial card for {agent_type}"))
+}
+
 pub struct TestCardService;
 
 static TEST_RUNTIME_CARDS: LazyLock<RwLock<HashMap<CardId, StoredCard>>> =

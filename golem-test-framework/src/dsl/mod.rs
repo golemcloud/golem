@@ -1245,6 +1245,21 @@ impl<'a, Dsl: TestDsl + ?Sized> StoreComponentBuilder<'a, Dsl> {
         self
     }
 
+    /// Adds permission patterns to the lower bound of the agent type's initial card.
+    pub fn grant(
+        self,
+        agent_type: &str,
+        patterns: impl IntoIterator<Item = PolymorphicPermissionPattern>,
+    ) -> Self {
+        self.update_agent_provision_config(agent_type, |config| {
+            config
+                .initial_permissions
+                .lower_bound
+                .positive
+                .extend(patterns);
+        })
+    }
+
     pub fn try_update_agent_provision_config<E>(
         mut self,
         agent_type: &str,

@@ -63,27 +63,22 @@ async fn permission_cards_work_across_services_and_replay(
         agent_type: AgentTypeName("ScopeCardAgent".to_string()),
     };
     let account = user.account_email.as_str();
+    let grants = [
+        format!("card({account}) @ * : derive : *"),
+        format!("card({account}) @ * : inspect : *"),
+        format!("card({account}) @ * : revoke : *"),
+        format!(
+            "card({account}) @ * : install : {}",
+            install_target.render()
+        ),
+    ]
+    .iter()
+    .map(|grant| parse_polymorphic_permission(grant))
+    .collect::<Result<Vec<_>, _>>()?;
     let component = user
         .component(&env.id, "golem_it_host_api_tests_release")
         .name(component_name)
-        .try_update_agent_provision_config("ScopeCardAgent", |config| {
-            for grant in [
-                format!("card({account}) @ * : derive : *"),
-                format!("card({account}) @ * : inspect : *"),
-                format!("card({account}) @ * : revoke : *"),
-                format!(
-                    "card({account}) @ * : install : {}",
-                    install_target.render()
-                ),
-            ] {
-                config
-                    .initial_permissions
-                    .lower_bound
-                    .positive
-                    .push(parse_polymorphic_permission(&grant)?);
-            }
-            Ok::<_, golem_common::model::card::CardParseError>(())
-        })?
+        .grant("ScopeCardAgent", grants)
         .store()
         .await?;
     let caller = agent_key!("ScopeCardAgent", "permissions-caller");
@@ -292,27 +287,22 @@ async fn typed_permission_card_api_runs_the_shared_scenario(
         agent_type: AgentTypeName(agent_type.to_string()),
     };
     let account = user.account_email.as_str();
+    let grants = [
+        format!("card({account}) @ * : derive : *"),
+        format!("card({account}) @ * : inspect : *"),
+        format!("card({account}) @ * : revoke : *"),
+        format!(
+            "card({account}) @ * : install : {}",
+            recipient("ScopeCardAgent").render()
+        ),
+    ]
+    .iter()
+    .map(|grant| parse_polymorphic_permission(grant))
+    .collect::<Result<Vec<_>, _>>()?;
     let component = user
         .component(&env.id, "golem_it_host_api_tests_release")
         .name(component_name)
-        .try_update_agent_provision_config("ScopeCardAgent", |config| {
-            for grant in [
-                format!("card({account}) @ * : derive : *"),
-                format!("card({account}) @ * : inspect : *"),
-                format!("card({account}) @ * : revoke : *"),
-                format!(
-                    "card({account}) @ * : install : {}",
-                    recipient("ScopeCardAgent").render()
-                ),
-            ] {
-                config
-                    .initial_permissions
-                    .lower_bound
-                    .positive
-                    .push(parse_polymorphic_permission(&grant)?);
-            }
-            Ok::<_, golem_common::model::card::CardParseError>(())
-        })?
+        .grant("ScopeCardAgent", grants)
         .store()
         .await?;
     let caller = agent_key!("ScopeCardAgent", "typed-scenario-caller");
