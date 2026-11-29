@@ -122,7 +122,7 @@ pub struct PostgresTlsDb {
 }
 
 async fn start_plain_postgres() -> (DbPostgresConfig, ContainerAsync<Postgres>) {
-    let container = tryhard::retry_fn(|| Postgres::default().with_tag("14.7-alpine").start())
+    let container = tryhard::retry_fn(|| Postgres::default().with_tag("17.7").start())
         .retries(5)
         .exponential_backoff(Duration::from_millis(10))
         .max_delay(Duration::from_secs(10))
@@ -149,7 +149,7 @@ async fn start_plain_postgres() -> (DbPostgresConfig, ContainerAsync<Postgres>) 
 async fn start_tls_postgres() -> (DbPostgresConfig, ContainerAsync<Postgres>) {
     let container = tryhard::retry_fn(|| {
         Postgres::default()
-            .with_tag("14.7-alpine")
+            .with_tag("17.7")
             .with_copy_to("/tmp/golem_test_server.crt", SERVER_CERT_PEM.to_vec())
             .with_copy_to("/tmp/golem_test_server.key", SERVER_KEY_PEM.to_vec())
             .with_copy_to(
