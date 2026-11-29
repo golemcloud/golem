@@ -21,8 +21,8 @@ use golem_common::model::{
     AgentStatus, IdempotencyKey, NamedRetryPolicy, OplogIndex, Predicate, PredicateValue,
     RetryPolicy,
 };
-use golem_common::schema::SchemaValue;
 use golem_common::schema::schema_value::ResultValuePayload;
+use golem_common::schema::{IntoSchema, SchemaValue};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::components::rdb::docker_mysql::DockerMysqlRdb;
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
@@ -229,9 +229,19 @@ async fn rdbms_postgres_snapshot_changes_transaction_drop_schedule(
     Ok(())
 }
 
+/// A statement of the `postgres_executions`, `postgres_transaction`, `mysql_executions` and
+/// `mysql_transaction` guest methods of `RelationalDatabases`.
+#[derive(Clone, Debug, IntoSchema)]
+pub(crate) struct Statement {
+    pub statement: String,
+    pub params: Vec<String>,
+    pub action: StatementAction,
+    pub sleep: Option<u64>,
+}
+
 #[repr(u8)]
-#[derive(Clone, Copy, Eq, PartialEq, Debug)]
-enum StatementAction {
+#[derive(Clone, Copy, Eq, PartialEq, Debug, IntoSchema)]
+pub(crate) enum StatementAction {
     Execute,
     Query,
     QueryStream,
@@ -248,7 +258,7 @@ impl Display for StatementAction {
 }
 
 #[repr(u8)]
-#[derive(Clone, Copy, Eq, PartialEq, Debug)]
+#[derive(Clone, Copy, Eq, PartialEq, Debug, IntoSchema)]
 enum TransactionEnd {
     Commit,
     Rollback,

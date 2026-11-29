@@ -17,6 +17,7 @@ use crate::tool_discovery::deployment_state;
 use async_trait::async_trait;
 use golem_worker_executor_test_utils::assert_snapshot_recovery_loaded;
 
+use crate::rdbms_guest::{Statement, StatementAction};
 use golem_common::base_model::oplog::QueuedCardEvent;
 use golem_common::model::agent::AgentTypeName;
 use golem_common::model::agent::{
@@ -6806,24 +6807,6 @@ async fn rdbms_migrations_use_table_grants_and_unanalyzed_sql_requires_explicit_
     }
     pool.close().await;
     Ok(())
-}
-
-/// A statement of the `postgres_executions` guest method.
-#[derive(IntoSchema)]
-struct Statement {
-    statement: String,
-    params: Vec<String>,
-    action: StatementAction,
-    sleep: Option<u64>,
-}
-
-#[derive(IntoSchema)]
-enum StatementAction {
-    Execute,
-    #[allow(dead_code)]
-    Query,
-    #[allow(dead_code)]
-    QueryStream,
 }
 
 #[test]
