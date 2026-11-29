@@ -29,19 +29,21 @@ rewinding a cursor.
   backpressure may still wait). Do not weaken `Always` elsewhere; `DurableOnly` remains a no-op
   for ephemeral agents. A successful constructor and agent methods whose declared result type contains no stream record
   their result at the export's return and notify waiters then; a constructor error drains first,
-  within the invocation and tail-work time limits, and takes its fatal path. Tool children that already run, or need no admission,
+  within the invocation and tail-work time limits, and takes its fatal path. Tool children
   settle before the result is recorded, and their failure fails the invocation. The invocation's
   background work (spawned guest tasks, active store tasks, retained durable calls) drains after
   the result until its own work ended (its export task group exited and none of its store tasks
   is active) or the agent is idle (D8), without the invocation or tail-work time limits; a
   guest task that waits only on in-guest state keeps the task group, so the invocation settles at
   idle; agent-level work and work that resumes after its own invocation settled do not hold it;
-  capable tool children staged until their parent ends are admitted at the end of the drain
-  (`end_tool_parent`) and settle before `AgentInvocationSettled`, the hint the end of the drain
-  appends (`invocation.rs::InFlightInvocation`). On a serial agent the serial gate then runs the
+  tool children that the drain starts settle at its end (`end_tool_parent`), before
+  `AgentInvocationSettled`, the hint the end of the drain appends
+  (`invocation.rs::InFlightInvocation`). On a serial agent the serial gate then runs the
   Store until the agent is idle, live and in replay, and the next invocation starts only after
   that. On an agent that is not serial, invocations overlap in a busy period
-  (`invocation_loop/busy_period.rs`, `run_busy_period`), live and in replay; on a durable agent,
+  (`invocation_loop/busy_period.rs`, `run_busy_period`), live and in replay, and the busy period
+  ends at idle: the last invocation in flight waits after its settlement until the agent is idle
+  (`InFlightPhase::AwaitingIdle`) and ends at once while another one is in flight; on a durable agent,
   replay hands the invocations still in flight at the replay tail over to the loop's first busy
   period (`PreparedInstance::Ready`, `BusyInvocation::recovered`), which the loop drives before
   it first enters idle. Which pending invocation starts is the admission policy's decision
@@ -83,6 +85,11 @@ rewinding a cursor.
   stays its own invocation's work: it holds idle until its terminal is recorded, not the
   settlement of the invocation that runs. Hint entries such as streaming-session
   completion can follow `Finished` without another invocation.
+- The start of an invocation marks the execution status `Running`
+  (`ExecutionStatus::start_running`) after its `AgentInvocationStarted` and before it releases the
+  instance lock (`Worker::start_pending_invocation`). A stop takes that lock, so it finds either
+  an unstarted pending invocation or a running one, and a stop of a running one returns a
+  receipt. Do not leave a started invocation `Suspended` until its body begins.
 - Reads that require the completion's fresh status must use the state actor's FIFO status read; it
   waits behind the queued fold. The separately persisted status cache remains asynchronous.
 - Status (`status.rs`) is folded from the oplog; caches and checkpoints are baselines, never a
@@ -126,10 +133,12 @@ restarted after the stop if the work became due.
 
 `OwnerExecution` (`instance/mod.rs`) is the single durable execution stream for an owner and all of
 its entity Stores; `HostedInstance::invoke_scoped` runs one entity export and destroys its Store.
-`EntitySlot` (`entity_slot.rs`) only registers active invocations and never grants execution;
-`OwnerLane` (`owner_lane.rs`) alone serializes filesystem-capable bodies and returns
-`WouldDeadlock` for a synchronous call back into a blocked owner. Do not add a second scheduler
-or move admission into the slot.
+`EntitySlot` (`entity_slot.rs`) only registers active invocations and never grants execution.
+`OwnerLane` (`owner_lane.rs`) holds only the owner's call graph: which invocation called which,
+and which waits on which. It returns `WouldDeadlock` for a synchronous call back into a blocked
+owner and never serializes bodies: filesystem-capable and incapable bodies start at their
+acceptance and run at once, and the recorded order of their file operations makes replay
+deterministic. Do not add a second scheduler or move admission into the slot.
 
 ## Cut points
 

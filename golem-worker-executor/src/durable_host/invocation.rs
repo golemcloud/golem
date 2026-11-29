@@ -958,32 +958,7 @@ impl<Ctx: WorkerCtx> StatusManagement for DurableWorkerCtx<Ctx> {
     }
 
     fn set_running(&self) {
-        let mut execution_status = self.execution_status.write().unwrap();
-        let current_execution_status = execution_status.clone();
-        match current_execution_status {
-            ExecutionStatus::Running { .. } => {}
-            ExecutionStatus::Suspended { agent_mode, .. } => {
-                let (tx, _) = tokio::sync::broadcast::channel(128);
-                let interrupt_signal = Arc::new(tx);
-                *execution_status = ExecutionStatus::Running {
-                    agent_mode,
-                    timestamp: Timestamp::now_utc(),
-                    interrupt_signal,
-                };
-            }
-            ExecutionStatus::Interrupting { .. } => {}
-            ExecutionStatus::Loading {
-                agent_mode,
-                interrupt_signal,
-                ..
-            } => {
-                *execution_status = ExecutionStatus::Running {
-                    agent_mode,
-                    timestamp: Timestamp::now_utc(),
-                    interrupt_signal,
-                };
-            }
-        }
+        self.execution_status.write().unwrap().start_running();
     }
 }
 

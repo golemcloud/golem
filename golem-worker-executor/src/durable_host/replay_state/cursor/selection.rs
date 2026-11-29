@@ -20,7 +20,11 @@ pub(in crate::durable_host::replay_state) fn scope_entry_owner(
         OplogEntry::End { start_index, .. }
         | OplogEntry::Cancelled { start_index, .. }
         | OplogEntry::CompletionDiscarded { start_index, .. }
-        | OplogEntry::CompletionDelivered { start_index, .. } => Some(*start_index),
+        | OplogEntry::CompletionDelivered { start_index, .. }
+        | OplogEntry::FilesystemOrderingPoint {
+            anchor: start_index,
+            ..
+        } => Some(*start_index),
         OplogEntry::HostStreamFrame {
             parent_start_index, ..
         }
@@ -112,6 +116,7 @@ pub(in crate::durable_host::replay_state) fn terminal_start_index(
         | OplogEntry::Start { .. }
         | OplogEntry::CompletionDiscarded { .. }
         | OplogEntry::CompletionDelivered { .. }
+        | OplogEntry::FilesystemOrderingPoint { .. }
         | OplogEntry::AgentInvocationStarted { .. }
         | OplogEntry::AgentInvocationReturned { .. }
         | OplogEntry::AgentInvocationFinished { .. }

@@ -237,10 +237,24 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                         Box<dyn Future<Output = Result<bool, WorkerExecutorError>> + Send>,
                     > = if cont {
                         let replay_state = replay_state.clone();
+                        // With other invocations in flight, the next one starts at the first
+                        // guest block after its `AgentInvocationStarted` reached the head, as
+                        // the live start waited for one before recording it.
+                        let gate = store
+                            .as_context()
+                            .data()
+                            .durable_ctx()
+                            .runtime_suspension
+                            .clone()
+                            .filter(|_| !busy.is_empty());
                         Box::pin(async move {
-                            replay_state
+                            let at_head = replay_state
                                 .wait_for_agent_invocation_started_at_head()
-                                .await
+                                .await?;
+                            if at_head && let Some(runtime) = gate {
+                                runtime.next_guest_block().await;
+                            }
+                            Ok(at_head)
                         })
                     } else if hands_over {
                         let drained = filesystem.calls_drained();

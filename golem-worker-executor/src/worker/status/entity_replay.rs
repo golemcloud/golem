@@ -125,7 +125,11 @@ pub(crate) fn calculate_entity_replay_progress(
             OplogEntry::End { start_index, .. }
             | OplogEntry::Cancelled { start_index, .. }
             | OplogEntry::CompletionDelivered { start_index, .. }
-            | OplogEntry::CompletionDiscarded { start_index, .. } => Some(*start_index),
+            | OplogEntry::CompletionDiscarded { start_index, .. }
+            | OplogEntry::FilesystemOrderingPoint {
+                anchor: start_index,
+                ..
+            } => Some(*start_index),
             OplogEntry::HostStreamFrame {
                 parent_start_index, ..
             }

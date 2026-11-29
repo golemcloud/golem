@@ -242,9 +242,30 @@ pub struct SerializableDateTime {
     golem_schema_derive::FromSchema,
 )]
 #[desert(evolution())]
-pub struct SerializableFileTimes {
+pub struct SerializableFileStat {
+    pub kind: SerializableFileKind,
+    pub link_count: u64,
+    pub size: u64,
     pub data_access_timestamp: Option<SerializableDateTime>,
     pub data_modification_timestamp: Option<SerializableDateTime>,
+}
+
+/// The kind of a node in an agent's filesystem.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum SerializableFileKind {
+    RegularFile,
+    Directory,
+    SymbolicLink,
 }
 
 #[derive(
@@ -747,22 +768,6 @@ pub struct AgentMetadataForGuests {
     pub component_revision: ComponentRevision,
     pub retry_count: u64,
     pub environment_id: EnvironmentId,
-}
-
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Eq,
-    BinaryCodec,
-    golem_schema_derive::IntoSchema,
-    golem_schema_derive::FromSchema,
-)]
-#[desert(evolution())]
-pub enum SerializableStreamError {
-    Closed,
-    LastOperationFailed(String),
-    Trap(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, BinaryCodec)]

@@ -64,6 +64,24 @@ impl<Adapter: SandboxFilesystemAdapter> FilesystemGenerationHandle<Adapter> {
         }
     }
 
+    /// Waits until no other filesystem effect of the generation runs, and returns the guard that
+    /// the effect holds until it ends. Every Store of the agent shares the generation, so the
+    /// effects of all of them run one at a time, in the order they take the guard.
+    pub fn effect_order(
+        &self,
+    ) -> impl Future<Output = Result<tokio::sync::OwnedMutexGuard<()>, AccessError>> + Send + 'static
+    {
+        let generation = self.generation.clone();
+        async move {
+            let order = generation
+                .upgrade()
+                .ok_or(AccessError::Revoked)?
+                .effect_order
+                .clone();
+            Ok(order.lock_owned().await)
+        }
+    }
+
     /// Whether a filesystem call of the handle's generation holds a lease.
     pub fn has_calls(&self) -> bool {
         self.generation
@@ -177,6 +195,7 @@ pub(super) async fn create_fresh_with_recovery<Adapter: SandboxFilesystemAdapter
             limits: Mutex::new(limits),
             initial_files: Mutex::new(Arc::default()),
             initial_file_updates: tokio::sync::Mutex::new(()),
+            effect_order: Arc::new(tokio::sync::Mutex::new(())),
             pressure_recovery,
             accounting,
             namespace: Arc::new(NamespaceCoordinator::new()),

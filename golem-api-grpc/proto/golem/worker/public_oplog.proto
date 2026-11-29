@@ -85,6 +85,7 @@ message OplogEntry {
     ToolAttachmentControlParameters ToolAttachmentControl = 69;
     SpanClosedParameters SpanClosed = 70;
     MemorySizeReconciledParameters MemorySizeReconciled = 72;
+    FilesystemOrderingPointParameters FilesystemOrderingPoint = 75;
   }
 }
 
@@ -315,6 +316,12 @@ message CompletionDiscardedParameters {
 message CompletionDeliveredParameters {
   google.protobuf.Timestamp timestamp = 1;
   uint64 start_index = 2;
+}
+
+message FilesystemOrderingPointParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  uint64 anchor = 2;
+  uint64 point = 3;
 }
 
 message AgentInvocationStartedParameters {

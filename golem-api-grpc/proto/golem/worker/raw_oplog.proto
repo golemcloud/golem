@@ -85,6 +85,7 @@ message RawOplogEntry {
     RawToolAttachmentControlParameters tool_attachment_control = 68;
     RawSpanClosedParameters span_closed = 69;
     RawMemorySizeReconciledParameters memory_size_reconciled = 71;
+    RawFilesystemOrderingPointParameters filesystem_ordering_point = 74;
   }
 }
 
@@ -285,6 +286,11 @@ message RawCompletionDiscardedParameters {
 
 message RawCompletionDeliveredParameters {
   uint64 start_index = 1;
+}
+
+message RawFilesystemOrderingPointParameters {
+  uint64 anchor = 1;
+  uint64 point = 2;
 }
 
 message RawAgentInvocationStartedParameters {

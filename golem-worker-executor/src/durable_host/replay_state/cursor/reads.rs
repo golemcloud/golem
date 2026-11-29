@@ -262,41 +262,45 @@ impl CursorTx<'_> {
                 continue;
             }
 
-            if let OplogEntry::CompletionDelivered { start_index, .. } = &entry {
-                if expected_delivery == Some((Some(*start_index), read_idx)) {
+            // A marker that only the replay of the `Start` it names consumes: the guest
+            // delivery of a durable call's completion, or an ordering point of a filesystem
+            // operation.
+            if let OplogEntry::CompletionDelivered {
+                start_index: owner, ..
+            }
+            | OplogEntry::FilesystemOrderingPoint { anchor: owner, .. } = &entry
+            {
+                let owner = *owner;
+                if expected_delivery == Some((Some(owner), read_idx)) {
                     self.commit_consumed_entry(read_idx, &entry).await?;
                     return Ok(Some((read_idx, entry)));
                 }
-                if self.is_custom_subtree_descendant(*start_index) {
-                    // A completed custom invocation replays as one logical result, while an
-                    // incomplete one re-executes its whole body. Either way, no replay delivery
-                    // token exists for a physical call in its observational subtree, so its
-                    // marker is replay-inert rather than a guest-delivery boundary.
+                let in_custom_subtree = self.is_custom_subtree_descendant(owner);
+                if in_custom_subtree || self.st.skipped_regions.is_in_deleted_region(owner) {
+                    // A completed custom invocation replays as one logical result, an incomplete
+                    // one re-executes its whole body, and nothing replays in an abandoned
+                    // timeline. No replay under such an owner consumes the marker, so it is
+                    // inert: consume it like an orphan terminal and keep normal hint skipping
+                    // enabled, as there is no boundary to hold here.
+                    if !in_custom_subtree {
+                        debug!(
+                            "Skipping orphan marker at {read_idx} whose Start {owner} lies in a skipped region"
+                        );
+                    }
                     self.commit_consumed_entry(read_idx, &entry).await?;
                     self.st.skip_hints_after_delivery = false;
                     self.skip_forward().await?;
                     continue;
                 }
-                if self.st.skipped_regions.is_in_deleted_region(*start_index) {
-                    // The call belongs to an abandoned timeline, so no replay delivery token can
-                    // exist for its surviving marker. Consume it like an orphan terminal and keep
-                    // normal hint skipping enabled: there is no guest boundary to hold here.
-                    debug!(
-                        "Skipping orphan CompletionDelivered at {read_idx} whose Start {start_index} lies in a skipped region"
-                    );
-                    self.commit_consumed_entry(read_idx, &entry).await?;
-                    self.st.skip_hints_after_delivery = false;
-                    self.skip_forward().await?;
-                    continue;
-                }
-                if boundary.tolerates_abandoned()
-                    && self.st.starts.get_retained(start_index).is_some()
-                    && !self.marker_body_can_still_consume(boundary, *start_index)
+                if matches!(entry, OplogEntry::CompletionDelivered { .. })
+                    && boundary.tolerates_abandoned()
+                    && self.st.starts.get_retained(&owner).is_some()
+                    && !self.marker_body_can_still_consume(boundary, owner)
                 {
                     return Err(WorkerExecutorError::replay_divergence(ReplayDivergence {
                         oplog_index: read_idx,
                         expected: ReplayStep::described(format!(
-                            "CompletionDelivered at {read_idx} references unclaimed durable call Start at {start_index} — the recorded guest received this completion but replay reached the invocation boundary without claiming it"
+                            "CompletionDelivered at {read_idx} references unclaimed durable call Start at {owner} — the recorded guest received this completion but replay reached the invocation boundary without claiming it"
                         )),
                         actual: ReplayStep::invocation_end(),
                         mismatched: Vec::new(),
@@ -304,9 +308,9 @@ impl CursorTx<'_> {
                     }));
                 }
 
-                // This is a reserved guest-delivery boundary. Leave it at the cursor head for the
-                // matching completion token; even an unconditional positional reader may not
-                // steal it or advance beyond it.
+                // A reserved boundary: leave it at the cursor head for the replay of its owner
+                // (the completion token of the call, or the filesystem operation of the anchor);
+                // even an unconditional positional reader may not steal it or advance beyond it.
                 self.st.replay_buffer.push_front((read_idx, entry));
                 self.blocked_on_completion_delivery = true;
                 return Ok(None);
@@ -544,7 +548,11 @@ impl CursorTx<'_> {
             OplogEntry::End { start_index, .. }
             | OplogEntry::Cancelled { start_index, .. }
             | OplogEntry::CompletionDelivered { start_index, .. }
-            | OplogEntry::CompletionDiscarded { start_index, .. } => of_start(*start_index),
+            | OplogEntry::CompletionDiscarded { start_index, .. }
+            | OplogEntry::FilesystemOrderingPoint {
+                anchor: start_index,
+                ..
+            } => of_start(*start_index),
             OplogEntry::HostStreamFrame {
                 parent_start_index, ..
             } => of_start(*parent_start_index),
@@ -769,8 +777,8 @@ impl ReplayState {
 
     /// Reports whether the replay-visible oplog contains any recorded work in the durable scope
     /// rooted at `start_index`. An incomplete filesystem-capable tool with no such work can release
-    /// its historical body-reconstruction fence while it continues staging fresh input; a tool
-    /// whose prior body started must retain the fence and reconstruct those descendants first.
+    /// its historical body-reconstruction fence and start its body live; a tool whose prior body
+    /// started must retain the fence and reconstruct those descendants first.
     ///
     /// A guest read of a durable session input is recorded in the session's attribution, not the
     /// body's, and names the body only in its observation. Such a read is work of the body too.
@@ -1334,41 +1342,63 @@ impl ReplayState {
     /// no work owns, so a caller may drop it at any await. Every other entry at the head, such as
     /// a durable-call `Start` or the `AgentInvocationSettled` of an invocation in flight, is left
     /// to the work of the agent that consumes it; replay waits for cursor progress meanwhile.
+    ///
+    /// The busy period polls this inside the Store's event loop, so each check runs as an owned
+    /// cursor operation (see [`Self::run_owned_cursor_op`]): queued on the cursor locks, it could
+    /// be granted them while a Store-holding host call blocks the event loop and claims through
+    /// the same locks.
     pub async fn wait_for_agent_invocation_started_at_head(
         &self,
     ) -> Result<bool, WorkerExecutorError> {
+        enum Head {
+            Started,
+            Drained,
+            Other,
+        }
         loop {
             let progress = self.cursor.progress.notified();
             tokio::pin!(progress);
             progress.as_mut().enable();
-            if self.replay_drained().await {
-                return Ok(false);
-            }
-            let started_at_head = self
-                .with_tx(async |tx| {
-                    loop {
-                        let skipped = tx
-                            .try_get_oplog_entry_leaving_unclaimed_starts(|entry| {
-                                entry.is_hint()
-                                    && !matches!(entry, OplogEntry::AgentInvocationSettled { .. })
-                            })
-                            .await?;
-                        if skipped.is_none() {
-                            break Ok::<_, WorkerExecutorError>(matches!(
-                                tx.st.replay_buffer.front(),
-                                Some((_, OplogEntry::AgentInvocationStarted { .. }))
-                            ));
-                        }
+            let head = self
+                .run_owned_cursor_op(|state| async move {
+                    if state.replay_drained().await {
+                        return Ok(Head::Drained);
+                    }
+                    let started_at_head = state
+                        .with_tx(async |tx| {
+                            loop {
+                                let skipped = tx
+                                    .try_get_oplog_entry_leaving_unclaimed_starts(|entry| {
+                                        is_auto_skippable_hint(entry)
+                                            && !matches!(
+                                                entry,
+                                                OplogEntry::AgentInvocationSettled { .. }
+                                            )
+                                    })
+                                    .await?;
+                                if skipped.is_none() {
+                                    break Ok::<_, WorkerExecutorError>(matches!(
+                                        tx.st.replay_buffer.front(),
+                                        Some((_, OplogEntry::AgentInvocationStarted { .. }))
+                                    ));
+                                }
+                            }
+                        })
+                        .await?;
+                    if started_at_head {
+                        Ok(Head::Started)
+                    } else if state.replay_drained().await {
+                        Ok(Head::Drained)
+                    } else {
+                        Ok(Head::Other)
                     }
                 })
                 .await?;
-            if started_at_head {
-                return Ok(true);
+            match head {
+                Head::Started => return Ok(true),
+                Head::Drained => return Ok(false),
+                Head::Other => progress.await,
             }
-            if self.replay_drained().await {
-                return Ok(false);
-            }
-            progress.await;
         }
     }
 
@@ -1874,9 +1904,11 @@ impl CursorTx<'_> {
         let (_, head) = self.st.replay_buffer.front()?;
         match head {
             OplogEntry::CompletionDelivered { start_index, .. }
-            | OplogEntry::CompletionDiscarded { start_index, .. } => {
-                self.st.owners.enclosing_body(*start_index)
-            }
+            | OplogEntry::CompletionDiscarded { start_index, .. }
+            | OplogEntry::FilesystemOrderingPoint {
+                anchor: start_index,
+                ..
+            } => self.st.owners.enclosing_body(*start_index),
             OplogEntry::HostStreamFrame {
                 parent_start_index, ..
             } => self.st.body_of(*parent_start_index),

@@ -588,6 +588,10 @@ object OplogApi {
     ) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
+    final case class FilesystemOrderingPoint(ts: ContextApi.DateTime, anchor: OplogIndex, point: BigInt)
+        extends OplogEntry {
+      def timestamp: ContextApi.DateTime = ts
+    }
     final case class OplogProcessorCheckpoint(params: OplogProcessorCheckpointParameters) extends OplogEntry {
       def timestamp: ContextApi.DateTime = params.timestamp
     }
@@ -734,6 +738,13 @@ object OplogApi {
             ts = parseDateTime(sc.timestamp),
             resourceStartIndex = sc.resourceStartIndex.toOption.map(index => BigInt(index.toString)),
             spanFinished = parseSpanFinished(sc.spanFinished)
+          )
+        case "filesystem-ordering-point" =>
+          val fp = v.asInstanceOf[JsFilesystemOrderingPointParameters]
+          FilesystemOrderingPoint(
+            ts = parseDateTime(fp.timestamp),
+            anchor = BigInt(fp.anchor.toString),
+            point = BigInt(fp.point.toString)
           )
         case "oplog-processor-checkpoint" =>
           val cp = v.asInstanceOf[JsOplogProcessorCheckpointParameters]

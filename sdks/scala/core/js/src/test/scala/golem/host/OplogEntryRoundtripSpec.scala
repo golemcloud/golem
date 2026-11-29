@@ -957,6 +957,22 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
       val parsed = OplogEntry.fromJs(raw).asInstanceOf[OplogEntry.SpanClosed]
       assertTrue(parsed.resourceStartIndex.isEmpty, parsed.spanFinished.outcome == SpanOutcome.Failed)
     },
+    test("FilesystemOrderingPoint from dynamic") {
+      val raw = wrapEntry(
+        "filesystem-ordering-point",
+        js.Dynamic.literal(
+          timestamp = ts(1700000009, 900),
+          anchor = js.BigInt("21"),
+          point = js.BigInt("3")
+        )
+      )
+      val parsed = OplogEntry.fromJs(raw).asInstanceOf[OplogEntry.FilesystemOrderingPoint]
+      assertTrue(
+        parsed.timestamp == ContextApi.DateTime(BigInt(1700000009), 900),
+        parsed.anchor == BigInt(21),
+        parsed.point == BigInt(3)
+      )
+    },
     test("SuccessfulUpdate from dynamic") {
       val raw = wrapEntry(
         "successful-update",

@@ -548,6 +548,11 @@ before (value) {}
         timestamp: timestamp_from_datetime(params.timestamp),
         start_index: golem_common::base_model::OplogIndex::from_u64(params.start_index),
     } }
+    FilesystemOrderingPoint { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        anchor: golem_common::base_model::OplogIndex::from_u64(params.anchor),
+        point: params.point,
+    } }
     SnapshotConfirmed { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
         filesystem_snapshot: params.filesystem_snapshot.parse()?,
@@ -1011,6 +1016,11 @@ before (value) {}
     CompletionDelivered { record () => RawCompletionDeliveredParameters {
         timestamp: timestamp.into(),
         start_index: start_index.into(),
+    } }
+    FilesystemOrderingPoint { record () => RawFilesystemOrderingPointParameters {
+        timestamp: timestamp.into(),
+        anchor: anchor.into(),
+        point: point,
     } }
     SnapshotConfirmed { record () => SnapshotConfirmedParameters {
         timestamp: timestamp.into(),

@@ -639,6 +639,48 @@ async fn wait_for_invocation_pair(
     .map_err(|_| anyhow!("timed out waiting for the pending invocation to finish"))?
 }
 
+/// Waits until the agent waits for the promise it created last, as
+/// `Counter.increment_after_promise` and a blocking `ConstructorProbe` constructor do, and
+/// returns the ID of that promise.
+async fn wait_for_promise_wait(
+    executor: &TestWorkerExecutor,
+    worker_id: &AgentId,
+) -> anyhow::Result<golem_common::model::PromiseId> {
+    let owned = OwnedAgentId::new(executor.context.default_environment_id, worker_id);
+    let created_at = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            // A waiting guest can hold a buffered Start; oplog reads only see commits.
+            executor.commit_oplog(worker_id).await?;
+            let oplog = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
+            let created = oplog.iter().rev().find_map(|entry| match &entry.entry {
+                PublicOplogEntry::Start(parameters)
+                    if parameters.function_name == "golem::api::create_promise" =>
+                {
+                    Some((entry.oplog_index, parameters.parent_start_index))
+                }
+                _ => None,
+            });
+            if let Some((created_at, parent)) = created
+                && oplog.iter().any(|entry| {
+                    entry.oplog_index > created_at
+                        && matches!(
+                            &entry.entry,
+                            PublicOplogEntry::Start(parameters)
+                                if parameters.function_name == "golem::api::get_promise_result"
+                                    && parameters.parent_start_index == parent
+                        )
+                })
+            {
+                return Ok::<_, anyhow::Error>(created_at);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow!("timed out waiting for the invocation to wait for its promise"))??;
+    executor.promise_id(&owned, created_at).await
+}
+
 inherit_test_dep!(
     #[tagged_as("agent_rpc")]
     PrecompiledComponent

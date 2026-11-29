@@ -1110,6 +1110,29 @@ oplog_entry! {
             start_index: OplogIndex,
         }
     },
+    /// Marks where the ordering point `point` of the filesystem operation anchored at the `Start`
+    /// at `anchor` took place: its effect on the agent's shared filesystem, or the delivery of
+    /// its result to the guest. No file data is recorded. Replay runs the ordering point only
+    /// when this marker is at the head of the cursor, so effects on the shared filesystem replay
+    /// in their recorded order across overlapping invocations and tool bodies. The points of
+    /// one anchor are numbered from zero in the order the operation reaches them.
+    ///
+    /// The marker is a hint entry that the cursor reserves for its anchor's owner: replay never
+    /// skips it positionally. A marker that is missing at the natural replay tail continues
+    /// live.
+    FilesystemOrderingPoint {
+        hint: true
+        wit_raw_type: "raw-filesystem-ordering-point-parameters"
+        wit_public_type: "filesystem-ordering-point-parameters"
+        raw {
+            anchor: OplogIndex,
+            point: u64,
+        }
+        public {
+            anchor: OplogIndex,
+            point: u64,
+        }
+    },
     /// Records that the store holds the filesystem snapshot with the given name. The `Snapshot`
     /// entry that carries the same name is usable as a replay baseline from this point. The
     /// position of this entry in the oplog carries no other meaning.

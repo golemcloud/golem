@@ -53,6 +53,7 @@ pub(crate) use error_history::{last_error, recover_stderr_logs};
 #[cfg(test)]
 use filesystem::component_file_node;
 pub(crate) use filesystem::get_file_system_node;
+pub use filesystem::{EffectHistory, EffectRelease, FilesystemDelivery, FilesystemOrder};
 #[cfg(test)]
 use invocation::{
     FailureAttribution, drain_give_up_retry_state, ephemeral_terminal_decision,
@@ -224,6 +225,7 @@ use crate::services::{
 };
 use crate::services::{HasComponentService, HasOplogService, HasWorkerService};
 use crate::wasi_filesystem::AgentDescriptor;
+use crate::wasi_filesystem::p2::types::{FileInputStream, FileOutputStream};
 use crate::wasi_host;
 use crate::worker::agent_config::effective_agent_config;
 use crate::worker::instance::{OwnerExecution, OwnerRuntimeResources};
@@ -231,7 +233,7 @@ use crate::worker::invocation::{
     AgentExportFuncs, InvokeResult, ReturnRecorder, invocation_uses_streams,
     invoke_observed_and_traced, load_load_snapshot_guest, lower_invocation,
 };
-use crate::worker::owner_lane::{OwnerInvocationId, OwnerInvocationPermit};
+use crate::worker::owner_lane::OwnerInvocationId;
 use crate::worker::owner_wallet::{
     AuthorityScopeInputs, CardEventBoundary, OwnerAuthoritySnapshot, WalletCards, WalletSnapshot,
 };
@@ -428,7 +430,7 @@ pub struct DurableWorkerCtx<Ctx: WorkerCtx> {
 }
 
 pub(crate) struct PrimaryInvocationBody {
-    permit: Option<OwnerInvocationPermit>,
+    registration: crate::worker::owner_lane::OwnerInvocationRegistration,
 }
 
 /// Golem accounts every Wasmtime memory the same way: guest linear memories and the GC heaps
@@ -695,6 +697,8 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     pub(crate) fn dispose_trapped_guest_resources(&mut self) {
         *self.table.lock().unwrap() = ResourceTable::new();
         drop(self.filesystem_preopen.take());
+        self.state.open_filesystem_input_streams.clear();
+        self.state.open_filesystem_output_streams.clear();
     }
 
     /// The idempotency key of an accessor call. It takes the next entity logical position, so an
@@ -734,14 +738,14 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .expect("ResourceTable mutex must never fail")
     }
 
-    pub(crate) fn register_filesystem_input_stream(&mut self, rep: u32) {
-        self.state.open_filesystem_input_streams.insert(rep);
+    pub fn register_filesystem_input_stream(&mut self, rep: u32, stream: FileInputStream) {
+        self.state.open_filesystem_input_streams.insert(rep, stream);
     }
 
-    pub(crate) fn register_filesystem_output_stream(&mut self, rep: u32) {
+    pub fn register_filesystem_output_stream(&mut self, rep: u32, stream: FileOutputStream) {
         self.state
             .open_filesystem_output_streams
-            .insert(rep, FilesystemOutputStreamState);
+            .insert(rep, stream);
     }
 
     /// Returns whether the given direction of a TCP socket's one-shot stream has
@@ -1089,9 +1093,6 @@ struct TransactionProtocol {
     _live_call_permit: concurrent::LiveCallPermit,
 }
 
-#[derive(Debug)]
-pub(crate) struct FilesystemOutputStreamState;
-
 /// Direction of a P3 TCP one-shot stream acquisition (`send` vs `receive`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TcpSocketStreamDirection {
@@ -1173,24 +1174,13 @@ struct PrivateDurableWorkerState {
     /// WebSocket connection state indexed by websocket resource rep.
     open_websocket_connections: HashMap<u32, WebSocketConnectionState>,
 
-    /// Tracks file-backed wasi output streams so quota charging can be based on
-    /// actual file growth instead of requested write size.
-    open_filesystem_output_streams: HashMap<u32, FilesystemOutputStreamState>,
+    /// The file streams of `write-via-stream` and `append-via-stream`, by the rep of their
+    /// resource. The durable host runs their operations.
+    open_filesystem_output_streams: HashMap<u32, FileOutputStream>,
 
-    /// Reps of file-backed wasi input streams created by `read_via_stream`. Used together with
-    /// [`Self::file_stream_pollables`] to identify pollables whose backing operation re-executes
-    /// during replay.
-    open_filesystem_input_streams: HashSet<u32>,
-
-    /// Reps of pollables subscribed to file-backed input/output streams. Reads/writes on file
-    /// streams are not persisted — they re-execute against the restored filesystem during replay —
-    /// but their readiness is driven by a background host task that a live `io::poll::poll` /
-    /// `pollable::ready` actually awaited before its result was recorded. When such a poll is
-    /// replayed, the executor must await the real readiness of these pollables before handing the
-    /// guest the recorded result; otherwise the guest's read/poll loop observes a not-yet-ready
-    /// stream after a "ready" poll and issues more polls than were recorded, diverging from the
-    /// oplog.
-    file_stream_pollables: HashSet<u32>,
+    /// The file streams of `read-via-stream`, by the rep of their resource. The durable host runs
+    /// their operations.
+    open_filesystem_input_streams: HashMap<u32, FileInputStream>,
 
     /// The hostnames that this Store's completed address lookups linked to addresses, for the
     /// grant check of socket connects and datagrams.

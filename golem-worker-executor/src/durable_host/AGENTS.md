@@ -33,7 +33,12 @@ name, owner, optional request payload). *Observe* is the guest reading the resul
   (`CompletionDelivery::AtMarker`). Live and replay release recorded async events only at a
   blocked wait, at most one event per block, through the consuming Store's
   `RuntimeStore::await_guest_blocked`. Non-blocking polls and yields do not admit events; a
-  busy guest must ask through recorded synchronous host calls. A guest-facing accessor `End` without a marker is a
+  busy guest must ask through recorded synchronous host calls. A block during a synchronous
+  call (an import that its caller lowered synchronously and that has not returned; Wasmtime
+  reports it with `ImportHoldsCaller`) releases only that import's own work, its effect and
+  its result (`GuestBlockWaiter::Import`): no other guest code runs before the call returns, so
+  an event released to another task then would reach it at a point that the oplog does not
+  record. A guest-facing accessor `End` without a marker is a
   crash-after-completion and is withheld until the natural replay tail (`AtReplayTail`), never
   re-executed and never delivered early. `CompletionDiscarded` means the *guest* dropped the
   completion unread; an armed token or terminal guard torn by Store unload or executor shutdown
@@ -133,6 +138,17 @@ The coordinator rechecks after `wait_suspend_check_interval`, durably schedules 
 before suspending. Ordinary reconstruction uses the same logical RPC key. This is proactive
 scheduling only: never gate explicit interruption or arbitrary Store loss on eligibility, and do
 not add a feature-specific recovery path or immediate restart.
+
+## Filesystem effects
+
+The invocations and tool bodies of an agent share its filesystem, and replay applies every effect
+again, so the order of effects is recorded. Run every effect of a file operation that reads or
+changes state another invocation can see, and every delivery of a file stream result, through
+`DurableWorkerCtx::filesystem_order` at the next ordering point of the operation's permission-check
+`Start` (`FilesystemOrderingPoint`), or record its whole result as stat does. Do not run such an
+effect outside it, and do not record file data. Check the permission first and the descriptor
+kind inside the effect, so a denied guest gets `NotPermitted`. A file stream keeps no generation
+handle or lease between operations.
 
 ## Durable streams
 
@@ -269,12 +285,16 @@ work is settled, or when the agent is idle; agent-level work and the work of oth
 never hold its `AgentInvocationSettled`. They hold only idle: on a serial agent the serial gate
 runs the Store until the agent is idle after `AgentInvocationSettled` and before the next
 `AgentInvocationStarted`, live and in replay, so every entry they record lies before the next
-start and replays there. On an agent that is not serial there is no serial gate: replay runs the
+start and replays there. On an agent that is not serial there is no serial gate, but the last
+invocation of a busy period waits for idle after its settlement (`InFlightPhase::AwaitingIdle`),
+so such work runs without another invocation, live and in replay. Replay runs the
 busy period's event loop, which runs such work where its entries lie, and reads the next
 `AgentInvocationStarted` only when it is at the cursor's head
 (`ReplayState::wait_for_agent_invocation_started_at_head`, which consumes nothing but hints that
-no work owns). Agent-level work reads the agent-level entry, never the entry of the invocation
-the loop focuses (`Invocations::key`). A stream read observer, which Wasmtime runs later and
+no work owns) and, while other invocations are in flight, the guest then blocks
+(`RuntimeStore::next_guest_block`), where the live start was recorded. Agent-level work reads
+the agent-level entry, never the entry of the invocation the loop focuses
+(`Invocations::key`). A stream read observer, which Wasmtime runs later and
 outside the reading task, runs under the attribution captured when the read registered it, and a
 host stream that the event loop polls keeps the invocation of the guest thread that last polled it
 (`Attributed`), so a read records for the invocation that made it, whichever invocation the loop

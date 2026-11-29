@@ -39,7 +39,7 @@ use crate::model::oplog::payload::external_durable_stream::{
 use crate::model::oplog::payload::types::{
     FileSystemError, ObjectMetadata, PermissionCardDeriveError, PermissionCardRevokeError,
     SecretRevealAudit, SecretRevealError, SerializableDateTime, SerializableDnsError,
-    SerializableDnsRecord, SerializableDnsRecordType, SerializableFileTimes,
+    SerializableDnsRecord, SerializableDnsRecordType, SerializableFileStat,
     SerializableP3FileSystemError, SerializableP3IpSocketAddress, SerializableP3SocketErrorCode,
     SerializableP3UdpDatagram, SerializableP3UdpEndpoint, SerializablePermissionCardLiveness,
     SerializablePermissionError, SerializableSocketError, SerializableTcpStreamError,
@@ -53,7 +53,7 @@ use crate::model::oplog::types::{
     SerializableP3HttpConsumeBodyResult, SerializableP3HttpRequestBodyFrame,
     SerializableP3IpNameLookupError, SerializableP3TcpChunk, SerializableRdbmsError,
     SerializableRdbmsRequest, SerializableRpcError, SerializableScheduleId,
-    SerializableStreamError, SerializableToolInvocationResult, SerializableToolRpcError,
+    SerializableToolInvocationResult, SerializableToolRpcError,
 };
 use crate::model::oplog::{CardInstallFailure, PayloadId};
 use crate::model::retry_policy::{NamedRetryPolicy, PredicateValue, RetryPolicy};
@@ -519,7 +519,7 @@ oplog_payload! {
             time: SerializableDateTime,
         },
         FileSystemStat {
-            result: Result<SerializableFileTimes, FileSystemError>,
+            result: Result<SerializableFileStat, FileSystemError>,
         },
         GolemAgentGetConfigValue {
             result: Result<SchemaValue, String>,
@@ -662,12 +662,6 @@ oplog_payload! {
         WebsocketCloseResponse {
             result: Result<(), SerializableWebsocketError>,
         },
-        StreamCheckWrite {
-            result: Result<u64, SerializableStreamError>
-        },
-        StreamSkip {
-            result: Result<u64, SerializableStreamError>
-        },
         /// Persisted when a quota-token is constructed.
         /// Credit value is always 0 on a fresh acquire, but the timestamp is the
         /// starting point for credit accrual and must be restored on replay.
@@ -747,7 +741,7 @@ oplog_payload! {
             endpoint: Option<SerializableP3UdpEndpoint>,
         },
         P3FileSystemStat {
-            result: Result<SerializableFileTimes, SerializableP3FileSystemError>,
+            result: Result<SerializableFileStat, SerializableP3FileSystemError>,
         },
         P3HttpClientSendResult {
             result: SerializableP3HttpClientSendResult
@@ -1169,9 +1163,6 @@ pub mod host_functions {
         (GolemSecretsReveal => "golem::secrets::reveal", "reveal", SecretReveal, SecretRevealed),
         (GolemApiDeriveCard => "golem::api", "derive-card", GolemApiCard, GolemApiCard),
         (GolemApiInstallCard => "golem::api", "install-card", GolemApiCard, GolemApiInstallCard),
-        (FilesystemInputStreamRead => "filesystem::input_stream", "read", NoInput, StreamSkip),
-        (FilesystemInputStreamSkip => "filesystem::input_stream", "skip", NoInput, StreamSkip),
-        (FilesystemOutputStreamCheckWrite => "filesystem::output_stream", "check_write", NoInput, StreamCheckWrite),
         (GolemPermissionsDerivePersist => "golem::permissions::derive", "persist-derived-card", PermissionCardDerive, PermissionCardDerived),
         (GolemPermissionsRevokePersist => "golem::permissions::revoke", "persist-revoked-cards", PermissionCardRevoke, PermissionCardsRevoked),
         (GolemPermissionsCardLiveness => "golem::permissions::types", "card-liveness", PermissionCardLiveness, PermissionCardLiveness),

@@ -1755,6 +1755,14 @@ impl Walker<'_, '_> {
                 timestamp: _,
                 start_index,
             }) => Fields::new().add("startIndex", idx(start_index)).build(),
+            PublicOplogEntry::FilesystemOrderingPoint(FilesystemOrderingPointParams {
+                timestamp: _,
+                anchor,
+                point,
+            }) => Fields::new()
+                .add("anchor", idx(anchor))
+                .add("point", number(*point))
+                .build(),
             PublicOplogEntry::SnapshotConfirmed(SnapshotConfirmedParams {
                 timestamp: _,
                 filesystem_snapshot,

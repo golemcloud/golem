@@ -118,6 +118,12 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
             let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
             let _ = writeln!(result, "{pad}start index:       {}", params.start_index);
         }
+        PublicOplogEntry::FilesystemOrderingPoint(params) => {
+            let _ = writeln!(result, "FILESYSTEM ORDERING POINT");
+            let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
+            let _ = writeln!(result, "{pad}anchor:            {}", params.anchor);
+            let _ = writeln!(result, "{pad}point:             {}", params.point);
+        }
         PublicOplogEntry::AgentInvocationStarted(params) => {
             let _ = writeln!(result, "AGENT INVOCATION STARTED");
             let _ = writeln!(result, "{pad}at:                {}", params.timestamp);

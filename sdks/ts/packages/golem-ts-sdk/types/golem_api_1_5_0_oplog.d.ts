@@ -258,6 +258,18 @@ declare module 'golem:api/oplog@1.5.0' {
     timestamp: Datetime;
     startIndex: OplogIndex;
   };
+  /**
+   * Parameters of a `filesystem-ordering-point` entry: the ordering point `point` of the
+   * filesystem operation anchored at the `start` at `anchor` (its effect on the agent's
+   * shared filesystem, or the delivery of its result) took place here. No file data is
+   * recorded; replay runs the ordering point at this position, so effects on the shared
+   * filesystem keep their recorded order across overlapping invocations.
+   */
+  export type FilesystemOrderingPointParameters = {
+    timestamp: Datetime;
+    anchor: OplogIndex;
+    point: bigint;
+  };
   export type LocalSpanData = {
     spanId: SpanId;
     start: Datetime;
@@ -1118,6 +1130,11 @@ declare module 'golem:api/oplog@1.5.0' {
     timestamp: Datetime;
     startIndex: OplogIndex;
   };
+  export type RawFilesystemOrderingPointParameters = {
+    timestamp: Datetime;
+    anchor: OplogIndex;
+    point: bigint;
+  };
   /**
    * Parameters for a host-stream-frame oplog entry, with the frame payload in raw
    * (possibly externally stored) form.
@@ -1693,6 +1710,11 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'span-closed'
     val: RawSpanClosedParameters
+  } |
+  /** An ordering point of a filesystem operation took place at this point in the recorded execution */
+  {
+    tag: 'filesystem-ordering-point'
+    val: RawFilesystemOrderingPointParameters
   };
   export type PublicOplogEntry =
   /** The initial agent oplog entry */
@@ -1985,6 +2007,11 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'span-closed'
     val: SpanClosedParameters
+  } |
+  /** An ordering point of a filesystem operation took place at this point in the recorded execution */
+  {
+    tag: 'filesystem-ordering-point'
+    val: FilesystemOrderingPointParameters
   };
   export type OplogReadError =
   {

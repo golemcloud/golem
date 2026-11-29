@@ -399,6 +399,17 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     start_index,
                 },
             )),
+            OplogEntry::FilesystemOrderingPoint {
+                timestamp,
+                anchor,
+                point,
+            } => Ok(PublicOplogEntry::FilesystemOrderingPoint(
+                FilesystemOrderingPointParams {
+                    timestamp,
+                    anchor,
+                    point,
+                },
+            )),
             OplogEntry::AgentInvocationStarted {
                 timestamp,
                 invocation_id: idempotency_key,

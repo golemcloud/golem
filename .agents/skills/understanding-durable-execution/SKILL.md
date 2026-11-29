@@ -942,14 +942,28 @@ object names add no backend wait.
 
 P2/P3 filesystem descriptor calls select guest observation of each admitted operation. Open selects
 its attributes and open calls separately. Stat interruption escapes as a typed trap before error
-serialization; completed stat history and replay timestamp restoration remain authoritative. Direct
-P2 file read/skip, flush readiness and completed-record file readiness/read revalidation use the
-existing file maps. Blocking splice observes known file outputs with file or TCP inputs, as described
-below. Live multi-poll retains its existing Worker subscriber. Unknown stream pairs keep their paths.
+serialization; completed stat history and replay timestamp restoration remain authoritative. A P2
+file stream read, skip, write or write-zeroes runs in its own host call, at the next ordering point
+of the stream's open call (`FileInputStream`, `FileOutputStream` in `wasi_filesystem/p2/types.rs`),
+and observes the same signal; file stream pollables are ready at once and do no effect. A splice
+with a file stream on either side runs as the durable host calls of its parts. Live multi-poll retains its existing Worker subscriber. Unknown stream pairs keep their paths.
 
-P3 file prefetch, subsequent producer demand and result-future observation use the composed signal.
-An interrupted read traps instead of reporting EOF. Streaming chunk effects and task completion are
-not selected. `FilesystemCall` Drop keeps already-started work and its generation lease under the
+A file stream, P2 or P3, holds no generation handle and no lease between its operations: each
+operation takes the Store's current filesystem generation handle (`FileStreamOperation` in P2,
+`filesystem_generation` in P3) and leases only while its effect runs. So a stream that replay
+opened keeps working after replay hands its invocation over to the invocation loop, which
+replaces the Store's reconstruction handle with the resident one, and an open stream does not
+delay the hand-over.
+
+A P3 file stream runs in a task of the Store (`FilesystemReadTask`, `FilesystemWriteTask` in
+`wasi_filesystem/p3/{read,write}`): each read or write of a chunk is an effect at the next ordering
+point of the open call's `Start` (`StreamOrder`), and the read chunk or write acknowledgement
+reaches the guest at the ordering point after it (`FilesystemOrder::delivery`). The first chunk of a
+read is the open call's own effect and reaches the guest with the call's return; the stream's
+result resolves in the release of its end, or in a release of its own when the guest ends or drops
+the stream first. P3 file prefetch, subsequent reads and result-future observation use the composed
+signal. An interrupted read traps instead of reporting EOF. Write chunk effects and task completion
+are not selected. `FilesystemCall` Drop keeps already-started work and its generation lease under the
 filesystem module until completion. Guest observation can therefore stop while flush or write still
 runs; unload must drain that work before deletion and actual permit release. Known-local synchronous
 syscalls cannot be preempted inside a future poll, and started blocking tasks may delay drain. Cleanup
@@ -1589,7 +1603,8 @@ For a resident owner, retained module-owned unload destroys the primary runtime,
 filesystem, settles final metering and releases the scheduler permit, then waits for the current
 `OwnerToolOperations` registry to become empty before deleting the filesystem and reporting
 successful unload. `wait_owner_settled` observes registry settlement; it does not join every
-supervisor. Entity Store destruction and lane drainage remain separate, necessary barriers.
+supervisor. Entity Store destruction and the filesystem close of each body remain separate,
+necessary barriers.
 `begin_generation` still rejects active operations rather than clearing them. Do not put this wait
 in `EntityFence::drain`: its caller can hold an operation and would wait on itself. The existing
 unload deadline observer may report `CleanupFailed` while retained final cleanup keeps waiting;
@@ -1868,8 +1883,8 @@ not skip parent closure or child settlement. Failure election and settlement run
 driver, retaining their futures across secondary Store-task errors. Settlement waits for election;
 the Store still drives terminal continuations that a pending election needs. An already committed
 entity terminal is published before retained-resource cleanup, so cleanup cannot wait for its own
-terminal selection. Its filesystem lane stays held until cleanup succeeds or owner-failure cleanup
-drains it. Classify retained error chains before transport conversion; preserve the original body
+terminal selection. Its call-graph registration stays until cleanup succeeds or owner-failure
+cleanup drains it. Classify retained error chains before transport conversion; preserve the original body
 failure and its retry metadata over secondary cleanup errors. Shard loss remains authoritative
 over later cancellation and an earlier ordinary owner failure. A typed snapshot divergence must
 remain recognizable after the old generation's deferred admissions have settled.
@@ -2908,10 +2923,30 @@ runs. `InFlightInvocation::continue_at_return` runs the event loop until the gue
 `task.return` (`run_until_export_returns`); the export's task and its work stay in the Store, so
 the drain, a later event-loop run, continues them, and `InvocationCall::end` removes what the
 start installed. A busy period of the agent is a series of such runs, with
-the result recording, the `Settled` commit and admission done between them. A run that fails
+the result recording, the `Settled` commit and admission done between them. A new invocation
+joins a busy period with others in flight only at a guest block: before its
+`AgentInvocationStarted` is recorded, the loop runs the Store until the first blocked poll after
+the start was decided (`run_until_guest_blocks`, `RuntimeStore::next_guest_block`), and consumes
+that block's edge, so a start is one async event per block, like a completion. Replay waits for
+the `AgentInvocationStarted` at the cursor's head and then for the next guest block. A run that
+stops when a call arrives, or at another invocation's return, is not at a block: guest tasks may
+still be ready, and an export started there would join them at a point the oplog does not fix.
+A guest that only yields never blocks, so it delays the start. The busy period ends at the
+agent's idle: after its settlement, the last invocation in flight waits until the agent is idle
+(`InFlightPhase::AwaitingIdle`, `Waited::Idle`), and ends at once when another invocation is in
+flight. Without that wait, agent-level work of an agent that is not serial (a background future
+woken after its invocation settled) would not run until the next invocation arrived. Between the
+runs, the loop runs resident requests that only read the Store
+(`QueuedWorkerInvocation::waits_for_idle` is false for all but a guest snapshot); a guest
+snapshot and a pending update wait for the busy period's end, and admission stops while an update
+waits, so the period ends instead of starving the update. Each run also polls the interrupt
+signal first (`Stop::Interrupted`): exports that all wait on in-guest state (a channel, an async
+mutex) make no host call that could see the interrupt, so the run itself must stop, and the loop
+starts nothing while the interrupt is pending. A run that fails
 stops every invocation of the busy period: the step of the invocation whose code trapped
 (`InvocationAttribution::trapped`, from the fork's `TaskGroupHook::handle_trap`) takes the
-failure, or the oldest one when that is not known. Each invocation without a result then shows
+failure, or the oldest one when that is not known; replay picks the same one
+(`InvocationAttribution::trapped_among`). Each invocation without a result then shows
 `retrying` under the agent's one retry state (the `Error` retries from the oldest invocation's
 `AgentInvocationStarted`), and a give-up fails all of them. The export's task
 certifies its runtime activity as a root (`RuntimeStore::certify_root`), so suspension and the
@@ -2942,10 +2977,10 @@ their own attribution and never hold this invocation's `Settled`: they hold only
 gate (`run_until_idle`) runs the Store until the agent is idle after `Settled` and before the next
 `AgentInvocationStarted`, so their entries lie before the next start, and replay runs them there
 too. A trap in that run fails the agent without replacing the settled result. A
-Store without a runtime observer drains every guest task (`SettlementDeadline::AfterResult`). Tool children that already run, or need no admission,
+Store without a runtime observer drains every guest task (`SettlementDeadline::AfterResult`). Tool children
 settle before the result is recorded (`settle_tool_children_before_result`), and their failure
-fails the invocation; capable children staged until their parent ends are admitted at the end of
-the drain (`end_tool_parent`) and settle before `AgentInvocationSettled`. Neither
+fails the invocation; tool children that the drain starts settle at its end (`end_tool_parent`),
+before `AgentInvocationSettled`. Neither
 `max_invocation_duration` nor `tail_work_settle_timeout` bounds the drain. Its end appends the hint
 `AgentInvocationSettled { invocation_id, consumed_fuel }` (`on_agent_invocation_settled`); after
 the serial gate the loop starts the next invocation. The admission policy picks it
@@ -4119,6 +4154,21 @@ Before the blocked-wait gate, a replayed native read waits for every earlier ret
 its invocation, including host-internal descendants, to be claimed or adopted as replay-inert;
 reserving an import's ordinal alone does not release the read.
 
+A block during a synchronous call releases only that call's own work. An import that its guest
+caller lowered synchronously (every P2 call, P3 `read-directory`, any import a guest keeps sync)
+holds the whole instance until it returns, yet the host still sees blocked polls while it awaits.
+Wasmtime reports such a block with `RuntimeObservation::ImportHoldsCaller`; the runtime activity
+records it (`holds_caller`) and `GuestBlocks` numbers every blocked poll, remembering the imports
+that held the last one and the last block that no import held. `await_guest_blocked` takes a
+`GuestBlockWaiter`: `Input` (a completion of another call, a stream observation, an invocation
+start through `next_guest_block`) uses only a free block; `Import(activity)` (the import's own
+filesystem effect and the delivery of its own result) may also use a block that this import holds.
+Without this rule, live could release B's completion during A's synchronous call; B receives it
+only after A's call returns, so the oplog records the receipt, not the release, and replay waits for
+both at once and hangs. Unit test
+`a_block_that_a_synchronous_call_holds_releases_only_the_call_s_own_work`; integration test
+`non_serial::a_synchronous_listing_beside_async_effects_replays_after_a_restart`.
+
 `Accessor` host calls run concurrently inside one `Store`; direct `&mut self` calls retain
 the Store while awaiting (`concurrent/mod.rs`). P2 wall-clock reads and monotonic `now` remain
 exclusive because concurrent bindings cannot run during synchronous core initialization.
@@ -4239,6 +4289,57 @@ Rust takes `Option<golem_rust::websocket::WebSocketReconstructionPolicy>` and re
 `SocketError` / `SocketReadError` or `SocketWriteError` tags and the plain payloadless
 `{ _tag: "SessionLost" }` in `reason.cause`. Explicit Effect writer close propagates loss and
 fails the reader deferred with the same error; the scope finalizer remains best-effort.
+
+### Filesystem effects in recorded order
+
+The invocations and tool bodies of one agent share its filesystem (entity Stores attach to the
+owner's generation), and replay applies every effect again on the real files, so the order of
+effects is a guest input. Each effect of a file operation and each delivery of a file stream result
+to the guest is an *ordering point* of the operation's permission-check `Start` (the anchor),
+numbered from 0 in the order the operation reaches them, and recorded by the hint
+`FilesystemOrderingPoint { anchor, point }`. No file data is recorded.
+
+- **The primitive.** `DurableWorkerCtx::filesystem_order(release).run(anchor, point, history,
+  effect)` (`durable_host/filesystem.rs`). `EffectHistory::Live`: wait for the release (a guest
+  block for an accessor call, `EffectRelease::AtGuestBlock`; nothing for a Store-holding call,
+  `EffectRelease::InStoreHoldingCall`), take the generation's effect lock
+  (`FilesystemGenerationHandle::effect_order`), enqueue the marker and run the effect as an owned
+  task that waits for the append and releases the lock when the effect ends, so a P2 caller that
+  holds the Store cannot deadlock live. `EffectHistory::Recorded`: wait for the release, then for
+  the marker at the cursor head (`ReplayState::await_filesystem_ordering_point`, which returns a
+  `ReplayDeliveryBarrier` acknowledged by the host, not the guest); the task takes the lock, runs
+  the effect and acknowledges the barrier. A marker missing at the natural replay tail continues
+  live. `EffectHistory::Unpersisted` (snapshot work) takes the lock only.
+  `FilesystemOrder::delivery` is the same for a delivery point: live, a guest block, then the
+  marker; replay, the marker at the head, then a guest block, then the release.
+- **Cursor rules.** The recovery scan indexes visible markers by (anchor, point); duplicates are
+  corruption. A marker is never auto-skipped: at the head it is reserved for its anchor's owner, so
+  no positional reader or other owner takes or passes it. A marker whose anchor lies in a deleted
+  region or a completed custom subtree is inert.
+- **P3 single operations** (`run_ordered_effect`, `wasi_filesystem/p3/access.rs`): the permission
+  check, its `End`, the ordering point with the effect, then `CompletionDelivered`. The effect sits
+  between the `End` and the delivery marker so that replay, which waits for the marker first,
+  cannot deadlock. A check that the descriptor has the right kind runs inside the effect, after the
+  permission check, so a denied guest always gets `NotPermitted`.
+- **P2 operations** (`P2Permit`, `wasi_filesystem/p2/types.rs`): the check returns a permit whose
+  effects run at points of its `Start` without a guest block. P2 file streams run each read, skip
+  and write in the host call that asks for it; their pollables are ready at once and do no effect.
+- **P3 streams** (`StreamOrder`): each chunk read or write is an effect at the next point of the
+  open call's `Start`, and its delivery (the read chunk, the write acknowledgement) is the point
+  after it, released at a block that no import holds, because the stream runs in a Store task. The
+  first read chunk is the open call's own effect and reaches the guest with the call's return.
+- **Stat** results are recorded in full (`SerializableFileStat`): replay never stats a local file
+  that another invocation may have changed.
+- **Unordered:** `sync`, `sync-data`, `advise`, `get-flags`, `get-type`, `is-same-object`, a
+  descriptor drop and the stat of an immutable initial file; none reads state that another
+  invocation can change. File effects inside a completed custom invocation body are not executed
+  again.
+
+Tests: `non_serial::overlapping_filesystem_effects_replay_in_their_recorded_order`,
+`preview2_stream_reads_beside_async_effects_replay_after_a_restart`,
+`preview3_stream_reads_and_writes_replay_in_their_recorded_order`,
+`a_recovered_invocation_keeps_writing_through_its_open_file_streams`, and the
+constructed-oplog units in `replay_state`.
 
 ## Streaming invocations
 
@@ -4382,8 +4483,8 @@ cursor (`OwnerExecution`, `worker/instance/mod.rs`).
   effect, but a second guest call. The body is re-executed rather than replaced by its recorded
   result because the entity Store shares the agent's filesystem (attached to the owner's
   `AgentFilesystem` generation via `OwnerRuntimeResources`): files the body wrote are agent
-  state and must be reapplied for the agent's own replay to see them; `OwnerLane` therefore
-  serializes filesystem-capable bodies. Exception: a terminal recorded with
+  state and must be reapplied for the agent's own replay to see them, in the recorded order of
+  their file operations. Exception: a terminal recorded with
   `body_execution: Skipped` is returned without invoking the export.
 - `HistoricalReconstruction` fences keep the primary's `PendingReplayToLive` fail-closed until
   every completed body has validated (`primary_publication_requires_completed_reconstruction_validation`).
@@ -4438,11 +4539,10 @@ cursor (`OwnerExecution`, `worker/instance/mod.rs`).
 - Middleware can start its next layer repeatedly and concurrently. Each result has independent
   `get`/`cancel`; dropping the observer does not cancel execution. Handler return revokes new
   admissions, while already admitted children remain owned until full operation settlement.
-  A parent body terminal may precede child settlement so nested filesystem lanes can progress.
+  A parent body terminal may precede child settlement.
 - Typed stream mappings are materialized durably while the producer/session remains alive, but a
   result is exposed only through the entity completion. Underlying stdout is an ordinary writer.
-  Actual result awaits scope their causal lane edges, so later capable work cannot overlap a
-  resumed caller.
+  Only actual result awaits add call-graph edges, which `WouldDeadlock` checks.
   Store or executor loss stops resident drains without recording EOF; reconstruction resumes
   from durable input offsets. Normal settlement finalizes the session and cancels unread inputs.
 - Entity admission does not modify history. Reconstruction repairs eligible incomplete calls
@@ -4470,7 +4570,7 @@ cursor (`OwnerExecution`, `worker/instance/mod.rs`).
   recordings and custom-call initiation coordinators. A transport-held old body cannot append
   after sealing. Destructive cuts also fence and drain the durable-stream producer, then reload
   it from repaired history. Tool failure election keeps driving Store tasks across secondary
-  task errors until cancellation selections and lane drainage finish.
+  task errors until cancellation selections and body drainage finish.
 - The status actor retains the committed prefix preceding the current invocation in memory.
   Detached repair tries it through ordinary baseline validation before the persisted checkpoint;
   Revert invalidation or a missed receipt falls back without changing correctness. Retention

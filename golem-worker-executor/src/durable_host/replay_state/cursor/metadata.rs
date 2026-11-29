@@ -120,6 +120,7 @@ impl ReplayState {
         let metadata_floor = recovery_metadata_floor(&skipped_regions, initial_snapshot_skip_end);
         let ScannedRecoveryMetadata {
             completion_markers,
+            ordering_points,
             stream_observations,
             transaction_markers,
             start_invocation_ids,
@@ -183,6 +184,7 @@ impl ReplayState {
             unclaimed_retained_starts: RetainedStartCounts::default(),
             reconstruction_claims,
             completion_markers: std::sync::Mutex::new(completion_markers),
+            ordering_points: std::sync::Mutex::new(ordering_points),
             transaction_markers: std::sync::Mutex::new(transaction_markers),
             tool_attachment_reconstruction: std::sync::Mutex::new(tool_attachment_reconstruction),
             attachment_validation_slot: tokio::sync::Semaphore::new(1),
@@ -224,6 +226,7 @@ impl ReplayState {
     ) -> Result<ScannedRecoveryMetadata, WorkerExecutorError> {
         const CHUNK_SIZE: u64 = 1024;
         let mut markers = CompletionMarkers::default();
+        let mut ordering_points = OrderingPoints::new();
         let mut stream_observations = StreamObservationPositions::new();
         let mut transaction_markers = TransactionMarkers::new();
         let mut start_invocation_ids = StartsByInvocationId::new();
@@ -503,6 +506,17 @@ impl ReplayState {
                     OplogEntry::CompletionDiscarded { start_index, .. } => {
                         Some((start_index, CompletionMarker::Discarded(marker_idx)))
                     }
+                    OplogEntry::FilesystemOrderingPoint { anchor, point, .. } => {
+                        if !skipped_regions.is_in_deleted_region(marker_idx)
+                            && let Some(previous) =
+                                ordering_points.insert((anchor, point), marker_idx)
+                        {
+                            return Err(WorkerExecutorError::runtime(format!(
+                                "corrupt oplog: ordering point {point} of the filesystem operation at {anchor} is recorded at {previous} and at {marker_idx}"
+                            )));
+                        }
+                        None
+                    }
                     OplogEntry::ToolAttachmentControl {
                         attachment,
                         transition,
@@ -621,6 +635,7 @@ impl ReplayState {
         attachments.index_logical_observations();
         Ok(ScannedRecoveryMetadata {
             completion_markers: markers,
+            ordering_points,
             stream_observations,
             transaction_markers,
             start_invocation_ids,
@@ -783,6 +798,7 @@ impl ReplayState {
                         .lock()
                         .unwrap()
                         .truncate_after(new_target);
+                    cursor.ordering_points.lock().unwrap().retain(|_, index| *index <= new_target);
                     cursor.stream_observations.lock().unwrap().retain(|index, _| *index <= new_target);
                     cursor.start_invocation_ids.lock().unwrap().retain(|_, starts| {
                         starts.retain(|index, _| *index <= new_target);
@@ -800,6 +816,7 @@ impl ReplayState {
                     let mut attachments = cursor.tool_attachment_reconstruction.lock().unwrap().clone();
                     let ScannedRecoveryMetadata {
                         completion_markers: additions,
+                        ordering_points,
                         stream_observations,
                         transaction_markers,
                         start_invocation_ids,
@@ -833,6 +850,21 @@ impl ReplayState {
                         }
                         for (start_index, marker) in additions.by_start {
                             markers.insert(start_index, marker);
+                        }
+                    }
+                    {
+                        let mut current = cursor.ordering_points.lock().unwrap();
+                        for (key, index) in ordering_points {
+                            // A marker this instance appended live is rediscovered at the same
+                            // index; another index for the same point is oplog corruption.
+                            if let Some(previous) = current.insert(key, index)
+                                && previous != index
+                            {
+                                let (anchor, point) = key;
+                                return Err(WorkerExecutorError::runtime(format!(
+                                    "corrupt oplog: ordering point {point} of the filesystem operation at {anchor} is recorded at {previous} and at {index}"
+                                )));
+                            }
                         }
                     }
                     cursor.stream_observations.lock().unwrap().extend(stream_observations);

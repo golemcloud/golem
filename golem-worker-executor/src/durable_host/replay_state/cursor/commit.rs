@@ -1,7 +1,11 @@
 use super::*;
 
 pub(in crate::durable_host::replay_state) fn is_auto_skippable_hint(entry: &OplogEntry) -> bool {
-    entry.is_hint() && !matches!(entry, OplogEntry::CompletionDelivered { .. })
+    entry.is_hint()
+        && !matches!(
+            entry,
+            OplogEntry::CompletionDelivered { .. } | OplogEntry::FilesystemOrderingPoint { .. }
+        )
 }
 
 impl CursorTx<'_> {
@@ -177,8 +181,10 @@ impl CursorTx<'_> {
         // skipped-region jump for the next read via `get_out_of_skipped_region`, and must precede
         // `skip_forward` (which reads forward from the advanced cursor).
         self.move_replay_idx(read_idx).await?;
-        if matches!(entry, OplogEntry::CompletionDelivered { .. })
-            || self.is_stream_observation(read_idx)
+        if matches!(
+            entry,
+            OplogEntry::CompletionDelivered { .. } | OplogEntry::FilesystemOrderingPoint { .. }
+        ) || self.is_stream_observation(read_idx)
         {
             self.st.skip_hints_after_delivery = true;
         } else {

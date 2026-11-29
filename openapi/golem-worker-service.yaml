@@ -8062,6 +8062,7 @@ components:
       - $ref: '#/components/schemas/PublicOplogEntry_r#StreamSessionParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#CompletionDiscardedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#CompletionDeliveredParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#FilesystemOrderingPointParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#SnapshotConfirmedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#SpanClosedParams'
       discriminator:
@@ -8125,6 +8126,7 @@ components:
           StreamSession: '#/components/schemas/PublicOplogEntry_r#StreamSessionParams'
           CompletionDiscarded: '#/components/schemas/PublicOplogEntry_r#CompletionDiscardedParams'
           CompletionDelivered: '#/components/schemas/PublicOplogEntry_r#CompletionDeliveredParams'
+          FilesystemOrderingPoint: '#/components/schemas/PublicOplogEntry_r#FilesystemOrderingPointParams'
           SnapshotConfirmed: '#/components/schemas/PublicOplogEntry_r#SnapshotConfirmedParams'
           SpanClosed: '#/components/schemas/PublicOplogEntry_r#SpanClosedParams'
     PublicOplogEntryAttribution:
@@ -8536,6 +8538,18 @@ components:
             - FailedUpdate
             example: FailedUpdate
       - $ref: '#/components/schemas/r#FailedUpdateParams'
+    PublicOplogEntry_r#FilesystemOrderingPointParams:
+      allOf:
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - FilesystemOrderingPoint
+            example: FilesystemOrderingPoint
+      - $ref: '#/components/schemas/r#FilesystemOrderingPointParams'
     PublicOplogEntry_r#GrowMemoryParams:
       allOf:
       - type: object
@@ -12786,6 +12800,23 @@ components:
           $ref: '#/components/schemas/UpdateFailureClass'
         divergence:
           $ref: '#/components/schemas/ReplayDivergence'
+    r#FilesystemOrderingPointParams:
+      type: object
+      title: r#FilesystemOrderingPointParams
+      required:
+      - timestamp
+      - anchor
+      - point
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        anchor:
+          type: integer
+          format: uint64
+        point:
+          type: integer
+          format: uint64
     r#GrowMemoryParams:
       type: object
       title: r#GrowMemoryParams

@@ -772,8 +772,7 @@ async fn staged_output_publication_preserves_independent_terminals() {
 
     publish_output_completions(
         true,
-        false,
-        false,
+        true,
         Some(&stdout_controller),
         Some(&stderr_controller),
     );

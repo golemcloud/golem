@@ -46,7 +46,7 @@ async fn guest_delivery_consumes_an_already_published_block() {
     let runtime = RuntimeStore::new(OwnerSuspension::new());
     let run = runtime_run_ids(1)[0];
     guest_block(&runtime, run);
-    let mut delivery = Box::pin(runtime.await_guest_blocked());
+    let mut delivery = Box::pin(runtime.await_guest_blocked(GuestBlockWaiter::Input));
     assert!(delivery.as_mut().now_or_never().is_some());
 }
 
@@ -54,8 +54,8 @@ async fn guest_delivery_consumes_an_already_published_block() {
 async fn guest_deliveries_consume_distinct_blocks() {
     let runtime = RuntimeStore::new(OwnerSuspension::new());
     let run = runtime_run_ids(1)[0];
-    let mut first = Box::pin(runtime.await_guest_blocked());
-    let mut second = Box::pin(runtime.await_guest_blocked());
+    let mut first = Box::pin(runtime.await_guest_blocked(GuestBlockWaiter::Input));
+    let mut second = Box::pin(runtime.await_guest_blocked(GuestBlockWaiter::Input));
     assert!(first.as_mut().now_or_never().is_none());
     assert!(second.as_mut().now_or_never().is_none());
     guest_block(&runtime, run);
@@ -69,14 +69,63 @@ async fn guest_deliveries_consume_distinct_blocks() {
 async fn consumed_guest_block_cannot_release_a_later_delivery() {
     let runtime = RuntimeStore::new(OwnerSuspension::new());
     let run = runtime_run_ids(1)[0];
-    let mut first = Box::pin(runtime.await_guest_blocked());
+    let mut first = Box::pin(runtime.await_guest_blocked(GuestBlockWaiter::Input));
     assert!(first.as_mut().now_or_never().is_none());
     guest_block(&runtime, run);
     assert!(first.as_mut().now_or_never().is_some());
-    let mut later = Box::pin(runtime.await_guest_blocked());
+    let mut later = Box::pin(runtime.await_guest_blocked(GuestBlockWaiter::Input));
     assert!(later.as_mut().now_or_never().is_none());
     guest_block(&runtime, run);
     assert!(later.as_mut().now_or_never().is_some());
+}
+
+#[test]
+async fn next_guest_block_waits_for_a_block_after_the_call_and_consumes_it() {
+    let runtime = RuntimeStore::new(OwnerSuspension::new());
+    let run = runtime_run_ids(1)[0];
+    // A block that no input consumed is published before the call.
+    guest_block(&runtime, run);
+    let mut next = Box::pin(runtime.next_guest_block());
+    assert!(next.as_mut().now_or_never().is_none());
+    let mut delivery = Box::pin(runtime.await_guest_blocked(GuestBlockWaiter::Input));
+    guest_block(&runtime, run);
+    assert!(next.as_mut().now_or_never().is_some());
+    assert!(delivery.as_mut().now_or_never().is_none());
+    guest_block(&runtime, run);
+    assert!(delivery.as_mut().now_or_never().is_some());
+}
+
+#[test]
+async fn a_block_that_a_synchronous_call_holds_releases_only_the_call_s_own_work() {
+    let runtime = RuntimeStore::new(OwnerSuspension::new());
+    let run = runtime_run_ids(1)[0];
+    let [held, other] = runtime_ids(2).try_into().unwrap();
+    for activity in [held, other] {
+        runtime.observe(RuntimeObservation::ActivityStarted {
+            activity,
+            kind: RuntimeActivityKind::Import,
+        });
+    }
+    runtime.observe(RuntimeObservation::ImportHoldsCaller { activity: held });
+    let mut input = Box::pin(runtime.await_guest_blocked(GuestBlockWaiter::Input));
+    let mut other_import = Box::pin(runtime.await_guest_blocked(GuestBlockWaiter::Import(other)));
+    let mut start = Box::pin(runtime.next_guest_block());
+    let mut own = Box::pin(runtime.await_guest_blocked(GuestBlockWaiter::Import(held)));
+    guest_block(&runtime, run);
+    assert!(input.as_mut().now_or_never().is_none());
+    assert!(other_import.as_mut().now_or_never().is_none());
+    assert!(start.as_mut().now_or_never().is_none());
+    assert!(own.as_mut().now_or_never().is_some());
+    guest_block(&runtime, run);
+    assert!(input.as_mut().now_or_never().is_none());
+    runtime.observe(RuntimeObservation::ActivityFinished { activity: held });
+    guest_block(&runtime, run);
+    assert!(input.as_mut().now_or_never().is_some());
+    assert!(other_import.as_mut().now_or_never().is_none());
+    guest_block(&runtime, run);
+    assert!(other_import.as_mut().now_or_never().is_some());
+    guest_block(&runtime, run);
+    assert!(start.as_mut().now_or_never().is_some());
 }
 
 /// Drives a run that blocks at every poll, with deadlock detection, after `kinds` started.

@@ -7829,8 +7829,7 @@ async fn claim_rechecks_retention_after_initial_miss_without_losing_its_gate_que
         .unwrap();
     let barrier = ReplayDeliveryBarrier::new(
         rs.clone(),
-        OplogIndex::from_u64(2),
-        OplogIndex::from_u64(6),
+        "CompletionDelivered at 6 for durable call Start at 2".to_string(),
         gate,
     );
     rs.cursor.finish_tx(tx);
@@ -19233,4 +19232,152 @@ async fn a_call_numbered_under_a_custom_root_of_a_closed_invocation_replays() {
         matches!(result, Ok(Some(_))),
         "a call numbered under a closed custom root replays, got {result:?}"
     );
+}
+
+fn ordering_point(anchor: u64, point: u64) -> OplogEntry {
+    OplogEntry::FilesystemOrderingPoint {
+        timestamp: Timestamp::now_utc(),
+        anchor: OplogIndex::from_u64(anchor),
+        point,
+    }
+}
+
+async fn claim_completed_clock_read(rs: &ReplayState, expected_start: u64) {
+    let handle = rs
+        .claim_concurrent_start(
+            &HostFunctionName::MonotonicClockNow,
+            &DurableFunctionType::ReadLocal,
+        )
+        .await
+        .unwrap();
+    assert_eq!(handle.start_idx(), OplogIndex::from_u64(expected_start));
+    assert!(matches!(
+        rs.await_resolution(handle).await.unwrap(),
+        Resolution::Completed { .. }
+    ));
+}
+
+#[test]
+#[test_r::timeout("10s")]
+async fn filesystem_ordering_points_replay_in_their_recorded_order() {
+    // A's point is recorded before B's, so B's operation waits while A's marker is at the head,
+    // and again while A's barrier holds the cursor at it; no positional reader passes either.
+    let rs = replay_state_over(vec![
+        OplogEntry::RecoverySucceeded {
+            timestamp: Timestamp::now_utc(),
+        },
+        start_now(),
+        end_for(2, 1),
+        start_now(),
+        end_for(4, 2),
+        ordering_point(2, 0),
+        ordering_point(4, 0),
+        remove_retry_policy(),
+    ])
+    .await;
+    claim_completed_clock_read(&rs, 2).await;
+    claim_completed_clock_read(&rs, 4).await;
+
+    let mut b = Box::pin(rs.await_filesystem_ordering_point(OplogIndex::from_u64(4), 0));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut b)
+            .await
+            .is_err(),
+        "B's ordering point waits while A's marker is at the head"
+    );
+    let mut positional = Box::pin(rs.get_oplog_entry(None));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut positional)
+            .await
+            .is_err(),
+        "a positional reader does not take a reserved ordering point"
+    );
+
+    let OrderingPointReplay::Recorded(a) = rs
+        .await_filesystem_ordering_point(OplogIndex::from_u64(2), 0)
+        .await
+        .unwrap()
+    else {
+        panic!("A's ordering point is recorded");
+    };
+    assert_eq!(rs.last_replayed_index(), OplogIndex::from_u64(6));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut b)
+            .await
+            .is_err(),
+        "B's ordering point waits until A's ordering point ends"
+    );
+    a.acknowledge();
+
+    let OrderingPointReplay::Recorded(b) = b.await.unwrap() else {
+        panic!("B's ordering point is recorded");
+    };
+    assert_eq!(rs.last_replayed_index(), OplogIndex::from_u64(7));
+    b.acknowledge();
+    let (index, entry) = positional.await.unwrap();
+    assert_eq!(index, OplogIndex::from_u64(8));
+    assert!(matches!(entry, OplogEntry::RemoveRetryPolicy { .. }));
+}
+
+#[test]
+#[test_r::timeout("10s")]
+async fn a_filesystem_ordering_point_without_a_marker_continues_live_at_the_natural_tail() {
+    // The recorded run reached point 0 of the operation and stopped before point 1.
+    let rs = replay_state_over(vec![
+        OplogEntry::RecoverySucceeded {
+            timestamp: Timestamp::now_utc(),
+        },
+        start_now(),
+        end_for(2, 1),
+        ordering_point(2, 0),
+    ])
+    .await;
+    claim_completed_clock_read(&rs, 2).await;
+
+    let mut next = Box::pin(rs.await_filesystem_ordering_point(OplogIndex::from_u64(2), 1));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut next)
+            .await
+            .is_err(),
+        "an unrecorded point waits for the recorded points before the tail"
+    );
+    let OrderingPointReplay::Recorded(first) = rs
+        .await_filesystem_ordering_point(OplogIndex::from_u64(2), 0)
+        .await
+        .unwrap()
+    else {
+        panic!("point 0 is recorded");
+    };
+    first.acknowledge();
+    assert!(matches!(next.await.unwrap(), OrderingPointReplay::Live));
+}
+
+#[test]
+#[test_r::timeout("10s")]
+async fn a_filesystem_ordering_point_of_an_abandoned_operation_is_inert() {
+    // The operation at 2 lies in a deleted region; its surviving marker replays nothing and
+    // does not hold the positional entry after it.
+    let oplog = Arc::new(InMemoryOplog::new());
+    for entry in [
+        OplogEntry::RecoverySucceeded {
+            timestamp: Timestamp::now_utc(),
+        },
+        start_now(),
+        ordering_point(2, 0),
+        remove_retry_policy(),
+    ] {
+        oplog.add(entry).await.unwrap();
+    }
+    let rs = test_replay_state(
+        test_agent_id(),
+        oplog as Arc<dyn Oplog>,
+        DeletedRegions::from_regions([OplogRegion::from_range(2..=2)]),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let (index, entry) = rs.get_oplog_entry(None).await.unwrap();
+    assert_eq!(index, OplogIndex::from_u64(4));
+    assert!(matches!(entry, OplogEntry::RemoveRetryPolicy { .. }));
 }

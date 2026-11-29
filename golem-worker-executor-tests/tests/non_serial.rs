@@ -319,6 +319,951 @@ async fn a_second_invocation_runs_and_returns_while_the_first_waits(
     Ok(())
 }
 
+/// A new invocation starts only where the guest blocks, live and in replay: the start is one
+/// async event per block. A yields to the host in a loop, counting each yield, and only then
+/// waits on a promise. B, called while A yields, adds the count it sees. B starts once A blocks
+/// on the promise, so it sees every yield, and a real restart replays the same addition. A start
+/// at the arrival of B's call would see a part of the count live, and another part in replay.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_new_invocation_starts_where_the_guest_blocks(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    const SPINS: u64 = 200_000;
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let release: PromiseId = invoke(
+        &executor,
+        &component,
+        &agent,
+        "create_release",
+        data_value!(),
+    )
+    .await?;
+
+    let first = tokio::spawn({
+        let executor = executor.clone();
+        let component = component.clone();
+        let agent = agent.clone();
+        let release = release.clone();
+        async move {
+            invoke::<u64>(
+                &executor,
+                &component,
+                &agent,
+                "spin_then_wait",
+                data_value!(SPINS, release),
+            )
+            .await
+        }
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while method_invocations(&executor, &agent_id, "spin_then_wait")
+        .await?
+        .is_empty()
+    {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the first invocation did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let seen: u64 = invoke(&executor, &component, &agent, "add_spins", data_value!()).await?;
+    assert_eq!(seen, SPINS, "B started before A blocked");
+    assert!(!first.is_finished(), "the first invocation did not wait");
+    executor
+        .complete_promise(&component.environment_id, &release, vec![1])
+        .await?;
+    assert_eq!(first.await??, SPINS);
+
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    let additions: Vec<u64> =
+        invoke(&executor, &component, &agent, "additions", data_value!()).await?;
+    assert_eq!(additions, vec![SPINS]);
+
+    drop(executor);
+    Ok(())
+}
+
+/// Work that resumes after its invocation settled is agent-level work, and it keeps running
+/// after the last invocation of the busy period settled (D8: the agent is busy while it runs). A
+/// leaves background work that waits on in-guest state, so A settles at idle; B wakes it and
+/// returns. The woken work then waits on a timer with no call in flight, and its timer
+/// completes, and its commit makes its entries visible, without any further invocation. A real
+/// restart replays the woken work once.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn agent_level_work_runs_after_the_last_invocation_settled(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let left: String = invoke(
+        &executor,
+        &component,
+        &agent,
+        "leave_waiter",
+        data_value!(300u64, 5u64),
+    )
+    .await?;
+    assert_eq!(left, "returned");
+    let woken: u64 = invoke(&executor, &component, &agent, "wake_waiters", data_value!()).await?;
+    assert_eq!(woken, 1);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+        let timer = oplog.iter().find_map(|entry| match &entry.entry {
+            PublicOplogEntry::Start(params) if params.function_name.ends_with("wait-for") => {
+                Some(entry.oplog_index)
+            }
+            _ => None,
+        });
+        let ended = timer.is_some_and(|start| {
+            oplog.iter().any(|entry| {
+                matches!(&entry.entry, PublicOplogEntry::End(params) if params.start_index == start)
+            })
+        });
+        if ended {
+            break;
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the woken background work's timer did not complete without another invocation"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let total: u64 = invoke(&executor, &component, &agent, "total", data_value!()).await?;
+    assert_eq!(total, 5);
+
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    let total: u64 = invoke(&executor, &component, &agent, "total", data_value!()).await?;
+    assert_eq!(total, 5, "the restarted agent replays the woken work once");
+
+    drop(executor);
+    Ok(())
+}
+
+/// Filesystem effects take one recorded order. A creates directories while B probes which of them
+/// exist, both with async Preview 3 calls. Each effect appends a `FilesystemOrderingPoint` after
+/// the `End` of its permission check and before its `CompletionDelivered`, and the effects run in
+/// the order of their points, so each probe finds a directory exactly when its creation has an
+/// earlier point. A real restart replays the effects in that order: the replayed agent keeps the
+/// counts that B returned, and the replay records no ordering point again.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn overlapping_filesystem_effects_replay_in_their_recorded_order(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    const ROUNDS: u64 = 8;
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let release: PromiseId = invoke(
+        &executor,
+        &component,
+        &agent,
+        "create_release",
+        data_value!(),
+    )
+    .await?;
+
+    let spawn_invocation = |method: &'static str, params: TypedSchemaValue| {
+        let executor = executor.clone();
+        let component = component.clone();
+        let agent = agent.clone();
+        tokio::spawn(async move {
+            executor
+                .invoke_and_await_agent(&component, &agent, method, params)
+                .await
+        })
+    };
+    let writer = spawn_invocation(
+        "make_directories",
+        data_value!(release.clone(), "w".to_string(), ROUNDS),
+    );
+    let lister = spawn_invocation(
+        "count_directories",
+        data_value!(release.clone(), "w".to_string(), ROUNDS),
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while method_invocations(&executor, &agent_id, "make_directories")
+        .await?
+        .is_empty()
+        || method_invocations(&executor, &agent_id, "count_directories")
+            .await?
+            .is_empty()
+    {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the two invocations did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    executor
+        .complete_promise(&component.environment_id, &release, vec![1])
+        .await?;
+    let created: u64 = writer.await??.into_typed()?;
+    let counts: Vec<u64> = lister.await??.into_typed()?;
+    assert_eq!(created, ROUNDS);
+
+    let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+    let invocation_of = |method: &str| {
+        oplog
+            .iter()
+            .find_map(|entry| match &entry.entry {
+                PublicOplogEntry::AgentInvocationStarted(params) => match &params.invocation {
+                    PublicAgentInvocation::AgentMethodInvocation(call)
+                        if call.method_name == method =>
+                    {
+                        Some(entry.oplog_index)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("the invocation started")
+    };
+    let (writer_id, lister_id) = (
+        invocation_of("make_directories"),
+        invocation_of("count_directories"),
+    );
+    let position = |predicate: &dyn Fn(&PublicOplogEntry) -> bool| {
+        oplog
+            .iter()
+            .find(|entry| predicate(&entry.entry))
+            .map(|entry| entry.oplog_index)
+    };
+    let mut created_before = 0u64;
+    let mut probes = 0u64;
+    let mut expected_counts = vec![0u64; ROUNDS as usize];
+    let mut points = 0;
+    for entry in &oplog {
+        let PublicOplogEntry::FilesystemOrderingPoint(point) = &entry.entry else {
+            continue;
+        };
+        points += 1;
+        assert_eq!(point.point, 0);
+        let invocation = oplog
+            .iter()
+            .find_map(|start| match &start.entry {
+                PublicOplogEntry::Start(params) if start.oplog_index == point.anchor => {
+                    Some(params.invocation_id.map(|invocation| invocation.anchor))
+                }
+                _ => None,
+            })
+            .expect("the anchor of an ordering point is a Start");
+        let end = position(&|candidate| {
+            matches!(candidate, PublicOplogEntry::End(params) if params.start_index == point.anchor)
+        })
+        .expect("the anchor has an End");
+        let delivered = position(&|candidate| {
+            matches!(
+                candidate,
+                PublicOplogEntry::CompletionDelivered(params) if params.start_index == point.anchor
+            )
+        })
+        .expect("the anchor's completion was delivered");
+        assert!(
+            end < entry.oplog_index && entry.oplog_index < delivered,
+            "the ordering point at {} lies between the End at {end} and the delivery at {delivered}",
+            entry.oplog_index
+        );
+        if invocation == Some(writer_id) {
+            created_before += 1;
+        } else {
+            assert_eq!(invocation, Some(lister_id));
+            // The lister probes `w0` .. `w7` in order in each round, and the writer creates them
+            // in that order, so the probe of `w<i>` finds it when more than `i` creations have
+            // an earlier ordering point.
+            let (round, name) = (probes / ROUNDS, probes % ROUNDS);
+            if created_before > name {
+                expected_counts[round as usize] += 1;
+            }
+            probes += 1;
+        }
+    }
+    assert_eq!(created_before, ROUNDS);
+    assert_eq!(probes, ROUNDS * ROUNDS);
+    assert_eq!(
+        counts, expected_counts,
+        "each probe finds the directories whose creation has an earlier ordering point"
+    );
+
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    let replayed: Vec<u64> = invoke(
+        &executor,
+        &component,
+        &agent,
+        "directory_counts",
+        data_value!(),
+    )
+    .await?;
+    assert_eq!(
+        replayed, counts,
+        "replay applies the effects in the recorded order"
+    );
+    let replayed_points = executor
+        .get_oplog(&agent_id, OplogIndex::INITIAL)
+        .await?
+        .iter()
+        .filter(|entry| matches!(entry.entry, PublicOplogEntry::FilesystemOrderingPoint(_)))
+        .count();
+    assert_eq!(
+        replayed_points, points,
+        "replay records no ordering point again"
+    );
+
+    drop(executor);
+    Ok(())
+}
+
+/// A synchronous host call holds the whole instance until it returns, so no event of another
+/// invocation is released while it runs. A creates directories with async Preview 3 calls while B
+/// lists them with the synchronous `read-directory`; each of A's completions then reaches A where
+/// it was released, and the recorded order of the deliveries is enough for replay. A real
+/// restart replays both invocations to the end with B's counts, which each count the creations
+/// whose ordering points lie before the listing's.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_synchronous_listing_beside_async_effects_replays_after_a_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    const ROUNDS: u64 = 8;
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let release: PromiseId = invoke(
+        &executor,
+        &component,
+        &agent,
+        "create_release",
+        data_value!(),
+    )
+    .await?;
+
+    let spawn_invocation = |method: &'static str, params: TypedSchemaValue| {
+        let executor = executor.clone();
+        let component = component.clone();
+        let agent = agent.clone();
+        tokio::spawn(async move {
+            executor
+                .invoke_and_await_agent(&component, &agent, method, params)
+                .await
+        })
+    };
+    let writer = spawn_invocation(
+        "make_directories",
+        data_value!(release.clone(), "w".to_string(), ROUNDS),
+    );
+    let lister = spawn_invocation(
+        "list_directories",
+        data_value!(release.clone(), "w".to_string(), ROUNDS),
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while method_invocations(&executor, &agent_id, "make_directories")
+        .await?
+        .is_empty()
+        || method_invocations(&executor, &agent_id, "list_directories")
+            .await?
+            .is_empty()
+    {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the two invocations did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    executor
+        .complete_promise(&component.environment_id, &release, vec![1])
+        .await?;
+    let created: u64 = writer.await??.into_typed()?;
+    let counts: Vec<u64> = lister.await??.into_typed()?;
+    assert_eq!(created, ROUNDS);
+
+    let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+    let lister_id = oplog
+        .iter()
+        .find_map(|entry| match &entry.entry {
+            PublicOplogEntry::AgentInvocationStarted(params) => match &params.invocation {
+                PublicAgentInvocation::AgentMethodInvocation(call)
+                    if call.method_name == "list_directories" =>
+                {
+                    Some(entry.oplog_index)
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("the listing started");
+    let mut created_before = 0u64;
+    let mut expected_counts = Vec::new();
+    for entry in &oplog {
+        let PublicOplogEntry::FilesystemOrderingPoint(point) = &entry.entry else {
+            continue;
+        };
+        let invocation = oplog
+            .iter()
+            .find_map(|start| match &start.entry {
+                PublicOplogEntry::Start(params) if start.oplog_index == point.anchor => {
+                    Some(params.invocation_id.map(|invocation| invocation.anchor))
+                }
+                _ => None,
+            })
+            .expect("the anchor of an ordering point is a Start");
+        if invocation == Some(lister_id) {
+            expected_counts.push(created_before);
+        } else {
+            created_before += 1;
+        }
+    }
+    assert_eq!(created_before, ROUNDS);
+    assert_eq!(
+        counts, expected_counts,
+        "each listing counts the creations whose ordering points lie before its own"
+    );
+
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    let replayed: Vec<u64> = invoke(
+        &executor,
+        &component,
+        &agent,
+        "directory_counts",
+        data_value!(),
+    )
+    .await?;
+    assert_eq!(
+        replayed, counts,
+        "replay reaches the end with the same counts"
+    );
+
+    drop(executor);
+    Ok(())
+}
+
+/// A Preview 2 call holds the whole instance, so its file effects take their places in the
+/// filesystem order in the call itself. A grows a file one byte at a time with asynchronous
+/// Preview 3 calls while B reads it in rounds through a Preview 2 input stream, polling a long
+/// timer and the stream before each read: the stream is ready at once, and each read runs at its
+/// own ordering point. Each round reads the length that A's ordering points before B's last read
+/// of the round give, and a real restart replays B's lengths.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn preview2_stream_reads_beside_async_effects_replay_after_a_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    const SIZE: u64 = 12;
+    const ROUNDS: u64 = 6;
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let release: PromiseId = invoke(
+        &executor,
+        &component,
+        &agent,
+        "create_release",
+        data_value!(),
+    )
+    .await?;
+
+    let spawn_invocation = |method: &'static str, params: TypedSchemaValue| {
+        let executor = executor.clone();
+        let component = component.clone();
+        let agent = agent.clone();
+        tokio::spawn(async move {
+            executor
+                .invoke_and_await_agent(&component, &agent, method, params)
+                .await
+        })
+    };
+    let grower = spawn_invocation(
+        "grow_file",
+        data_value!(release.clone(), "grown".to_string(), SIZE),
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while method_invocations(&executor, &agent_id, "grow_file")
+        .await?
+        .is_empty()
+    {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the grower did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let reader = spawn_invocation(
+        "measure_file",
+        data_value!(release.clone(), "grown".to_string(), ROUNDS),
+    );
+    while method_invocations(&executor, &agent_id, "measure_file")
+        .await?
+        .is_empty()
+    {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the reader did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    executor
+        .complete_promise(&component.environment_id, &release, vec![1])
+        .await?;
+    let grown: u64 = grower.await??.into_typed()?;
+    let lengths: Vec<u64> = reader.await??.into_typed()?;
+    assert_eq!(grown, SIZE);
+
+    let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+    let invocation_of = |method: &str| {
+        oplog
+            .iter()
+            .find_map(|entry| match &entry.entry {
+                PublicOplogEntry::AgentInvocationStarted(params) => match &params.invocation {
+                    PublicAgentInvocation::AgentMethodInvocation(call)
+                        if call.method_name == method =>
+                    {
+                        Some(entry.oplog_index)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("the invocation started")
+    };
+    let (grower_id, reader_id) = (invocation_of("grow_file"), invocation_of("measure_file"));
+    // The grower's first ordering point creates the file; each later one adds a byte. The reader
+    // has, per round, the ordering point of its `open-at`, then the reads of its stream, the last
+    // of which reports the end of the file.
+    let mut grower_points = 0u64;
+    let mut reader_anchors: Vec<(OplogIndex, u64)> = Vec::new();
+    for entry in &oplog {
+        let PublicOplogEntry::FilesystemOrderingPoint(point) = &entry.entry else {
+            continue;
+        };
+        let invocation = oplog
+            .iter()
+            .find_map(|start| match &start.entry {
+                PublicOplogEntry::Start(params) if start.oplog_index == point.anchor => {
+                    Some(params.invocation_id.map(|invocation| invocation.anchor))
+                }
+                _ => None,
+            })
+            .expect("the anchor of an ordering point is a Start");
+        if invocation == Some(grower_id) {
+            grower_points += 1;
+        } else {
+            assert_eq!(invocation, Some(reader_id));
+            let size = grower_points.saturating_sub(1);
+            match reader_anchors.last_mut() {
+                Some((anchor, last_size)) if *anchor == point.anchor => *last_size = size,
+                _ => reader_anchors.push((point.anchor, size)),
+            }
+        }
+    }
+    assert_eq!(grower_points, SIZE + 1);
+    assert_eq!(reader_anchors.len() as u64, 2 * ROUNDS);
+    let expected_lengths = reader_anchors
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .map(|(_, size)| *size)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        lengths, expected_lengths,
+        "each round reads the length that the ordering points before its last read give"
+    );
+
+    let points = oplog
+        .iter()
+        .filter(|entry| matches!(entry.entry, PublicOplogEntry::FilesystemOrderingPoint(_)))
+        .count();
+
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    let replayed: Vec<u64> =
+        invoke(&executor, &component, &agent, "file_lengths", data_value!()).await?;
+    assert_eq!(replayed, lengths, "replay reads the same lengths");
+    let replayed_points = executor
+        .get_oplog(&agent_id, OplogIndex::INITIAL)
+        .await?
+        .iter()
+        .filter(|entry| matches!(entry.entry, PublicOplogEntry::FilesystemOrderingPoint(_)))
+        .count();
+    assert_eq!(
+        replayed_points, points,
+        "replay records no ordering point again"
+    );
+
+    drop(executor);
+    Ok(())
+}
+
+/// A appends bytes one by one through a Preview 3 write stream while B reads the file through
+/// Preview 3 read streams. Each write of A and each read of B is an ordering point, and each
+/// write acknowledgement and read chunk reaches its guest at an ordering point of its own, so
+/// every length B reads is the number of A's writes before B's last read of that round, and a
+/// real restart replays B's lengths.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn preview3_stream_reads_and_writes_replay_in_their_recorded_order(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    const SIZE: u64 = 12;
+    const ROUNDS: u64 = 6;
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let release: PromiseId = invoke(
+        &executor,
+        &component,
+        &agent,
+        "create_release",
+        data_value!(),
+    )
+    .await?;
+
+    let spawn_invocation = |method: &'static str, params: TypedSchemaValue| {
+        let executor = executor.clone();
+        let component = component.clone();
+        let agent = agent.clone();
+        tokio::spawn(async move {
+            executor
+                .invoke_and_await_agent(&component, &agent, method, params)
+                .await
+        })
+    };
+    let writer = spawn_invocation(
+        "append_bytes",
+        data_value!(release.clone(), "appended".to_string(), SIZE),
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while method_invocations(&executor, &agent_id, "append_bytes")
+        .await?
+        .is_empty()
+    {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the writer did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let reader = spawn_invocation(
+        "read_lengths",
+        data_value!(release.clone(), "appended".to_string(), ROUNDS),
+    );
+    while method_invocations(&executor, &agent_id, "read_lengths")
+        .await?
+        .is_empty()
+    {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the reader did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    executor
+        .complete_promise(&component.environment_id, &release, vec![1])
+        .await?;
+    let written: u64 = writer.await??.into_typed()?;
+    let lengths: Vec<u64> = reader.await??.into_typed()?;
+    assert_eq!(written, SIZE);
+
+    let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+    let invocation_of = |method: &str| {
+        oplog
+            .iter()
+            .find_map(|entry| match &entry.entry {
+                PublicOplogEntry::AgentInvocationStarted(params) => match &params.invocation {
+                    PublicAgentInvocation::AgentMethodInvocation(call)
+                        if call.method_name == method =>
+                    {
+                        Some(entry.oplog_index)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("the invocation started")
+    };
+    let (writer_id, reader_id) = (invocation_of("append_bytes"), invocation_of("read_lengths"));
+    // The writer's stream has, per byte, the ordering point of its write (even) and of its
+    // acknowledgement (odd), then the release of its result. The reader has, per round, the
+    // ordering point of its `open-at`, then those of its stream: the first read at 0, each later
+    // read at an odd point, and the release of each read after it.
+    let mut writer_anchors: Vec<(OplogIndex, u64)> = Vec::new();
+    let mut written_bytes = 0u64;
+    let mut reader_anchors: Vec<(OplogIndex, u64)> = Vec::new();
+    for entry in &oplog {
+        let PublicOplogEntry::FilesystemOrderingPoint(point) = &entry.entry else {
+            continue;
+        };
+        let invocation = oplog
+            .iter()
+            .find_map(|start| match &start.entry {
+                PublicOplogEntry::Start(params) if start.oplog_index == point.anchor => {
+                    Some(params.invocation_id.map(|invocation| invocation.anchor))
+                }
+                _ => None,
+            })
+            .expect("the anchor of an ordering point is a Start");
+        if invocation == Some(writer_id) {
+            match writer_anchors.last_mut() {
+                Some((anchor, count)) if *anchor == point.anchor => *count += 1,
+                _ => writer_anchors.push((point.anchor, 1)),
+            }
+            if writer_anchors.len() == 2 && point.point % 2 == 0 && point.point < 2 * SIZE {
+                written_bytes += 1;
+            }
+        } else {
+            assert_eq!(invocation, Some(reader_id));
+            let is_read = point.point == 0 || point.point % 2 == 1;
+            match reader_anchors.last_mut() {
+                Some((anchor, size)) if *anchor == point.anchor => {
+                    if is_read {
+                        *size = written_bytes;
+                    }
+                }
+                _ => reader_anchors.push((point.anchor, written_bytes)),
+            }
+        }
+    }
+    assert_eq!(
+        writer_anchors
+            .iter()
+            .map(|(_, count)| *count)
+            .collect::<Vec<_>>(),
+        vec![1, 2 * SIZE + 1],
+        "the writer's create, and its stream's writes, acknowledgements and result"
+    );
+    assert_eq!(reader_anchors.len() as u64, 2 * ROUNDS);
+    let expected_lengths = reader_anchors
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .map(|(_, size)| *size)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        lengths, expected_lengths,
+        "each round reads the length that the writes before its last read give"
+    );
+
+    let points = oplog
+        .iter()
+        .filter(|entry| matches!(entry.entry, PublicOplogEntry::FilesystemOrderingPoint(_)))
+        .count();
+
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    let replayed: Vec<u64> =
+        invoke(&executor, &component, &agent, "file_lengths", data_value!()).await?;
+    assert_eq!(replayed, lengths, "replay reads the same lengths");
+    let replayed_points = executor
+        .get_oplog(&agent_id, OplogIndex::INITIAL)
+        .await?
+        .iter()
+        .filter(|entry| matches!(entry.entry, PublicOplogEntry::FilesystemOrderingPoint(_)))
+        .count();
+    assert_eq!(
+        replayed_points, points,
+        "replay records no ordering point again"
+    );
+
+    drop(executor);
+    Ok(())
+}
+
+/// A real restart while A holds open file streams: A writes half of its bytes through a
+/// Preview 2 and a Preview 3 write stream, reads them back through a Preview 2 and a Preview 3
+/// read stream, and waits for a promise with all four streams open. Replay reopens the streams
+/// and hands A over to the invocation loop with them open, so B returns before A is released.
+/// After the release A writes and reads the rest through the same streams, both files hold
+/// every byte once, each read stream read every byte, and a second restart replays the
+/// finished A.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_recovered_invocation_keeps_writing_through_its_open_file_streams(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    const HALF: u64 = 8;
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let release: PromiseId = invoke(
+        &executor,
+        &component,
+        &agent,
+        "create_release",
+        data_value!(),
+    )
+    .await?;
+    let key = IdempotencyKey::fresh();
+    let params = || data_value!(release.clone(), "handover".to_string(), HALF);
+    executor
+        .invoke_agent_with_key(&component, &agent, &key, "write_across_release", params())
+        .await?;
+    // A waits for the release once its promise wait is committed.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        executor.commit_oplog(&agent_id.agent_id).await?;
+        let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+        if oplog.iter().any(|entry| {
+            matches!(
+                &entry.entry,
+                PublicOplogEntry::Start(parameters)
+                    if parameters.function_name == "golem::api::get_promise_result"
+            )
+        }) {
+            break;
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the writer did not reach its promise wait"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    drop(executor);
+    let executor = start(deps, &context).await?;
+
+    let total: u64 = tokio::time::timeout(
+        Duration::from_secs(30),
+        invoke(&executor, &component, &agent, "total", data_value!()),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("a new invocation waited for the recovered writer"))??;
+    assert_eq!(total, 0);
+
+    executor
+        .complete_promise(&component.environment_id, &release, vec![1])
+        .await?;
+    let sizes = executor
+        .invoke_and_await_agent_with_key(&component, &agent, &key, "write_across_release", params())
+        .await?
+        .into_typed::<Vec<u64>>()?;
+    assert_eq!(sizes, vec![2 * HALF; 4]);
+
+    let writers = method_invocations(&executor, &agent_id, "write_across_release").await?;
+    let totals = method_invocations(&executor, &agent_id, "total").await?;
+    assert_eq!(writers.len(), 1);
+    assert_eq!(totals.len(), 1);
+    let (_, w_started, w_finished) = writers[0].clone();
+    let (_, t_started, t_finished) = totals[0].clone();
+    let (w_finished, t_finished) = (
+        w_finished.expect("the writer finished"),
+        t_finished.expect("total finished"),
+    );
+    assert!(
+        w_started < t_started && t_finished < w_finished,
+        "total runs inside the writer: writer {w_started}..{w_finished}, total {t_started}..{t_finished}"
+    );
+    let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+    assert!(
+        !oplog
+            .iter()
+            .any(|entry| matches!(entry.entry, PublicOplogEntry::Error(_))),
+        "the writer never failed"
+    );
+
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    let replayed = executor
+        .invoke_and_await_agent_with_key(&component, &agent, &key, "write_across_release", params())
+        .await?
+        .into_typed::<Vec<u64>>()?;
+    assert_eq!(replayed, sizes);
+    let total: u64 = invoke(&executor, &component, &agent, "total", data_value!()).await?;
+    assert_eq!(total, 0);
+    let ordering_points = |oplog: &[golem_common::model::oplog::PublicOplogEntryWithIndex]| {
+        oplog
+            .iter()
+            .filter(|entry| matches!(entry.entry, PublicOplogEntry::FilesystemOrderingPoint(_)))
+            .count()
+    };
+    let after = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+    assert_eq!(
+        ordering_points(&after),
+        ordering_points(&oplog),
+        "the replay of the finished writer records no ordering point again"
+    );
+    assert!(
+        !after
+            .iter()
+            .any(|entry| matches!(entry.entry, PublicOplogEntry::Error(_)))
+    );
+
+    drop(executor);
+    Ok(())
+}
+
 /// A real restart while A waits: replay hands A over to the invocation loop, still waiting on
 /// its promise, so B starts, runs and returns while A waits after the restart too. A then
 /// finishes with the result the restarted agent records, and both additions count once.

@@ -10,6 +10,7 @@ async fn native_failed_cleanup_releases_execution_refuses_startup_and_repairs(
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
+    use anyhow::Context as _;
     use futures::FutureExt;
     use golem_worker_executor::services::{HasActiveAgents, HasOplog};
     use std::os::unix::fs::PermissionsExt;
@@ -47,6 +48,8 @@ async fn native_failed_cleanup_releases_execution_refuses_startup_and_repairs(
         let executor = start_with_resource_limits_and_configure(deps, &context, limits.clone(),
             Arc::new(move |config| {
                 config.resource_usage_metering = metering;
+                // The stop must find the invocation in its promise wait, not suspended by it.
+                config.suspend.wait_suspend_grace = Duration::from_secs(3600);
                 config.filesystem_storage.mode = golem_worker_executor::services::golem_config::FilesystemStorageMode::Directory {
                     root: configure_root.clone().into_boxed_path(),
                 };
@@ -76,7 +79,18 @@ async fn native_failed_cleanup_releases_execution_refuses_startup_and_repairs(
             tokio::time::timeout(Duration::from_secs(10), account.acquire(seed_id.agent_id))
                 .await?;
         drop(seed_permit);
-        let name = agent_key!("Counter", format!("native-cleanup-{later}"));
+        // The constructor of the first round and the later invocation of the second wait for a
+        // promise, so the stop finds the target's invocation running.
+        let name = if later {
+            agent_key!("Counter", "native-cleanup-later")
+        } else {
+            agent_key!(
+                "ConstructorProbe",
+                "native-cleanup-constructor",
+                false,
+                true
+            )
+        };
         let id = crate::agent::keyed_agent_id(component.environment_id, &name).agent_id;
         let owned = OwnedAgentId::new(context.default_environment_id, &id);
         let worker = Worker::get_or_create_suspended_with_freshness(
@@ -106,21 +120,14 @@ async fn native_failed_cleanup_releases_execution_refuses_startup_and_repairs(
             })
             .await?;
         }
-        let lane = worker.owner_execution().lane();
-        let prebody = lane.acquire_exclusive().await;
         if later {
             executor
-                .invoke_agent(&component, &name, "increment", data_value!())
+                .invoke_agent(&component, &name, "increment_after_promise", data_value!())
                 .await?;
         } else {
             Worker::start_if_needed(worker.clone()).await?;
         }
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while lane.metadata().active_invocation_count == 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await?;
+        wait_for_promise_wait(&executor, &id).await?;
         let directory = storage_root
             .join(context.default_environment_id.to_string())
             .join(format!("{:08x}", id.type_tag()))
@@ -135,7 +142,7 @@ async fn native_failed_cleanup_releases_execution_refuses_startup_and_repairs(
         let mut contender = Box::pin(account.acquire(contender_id));
         assert!(
             (&mut contender).now_or_never().is_none(),
-            "the real FIFO contender must wait while Started retains the target's only account permit"
+            "the real FIFO contender must wait while the running target holds its only account permit"
         );
         let parent = directory.parent().unwrap().to_path_buf();
         let permissions =
@@ -155,16 +162,15 @@ async fn native_failed_cleanup_releases_execution_refuses_startup_and_repairs(
                     .execution_status()
                     .read()
                     .unwrap(),
-                golem_worker_executor::model::ExecutionStatus::Suspended { .. }
+                golem_worker_executor::model::ExecutionStatus::Running { .. }
             ),
-            "Started persistence precedes entering the primary body"
+            "the target waits for its promise inside its running invocation"
         );
         let kind = InterruptKind::Suspend(Timestamp::now_utc());
-        let receipt = worker.set_interrupting(kind).await?;
-        assert!(
-            receipt.is_none(),
-            "the Suspended prebody phase promises no public stop receipt"
-        );
+        let mut receipt = worker
+            .set_interrupting(kind)
+            .await?
+            .context("a stop of a running invocation has a receipt")?;
         tokio::time::timeout(
             Duration::from_secs(10),
             worker.join_accepted_stops_for_test(),
@@ -174,8 +180,7 @@ async fn native_failed_cleanup_releases_execution_refuses_startup_and_repairs(
             worker.selected_owner_failure_for_test().await,
             Some(ToolOwnerFailureMetadata::Lifecycle)
         );
-        assert!((&mut contender).now_or_never().is_none());
-        drop(prebody);
+        tokio::time::timeout(Duration::from_secs(10), receipt.recv()).await??;
         let error = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if let Err(error) = worker.await_ready_to_process_commands().await {

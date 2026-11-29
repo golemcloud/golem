@@ -3025,9 +3025,24 @@ impl CapableStreaming for CapableStreamingImpl {
             stdout
                 .write(bytes.clone())
                 .await
-                .expect("buffer capable output before lane return");
+                .expect("write capable output while the body runs");
             wait_at_crash_checkpoint(&stdout, "provider-capable-before-publication").await;
             Vec::new()
+        } else if let Some(rest) = path.strip_prefix("file-view:") {
+            let (own, other) = rest
+                .split_once(':')
+                .expect("a file view path names its own file and the other file");
+            write_owner_file(&format!("/{own}.view"), own.as_bytes())
+                .expect("file view body must share the owner filesystem");
+            golem_rust::oplog_commit(0);
+            wait_at_crash_checkpoint(&stdout, &format!("file-view-{own}")).await;
+            std::fs::read(format!("/{other}.view")).unwrap_or_else(|_| b"missing".to_vec())
+        } else if let Some(path) = path.strip_prefix("file-write-hold:") {
+            write_owner_file(path, &bytes)
+                .expect("file write body must share the owner filesystem");
+            golem_rust::oplog_commit(0);
+            wait_at_crash_checkpoint(&stdout, "file-write-hold").await;
+            bytes.clone()
         } else if let Some(path) = path.strip_prefix("hold-terminal:") {
             write_owner_file(path, &bytes)
                 .expect("capable terminal checkpoint must share the owner filesystem");

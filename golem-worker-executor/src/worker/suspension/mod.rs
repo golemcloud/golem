@@ -70,6 +70,77 @@ struct RuntimeActivity {
     /// A host transfer started inside [`RuntimeStore::relays`]: it moves a value between ends
     /// that the guest owns, so only a guest action lets it progress.
     relay: bool,
+    /// An import that its guest caller lowered synchronously and that did not complete at once:
+    /// the caller waits until it returns.
+    holds_caller: bool,
+}
+
+/// What waits for a guest block in [`RuntimeStore::await_guest_blocked`].
+#[derive(Clone, Copy, Debug)]
+pub enum GuestBlockWaiter {
+    /// An async input of the guest, such as a completion, a stream observation or an invocation
+    /// start. Only a block that no import holds releases it.
+    Input,
+    /// Work of the guest import with this runtime activity that its caller waits for, such as
+    /// the import's effect or the delivery of its result. A block that this import holds
+    /// releases it too.
+    Import(RuntimeActivityId),
+}
+
+impl GuestBlockWaiter {
+    /// The waiter for work of the host code that runs as the runtime activity `activity`: the
+    /// work of that import, or an input when the code runs as no activity.
+    pub fn of_activity(activity: Option<RuntimeActivityId>) -> Self {
+        activity.map_or(Self::Input, Self::Import)
+    }
+}
+
+/// The blocked polls of a Store's runs, numbered from 1, and the last one that released an
+/// async input of the guest.
+///
+/// A guest thread that made a synchronous call waits until the call returns, and no other guest
+/// code of the instance runs meanwhile. A block during the call (a block the import holds)
+/// therefore releases only the import's own work: an input released to another task would reach
+/// it only after the call returned, at a point that the recorded history does not hold, so replay
+/// could not release it at the same block.
+#[derive(Default)]
+struct GuestBlocks {
+    /// The number of the last blocked poll.
+    last: u64,
+    /// The imports that held the last blocked poll.
+    last_holders: Vec<RuntimeActivityId>,
+    /// The number of the last blocked poll that no import held.
+    last_free: u64,
+    /// The number of the last block that released an input.
+    consumed: u64,
+}
+
+impl GuestBlocks {
+    /// Records a blocked poll that `holders` held.
+    fn record(&mut self, holders: Vec<RuntimeActivityId>) {
+        self.last += 1;
+        if holders.is_empty() {
+            self.last_free = self.last;
+        }
+        self.last_holders = holders;
+    }
+
+    /// Consumes the newest block that `waiter` may use, when it is newer than both `after` and
+    /// the last consumed one.
+    fn consume(&mut self, after: u64, waiter: GuestBlockWaiter) -> bool {
+        let usable = match waiter {
+            GuestBlockWaiter::Import(activity) if self.last_holders.contains(&activity) => {
+                self.last
+            }
+            GuestBlockWaiter::Import(_) | GuestBlockWaiter::Input => self.last_free,
+        };
+        if usable > self.consumed.max(after) {
+            self.consumed = usable;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[derive(Default)]
@@ -77,8 +148,7 @@ struct DriverState {
     active_poll: bool,
     generation: u64,
     blocked_generation: Option<u64>,
-    blocked_seq: u64,
-    delivery_seq: u64,
+    blocks: GuestBlocks,
     runtime_run: Option<RuntimeRunId>,
     runtime_run_retired: bool,
     runtime_watermark: usize,
@@ -91,7 +161,7 @@ struct DriverState {
     /// its root open, or a run whose root waits in [`RuntimeStore::idle_or`] and that did not
     /// end the wait. The end of that work wakes it, so that the run checks again.
     outside_recheck: Option<std::task::Waker>,
-    /// The `blocked_seq` of the last blocked poll of the run that ended the wait of the root in
+    /// The number of the last blocked poll of the run that ended the wait of the root in
     /// [`RuntimeStore::idle_or`]: it found the owner idle, or the root's own work ended.
     reached_seq: Option<u64>,
 }
@@ -1032,7 +1102,7 @@ impl RuntimeStore {
             {
                 let state = self.owner.state.lock().unwrap();
                 let driver = &state.stores[&self.store_id].driver;
-                if driver.reached_seq == Some(driver.blocked_seq) {
+                if driver.reached_seq == Some(driver.blocks.last) {
                     return;
                 }
             }
@@ -1040,9 +1110,37 @@ impl RuntimeStore {
         }
     }
 
-    /// Releases one async input per fresh driver block. Waking this future invalidates the
-    /// driver's blocked generation, so delivery consumes an edge, not the current level.
-    pub(crate) async fn await_guest_blocked(&self) {
+    /// Releases one async input per fresh driver block that `waiter` may use (see
+    /// [`GuestBlocks`]). Waking this future invalidates the driver's blocked generation, so
+    /// delivery consumes an edge, not the current level.
+    pub(crate) async fn await_guest_blocked(&self, waiter: GuestBlockWaiter) {
+        self.await_guest_blocked_after(0, waiter).await
+    }
+
+    /// Completes at the first blocked poll of this Store's run after the call that no import
+    /// holds, and consumes its edge as [`Self::await_guest_blocked`] does. A block published
+    /// before the call does not release it, even when no input consumed that block: the guest
+    /// may have run since.
+    pub fn next_guest_block(self: &Arc<Self>) -> impl Future<Output = ()> + Send + 'static {
+        let after = self
+            .owner
+            .state
+            .lock()
+            .unwrap()
+            .stores
+            .get(&self.store_id)
+            .map_or(0, |store| store.driver.blocks.last);
+        let runtime = self.clone();
+        async move {
+            runtime
+                .await_guest_blocked_after(after, GuestBlockWaiter::Input)
+                .await
+        }
+    }
+
+    /// Consumes the edge of the first blocked poll that `waiter` may use and whose number is
+    /// greater than both `after` and the last consumed one.
+    async fn await_guest_blocked_after(&self, after: u64, waiter: GuestBlockWaiter) {
         loop {
             let notified = self.guest_blocked.notified();
             tokio::pin!(notified);
@@ -1050,8 +1148,7 @@ impl RuntimeStore {
             {
                 let mut state = self.owner.state.lock().unwrap();
                 let driver = &mut state.stores.get_mut(&self.store_id).unwrap().driver;
-                if driver.blocked_seq > driver.delivery_seq {
-                    driver.delivery_seq = driver.blocked_seq;
+                if driver.blocks.consume(after, waiter) {
                     return;
                 }
             }
@@ -1391,7 +1488,13 @@ impl RuntimeStore {
                         store.driver.active_poll = false;
                         if result.is_pending() && store.driver.runtime_candidate.is_some() {
                             store.driver.blocked_generation = Some(store.driver.generation);
-                            store.driver.blocked_seq += 1;
+                            let holders = store
+                                .activities
+                                .iter()
+                                .filter(|(_, activity)| activity.holds_caller)
+                                .map(|(id, _)| *id)
+                                .collect();
+                            store.driver.blocks.record(holders);
                             blocked = true;
                             only_root = detect_deadlock
                                 && !store.activities.is_empty()
@@ -1407,7 +1510,7 @@ impl RuntimeStore {
                         let reached = check.ended
                             || (check.quiet && OwnerSuspension::is_idle(&state, self.store_id));
                         if let Some(store) = state.stores.get_mut(&self.store_id) {
-                            store.driver.reached_seq = reached.then_some(store.driver.blocked_seq);
+                            store.driver.reached_seq = reached.then_some(store.driver.blocks.last);
                             // The end of an outside wait, of an external activity, or of work in
                             // another Store does not poll this run, so it wakes the run to check
                             // for idle again.
@@ -1690,6 +1793,7 @@ impl RuntimeObserver for RuntimeStore {
                         kind,
                         root: false,
                         relay: kind == RuntimeActivityKind::Transfer && store.relaying > 0,
+                        holds_caller: false,
                     },
                 ) {
                     state.activities.remove(&old.activity);
@@ -1712,6 +1816,15 @@ impl RuntimeObserver for RuntimeStore {
                     let rechecks = OwnerSuspension::take_outside_rechecks(&mut state);
                     drop(state);
                     rechecks.into_iter().for_each(std::task::Waker::wake);
+                }
+            }
+            RuntimeObservation::ImportHoldsCaller { activity } => {
+                if let Some(activity) = state
+                    .stores
+                    .get_mut(&self.store_id)
+                    .and_then(|store| store.activities.get_mut(&activity))
+                {
+                    activity.holds_caller = true;
                 }
             }
             RuntimeObservation::DriverBlocked { run, generation } => {

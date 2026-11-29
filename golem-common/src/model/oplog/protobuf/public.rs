@@ -50,11 +50,11 @@ use crate::model::oplog::public_oplog_entry::{
     CardRevokedParams, CardTransferConfirmedParams, CardTransferStartedParams,
     CardTransferredParams, CommittedRemoteTransactionParams, CompletionDeliveredParams,
     CompletionDiscardedParams, CreateParams, CreateResourceParams, DeactivatePluginParams,
-    DropResourceParams, EndParams, ErrorParams, ExitedParams, FailedUpdateParams, GrowMemoryParams,
-    HostStreamFrameParams, InterruptedParams, JumpParams, LogParams,
-    OplogProcessorCheckpointParams, PendingAgentInvocationParams, PendingUpdateParams,
-    PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams, RecoverySucceededParams,
-    RemoveRetryPolicyParams, RestartParams, ResumedParams, RevertParams,
+    DropResourceParams, EndParams, ErrorParams, ExitedParams, FailedUpdateParams,
+    FilesystemOrderingPointParams, GrowMemoryParams, HostStreamFrameParams, InterruptedParams,
+    JumpParams, LogParams, OplogProcessorCheckpointParams, PendingAgentInvocationParams,
+    PendingUpdateParams, PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams,
+    RecoverySucceededParams, RemoveRetryPolicyParams, RestartParams, ResumedParams, RevertParams,
     RolledBackRemoteTransactionParams, SetRetryPolicyParams, SnapshotConfirmedParams,
     SnapshotParams, SpanClosedParams, StartParams, StreamItemsParams, StreamRegisteredParams,
     StreamSessionParams, StreamTerminalParams, SuccessfulUpdateParams, SuspendParams,
@@ -234,6 +234,16 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                     start_index: crate::base_model::OplogIndex::from_u64(
                         completion_delivered.start_index,
                     ),
+                }),
+            ),
+            oplog_entry::Entry::FilesystemOrderingPoint(ordering_point) => Ok(
+                PublicOplogEntry::FilesystemOrderingPoint(FilesystemOrderingPointParams {
+                    timestamp: ordering_point
+                        .timestamp
+                        .ok_or("Missing timestamp field")?
+                        .into(),
+                    anchor: crate::base_model::OplogIndex::from_u64(ordering_point.anchor),
+                    point: ordering_point.point,
                 }),
             ),
             oplog_entry::Entry::AgentInvocationStarted(agent_invocation_started) => Ok(
@@ -961,6 +971,17 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                         golem_api_grpc::proto::golem::worker::CompletionDeliveredParameters {
                             timestamp: Some(completion_delivered.timestamp.into()),
                             start_index: completion_delivered.start_index.as_u64(),
+                        },
+                    )),
+                }
+            }
+            PublicOplogEntry::FilesystemOrderingPoint(ordering_point) => {
+                golem_api_grpc::proto::golem::worker::OplogEntry {
+                    entry: Some(oplog_entry::Entry::FilesystemOrderingPoint(
+                        golem_api_grpc::proto::golem::worker::FilesystemOrderingPointParameters {
+                            timestamp: Some(ordering_point.timestamp.into()),
+                            anchor: ordering_point.anchor.as_u64(),
+                            point: ordering_point.point,
                         },
                     )),
                 }
@@ -2103,6 +2124,13 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
                 Ok(OplogEntry::CompletionDelivered {
                     timestamp: completion_delivered.timestamp,
                     start_index: completion_delivered.start_index,
+                })
+            }
+            PublicOplogEntry::FilesystemOrderingPoint(ordering_point) => {
+                Ok(OplogEntry::FilesystemOrderingPoint {
+                    timestamp: ordering_point.timestamp,
+                    anchor: ordering_point.anchor,
+                    point: ordering_point.point,
                 })
             }
             PublicOplogEntry::AgentInvocationStarted(_) => {

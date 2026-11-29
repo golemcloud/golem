@@ -483,8 +483,9 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
             RawDeactivatePluginParameters, RawDropResourceParameters,
             RawDurableStreamRecordParameters, RawEndParameters, RawEnvVar, RawErrorParameters,
             RawFailedSnapshotAssistedUpdateDetails, RawFailedUpdateParameters,
-            RawGrowMemoryParameters, RawHostStreamFrameParameters, RawJumpParameters,
-            RawLogParameters, RawOplogProcessorCheckpointParameters, RawOplogRegion,
+            RawFilesystemOrderingPointParameters, RawGrowMemoryParameters,
+            RawHostStreamFrameParameters, RawJumpParameters, RawLogParameters,
+            RawOplogProcessorCheckpointParameters, RawOplogRegion,
             RawPendingAgentInvocationParameters, RawPendingUpdateParameters,
             RawRemoteTransactionParameters, RawRemoveRetryPolicyParameters, RawResourceTypeId,
             RawRevertParameters, RawSetRetryPolicyParameters, RawSnapshotAssistedUpdateDetails,
@@ -609,6 +610,12 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
             OplogEntry::CompletionDelivered { start_index, .. } => {
                 Entry::CompletionDelivered(RawCompletionDeliveredParameters {
                     start_index: start_index.as_u64(),
+                })
+            }
+            OplogEntry::FilesystemOrderingPoint { anchor, point, .. } => {
+                Entry::FilesystemOrderingPoint(RawFilesystemOrderingPointParameters {
+                    anchor: anchor.as_u64(),
+                    point,
                 })
             }
             OplogEntry::AgentInvocationStarted {
@@ -1322,6 +1329,11 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
             Entry::CompletionDelivered(p) => Ok(OplogEntry::CompletionDelivered {
                 timestamp,
                 start_index: crate::base_model::OplogIndex::from_u64(p.start_index),
+            }),
+            Entry::FilesystemOrderingPoint(p) => Ok(OplogEntry::FilesystemOrderingPoint {
+                timestamp,
+                anchor: crate::base_model::OplogIndex::from_u64(p.anchor),
+                point: p.point,
             }),
             Entry::AgentInvocationStarted(p) => {
                 let invocation_id = p.invocation_id.ok_or("Missing invocation_id")?.into();

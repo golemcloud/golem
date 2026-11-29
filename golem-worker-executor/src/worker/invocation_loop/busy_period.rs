@@ -30,7 +30,9 @@
 
 use super::invocation::{AgentStart, BusyInvocation, BusyStep, StartIn};
 use super::*;
-use crate::worker::invocation::{BusyStop, GuestCallSettlementError, Waited, run_busy_period};
+use crate::worker::invocation::{
+    BusyStop, GuestCallSettlementError, Waited, run_busy_period, run_until_guest_blocks,
+};
 use wasmtime::AsContextMut;
 
 /// The invocations of the busy period of an agent that is not serial, in the order they started,
@@ -141,6 +143,20 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
             Err(error) => {
                 let index = self.trapped_invocation().await;
                 self.busy_step(index, Err(error)).await
+            }
+        }
+    }
+
+    /// Runs the Store until the guest blocks, where a new invocation joins the busy period
+    /// ([`run_until_guest_blocks`]). Gives the outcome when the run failed: the failure stops the
+    /// invocations of the busy period as a failed busy-period run does, and nothing starts.
+    pub async fn run_until_guest_blocks(&mut self) -> Option<CommandOutcome> {
+        let result = run_until_guest_blocks(&mut self.store.lock().await.as_context_mut()).await;
+        match result {
+            Ok(()) => None,
+            Err(error) => {
+                let index = self.trapped_invocation().await;
+                Some(self.busy_step(index, Err(error)).await)
             }
         }
     }

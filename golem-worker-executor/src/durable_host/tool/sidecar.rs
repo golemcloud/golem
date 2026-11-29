@@ -732,9 +732,9 @@ pub(super) async fn invoke_tool_sidecar<Ctx: WorkerCtx>(
                 durability::finish_producer_disposals(ctx),
             )
             .await?;
-        super::prepare_tool_parent_end_owned(&ctx.owner_execution, parent).await
+        Ok(())
     } else {
-        let errors = prepare_tool_parent_end(&mut store, parent).await;
+        let errors = prepare_tool_parent_end(&mut store).await;
         durability::native_finalization_failures(store.data().durable_ctx(), errors).await
     };
     if matches!(&result, Ok(Ok(_))) && finish.is_ok() && parent_end.is_ok() {

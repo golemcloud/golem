@@ -167,6 +167,10 @@ trait Counter {
     /// the fault window rather than before it — that is the mutation whose
     /// exactly-once behaviour is under test.
     fn sleep_and_increment(&mut self, millis: u32) -> u32;
+
+    /// Creates a promise, waits until it is completed, then increments and returns the
+    /// counter. Lifecycle tests stop the agent while the invocation waits for the promise.
+    fn increment_after_promise(&mut self) -> u32;
 }
 
 struct CounterImpl {
@@ -243,6 +247,13 @@ impl Counter for CounterImpl {
 
     fn sleep_and_increment(&mut self, millis: u32) -> u32 {
         std::thread::sleep(std::time::Duration::from_millis(millis as u64));
+        self.count += 1;
+        self.count
+    }
+
+    fn increment_after_promise(&mut self) -> u32 {
+        let promise = golem_rust::create_promise();
+        golem_rust::blocking_await_promise(&promise);
         self.count += 1;
         self.count
     }

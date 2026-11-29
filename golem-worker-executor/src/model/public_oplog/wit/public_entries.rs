@@ -447,6 +447,11 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
         timestamp: timestamp.into(),
         start_index: start_index.into(),
     } }
+    FilesystemOrderingPoint { record FilesystemOrderingPointParams => FilesystemOrderingPointParameters {
+        timestamp: timestamp.into(),
+        anchor: anchor.into(),
+        point: point,
+    } }
     SnapshotConfirmed { record SnapshotConfirmedParams => SnapshotConfirmedParameters {
         timestamp: timestamp.into(),
         filesystem_snapshot: filesystem_snapshot,

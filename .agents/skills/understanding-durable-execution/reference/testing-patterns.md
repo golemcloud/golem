@@ -634,8 +634,11 @@ Empty before commit release and exactly one afterward, including on the returned
 ordinary status drops the sender, require Closed rather than an artificially retained channel. A raw
 signal channel likewise need not remain open after the status and native wait drop its last sender.
 Do not accept an additional signal or acknowledgement. The append
-owns the instance mutex: do not query it or submit another stop while held. Started can precede Running
-and promise no public receipt. Keep exact marker, key, result, cleanup and reconstruction assertions.
+owns the instance mutex: do not query it or submit another stop while held. The start of an
+invocation marks the agent Running before it releases the instance lock, so a stop sees either an
+unstarted pending invocation or a Running one with a public receipt; to stop a started invocation,
+let it wait for a promise (`Counter.increment_after_promise`) instead of holding its `Started`
+append. Keep exact marker, key, result, cleanup and reconstruction assertions.
 Monthly native tests use test-side `published_interrupt_receipt` while provider or oplog work is held;
 it observes ordinary status rather than invent a Worker receipt. Read-only status is not a pause
 point or a separate lifecycle protocol.

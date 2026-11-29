@@ -849,17 +849,16 @@ use crate::model::oplog::payload::types::{
 use crate::model::oplog::raw_types::SpanData;
 use crate::model::oplog::types::{
     SerializableCustomToolError, SerializableDateTime, SerializableEntityBodyExecution,
-    SerializableFileTimes, SerializableHttpErrorCode, SerializableHttpMethod,
+    SerializableFileKind, SerializableFileStat, SerializableHttpErrorCode, SerializableHttpMethod,
     SerializableIpAddress, SerializableIpAddresses, SerializableP3FileSystemError,
     SerializableP3FsErrorCode, SerializableP3HttpBodyChunk, SerializableP3HttpClientSend,
     SerializableP3HttpClientSendResult, SerializableP3HttpConsumeBodyResult,
     SerializableP3HttpRequestBodyFrame, SerializableP3HttpRequestOptions, SerializableP3HttpScheme,
     SerializableP3IpSocketAddress, SerializableP3SocketErrorCode, SerializableP3TcpChunk,
     SerializableP3UdpDatagram, SerializableP3UdpEndpoint, SerializableResponseHeaders,
-    SerializableRpcError, SerializableScheduleId, SerializableStreamError,
-    SerializableToolAdmissionRefusal, SerializableToolError, SerializableToolInvocationResult,
-    SerializableToolOperationTerminal, SerializableToolResultValue, SerializableToolRpcError,
-    SerializableToolStructuredResult,
+    SerializableRpcError, SerializableScheduleId, SerializableToolAdmissionRefusal,
+    SerializableToolError, SerializableToolInvocationResult, SerializableToolOperationTerminal,
+    SerializableToolResultValue, SerializableToolRpcError, SerializableToolStructuredResult,
 };
 use crate::model::oplog::{
     HostPayloadPair, HostRequest, HostRequestCliEnvironmentGetEnvironment,
@@ -1936,7 +1935,10 @@ fn p3_filesystem_host_payload_pairs_roundtrip() {
             path: "/tmp/file.txt".to_string(),
         },
         HostResponseP3FileSystemStat {
-            result: Ok(SerializableFileTimes {
+            result: Ok(SerializableFileStat {
+                kind: SerializableFileKind::RegularFile,
+                link_count: 1,
+                size: 6,
                 data_access_timestamp: Some(SerializableDateTime {
                     seconds: 1,
                     nanoseconds: 2,
@@ -3197,14 +3199,6 @@ proptest! {
         let bytes = desert_rust::serialize_to_byte_vec(&serialized).unwrap();
         let deserialized: SerializableIpAddress = desert_rust::deserialize(&bytes).unwrap();
         prop_assert_eq!(serialized, deserialized);
-    }
-
-    #[test]
-    fn roundtrip_stream_error_closed(_dummy in Just(())) {
-        let original = StreamError::Closed;
-        let serializable: SerializableStreamError = original.into();
-        let roundtripped: StreamError = serializable.into();
-        prop_assert!(matches!(roundtripped, StreamError::Closed));
     }
 
     #[test]

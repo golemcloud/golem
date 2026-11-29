@@ -8,6 +8,7 @@ use super::concurrent::{DropEvent, LiveCallPermit, MarkerReceipt};
 use super::durability::DurableCallTrapContext;
 use super::replay_state::{GuestReadOrder, ReplayState};
 use super::tail_work::TailActivity;
+use crate::worker::suspension::GuestBlockWaiter;
 use futures::future::BoxFuture;
 use golem_common::model::OplogIndex;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -106,7 +107,9 @@ impl InputObservationDelivery {
             if completed.is_none()
                 && let Some(runtime) = &self.runtime
             {
-                self.activity.park(runtime.await_guest_blocked()).await;
+                self.activity
+                    .park(runtime.await_guest_blocked(GuestBlockWaiter::Input))
+                    .await;
             }
             Ok::<_, WorkerExecutorError>(prepared)
         };

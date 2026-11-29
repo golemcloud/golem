@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::replay_state::{OrderingPointReplay, ReplayDeliveryBarrier};
 use super::*;
+use crate::worker::suspension::GuestBlockWaiter;
 
 /// Lists the node at `path` in the filesystem generation of `generation_handle`: the node itself for
 /// a file, its entries for a directory. Symlinks are followed.
@@ -143,4 +145,231 @@ pub(in crate::durable_host) fn component_file_node(
         last_modified,
         details,
     })
+}
+
+/// Whether the durable call that a filesystem effect belongs to was recorded. Only the effect of
+/// a recorded call can have a recorded ordering point, and the effect of a call that durability
+/// does not record (in snapshotting mode) takes no ordering point.
+#[derive(Clone, Copy)]
+pub enum EffectHistory {
+    Live,
+    Recorded,
+    Unpersisted,
+}
+
+/// When an ordered filesystem effect may start.
+#[derive(Clone, Copy)]
+pub enum EffectRelease {
+    /// The effect of an accessor call is an async event of the guest: it waits for a guest block
+    /// that `GuestBlockWaiter`, the import that runs it, may use.
+    AtGuestBlock(GuestBlockWaiter),
+    /// The effect of a host call that holds the Store until it returns, such as every Preview 2
+    /// call: no guest block can happen while it runs, so the effect waits only for its place in
+    /// the order.
+    InStoreHoldingCall,
+}
+
+/// The order of the filesystem effects of an agent. Every Store of the agent shares its
+/// filesystem, so an effect that reads or changes it takes a place in one order: live, the
+/// effect appends a `FilesystemOrderingPoint` hint when it starts and holds the order of the
+/// filesystem generation until it ends; replay runs it at that hint. The effects of overlapping
+/// invocations and of their tool bodies then replay in the order in which they ran.
+#[derive(Clone)]
+pub struct FilesystemOrder {
+    runtime: Option<Arc<crate::worker::suspension::RuntimeStore>>,
+    release: EffectRelease,
+    oplog: Arc<dyn Oplog>,
+    replay_state: ReplayState,
+    generation_handle: FilesystemGenerationHandle,
+}
+
+impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
+    /// The order for an effect that starts at `release`.
+    pub fn filesystem_order(&self, release: EffectRelease) -> FilesystemOrder {
+        FilesystemOrder {
+            runtime: self.runtime_suspension.clone(),
+            release,
+            oplog: self.state.oplog.clone(),
+            replay_state: self.state.replay_state.clone(),
+            generation_handle: self.filesystem_generation_handle(),
+        }
+    }
+}
+
+impl FilesystemOrder {
+    /// Runs `effect` at the ordering point `point` of the filesystem call whose `Start` is
+    /// `anchor`.
+    ///
+    /// The effect of an accessor call is an async event of the guest, so it first waits for the
+    /// next guest block that its import may use, live and in replay; the effect of a host call
+    /// that holds the Store does not (see [`EffectRelease`]). The wait runs in the host call, which the Store's event loop
+    /// polls: only a waiter that the loop polls makes the loop report a new block. Live, the
+    /// effect then waits for the effects that started before it and appends its ordering point
+    /// when it starts. Replay waits until its recorded ordering point is at the cursor's head
+    /// and holds the cursor there until the effect ends. An effect of a recorded call without a
+    /// recorded ordering point started after the recorded history, so it runs live once replay
+    /// reached the natural tail.
+    ///
+    /// From its ordering point to its end the effect runs as a task of its own, with no await
+    /// in the host call between the point and the task, so a guest that drops the call never
+    /// leaves an ordering point without its effect.
+    pub async fn run<T: Send + 'static>(
+        self,
+        anchor: OplogIndex,
+        point: u64,
+        history: EffectHistory,
+        effect: impl Future<Output = T> + Send + 'static,
+    ) -> Result<T, WorkerExecutorError> {
+        if !matches!(history, EffectHistory::Unpersisted) {
+            self.await_guest_block().await;
+        }
+        let place = self.place(anchor, point, history).await?;
+        let order = self.generation_handle.effect_order();
+        let task = match place {
+            PointPlace::Recorded(barrier) => tokio::spawn(async move {
+                let Ok(order) = order.await else {
+                    barrier.fail("the filesystem of the agent is gone");
+                    return Err(filesystem_gone());
+                };
+                let result = effect.await;
+                drop(order);
+                barrier.acknowledge();
+                Ok(result)
+            }),
+            unrecorded => {
+                let order = order.await.map_err(|_| filesystem_gone())?;
+                let append = unrecorded.reached();
+                tokio::spawn(async move {
+                    append.await?;
+                    let result = effect.await;
+                    drop(order);
+                    Ok(result)
+                })
+            }
+        };
+        task.await.map_err(|error| {
+            WorkerExecutorError::runtime(format!("a filesystem effect task failed: {error}"))
+        })?
+    }
+
+    /// Waits for the place where the guest receives a result of a filesystem stream: the
+    /// ordering point `point` of the filesystem call whose `Start` is `anchor`, such as a read
+    /// chunk or a write acknowledgement after its effect.
+    ///
+    /// A result reaches the guest as an async event, so live it waits for a guest block, and
+    /// [`FilesystemDelivery::delivered`] records the ordering point. Replay waits until the
+    /// recorded ordering point is at the cursor's head, holds the cursor there, and then waits
+    /// for a guest block; `delivered` releases the cursor. A delivery without a recorded
+    /// ordering point took place after the recorded history, so it waits until replay reached
+    /// the natural tail and then takes place live.
+    pub async fn delivery(
+        &self,
+        anchor: OplogIndex,
+        point: u64,
+        history: EffectHistory,
+    ) -> Result<FilesystemDelivery, WorkerExecutorError> {
+        let place = self.place(anchor, point, history).await?;
+        if !matches!(place, PointPlace::Unpersisted) {
+            self.await_guest_block().await;
+        }
+        Ok(FilesystemDelivery(place))
+    }
+
+    /// Where the ordering point `point` of the filesystem call whose `Start` is `anchor` takes
+    /// place: in replay, this waits until its recorded marker is at the cursor's head, or until
+    /// replay reached the natural tail when it has no marker.
+    async fn place(
+        &self,
+        anchor: OplogIndex,
+        point: u64,
+        history: EffectHistory,
+    ) -> Result<PointPlace, WorkerExecutorError> {
+        let live = || PointPlace::Live {
+            oplog: self.oplog.clone(),
+            anchor,
+            point,
+        };
+        Ok(match history {
+            EffectHistory::Unpersisted => PointPlace::Unpersisted,
+            EffectHistory::Live => live(),
+            EffectHistory::Recorded => match self
+                .replay_state
+                .await_filesystem_ordering_point(anchor, point)
+                .await?
+            {
+                OrderingPointReplay::Recorded(barrier) => PointPlace::Recorded(barrier),
+                OrderingPointReplay::Live => live(),
+            },
+        })
+    }
+
+    /// Waits for a guest block that the effect's release may use (see [`EffectRelease`]).
+    async fn await_guest_block(&self) {
+        if let (Some(runtime), EffectRelease::AtGuestBlock(waiter)) = (&self.runtime, self.release)
+        {
+            runtime.await_guest_blocked(waiter).await;
+        }
+    }
+}
+
+/// The place where the guest receives a result of a filesystem stream, from
+/// [`FilesystemOrder::delivery`].
+pub struct FilesystemDelivery(PointPlace);
+
+impl FilesystemDelivery {
+    /// The result was handed to the guest: live appends the ordering point, replay releases the
+    /// cursor. The returned future reports the append; await it before the next ordering point
+    /// of the call.
+    pub fn delivered(
+        self,
+    ) -> impl Future<Output = Result<(), WorkerExecutorError>> + Send + 'static {
+        self.0.reached()
+    }
+}
+
+/// Where an ordering point takes place.
+enum PointPlace {
+    /// Live: reaching the point appends its `FilesystemOrderingPoint`.
+    Live {
+        oplog: Arc<dyn Oplog>,
+        anchor: OplogIndex,
+        point: u64,
+    },
+    /// At its recorded marker, which the cursor consumed and holds until the point is reached.
+    Recorded(ReplayDeliveryBarrier),
+    /// In a call that durability does not record: nothing is appended or consumed.
+    Unpersisted,
+}
+
+impl PointPlace {
+    /// The point is reached: live appends its marker, replay releases the cursor. The returned
+    /// future reports the append.
+    fn reached(self) -> impl Future<Output = Result<(), WorkerExecutorError>> + Send + 'static {
+        let append = match self {
+            Self::Live {
+                oplog,
+                anchor,
+                point,
+            } => Some(oplog.enqueue_add(OplogEntry::FilesystemOrderingPoint {
+                timestamp: Timestamp::now_utc(),
+                anchor,
+                point,
+            })),
+            Self::Recorded(barrier) => {
+                barrier.acknowledge();
+                None
+            }
+            Self::Unpersisted => None,
+        };
+        async move {
+            if let Some(append) = append {
+                append.await?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn filesystem_gone() -> WorkerExecutorError {
+    WorkerExecutorError::runtime("the filesystem of the agent is gone")
 }

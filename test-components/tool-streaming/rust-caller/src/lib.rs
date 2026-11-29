@@ -755,11 +755,14 @@ pub trait ToolStreamingCaller {
     async fn stdout_drop_preserves_sibling(&self) -> Vec<String>;
     async fn hold_open_stdin(&self, calls: u32);
     async fn hold_unread_stdout(&self, calls: u32);
-    async fn hold_capable_stdout_before_result(&self, path: String, input: Vec<u8>);
-    async fn hold_synchronous_capable_staging(&self, input: Vec<u8>);
-    async fn hold_fire_and_forget_capable_staging(&self, input: Vec<u8>);
-    async fn hold_capable_publication_checkpoint(&self, path: String, input: Vec<u8>);
-    async fn capable_modes_and_cohorts(&self) -> Vec<String>;
+    async fn capable_stdout_before_result(&self, path: String, input: Vec<u8>) -> Vec<u8>;
+    async fn hold_synchronous_capable_input(&self, input: Vec<u8>);
+    async fn hold_fire_and_forget_capable_input(&self, input: Vec<u8>);
+    async fn hold_capable_child_after_return(&self, input: Vec<u8>);
+    async fn hold_capable_live_output_checkpoint(&self, path: String, input: Vec<u8>);
+    async fn capable_modes(&self) -> Vec<String>;
+    async fn capable_file_views(&self) -> Vec<String>;
+    async fn capable_body_overlaps_its_caller(&self, input: Vec<u8>) -> Vec<u8>;
     async fn collect_capable(&self, path: String, input: Vec<u8>) -> StreamEvidence;
     async fn collect_capable_dual(&self, path: String, output_size: u64) -> Vec<Vec<u8>>;
     async fn completed_capable_tool_then_promise(&self, path: String, input: Vec<u8>) -> Vec<u8>;
@@ -772,11 +775,10 @@ pub trait ToolStreamingCaller {
     async fn fire_and_forget_trap(&self);
     async fn hold_incapable_checkpoint(&self, checkpoint: String);
     async fn hold_dual_reconstruction(&self, checkpoint: String) -> Vec<Vec<u8>>;
-    async fn hold_capable_staging_checkpoint(&self, input: Vec<u8>);
+    async fn hold_capable_open_input_checkpoint(&self, input: Vec<u8>);
     async fn hold_capable_checkpoint(&self, path: String, input: Vec<u8>);
     async fn hold_capable_terminal_checkpoint(&self, path: String, input: Vec<u8>);
     async fn hold_capable_published_checkpoint(&self, path: String, input: Vec<u8>);
-    async fn hold_capable_overflow_terminal(&self, input: Vec<u8>);
     async fn hold_completed_reconstruction_barrier(&self);
     async fn hold_completed_attachment_reconstruction_under_pressure(
         &self,
@@ -4546,21 +4548,28 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             .expect("backpressured streaming tool only completes after interruption");
     }
 
-    async fn hold_capable_stdout_before_result(&self, path: String, input: Vec<u8>) {
+    async fn capable_stdout_before_result(&self, path: String, input: Vec<u8>) -> Vec<u8> {
         let rpc = ToolRpc::create("capable-streaming").expect("tool RPC creation failed");
         let (stdout_target, mut stdout) = tool_host::create_output();
-        let _result = rpc.async_invoke_and_await(
+        let result = rpc.async_invoke_and_await(
             &["run-capable".to_string()],
             raw_capable_input(&path),
             Some(raw_stdin(vec![input])),
             Some(stdout_target),
             None,
         );
-        let item = stdout.next().await;
-        panic!("capable stdout became visible before result-await admission: {item:?}");
+        let item = stdout
+            .next()
+            .await
+            .expect("capable stdout is live before the result is awaited")
+            .expect("capable stdout chunk must succeed");
+        raw_result(&result)
+            .await
+            .expect("capable result after its live stdout");
+        item
     }
 
-    async fn hold_synchronous_capable_staging(&self, input: Vec<u8>) {
+    async fn hold_synchronous_capable_input(&self, input: Vec<u8>) {
         let rpc = ToolRpc::create("capable-streaming").expect("tool RPC creation failed");
         let mut expected_output = b"body-checkpoint".to_vec();
         expected_output.extend_from_slice(&input);
@@ -4569,39 +4578,56 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         let (stdout_target, stdout) = tool_host::create_output();
         let result = rpc.invoke_and_await(
             vec!["run-capable".to_string()],
-            raw_capable_input("hold-body:/sync-capable-staging.bin"),
+            raw_capable_input("hold-body:/sync-capable-input.bin"),
             Some(pump_tool_stdin(stdin)),
             Some(stdout_target),
             None,
         );
         let control = async move {
             assert!(source.write_all(vec![Ok(input)]).await.is_empty());
-            wait_at_crash_checkpoint("sync-capable-staging").await;
+            wait_at_crash_checkpoint("sync-capable-input").await;
             drop(source);
             read_all(stdout).await
         };
         let (result, output) = (result, control).join().await;
-        result.expect("synchronous capable staging result");
+        result.expect("synchronous capable result");
         assert_eq!(output, expected_output);
     }
 
-    async fn hold_fire_and_forget_capable_staging(&self, input: Vec<u8>) {
+    async fn hold_fire_and_forget_capable_input(&self, input: Vec<u8>) {
         let rpc = ToolRpc::create("capable-streaming").expect("tool RPC creation failed");
         let (mut source, stdin) =
             golem_rust::golem_agentic::wit_stream::new::<Result<Vec<u8>, ByteStreamFailure>>();
         rpc.invoke(
             &["run-capable".to_string()],
-            raw_capable_input("hold-body:/fire-capable-staging.bin"),
+            raw_capable_input("hold-body:/fire-capable-input.bin"),
             Some(pump_tool_stdin(stdin)),
         )
-        .expect("fire-and-forget capable staging admission");
+        .expect("fire-and-forget capable admission");
         assert!(source.write_all(vec![Ok(input)]).await.is_empty());
-        wait_at_crash_checkpoint("fire-capable-staging").await;
+        wait_at_crash_checkpoint("fire-capable-input").await;
         drop(source);
-        wait_at_crash_checkpoint("fire-capable-ready-parent-open").await;
+        wait_at_crash_checkpoint("fire-capable-parent-open").await;
     }
 
-    async fn hold_capable_publication_checkpoint(&self, path: String, input: Vec<u8>) {
+    async fn hold_capable_child_after_return(&self, input: Vec<u8>) {
+        spawn_local(async move {
+            wait_at_crash_checkpoint("capable-child-after-return").await;
+            let rpc = ToolRpc::create("capable-streaming").expect("tool RPC creation failed");
+            let (mut source, stdin) =
+                golem_rust::golem_agentic::wit_stream::new::<Result<Vec<u8>, ByteStreamFailure>>();
+            rpc.invoke(
+                &["run-capable".to_string()],
+                raw_capable_input("hold-body:/after-return-hold.bin"),
+                Some(pump_tool_stdin(stdin)),
+            )
+            .expect("capable admission after the return");
+            assert!(source.write_all(vec![Ok(input)]).await.is_empty());
+            drop(source);
+        });
+    }
+
+    async fn hold_capable_live_output_checkpoint(&self, path: String, input: Vec<u8>) {
         let invocation = CapableStreamingClient::default()
             .run_capable(
                 format!("hold-publication:{path}"),
@@ -4616,22 +4642,22 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
                 stdout
                     .next()
                     .await
-                    .expect("capable output must be published after lane return")
+                    .expect("capable output is live while the body runs")
                     .expect("capable output chunk must succeed"),
                 input
             );
             std::fs::write("/capable-publication-observed.bin", b"observed")
-                .expect("lane must have returned before capable stdout publication");
+                .expect("record the observed capable output");
             golem_rust::oplog_commit(0);
             wait_at_crash_checkpoint("caller-observed-capable-publication").await;
             read_tool_stdout(stdout).await
         };
         let (result, remaining_output) = (result, output).join().await;
-        result.expect("capable publication checkpoint result");
+        result.expect("capable live output checkpoint result");
         assert!(remaining_output.is_empty());
     }
 
-    async fn capable_modes_and_cohorts(&self) -> Vec<String> {
+    async fn capable_modes(&self) -> Vec<String> {
         let rpc = ToolRpc::create("capable-streaming").expect("tool RPC creation failed");
         let path = ["run-capable".to_string()];
 
@@ -4677,7 +4703,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         let reverse_first = (reverse_first, read_all(reverse_first_stdout)).join().await;
         reverse_first
             .0
-            .expect("first reverse-staged synchronous call");
+            .expect("first reverse-ordered synchronous call");
         assert_eq!(reverse_first.1, b"reverse-first");
         assert!(
             reverse_second_source
@@ -4691,9 +4717,11 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             .await;
         reverse_second
             .0
-            .expect("second reverse-staged synchronous call");
+            .expect("second reverse-ordered synchronous call");
         assert_eq!(reverse_second.1, b"reverse-second");
 
+        // The second call starts after the first and ends before it: concurrent capable bodies
+        // do not run in their start order.
         let (mut first_source, first_stdin) =
             golem_rust::golem_agentic::wit_stream::new::<Result<Vec<u8>, ByteStreamFailure>>();
         let (mut second_source, second_stdin) =
@@ -4721,6 +4749,9 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
                 .is_empty()
         );
         drop(second_source);
+        let second_results = tool_host::get_invoke_results(vec![&second]).await;
+        assert!(second_results.into_iter().all(|result| result.is_ok()));
+        assert_eq!(read_all(second_stdout).await, b"second");
         assert!(
             first_source
                 .write_all(vec![Ok(b"first".to_vec())])
@@ -4728,47 +4759,103 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
                 .is_empty()
         );
         drop(first_source);
-        let results = tool_host::get_invoke_results(vec![&first, &second]).await;
-        assert!(results.into_iter().all(|result| result.is_ok()));
+        let first_results = tool_host::get_invoke_results(vec![&first]).await;
+        assert!(first_results.into_iter().all(|result| result.is_ok()));
         assert_eq!(read_all(first_stdout).await, b"first");
-        assert_eq!(read_all(second_stdout).await, b"second");
 
         let (dropped_target, dropped_stdout) = tool_host::create_output();
         let dropped = rpc.async_invoke_and_await(
             &path,
-            raw_capable_input("order:P1:/capable-parent-async.bin"),
-            Some(raw_stdin(vec![b"parent-async".to_vec()])),
+            raw_capable_input("order:P1:/capable-dropped-async.bin"),
+            Some(raw_stdin(vec![b"dropped-async".to_vec()])),
             Some(dropped_target),
             None,
         );
         drop(dropped);
         drop(dropped_stdout);
-        let (no_body_target, no_body_stdout) = tool_host::create_output();
-        let no_body = rpc.async_invoke_and_await(
+        let (mut cancelled_source, cancelled_stdin) =
+            golem_rust::golem_agentic::wit_stream::new::<Result<Vec<u8>, ByteStreamFailure>>();
+        let (cancelled_target, cancelled_stdout) = tool_host::create_output();
+        let cancelled = rpc.async_invoke_and_await(
             &path,
-            raw_capable_input("order:PN:/capable-parent-no-body.bin"),
-            Some(raw_stdin(vec![b"must-not-run".to_vec()])),
-            Some(no_body_target),
+            raw_capable_input("order:PN:/capable-cancelled.bin"),
+            Some(pump_tool_stdin(cancelled_stdin)),
+            Some(cancelled_target),
             None,
         );
-        no_body.cancel();
-        drop(no_body);
-        drop(no_body_stdout);
+        assert!(
+            cancelled_source
+                .write_all(vec![Ok(b"must-not-finish".to_vec())])
+                .await
+                .is_empty()
+        );
+        cancelled.cancel();
+        let _ = raw_result(&cancelled).await;
+        drop(cancelled_source);
+        drop(cancelled);
+        drop(cancelled_stdout);
         rpc.invoke(
             &path,
-            raw_capable_input("order:P2:/capable-parent-fire.bin"),
-            Some(raw_stdin(vec![b"parent-fire".to_vec()])),
+            raw_capable_input("order:P2:/capable-fire.bin"),
+            Some(raw_stdin(vec![b"fire".to_vec()])),
         )
         .expect("fire-and-forget capable admission");
 
         vec![
             "synchronous".to_string(),
             "reverse-synchronous".to_string(),
-            "reverse-result-cohort".to_string(),
-            "parent-end-async".to_string(),
-            "parent-end-no-body".to_string(),
-            "parent-end-fire-and-forget".to_string(),
+            "out-of-start-order".to_string(),
+            "dropped-async".to_string(),
+            "cancelled-before-input-end".to_string(),
+            "fire-and-forget".to_string(),
         ]
+    }
+
+    async fn capable_file_views(&self) -> Vec<String> {
+        let rpc = ToolRpc::create("capable-streaming").expect("tool RPC creation failed");
+        let path = ["run-capable".to_string()];
+        let (a_target, a_stdout) = tool_host::create_output();
+        let (b_target, b_stdout) = tool_host::create_output();
+        let a = rpc.async_invoke_and_await(
+            &path,
+            raw_capable_input("file-view:a:b"),
+            Some(raw_stdin(vec![b"a".to_vec()])),
+            Some(a_target),
+            None,
+        );
+        let b = rpc.async_invoke_and_await(
+            &path,
+            raw_capable_input("file-view:b:a"),
+            Some(raw_stdin(vec![b"b".to_vec()])),
+            Some(b_target),
+            None,
+        );
+        let results = tool_host::get_invoke_results(vec![&a, &b]).await;
+        assert!(results.into_iter().all(|result| result.is_ok()));
+        let (a_view, b_view) = (read_all(a_stdout), read_all(b_stdout)).join().await;
+        vec![
+            String::from_utf8(a_view).expect("file view is UTF-8"),
+            String::from_utf8(b_view).expect("file view is UTF-8"),
+        ]
+    }
+
+    async fn capable_body_overlaps_its_caller(&self, input: Vec<u8>) -> Vec<u8> {
+        let rpc = ToolRpc::create("capable-streaming").expect("tool RPC creation failed");
+        let (target, stdout) = tool_host::create_output();
+        let body = rpc.async_invoke_and_await(
+            &["run-capable".to_string()],
+            raw_capable_input("file-write-hold:/capable-overlap.bin"),
+            Some(raw_stdin(vec![input])),
+            Some(target),
+            None,
+        );
+        wait_at_crash_checkpoint("caller-read-window").await;
+        let seen = std::fs::read("/capable-overlap.bin").unwrap_or_else(|_| b"missing".to_vec());
+        raw_result(&body)
+            .await
+            .expect("overlapping capable body result");
+        drop(stdout);
+        seen
     }
 
     async fn permanent_tool_trap_isolation(&self) -> Vec<String> {
@@ -5175,7 +5262,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         ]
     }
 
-    async fn hold_capable_staging_checkpoint(&self, input: Vec<u8>) {
+    async fn hold_capable_open_input_checkpoint(&self, input: Vec<u8>) {
         let rpc = ToolRpc::create("capable-streaming").expect("tool RPC creation failed");
         let command = ["run-capable".to_string()];
         let (mut source, stdin) =
@@ -5183,13 +5270,13 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         let (stdout_target, stdout) = tool_host::create_output();
         let result = rpc.async_invoke_and_await(
             &command,
-            raw_capable_input("/must-remain-staged.bin"),
+            raw_capable_input("/must-not-finish.bin"),
             Some(pump_tool_stdin(stdin)),
             Some(stdout_target),
             None,
         );
         assert!(source.write_all(vec![Ok(input)]).await.is_empty());
-        wait_at_crash_checkpoint("capable-staging").await;
+        wait_at_crash_checkpoint("capable-open-input").await;
         result.cancel();
         drop(source);
         drop(stdout);
@@ -5247,24 +5334,6 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             .expect("record post-publication capable checkpoint");
         golem_rust::oplog_commit(0);
         wait_at_crash_checkpoint("capable-published").await;
-    }
-
-    async fn hold_capable_overflow_terminal(&self, input: Vec<u8>) {
-        let invocation = CapableStreamingClient::default()
-            .run_capable(
-                "/must-not-run-after-overflow.bin".to_string(),
-                input_stream(vec![input]),
-            )
-            .await
-            .expect("start capable overflow operation");
-        let error = invocation
-            .result()
-            .await
-            .expect_err("capable stdin overflow must select a no-body terminal");
-        assert!(format!("{error:?}").contains("ResourceExhausted"));
-        golem_rust::oplog_commit(0);
-        wait_at_crash_checkpoint("capable-stdin-overflow-terminal").await;
-        drop(invocation);
     }
 
     async fn hold_completed_reconstruction_barrier(&self) {

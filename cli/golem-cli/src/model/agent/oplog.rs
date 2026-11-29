@@ -435,6 +435,15 @@ impl TextOutput for PublicOplogEntry {
                 ));
                 logln(format!("{pad}start index:       {}", params.start_index));
             }
+            PublicOplogEntry::FilesystemOrderingPoint(params) => {
+                logln(format_message_highlight("FILESYSTEM ORDERING POINT"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                logln(format!("{pad}anchor:            {}", params.anchor));
+                logln(format!("{pad}point:             {}", params.point));
+            }
             PublicOplogEntry::AgentInvocationStarted(params) => {
                 log_agent_invocation(
                     AgentInvocationRenderKind::Started,

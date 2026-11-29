@@ -38,11 +38,12 @@ use crate::model::oplog::public_oplog_entry::{
     CardInstalledParams, CardRevokedCascadeParams, CardRevokedParams, CardTransferConfirmedParams,
     CardTransferStartedParams, CardTransferredParams, CommittedRemoteTransactionParams,
     CreateParams, CreateResourceParams, DeactivatePluginParams, DropResourceParams, EndParams,
-    ErrorParams, ExitedParams, FailedUpdateParams, GrowMemoryParams, InterruptedParams, JumpParams,
-    LogParams, PendingAgentInvocationParams, PendingUpdateParams, PreCommitRemoteTransactionParams,
-    PreRollbackRemoteTransactionParams, RemoveRetryPolicyParams, RestartParams, ResumedParams,
-    RevertParams, RolledBackRemoteTransactionParams, SetRetryPolicyParams, SnapshotConfirmedParams,
-    SnapshotParams, SpanClosedParams, StartParams, SuccessfulUpdateParams, SuspendParams,
+    ErrorParams, ExitedParams, FailedUpdateParams, FilesystemOrderingPointParams, GrowMemoryParams,
+    InterruptedParams, JumpParams, LogParams, PendingAgentInvocationParams, PendingUpdateParams,
+    PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams, RemoveRetryPolicyParams,
+    RestartParams, ResumedParams, RevertParams, RolledBackRemoteTransactionParams,
+    SetRetryPolicyParams, SnapshotConfirmedParams, SnapshotParams, SpanClosedParams, StartParams,
+    SuccessfulUpdateParams, SuspendParams,
 };
 use crate::model::oplog::{
     AgentInitializationParameters, AgentInvocationOutputParameters,
@@ -3086,6 +3087,44 @@ fn span_closed_is_a_hint_and_roundtrips() {
             other => panic!("expected span closed entry, got {other:?}"),
         }
     }
+}
+
+#[test]
+fn filesystem_ordering_point_is_a_hint_and_roundtrips() {
+    let timestamp = Timestamp::now_utc().rounded();
+    let raw = OplogEntry::FilesystemOrderingPoint {
+        timestamp,
+        anchor: OplogIndex::from_u64(7),
+        point: 3,
+    };
+    assert!(raw.is_hint());
+
+    let bytes = crate::serialization::serialize(&raw).unwrap();
+    let decoded = crate::serialization::deserialize::<OplogEntry>(&bytes).unwrap();
+    assert_eq!(decoded, raw);
+    let proto: golem_api_grpc::proto::golem::worker::RawOplogEntry =
+        raw.clone().try_into().unwrap();
+    assert_eq!(OplogEntry::try_from(proto).unwrap(), raw);
+
+    let public = PublicOplogEntry::FilesystemOrderingPoint(FilesystemOrderingPointParams {
+        timestamp,
+        anchor: OplogIndex::from_u64(7),
+        point: 3,
+    });
+    let json: PublicOplogEntry = serde_json::from_str(&public.to_json_string()).unwrap();
+    assert_eq!(json, public);
+    let proto: golem_api_grpc::proto::golem::worker::OplogEntry =
+        public.clone().try_into().unwrap();
+    assert_eq!(PublicOplogEntry::try_from(proto).unwrap(), public);
+    assert!(public.matches(&Query::Term {
+        value: "filesystem-ordering-point".to_string(),
+    }));
+    let super::OplogEnrichmentEntry::Other(projected) =
+        super::OplogEnrichmentEntry::try_from(public).unwrap()
+    else {
+        panic!("expected non-Create projection");
+    };
+    assert_eq!(projected, raw);
 }
 
 #[test]

@@ -724,6 +724,15 @@ sealed trait JsSpanClosedParameters extends js.Object {
   def spanFinished: JsSpanFinished              = js.native
 }
 
+// --- FilesystemOrderingPointParameters ---
+
+@js.native
+sealed trait JsFilesystemOrderingPointParameters extends js.Object {
+  def timestamp: JsDatetime = js.native
+  def anchor: js.BigInt     = js.native
+  def point: js.BigInt      = js.native
+}
+
 // --- OplogProcessorCheckpointParameters ---
 
 @js.native

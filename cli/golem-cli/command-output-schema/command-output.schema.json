@@ -7737,6 +7737,7 @@
         { "$ref": "#/definitions/PublicOplogEntryAgentInvocationFinished" },
         { "$ref": "#/definitions/PublicOplogEntryAgentInvocationFailed" },
         { "$ref": "#/definitions/PublicOplogEntryAgentInvocationSettled" },
+        { "$ref": "#/definitions/PublicOplogEntryFilesystemOrderingPoint" },
         { "$ref": "#/definitions/PublicOplogEntrySuspend" },
         { "$ref": "#/definitions/PublicOplogEntryError" },
         { "$ref": "#/definitions/PublicOplogEntryRecoverySucceeded" },
@@ -7939,6 +7940,17 @@
         "timestamp": { "type": "string" },
         "invocationId": { "type": "string" },
         "consumedFuel": { "type": "integer" }
+      },
+      "additionalProperties": false
+    },
+    "PublicOplogEntryFilesystemOrderingPoint": {
+      "type": "object",
+      "required": ["type", "timestamp", "anchor", "point"],
+      "properties": {
+        "type": { "const": "FilesystemOrderingPoint" },
+        "timestamp": { "type": "string" },
+        "anchor": { "type": "integer", "minimum": 0 },
+        "point": { "type": "integer", "minimum": 0 }
       },
       "additionalProperties": false
     },

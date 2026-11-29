@@ -191,6 +191,7 @@ mod starts;
 
 use abandoned::AbandonedStarts;
 pub(crate) use claims::{CustomStartClaimOutcome, ReplayStartClaimOutcome, StartClaim};
+pub use resolution::OrderingPointReplay;
 pub(crate) use starts::ReplayStarts;
 
 /// Whether the invocations of the replayed agent may overlap in one Store.
@@ -398,6 +399,8 @@ type StreamObservationPositions = std::collections::BTreeMap<OplogIndex, StreamO
 type StartsByInvocationId =
     HashMap<DurableInvocationId, std::collections::BTreeMap<OplogIndex, claims::RecordedStart>>;
 type InvocationBoundaries = std::collections::BTreeMap<OplogIndex, RecordedBoundary>;
+/// The visible `FilesystemOrderingPoint` markers, keyed by their anchor `Start` and point.
+type OrderingPoints = HashMap<(OplogIndex, u64), OplogIndex>;
 
 /// An invocation boundary in [`InvocationBoundaries`]: its kind and the invocation it belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -444,6 +447,7 @@ pub enum TerminalRead {
 /// The recovery metadata that one scan of a visible oplog range collects.
 struct ScannedRecoveryMetadata {
     completion_markers: CompletionMarkers,
+    ordering_points: OrderingPoints,
     stream_observations: StreamObservationPositions,
     transaction_markers: TransactionMarkers,
     start_invocation_ids: StartsByInvocationId,
@@ -784,6 +788,11 @@ struct ReplayCursor {
     /// recorder is an owned tokio task that must not queue on the cursor lock, and all accesses
     /// are short synchronous map operations that never hold the lock across an `await`.
     completion_markers: std::sync::Mutex<CompletionMarkers>,
+    /// The visible `FilesystemOrderingPoint` markers, built and kept in sync with the visible
+    /// prefix by the same scans as the delivery markers. An ordering point that finds its marker
+    /// here replays at the marker; one that does not ran after the recorded history, so it runs
+    /// live once replay is naturally exhausted.
+    ordering_points: std::sync::Mutex<OrderingPoints>,
     /// Transaction protocol markers are resolved by scope owner, never by cursor position.
     transaction_markers: std::sync::Mutex<TransactionMarkers>,
     /// Retained accepted output writes and their ancestor links, independent of Start claims
@@ -846,9 +855,11 @@ pub(super) enum CompletionMarker {
     Discarded(OplogIndex),
 }
 
-/// Ownership of the cursor gate after a guest observation record has been consumed. Only its
-/// actual guest boundary may acknowledge it; later cursor transactions remain blocked until then.
-pub(in crate::durable_host) struct ReplayDeliveryBarrier {
+/// Ownership of the cursor gate after a guest observation record or a filesystem ordering point
+/// has been consumed. Only its actual boundary may acknowledge it: the guest delivery of an
+/// observation, or the end of the ordering point on the host. Later cursor transactions remain
+/// blocked until then.
+pub struct ReplayDeliveryBarrier {
     replay_state: ReplayState,
     boundary: String,
     gate: Option<tokio::sync::OwnedMutexGuard<()>>,
@@ -876,8 +887,7 @@ impl ReplayState {
 impl ReplayDeliveryBarrier {
     fn new(
         replay_state: ReplayState,
-        start_index: OplogIndex,
-        marker_index: OplogIndex,
+        boundary: String,
         gate: tokio::sync::OwnedMutexGuard<()>,
     ) -> Self {
         replay_state
@@ -886,25 +896,7 @@ impl ReplayDeliveryBarrier {
             .store(true, Ordering::Release);
         Self {
             replay_state,
-            boundary: format!(
-                "CompletionDelivered at {marker_index} for durable call Start at {start_index}"
-            ),
-            gate: Some(gate),
-        }
-    }
-
-    fn for_stream(
-        replay_state: ReplayState,
-        index: OplogIndex,
-        gate: tokio::sync::OwnedMutexGuard<()>,
-    ) -> Self {
-        replay_state
-            .cursor
-            .delivery_in_progress
-            .store(true, Ordering::Release);
-        Self {
-            replay_state,
-            boundary: format!("consumer stream observation at {index}"),
+            boundary,
             gate: Some(gate),
         }
     }

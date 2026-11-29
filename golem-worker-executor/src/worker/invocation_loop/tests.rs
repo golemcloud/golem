@@ -1649,7 +1649,7 @@ async fn resident_unload_retains_accepted_operations_until_settlement() {
         operations
             .select_owner_failure(OwnerFailureWinner::Lifecycle(InterruptKind::Restart))
             .await;
-        operations.drain_owner_failure_lanes().await;
+        operations.remove_owner_failure_operations();
         // Ordinary lifecycle fencing creates no failure-cleanup task to join.
         operations.join_owner_failure_cleanup().await.unwrap();
         assert!(operations.begin_generation().is_err());

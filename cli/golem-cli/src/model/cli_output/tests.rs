@@ -3323,6 +3323,11 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             invocation_id: InvocationId(Uuid::from_u128(7)),
             consumed_fuel: 23,
         }),
+        PublicOplogEntry::FilesystemOrderingPoint(FilesystemOrderingPointParams {
+            timestamp: timestamp(),
+            anchor: OplogIndex::from_u64(3),
+            point: 1,
+        }),
         PublicOplogEntry::RecoverySucceeded(RecoverySucceededParams {
             timestamp: timestamp(),
         }),

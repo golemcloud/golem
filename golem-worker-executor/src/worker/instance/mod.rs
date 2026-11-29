@@ -21,7 +21,7 @@ use super::tasks::RuntimeAppendTasks;
 use super::{ObservedPrimaryStore, Worker};
 use crate::durable_host::durability::GuestTaskContext;
 use crate::durable_host::replay_state::{ReplayOverlap, ReplayState};
-use crate::durable_host::tool::operation::{DeferredAdmissionTable, OwnerToolOperations};
+use crate::durable_host::tool::operation::OwnerToolOperations;
 use crate::model::{ExecutionStatus, FailureProvenance};
 use crate::services::active_agents::WorkerComponentCharge;
 use crate::services::agent_filesystem::FilesystemGenerationHandle;
@@ -299,7 +299,6 @@ pub struct OwnerExecution {
     lane: OwnerLane,
     primary_tail_work: crate::durable_host::tail_work::TailWorkTracker,
     tool_operations: Arc<OwnerToolOperations>,
-    deferred_tool_admission: Arc<DeferredAdmissionTable>,
     #[cfg(any(test, feature = "test-utils"))]
     monotonic_clock_start_gate: Mutex<Option<Arc<ClockNowGate>>>,
 }
@@ -370,7 +369,6 @@ impl OwnerExecution {
             lane,
             tool_operations: OwnerToolOperations::new(),
             primary_tail_work,
-            deferred_tool_admission: Arc::new(DeferredAdmissionTable::default()),
             #[cfg(any(test, feature = "test-utils"))]
             monotonic_clock_start_gate: Mutex::new(None),
         }
@@ -404,10 +402,6 @@ impl OwnerExecution {
         &self,
     ) -> crate::durable_host::tail_work::TailWorkTracker {
         self.primary_tail_work.clone()
-    }
-
-    pub(crate) fn deferred_tool_admission(&self) -> Arc<DeferredAdmissionTable> {
-        self.deferred_tool_admission.clone()
     }
 
     /// Installs a fresh owner replay cursor. Lifecycle recovery uses the returned cursor through
@@ -473,7 +467,6 @@ impl OwnerExecution {
         .await?;
         self.tool_operations.join_owner_failure_cleanup().await?;
         self.tool_operations.begin_generation()?;
-        self.deferred_tool_admission.begin_generation()?;
         let status = self.commit.repaired_status().await?;
         let mut generation = self.generation.write().await;
         wallet.activate_interest().await;
@@ -1431,15 +1424,10 @@ impl<Ctx: WorkerCtx> HostedInstance<Ctx> {
         (self.instance, self.store.into_inner())
     }
 
-    pub(crate) async fn prepare_tool_parent_end(
-        &mut self,
-        parent: crate::worker::owner_lane::OwnerInvocationId,
-    ) -> Result<(), WorkerExecutorError> {
-        let errors = crate::durable_host::tool::prepare_tool_parent_end(
-            &mut self.store.as_context_mut(),
-            parent,
-        )
-        .await;
+    pub(crate) async fn prepare_tool_parent_end(&mut self) -> Result<(), WorkerExecutorError> {
+        let errors =
+            crate::durable_host::tool::prepare_tool_parent_end(&mut self.store.as_context_mut())
+                .await;
         self.classify_finalization_errors(errors).await
     }
 

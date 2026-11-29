@@ -564,6 +564,16 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         }
 
         let start_in = self.busy.start_in(&self.admission_policy);
+        // With other invocations in flight, the start waits until the guest blocks, before its
+        // `AgentInvocationStarted` is recorded; replay starts it at the same point.
+        if start_in
+            == (StartIn::BusyPeriod {
+                others_in_flight: true,
+            })
+            && let Some(outcome) = self.run_until_guest_blocks().await
+        {
+            return outcome;
+        }
         let start = async {
             let mut store = self.store.lock().await;
             let mut invocation = Invocation {

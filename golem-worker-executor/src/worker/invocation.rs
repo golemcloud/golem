@@ -31,7 +31,6 @@ use crate::preview2::oplog_processor_plugin::exports::golem::api1_5_0::oplog_pro
 use crate::preview2::{golem_agent, golem_api_1_x};
 use crate::services::HasWorker;
 use crate::services::oplog::UnreadableOplog;
-use crate::worker::owner_lane::PrimaryLaneUse;
 use crate::workerctx::{PublicWorkerIo, ResultRecordedAt, WorkerCtx};
 use futures::FutureExt;
 use golem_common::model::AgentId;
@@ -260,6 +259,8 @@ impl<Ctx: WorkerCtx> super::Worker<Ctx> {
                         error.into_worker_executor_error(WorkerExecutorError::runtime)
                     },
                 )?;
+            // A stop that takes the instance lock after this start finds the agent running.
+            self.execution_status.write().unwrap().start_running();
             drop(instance);
             drop(session_guard);
             admission
@@ -300,6 +301,9 @@ impl<Ctx: WorkerCtx> super::Worker<Ctx> {
         self.commit_oplog_and_update_state(CommitLevel::Always)
             .await?;
         self.settlement_committed();
+        // A stop that takes the instance lock after this start finds the agent running, so no
+        // stop meets a started invocation whose body has not begun.
+        self.execution_status.write().unwrap().start_running();
         Ok(Some(index))
     }
 }
@@ -550,14 +554,8 @@ async fn invoke_observed<Ctx: WorkerCtx>(
         read_only_method,
         call,
     } = lowered;
-    let (invocation_call, call, invocation_identity) = InvocationCall::begin(
-        &mut store,
-        display_name,
-        read_only_method,
-        call,
-        PrimaryLaneUse::Exclusive,
-    )
-    .await?;
+    let (invocation_call, call, invocation_identity) =
+        InvocationCall::begin(&mut store, display_name, read_only_method, call).await?;
     let display_name = invocation_call.display_name.clone();
     let call_future = async {
         invocation_identity?;
@@ -595,14 +593,13 @@ struct InvocationCall {
 impl InvocationCall {
     /// Prepares the call of the invocation the loop runs, and gives back its prepared export
     /// call and the result of installing its invocation ID, which the export call must check
-    /// before it runs. Its primary body uses the owner lane as `lane` says. A call that fails
-    /// to prepare ends the invocation's bookkeeping and returns the failure.
+    /// before it runs. A call that fails to prepare ends the invocation's bookkeeping and
+    /// returns the failure.
     async fn begin<Ctx: WorkerCtx>(
         store: &mut StoreContextMut<'_, Ctx>,
         display_name: String,
         read_only_method: Option<String>,
         call: LoweredCall,
-        lane: crate::worker::owner_lane::PrimaryLaneUse,
     ) -> Result<(Self, PreparedCall, Result<(), WorkerExecutorError>), WorkerExecutorError> {
         let operator_authorized = matches!(&call, LoweredCall::ProcessOplogEntries { .. });
         let reads_only = read_only_method.is_some() && matches!(&call, LoweredCall::Invoke { .. });
@@ -624,7 +621,7 @@ impl InvocationCall {
         let primary_body = match store
             .data()
             .durable_ctx()
-            .enter_primary_invocation_body(lane)
+            .enter_primary_invocation_body()
             .await
         {
             Ok(primary_body) => primary_body,
@@ -797,10 +794,7 @@ impl InvocationCall {
             .map_err(anyhow::Error::from)?;
         }
 
-        if let Some(body) = self
-            .primary_body
-            .take_if(|body| body.invocation().is_some())
-        {
+        if let Some(body) = self.primary_body.take() {
             end_tool_parent(store, body, &mut call_result).await;
         }
 
@@ -961,6 +955,13 @@ enum InFlightPhase {
         materialized: MaterializedReceiver,
         watch: tokio_util::sync::DropGuard,
     },
+    /// In the busy period of an agent that is not serial, after it ended normally with `result`,
+    /// while no other invocation runs: the agent's idle (D8). Work that outlived its invocation,
+    /// or resumed after its invocation settled, keeps the agent busy, so the last invocation of
+    /// the busy period stays in it until the agent is idle, as the serial gate does on a serial
+    /// agent: the Store keeps running that work, and a new invocation joins it at a guest block.
+    /// It ends at once when another invocation runs.
+    AwaitingIdle { result: InvokeResult },
 }
 
 /// What an invocation does when its own work ended.
@@ -1003,6 +1004,8 @@ pub enum Waited {
     Walked(Result<crate::durable_host::replay_state::SettledAt, WorkerExecutorError>),
     /// The result of a method whose declared result holds a stream was materialized.
     Materialized(Materialized),
+    /// The agent is idle, or another invocation runs.
+    Idle,
 }
 
 /// How an invocation in flight continued after a step ([`InFlightInvocation::step`]).
@@ -1037,12 +1040,8 @@ impl InFlightInvocation {
             read_only_method,
             call,
         } = lowered;
-        let lane = match overlap {
-            InvocationOverlap::Serial => PrimaryLaneUse::Exclusive,
-            InvocationOverlap::Overlapping => PrimaryLaneUse::Overlapping,
-        };
         let (call, prepared, invocation_identity) =
-            match InvocationCall::begin(store, display_name, read_only_method, call, lane).await {
+            match InvocationCall::begin(store, display_name, read_only_method, call).await {
                 Ok(begun) => begun,
                 Err(error) => return Started::Ended(Err(error)),
             };
@@ -1140,6 +1139,9 @@ impl InFlightInvocation {
                     "only a method whose declared result holds a stream materializes, in a busy period"
                 )
             }
+            InFlightPhase::AwaitingIdle { .. } => {
+                run_until_idle(store).await.map(|()| Waited::Idle)
+            }
         }
     }
 
@@ -1176,6 +1178,7 @@ impl InFlightInvocation {
         let display_name = call.display_name.clone();
         let deadline = &mut call.deadline;
         let primary_body = &mut call.primary_body;
+        let awaited_idle = matches!(phase, InFlightPhase::AwaitingIdle { .. });
         let next = std::panic::AssertUnwindSafe(async {
             match phase {
                 InFlightPhase::Running(export) if uses_streams => {
@@ -1387,10 +1390,38 @@ impl InFlightInvocation {
                         Err(ended) => Next::End(ended),
                     }
                 }
+                // A failure while the agent becomes idle does not replace the result, as at the
+                // serial gate.
+                InFlightPhase::AwaitingIdle { result } => Next::End(match waited {
+                    Ok(_) => Ok(result),
+                    Err(GuestCallSettlementError::Infrastructure(error)) => Err(error),
+                    Err(
+                        GuestCallSettlementError::Trap(error)
+                        | GuestCallSettlementError::Interrupted(error),
+                    ) => match finish_invocation_and_get_fuel_consumption(store, &display_name)
+                        .await
+                    {
+                        Ok(fuel) => invoke_result_from_trap(store, fuel, error).await,
+                        Err(error) => Err(error),
+                    },
+                }),
             }
         })
         .catch_unwind()
         .await;
+        let next = match next {
+            Ok(Next::End(Ok(result)))
+                if overlap == InvocationOverlap::Overlapping
+                    && !awaited_idle
+                    && matches!(
+                        result,
+                        InvokeResult::Succeeded { .. } | InvokeResult::MethodFailed { .. }
+                    ) =>
+            {
+                Ok(Next::Phase(InFlightPhase::AwaitingIdle { result }))
+            }
+            next => next,
+        };
         match next {
             Ok(Next::Phase(phase)) => Stepped::Waiting(Self(Box::new(InFlightState {
                 call,
@@ -1443,9 +1474,7 @@ async fn record_after_terminal<Ctx: WorkerCtx>(
             .data()
             .durable_ctx()
             .has_replayed_invocation_terminal()
-        && let Some(parent) = primary_body
-            .as_ref()
-            .and_then(|body| body.invocation().cloned())
+        && let Some(parent) = primary_body.as_ref().map(|body| body.invocation().clone())
     {
         settle_tool_children_before_result(store, parent, &mut result).await;
     }
@@ -1710,6 +1739,21 @@ pub async fn run_busy_period<Ctx: WorkerCtx, W>(
         })
         .collect::<Vec<_>>();
     let oldest_draining = draining.first().map(|(index, _, _)| *index);
+    // The last invocation of the busy period waits for the agent's idle; with another
+    // invocation running, it ends at once, without a run.
+    let awaiting_idle = invocations
+        .iter()
+        .position(|invocation| matches!(invocation.0.phase, InFlightPhase::AwaitingIdle { .. }));
+    let others_run = invocations
+        .iter()
+        .any(|invocation| !matches!(invocation.0.phase, InFlightPhase::AwaitingIdle { .. }));
+    if let Some(index) = awaiting_idle
+        && others_run
+    {
+        return Ok(BusyStop::Waited(index, Waited::Idle));
+    }
+    let idle_tracker = tracker.clone();
+    let idle_runtime = runtime.clone();
     let mut waits = invocations
         .iter_mut()
         .enumerate()
@@ -1720,7 +1764,7 @@ pub async fn run_busy_period<Ctx: WorkerCtx, W>(
             InFlightPhase::Materializing { materialized, .. } => {
                 Some((index, Wait::Materialize(materialized)))
             }
-            InFlightPhase::Draining { .. } => None,
+            InFlightPhase::Draining { .. } | InFlightPhase::AwaitingIdle { .. } => None,
         })
         .collect::<Vec<_>>();
     let ended_attribution = attribution.clone();
@@ -1742,6 +1786,12 @@ pub async fn run_busy_period<Ctx: WorkerCtx, W>(
                     )),
                 )
             });
+            let mut idle = awaiting_idle.map(|index| {
+                (
+                    index,
+                    Box::pin(idle_runtime.idle(move || idle_tracker.counts().total() == 0)),
+                )
+            });
             let mut wake = std::pin::pin!(wake);
             std::future::poll_fn(|cx| {
                 // An interrupt stops the run also when every export waits on in-guest state,
@@ -1753,6 +1803,11 @@ pub async fn run_busy_period<Ctx: WorkerCtx, W>(
                     if let std::task::Poll::Ready(waited) = wait.poll(cx) {
                         return std::task::Poll::Ready(Stop::Waited(*index, waited));
                     }
+                }
+                if let Some((index, idle)) = idle.as_mut()
+                    && idle.as_mut().poll(cx).is_ready()
+                {
+                    return std::task::Poll::Ready(Stop::Waited(*index, Waited::Idle));
                 }
                 if let Some((oldest, drained)) = drained.as_mut()
                     && drained.as_mut().poll(cx).is_ready()
@@ -1820,19 +1875,15 @@ enum Stop<W> {
     Interrupted(InterruptKind),
 }
 
-/// Ends the primary body's tool parent: releases its deferred tool admissions, waits for its tool
-/// children to settle, and turns `result` into the failure of a tool child or of the selected
-/// owner failure.
+/// Ends the primary body's tool parent: waits for its tool children to settle, and turns `result`
+/// into the failure of a tool child or of the selected owner failure.
 async fn end_tool_parent<Ctx: WorkerCtx>(
     store: &mut StoreContextMut<'_, Ctx>,
     primary_body: crate::durable_host::PrimaryInvocationBody,
     result: &mut Result<InvokeResult, WorkerExecutorError>,
 ) {
-    let parent = primary_body
-        .invocation()
-        .cloned()
-        .expect("only a primary body with an invocation ends a tool parent");
-    for error in crate::durable_host::tool::prepare_tool_parent_end(store, parent.clone()).await {
+    let parent = primary_body.invocation().clone();
+    for error in crate::durable_host::tool::prepare_tool_parent_end(store).await {
         let consumed_fuel = result
             .as_ref()
             .map(InvokeResult::consumed_fuel)
@@ -1858,16 +1909,14 @@ async fn end_tool_parent<Ctx: WorkerCtx>(
     }
 }
 
-/// Waits at the export's return, with the tool parent open, for the tool children of `parent`
-/// that run or need no admission, and turns `result` into the failure of a tool child or of the
-/// selected owner failure. A capable child that waits for its parent's end stays staged: the end
-/// of the parent, after the background work drained, admits it.
+/// Waits at the export's return, with the tool parent open, for the tool children of `parent`, and
+/// turns `result` into the failure of a tool child or of the selected owner failure.
 async fn settle_tool_children_before_result<Ctx: WorkerCtx>(
     store: &mut StoreContextMut<'_, Ctx>,
     parent: crate::worker::owner_lane::OwnerInvocationId,
     result: &mut Result<InvokeResult, WorkerExecutorError>,
 ) {
-    for error in crate::durable_host::tool::settle_admitted_tool_children(store, parent).await {
+    for error in crate::durable_host::tool::settle_tool_children_at_return(store, parent).await {
         let consumed_fuel = result
             .as_ref()
             .map(InvokeResult::consumed_fuel)
@@ -2831,6 +2880,26 @@ async fn run_until_idle<Ctx: WorkerCtx>(
     .await
 }
 
+/// Runs the Store's event loop until the guest blocks: the first blocked poll after the call,
+/// whose edge it consumes. While other invocations of an agent that is not serial are in flight,
+/// a new invocation starts there, live and in replay (one async event per block, like a
+/// completion), so the oplog fixes where its export joins the tasks of the Store. A guest that
+/// only yields never blocks, so the start waits until it does.
+pub async fn run_until_guest_blocks<Ctx: WorkerCtx>(
+    store: &mut StoreContextMut<'_, Ctx>,
+) -> Result<(), GuestCallSettlementError> {
+    let Some(runtime) = store.data().durable_ctx().runtime_suspension.clone() else {
+        return Ok(());
+    };
+    let block = runtime.next_guest_block();
+    run_event_loop_until(
+        store,
+        async move |_accessor: &Accessor<Ctx>| block.await,
+        false,
+    )
+    .await
+}
+
 /// Runs the Store's event loop until the root future `fun` resolves, with the attribution of
 /// the invocation the loop runs, leaving every other task in the Store. With
 /// `detect_deadlock`, a poll that blocks while the root is the only open activity of the Store
@@ -3163,7 +3232,7 @@ async fn settle_drained<Ctx: WorkerCtx>(
     uses_streams: bool,
 ) -> Result<(InvokeResult, u64), Result<InvokeResult, WorkerExecutorError>> {
     let mut ended = Ok(result);
-    if let Some(body) = primary_body.take_if(|body| body.invocation().is_some()) {
+    if let Some(body) = primary_body.take() {
         end_tool_parent(store, body, &mut ended).await;
     }
     let settled_fuel = finish_invocation_and_get_fuel_consumption(store, display_name)
