@@ -1040,6 +1040,28 @@ impl TestWorkerExecutor {
         Ok(records)
     }
 
+    /// The stream session records of the agent's public oplog, in oplog order. A record that does
+    /// not decode is skipped.
+    pub async fn stream_session_records(
+        &self,
+        agent_id: &OwnedAgentId,
+    ) -> anyhow::Result<Vec<StreamSessionRecord>> {
+        Ok(
+            golem_test_framework::dsl::TestDsl::get_oplog(self, agent_id, OplogIndex::INITIAL)
+                .await?
+                .iter()
+                .filter_map(|entry| {
+                    let golem_common::model::oplog::PublicOplogEntry::StreamSession(session) =
+                        &entry.entry
+                    else {
+                        return None;
+                    };
+                    StreamSessionRecord::from_value(session.record.value()).ok()
+                })
+                .collect(),
+        )
+    }
+
     pub async fn export_fork_admissions(
         &self,
         agent_id: &AgentId,
