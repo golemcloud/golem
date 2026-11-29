@@ -19,7 +19,9 @@ use async_trait::async_trait;
 
 use golem_common::base_model::oplog::QueuedCardEvent;
 use golem_common::model::agent::AgentTypeName;
-use golem_common::model::agent::{AgentConfigEntryDto, RevertToOplogIndex, RevertWorkerTarget};
+use golem_common::model::agent::{
+    AgentConfigEntryDto, ParsedAgentKey, RevertToOplogIndex, RevertWorkerTarget,
+};
 use golem_common::model::agent_secret::{
     AgentSecretId, AgentSecretRevision, CanonicalAgentSecretPath,
 };
@@ -28,7 +30,8 @@ use golem_common::model::card::{
     PolymorphicPermissionPattern, StoredCard, parse_permission_fields,
     parse_polymorphic_permission,
 };
-use golem_common::model::component::ComponentId;
+use golem_common::model::component::{AgentTypeProvisionConfigCreation, ComponentDto, ComponentId};
+use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::host_functions::HostFunctionName;
 use golem_common::model::oplog::types::{SerializableP3SocketErrorCode, SerializableRpcError};
 use golem_common::model::oplog::{
@@ -39,9 +42,11 @@ use golem_common::model::oplog::{
     PublicOplogEntryWithIndex, PublicQueuedCardEvent,
 };
 use golem_common::model::{
-    AgentStatus, IdempotencyKey, OwnedAgentId, PendingCardEventRef, PromiseId,
+    AgentId, AgentStatus, IdempotencyKey, OwnedAgentId, PendingCardEventRef, PromiseId,
 };
-use golem_common::schema::{FromSchema, SchemaGraph, SchemaType, SchemaValue};
+use golem_common::schema::{
+    FromSchema, IntoSchema, SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue,
+};
 use golem_common::{agent_key, data_value};
 use golem_schema::model::CardId as SchemaCardId;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -49,7 +54,7 @@ use golem_service_base::model::agent_secret::AgentSecret;
 use golem_test_framework::components::rdb::docker_ignite::DockerIgniteRdb;
 use golem_test_framework::components::rdb::docker_mysql::DockerMysqlRdb;
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
-use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{GATE_TIMEOUT, SETTLE_TIMEOUT, TestDsl, within};
 use golem_worker_executor::services::card::{
     CardRevokeResult, CardService, CardState, RuntimeCardCreation,
 };
@@ -57,8 +62,9 @@ use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor::services::oplog::OplogOps;
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
-    WorkerExecutorTestDependencies, registry_test_card, start_with_overrides,
+    LastUniqueId, OplogView, PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides,
+    TestWorkerExecutor, WorkerExecutorTestDependencies, assert_worker_error, initial_card,
+    registry_test_card, start_with_overrides,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -588,54 +594,325 @@ impl CardService for ScopeCardService {
     }
 }
 
-async fn start_scope_card_executor(
-    deps: &WorkerExecutorTestDependencies,
-    context: &TestContext,
+/// The durable function that records the creation decision of an outbound RPC target.
+const RPC_UPSERT: &str = "golem::rpc::wasm-rpc::upsert";
+
+/// The durable function of an awaited outbound RPC invocation.
+const RPC_INVOKE_AND_AWAIT: &str = "golem::rpc::wasm-rpc::invoke_and_await";
+
+/// The durable function of a P3 TCP connect.
+const P3_TCP_CONNECT: &str = "sockets::types::tcp-socket::connect";
+
+/// How long a test waits for an agent to suspend on a promise.
+const SUSPEND_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a test waits for an agent to suspend on a promise when the suspension follows
+/// long setup work, such as card derivations or a drain.
+const LONG_SUSPEND_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long a test waits for a step that a long replay or a guest gate precedes.
+const LONG_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a test watches a listener after a replay to show that it did not connect.
+const NO_CONNECTION_AFTER_REPLAY_WINDOW: Duration = Duration::from_millis(500);
+
+/// How long a test watches a TCP listener or UDP socket to show that a denied operation did not
+/// reach it.
+const NO_CONNECTION_WINDOW: Duration = Duration::from_millis(200);
+
+/// An executor whose card service answers from `authority`.
+struct ScopeCardTest {
+    context: TestContext,
     authority: Arc<ScopeCardAuthority>,
-) -> anyhow::Result<TestWorkerExecutor> {
-    start_with_overrides(
-        deps,
-        context,
-        TestExecutorOverrides {
-            create_card_service: Some(Arc::new(move || {
-                Arc::new(ScopeCardService {
-                    authority: authority.clone(),
-                })
-            })),
-            ..TestExecutorOverrides::agent_sockets_enabled()
-        },
-    )
-    .await
+    executor: TestWorkerExecutor,
 }
 
+impl ScopeCardTest {
+    /// Starts an executor with the scope-card service and agent sockets.
+    async fn start(
+        deps: &WorkerExecutorTestDependencies,
+        last_unique_id: &LastUniqueId,
+    ) -> anyhow::Result<Self> {
+        Self::start_with(deps, TestContext::new(last_unique_id), |overrides| {
+            overrides.with_agent_sockets()
+        })
+        .await
+    }
+
+    /// Starts an executor with the scope-card service, without agent sockets, and with the
+    /// overrides that `extend` adds.
+    async fn start_with(
+        deps: &WorkerExecutorTestDependencies,
+        context: TestContext,
+        extend: impl FnOnce(TestExecutorOverrides) -> TestExecutorOverrides,
+    ) -> anyhow::Result<Self> {
+        let authority = Arc::new(ScopeCardAuthority::default());
+        let executor =
+            start_with_overrides(deps, &context, extend(scope_card_overrides(&authority))).await?;
+        Ok(Self {
+            context,
+            authority,
+            executor,
+        })
+    }
+}
+
+fn scope_card_overrides(authority: &Arc<ScopeCardAuthority>) -> TestExecutorOverrides {
+    let authority = authority.clone();
+    TestExecutorOverrides {
+        create_card_service: Some(Arc::new(move || {
+            Arc::new(ScopeCardService {
+                authority: authority.clone(),
+            })
+        })),
+        ..Default::default()
+    }
+}
+
+/// Makes the initial card of `agent_id`'s type the authority's root card. The authority answers
+/// `check_cards` for its last root card only.
 fn configure_scope_card_root(
     authority: &ScopeCardAuthority,
-    component: &golem_common::model::component::ComponentDto,
-    agent_id: &golem_common::model::agent::ParsedAgentKey,
+    component: &ComponentDto,
+    agent_id: &ParsedAgentKey,
 ) -> anyhow::Result<CardId> {
-    let card = component
-        .metadata
-        .agent_type_provision_configs
-        .get(&agent_id.agent_type)
-        .map(|config| &config.initial_permissions)
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("missing scope-card test initial card"))?;
-    let card = StoredCard::Polymorphic(card);
+    let card = initial_card(component, &agent_id.agent_type.0)?;
     let card_id = card.card_id();
     authority.set_root_card(card);
     Ok(card_id)
 }
 
+/// Makes the agent's initial card the root card, then starts the agent.
+async fn start_card_agent(
+    executor: &TestWorkerExecutor,
+    authority: &ScopeCardAuthority,
+    component: &ComponentDto,
+    agent_id: &ParsedAgentKey,
+) -> anyhow::Result<(CardId, OwnedAgentId)> {
+    let root_card_id = configure_scope_card_root(authority, component, agent_id)?;
+    let worker = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    Ok((root_card_id, worker))
+}
+
+/// An invocation started with a fixed idempotency key that waits on a release promise.
+struct HeldInvocation {
+    key: IdempotencyKey,
+    method: &'static str,
+    params: TypedSchemaValue,
+    release: PromiseId,
+}
+
+/// Creates a release promise on `promise_owner` and starts `method` on `caller` with the
+/// parameters that `params` builds from it. The invocation stays pending until
+/// [`HeldInvocation::release_and_await`].
+async fn hold_invocation(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    promise_owner: &ParsedAgentKey,
+    caller: &ParsedAgentKey,
+    method: &'static str,
+    params: impl FnOnce(PromiseId) -> TypedSchemaValue,
+) -> anyhow::Result<HeldInvocation> {
+    let release = executor
+        .invoke_and_await_typed::<PromiseId>(
+            component,
+            promise_owner,
+            "create_release_promise",
+            data_value!(),
+        )
+        .await?;
+    let key = IdempotencyKey::fresh();
+    let params = params(release.clone());
+    executor
+        .invoke_agent_with_key(component, caller, &key, method, params.clone())
+        .await?;
+    Ok(HeldInvocation {
+        key,
+        method,
+        params,
+        release,
+    })
+}
+
+impl HeldInvocation {
+    /// Completes the release promise and awaits the invocation by its idempotency key.
+    async fn release_and_await<T: FromSchema + Send>(
+        &self,
+        executor: &TestWorkerExecutor,
+        component: &ComponentDto,
+        caller: &ParsedAgentKey,
+    ) -> anyhow::Result<T> {
+        executor
+            .complete_promise(
+                &executor.context.default_environment_id,
+                &self.release,
+                vec![1],
+            )
+            .await?;
+        executor
+            .invoke_and_await_typed_with_key(
+                component,
+                caller,
+                &self.key,
+                self.method,
+                self.params.clone(),
+            )
+            .await
+    }
+}
+
+/// Revokes the authority's cards and queues the revocation of `root_card_id` on `worker`.
+async fn revoke_and_queue(
+    executor: &TestWorkerExecutor,
+    authority: &ScopeCardAuthority,
+    worker: &OwnedAgentId,
+    root_card_id: CardId,
+) -> anyhow::Result<()> {
+    authority.revoke();
+    executor
+        .queue_card_revocation(&worker.agent_id, root_card_id)
+        .await?;
+    Ok(())
+}
+
+/// The index of the first `CardRevokedCascade` entry that names `card_id`.
+fn cascade_index(oplog: &[PublicOplogEntryWithIndex], card_id: CardId) -> Option<OplogIndex> {
+    oplog
+        .iter()
+        .find(|entry| {
+            matches!(
+                &entry.entry,
+                PublicOplogEntry::CardRevokedCascade(params)
+                    if params.revoked_card_ids.contains(&card_id)
+            )
+        })
+        .map(|entry| entry.oplog_index)
+}
+
+/// A concrete card that grants the card verb `verb` on every card.
+fn concrete_card(
+    parent_ids: Vec<CardId>,
+    verb: &str,
+    expires_at: Option<jiff::Timestamp>,
+) -> StoredCard {
+    StoredCard::Concrete(Card {
+        card_id: CardId::new(),
+        parent_ids,
+        lower_positive: vec![
+            parse_permission_fields("card", "*", "*", verb, "*").expect("valid card grant"),
+        ],
+        lower_negative: Vec::new(),
+        upper_positive: Vec::new(),
+        upper_negative: Vec::new(),
+        created_at: jiff::Timestamp::now(),
+        expires_at,
+        system_card: false,
+        managed_by: None,
+    })
+}
+
+/// A string agent secret at the path `secretPath`.
+fn string_secret(environment_id: EnvironmentId, value: &str) -> AgentSecret {
+    AgentSecret {
+        id: AgentSecretId::new(),
+        environment_id,
+        path: CanonicalAgentSecretPath(vec!["secretPath".to_string()]),
+        revision: AgentSecretRevision::INITIAL,
+        secret_type: SchemaGraph::anonymous(SchemaType::string()),
+        secret_value: Some(SchemaValue::String(value.to_string())),
+    }
+}
+
+/// Agent config entries with string values.
+fn config_entries(entries: &[(&str, &str)]) -> Vec<AgentConfigEntryDto> {
+    entries
+        .iter()
+        .map(|(key, value)| AgentConfigEntryDto {
+            path: vec![key.to_string()],
+            value: serde_json::Value::String(value.to_string()).into(),
+        })
+        .collect()
+}
+
+/// Asserts that a guest call returned an error that `matches` accepts.
+#[track_caller]
+fn assert_guest_error<T: std::fmt::Debug>(
+    result: &Result<T, String>,
+    matches: impl Fn(&str) -> bool,
+    what: &str,
+) {
+    assert!(
+        result.as_ref().is_err_and(|error| matches(error)),
+        "{what}: {result:?}"
+    );
+}
+
+fn access_denied(error: &str) -> bool {
+    error.contains("AccessDenied")
+}
+
+fn denied(error: &str) -> bool {
+    error.contains("Denied")
+}
+
+/// Keeps only the self view of the agent permissions in an agent type's initial card.
+fn only_self_view(config: &mut AgentTypeProvisionConfigCreation) {
+    let positive = &mut config.initial_permissions.lower_bound.positive;
+    positive.retain(|permission| !matches!(permission, PolymorphicPermissionPattern::Agent(_)));
+    positive.push(
+        parse_polymorphic_permission("agent(?agent) @ * : view : *")
+            .expect("valid self-view permission"),
+    );
+}
+
+/// Parses grant patterns that are constants of a test.
+fn parse_grants(grants: &[&str]) -> Vec<PolymorphicPermissionPattern> {
+    grants
+        .iter()
+        .map(|grant| parse_polymorphic_permission(grant).expect("valid test grant"))
+        .collect()
+}
+
+/// Asserts that nothing connects to `listener` within `window`.
+async fn assert_no_connection(listener: &TcpListener, window: Duration, what: &str) {
+    assert!(
+        tokio::time::timeout(window, listener.accept())
+            .await
+            .is_err(),
+        "{what}"
+    );
+}
+
+/// Runs `invocation` while the End of its next `function` call is held, calls `while_held`,
+/// then lets the End fail, so a retry has to repair the call from its Start alone.
+async fn invoke_losing_end<F: Future>(
+    executor: &TestWorkerExecutor,
+    agent_id: &AgentId,
+    function: HostFunctionName,
+    invocation: F,
+    while_held: impl FnOnce(),
+) -> F::Output {
+    let (entered, release) = executor.gate_next_oplog_function_end(agent_id, function, true);
+    let lose_end = async {
+        entered.await.expect("the call must reach its End");
+        while_held();
+        release.send(()).expect("the End must still be waiting");
+    };
+    let (result, ()) = tokio::join!(invocation, lose_end);
+    result
+}
+
 async fn assert_scope_absent(
     executor: &TestWorkerExecutor,
-    component: &golem_common::model::component::ComponentDto,
-    target: &golem_common::model::agent::ParsedAgentKey,
+    component: &ComponentDto,
+    target: &ParsedAgentKey,
     scope_card_id: SchemaCardId,
 ) -> anyhow::Result<()> {
     let present = executor
-        .invoke_and_await_agent(component, target, "has_card", data_value!(scope_card_id))
-        .await?
-        .into_typed::<bool>()?;
+        .invoke_and_await_typed::<bool>(component, target, "has_card", data_value!(scope_card_id))
+        .await?;
     assert!(!present, "scope card must not survive invocation end");
     Ok(())
 }
@@ -649,36 +926,30 @@ async fn scope_cards_are_delivered_by_both_await_variants_and_removed_at_end(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
-        .update_agent_provision_config("ScopeCardAgent", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .extend(scope_card_initial_permissions());
-        })
+        .grant("ScopeCardAgent", scope_card_initial_permissions())
         .store()
         .await?;
     let caller = agent_key!("ScopeCardAgent", "await-caller");
     let target_name = "await-target";
     let target = agent_key!("ScopeCardAgent", target_name);
-    configure_scope_card_root(&authority, &component, &caller)?;
-    let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
+    let (_, caller_worker) = start_card_agent(&executor, &authority, &component, &caller).await?;
     let target_worker = executor.start_agent(&component.id, target.clone()).await?;
 
     let (present, parent_matches, inspect_matches, scope_card_id) = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<(bool, bool, bool, SchemaCardId)>(
             &component,
             &caller,
             "invoke_and_await_scope",
             data_value!(target_name),
         )
-        .await?
-        .into_typed::<(bool, bool, bool, SchemaCardId)>()?;
+        .await?;
     assert_eq!(
         (present, parent_matches, inspect_matches),
         (true, true, true)
@@ -686,14 +957,13 @@ async fn scope_cards_are_delivered_by_both_await_variants_and_removed_at_end(
     assert_scope_absent(&executor, &component, &target, scope_card_id).await?;
 
     let (present, parent_matches, inspect_matches, scope_card_id) = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<(bool, bool, bool, SchemaCardId)>(
             &component,
             &caller,
             "async_invoke_and_await_scope",
             data_value!(target_name),
         )
-        .await?
-        .into_typed::<(bool, bool, bool, SchemaCardId)>()?;
+        .await?;
     assert_eq!(
         (present, parent_matches, inspect_matches),
         (true, true, true)
@@ -718,67 +988,58 @@ async fn lent_scope_card_is_cut_off_at_the_callee_export_return_live_and_after_r
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
-        .update_agent_provision_config("ScopeCardAgent", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .extend(scope_card_initial_permissions());
-        })
+        .grant("ScopeCardAgent", scope_card_initial_permissions())
         .store()
         .await?;
     let caller = agent_key!("ScopeCardAgent", "return-cut-off-caller");
     let target_name = "return-cut-off-target";
     let target = agent_key!("ScopeCardAgent", target_name);
-    configure_scope_card_root(&authority, &component, &caller)?;
-    executor.start_agent(&component.id, caller.clone()).await?;
+    start_card_agent(&executor, &authority, &component, &caller).await?;
     let target_worker = executor.start_agent(&component.id, target.clone()).await?;
 
     let before_return = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Option<SchemaCardId>>(
             &component,
             &caller,
             "lend_scope_around_return",
             data_value!(target_name),
         )
-        .await?
-        .into_typed::<Option<SchemaCardId>>()?;
+        .await?;
     assert!(
         before_return.is_some(),
         "a call made before the export returned must list the lent scope card"
     );
     let after_return = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Vec<Option<SchemaCardId>>>(
             &component,
             &target,
             "lent_scope_observations_after_return",
             data_value!(),
         )
-        .await?
-        .into_typed::<Vec<Option<SchemaCardId>>>()?;
+        .await?;
     assert_eq!(
         after_return,
         vec![None],
         "background work after the export returned must not list the lent scope card"
     );
 
-    drop(executor);
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
 
     let replayed = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Vec<Option<SchemaCardId>>>(
             &component,
             &target,
             "lent_scope_observations_after_return",
             data_value!(),
         )
-        .await?
-        .into_typed::<Vec<Option<SchemaCardId>>>()?;
+        .await?;
     assert_eq!(
         replayed,
         vec![None],
@@ -786,27 +1047,25 @@ async fn lent_scope_card_is_cut_off_at_the_callee_export_return_live_and_after_r
     );
 
     let before_return = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Option<SchemaCardId>>(
             &component,
             &caller,
             "lend_scope_around_return",
             data_value!(target_name),
         )
-        .await?
-        .into_typed::<Option<SchemaCardId>>()?;
+        .await?;
     assert!(
         before_return.is_some(),
         "after the restart, a call made before the export returned must list the lent scope card"
     );
     let after_return = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Vec<Option<SchemaCardId>>>(
             &component,
             &target,
             "lent_scope_observations_after_return",
             data_value!(),
         )
-        .await?
-        .into_typed::<Vec<Option<SchemaCardId>>>()?;
+        .await?;
     assert_eq!(
         after_return,
         vec![None, None],
@@ -831,50 +1090,43 @@ async fn lent_scope_card_handles_are_refused_after_the_callee_export_return_live
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
-        .update_agent_provision_config("ScopeCardAgent", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .extend(scope_card_initial_permissions());
-        })
+        .grant("ScopeCardAgent", scope_card_initial_permissions())
         .store()
         .await?;
     let caller = agent_key!("ScopeCardAgent", "handle-cut-off-caller");
     let target_name = "handle-cut-off-target";
     let target = agent_key!("ScopeCardAgent", target_name);
     let witness_name = "handle-cut-off-witness";
-    configure_scope_card_root(&authority, &component, &caller)?;
-    executor.start_agent(&component.id, caller.clone()).await?;
+    start_card_agent(&executor, &authority, &component, &caller).await?;
     let target_worker = executor.start_agent(&component.id, target.clone()).await?;
 
     let lend = async |executor: &TestWorkerExecutor| -> anyhow::Result<Vec<(String, bool)>> {
         executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<Vec<(String, bool)>>(
                 &component,
                 &caller,
                 "lend_scope_for_handle_use",
                 data_value!(target_name, witness_name),
             )
-            .await?
-            .into_typed::<Vec<(String, bool)>>()
+            .await
     };
     let checks_after_return =
         async |executor: &TestWorkerExecutor| -> anyhow::Result<Vec<Vec<(String, bool)>>> {
             executor
-                .invoke_and_await_agent(
+                .invoke_and_await_typed::<Vec<Vec<(String, bool)>>>(
                     &component,
                     &target,
                     "lent_scope_handle_checks_after_return",
                     data_value!(),
                 )
-                .await?
-                .into_typed::<Vec<Vec<(String, bool)>>>()
+                .await
         };
     let assert_all_hold = |checks: &[(String, bool)], when: &str| {
         let failed = checks
@@ -891,8 +1143,7 @@ async fn lent_scope_card_handles_are_refused_after_the_callee_export_return_live
     assert_eq!(after_return.len(), 1);
     assert_all_hold(&after_return[0], "after the return");
 
-    drop(executor);
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
 
     let replayed = checks_after_return(&executor).await?;
     assert_eq!(
@@ -927,18 +1178,14 @@ async fn hidden_scope_card_roots_survive_replay_finished_during_the_drain(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
-        .update_agent_provision_config("ScopeCardAgent", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .extend(scope_card_initial_permissions());
-        })
+        .grant("ScopeCardAgent", scope_card_initial_permissions())
         .store()
         .await?;
     let caller = agent_key!("ScopeCardAgent", "drain-roots-caller");
@@ -946,8 +1193,8 @@ async fn hidden_scope_card_roots_survive_replay_finished_during_the_drain(
     let target = agent_key!("ScopeCardAgent", target_name);
     let witness_name = "drain-roots-witness";
     let witness = agent_key!("ScopeCardAgent", witness_name);
-    let root_card = configure_scope_card_root(&authority, &component, &caller)?;
-    let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
+    let (root_card, caller_worker) =
+        start_card_agent(&executor, &authority, &component, &caller).await?;
     let target_worker = executor.start_agent(&component.id, target.clone()).await?;
     let witness_worker = executor.start_agent(&component.id, witness.clone()).await?;
 
@@ -955,7 +1202,7 @@ async fn hidden_scope_card_roots_survive_replay_finished_during_the_drain(
     let now = jiff::Timestamp::from_second(jiff::Timestamp::now().as_second())
         .expect("the current time is a valid timestamp");
     let root_expiry = now + jiff::SignedDuration::from_secs(40);
-    let expiring_root = concrete_inspect_card(root_card, Some(root_expiry));
+    let expiring_root = concrete_card(vec![root_card], "inspect", Some(root_expiry));
     let expiring_root_id = expiring_root.card_id();
     authority.add_card(expiring_root.clone());
     executor
@@ -963,16 +1210,15 @@ async fn hidden_scope_card_roots_survive_replay_finished_during_the_drain(
         .await?;
 
     let witness_release = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<PromiseId>(
             &component,
             &witness,
             "create_release_promise",
             data_value!(),
         )
-        .await?
-        .into_typed::<PromiseId>()?;
+        .await?;
     let release = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<PromiseId>(
             &component,
             &caller,
             "lend_scope_held_through_drain",
@@ -986,18 +1232,12 @@ async fn hidden_scope_card_roots_survive_replay_finished_during_the_drain(
                 )
             ),
         )
-        .await?
-        .into_typed::<PromiseId>()?;
+        .await?;
     executor
-        .wait_for_status(
-            &target_worker,
-            AgentStatus::Suspended,
-            Duration::from_secs(10),
-        )
+        .wait_for_status(&target_worker, AgentStatus::Suspended, SUSPEND_TIMEOUT)
         .await?;
 
-    drop(executor);
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     executor
         .complete_promise(&executor.context.default_environment_id, &release, vec![1])
         .await?;
@@ -1007,7 +1247,7 @@ async fn hidden_scope_card_roots_survive_replay_finished_during_the_drain(
         .wait_for_status(
             &witness_worker,
             AgentStatus::Suspended,
-            Duration::from_secs(15),
+            LONG_SUSPEND_TIMEOUT,
         )
         .await?;
     let until_expiry = Duration::try_from(root_expiry - jiff::Timestamp::now()).map_err(|_| {
@@ -1035,11 +1275,7 @@ async fn hidden_scope_card_roots_survive_replay_finished_during_the_drain(
         .get_oplog(&target_worker, OplogIndex::INITIAL)
         .await?;
     assert!(
-        target_oplog.iter().any(|entry| matches!(
-            &entry.entry,
-            PublicOplogEntry::CardRevokedCascade(params)
-                if params.revoked_card_ids.contains(&expiring_root_id)
-        )),
+        cascade_index(&target_oplog, expiring_root_id).is_some(),
         "the callee must revoke the expired root of the hidden scope card"
     );
     executor.check_oplog_is_queryable(&target_worker).await?;
@@ -1055,23 +1291,22 @@ async fn lent_scope_card_is_listed_only_to_a_callee_that_may_inspect_cards(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let lent_env = vec![("LENT_ENV".to_string(), "lent".to_string())];
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .without_default_host_permissions("SealedScopeAgent")
         .with_env("SealedScopeAgent", lent_env.clone())
         .with_env("ScopeCardAgent", lent_env)
-        .update_agent_provision_config("ScopeCardAgent", |config| {
-            let grants = &mut config.initial_permissions.lower_bound.positive;
-            grants.extend(scope_card_initial_permissions());
-            grants.push(
-                parse_polymorphic_permission("env(?env/*/*) @ * : read : LENT_ENV")
-                    .expect("valid lent environment permission"),
-            );
-        })
+        .grant("ScopeCardAgent", scope_card_initial_permissions())
+        .grant(
+            "ScopeCardAgent",
+            parse_grants(&["env(?env/*/*) @ * : read : LENT_ENV"]),
+        )
         .store()
         .await?;
     let caller = agent_key!("ScopeCardAgent", "lent-env-caller");
@@ -1079,8 +1314,7 @@ async fn lent_scope_card_is_listed_only_to_a_callee_that_may_inspect_cards(
     let sealed_target = agent_key!("SealedScopeAgent", sealed_target_name);
     let inspecting_target_name = "inspecting-target";
     let inspecting_target = agent_key!("ScopeCardAgent", inspecting_target_name);
-    configure_scope_card_root(&authority, &component, &caller)?;
-    executor.start_agent(&component.id, caller.clone()).await?;
+    start_card_agent(&executor, &authority, &component, &caller).await?;
     let sealed_worker = executor
         .start_agent(&component.id, sealed_target.clone())
         .await?;
@@ -1088,14 +1322,13 @@ async fn lent_scope_card_is_listed_only_to_a_callee_that_may_inspect_cards(
     // Without card:inspect the lent scope card stays out of the wallet listing,
     // but its grant still lets the callee read the variable during the call.
     let (listed, value, slot_grant_is_invalid, root_card_id) = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<(Option<SchemaCardId>, Option<String>, bool, SchemaCardId)>(
             &component,
             &caller,
             "lend_env_scope",
             data_value!(sealed_target_name, true, TEST_ENVIRONMENT_OWNER),
         )
-        .await?
-        .into_typed::<(Option<SchemaCardId>, Option<String>, bool, SchemaCardId)>()?;
+        .await?;
     assert!(listed.is_none(), "a sealed scope card must not be listed");
     assert_eq!(value.as_deref(), Some("lent"));
     assert!(
@@ -1105,25 +1338,23 @@ async fn lent_scope_card_is_listed_only_to_a_callee_that_may_inspect_cards(
 
     // The callee itself has no grant for the variable.
     let (listed, value) = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<(Option<SchemaCardId>, Option<String>)>(
             &component,
             &sealed_target,
             "lent_scope_observation",
             data_value!(root_card_id),
         )
-        .await?
-        .into_typed::<(Option<SchemaCardId>, Option<String>)>()?;
+        .await?;
     assert_eq!((listed, value), (None, None));
 
     let (listed, _, _, _) = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<(Option<SchemaCardId>, Option<String>, bool, SchemaCardId)>(
             &component,
             &caller,
             "lend_env_scope",
             data_value!(inspecting_target_name, false, TEST_ENVIRONMENT_OWNER),
         )
-        .await?
-        .into_typed::<(Option<SchemaCardId>, Option<String>, bool, SchemaCardId)>()?;
+        .await?;
     let scope_card_id = listed.expect("a callee with card:inspect must see the lent scope card");
     assert_scope_absent(&executor, &component, &inspecting_target, scope_card_id).await?;
 
@@ -1140,18 +1371,14 @@ async fn scope_card_revoked_at_the_wallet_boundary_is_not_listed_to_an_inspectin
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
-        .update_agent_provision_config("ScopeCardAgent", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .extend(scope_card_initial_permissions());
-        })
+        .grant("ScopeCardAgent", scope_card_initial_permissions())
         .store()
         .await?;
     let caller = agent_key!("ScopeCardAgent", "revoked-lent-caller");
@@ -1160,15 +1387,7 @@ async fn scope_card_revoked_at_the_wallet_boundary_is_not_listed_to_an_inspectin
     let root_card_id = configure_scope_card_root(&authority, &component, &caller)?;
     // The callee may inspect cards through its own card, which the revocation
     // of the scope card's root does not touch.
-    let target_card = StoredCard::Polymorphic(
-        component
-            .metadata
-            .agent_type_provision_configs
-            .get(&target.agent_type)
-            .map(|config| &config.initial_permissions)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("missing sealed-scope test initial card"))?,
-    );
+    let target_card = initial_card(&component, &target.agent_type.0)?;
     let target_card_id = target_card.card_id();
     authority.add_card(target_card);
     let target_worker = executor.start_agent(&component.id, target.clone()).await?;
@@ -1202,15 +1421,14 @@ async fn scope_card_revoked_at_the_wallet_boundary_is_not_listed_to_an_inspectin
     queued?;
 
     let (listed, parent_refused) = executor
-        .invoke_and_await_agent_with_key(
+        .invoke_and_await_typed_with_key::<(bool, bool)>(
             &component,
             &caller,
             &key,
             "lend_scope_to_observer",
             params,
         )
-        .await?
-        .into_typed::<(bool, bool)>()?;
+        .await?;
     assert!(
         !listed,
         "a scope card revoked at the wallet boundary must not be listed"
@@ -1344,34 +1562,32 @@ async fn wallet_reads_survive_reconstruction(
     paused_read: usize,
     paused: PausedRead,
 ) -> anyhow::Result<()> {
-    use golem_common::model::OwnedAgentId;
-
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
     let caller = agent_key!("ScopeCardAgent", agent_name);
-    let root_card_id = configure_scope_card_root(&authority, &component, &caller)?;
-    let worker = executor.start_agent(&component.id, caller.clone()).await?;
+    let (root_card_id, worker) =
+        start_card_agent(&executor, &authority, &component, &caller).await?;
     let extra = registry_test_card();
     let extra_id = extra.card_id();
     authority.add_card(extra.clone());
     executor.queue_card_install(&worker.agent_id, extra).await?;
     assert_eq!(
         executor
-            .invoke_and_await_agent(&component, &caller, "wallet_card_count", data_value!())
-            .await?
-            .into_typed::<u32>()?,
+            .invoke_and_await_typed::<u32>(&component, &caller, "wallet_card_count", data_value!())
+            .await?,
         2
     );
 
     let unchanged = executor
-        .invoke_and_await_agent(&component, &caller, read.method(), data_value!(reads))
-        .await?
-        .into_typed::<Vec<u64>>()?;
+        .invoke_and_await_typed::<Vec<u64>>(&component, &caller, read.method(), data_value!(reads))
+        .await?;
     assert_eq!(unchanged.len(), reads as usize);
     assert!(
         unchanged.iter().all(|observed| *observed == unchanged[0]),
@@ -1380,18 +1596,16 @@ async fn wallet_reads_survive_reconstruction(
     if matches!(read, WalletRead::CardCount) {
         assert_eq!(unchanged[0], 2);
     }
-    drop(executor);
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     assert_eq!(
         executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<Vec<u64>>(
                 &component,
                 &caller,
                 "remembered_wallet_observations",
                 data_value!()
             )
-            .await?
-            .into_typed::<Vec<u64>>()?,
+            .await?,
         unchanged,
         "the unchanged-wallet reconstruction control must keep every observation"
     );
@@ -1474,18 +1688,15 @@ async fn wallet_reads_survive_reconstruction(
 
     let entries = read_whole_oplog(&owner).await;
     drop(owner);
-    drop(executor);
-
-    let executor = start_scope_card_executor(deps, &context, authority).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let reconstructed = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Vec<u64>>(
             &component,
             &caller,
             "remembered_wallet_observations",
             data_value!(),
         )
-        .await?
-        .into_typed::<Vec<u64>>()?;
+        .await?;
     assert_eq!(
         reconstructed, live,
         "reconstruction must keep the guest's observations"
@@ -1710,24 +1921,6 @@ fn is_card_decision_gap_marker(entry: &OplogEntry) -> bool {
     matches!(entry, OplogEntry::Log { message, .. } if message == CARD_DECISION_GAP_MARKER)
 }
 
-/// A concrete card derived from `parent` that grants `card:<verb>`.
-fn concrete_card_granting(parent: CardId, verb: &str) -> StoredCard {
-    StoredCard::Concrete(Card {
-        card_id: CardId::new(),
-        parent_ids: vec![parent],
-        lower_positive: vec![
-            parse_permission_fields("card", "*", "*", verb, "*").expect("valid card grant"),
-        ],
-        lower_negative: Vec::new(),
-        upper_positive: Vec::new(),
-        upper_negative: Vec::new(),
-        created_at: jiff::Timestamp::now(),
-        expires_at: None,
-        system_card: false,
-        managed_by: None,
-    })
-}
-
 /// Makes `decision`'s operation twice in one invocation and changes the caller's wallet between
 /// the two calls, where no recorded entry separates them: the agent logs a marker, which is a
 /// hint, and the test queues the card event while a gate holds the guest in the marker's append.
@@ -1743,11 +1936,11 @@ async fn card_decisions_survive_reconstruction(
     agent_name: &str,
     decision: CardDecision,
 ) -> anyhow::Result<()> {
-    use golem_common::model::OwnedAgentId;
-
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .update_agent_provision_config("ScopeCardAgent", |config| {
@@ -1760,8 +1953,8 @@ async fn card_decisions_survive_reconstruction(
         .store()
         .await?;
     let caller = agent_key!("ScopeCardAgent", agent_name);
-    let root_card_id = configure_scope_card_root(&authority, &component, &caller)?;
-    let worker = executor.start_agent(&component.id, caller.clone()).await?;
+    let (root_card_id, worker) =
+        start_card_agent(&executor, &authority, &component, &caller).await?;
     let target = agent_key!("ScopeCardAgent", format!("{agent_name}-target"));
     // An installation reaches only an existing agent, so the target exists before the call.
     let target_worker = executor.start_agent(&component.id, target.clone()).await?;
@@ -1788,7 +1981,12 @@ async fn card_decisions_survive_reconstruction(
         data_value!(decision.operation().to_string(), target_worker.agent_id),
     );
     let change_wallet_in_gap = async {
-        tokio::time::timeout(Duration::from_secs(60), gap.entered()).await?;
+        within(
+            LONG_WAIT_TIMEOUT,
+            "the gap marker append gate",
+            gap.entered(),
+        )
+        .await?;
         match decision.installed_card_verb() {
             None => {
                 owner
@@ -1797,7 +1995,7 @@ async fn card_decisions_survive_reconstruction(
                     .await?;
             }
             Some(verb) => {
-                let card = concrete_card_granting(root_card_id, verb);
+                let card = concrete_card(vec![root_card_id], verb, None);
                 authority.add_card(card.clone());
                 executor.queue_card_install(&worker.agent_id, card).await?;
             }
@@ -1840,18 +2038,15 @@ async fn card_decisions_survive_reconstruction(
     }
     drop(oplog);
     drop(owner);
-    drop(executor);
-
-    let executor = start_scope_card_executor(deps, &context, authority).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let reconstructed = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Vec<String>>(
             &component,
             &caller,
             "remembered_card_decisions",
             data_value!(),
         )
-        .await?
-        .into_typed::<Vec<String>>()?;
+        .await?;
     assert_eq!(
         reconstructed, live,
         "reconstruction must keep the outcome of each decision"
@@ -2029,25 +2224,6 @@ async fn an_install_denial_keeps_its_outcome_after_a_later_grant_on_reconstructi
     .await
 }
 
-/// A concrete card derived from `parent` that grants card inspection.
-fn concrete_inspect_card(parent: CardId, expires_at: Option<jiff::Timestamp>) -> StoredCard {
-    StoredCard::Concrete(Card {
-        card_id: CardId::new(),
-        parent_ids: vec![parent],
-        lower_positive: vec![
-            parse_permission_fields("card", "*", "*", "inspect", "*")
-                .expect("valid card inspection grant"),
-        ],
-        lower_negative: Vec::new(),
-        upper_positive: Vec::new(),
-        upper_negative: Vec::new(),
-        created_at: jiff::Timestamp::now(),
-        expires_at,
-        system_card: false,
-        managed_by: None,
-    })
-}
-
 /// The cards of a wallet as the raw `self-wallet` labels them, with their ids
 /// and parents, and the kinds the typed `permissions::wallet` reports; see
 /// `labelled_wallet` in the host-api-tests component.
@@ -2077,18 +2253,14 @@ async fn self_wallet_labels_concrete_template_and_lent_scope_cards(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
-        .update_agent_provision_config("ScopeCardAgent", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .extend(scope_card_initial_permissions());
-        })
+        .grant("ScopeCardAgent", scope_card_initial_permissions())
         .store()
         .await?;
     let caller = agent_key!("ScopeCardAgent", "labelled-wallet-caller");
@@ -2099,7 +2271,7 @@ async fn self_wallet_labels_concrete_template_and_lent_scope_cards(
     let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
     executor.start_agent(&component.id, target.clone()).await?;
 
-    let concrete_card = concrete_inspect_card(root_card, None);
+    let concrete_card = concrete_card(vec![root_card], "inspect", None);
     let concrete_card_id = SchemaCardId::from(concrete_card.card_id().0);
     authority.add_card(concrete_card.clone());
     executor
@@ -2108,9 +2280,13 @@ async fn self_wallet_labels_concrete_template_and_lent_scope_cards(
 
     // The initial card is a template card; the installed card is concrete.
     let wallet = executor
-        .invoke_and_await_agent(&component, &caller, "labelled_wallet", data_value!())
-        .await?
-        .into_typed::<LabelledWallet>()?;
+        .invoke_and_await_typed::<LabelledWallet>(
+            &component,
+            &caller,
+            "labelled_wallet",
+            data_value!(),
+        )
+        .await?;
     assert_eq!(
         labelled_cards(wallet),
         vec![
@@ -2126,14 +2302,13 @@ async fn self_wallet_labels_concrete_template_and_lent_scope_cards(
     // A callee that may inspect cards lists the lent scope card as a scope
     // entry next to its own template card.
     let wallet = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<LabelledWallet>(
             &component,
             &caller,
             "lend_scope_to_wallet_lister",
             data_value!(target_name),
         )
-        .await?
-        .into_typed::<LabelledWallet>()?;
+        .await?;
     let cards = labelled_cards(wallet);
     let [(scope_kind, scope_card_id, scope_parents), template] = cards.as_slice() else {
         panic!("the callee must list its template card and the lent scope card: {cards:?}");
@@ -2158,25 +2333,21 @@ async fn scope_card_reports_the_earliest_root_expiry_to_its_deriver_and_callee(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
-        .update_agent_provision_config("ScopeCardAgent", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .extend(scope_card_initial_permissions());
-        })
+        .grant("ScopeCardAgent", scope_card_initial_permissions())
         .store()
         .await?;
     let caller = agent_key!("ScopeCardAgent", "expiring-scope-caller");
     let target_name = "expiring-scope-target";
     let target = agent_key!("ScopeCardAgent", target_name);
-    let root_card = configure_scope_card_root(&authority, &component, &caller)?;
-    let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
+    let (root_card, caller_worker) =
+        start_card_agent(&executor, &authority, &component, &caller).await?;
     executor.start_agent(&component.id, target.clone()).await?;
 
     // The scope-card parents are, in this order, concrete cards that expire
@@ -2193,7 +2364,7 @@ async fn scope_card_reports_the_earliest_root_expiry_to_its_deriver_and_callee(
         now + jiff::SignedDuration::from_hours(3),
     ];
     for expires_at in parent_expiries {
-        let card = concrete_inspect_card(root_card, Some(expires_at));
+        let card = concrete_card(vec![root_card], "inspect", Some(expires_at));
         authority.add_card(card.clone());
         executor
             .queue_card_install(&caller_worker.agent_id, card)
@@ -2214,18 +2385,17 @@ async fn scope_card_reports_the_earliest_root_expiry_to_its_deriver_and_callee(
     ));
 
     let (earliest, scope_expiry, (listed, callee_expiry)) = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<(
+            Option<(i64, u32)>,
+            Option<(i64, u32)>,
+            (bool, Option<(i64, u32)>),
+        )>(
             &component,
             &caller,
             "expiring_scope_expiries",
             data_value!(target_name, parent_expiries),
         )
-        .await?
-        .into_typed::<(
-            Option<(i64, u32)>,
-            Option<(i64, u32)>,
-            (bool, Option<(i64, u32)>),
-        )>()?;
+        .await?;
     assert_eq!(
         earliest, expected,
         "the guest must see the expiry of the one-hour parent"
@@ -2254,69 +2424,59 @@ async fn scope_cards_reject_non_await_and_persistent_arguments(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
-        .update_agent_provision_config("ScopeCardAgent", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .extend(scope_card_initial_permissions());
-        })
+        .grant("ScopeCardAgent", scope_card_initial_permissions())
         .store()
         .await?;
     let caller = agent_key!("ScopeCardAgent", "rejection-caller");
-    configure_scope_card_root(&authority, &component, &caller)?;
-    executor.start_agent(&component.id, caller.clone()).await?;
+    start_card_agent(&executor, &authority, &component, &caller).await?;
 
     let invoke_denied = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<bool>(
             &component,
             &caller,
             "invoke_scope_is_denied",
             data_value!("rejection-target"),
         )
-        .await?
-        .into_typed::<bool>()?;
+        .await?;
     assert!(invoke_denied, "fire-and-forget scope card should be denied");
 
     let persistent_denied = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<bool>(
             &component,
             &caller,
             "persistent_scope_is_denied",
             data_value!("rejection-target"),
         )
-        .await?
-        .into_typed::<bool>()?;
+        .await?;
     assert!(
         persistent_denied,
         "a persistent card must not be accepted as the scope-card argument"
     );
 
     let persistent_async_denied = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<bool>(
             &component,
             &caller,
             "persistent_async_scope_is_denied",
             data_value!("rejection-target"),
         )
-        .await?
-        .into_typed::<bool>()?;
+        .await?;
     assert!(
         persistent_async_denied,
         "async-invoke-and-await must deny a persistent scope-card argument without trapping"
     );
 
-    drop(executor);
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let wallet_cards = executor
-        .invoke_and_await_agent(&component, &caller, "wallet_card_count", data_value!())
-        .await?
-        .into_typed::<u32>()?;
+        .invoke_and_await_typed::<u32>(&component, &caller, "wallet_card_count", data_value!())
+        .await?;
     assert!(
         wallet_cards > 0,
         "the caller must recover by replaying the recorded async scope-card denial"
@@ -2339,9 +2499,12 @@ async fn scope_cards_reject_non_await_and_persistent_arguments(
             )
             .await
             .expect_err("scheduled scope-card invocation should fail");
-        assert!(
-            error.to_string().contains("does not accept scope cards"),
-            "unexpected {method} error: {error:#}"
+        // The guest unwraps the RPC denial, so the denial text is in the trap's stderr.
+        assert_worker_error!(
+            error,
+            WorkerExecutorError::InvocationFailed { stderr, .. }
+                if stderr.contains("does not accept scope cards"),
+            "{method} must refuse the scope card"
         );
     }
 
@@ -2357,18 +2520,14 @@ async fn scope_card_revocation_removes_authority_at_the_next_boundary(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
-        .update_agent_provision_config("ScopeCardAgent", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .extend(scope_card_initial_permissions());
-        })
+        .grant("ScopeCardAgent", scope_card_initial_permissions())
         .store()
         .await?;
     let caller = agent_key!("ScopeCardAgent", "revocation-caller");
@@ -2377,55 +2536,33 @@ async fn scope_card_revocation_removes_authority_at_the_next_boundary(
     let root_card_id = configure_scope_card_root(&authority, &component, &caller)?;
     let target_worker = executor.start_agent(&component.id, target.clone()).await?;
     executor.start_agent(&component.id, caller.clone()).await?;
-    let release = executor
-        .invoke_and_await_agent(&component, &target, "create_release_promise", data_value!())
-        .await?
-        .into_typed::<PromiseId>()?;
-    let key = IdempotencyKey::fresh();
-    let params = data_value!(target_name, release.clone());
-
+    let held = hold_invocation(
+        &executor,
+        &component,
+        &target,
+        &caller,
+        "invoke_scope_after_promise",
+        |release| data_value!(target_name, release),
+    )
+    .await?;
     executor
-        .invoke_agent_with_key(
-            &component,
-            &caller,
-            &key,
-            "invoke_scope_after_promise",
-            params.clone(),
-        )
-        .await?;
-    executor
-        .wait_for_status(
-            &target_worker,
-            AgentStatus::Suspended,
-            Duration::from_secs(10),
-        )
+        .wait_for_status(&target_worker, AgentStatus::Suspended, SUSPEND_TIMEOUT)
         .await?;
     authority.revoke();
-    executor
-        .complete_promise(&executor.context.default_environment_id, &release, vec![1])
-        .await?;
 
-    let (before, after, scope_card_id) = executor
-        .invoke_and_await_agent_with_key(
-            &component,
-            &caller,
-            &key,
-            "invoke_scope_after_promise",
-            params,
-        )
-        .await?
-        .into_typed::<(bool, bool, SchemaCardId)>()?;
+    let (before, after, scope_card_id) = held
+        .release_and_await::<(bool, bool, SchemaCardId)>(&executor, &component, &caller)
+        .await?;
     assert_eq!((before, after), (true, false));
     assert_scope_absent(&executor, &component, &target, scope_card_id).await?;
 
     let target_oplog = executor
         .get_oplog(&target_worker, OplogIndex::INITIAL)
         .await?;
-    assert!(target_oplog.iter().any(|entry| matches!(
-        &entry.entry,
-        PublicOplogEntry::CardRevokedCascade(params)
-            if params.revoked_card_ids.contains(&root_card_id)
-    )));
+    assert!(
+        cascade_index(&target_oplog, root_card_id).is_some(),
+        "the target must apply the revocation of the scope card's root"
+    );
     Ok(())
 }
 
@@ -2438,131 +2575,74 @@ async fn scope_card_delivery_and_cleanup_survive_crash_replay(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
-        .update_agent_provision_config("ScopeCardAgent", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .extend(scope_card_initial_permissions());
-        })
+        .grant("ScopeCardAgent", scope_card_initial_permissions())
         .store()
         .await?;
     let caller = agent_key!("ScopeCardAgent", "replay-caller");
     let target_name = "replay-target";
     let target = agent_key!("ScopeCardAgent", target_name);
-    configure_scope_card_root(&authority, &component, &caller)?;
-    let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
+    let (_, caller_worker) = start_card_agent(&executor, &authority, &component, &caller).await?;
     let target_worker = executor.start_agent(&component.id, target.clone()).await?;
-    let release = executor
-        .invoke_and_await_agent(&component, &target, "create_release_promise", data_value!())
-        .await?
-        .into_typed::<PromiseId>()?;
-    let key = IdempotencyKey::fresh();
-    let params = data_value!(target_name, release.clone());
-
+    let held = hold_invocation(
+        &executor,
+        &component,
+        &target,
+        &caller,
+        "invoke_scope_after_promise",
+        |release| data_value!(target_name, release),
+    )
+    .await?;
     executor
-        .invoke_agent_with_key(
-            &component,
-            &caller,
-            &key,
-            "invoke_scope_after_promise",
-            params.clone(),
-        )
-        .await?;
-    executor
-        .wait_for_status(
-            &target_worker,
-            AgentStatus::Suspended,
-            Duration::from_secs(10),
-        )
+        .wait_for_status(&target_worker, AgentStatus::Suspended, SUSPEND_TIMEOUT)
         .await?;
     let caller_oplog = executor
         .get_oplog(&caller_worker, OplogIndex::INITIAL)
         .await?;
     let creation_start = caller_oplog
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(params)
-                if params.function_name == "golem::rpc::wasm-rpc::upsert" =>
-            {
-                Some(entry.oplog_index)
-            }
-            _ => None,
-        })
-        .expect("the first admitted RPC call must durably record target creation");
+        .starts_of(RPC_UPSERT)
+        .first()
+        .expect("the first admitted RPC call must durably record target creation")
+        .oplog_index;
     let creation_response = caller_oplog
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::End(params) if params.start_index == creation_start => {
-                params.response.clone()
-            }
-            _ => None,
-        })
+        .call(creation_start)
+        .end_response::<HostResponseGolemRpcCreate>()
         .expect("the creation decision must complete before RPC dispatch");
-    let creation_response = HostResponseGolemRpcCreate::from_value(creation_response.value())?;
     let persisted_fingerprint = creation_response
         .result
         .expect("the admitted creation must persist its target fingerprint");
     assert!(!persisted_fingerprint.0.is_nil());
     executor.check_oplog_is_queryable(&caller_worker).await?;
     executor.check_oplog_is_queryable(&target_worker).await?;
-    drop(executor);
-
-    let executor = start_scope_card_executor(deps, &context, authority).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     executor
-        .wait_for_status(
-            &target_worker,
-            AgentStatus::Suspended,
-            Duration::from_secs(10),
-        )
+        .wait_for_status(&target_worker, AgentStatus::Suspended, SUSPEND_TIMEOUT)
         .await?;
-    executor
-        .complete_promise(&executor.context.default_environment_id, &release, vec![1])
+    let (before, after, scope_card_id) = held
+        .release_and_await::<(bool, bool, SchemaCardId)>(&executor, &component, &caller)
         .await?;
-    let (before, after, scope_card_id) = executor
-        .invoke_and_await_agent_with_key(
-            &component,
-            &caller,
-            &key,
-            "invoke_scope_after_promise",
-            params,
-        )
-        .await?
-        .into_typed::<(bool, bool, SchemaCardId)>()?;
     assert_eq!((before, after), (true, true));
     assert_scope_absent(&executor, &component, &target, scope_card_id).await?;
     let replayed_caller_oplog = executor
         .get_oplog(&caller_worker, OplogIndex::INITIAL)
         .await?;
     let invocation_start = replayed_caller_oplog
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(params)
-                if params.function_name == "golem::rpc::wasm-rpc::invoke_and_await" =>
-            {
-                Some(entry.oplog_index)
-            }
-            _ => None,
-        })
-        .expect("the admitted RPC call must have a durable invocation Start");
+        .starts_of(RPC_INVOKE_AND_AWAIT)
+        .first()
+        .expect("the admitted RPC call must have a durable invocation Start")
+        .oplog_index;
     assert!(
         creation_start < invocation_start,
         "target creation must be durable before the invocation Start"
     );
     assert_eq!(
-        replayed_caller_oplog
-            .iter()
-            .filter(|entry| matches!(
-                &entry.entry,
-                PublicOplogEntry::Start(params)
-                    if params.function_name == "golem::rpc::wasm-rpc::upsert"
-            ))
-            .count(),
+        replayed_caller_oplog.starts_of(RPC_UPSERT).len(),
         1,
         "restart must replay the recorded creation and validate its fingerprint without appending a duplicate"
     );
@@ -2573,83 +2653,101 @@ async fn scope_card_delivery_and_cleanup_survive_crash_replay(
 
 #[test]
 #[timeout("2m")]
-async fn outbound_rpc_create_requires_whole_agent_authority_for_the_concrete_child(
+async fn outbound_rpc_create_requires_whole_agent_authority_for_the_concrete_child_with_a_wildcard_grant(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    for resource in ["*", "get_self_uri"] {
-        let context = TestContext::new(last_unique_id);
-        let authority = Arc::new(ScopeCardAuthority::default());
-        let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
-        let allowed_child = crate::agent::keyed_agent_id(
-            context.default_environment_id,
-            &agent_key!("GolemHostApi", "allowed-child"),
+    outbound_rpc_create_for_a_concrete_child_invoke_grant(last_unique_id, deps, host_api_tests, "*")
+        .await
+}
+
+#[test]
+#[timeout("2m")]
+async fn outbound_rpc_create_requires_whole_agent_authority_for_the_concrete_child_with_a_method_grant(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    outbound_rpc_create_for_a_concrete_child_invoke_grant(
+        last_unique_id,
+        deps,
+        host_api_tests,
+        "get_self_uri",
+    )
+    .await
+}
+
+/// Calls an allowed and another child over RPC from a caller whose card grants invocation of the
+/// allowed child for `resource` only. Only a whole-agent grant lets the RPC create the child.
+async fn outbound_rpc_create_for_a_concrete_child_invoke_grant(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    host_api_tests: &PrecompiledComponent,
+    resource: &str,
+) -> anyhow::Result<()> {
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
+    let allowed_child = crate::agent::keyed_agent_id(
+        context.default_environment_id,
+        &agent_key!("GolemHostApi", "allowed-child"),
+    );
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .unique()
+        .without_default_host_permissions("GolemHostApi")
+        .update_agent_provision_config("GolemHostApi", only_self_view)
+        .grant(
+            "GolemHostApi",
+            [parse_polymorphic_permission(&format!(
+                "agent(?component/{}) @ * : invoke : {resource}",
+                allowed_child.agent_id
+            ))
+            .expect("valid concrete-child invocation permission")],
+        )
+        .store()
+        .await?;
+    let caller = agent_key!("GolemHostApi", "concrete-create-caller");
+    start_card_agent(&executor, &authority, &component, &caller).await?;
+    for name in ["allowed-child", "other-child"] {
+        let child = crate::agent::keyed_agent_id(
+            component.environment_id,
+            &agent_key!("GolemHostApi", name),
         );
-        let component = executor
-            .component_dep(&context.default_environment_id, host_api_tests)
-            .unique()
-            .without_default_host_permissions("GolemHostApi")
-            .update_agent_provision_config("GolemHostApi", |config| {
-                config
-                    .initial_permissions
-                    .lower_bound
-                    .positive
-                    .retain(|permission| {
-                        !matches!(permission, PolymorphicPermissionPattern::Agent(_))
-                    });
-                config.initial_permissions.lower_bound.positive.extend([
-                    parse_polymorphic_permission("agent(?agent) @ * : view : *")
-                        .expect("valid self-view permission"),
-                    parse_polymorphic_permission(&format!(
-                        "agent(?component/{}) @ * : invoke : {resource}",
-                        allowed_child.agent_id
-                    ))
-                    .expect("valid concrete-child invocation permission"),
-                ]);
-            })
-            .store()
+        let result = executor
+            .invoke_and_await_typed::<Result<(), String>>(
+                &component,
+                &caller,
+                "outbound_agent_rpc_invoke_and_await_result",
+                data_value!("GolemHostApi", name, "get_self_uri"),
+            )
             .await?;
-        let caller = agent_key!("GolemHostApi", "concrete-create-caller");
-        configure_scope_card_root(&authority, &component, &caller)?;
-        executor.start_agent(&component.id, caller.clone()).await?;
-        for name in ["allowed-child", "other-child"] {
-            let child = crate::agent::keyed_agent_id(
-                component.environment_id,
-                &agent_key!("GolemHostApi", name),
+        let allowed = resource == "*" && name == "allowed-child";
+        if allowed {
+            assert_eq!(result, Ok(()));
+            assert!(executor.get_worker_metadata_opt(&child).await?.is_some());
+            let history = executor.stored_oplog(&child.agent_id).await;
+            assert_eq!(
+                history
+                    .iter()
+                    .filter(|entry| matches!(entry, OplogEntry::AgentInvocationStarted { .. }))
+                    .count(),
+                2,
+                "one constructor and one method must execute"
             );
-            let result = executor
-                .invoke_and_await_agent(
-                    &component,
-                    &caller,
-                    "outbound_agent_rpc_invoke_and_await_result",
-                    data_value!("GolemHostApi", name, "get_self_uri"),
-                )
-                .await?
-                .into_typed::<Result<(), String>>()?;
-            let allowed = resource == "*" && name == "allowed-child";
-            if allowed {
-                assert_eq!(result, Ok(()));
-                assert!(executor.get_worker_metadata_opt(&child).await?.is_some());
-                let history = executor.stored_oplog(&child.agent_id).await;
-                assert_eq!(
-                    history
-                        .iter()
-                        .filter(|entry| matches!(entry, OplogEntry::AgentInvocationStarted { .. }))
-                        .count(),
-                    2,
-                    "one constructor and one method must execute"
-                );
-            } else {
-                assert!(
-                    result.as_ref().is_err_and(|error| error.contains("Denied")),
-                    "resource={resource}, child={name}: {result:?}"
-                );
-                assert!(executor.get_worker_metadata_opt(&child).await?.is_none());
-            }
+        } else {
+            assert_guest_error(
+                &result,
+                denied,
+                &format!("resource={resource}, child={name}"),
+            );
+            assert!(executor.get_worker_metadata_opt(&child).await?.is_none());
         }
-        executor.shutdown_and_wait_for_invocation_loops().await?;
     }
+    executor.shutdown_and_wait_for_invocation_loops().await?;
     Ok(())
 }
 
@@ -2661,29 +2759,22 @@ async fn rpc_with_only_a_type_invoke_grant(
     host_api_tests: &PrecompiledComponent,
     type_grant: Option<&str>,
 ) -> anyhow::Result<(Result<(), String>, Result<(), String>)> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let type_grant = type_grant
         .map(|grant| parse_polymorphic_permission(grant).expect("valid type invoke grant"));
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .without_default_host_permissions("GolemHostApi")
-        .update_agent_provision_config("GolemHostApi", |config| {
-            let positive = &mut config.initial_permissions.lower_bound.positive;
-            positive
-                .retain(|permission| !matches!(permission, PolymorphicPermissionPattern::Agent(_)));
-            positive.push(
-                parse_polymorphic_permission("agent(?agent) @ * : view : *")
-                    .expect("valid self-view permission"),
-            );
-            positive.extend(type_grant);
-        })
+        .update_agent_provision_config("GolemHostApi", only_self_view)
+        .grant("GolemHostApi", type_grant)
         .store()
         .await?;
     let caller = agent_key!("GolemHostApi", "type-grant-rpc-caller");
-    configure_scope_card_root(&authority, &component, &caller)?;
-    executor.start_agent(&component.id, caller.clone()).await?;
+    start_card_agent(&executor, &authority, &component, &caller).await?;
     let unkeyed_target = executor
         .create_unkeyed_agent(
             &component.id,
@@ -2694,23 +2785,21 @@ async fn rpc_with_only_a_type_invoke_grant(
         .await?;
 
     let unkeyed = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<(), String>>(
             &component,
             &caller,
             "outbound_agent_rpc_invoke_by_id_and_await_result",
             data_value!("GolemHostApi", unkeyed_target.agent_id.0, "get_self_uri"),
         )
-        .await?
-        .into_typed::<Result<(), String>>()?;
+        .await?;
     let keyed = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<(), String>>(
             &component,
             &caller,
             "outbound_agent_rpc_invoke_and_await_result",
             data_value!("GolemHostApi", "type-grant-rpc-target", "get_self_uri"),
         )
-        .await?
-        .into_typed::<Result<(), String>>()?;
+        .await?;
     executor.shutdown_and_wait_for_invocation_loops().await?;
     Ok((unkeyed, keyed))
 }
@@ -2758,9 +2847,10 @@ async fn unkeyed_rpc_target_is_denied_without_an_invoke_grant(
     let (unkeyed, keyed) =
         rpc_with_only_a_type_invoke_grant(last_unique_id, deps, host_api_tests, None).await?;
     for (target, result) in [("unkeyed", unkeyed), ("keyed", keyed)] {
-        assert!(
-            result.as_ref().is_err_and(|error| error.contains("Denied")),
-            "RPC to a {target} agent without an invoke grant must be denied, got {result:?}"
+        assert_guest_error(
+            &result,
+            denied,
+            &format!("RPC to a {target} agent without an invoke grant must be denied"),
         );
     }
     Ok(())
@@ -2775,46 +2865,37 @@ async fn outbound_rpc_denial_replays_without_activating_the_target(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .without_default_host_permissions("GolemHostApi")
-        .update_agent_provision_config("GolemHostApi", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .retain(|permission| !matches!(permission, PolymorphicPermissionPattern::Agent(_)));
-            config.initial_permissions.lower_bound.positive.push(
-                parse_polymorphic_permission("agent(?agent) @ * : view : *")
-                    .expect("valid self-view permission"),
-            );
-        })
+        .update_agent_provision_config("GolemHostApi", only_self_view)
         .store()
         .await?;
     let caller = agent_key!("GolemHostApi", "durable-rpc-denial-caller");
     let target = agent_key!("GolemHostApi", "durable-rpc-denial-target");
     let target_id = crate::agent::keyed_agent_id(component.environment_id, &target);
-    configure_scope_card_root(&authority, &component, &caller)?;
-    let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
+    let (_, caller_worker) = start_card_agent(&executor, &authority, &component, &caller).await?;
     let invocation_key = IdempotencyKey::fresh();
     let params = data_value!("GolemHostApi", "durable-rpc-denial-target", "get_self_uri");
 
     let denied = executor
-        .invoke_and_await_agent_with_key(
+        .invoke_and_await_typed_with_key::<Result<(), String>>(
             &component,
             &caller,
             &invocation_key,
             "outbound_agent_rpc_invoke_and_await_result",
             params.clone(),
         )
-        .await?
-        .into_typed::<Result<(), String>>()?;
-    assert!(
-        denied.as_ref().is_err_and(|error| error.contains("Denied")),
-        "outbound RPC must return a typed denial, got {denied:?}"
+        .await?;
+    assert_guest_error(
+        &denied,
+        self::denied,
+        "outbound RPC must return a typed denial",
     );
     assert!(
         executor
@@ -2827,60 +2908,40 @@ async fn outbound_rpc_denial_replays_without_activating_the_target(
     let caller_oplog = executor
         .get_oplog(&caller_worker, OplogIndex::INITIAL)
         .await?;
-    let creation_starts: Vec<_> = caller_oplog
-        .iter()
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(params)
-                if params.function_name == "golem::rpc::wasm-rpc::upsert" =>
-            {
-                Some((entry.oplog_index, params.request.clone()))
-            }
-            _ => None,
-        })
-        .collect();
+    let creation_starts = caller_oplog.starts_of(RPC_UPSERT);
     assert_eq!(creation_starts.len(), 1);
-    let (creation_start, creation_request) = &creation_starts[0];
-    let creation_request = creation_request
+    let PublicOplogEntry::Start(creation) = &creation_starts[0].entry else {
+        unreachable!("starts_of returns Start entries")
+    };
+    let creation_request = creation
+        .request
         .as_ref()
         .expect("creation Start must persist its target");
     let creation_request = HostRequestGolemRpcCreate::from_value(creation_request.value())?;
     assert_eq!(creation_request.remote_agent_id, target_id.agent_id);
     let creation_response = caller_oplog
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::End(params) if params.start_index == *creation_start => {
-                params.response.clone()
-            }
-            _ => None,
-        })
+        .call(creation_starts[0].oplog_index)
+        .end_response::<HostResponseGolemRpcCreate>()
         .expect("creation denial must have a durable End response");
-    let creation_response = HostResponseGolemRpcCreate::from_value(creation_response.value())?;
     assert!(matches!(
         creation_response.result,
         Err(SerializableRpcError::Denied { .. })
     ));
     assert!(
-        caller_oplog.iter().all(|entry| !matches!(
-            &entry.entry,
-            PublicOplogEntry::Start(params)
-                if params.function_name == "golem::rpc::wasm-rpc::invoke_and_await"
-        )),
+        caller_oplog.starts_of(RPC_INVOKE_AND_AWAIT).is_empty(),
         "a denied creation must not open the invocation durable call"
     );
-    drop(executor);
-
     authority.revoke();
-    let executor = start_scope_card_executor(deps, &context, authority).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let replayed = executor
-        .invoke_and_await_agent_with_key(
+        .invoke_and_await_typed_with_key::<Result<(), String>>(
             &component,
             &caller,
             &invocation_key,
             "outbound_agent_rpc_invoke_and_await_result",
             params,
         )
-        .await?
-        .into_typed::<Result<(), String>>()?;
+        .await?;
     assert_eq!(replayed, denied);
     assert!(
         executor
@@ -2893,14 +2954,7 @@ async fn outbound_rpc_denial_replays_without_activating_the_target(
         .get_oplog(&caller_worker, OplogIndex::INITIAL)
         .await?;
     assert_eq!(
-        replayed_caller_oplog
-            .iter()
-            .filter(|entry| matches!(
-                &entry.entry,
-                PublicOplogEntry::Start(params)
-                    if params.function_name == "golem::rpc::wasm-rpc::upsert"
-            ))
-            .count(),
+        replayed_caller_oplog.starts_of(RPC_UPSERT).len(),
         1,
         "replay must consume the recorded denial without appending another creation decision"
     );
@@ -2916,70 +2970,59 @@ async fn queued_wallet_revocation_updates_cached_authorization_at_boundary(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
-        .update_agent_provision_config("ScopeCardAgent", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .extend(scope_card_initial_permissions());
-        })
+        .grant("ScopeCardAgent", scope_card_initial_permissions())
         .store()
         .await?;
     let caller = agent_key!("ScopeCardAgent", "wallet-revocation-caller");
-    let root_card_id = configure_scope_card_root(&authority, &component, &caller)?;
-    let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
+    let (root_card_id, caller_worker) =
+        start_card_agent(&executor, &authority, &component, &caller).await?;
 
     assert_eq!(
         executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<Option<String>>(
                 &component,
                 &caller,
                 "derive_from_wallet_denial",
                 data_value!(),
             )
-            .await?
-            .into_typed::<Option<String>>()?,
+            .await?,
         None,
         "the cached surface must initially authorize wallet derivation"
     );
 
-    authority.revoke();
-    executor
-        .queue_card_revocation(&caller_worker.agent_id, root_card_id)
-        .await?;
+    revoke_and_queue(&executor, &authority, &caller_worker, root_card_id).await?;
 
     let denial = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Option<String>>(
             &component,
             &caller,
             "derive_from_wallet_denial",
             data_value!(),
         )
         .await?
-        .into_typed::<Option<String>>()?
         .expect("the queued revocation must deny wallet derivation");
     assert!(
         denial.contains("NotPermitted") && denial.contains("card:derive is not permitted"),
         "unexpected wallet derivation denial: {denial}"
     );
 
-    drop(executor);
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let caller_worker = crate::agent::keyed_agent_id(component.environment_id, &caller);
     let replayed_denial = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Option<String>>(
             &component,
             &caller,
             "derive_from_wallet_denial",
             data_value!(),
         )
-        .await?
-        .into_typed::<Option<String>>()?;
+        .await?;
     assert!(
         replayed_denial.is_some(),
         "the caller must replay its earlier denials and stay denied after recovery"
@@ -2988,11 +3031,10 @@ async fn queued_wallet_revocation_updates_cached_authorization_at_boundary(
     let oplog = executor
         .get_oplog(&caller_worker, OplogIndex::INITIAL)
         .await?;
-    assert!(oplog.iter().any(|entry| matches!(
-        &entry.entry,
-        PublicOplogEntry::CardRevokedCascade(params)
-            if params.revoked_card_ids.contains(&root_card_id)
-    )));
+    assert!(
+        cascade_index(&oplog, root_card_id).is_some(),
+        "the caller must apply the revocation of its root card"
+    );
     Ok(())
 }
 
@@ -3005,78 +3047,48 @@ async fn revoke_does_not_use_authority_revoked_before_its_boundary(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
-        .update_agent_provision_config("ScopeCardAgent", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .extend(scope_card_initial_permissions());
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .push(parse_polymorphic_permission("card(*) @ * : revoke : *").unwrap());
-        })
+        .grant("ScopeCardAgent", scope_card_initial_permissions())
+        .grant(
+            "ScopeCardAgent",
+            parse_grants(&["card(*) @ * : revoke : *"]),
+        )
         .store()
         .await?;
     let caller = agent_key!("ScopeCardAgent", "stale-revoke-authority-caller");
-    let authority_card_id = configure_scope_card_root(&authority, &component, &caller)?;
-    let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
+    let (authority_card_id, caller_worker) =
+        start_card_agent(&executor, &authority, &component, &caller).await?;
     let target_card = registry_test_card();
     let target_card_id = target_card.card_id();
     authority.add_card(target_card.clone());
     executor
         .queue_card_install(&caller_worker.agent_id, target_card)
         .await?;
-    let release = executor
-        .invoke_and_await_agent(&component, &caller, "create_release_promise", data_value!())
-        .await?
-        .into_typed::<PromiseId>()?;
-    let key = IdempotencyKey::fresh();
-    let params = data_value!(SchemaCardId::from(target_card_id.0), release.clone());
-
+    let held = hold_invocation(
+        &executor,
+        &component,
+        &caller,
+        &caller,
+        "revoke_card_after_promise_is_denied",
+        |release| data_value!(SchemaCardId::from(target_card_id.0), release),
+    )
+    .await?;
     executor
-        .invoke_agent_with_key(
-            &component,
-            &caller,
-            &key,
-            "revoke_card_after_promise_is_denied",
-            params.clone(),
-        )
-        .await?;
-    executor
-        .wait_for_status(
-            &caller_worker,
-            AgentStatus::Suspended,
-            Duration::from_secs(10),
-        )
+        .wait_for_status(&caller_worker, AgentStatus::Suspended, SUSPEND_TIMEOUT)
         .await?;
 
     authority.reset_check_cards_count();
-    authority.revoke();
-    executor
-        .queue_card_revocation(&caller_worker.agent_id, authority_card_id)
-        .await?;
-    executor
-        .complete_promise(&executor.context.default_environment_id, &release, vec![1])
-        .await?;
+    revoke_and_queue(&executor, &authority, &caller_worker, authority_card_id).await?;
 
     assert!(
-        executor
-            .invoke_and_await_agent_with_key(
-                &component,
-                &caller,
-                &key,
-                "revoke_card_after_promise_is_denied",
-                params,
-            )
-            .await?
-            .into_typed::<bool>()?,
+        held.release_and_await::<bool>(&executor, &component, &caller)
+            .await?,
         "revoked authority must not authorize revoking a separately possessed card"
     );
     assert_eq!(
@@ -3091,14 +3103,13 @@ async fn revoke_does_not_use_authority_revoked_before_its_boundary(
     );
 
     let target_is_still_installed = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<bool>(
             &component,
             &caller,
             "has_card",
             data_value!(SchemaCardId::from(target_card_id.0)),
         )
-        .await?
-        .into_typed::<bool>()?;
+        .await?;
     assert!(
         target_is_still_installed,
         "the denied target must remain installed"
@@ -3107,11 +3118,10 @@ async fn revoke_does_not_use_authority_revoked_before_its_boundary(
     let oplog = executor
         .get_oplog(&caller_worker, OplogIndex::INITIAL)
         .await?;
-    assert!(oplog.iter().any(|entry| matches!(
-        &entry.entry,
-        PublicOplogEntry::CardRevokedCascade(params)
-            if params.revoked_card_ids.contains(&authority_card_id)
-    )));
+    assert!(
+        cascade_index(&oplog, authority_card_id).is_some(),
+        "the caller must apply the revocation of its authority card"
+    );
     Ok(())
 }
 
@@ -3124,16 +3134,18 @@ async fn ephemeral_guest_revoke_publishes_its_cascade_before_the_revoke_complete
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
-        .update_agent_provision_config("EphemeralScopeCardAgent", |config| {
-            let positive = &mut config.initial_permissions.lower_bound.positive;
-            positive.extend(scope_card_initial_permissions());
-            positive.push(parse_polymorphic_permission("card(*) @ * : revoke : *").unwrap());
-        })
+        .grant("EphemeralScopeCardAgent", scope_card_initial_permissions())
+        .grant(
+            "EphemeralScopeCardAgent",
+            parse_grants(&["card(*) @ * : revoke : *"]),
+        )
         .store()
         .await?;
     let logical_agent = agent_key!("EphemeralScopeCardAgent", "guest-revoke-publication");
@@ -3216,40 +3228,41 @@ async fn queued_wallet_revocation_precedes_the_next_accessor_start(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
-        .update_agent_provision_config("ScopeCardAgent", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .extend(scope_card_initial_permissions());
-        })
+        .grant("ScopeCardAgent", scope_card_initial_permissions())
         .store()
         .await?;
     let caller = agent_key!("ScopeCardAgent", "accessor-revocation-caller");
-    let root_card_id = configure_scope_card_root(&authority, &component, &caller)?;
-    let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
+    let (root_card_id, caller_worker) =
+        start_card_agent(&executor, &authority, &component, &caller).await?;
     let release = executor
-        .invoke_and_await_agent(&component, &caller, "create_release_promise", data_value!())
-        .await?
-        .into_typed::<PromiseId>()?;
+        .invoke_and_await_typed::<PromiseId>(
+            &component,
+            &caller,
+            "create_release_promise",
+            data_value!(),
+        )
+        .await?;
     executor
         .complete_promise(&executor.context.default_environment_id, &release, vec![1])
         .await?;
 
-    authority.revoke();
-    executor
-        .queue_card_revocation(&caller_worker.agent_id, root_card_id)
-        .await?;
+    revoke_and_queue(&executor, &authority, &caller_worker, root_card_id).await?;
     assert!(
         executor
-            .invoke_and_await_agent(&component, &caller, "await_release", data_value!(release))
+            .invoke_and_await_typed::<bool>(
+                &component,
+                &caller,
+                "await_release",
+                data_value!(release)
+            )
             .await?
-            .into_typed::<bool>()?
     );
 
     let oplog = executor
@@ -3269,16 +3282,7 @@ async fn queued_wallet_revocation_precedes_the_next_accessor_start(
             _ => None,
         })
         .expect("the revocation must have a durable arrival record");
-    let cascade_index = oplog
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::CardRevokedCascade(params)
-                if params.revoked_card_ids.contains(&root_card_id) =>
-            {
-                Some(entry.oplog_index)
-            }
-            _ => None,
-        })
+    let cascade_index = cascade_index(&oplog, root_card_id)
         .expect("the accessor boundary must apply the queued revocation");
     let next_start_index = oplog
         .iter()
@@ -3303,27 +3307,26 @@ async fn accessor_boundary_preserves_install_before_revoke_order(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
-        .update_agent_provision_config("ScopeCardAgent", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .extend(scope_card_initial_permissions());
-        })
+        .grant("ScopeCardAgent", scope_card_initial_permissions())
         .store()
         .await?;
     let caller = agent_key!("ScopeCardAgent", "accessor-install-revoke-order");
-    configure_scope_card_root(&authority, &component, &caller)?;
-    let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
+    let (_, caller_worker) = start_card_agent(&executor, &authority, &component, &caller).await?;
     let release = executor
-        .invoke_and_await_agent(&component, &caller, "create_release_promise", data_value!())
-        .await?
-        .into_typed::<PromiseId>()?;
+        .invoke_and_await_typed::<PromiseId>(
+            &component,
+            &caller,
+            "create_release_promise",
+            data_value!(),
+        )
+        .await?;
     executor
         .complete_promise(&executor.context.default_environment_id, &release, vec![1])
         .await?;
@@ -3339,15 +3342,18 @@ async fn accessor_boundary_preserves_install_before_revoke_order(
 
     assert!(
         executor
-            .invoke_and_await_agent(&component, &caller, "await_release", data_value!(release))
+            .invoke_and_await_typed::<bool>(
+                &component,
+                &caller,
+                "await_release",
+                data_value!(release)
+            )
             .await?
-            .into_typed::<bool>()?
     );
 
     let wallet_card_count = executor
-        .invoke_and_await_agent(&component, &caller, "wallet_card_count", data_value!())
-        .await?
-        .into_typed::<u32>()?;
+        .invoke_and_await_typed::<u32>(&component, &caller, "wallet_card_count", data_value!())
+        .await?;
     assert_eq!(
         wallet_card_count, 0,
         "an install followed by a revoke must leave the card revoked"
@@ -3364,27 +3370,26 @@ async fn runtime_card_audit_recovers_after_unrelated_committed_hint(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
-        .update_agent_provision_config("ScopeCardAgent", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .extend(scope_card_initial_permissions());
-        })
+        .grant("ScopeCardAgent", scope_card_initial_permissions())
         .store()
         .await?;
     let caller = agent_key!("ScopeCardAgent", "audit-recovery-after-hint");
-    configure_scope_card_root(&authority, &component, &caller)?;
-    let worker = executor.start_agent(&component.id, caller.clone()).await?;
+    let (_, worker) = start_card_agent(&executor, &authority, &component, &caller).await?;
     let release = executor
-        .invoke_and_await_agent(&component, &caller, "create_release_promise", data_value!())
-        .await?
-        .into_typed::<PromiseId>()?;
+        .invoke_and_await_typed::<PromiseId>(
+            &component,
+            &caller,
+            "create_release_promise",
+            data_value!(),
+        )
+        .await?;
     let key = IdempotencyKey::fresh();
     let mut gate = executor.gate_next_call_end(&worker.agent_id, true).await;
     executor
@@ -3397,7 +3402,7 @@ async fn runtime_card_audit_recovers_after_unrelated_committed_hint(
         )
         .await?;
     let start = loop {
-        tokio::time::timeout(Duration::from_secs(10), gate.entered()).await?;
+        within(GATE_TIMEOUT, "the next call End gate", gate.entered()).await?;
         let start = gate.start_index();
         let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
         if entries.iter().any(|entry| {
@@ -3438,22 +3443,19 @@ async fn runtime_card_audit_recovers_after_unrelated_committed_hint(
     gate.abort();
     executor.shutdown_and_wait_for_invocation_loops().await?;
     drop(gate);
-    drop(executor);
-
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     executor
         .complete_promise(&executor.context.default_environment_id, &release, vec![1])
         .await?;
     executor
-        .invoke_and_await_agent_with_key(
+        .invoke_and_await_typed_with_key::<SchemaCardId>(
             &component,
             &caller,
             &key,
             "derive_before_promise",
             data_value!(release),
         )
-        .await?
-        .into_typed::<SchemaCardId>()?;
+        .await?;
     executor
         .invoke_and_await_agent_with_key(
             &component,
@@ -3463,23 +3465,13 @@ async fn runtime_card_audit_recovers_after_unrelated_committed_hint(
             data_value!(),
         )
         .await?;
-    executor.shutdown_and_wait_for_invocation_loops().await?;
-    drop(executor);
-
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let executor = executor.restart(Teardown::Shutdown).await?;
     executor
         .invoke_and_await_agent(&component, &caller, "wallet_card_count", data_value!())
         .await?;
     let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
     assert_eq!(authority.create_card_count.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        entries
-            .iter()
-            .filter(|entry| matches!(&entry.entry,
-        PublicOplogEntry::End(params) if params.start_index == start))
-            .count(),
-        1
-    );
+    assert_eq!(entries.call(start).ends.len(), 1);
     assert_eq!(
         entries
             .iter()
@@ -3499,58 +3491,36 @@ async fn replayed_wallet_authorization_uses_pinned_cards_until_live_transition(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
-        .update_agent_provision_config("ScopeCardAgent", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .extend(scope_card_initial_permissions());
-        })
+        .grant("ScopeCardAgent", scope_card_initial_permissions())
         .store()
         .await?;
     let caller = agent_key!("ScopeCardAgent", "wallet-replay-caller");
-    configure_scope_card_root(&authority, &component, &caller)?;
-    let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
-    let release = executor
-        .invoke_and_await_agent(&component, &caller, "create_release_promise", data_value!())
-        .await?
-        .into_typed::<PromiseId>()?;
-    let key = IdempotencyKey::fresh();
-    let params = data_value!(release.clone());
-
+    let (_, caller_worker) = start_card_agent(&executor, &authority, &component, &caller).await?;
+    let held = hold_invocation(
+        &executor,
+        &component,
+        &caller,
+        &caller,
+        "derive_before_promise",
+        |release| data_value!(release),
+    )
+    .await?;
     executor
-        .invoke_agent_with_key(
-            &component,
-            &caller,
-            &key,
-            "derive_before_promise",
-            params.clone(),
-        )
+        .wait_for_status(&caller_worker, AgentStatus::Suspended, SUSPEND_TIMEOUT)
         .await?;
-    executor
-        .wait_for_status(
-            &caller_worker,
-            AgentStatus::Suspended,
-            Duration::from_secs(10),
-        )
-        .await?;
-    drop(executor);
-
     authority.revoke();
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     authority.reset_check_cards_count();
-    executor
-        .complete_promise(&executor.context.default_environment_id, &release, vec![1])
+    let _derived_card_id = held
+        .release_and_await::<SchemaCardId>(&executor, &component, &caller)
         .await?;
-    let _derived_card_id = executor
-        .invoke_and_await_agent_with_key(&component, &caller, &key, "derive_before_promise", params)
-        .await?
-        .into_typed::<SchemaCardId>()?;
 
     // The awaited promise completes inside the host call that ends replay, so the invocation
     // result is published before the worker reaches its next card-event boundary and runs the
@@ -3565,14 +3535,13 @@ async fn replayed_wallet_authorization_uses_pinned_cards_until_live_transition(
         "replay must not query registry liveness; only the replay-to-live transition may do so"
     );
     let denial = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Option<String>>(
             &component,
             &caller,
             "derive_from_wallet_denial",
             data_value!(),
         )
         .await?
-        .into_typed::<Option<String>>()?
         .expect("the revoked card must stop authorizing new live invocations");
     assert!(
         denial.contains("NotPermitted") && denial.contains("card:derive is not permitted"),
@@ -3592,36 +3561,25 @@ async fn tool_card_derivations_freeze_aliases_across_reconstruction(
 ) -> anyhow::Result<()> {
     use golem_common::model::tool::ToolName;
     use golem_common::schema::tool::{Doc, OptionShape, OptionSpec};
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
     let service = Arc::new(TestEnvironmentStateService::default());
-    let authority_for_service = authority.clone();
-    let overrides = TestExecutorOverrides {
-        environment_state_service: Some(service.clone()),
-        create_card_service: Some(Arc::new(move || {
-            Arc::new(ScopeCardService {
-                authority: authority_for_service.clone(),
-            })
-        })),
-        ..Default::default()
-    };
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
-    let component =
-        executor
-            .component_dep(&context.default_environment_id, host_api_tests)
-            .name("tool-card-replay")
-            .update_agent_provision_config("ScopeCardAgent", |config| {
-                config
-                    .initial_permissions
-                    .lower_bound
-                    .positive
-                    .extend(scope_card_initial_permissions());
-                config.initial_permissions.lower_bound.positive.push(
-                    parse_polymorphic_permission("tool(*/*/*/*/*) @ * : invoke : *").unwrap(),
-                );
-            })
-            .store()
-            .await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start_with(deps, TestContext::new(last_unique_id), |overrides| {
+        overrides.with_environment_state(&service)
+    })
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .name("tool-card-replay")
+        .grant("ScopeCardAgent", scope_card_initial_permissions())
+        .grant(
+            "ScopeCardAgent",
+            parse_grants(&["tool(*/*/*/*/*) @ * : invoke : *"]),
+        )
+        .store()
+        .await?;
     let tool_component = ComponentId::new();
     let state = |revision, long: &str| {
         let mut state = deployment_state(
@@ -3655,35 +3613,25 @@ async fn tool_card_derivations_freeze_aliases_across_reconstruction(
             });
         state
     };
-    service.set_tool_deployment(
-        context.default_environment_id,
-        component.id,
-        component.revision,
-        Some(state(1, "path")),
-    );
+    service.deploy_tools(&component, state(1, "path"));
     let caller = agent_key!("ScopeCardAgent", "tool-cards");
-    configure_scope_card_root(&authority, &component, &caller)?;
-    let worker = executor.start_agent(&component.id, caller.clone()).await?;
-    let release = executor
-        .invoke_and_await_agent(&component, &caller, "create_release_promise", data_value!())
-        .await?
-        .into_typed::<PromiseId>()?;
-    let key = IdempotencyKey::fresh();
-    let params = data_value!(
-        "test@golem/test-app/test-env/tool-card-replay/tool".to_string(),
-        release.clone()
-    );
+    let (_, worker) = start_card_agent(&executor, &authority, &component, &caller).await?;
+    let held = hold_invocation(
+        &executor,
+        &component,
+        &caller,
+        &caller,
+        "derive_tool_cards_before_promise",
+        |release| {
+            data_value!(
+                "test@golem/test-app/test-env/tool-card-replay/tool".to_string(),
+                release
+            )
+        },
+    )
+    .await?;
     executor
-        .invoke_agent_with_key(
-            &component,
-            &caller,
-            &key,
-            "derive_tool_cards_before_promise",
-            params.clone(),
-        )
-        .await?;
-    executor
-        .wait_for_status(&worker, AgentStatus::Suspended, Duration::from_secs(15))
+        .wait_for_status(&worker, AgentStatus::Suspended, LONG_SUSPEND_TIMEOUT)
         .await?;
     assert_eq!(
         service.tool_deployment_calls(),
@@ -3692,28 +3640,12 @@ async fn tool_card_derivations_freeze_aliases_across_reconstruction(
     );
     let created_count = authority.create_card_count.load(Ordering::SeqCst);
     assert_eq!(created_count, 3);
-    drop(executor);
 
-    service.set_tool_deployment(
-        context.default_environment_id,
-        component.id,
-        component.revision,
-        Some(state(2, "output")),
-    );
-    let executor = start_with_overrides(deps, &context, overrides).await?;
-    executor
-        .complete_promise(&executor.context.default_environment_id, &release, vec![1])
+    service.deploy_tools(&component, state(2, "output"));
+    let executor = executor.restart(Teardown::Drop).await?;
+    let resources = held
+        .release_and_await::<Vec<String>>(&executor, &component, &caller)
         .await?;
-    let resources = executor
-        .invoke_and_await_agent_with_key(
-            &component,
-            &caller,
-            &key,
-            "derive_tool_cards_before_promise",
-            params,
-        )
-        .await?
-        .into_typed::<Vec<String>>()?;
     assert_eq!(
         resources,
         [
@@ -3747,32 +3679,26 @@ async fn repeated_authorization_does_not_revalidate_wallet_or_scope_roots(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
-        .update_agent_provision_config("ScopeCardAgent", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .extend(scope_card_initial_permissions());
-        })
+        .grant("ScopeCardAgent", scope_card_initial_permissions())
         .store()
         .await?;
     let caller = agent_key!("ScopeCardAgent", "authorization-cost-caller");
     let target_name = "authorization-cost-target";
     let target = agent_key!("ScopeCardAgent", target_name);
-    configure_scope_card_root(&authority, &component, &caller)?;
-    executor.start_agent(&component.id, caller.clone()).await?;
+    start_card_agent(&executor, &authority, &component, &caller).await?;
     executor.start_agent(&component.id, target).await?;
 
     authority.reset_check_cards_count();
     let wallet_card_count = executor
-        .invoke_and_await_agent(&component, &caller, "wallet_card_count", data_value!())
-        .await?
-        .into_typed::<u32>()?;
+        .invoke_and_await_typed::<u32>(&component, &caller, "wallet_card_count", data_value!())
+        .await?;
     assert_eq!(wallet_card_count, 1);
     let introspection_checks = authority.check_cards_count();
     assert!(introspection_checks > 0);
@@ -3780,14 +3706,13 @@ async fn repeated_authorization_does_not_revalidate_wallet_or_scope_roots(
     authority.reset_check_cards_count();
     assert!(
         executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<bool>(
                 &component,
                 &caller,
                 "authorize_repeatedly",
                 data_value!(5u32),
             )
             .await?
-            .into_typed::<bool>()?
     );
     // The inspection that selects the retained grant and each of the five repeated inspections
     // record one liveness check of their own handle.
@@ -3800,14 +3725,13 @@ async fn repeated_authorization_does_not_revalidate_wallet_or_scope_roots(
     authority.reset_check_cards_count();
     assert!(
         executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<bool>(
                 &component,
                 &caller,
                 "repeated_scope_inspection_through_default_scope_card",
                 data_value!(target_name, 0u32),
             )
             .await?
-            .into_typed::<bool>()?
     );
     let scope_admission_checks = authority.check_cards_count();
     assert!(scope_admission_checks > 0);
@@ -3815,14 +3739,13 @@ async fn repeated_authorization_does_not_revalidate_wallet_or_scope_roots(
     authority.reset_check_cards_count();
     assert!(
         executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<bool>(
                 &component,
                 &caller,
                 "repeated_scope_inspection_through_default_scope_card",
                 data_value!(target_name, 5u32),
             )
             .await?
-            .into_typed::<bool>()?
     );
     // Each of the five inspections records one liveness check of its own handle.
     assert_eq!(
@@ -3842,58 +3765,51 @@ async fn p3_tcp_default_denial_is_durable_and_does_not_reach_the_backend(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .without_default_host_permissions("Networking")
         .store()
         .await?;
     let caller = agent_key!("Networking", "permission-denial");
-    configure_scope_card_root(&authority, &component, &caller)?;
-    let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
+    let (_, caller_worker) = start_card_agent(&executor, &authority, &component, &caller).await?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let invocation_key = IdempotencyKey::fresh();
 
     let denied = executor
-        .invoke_and_await_agent_with_key(
+        .invoke_and_await_typed_with_key::<Result<String, String>>(
             &component,
             &caller,
             &invocation_key,
             "tcp_collect_p3",
             data_value!(port),
         )
-        .await?
-        .into_typed::<Result<String, String>>()?;
-    assert!(
-        denied
-            .as_ref()
-            .expect_err("network access must default to deny")
-            .contains("AccessDenied")
+        .await?;
+    assert_guest_error(
+        &denied,
+        access_denied,
+        "network access must default to deny",
     );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(200), listener.accept())
-            .await
-            .is_err(),
-        "a denied connect must not reach the TCP backend"
-    );
+    assert_no_connection(
+        &listener,
+        NO_CONNECTION_WINDOW,
+        "a denied connect must not reach the TCP backend",
+    )
+    .await;
 
     let oplog = executor
         .get_oplog(&caller_worker, OplogIndex::INITIAL)
         .await?;
     let connect_start = oplog
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(params)
-                if params.function_name == "sockets::types::tcp-socket::connect" =>
-            {
-                Some(entry.oplog_index)
-            }
-            _ => None,
-        })
-        .expect("denial must have a durable connect Start");
+        .starts_of(P3_TCP_CONNECT)
+        .first()
+        .expect("denial must have a durable connect Start")
+        .oplog_index;
     let recorded_response = oplog
         .iter()
         .find_map(|entry| match &entry.entry {
@@ -3914,27 +3830,25 @@ async fn p3_tcp_default_denial_is_durable_and_does_not_reach_the_backend(
         "the durable terminal must contain the guest-visible typed denial"
     );
 
-    drop(executor);
     authority.revoke();
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     authority.reset_check_cards_count();
     let replayed = executor
-        .invoke_and_await_agent_with_key(
+        .invoke_and_await_typed_with_key::<Result<String, String>>(
             &component,
             &caller,
             &invocation_key,
             "tcp_collect_p3",
             data_value!(port),
         )
-        .await?
-        .into_typed::<Result<String, String>>()?;
+        .await?;
     assert_eq!(replayed, denied);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(200), listener.accept())
-            .await
-            .is_err(),
-        "replaying a denied connect must not reach the TCP backend"
-    );
+    assert_no_connection(
+        &listener,
+        NO_CONNECTION_WINDOW,
+        "replaying a denied connect must not reach the TCP backend",
+    )
+    .await;
     assert_eq!(
         authority.check_cards_count(),
         0,
@@ -3952,9 +3866,11 @@ async fn p3_tcp_denial_survives_recovery_before_start_and_before_end(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .without_default_host_permissions("Networking")
@@ -3977,27 +3893,26 @@ async fn p3_tcp_denial_survives_recovery_before_start_and_before_end(
             "Networking",
             format!("denied-connect-prefix-{retain_start}")
         );
-        configure_scope_card_root(&authority, &component, &caller)?;
-        let worker = executor.start_agent(&component.id, caller.clone()).await?;
+        let (_, worker) = start_card_agent(&executor, &authority, &component, &caller).await?;
         // Establish completed history without adding a host call before connect in the guest.
         let prior = executor
-            .invoke_and_await_agent(&component, &caller, "tcp_collect_p3", data_value!(port))
-            .await?
-            .into_typed::<Result<String, String>>()?;
-        assert!(
-            prior
-                .as_ref()
-                .is_err_and(|error| error.contains("AccessDenied"))
-        );
+            .invoke_and_await_typed::<Result<String, String>>(
+                &component,
+                &caller,
+                "tcp_collect_p3",
+                data_value!(port),
+            )
+            .await?;
+        assert_guest_error(&prior, access_denied, "the connect must be denied");
         let denied = executor
-            .invoke_and_await_agent(&component, &caller, "tcp_collect_p3", data_value!(port))
-            .await?
-            .into_typed::<Result<String, String>>()?;
-        assert!(
-            denied
-                .as_ref()
-                .is_err_and(|error| error.contains("AccessDenied"))
-        );
+            .invoke_and_await_typed::<Result<String, String>>(
+                &component,
+                &caller,
+                "tcp_collect_p3",
+                data_value!(port),
+            )
+            .await?;
+        assert_guest_error(&denied, access_denied, "the connect must be denied");
         let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
         let original_tip = oplog
             .last()
@@ -4010,7 +3925,7 @@ async fn p3_tcp_denial_survives_recovery_before_start_and_before_end(
                 matches!(
                     &entry.entry,
                     PublicOplogEntry::Start(params)
-                        if params.function_name == "sockets::types::tcp-socket::connect"
+                        if params.function_name == P3_TCP_CONNECT
                 )
             })
             .expect("the denied connect must have a Start");
@@ -4038,14 +3953,14 @@ async fn p3_tcp_denial_survives_recovery_before_start_and_before_end(
             .await?;
         // A fresh invocation forces reconstruction of the unfinished invocation first.
         let fresh = executor
-            .invoke_and_await_agent(&component, &caller, "tcp_collect_p3", data_value!(port))
-            .await?
-            .into_typed::<Result<String, String>>()?;
-        assert!(
-            fresh
-                .as_ref()
-                .is_err_and(|error| error.contains("AccessDenied"))
-        );
+            .invoke_and_await_typed::<Result<String, String>>(
+                &component,
+                &caller,
+                "tcp_collect_p3",
+                data_value!(port),
+            )
+            .await?;
+        assert_guest_error(&fresh, access_denied, "the connect must be denied");
         assert_eq!(
             connection_count.load(Ordering::SeqCst),
             0,
@@ -4065,7 +3980,7 @@ async fn p3_tcp_denial_survives_recovery_before_start_and_before_end(
                 matches!(
                     &entry.entry,
                     PublicOplogEntry::Start(params)
-                        if params.function_name == "sockets::types::tcp-socket::connect"
+                        if params.function_name == P3_TCP_CONNECT
                 )
             })
             .expect("recovery must retain or append the connect Start");
@@ -4116,107 +4031,90 @@ async fn p2_tcp_connect_denial_is_recorded_and_does_not_reach_the_backend_on_rep
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .without_default_host_permissions("Networking")
         .store()
         .await?;
     let caller = agent_key!("Networking", "p2-tcp-permission-denial");
-    configure_scope_card_root(&authority, &component, &caller)?;
-    let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
+    let (_, caller_worker) = start_card_agent(&executor, &authority, &component, &caller).await?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let invocation_key = IdempotencyKey::fresh();
 
     let denied = executor
-        .invoke_and_await_agent_with_key(
+        .invoke_and_await_typed_with_key::<Result<String, String>>(
             &component,
             &caller,
             &invocation_key,
             "probe_p2",
             data_value!("tcp-start-connect", "", port, Vec::<u8>::new()),
         )
-        .await?
-        .into_typed::<Result<String, String>>()?;
-    assert!(
-        denied
-            .as_ref()
-            .is_err_and(|error| normalized_error_contains(error, "accessdenied")),
-        "a P2 TCP connect without a grant must return AccessDenied, got {denied:?}"
+        .await?;
+    assert_guest_error(
+        &denied,
+        |error| normalized_error_contains(error, "accessdenied"),
+        "a P2 TCP connect without a grant must return AccessDenied",
     );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(200), listener.accept())
-            .await
-            .is_err(),
-        "a denied connect must not reach the TCP backend"
-    );
+    assert_no_connection(
+        &listener,
+        NO_CONNECTION_WINDOW,
+        "a denied connect must not reach the TCP backend",
+    )
+    .await;
 
     let oplog = executor
         .get_oplog(&caller_worker, OplogIndex::INITIAL)
         .await?;
     let check_start = oplog
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(params)
-                if params.function_name == "sockets::tcp::permissions::check-connect" =>
-            {
-                Some(entry.oplog_index)
-            }
-            _ => None,
-        })
-        .expect("the denied connect must record its permission check");
+        .starts_of("sockets::tcp::permissions::check-connect")
+        .first()
+        .expect("the denied connect must record its permission check")
+        .oplog_index;
     let check_response = oplog
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::End(params) if params.start_index == check_start => {
-                params.response.clone()
-            }
-            _ => None,
-        })
+        .call(check_start)
+        .end_response::<HostResponsePermissionCheck>()
         .expect("the permission check recorded at {check_start} must be complete");
     assert!(
-        HostResponsePermissionCheck::from_value(check_response.value())?
-            .result
-            .is_err(),
+        check_response.result.is_err(),
         "the permission check must record the denial"
     );
 
-    drop(executor);
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let replayed = executor
-        .invoke_and_await_agent_with_key(
+        .invoke_and_await_typed_with_key::<Result<String, String>>(
             &component,
             &caller,
             &invocation_key,
             "probe_p2",
             data_value!("tcp-start-connect", "", port, Vec::<u8>::new()),
         )
-        .await?
-        .into_typed::<Result<String, String>>()?;
+        .await?;
     assert_eq!(replayed, denied);
     // Replay runs the guest again; a denial replayed as allowed would connect now.
     let after_restart = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<String, String>>(
             &component,
             &caller,
             "probe_p2",
             data_value!("resolve-addresses", "localhost", 0u16, Vec::<u8>::new()),
         )
-        .await?
-        .into_typed::<Result<String, String>>()?;
+        .await?;
     assert!(
         after_restart.is_err(),
         "the new probe must be denied, got {after_restart:?}"
     );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(500), listener.accept())
-            .await
-            .is_err(),
-        "replaying a denied connect must not reach the TCP backend"
-    );
+    assert_no_connection(
+        &listener,
+        NO_CONNECTION_AFTER_REPLAY_WINDOW,
+        "replaying a denied connect must not reach the TCP backend",
+    )
+    .await;
     Ok(())
 }
 
@@ -4229,33 +4127,33 @@ async fn p2_udp_denials_survive_reconstruction(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .without_default_host_permissions("Networking")
         .store()
         .await?;
     let caller = agent_key!("Networking", "udp-permission-replay");
-    configure_scope_card_root(&authority, &component, &caller)?;
-    let worker = executor.start_agent(&component.id, caller.clone()).await?;
+    let (_, worker) = start_card_agent(&executor, &authority, &component, &caller).await?;
     let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
     let port = receiver.local_addr()?.port();
     for operation in ["udp-stream-send", "udp-unconnected-send"] {
         let result = executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<Result<String, String>>(
                 &component,
                 &caller,
                 "probe_p2",
                 data_value!(operation, "", port, vec![42u8]),
             )
-            .await?
-            .into_typed::<Result<String, String>>()?;
-        assert!(
-            result
-                .as_ref()
-                .is_err_and(|error| normalized_error_contains(error, "accessdenied"))
+            .await?;
+        assert_guest_error(
+            &result,
+            |error| normalized_error_contains(error, "accessdenied"),
+            "a P2 UDP operation without a grant must be denied",
         );
     }
     let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
@@ -4273,22 +4171,20 @@ async fn p2_udp_denials_survive_reconstruction(
     assert_eq!(checks.len(), 2);
     assert!(checks.iter().all(|start| start.denial.is_some()));
 
-    drop(executor);
-    let executor = start_scope_card_executor(deps, &context, authority).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     // A new invocation reconstructs both denied operations before doing any new work.
     let result = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<String, String>>(
             &component,
             &caller,
             "probe_p2",
             data_value!("resolve-addresses", "localhost", 0u16, Vec::<u8>::new()),
         )
-        .await?
-        .into_typed::<Result<String, String>>()?;
+        .await?;
     assert!(result.is_err());
     let mut datagram = [0; 64];
     assert!(
-        tokio::time::timeout(Duration::from_millis(200), receiver.recv(&mut datagram))
+        tokio::time::timeout(NO_CONNECTION_WINDOW, receiver.recv(&mut datagram))
             .await
             .is_err(),
         "neither live nor replayed denied UDP operations may send a datagram"
@@ -4322,53 +4218,46 @@ async fn p3_tcp_replay_keeps_an_admitted_result_after_revocation_and_denies_new_
         }
     });
 
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .without_default_host_permissions("Networking")
-        .update_agent_provision_config("Networking", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .push(p3_tcp_permission(port));
-        })
+        .grant("Networking", [p3_tcp_permission(port)])
         .store()
         .await?;
     let caller = agent_key!("Networking", "permission-replay");
-    let root_card_id = configure_scope_card_root(&authority, &component, &caller)?;
-    let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
+    let (root_card_id, caller_worker) =
+        start_card_agent(&executor, &authority, &component, &caller).await?;
     let invocation_key = IdempotencyKey::fresh();
 
     let first = executor
-        .invoke_and_await_agent_with_key(
+        .invoke_and_await_typed_with_key::<Result<String, String>>(
             &component,
             &caller,
             &invocation_key,
             "tcp_collect_p3",
             data_value!(port),
         )
-        .await?
-        .into_typed::<Result<String, String>>()?;
+        .await?;
     assert_eq!(first, Ok("authorized".to_string()));
     assert_eq!(connection_count.load(Ordering::SeqCst), 1);
 
-    drop(executor);
     authority.revoke();
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     authority.reset_check_cards_count();
     let replayed = executor
-        .invoke_and_await_agent_with_key(
+        .invoke_and_await_typed_with_key::<Result<String, String>>(
             &component,
             &caller,
             &invocation_key,
             "tcp_collect_p3",
             data_value!(port),
         )
-        .await?
-        .into_typed::<Result<String, String>>()?;
+        .await?;
     assert_eq!(replayed, first);
     assert_eq!(
         connection_count.load(Ordering::SeqCst),
@@ -4377,13 +4266,17 @@ async fn p3_tcp_replay_keeps_an_admitted_result_after_revocation_and_denies_new_
     );
 
     let denied = executor
-        .invoke_and_await_agent(&component, &caller, "tcp_collect_p3", data_value!(port))
-        .await?
-        .into_typed::<Result<String, String>>()?;
-    assert!(
-        denied
-            .expect_err("new work must observe the revocation")
-            .contains("AccessDenied")
+        .invoke_and_await_typed::<Result<String, String>>(
+            &component,
+            &caller,
+            "tcp_collect_p3",
+            data_value!(port),
+        )
+        .await?;
+    assert_guest_error(
+        &denied,
+        access_denied,
+        "new work must observe the revocation",
     );
     assert_eq!(connection_count.load(Ordering::SeqCst), 1);
     assert_eq!(authority.check_cards_count(), 1);
@@ -4391,11 +4284,10 @@ async fn p3_tcp_replay_keeps_an_admitted_result_after_revocation_and_denies_new_
     let oplog = executor
         .get_oplog(&caller_worker, OplogIndex::INITIAL)
         .await?;
-    assert!(oplog.iter().any(|entry| matches!(
-        &entry.entry,
-        PublicOplogEntry::CardRevokedCascade(params)
-            if params.revoked_card_ids.contains(&root_card_id)
-    )));
+    assert!(
+        cascade_index(&oplog, root_card_id).is_some(),
+        "the caller must apply the revocation of its root card"
+    );
     server.abort();
     Ok(())
 }
@@ -4423,9 +4315,11 @@ async fn p3_tcp_expiration_is_enforced_at_the_first_due_live_boundary(
         }
     });
 
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .without_default_host_permissions("Networking")
@@ -4452,9 +4346,13 @@ async fn p3_tcp_expiration_is_enforced_at_the_first_due_live_boundary(
         .await?;
 
     let first = executor
-        .invoke_and_await_agent(&component, &caller, "tcp_collect_p3", data_value!(port))
-        .await?
-        .into_typed::<Result<String, String>>()?;
+        .invoke_and_await_typed::<Result<String, String>>(
+            &component,
+            &caller,
+            "tcp_collect_p3",
+            data_value!(port),
+        )
+        .await?;
     assert_eq!(first, Ok("authorized".to_string()));
     assert_eq!(connection_count.load(Ordering::SeqCst), 1);
 
@@ -4465,13 +4363,17 @@ async fn p3_tcp_expiration_is_enforced_at_the_first_due_live_boundary(
     )
     .await;
     let denied = executor
-        .invoke_and_await_agent(&component, &caller, "tcp_collect_p3", data_value!(port))
-        .await?
-        .into_typed::<Result<String, String>>()?;
-    assert!(
-        denied
-            .expect_err("new work at the expiration boundary must be denied")
-            .contains("AccessDenied")
+        .invoke_and_await_typed::<Result<String, String>>(
+            &component,
+            &caller,
+            "tcp_collect_p3",
+            data_value!(port),
+        )
+        .await?;
+    assert_guest_error(
+        &denied,
+        access_denied,
+        "new work at the expiration boundary must be denied",
     );
     assert_eq!(
         connection_count.load(Ordering::SeqCst),
@@ -4499,62 +4401,41 @@ async fn filesystem_admitted_write_stream_survives_revocation_and_crash_replay(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .without_default_host_permissions("FileSystem")
-        .update_agent_provision_config("FileSystem", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .push(filesystem_permission("write", "/admitted.txt"));
-        })
+        .grant(
+            "FileSystem",
+            [filesystem_permission("write", "/admitted.txt")],
+        )
         .store()
         .await?;
     let agent_id = agent_key!("FileSystem", "admitted-stream-replay");
-    configure_scope_card_root(&authority, &component, &agent_id)?;
-    let worker_id = executor
-        .start_agent(&component.id, agent_id.clone())
-        .await?;
-    let release = executor
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            "create_release_promise",
-            data_value!(),
-        )
-        .await?
-        .into_typed::<PromiseId>()?;
-    let key = IdempotencyKey::fresh();
-    let params = data_value!("/admitted.txt", "admitted", release.clone());
-
+    let (_, worker_id) = start_card_agent(&executor, &authority, &component, &agent_id).await?;
+    let held = hold_invocation(
+        &executor,
+        &component,
+        &agent_id,
+        &agent_id,
+        "write_after_promise",
+        |release| data_value!("/admitted.txt", "admitted", release),
+    )
+    .await?;
     executor
-        .invoke_agent_with_key(
-            &component,
-            &agent_id,
-            &key,
-            "write_after_promise",
-            params.clone(),
-        )
+        .wait_for_status(&worker_id, AgentStatus::Suspended, SUSPEND_TIMEOUT)
         .await?;
-    executor
-        .wait_for_status(&worker_id, AgentStatus::Suspended, Duration::from_secs(10))
-        .await?;
-    drop(executor);
-
     authority.revoke();
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     authority.reset_check_cards_count();
-    executor
-        .complete_promise(&executor.context.default_environment_id, &release, vec![1])
+
+    let replayed = held
+        .release_and_await::<Result<(), String>>(&executor, &component, &agent_id)
         .await?;
-    let replayed = executor
-        .invoke_and_await_agent_with_key(&component, &agent_id, &key, "write_after_promise", params)
-        .await?
-        .into_typed::<Result<(), String>>()?;
     assert_eq!(replayed, Ok(()));
     let admitted_contents = executor
         .get_file_contents(&worker_id, "/admitted.txt")
@@ -4562,23 +4443,17 @@ async fn filesystem_admitted_write_stream_survives_revocation_and_crash_replay(
     assert_eq!(admitted_contents.as_ref(), b"admitted");
 
     let denied = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<(), String>>(
             &component,
             &agent_id,
             "write_zeroes_to_file_via_stream",
             data_value!("/denied.txt", 1u64),
         )
-        .await?
-        .into_typed::<Result<(), String>>()?;
-    let denial = denied.expect_err("a new stream must observe revocation");
-    assert!(
-        denial
-            .chars()
-            .filter(|char| char.is_ascii_alphanumeric())
-            .collect::<String>()
-            .to_ascii_lowercase()
-            .contains("notpermitted"),
-        "expected typed NotPermitted denial, got {denial}"
+        .await?;
+    assert_guest_error(
+        &denied,
+        |error| normalized_error_contains(error, "notpermitted"),
+        "a new stream must observe revocation with a typed NotPermitted denial",
     );
     assert!(
         executor
@@ -4604,62 +4479,45 @@ async fn cache_vacancy_admission_survives_revocation_and_denies_new_work(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let cache_bucket = "__golem_wasi_keyvalue_cache";
     let key = "admitted-vacancy";
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .without_default_host_permissions("KeyValue")
-        .update_agent_provision_config("KeyValue", |config| {
-            config.initial_permissions.lower_bound.positive.extend([
+        .grant(
+            "KeyValue",
+            [
                 kv_permission("read", cache_bucket, key),
                 kv_permission("write", cache_bucket, key),
-            ]);
-        })
+            ],
+        )
         .store()
         .await?;
     let agent = agent_key!("KeyValue", "admitted-cache-vacancy");
-    let root_card_id = configure_scope_card_root(&authority, &component, &agent)?;
-    let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let release = executor
-        .invoke_and_await_agent(&component, &agent, "create_release_promise", data_value!())
-        .await?
-        .into_typed::<PromiseId>()?;
-    let invocation_key = IdempotencyKey::fresh();
-    let params = data_value!(key, vec![1u8, 2, 3], release.clone());
+    let (root_card_id, worker_id) =
+        start_card_agent(&executor, &authority, &component, &agent).await?;
+    let held = hold_invocation(
+        &executor,
+        &component,
+        &agent,
+        &agent,
+        "cache_fill_after_promise",
+        |release| data_value!(key, vec![1u8, 2, 3], release),
+    )
+    .await?;
+    executor
+        .wait_for_status(&worker_id, AgentStatus::Suspended, SUSPEND_TIMEOUT)
+        .await?;
+    revoke_and_queue(&executor, &authority, &worker_id, root_card_id).await?;
 
-    executor
-        .invoke_agent_with_key(
-            &component,
-            &agent,
-            &invocation_key,
-            "cache_fill_after_promise",
-            params.clone(),
-        )
+    let admitted = held
+        .release_and_await::<Result<(), String>>(&executor, &component, &agent)
         .await?;
-    executor
-        .wait_for_status(&worker_id, AgentStatus::Suspended, Duration::from_secs(10))
-        .await?;
-    authority.revoke();
-    executor
-        .queue_card_revocation(&worker_id.agent_id, root_card_id)
-        .await?;
-    executor
-        .complete_promise(&executor.context.default_environment_id, &release, vec![1])
-        .await?;
-
-    let admitted = executor
-        .invoke_and_await_agent_with_key(
-            &component,
-            &agent,
-            &invocation_key,
-            "cache_fill_after_promise",
-            params,
-        )
-        .await?
-        .into_typed::<Result<(), String>>()?;
     assert_eq!(
         admitted,
         Ok(()),
@@ -4667,14 +4525,13 @@ async fn cache_vacancy_admission_survives_revocation_and_denies_new_work(
     );
 
     let denied = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<(), String>>(
             &component,
             &agent,
             "cache_probe",
             data_value!("get", key, Vec::<u8>::new()),
         )
-        .await?
-        .into_typed::<Result<(), String>>()?;
+        .await?;
     assert!(
         denied.is_err(),
         "a new cache operation must observe revocation"
@@ -4691,85 +4548,66 @@ async fn blob_read_stream_admission_survives_revocation_and_denies_new_work(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .without_default_host_permissions("BlobStore")
-        .update_agent_provision_config("BlobStore", |config| {
-            config.initial_permissions.lower_bound.positive.extend([
+        .grant(
+            "BlobStore",
+            [
                 blob_permission("read", "admitted-container.**"),
                 blob_permission("write", "admitted-container.**"),
-            ]);
-        })
+            ],
+        )
         .store()
         .await?;
     let agent = agent_key!("BlobStore", "admitted-blob-read-stream");
-    let root_card_id = configure_scope_card_root(&authority, &component, &agent)?;
-    let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let (root_card_id, worker_id) =
+        start_card_agent(&executor, &authority, &component, &agent).await?;
     assert_eq!(
         executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<Result<(), String>>(
                 &component,
                 &agent,
                 "blobstore_probe",
                 data_value!("create-container", "admitted-container", "", "", ""),
             )
-            .await?
-            .into_typed::<Result<(), String>>()?,
+            .await?,
         Ok(())
     );
     let contents = vec![4u8, 5, 6];
     assert_eq!(
         executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<Result<(), String>>(
                 &component,
                 &agent,
                 "write_data_result",
                 data_value!("admitted-container", "admitted-object", contents.clone()),
             )
-            .await?
-            .into_typed::<Result<(), String>>()?,
+            .await?,
         Ok(())
     );
-    let release = executor
-        .invoke_and_await_agent(&component, &agent, "create_release_promise", data_value!())
-        .await?
-        .into_typed::<PromiseId>()?;
-    let invocation_key = IdempotencyKey::fresh();
-    let params = data_value!("admitted-container", "admitted-object", release.clone());
+    let held = hold_invocation(
+        &executor,
+        &component,
+        &agent,
+        &agent,
+        "consume_data_after_promise",
+        |release| data_value!("admitted-container", "admitted-object", release),
+    )
+    .await?;
+    executor
+        .wait_for_status(&worker_id, AgentStatus::Suspended, SUSPEND_TIMEOUT)
+        .await?;
+    revoke_and_queue(&executor, &authority, &worker_id, root_card_id).await?;
 
-    executor
-        .invoke_agent_with_key(
-            &component,
-            &agent,
-            &invocation_key,
-            "consume_data_after_promise",
-            params.clone(),
-        )
+    let admitted = held
+        .release_and_await::<Result<Vec<u8>, String>>(&executor, &component, &agent)
         .await?;
-    executor
-        .wait_for_status(&worker_id, AgentStatus::Suspended, Duration::from_secs(10))
-        .await?;
-    authority.revoke();
-    executor
-        .queue_card_revocation(&worker_id.agent_id, root_card_id)
-        .await?;
-    executor
-        .complete_promise(&executor.context.default_environment_id, &release, vec![1])
-        .await?;
-
-    let admitted = executor
-        .invoke_and_await_agent_with_key(
-            &component,
-            &agent,
-            &invocation_key,
-            "consume_data_after_promise",
-            params,
-        )
-        .await?
-        .into_typed::<Result<Vec<u8>, String>>()?;
     assert_eq!(
         admitted,
         Ok(contents),
@@ -4777,14 +4615,13 @@ async fn blob_read_stream_admission_survives_revocation_and_denies_new_work(
     );
 
     let denied = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<Vec<u8>, String>>(
             &component,
             &agent,
             "get_data_result",
             data_value!("admitted-container", "admitted-object"),
         )
-        .await?
-        .into_typed::<Result<Vec<u8>, String>>()?;
+        .await?;
     assert!(denied.is_err(), "a new blob read must observe revocation");
     Ok(())
 }
@@ -4798,50 +4635,48 @@ async fn filesystem_rename_preflights_both_paths_before_mutating_source(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .without_default_host_permissions("FileSystem")
-        .update_agent_provision_config("FileSystem", |config| {
-            config.initial_permissions.lower_bound.positive.extend([
+        .grant(
+            "FileSystem",
+            [
                 filesystem_permission("write", "/source.txt"),
                 filesystem_permission("delete", "/source.txt"),
-            ]);
-        })
+            ],
+        )
         .store()
         .await?;
     let agent_id = agent_key!("FileSystem", "rename-preflight");
-    configure_scope_card_root(&authority, &component, &agent_id)?;
-    let worker_id = executor
-        .start_agent(&component.id, agent_id.clone())
-        .await?;
+    let (_, worker_id) = start_card_agent(&executor, &authority, &component, &agent_id).await?;
 
     let created = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<(), String>>(
             &component,
             &agent_id,
             "write_file",
             data_value!("/source.txt", "source"),
         )
-        .await?
-        .into_typed::<Result<(), String>>()?;
+        .await?;
     assert_eq!(created, Ok(()));
 
     let denied = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<(), String>>(
             &component,
             &agent_id,
             "rename_file",
             data_value!("/source.txt", "/destination.txt"),
         )
-        .await?
-        .into_typed::<Result<(), String>>()?;
-    assert!(
-        denied
-            .expect_err("destination without write authority must be denied")
-            .contains("not permitted")
+        .await?;
+    assert_guest_error(
+        &denied,
+        |error| error.contains("not permitted"),
+        "destination without write authority must be denied",
     );
     let source_contents = executor
         .get_file_contents(&worker_id, "/source.txt")
@@ -4894,17 +4729,18 @@ async fn every_protected_p2_and_p3_filesystem_import_enforces_permissions(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .without_default_host_permissions("FileSystem")
         .store()
         .await?;
     let agent = agent_key!("FileSystem", "every-protected-filesystem-import");
-    configure_scope_card_root(&authority, &component, &agent)?;
-    executor.start_agent(&component.id, agent.clone()).await?;
+    start_card_agent(&executor, &authority, &component, &agent).await?;
 
     for preview in ["probe_p2", "probe_p3"] {
         for operation in PROTECTED_DESCRIPTOR_OPERATIONS {
@@ -4912,32 +4748,32 @@ async fn every_protected_p2_and_p3_filesystem_import_enforces_permissions(
                 continue;
             }
             let denied = executor
-                .invoke_and_await_agent(
+                .invoke_and_await_typed::<Result<(), String>>(
                     &component,
                     &agent,
                     preview,
                     data_value!(operation, "", format!("{preview}-{operation}")),
                 )
-                .await?
-                .into_typed::<Result<(), String>>()?;
-            assert!(
-                denied.as_ref().is_err_and(|error| is_not_permitted(error)),
-                "{preview} {operation} must return a typed NotPermitted denial, got {denied:?}"
+                .await?;
+            assert_guest_error(
+                &denied,
+                is_not_permitted,
+                &format!("{preview} {operation} must return a typed NotPermitted denial"),
             );
         }
         for operation in PROTECTED_OPEN_OPERATIONS {
             let denied = executor
-                .invoke_and_await_agent(
+                .invoke_and_await_typed::<Result<(), String>>(
                     &component,
                     &agent,
                     preview,
                     data_value!(operation, format!("{preview}-{operation}"), ""),
                 )
-                .await?
-                .into_typed::<Result<(), String>>()?;
-            assert!(
-                denied.as_ref().is_err_and(|error| is_not_permitted(error)),
-                "{preview} {operation} must return a typed NotPermitted denial, got {denied:?}"
+                .await?;
+            assert_guest_error(
+                &denied,
+                is_not_permitted,
+                &format!("{preview} {operation} must return a typed NotPermitted denial"),
             );
         }
     }
@@ -4947,33 +4783,24 @@ async fn every_protected_p2_and_p3_filesystem_import_enforces_permissions(
         .unique()
         .name("filesystem-open-list-denied")
         .without_default_host_permissions("FileSystem")
-        .update_agent_provision_config("FileSystem", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .push(filesystem_permission("read", "/open-list"));
-        })
+        .grant("FileSystem", [filesystem_permission("read", "/open-list")])
         .store()
         .await?;
     let list_agent = agent_key!("FileSystem", "open-list-denied");
-    configure_scope_card_root(&authority, &list_component, &list_agent)?;
-    executor
-        .start_agent(&list_component.id, list_agent.clone())
-        .await?;
+    start_card_agent(&executor, &authority, &list_component, &list_agent).await?;
     for preview in ["probe_p2", "probe_p3"] {
         let denied = executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<Result<(), String>>(
                 &list_component,
                 &list_agent,
                 preview,
                 data_value!("open-list", "open-list", ""),
             )
-            .await?
-            .into_typed::<Result<(), String>>()?;
-        assert!(
-            denied.as_ref().is_err_and(|error| is_not_permitted(error)),
-            "{preview} open-list must preflight List in addition to Read, got {denied:?}"
+            .await?;
+        assert_guest_error(
+            &denied,
+            is_not_permitted,
+            &format!("{preview} open-list must preflight List in addition to Read"),
         );
     }
     Ok(())
@@ -4988,9 +4815,11 @@ async fn denied_filesystem_imports_are_recorded_and_replayed_after_restart(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .without_default_host_permissions("FileSystem")
@@ -4999,17 +4828,17 @@ async fn denied_filesystem_imports_are_recorded_and_replayed_after_restart(
             "/mutable/entry.txt",
             "initial-file-system/files/foo.txt",
         )?
-        .update_agent_provision_config("FileSystem", |config| {
-            config.initial_permissions.lower_bound.positive.extend([
+        .grant(
+            "FileSystem",
+            [
                 filesystem_permission("read", "/mutable"),
                 filesystem_permission("list", "/mutable"),
-            ]);
-        })
+            ],
+        )
         .store()
         .await?;
     let agent = agent_key!("FileSystem", "denials-replay-after-restart");
-    configure_scope_card_root(&authority, &component, &agent)?;
-    let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let (_, worker_id) = start_card_agent(&executor, &authority, &component, &agent).await?;
 
     let mut probes = Vec::new();
     for preview in ["probe_p2", "probe_p3"] {
@@ -5041,17 +4870,17 @@ async fn denied_filesystem_imports_are_recorded_and_replayed_after_restart(
     }
     for (preview, operation, path, other) in &probes {
         let denied = executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<Result<(), String>>(
                 &component,
                 &agent,
                 preview,
                 data_value!(*operation, path.clone(), other.clone()),
             )
-            .await?
-            .into_typed::<Result<(), String>>()?;
-        assert!(
-            denied.as_ref().is_err_and(|error| is_not_permitted(error)),
-            "{preview} {operation} must return a typed NotPermitted denial, got {denied:?}"
+            .await?;
+        assert_guest_error(
+            &denied,
+            is_not_permitted,
+            &format!("{preview} {operation} must return a typed NotPermitted denial"),
         );
     }
 
@@ -5090,26 +4919,23 @@ async fn denied_filesystem_imports_are_recorded_and_replayed_after_restart(
 
     let root_before_restart = root_names(&executor, &worker_id).await?;
 
-    drop(executor);
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     // The new invocation replays every recorded denial first.
-    let after_restart = tokio::time::timeout(
-        Duration::from_secs(60),
-        executor.invoke_and_await_agent(
+    let after_restart = within(
+        LONG_WAIT_TIMEOUT,
+        "the replay of the recorded denials",
+        executor.invoke_and_await_typed::<Result<(), String>>(
             &component,
             &agent,
             "probe_p3",
             data_value!("stat-at", "", "after-restart"),
         ),
     )
-    .await
-    .map_err(|_| anyhow::anyhow!("the replay of the recorded denials did not finish"))??
-    .into_typed::<Result<(), String>>()?;
-    assert!(
-        after_restart
-            .as_ref()
-            .is_err_and(|error| is_not_permitted(error)),
-        "a new stat-at after the replay must be denied, got {after_restart:?}"
+    .await??;
+    assert_guest_error(
+        &after_restart,
+        is_not_permitted,
+        "a new stat-at after the replay must be denied",
     );
     assert_eq!(
         executor
@@ -5139,25 +4965,27 @@ async fn recovery_completes_a_denied_call_without_its_end_as_denied(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let cache_bucket = "__golem_wasi_keyvalue_cache";
     let key = "probe-key";
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .without_default_host_permissions("KeyValue")
-        .update_agent_provision_config("KeyValue", |config| {
-            config.initial_permissions.lower_bound.positive.extend([
+        .grant(
+            "KeyValue",
+            [
                 kv_permission("read", "probe-store", key),
                 kv_permission("read", cache_bucket, key),
-            ]);
-        })
+            ],
+        )
         .store()
         .await?;
     let agent = agent_key!("KeyValue", "denied-call-without-end");
-    configure_scope_card_root(&authority, &component, &agent)?;
-    let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let (_, worker_id) = start_card_agent(&executor, &authority, &component, &agent).await?;
 
     for (method, function_name, bucket, params) in [
         (
@@ -5174,9 +5002,8 @@ async fn recovery_completes_a_denied_call_without_its_end_as_denied(
         ),
     ] {
         let denied = executor
-            .invoke_and_await_agent(&component, &agent, method, params)
-            .await?
-            .into_typed::<Result<(), String>>()?;
+            .invoke_and_await_typed::<Result<(), String>>(&component, &agent, method, params)
+            .await?;
         assert!(denied.is_err(), "{function_name} must be denied");
 
         let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
@@ -5205,9 +5032,13 @@ async fn recovery_completes_a_denied_call_without_its_end_as_denied(
             .await?;
         // The revert unloads the agent, so this invocation first recovers the reverted call.
         let stored = executor
-            .invoke_and_await_agent(&component, &agent, "get_result", data_value!(bucket, key))
-            .await?
-            .into_typed::<Result<Option<Vec<u8>>, String>>()?;
+            .invoke_and_await_typed::<Result<Option<Vec<u8>>, String>>(
+                &component,
+                &agent,
+                "get_result",
+                data_value!(bucket, key),
+            )
+            .await?;
         assert_eq!(
             stored,
             Ok(None),
@@ -5295,9 +5126,11 @@ async fn p2_read_stream_requires_read_capability(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .without_default_host_permissions("FileSystem")
@@ -5306,27 +5139,19 @@ async fn p2_read_stream_requires_read_capability(
             "/read.txt",
             "initial-file-system/files/foo.txt",
         )?
-        .update_agent_provision_config("FileSystem", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .push(filesystem_permission("read", "/read.txt"));
-        })
+        .grant("FileSystem", [filesystem_permission("read", "/read.txt")])
         .store()
         .await?;
     let agent = agent_key!("FileSystem", "p2-read-capabilities");
-    configure_scope_card_root(&authority, &component, &agent)?;
-    executor.start_agent(&component.id, agent.clone()).await?;
+    start_card_agent(&executor, &authority, &component, &agent).await?;
     let result = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<(), String>>(
             &component,
             &agent,
             "probe_p2",
             data_value!("read-capabilities", "/read.txt", "foo\n"),
         )
-        .await?
-        .into_typed::<Result<(), String>>()?;
+        .await?;
     assert_eq!(result, Ok(()));
     Ok(())
 }
@@ -5334,86 +5159,98 @@ async fn p2_read_stream_requires_read_capability(
 #[test]
 #[timeout("2m")]
 #[tracing::instrument]
-async fn mutable_directory_requires_delete_policy_but_not_write_policy(
+async fn mutable_directory_without_delete_policy_denies_write_and_delete(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
-    for allow_delete in [false, true] {
-        let component = executor
-            .component_dep(&context.default_environment_id, host_api_tests)
-            .without_default_host_permissions("FileSystem")
-            .add_rw_file(
-                "FileSystem",
-                "/mutable/entry.txt",
-                "initial-file-system/files/foo.txt",
-            )?
-            .update_agent_provision_config("FileSystem", |config| {
-                config.initial_permissions.lower_bound.positive.extend([
-                    filesystem_permission("read", "/mutable"),
-                    filesystem_permission("list", "/mutable"),
-                ]);
-                if allow_delete {
-                    config
-                        .initial_permissions
-                        .lower_bound
-                        .positive
-                        .push(filesystem_permission("delete", "/mutable/entry.txt"));
-                }
-            })
-            .store()
-            .await?;
-        for preview in ["probe_p2", "probe_p3"] {
-            let agent = agent_key!("FileSystem", format!("mutable-{allow_delete}-{preview}"));
-            configure_scope_card_root(&authority, &component, &agent)?;
-            let worker = executor.start_agent(&component.id, agent.clone()).await?;
-            let write = executor
-                .invoke_and_await_agent(
-                    &component,
-                    &agent,
-                    preview,
-                    data_value!("open-write", "/mutable/entry.txt", ""),
-                )
-                .await?
-                .into_typed::<Result<(), String>>()?;
-            assert!(
-                write.as_ref().is_err_and(|error| is_not_permitted(error)),
-                "{preview}: {write:?}"
-            );
-            let delete = executor
-                .invoke_and_await_agent(
-                    &component,
-                    &agent,
-                    preview,
-                    data_value!("unlink-file-at-mutable", "/mutable", "entry.txt"),
-                )
-                .await?
-                .into_typed::<Result<(), String>>()?;
+    assert_mutable_directory_delete_policy(last_unique_id, deps, host_api_tests, false).await
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn mutable_directory_with_delete_policy_allows_delete_but_not_write(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    assert_mutable_directory_delete_policy(last_unique_id, deps, host_api_tests, true).await
+}
+
+async fn assert_mutable_directory_delete_policy(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    host_api_tests: &PrecompiledComponent,
+    allow_delete: bool,
+) -> anyhow::Result<()> {
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .without_default_host_permissions("FileSystem")
+        .add_rw_file(
+            "FileSystem",
+            "/mutable/entry.txt",
+            "initial-file-system/files/foo.txt",
+        )?
+        .update_agent_provision_config("FileSystem", |config| {
+            config.initial_permissions.lower_bound.positive.extend([
+                filesystem_permission("read", "/mutable"),
+                filesystem_permission("list", "/mutable"),
+            ]);
             if allow_delete {
-                assert_eq!(delete, Ok(()), "{preview}");
-                assert!(
-                    executor
-                        .get_file_contents(&worker, "/mutable/entry.txt")
-                        .await
-                        .is_err()
-                );
-            } else {
-                assert!(
-                    delete.as_ref().is_err_and(|error| is_not_permitted(error)),
-                    "{preview}: {delete:?}"
-                );
-                assert_eq!(
-                    executor
-                        .get_file_contents(&worker, "/mutable/entry.txt")
-                        .await?
-                        .as_ref(),
-                    b"foo\n"
-                );
+                config
+                    .initial_permissions
+                    .lower_bound
+                    .positive
+                    .push(filesystem_permission("delete", "/mutable/entry.txt"));
             }
+        })
+        .store()
+        .await?;
+    for preview in ["probe_p2", "probe_p3"] {
+        let agent = agent_key!("FileSystem", format!("mutable-{allow_delete}-{preview}"));
+        let (_, worker) = start_card_agent(&executor, &authority, &component, &agent).await?;
+        let write = executor
+            .invoke_and_await_typed::<Result<(), String>>(
+                &component,
+                &agent,
+                preview,
+                data_value!("open-write", "/mutable/entry.txt", ""),
+            )
+            .await?;
+        assert_guest_error(&write, is_not_permitted, preview);
+        let delete = executor
+            .invoke_and_await_typed::<Result<(), String>>(
+                &component,
+                &agent,
+                preview,
+                data_value!("unlink-file-at-mutable", "/mutable", "entry.txt"),
+            )
+            .await?;
+        if allow_delete {
+            assert_eq!(delete, Ok(()), "{preview}");
+            assert!(
+                executor
+                    .get_file_contents(&worker, "/mutable/entry.txt")
+                    .await
+                    .is_err()
+            );
+        } else {
+            assert_guest_error(&delete, is_not_permitted, preview);
+            assert_eq!(
+                executor
+                    .get_file_contents(&worker, "/mutable/entry.txt")
+                    .await?
+                    .as_ref(),
+                b"foo\n"
+            );
         }
     }
     Ok(())
@@ -5428,55 +5265,48 @@ async fn filesystem_permissions_isolate_resource_owners(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .without_default_host_permissions("FileSystem")
-        .try_update_agent_provision_config("FileSystem", |config| {
-            for grant in [
+        .grant(
+            "FileSystem",
+            parse_grants(&[
                 "filesystem(?agent) @ * : write : /owned.txt",
                 "filesystem(other/shop/prod/other/FileSystem(*)) @ * : write : /foreign.txt",
-            ] {
-                config
-                    .initial_permissions
-                    .lower_bound
-                    .positive
-                    .push(parse_polymorphic_permission(grant)?);
-            }
-            Ok::<_, golem_common::model::card::CardParseError>(())
-        })?
+            ]),
+        )
         .store()
         .await?;
     let agent = agent_key!("FileSystem", "owner-isolation");
-    configure_scope_card_root(&authority, &component, &agent)?;
-    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let (_, worker) = start_card_agent(&executor, &authority, &component, &agent).await?;
 
     let allowed = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<(), String>>(
             &component,
             &agent,
             "write_file",
             data_value!("/owned.txt", "owned"),
         )
-        .await?
-        .into_typed::<Result<(), String>>()?;
+        .await?;
     assert_eq!(allowed, Ok(()));
 
     let denied = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<(), String>>(
             &component,
             &agent,
             "write_file",
             data_value!("/foreign.txt", "foreign"),
         )
-        .await?
-        .into_typed::<Result<(), String>>()?;
-    assert!(
-        denied
-            .expect_err("a grant for another owner must not authorize this filesystem")
-            .contains("not permitted")
+        .await?;
+    assert_guest_error(
+        &denied,
+        |error| error.contains("not permitted"),
+        "a grant for another owner must not authorize this filesystem",
     );
     let owned_contents = executor.get_file_contents(&worker, "/owned.txt").await?;
     assert_eq!(owned_contents.as_ref(), b"owned");
@@ -5515,76 +5345,83 @@ async fn concurrent_p3_operations_authorize_independently_before_backend_access(
         }
     });
 
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .without_default_host_permissions("Networking")
-        .update_agent_provision_config("Networking", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .push(p3_tcp_permission(allowed_port));
-        })
+        .grant("Networking", [p3_tcp_permission(allowed_port)])
         .store()
         .await?;
     let agent = agent_key!("Networking", "concurrent-permissions");
-    configure_scope_card_root(&authority, &component, &agent)?;
-    executor.start_agent(&component.id, agent.clone()).await?;
+    start_card_agent(&executor, &authority, &component, &agent).await?;
 
     let (allowed, denied) = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<(Result<String, String>, Result<String, String>)>(
             &component,
             &agent,
             "tcp_collect_two_p3",
             data_value!(allowed_port, denied_port),
         )
-        .await?
-        .into_typed::<(Result<String, String>, Result<String, String>)>()?;
+        .await?;
     assert_eq!(allowed, Ok("allowed".to_string()));
-    assert!(
-        denied
-            .expect_err("the concurrent ungranted connection must be denied")
-            .contains("AccessDenied")
+    assert_guest_error(
+        &denied,
+        access_denied,
+        "the concurrent ungranted connection must be denied",
     );
     assert_eq!(allowed_connections.load(Ordering::SeqCst), 1);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(200), denied_listener.accept())
-            .await
-            .is_err(),
-        "the denied concurrent connection must not reach its backend"
-    );
+    assert_no_connection(
+        &denied_listener,
+        NO_CONNECTION_WINDOW,
+        "the denied concurrent connection must not reach its backend",
+    )
+    .await;
     server.abort();
     Ok(())
 }
 
-#[test]
-#[timeout("2m")]
-#[tracing::instrument]
-async fn every_protected_network_http_and_websocket_import_enforces_permissions(
+/// Starts an executor and stores a component whose network, HTTP and WebSocket agents have
+/// no default host permissions.
+async fn start_protected_network_test(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
+    host_api_tests: &PrecompiledComponent,
+) -> anyhow::Result<(ScopeCardTest, ComponentDto)> {
+    let test = ScopeCardTest::start(deps, last_unique_id).await?;
+    let component = test
+        .executor
+        .component_dep(&test.context.default_environment_id, host_api_tests)
         .without_default_host_permissions("Networking")
         .without_default_host_permissions("RawWasiHttp")
         .without_default_host_permissions("WebsocketTest")
         .store()
         .await?;
+    Ok((test, component))
+}
 
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn every_protected_network_import_enforces_permissions(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let (
+        ScopeCardTest {
+            authority,
+            executor,
+            ..
+        },
+        component,
+    ) = start_protected_network_test(last_unique_id, deps, host_api_tests).await?;
     let networking = agent_key!("Networking", "every-protected-network-import");
-    configure_scope_card_root(&authority, &component, &networking)?;
-    executor
-        .start_agent(&component.id, networking.clone())
-        .await?;
+    start_card_agent(&executor, &authority, &component, &networking).await?;
     for operation in [
         "resolve-addresses",
         "tcp-start-connect",
@@ -5592,102 +5429,131 @@ async fn every_protected_network_http_and_websocket_import_enforces_permissions(
         "udp-unconnected-send",
     ] {
         let denied = executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<Result<String, String>>(
                 &component,
                 &networking,
                 "probe_p2",
                 data_value!(operation, "localhost", 9u16, vec![1u8]),
             )
-            .await?
-            .into_typed::<Result<String, String>>()?;
-        assert!(
-            denied
-                .as_ref()
-                .is_err_and(|error| normalized_error_contains(error, "accessdenied")),
-            "P2 network {operation} must return AccessDenied, got {denied:?}"
+            .await?;
+        assert_guest_error(
+            &denied,
+            |error| normalized_error_contains(error, "accessdenied"),
+            &format!("P2 network {operation} must return AccessDenied"),
         );
     }
     let dns_denied = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<Vec<String>, String>>(
             &component,
             &networking,
             "resolve_p3",
             data_value!("localhost"),
         )
-        .await?
-        .into_typed::<Result<Vec<String>, String>>()?;
-    assert!(
-        dns_denied
-            .as_ref()
-            .is_err_and(|error| normalized_error_contains(error, "accessdenied")),
-        "P3 DNS must return AccessDenied, got {dns_denied:?}"
+        .await?;
+    assert_guest_error(
+        &dns_denied,
+        |error| normalized_error_contains(error, "accessdenied"),
+        "P3 DNS must return AccessDenied",
     );
     let tcp_denied = executor
-        .invoke_and_await_agent(&component, &networking, "tcp_collect_p3", data_value!(9u16))
-        .await?
-        .into_typed::<Result<String, String>>()?;
-    assert!(
-        tcp_denied
-            .as_ref()
-            .is_err_and(|error| normalized_error_contains(error, "accessdenied")),
-        "P3 TCP connect must return AccessDenied, got {tcp_denied:?}"
+        .invoke_and_await_typed::<Result<String, String>>(
+            &component,
+            &networking,
+            "tcp_collect_p3",
+            data_value!(9u16),
+        )
+        .await?;
+    assert_guest_error(
+        &tcp_denied,
+        |error| normalized_error_contains(error, "accessdenied"),
+        "P3 TCP connect must return AccessDenied",
     );
     for operation in ["udp-connect", "udp-send-unconnected"] {
         let denied = executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<Result<(), String>>(
                 &component,
                 &networking,
                 "probe_udp_p3",
                 data_value!(operation, 9u16, vec![1u8]),
             )
-            .await?
-            .into_typed::<Result<(), String>>()?;
-        assert!(
-            denied
-                .as_ref()
-                .is_err_and(|error| normalized_error_contains(error, "accessdenied")),
-            "P3 {operation} must return AccessDenied, got {denied:?}"
+            .await?;
+        assert_guest_error(
+            &denied,
+            |error| normalized_error_contains(error, "accessdenied"),
+            &format!("P3 {operation} must return AccessDenied"),
         );
     }
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn every_protected_http_import_enforces_permissions(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let (
+        ScopeCardTest {
+            authority,
+            executor,
+            ..
+        },
+        component,
+    ) = start_protected_network_test(last_unique_id, deps, host_api_tests).await?;
 
     let http = agent_key!("RawWasiHttp", "every-protected-http-import");
-    configure_scope_card_root(&authority, &component, &http)?;
-    executor.start_agent(&component.id, http.clone()).await?;
+    start_card_agent(&executor, &authority, &component, &http).await?;
     let p3_http_denied = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<u16, String>>(
             &component,
             &http,
             "dispatch_result",
             data_value!("127.0.0.1:9"),
         )
-        .await?
-        .into_typed::<Result<u16, String>>()?;
-    assert!(
-        p3_http_denied
-            .as_ref()
-            .is_err_and(|error| normalized_error_contains(error, "httprequestdenied")),
-        "P3 HTTP send must return HttpRequestDenied, got {p3_http_denied:?}"
+        .await?;
+    assert_guest_error(
+        &p3_http_denied,
+        |error| normalized_error_contains(error, "httprequestdenied"),
+        "P3 HTTP send must return HttpRequestDenied",
     );
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn every_protected_websocket_import_enforces_permissions(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let (
+        ScopeCardTest {
+            authority,
+            executor,
+            ..
+        },
+        component,
+    ) = start_protected_network_test(last_unique_id, deps, host_api_tests).await?;
 
     let websocket = agent_key!("WebsocketTest", "every-protected-websocket-import");
-    configure_scope_card_root(&authority, &component, &websocket)?;
-    executor
-        .start_agent(&component.id, websocket.clone())
-        .await?;
+    start_card_agent(&executor, &authority, &component, &websocket).await?;
     let websocket_denied = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<(), String>>(
             &component,
             &websocket,
             "connect_result",
             data_value!("ws://127.0.0.1:9"),
         )
-        .await?
-        .into_typed::<Result<(), String>>()?;
-    assert!(
-        websocket_denied
-            .as_ref()
-            .is_err_and(|error| normalized_error_contains(error, "denied")),
-        "WebSocket connect must return a typed denial, got {websocket_denied:?}"
+        .await?;
+    assert_guest_error(
+        &websocket_denied,
+        |error| normalized_error_contains(error, "denied"),
+        "WebSocket connect must return a typed denial",
     );
     Ok(())
 }
@@ -5703,33 +5569,18 @@ async fn every_protected_storage_config_and_secret_import_enforces_permissions(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
     let environment_state_service = Arc::new(TestEnvironmentStateService::default());
-    let secret_path = CanonicalAgentSecretPath(vec!["secretPath".to_string()]);
-    environment_state_service.set_agent_secret(AgentSecret {
-        environment_id: context.default_environment_id,
-        revision: AgentSecretRevision::INITIAL,
-        path: secret_path,
-        id: AgentSecretId::new(),
-        secret_type: SchemaGraph::anonymous(SchemaType::string()),
-        secret_value: Some(SchemaValue::String("must-not-leak".to_string())),
-    });
-    let executor = start_with_overrides(
-        deps,
-        &context,
-        TestExecutorOverrides {
-            create_card_service: Some(Arc::new({
-                let authority = authority.clone();
-                move || {
-                    Arc::new(ScopeCardService {
-                        authority: authority.clone(),
-                    })
-                }
-            })),
-            environment_state_service: Some(environment_state_service),
-            ..Default::default()
-        },
-    )
+    environment_state_service.set_agent_secret(string_secret(
+        context.default_environment_id,
+        "must-not-leak",
+    ));
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start_with(deps, context, |overrides| {
+        overrides.with_environment_state(&environment_state_service)
+    })
     .await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
@@ -5738,41 +5589,45 @@ async fn every_protected_storage_config_and_secret_import_enforces_permissions(
         .without_default_host_permissions("WasiConfig")
         .with_agent_config(
             "WasiConfig",
-            vec![
-                AgentConfigEntryDto {
-                    path: vec!["k1".to_string()],
-                    value: serde_json::Value::String("private-1".to_string()).into(),
-                },
-                AgentConfigEntryDto {
-                    path: vec!["k2".to_string()],
-                    value: serde_json::Value::String("private-2".to_string()).into(),
-                },
-            ],
+            config_entries(&[("k1", "private-1"), ("k2", "private-2")]),
         )
         .store()
         .await?;
 
-    let key_value = agent_key!("KeyValue", "every-protected-keyvalue-import");
-    configure_scope_card_root(&authority, &component, &key_value)?;
-    executor
-        .start_agent(&component.id, key_value.clone())
+    assert_protected_key_value_imports(&executor, &authority, &context, &component, host_api_tests)
         .await?;
+    assert_protected_blobstore_imports(&executor, &authority, &context, &component, host_api_tests)
+        .await?;
+    assert_protected_config_imports(&executor, &authority, &component).await?;
+    assert_protected_secret_imports(&executor, &authority, &context, agent_sdk_rust).await?;
+    Ok(())
+}
+
+/// Every eventual, batch and cache KV import is denied, and a denied key rejects a whole batch.
+async fn assert_protected_key_value_imports(
+    executor: &TestWorkerExecutor,
+    authority: &ScopeCardAuthority,
+    context: &TestContext,
+    component: &ComponentDto,
+    host_api_tests: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let key_value = agent_key!("KeyValue", "every-protected-keyvalue-import");
+    start_card_agent(executor, authority, component, &key_value).await?;
     for operation in ["get", "exists", "set", "delete"] {
         let denied = executor
-            .invoke_and_await_agent(
-                &component,
+            .invoke_and_await_typed::<Result<(), String>>(
+                component,
                 &key_value,
                 "eventual_probe",
                 data_value!(operation, "probe-store", "probe-key", vec![1u8]),
             )
-            .await?
-            .into_typed::<Result<(), String>>()?;
+            .await?;
         assert!(denied.is_err(), "eventual {operation} must be denied");
     }
     for operation in ["get-many", "keys", "set-many", "delete-many"] {
         let denied = executor
-            .invoke_and_await_agent(
-                &component,
+            .invoke_and_await_typed::<Result<(), String>>(
+                component,
                 &key_value,
                 "eventual_batch_probe",
                 data_value!(
@@ -5782,20 +5637,18 @@ async fn every_protected_storage_config_and_secret_import_enforces_permissions(
                     vec![1u8]
                 ),
             )
-            .await?
-            .into_typed::<Result<(), String>>()?;
+            .await?;
         assert!(denied.is_err(), "eventual-batch {operation} must be denied");
     }
     for operation in ["get", "exists", "set", "get-or-set", "delete"] {
         let denied = executor
-            .invoke_and_await_agent(
-                &component,
+            .invoke_and_await_typed::<Result<(), String>>(
+                component,
                 &key_value,
                 "cache_probe",
                 data_value!(operation, "probe-key", vec![1u8]),
             )
-            .await?
-            .into_typed::<Result<(), String>>()?;
+            .await?;
         assert!(denied.is_err(), "cache {operation} must be denied");
     }
 
@@ -5804,21 +5657,19 @@ async fn every_protected_storage_config_and_secret_import_enforces_permissions(
         .unique()
         .name("keyvalue-batch-preflight")
         .without_default_host_permissions("KeyValue")
-        .update_agent_provision_config("KeyValue", |config| {
-            config.initial_permissions.lower_bound.positive.extend([
+        .grant(
+            "KeyValue",
+            [
                 kv_permission("read", "atomic-store", "allowed-key"),
                 kv_permission("write", "atomic-store", "allowed-key"),
-            ]);
-        })
+            ],
+        )
         .store()
         .await?;
     let partial_kv = agent_key!("KeyValue", "keyvalue-batch-preflight");
-    configure_scope_card_root(&authority, &partial_kv_component, &partial_kv)?;
-    executor
-        .start_agent(&partial_kv_component.id, partial_kv.clone())
-        .await?;
+    start_card_agent(executor, authority, &partial_kv_component, &partial_kv).await?;
     let denied_batch = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<(), String>>(
             &partial_kv_component,
             &partial_kv,
             "set_many_result",
@@ -5830,31 +5681,36 @@ async fn every_protected_storage_config_and_secret_import_enforces_permissions(
                 ]
             ),
         )
-        .await?
-        .into_typed::<Result<(), String>>()?;
+        .await?;
     assert!(
         denied_batch.is_err(),
         "one denied key must reject the complete KV batch"
     );
     assert_eq!(
         executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<Result<Option<Vec<u8>>, String>>(
                 &partial_kv_component,
                 &partial_kv,
                 "get_result",
                 data_value!("atomic-store", "allowed-key"),
             )
-            .await?
-            .into_typed::<Result<Option<Vec<u8>>, String>>()?,
+            .await?,
         Ok(None),
         "the admitted key must not be written when another batch key is denied"
     );
+    Ok(())
+}
 
+/// Every blobstore and container import is denied without its verb, and a denied object rejects a whole delete batch.
+async fn assert_protected_blobstore_imports(
+    executor: &TestWorkerExecutor,
+    authority: &ScopeCardAuthority,
+    context: &TestContext,
+    component: &ComponentDto,
+    host_api_tests: &PrecompiledComponent,
+) -> anyhow::Result<()> {
     let blobstore = agent_key!("BlobStore", "every-protected-blobstore-import");
-    configure_scope_card_root(&authority, &component, &blobstore)?;
-    executor
-        .start_agent(&component.id, blobstore.clone())
-        .await?;
+    start_card_agent(executor, authority, component, &blobstore).await?;
     for operation in [
         "create-container",
         "get-container",
@@ -5864,8 +5720,8 @@ async fn every_protected_storage_config_and_secret_import_enforces_permissions(
         "move-object",
     ] {
         let denied = executor
-            .invoke_and_await_agent(
-                &component,
+            .invoke_and_await_typed::<Result<(), String>>(
+                component,
                 &blobstore,
                 "blobstore_probe",
                 data_value!(
@@ -5876,8 +5732,7 @@ async fn every_protected_storage_config_and_secret_import_enforces_permissions(
                     "probe-destination-object"
                 ),
             )
-            .await?
-            .into_typed::<Result<(), String>>()?;
+            .await?;
         assert!(denied.is_err(), "blobstore {operation} must be denied");
     }
 
@@ -5886,23 +5741,14 @@ async fn every_protected_storage_config_and_secret_import_enforces_permissions(
         .unique()
         .name("blob-container-read-list-denied")
         .without_default_host_permissions("BlobStore")
-        .update_agent_provision_config("BlobStore", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .push(blob_permission("write", "*.**"));
-        })
+        .grant("BlobStore", [blob_permission("write", "*.**")])
         .store()
         .await?;
     let write_agent = agent_key!("BlobStore", "blob-container-read-list-denied");
-    configure_scope_card_root(&authority, &write_component, &write_agent)?;
-    executor
-        .start_agent(&write_component.id, write_agent.clone())
-        .await?;
+    start_card_agent(executor, authority, &write_component, &write_agent).await?;
     for operation in ["get-data", "has-object", "object-info", "list-objects"] {
         let denied = executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<Result<(), String>>(
                 &write_component,
                 &write_agent,
                 "container_probe",
@@ -5914,19 +5760,17 @@ async fn every_protected_storage_config_and_secret_import_enforces_permissions(
                     vec![1u8]
                 ),
             )
-            .await?
-            .into_typed::<Result<(), String>>()?;
+            .await?;
         assert!(denied.is_err(), "blob container {operation} must be denied");
     }
     let created = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<(), String>>(
             &write_component,
             &write_agent,
             "blobstore_probe",
             data_value!("create-container", "mutation-container", "", "", ""),
         )
-        .await?
-        .into_typed::<Result<(), String>>()?;
+        .await?;
     assert_eq!(created, Ok(()));
 
     let read_component = executor
@@ -5934,23 +5778,17 @@ async fn every_protected_storage_config_and_secret_import_enforces_permissions(
         .unique()
         .name("blob-container-write-delete-denied")
         .without_default_host_permissions("BlobStore")
-        .update_agent_provision_config("BlobStore", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .push(blob_permission("read", "mutation-container.**"));
-        })
+        .grant(
+            "BlobStore",
+            [blob_permission("read", "mutation-container.**")],
+        )
         .store()
         .await?;
     let read_agent = agent_key!("BlobStore", "blob-container-write-delete-denied");
-    configure_scope_card_root(&authority, &read_component, &read_agent)?;
-    executor
-        .start_agent(&read_component.id, read_agent.clone())
-        .await?;
+    start_card_agent(executor, authority, &read_component, &read_agent).await?;
     for operation in ["write-data", "delete-object", "delete-objects", "clear"] {
         let denied = executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<Result<(), String>>(
                 &read_component,
                 &read_agent,
                 "container_probe",
@@ -5962,8 +5800,7 @@ async fn every_protected_storage_config_and_secret_import_enforces_permissions(
                     vec![1u8]
                 ),
             )
-            .await?
-            .into_typed::<Result<(), String>>()?;
+            .await?;
         assert!(denied.is_err(), "blob container {operation} must be denied");
     }
 
@@ -5972,42 +5809,38 @@ async fn every_protected_storage_config_and_secret_import_enforces_permissions(
         .unique()
         .name("blob-delete-batch-preflight-seed")
         .without_default_host_permissions("BlobStore")
-        .update_agent_provision_config("BlobStore", |config| {
-            config.initial_permissions.lower_bound.positive.extend([
+        .grant(
+            "BlobStore",
+            [
                 blob_permission("read", "atomic-container.**"),
                 blob_permission("write", "atomic-container.**"),
-            ]);
-        })
+            ],
+        )
         .store()
         .await?;
     let seeded_blob = agent_key!("BlobStore", "blob-delete-batch-preflight-seed");
-    configure_scope_card_root(&authority, &seeded_blob_component, &seeded_blob)?;
-    executor
-        .start_agent(&seeded_blob_component.id, seeded_blob.clone())
-        .await?;
+    start_card_agent(executor, authority, &seeded_blob_component, &seeded_blob).await?;
     assert_eq!(
         executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<Result<(), String>>(
                 &seeded_blob_component,
                 &seeded_blob,
                 "blobstore_probe",
                 data_value!("create-container", "atomic-container", "", "", ""),
             )
-            .await?
-            .into_typed::<Result<(), String>>()?,
+            .await?,
         Ok(())
     );
     for (object, contents) in [("allowed-object", vec![1u8]), ("denied-object", vec![2u8])] {
         assert_eq!(
             executor
-                .invoke_and_await_agent(
+                .invoke_and_await_typed::<Result<(), String>>(
                     &seeded_blob_component,
                     &seeded_blob,
                     "write_data_result",
                     data_value!("atomic-container", object, contents),
                 )
-                .await?
-                .into_typed::<Result<(), String>>()?,
+                .await?,
             Ok(())
         );
     }
@@ -6017,21 +5850,19 @@ async fn every_protected_storage_config_and_secret_import_enforces_permissions(
         .unique()
         .name("blob-delete-batch-preflight")
         .without_default_host_permissions("BlobStore")
-        .update_agent_provision_config("BlobStore", |config| {
-            config.initial_permissions.lower_bound.positive.extend([
+        .grant(
+            "BlobStore",
+            [
                 blob_permission("read", "atomic-container.**"),
                 blob_permission("delete", "atomic-container.allowed-object"),
-            ]);
-        })
+            ],
+        )
         .store()
         .await?;
     let partial_blob = agent_key!("BlobStore", "blob-delete-batch-preflight");
-    configure_scope_card_root(&authority, &partial_blob_component, &partial_blob)?;
-    executor
-        .start_agent(&partial_blob_component.id, partial_blob.clone())
-        .await?;
+    start_card_agent(executor, authority, &partial_blob_component, &partial_blob).await?;
     let denied_delete_batch = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<(), String>>(
             &partial_blob_component,
             &partial_blob,
             "container_probe",
@@ -6043,8 +5874,7 @@ async fn every_protected_storage_config_and_secret_import_enforces_permissions(
                 Vec::<u8>::new()
             ),
         )
-        .await?
-        .into_typed::<Result<(), String>>()?;
+        .await?;
     assert!(
         denied_delete_batch.is_err(),
         "one denied object must reject the complete blob delete batch"
@@ -6052,70 +5882,90 @@ async fn every_protected_storage_config_and_secret_import_enforces_permissions(
     for (object, contents) in [("allowed-object", vec![1u8]), ("denied-object", vec![2u8])] {
         assert_eq!(
             executor
-                .invoke_and_await_agent(
+                .invoke_and_await_typed::<Result<Vec<u8>, String>>(
                     &partial_blob_component,
                     &partial_blob,
                     "get_data_result",
                     data_value!("atomic-container", object),
                 )
-                .await?
-                .into_typed::<Result<Vec<u8>, String>>()?,
+                .await?,
             Ok(contents),
             "no object may be deleted when any batch object is denied"
         );
     }
+    Ok(())
+}
 
+/// Config reads are denied and `get-all` returns no entries without a grant.
+async fn assert_protected_config_imports(
+    executor: &TestWorkerExecutor,
+    authority: &ScopeCardAuthority,
+    component: &ComponentDto,
+) -> anyhow::Result<()> {
     let config = agent_key!("WasiConfig", "every-protected-config-import");
-    configure_scope_card_root(&authority, &component, &config)?;
-    executor.start_agent(&component.id, config.clone()).await?;
+    start_card_agent(executor, authority, component, &config).await?;
     let get_denied = executor
-        .invoke_and_await_agent(&component, &config, "get_result", data_value!("k1"))
-        .await?
-        .into_typed::<Result<Option<String>, String>>()?;
+        .invoke_and_await_typed::<Result<Option<String>, String>>(
+            component,
+            &config,
+            "get_result",
+            data_value!("k1"),
+        )
+        .await?;
     assert!(get_denied.is_err(), "config get must return a typed denial");
     let get_all = executor
-        .invoke_and_await_agent(&component, &config, "get_all_result", data_value!())
-        .await?
-        .into_typed::<Result<Vec<(String, String)>, String>>()?;
+        .invoke_and_await_typed::<Result<Vec<(String, String)>, String>>(
+            component,
+            &config,
+            "get_all_result",
+            data_value!(),
+        )
+        .await?;
     assert_eq!(get_all, Ok(Vec::new()));
+    Ok(())
+}
 
+/// An admitted secret handle exposes its ID and metadata, but its reveal is denied.
+async fn assert_protected_secret_imports(
+    executor: &TestWorkerExecutor,
+    authority: &ScopeCardAuthority,
+    context: &TestContext,
+    agent_sdk_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
     let secret_component = executor
         .component_dep(&context.default_environment_id, agent_sdk_rust)
         .unique()
         .without_default_host_permissions("SecretHandleAgent")
-        .update_agent_provision_config("SecretHandleAgent", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .extend([config_permission("*"), secret_permission("hold", "*")]);
-        })
+        .grant(
+            "SecretHandleAgent",
+            [config_permission("*"), secret_permission("hold", "*")],
+        )
         .store()
         .await?;
     let secret = agent_key!("SecretHandleAgent", "every-protected-secret-import");
-    configure_scope_card_root(&authority, &secret_component, &secret)?;
-    executor
-        .start_agent(&secret_component.id, secret.clone())
-        .await?;
+    start_card_agent(executor, authority, &secret_component, &secret).await?;
     for method in ["secret_id_result", "secret_metadata_result"] {
         let admitted = executor
-            .invoke_and_await_agent(&secret_component, &secret, method, data_value!())
-            .await?
-            .into_typed::<Result<String, String>>()?;
+            .invoke_and_await_typed::<Result<String, String>>(
+                &secret_component,
+                &secret,
+                method,
+                data_value!(),
+            )
+            .await?;
         assert!(
             admitted.is_ok(),
             "secret {method} must be available after handle admission"
         );
     }
     let reveal_denied = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<String, String>>(
             &secret_component,
             &secret,
             "reveal_secret_result",
             data_value!(),
         )
-        .await?
-        .into_typed::<Result<String, String>>()?;
+        .await?;
     assert!(reveal_denied.is_err(), "secret reveal must be denied");
     Ok(())
 }
@@ -6128,33 +5978,22 @@ async fn start_oplog_enrichment_grant_agent(
     context: &TestContext,
     host_api_tests: &PrecompiledComponent,
     agent_name: &str,
-) -> anyhow::Result<(
-    golem_common::model::component::ComponentDto,
-    golem_common::model::agent::ParsedAgentKey,
-    OwnedAgentId,
-)> {
+) -> anyhow::Result<(ComponentDto, ParsedAgentKey, OwnedAgentId)> {
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .name(agent_name)
         .without_default_host_permissions("GolemHostApi")
-        .try_update_agent_provision_config("GolemHostApi", |config| {
-            for grant in [
+        .grant(
+            "GolemHostApi",
+            parse_grants(&[
                 "agent(?agent) @ * : view : *",
                 "oplog(?agent) @ * : read : start=3:end=3",
-            ] {
-                config
-                    .initial_permissions
-                    .lower_bound
-                    .positive
-                    .push(parse_polymorphic_permission(grant)?);
-            }
-            Ok::<_, golem_common::model::card::CardParseError>(())
-        })?
+            ]),
+        )
         .store()
         .await?;
     let agent = agent_key!("GolemHostApi", agent_name);
-    configure_scope_card_root(authority, &component, &agent)?;
-    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let (_, worker) = start_card_agent(executor, authority, &component, &agent).await?;
     Ok((component, agent, worker))
 }
 
@@ -6166,32 +6005,24 @@ async fn guest_oplog_search_stops_at_the_granted_window(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .without_default_host_permissions("GolemHostApi")
-        .try_update_agent_provision_config("GolemHostApi", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .push(parse_polymorphic_permission(
-                    "oplog(?env/*/*) @ * : read : start=1:end=100",
-                )?);
-            Ok::<_, golem_common::model::card::CardParseError>(())
-        })?
+        .grant(
+            "GolemHostApi",
+            parse_grants(&["oplog(?env/*/*) @ * : read : start=1:end=100"]),
+        )
         .store()
         .await?;
     let agent = agent_key!("GolemHostApi", "oplog-search-window");
-    configure_scope_card_root(&authority, &component, &agent)?;
-    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let (_, worker) = start_card_agent(&executor, &authority, &component, &agent).await?;
     let target_agent = agent_key!("GolemHostApi", "oplog-search-target");
-    configure_scope_card_root(&authority, &component, &target_agent)?;
-    let target = executor
-        .start_agent(&component.id, target_agent.clone())
-        .await?;
+    let (_, target) = start_card_agent(&executor, &authority, &component, &target_agent).await?;
 
     let tip = executor.get_oplog_last_index(&target).await?;
     assert!(tip < 100);
@@ -6218,14 +6049,13 @@ async fn guest_oplog_search_stops_at_the_granted_window(
     // Seeded Log entries mark the target Running. Complete an invocation so restart leaves it
     // idle; with no kept search, this method returns without reading the target's oplog.
     let unopened = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<Vec<u64>, String>>(
             &component,
             &target_agent,
             "continue_kept_oplog_search",
             data_value!(1u64),
         )
-        .await?
-        .into_typed::<Result<Vec<u64>, String>>()?;
+        .await?;
     assert_eq!(
         unopened,
         Err("open_kept_oplog_search must be called first".to_string())
@@ -6236,20 +6066,17 @@ async fn guest_oplog_search_stops_at_the_granted_window(
 
     // Use fresh read counters so the old executor's asynchronous status flush (which also
     // reads the oplog to catch up its invocation-result index) cannot count as a search read.
-    executor.shutdown_and_wait_for_invocation_loops().await?;
-    drop(executor);
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let executor = executor.restart(Teardown::Shutdown).await?;
 
     let reads = executor.oplog_service_call_count(&target.agent_id(), "service_read_exact");
     let found = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<Option<Vec<u64>>, String>>(
             &component,
             &agent,
             "search_oplog_result",
             data_value!(target.agent_id(), "windowmarker"),
         )
         .await?
-        .into_typed::<Result<Option<Vec<u64>>, String>>()?
         .map_err(anyhow::Error::msg)?;
     assert_eq!(found, Some(vec![100]));
     assert_eq!(
@@ -6258,26 +6085,20 @@ async fn guest_oplog_search_stops_at_the_granted_window(
     );
 
     // Lose the End after scanning an empty window, so the executor must scan again on repair.
-    let (entered, release) = executor.gate_next_oplog_function_end(
+    let empty = invoke_losing_end(
+        &executor,
         &worker.agent_id(),
         HostFunctionName::GolemApiSearchOplogNext,
-        true,
-    );
-    let invocation = executor.invoke_and_await_agent(
-        &component,
-        &agent,
-        "search_oplog_result",
-        data_value!(target.agent_id(), "nextmarker"),
-    );
-    let lose_end = async {
-        entered.await.expect("the search must reach its End");
-        release.send(()).expect("the End must still be waiting");
-    };
-    let (empty, ()) = tokio::join!(invocation, lose_end);
-    assert_eq!(
-        empty?.into_typed::<Result<Option<Vec<u64>>, String>>()?,
-        Ok(Some(vec![]))
-    );
+        executor.invoke_and_await_typed::<Result<Option<Vec<u64>>, String>>(
+            &component,
+            &agent,
+            "search_oplog_result",
+            data_value!(target.agent_id(), "nextmarker"),
+        ),
+        || {},
+    )
+    .await?;
+    assert_eq!(empty, Ok(Some(vec![])));
     assert_eq!(
         executor.oplog_service_call_count(&target.agent_id(), "service_read_exact"),
         reads + 3
@@ -6285,8 +6106,8 @@ async fn guest_oplog_search_stops_at_the_granted_window(
 
     let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
     let searches = oplog
-        .iter()
-        .filter(|entry| matches!(&entry.entry, PublicOplogEntry::Start(start) if start.function_name == "golem::api::search-oplog::get-next"))
+        .starts_of("golem::api::search-oplog::get-next")
+        .into_iter()
         .map(|entry| entry.oplog_index)
         .collect::<Vec<_>>();
     assert_eq!(
@@ -6294,24 +6115,17 @@ async fn guest_oplog_search_stops_at_the_granted_window(
         2,
         "repair must reuse the second search's Start"
     );
-    let repaired_ends = oplog.iter().filter(|entry| match &entry.entry {
-        PublicOplogEntry::End(end) => end.start_index == searches[1],
-        _ => false,
-    });
-    assert_eq!(repaired_ends.count(), 1);
+    assert_eq!(oplog.call(searches[1]).ends.len(), 1);
 
-    executor.shutdown_and_wait_for_invocation_loops().await?;
-    drop(executor);
-    let executor = start_scope_card_executor(deps, &context, authority).await?;
+    let executor = executor.restart(Teardown::Shutdown).await?;
     let denied = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<Vec<u64>, String>>(
             &component,
             &agent,
             "continue_kept_oplog_search",
             data_value!(1u64),
         )
-        .await?
-        .into_typed::<Result<Vec<u64>, String>>()?;
+        .await?;
     assert_eq!(denied, Err("OplogReadError::PermissionDenied".to_string()));
     assert_eq!(
         executor.oplog_service_call_count(&target.agent_id(), "service_read_exact"),
@@ -6319,14 +6133,13 @@ async fn guest_oplog_search_stops_at_the_granted_window(
     );
 
     let new_search = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<Option<Vec<u64>>, String>>(
             &component,
             &agent,
             "search_oplog_result",
             data_value!(target.agent_id(), "windowmarker"),
         )
-        .await?
-        .into_typed::<Result<Option<Vec<u64>>, String>>()?;
+        .await?;
     assert_eq!(new_search, Ok(Some(vec![100])));
     Ok(())
 }
@@ -6343,9 +6156,11 @@ async fn oplog_enrichment_requires_the_grant_for_the_divergence_index(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let (component, agent, _worker) = start_oplog_enrichment_grant_agent(
         &executor,
         &authority,
@@ -6357,14 +6172,13 @@ async fn oplog_enrichment_requires_the_grant_for_the_divergence_index(
 
     for (divergence_index, granted) in [(None, true), (Some(3u64), true), (Some(1u64), false)] {
         let enriched = executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<Result<(), String>>(
                 &component,
                 &agent,
                 "enrich_forged_failed_update_result",
                 data_value!(3u64, divergence_index),
             )
-            .await?
-            .into_typed::<Result<(), String>>()?;
+            .await?;
         assert_eq!(
             enriched.is_ok(),
             granted,
@@ -6387,9 +6201,11 @@ async fn an_incomplete_oplog_enrichment_checks_the_grant_again_when_repaired(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let (component, agent, worker) = start_oplog_enrichment_grant_agent(
         &executor,
         &authority,
@@ -6401,32 +6217,28 @@ async fn an_incomplete_oplog_enrichment_checks_the_grant_again_when_repaired(
 
     for revoke in [false, true] {
         // Lose the End of an allowed call, so that the retry repairs it from its Start alone.
-        let (entered, release) = executor.gate_next_oplog_function_end(
+        let enriched = invoke_losing_end(
+            &executor,
             &worker.agent_id,
             HostFunctionName::GolemApiEnrichOplogEntries,
-            true,
-        );
-        let invocation = executor.invoke_and_await_agent(
-            &component,
-            &agent,
-            "enrich_forged_failed_update_result",
-            data_value!(3u64, Some(3u64)),
-        );
-        let lose_end = async {
-            entered.await.expect("the enrichment must reach its End");
-            if revoke {
-                authority.revoke();
-            }
-            release.send(()).expect("the End must still be waiting");
-        };
-        let (enriched, ()) = tokio::join!(invocation, lose_end);
-        let enriched = enriched?.into_typed::<Result<(), String>>()?;
+            executor.invoke_and_await_typed::<Result<(), String>>(
+                &component,
+                &agent,
+                "enrich_forged_failed_update_result",
+                data_value!(3u64, Some(3u64)),
+            ),
+            || {
+                if revoke {
+                    authority.revoke();
+                }
+            },
+        )
+        .await?;
         if revoke {
-            assert!(
-                enriched
-                    .as_ref()
-                    .is_err_and(|error| error.contains("permission denied")),
-                "the repair must check the revoked grant, got {enriched:?}"
+            assert_guest_error(
+                &enriched,
+                |error| error.contains("permission denied"),
+                "the repair must check the revoked grant",
             );
         } else {
             assert_eq!(enriched, Ok(()), "the repair of a granted read must enrich");
@@ -6452,10 +6264,7 @@ async fn an_incomplete_oplog_enrichment_checks_the_grant_again_when_repaired(
     );
     for (start_index, _) in starts {
         assert!(
-            oplog.iter().any(|entry| matches!(
-                &entry.entry,
-                PublicOplogEntry::End(end) if end.start_index == start_index
-            )),
+            !oplog.call(start_index).ends.is_empty(),
             "the repair must complete the Start at {start_index}"
         );
     }
@@ -6472,56 +6281,55 @@ async fn every_protected_rdbms_agent_rpc_tool_and_oplog_import_enforces_permissi
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
     let environment_state_service = Arc::new(TestEnvironmentStateService::default());
-    let executor = start_with_overrides(
-        deps,
-        &context,
-        TestExecutorOverrides {
-            create_card_service: Some(Arc::new({
-                let authority = authority.clone();
-                move || {
-                    Arc::new(ScopeCardService {
-                        authority: authority.clone(),
-                    })
-                }
-            })),
-            environment_state_service: Some(environment_state_service.clone()),
-            ..Default::default()
-        },
-    )
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start_with(deps, context, |overrides| {
+        overrides.with_environment_state(&environment_state_service)
+    })
     .await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .name("every-protected-agent-imports")
         .without_default_host_permissions("RelationalDatabases")
         .without_default_host_permissions("GolemHostApi")
-        .update_agent_provision_config("GolemHostApi", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .retain(|permission| !matches!(permission, PolymorphicPermissionPattern::Agent(_)));
-            config.initial_permissions.lower_bound.positive.push(
-                parse_polymorphic_permission("agent(?agent) @ * : view : *")
-                    .expect("valid self-view permission"),
-            );
-        })
+        .update_agent_provision_config("GolemHostApi", only_self_view)
         .store()
         .await?;
 
+    assert_protected_rdbms_imports(&executor, &authority, &component).await?;
+    let caller = agent_key!("GolemHostApi", "every-protected-agent-import");
+    assert_protected_agent_imports(&executor, &authority, &component, &caller).await?;
+    assert_protected_oplog_config_and_webhook_imports(&executor, &component, &caller).await?;
+    assert_protected_agent_rpc_imports(&executor, &component, &caller).await?;
+    assert_protected_tool_imports(&executor, &environment_state_service, &component, &caller)
+        .await?;
+    Ok(())
+}
+
+/// Every connection operation of each RDBMS returns a typed permission denial.
+async fn assert_protected_rdbms_imports(
+    executor: &TestWorkerExecutor,
+    authority: &ScopeCardAuthority,
+    component: &ComponentDto,
+) -> anyhow::Result<()> {
     let rdbms = agent_key!("RelationalDatabases", "every-protected-rdbms-import");
-    configure_scope_card_root(&authority, &component, &rdbms)?;
-    executor.start_agent(&component.id, rdbms.clone()).await?;
+    start_card_agent(executor, authority, component, &rdbms).await?;
     for (method, address) in [
         ("postgres_operation_result", "postgres://127.0.0.1:9/probe"),
         ("mysql_operation_result", "mysql://127.0.0.1:9/probe"),
         ("ignite_operation_result", "ignite://127.0.0.1:9"),
     ] {
         let opened = executor
-            .invoke_and_await_agent(&component, &rdbms, method, data_value!("open", address, ""))
-            .await?
-            .into_typed::<Result<String, String>>()?;
+            .invoke_and_await_typed::<Result<String, String>>(
+                component,
+                &rdbms,
+                method,
+                data_value!("open", address, ""),
+            )
+            .await?;
         assert_eq!(opened, Ok("open".to_string()));
         for (operation, statement) in [
             ("connection-query", "SELECT * FROM protected_table"),
@@ -6533,82 +6341,86 @@ async fn every_protected_rdbms_agent_rpc_tool_and_oplog_import_enforces_permissi
             ("connection-begin-transaction", ""),
         ] {
             let denied = executor
-                .invoke_and_await_agent(
-                    &component,
+                .invoke_and_await_typed::<Result<String, String>>(
+                    component,
                     &rdbms,
                     method,
                     data_value!(operation, address, statement),
                 )
-                .await?
-                .into_typed::<Result<String, String>>()?;
-            assert!(
-                denied
-                    .as_ref()
-                    .is_err_and(|error| error.to_ascii_lowercase().contains("permission")),
-                "{method} {operation} must return a typed permission denial, got {denied:?}"
+                .await?;
+            assert_guest_error(
+                &denied,
+                |error| error.to_ascii_lowercase().contains("permission"),
+                &format!("{method} {operation} must return a typed permission denial"),
             );
         }
     }
+    Ok(())
+}
 
-    let caller = agent_key!("GolemHostApi", "every-protected-agent-import");
-    configure_scope_card_root(&authority, &component, &caller)?;
-    executor.start_agent(&component.id, caller.clone()).await?;
+/// Agent enumeration, lookup, metadata and lifecycle operations are denied beyond self-view.
+async fn assert_protected_agent_imports(
+    executor: &TestWorkerExecutor,
+    authority: &ScopeCardAuthority,
+    component: &ComponentDto,
+    caller: &ParsedAgentKey,
+) -> anyhow::Result<()> {
+    start_card_agent(executor, authority, component, caller).await?;
     let target = agent_key!("GolemHostApi", "protected-target");
     let target_id = crate::agent::keyed_agent_id(component.environment_id, &target).agent_id;
-    let caller_id = crate::agent::keyed_agent_id(component.environment_id, &caller).agent_id;
+    let caller_id = crate::agent::keyed_agent_id(component.environment_id, caller).agent_id;
     let denied_agents = executor
-        .invoke_and_await_agent(
-            &component,
-            &caller,
+        .invoke_and_await_typed::<Result<u64, String>>(
+            component,
+            caller,
             "get_agents_next_result",
             data_value!("GolemHostApi"),
         )
-        .await?
-        .into_typed::<Result<u64, String>>()?;
+        .await?;
     assert!(denied_agents.is_err(), "agent enumeration must be denied");
     let denied_self = executor
-        .invoke_and_await_agent(
-            &component,
-            &caller,
+        .invoke_and_await_typed::<Result<String, String>>(
+            component,
+            caller,
             "get_self_metadata_result",
             data_value!(),
         )
-        .await?
-        .into_typed::<Result<String, String>>()?;
+        .await?;
     assert_eq!(denied_self, Ok(caller_id.to_string()));
     let denied_lookup = executor
-        .invoke_and_await_agent(
-            &component,
-            &caller,
+        .invoke_and_await_typed::<Result<bool, String>>(
+            component,
+            caller,
             "lookup_agent_id_result",
             data_value!("GolemHostApi", "protected-target"),
         )
-        .await?
-        .into_typed::<Result<bool, String>>()?;
-    assert!(
-        denied_lookup
-            .as_ref()
-            .is_err_and(|error| error.contains("Denied")),
-        "agent ID lookup must return a typed denial, got {denied_lookup:?}"
+        .await?;
+    assert_guest_error(
+        &denied_lookup,
+        denied,
+        "agent ID lookup must return a typed denial",
     );
     let denied_metadata = executor
-        .invoke_and_await_agent(
-            &component,
-            &caller,
+        .invoke_and_await_typed::<Result<bool, String>>(
+            component,
+            caller,
             "get_agent_metadata_result",
             data_value!(target_id.clone()),
         )
-        .await?
-        .into_typed::<Result<bool, String>>()?;
+        .await?;
     assert_eq!(
         denied_metadata,
         Ok(false),
         "legacy agent metadata lookup must map denial to none"
     );
     let denied_self_fork = executor
-        .invoke_and_await_agent(&component, &caller, "self_fork_result", data_value!())
-        .await?
-        .into_typed::<Result<String, String>>()?;
+        .invoke_and_await_typed::<Result<String, String>>(
+            component,
+            caller,
+            "self_fork_result",
+            data_value!(),
+        )
+        .await?;
     assert!(denied_self_fork.is_err(), "self fork must be denied");
     for (method, params) in [
         ("update_agent_result", data_value!(target_id.clone(), 1u64)),
@@ -6616,57 +6428,69 @@ async fn every_protected_rdbms_agent_rpc_tool_and_oplog_import_enforces_permissi
         ("revert_agent_result", data_value!(target_id.clone(), 0u64)),
     ] {
         let denied = executor
-            .invoke_and_await_agent(&component, &caller, method, params)
-            .await?
-            .into_typed::<Result<(), String>>()?;
+            .invoke_and_await_typed::<Result<(), String>>(component, caller, method, params)
+            .await?;
         assert!(denied.is_err(), "agent operation {method} must be denied");
     }
+    Ok(())
+}
 
+/// Oplog reads and searches, agent config lookups and webhook creation are denied.
+async fn assert_protected_oplog_config_and_webhook_imports(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    caller: &ParsedAgentKey,
+) -> anyhow::Result<()> {
+    let target = agent_key!("GolemHostApi", "protected-target");
+    let target_id = crate::agent::keyed_agent_id(component.environment_id, &target).agent_id;
     let denied_read = executor
-        .invoke_and_await_agent(
-            &component,
-            &caller,
+        .invoke_and_await_typed::<Result<(), String>>(
+            component,
+            caller,
             "read_oplog_result",
             data_value!(target_id.clone()),
         )
-        .await?
-        .into_typed::<Result<(), String>>()?;
+        .await?;
     assert!(denied_read.is_err(), "oplog read must be denied");
     let denied_search = executor
-        .invoke_and_await_agent(
-            &component,
-            &caller,
+        .invoke_and_await_typed::<Result<Option<Vec<u64>>, String>>(
+            component,
+            caller,
             "search_oplog_result",
             data_value!(target_id, "payload"),
         )
-        .await?
-        .into_typed::<Result<Option<Vec<u64>>, String>>()?;
+        .await?;
     assert!(denied_search.is_err(), "oplog search must be denied");
     let denied_config = executor
-        .invoke_and_await_agent(
-            &component,
-            &caller,
+        .invoke_and_await_typed::<Result<(), String>>(
+            component,
+            caller,
             "get_config_value_result",
             data_value!(vec!["private".to_string()]),
         )
-        .await?
-        .into_typed::<Result<(), String>>()?;
+        .await?;
     assert!(denied_config.is_err(), "agent config lookup must be denied");
     let promise = executor
-        .invoke_and_await_agent(&component, &caller, "create_promise", data_value!())
-        .await?
-        .into_typed::<PromiseId>()?;
+        .invoke_and_await_typed::<PromiseId>(component, caller, "create_promise", data_value!())
+        .await?;
     let denied_webhook = executor
-        .invoke_and_await_agent(
-            &component,
-            &caller,
+        .invoke_and_await_typed::<Result<(), String>>(
+            component,
+            caller,
             "create_webhook_result",
             data_value!(promise),
         )
-        .await?
-        .into_typed::<Result<(), String>>()?;
+        .await?;
     assert!(denied_webhook.is_err(), "webhook creation must be denied");
+    Ok(())
+}
 
+/// Every outbound agent RPC entry point returns `RpcError::Denied`.
+async fn assert_protected_agent_rpc_imports(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    caller: &ParsedAgentKey,
+) -> anyhow::Result<()> {
     for method in [
         "outbound_agent_rpc_invoke_result",
         "outbound_agent_rpc_async_invoke_and_await_result",
@@ -6675,32 +6499,39 @@ async fn every_protected_rdbms_agent_rpc_tool_and_oplog_import_enforces_permissi
         "outbound_agent_rpc_schedule_cancelable_result",
     ] {
         let denied = executor
-            .invoke_and_await_agent(
-                &component,
-                &caller,
+            .invoke_and_await_typed::<Result<(), String>>(
+                component,
+                caller,
                 method,
                 data_value!("GolemHostApi", "protected-target", "get_self_uri"),
             )
-            .await?
-            .into_typed::<Result<(), String>>()?;
-        assert!(
-            denied.as_ref().is_err_and(|error| error.contains("Denied")),
-            "agent RPC {method} must return RpcError::Denied, got {denied:?}"
+            .await?;
+        assert_guest_error(
+            &denied,
+            self::denied,
+            &format!("agent RPC {method} must return RpcError::Denied"),
         );
     }
+    Ok(())
+}
 
+/// Every tool RPC entry point returns `RpcError::Denied`.
+async fn assert_protected_tool_imports(
+    executor: &TestWorkerExecutor,
+    environment_state_service: &TestEnvironmentStateService,
+    component: &ComponentDto,
+    caller: &ParsedAgentKey,
+) -> anyhow::Result<()> {
     let tool_component_id = ComponentId::new();
     let tool_name = "every-protected-tool";
-    environment_state_service.set_tool_deployment(
-        context.default_environment_id,
-        component.id,
-        component.revision,
-        Some(deployment_state(
+    environment_state_service.deploy_tools(
+        component,
+        deployment_state(
             &AgentTypeName("GolemHostApi".to_string()),
             1,
             component.revision,
             &[(tool_name, tool_component_id, true)],
-        )),
+        ),
     );
     for method in [
         "tool_rpc_invoke_result",
@@ -6708,17 +6539,17 @@ async fn every_protected_rdbms_agent_rpc_tool_and_oplog_import_enforces_permissi
         "tool_rpc_invoke_and_await_result",
     ] {
         let denied = executor
-            .invoke_and_await_agent(
-                &component,
-                &caller,
+            .invoke_and_await_typed::<Result<(), String>>(
+                component,
+                caller,
                 method,
                 data_value!(tool_name, Vec::<String>::new(), "input"),
             )
-            .await?
-            .into_typed::<Result<(), String>>()?;
-        assert!(
-            denied.as_ref().is_err_and(|error| error.contains("Denied")),
-            "tool RPC {method} must return RpcError::Denied, got {denied:?}"
+            .await?;
+        assert_guest_error(
+            &denied,
+            self::denied,
+            &format!("tool RPC {method} must return RpcError::Denied"),
         );
     }
     Ok(())
@@ -6734,9 +6565,11 @@ async fn rdbms_migrations_use_table_grants_and_unanalyzed_sql_requires_explicit_
     permission_postgres: &DockerPostgresRdb,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let address = permission_postgres.public_connection_string();
     let pool = sqlx::PgPool::connect(&address).await?;
     let mut overridden_address = url::Url::parse(&address)?;
@@ -6829,8 +6662,7 @@ async fn rdbms_migrations_use_table_grants_and_unanalyzed_sql_requires_explicit_
                 .store()
                 .await?;
         let agent = agent_key!("RelationalDatabases", case);
-        configure_scope_card_root(&authority, &component, &agent)?;
-        executor.start_agent(&component.id, agent.clone()).await?;
+        start_card_agent(&executor, &authority, &component, &agent).await?;
         let table = format!(
             "migration_{}_{}",
             context.default_environment_id.0.simple(),
@@ -6877,14 +6709,13 @@ async fn rdbms_migrations_use_table_grants_and_unanalyzed_sql_requires_explicit_
             ),
         ] {
             let actual = executor
-                .invoke_and_await_agent(
+                .invoke_and_await_typed::<Result<String, String>>(
                     &component,
                     &agent,
                     "postgres_operation_result",
                     data_value!(operation, address.clone(), sql.clone()),
                 )
-                .await?
-                .into_typed::<Result<String, String>>()?;
+                .await?;
             assert_eq!(actual, Ok(result.to_string()), "{case}: {sql}");
         }
         let rows: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
@@ -6898,7 +6729,7 @@ async fn rdbms_migrations_use_table_grants_and_unanalyzed_sql_requires_explicit_
             case
         );
         let actual = executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<Result<String, String>>(
                 &component,
                 &agent,
                 "postgres_operation_result",
@@ -6908,14 +6739,15 @@ async fn rdbms_migrations_use_table_grants_and_unanalyzed_sql_requires_explicit_
                     format!("CREATE SCHEMA {schema}")
                 ),
             )
-            .await?
-            .into_typed::<Result<String, String>>()?;
+            .await?;
         if expected {
             assert_eq!(actual, Ok("execute".to_string()));
         } else {
-            assert!(actual.is_err_and(|error| {
-                error.contains("unsupported SQL requires an explicitly assigned")
-            }));
+            assert_guest_error(
+                &actual,
+                |error| error.contains("unsupported SQL requires an explicitly assigned"),
+                "unsupported SQL must require an explicitly assigned grant",
+            );
         }
         let exists: bool =
             sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)")
@@ -6926,7 +6758,7 @@ async fn rdbms_migrations_use_table_grants_and_unanalyzed_sql_requires_explicit_
 
         for operation in ["connection-query", "transaction-query"] {
             let actual = executor
-                .invoke_and_await_agent(
+                .invoke_and_await_typed::<Result<String, String>>(
                     &component,
                     &agent,
                     "postgres_operation_result",
@@ -6936,8 +6768,7 @@ async fn rdbms_migrations_use_table_grants_and_unanalyzed_sql_requires_explicit_
                         format!("SELECT * FROM {table}")
                     ),
                 )
-                .await?
-                .into_typed::<Result<String, String>>()?;
+                .await?;
             assert_eq!(actual, Ok("query".to_string()), "{case}: {operation}");
         }
 
@@ -6959,23 +6790,43 @@ async fn rdbms_migrations_use_table_grants_and_unanalyzed_sql_requires_explicit_
             ),
         ] {
             let denied = executor
-                .invoke_and_await_agent(
+                .invoke_and_await_typed::<Result<String, String>>(
                     &component,
                     &agent,
                     "postgres_operation_result",
                     data_value!(operation, address.clone(), sql),
                 )
-                .await?
-                .into_typed::<Result<String, String>>()?;
-            assert!(
-                denied.is_err_and(|error| error.contains("RDBMS permission denied")
-                    && !error.contains("cannot safely determine SQL targets")),
-                "{case}: {sql} must fail ordinary table authorization"
+                .await?;
+            assert_guest_error(
+                &denied,
+                |error| {
+                    error.contains("RDBMS permission denied")
+                        && !error.contains("cannot safely determine SQL targets")
+                },
+                &format!("{case}: {sql} must fail ordinary table authorization"),
             );
         }
     }
     pool.close().await;
     Ok(())
+}
+
+/// A statement of the `postgres_executions` guest method.
+#[derive(IntoSchema)]
+struct Statement {
+    statement: String,
+    params: Vec<String>,
+    action: StatementAction,
+    sleep: Option<u64>,
+}
+
+#[derive(IntoSchema)]
+enum StatementAction {
+    Execute,
+    #[allow(dead_code)]
+    Query,
+    #[allow(dead_code)]
+    QueryStream,
 }
 
 #[test]
@@ -6989,24 +6840,15 @@ async fn rdbms_default_schema_ignores_search_path_and_temporary_tables(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_with_overrides(
-        deps,
-        &context,
-        TestExecutorOverrides {
-            // Keep the temporary sentinel on the same real PostgreSQL session.
-            configure: Some(Arc::new(|config| config.rdbms.pool.max_connections = 1)),
-            create_card_service: Some(Arc::new({
-                let authority = authority.clone();
-                move || {
-                    Arc::new(ScopeCardService {
-                        authority: authority.clone(),
-                    })
-                }
-            })),
-            ..TestExecutorOverrides::agent_sockets_enabled()
-        },
-    )
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start_with(deps, context, |overrides| TestExecutorOverrides {
+        // Keep the temporary sentinel on the same real PostgreSQL session.
+        configure: Some(Arc::new(|config| config.rdbms.pool.max_connections = 1)),
+        ..overrides
+    })
     .await?;
     let address = permission_postgres.public_connection_string();
     let pool = sqlx::PgPool::connect(&address).await?;
@@ -7144,14 +6986,13 @@ async fn rdbms_default_schema_ignores_search_path_and_temporary_tables(
         ),
     ] {
         let actual = executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<Result<String, String>>(
                 &component,
                 &agent,
                 "postgres_operation_result",
                 data_value!(operation, shadow_address.to_string(), statement.clone()),
             )
-            .await?
-            .into_typed::<Result<String, String>>()?;
+            .await?;
         let expected = if operation == "connection-query" {
             "query"
         } else {
@@ -7184,31 +7025,26 @@ async fn rdbms_default_schema_ignores_search_path_and_temporary_tables(
             let statement = format!(
                 "INSERT INTO {audit} SELECT CASE WHEN {expression}::regclass = '{explicit_relation}'::regclass{unchanged_parameter} THEN 1 ELSE 0 END"
             );
-            let parameters = if bound {
-                vec![SchemaValue::String(input.clone())]
+            let params = if bound {
+                vec![input.clone()]
             } else {
                 Vec::new()
             };
+            let statements = vec![Statement {
+                statement: statement.clone(),
+                params,
+                action: StatementAction::Execute,
+                sleep: None,
+            }]
+            .to_value();
             let actual = executor
-                .invoke_and_await_agent(
+                .invoke_and_await_typed::<Result<String, String>>(
                     &component,
                     &agent,
                     "postgres_executions",
-                    crate::raw_params(vec![SchemaValue::List {
-                        elements: vec![SchemaValue::Record {
-                            fields: vec![
-                                SchemaValue::String(statement.clone()),
-                                SchemaValue::List {
-                                    elements: parameters,
-                                },
-                                SchemaValue::Enum { case: 0 },
-                                SchemaValue::Option { inner: None },
-                            ],
-                        }],
-                    }]),
+                    crate::raw_params(vec![statements]),
                 )
-                .await?
-                .into_typed::<Result<String, String>>()?;
+                .await?;
             assert_eq!(actual, Ok("execute:1".to_string()), "{statement}");
         }
     }
@@ -7246,7 +7082,7 @@ async fn rdbms_default_schema_ignores_search_path_and_temporary_tables(
 
     for target in [format!("{schema}.{table}"), format!("pg_temp.{table}")] {
         let denied = executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<Result<String, String>>(
                 &component,
                 &agent,
                 "postgres_operation_result",
@@ -7256,11 +7092,11 @@ async fn rdbms_default_schema_ignores_search_path_and_temporary_tables(
                     format!("SELECT * FROM {target}")
                 ),
             )
-            .await?
-            .into_typed::<Result<String, String>>()?;
-        assert!(
-            denied.is_err_and(|error| error.contains("RDBMS permission denied")),
-            "{target}"
+            .await?;
+        assert_guest_error(
+            &denied,
+            |error| error.contains("RDBMS permission denied"),
+            &target,
         );
     }
     let before_only: Vec<(i32, i32, i32, i32)> = sqlx::query_as(&format!(
@@ -7280,14 +7116,13 @@ async fn rdbms_default_schema_ignores_search_path_and_temporary_tables(
         ),
     ] {
         let denied = executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<Result<String, String>>(
                 &component,
                 &agent,
                 "postgres_operation_result",
                 data_value!(operation, shadow_address.to_string(), statement.clone()),
             )
-            .await?
-            .into_typed::<Result<String, String>>()?;
+            .await?;
         assert!(
             matches!(&denied, Err(error) if error.contains("explicitly assigned rdbms unanalyzed grant")),
             "{statement}: {denied:?}"
@@ -7324,9 +7159,11 @@ async fn rdbms_explicit_expression_dispatch_requires_broad_authority(
     permission_postgres: &DockerPostgresRdb,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let address = permission_postgres.public_connection_string();
     let pool = sqlx::PgPool::connect(&address).await?;
     let schema = format!("dispatch_{}", context.default_environment_id.0.simple());
@@ -7406,8 +7243,7 @@ async fn rdbms_explicit_expression_dispatch_requires_broad_authority(
             .store()
             .await?;
         let agent = agent_key!("RelationalDatabases", case);
-        configure_scope_card_root(&authority, &component, &agent)?;
-        executor.start_agent(&component.id, agent.clone()).await?;
+        start_card_agent(&executor, &authority, &component, &agent).await?;
         for operation in ["connection-query", "connection-query-stream"] {
             for (statement, mutations) in [
                 (format!("SELECT {schema}.reader()"), 0),
@@ -7423,14 +7259,13 @@ async fn rdbms_explicit_expression_dispatch_requires_broad_authority(
                     .fetch_one(&pool)
                     .await?;
                 let result = executor
-                    .invoke_and_await_agent(
+                    .invoke_and_await_typed::<Result<String, String>>(
                         &component,
                         &agent,
                         "postgres_operation_result",
                         data_value!(operation, address.clone(), statement.clone()),
                     )
-                    .await?
-                    .into_typed::<Result<String, String>>()?;
+                    .await?;
                 if broad {
                     assert!(
                         result.is_ok(),
@@ -7449,11 +7284,10 @@ async fn rdbms_explicit_expression_dispatch_requires_broad_authority(
                     };
                     assert_eq!(after, before + expected, "{case}: {operation}: {statement}");
                 } else {
-                    assert!(
-                        result
-                            .is_err_and(|error| error
-                                .contains("explicitly assigned rdbms unanalyzed grant")),
-                        "{case}: {operation}: {statement}"
+                    assert_guest_error(
+                        &result,
+                        |error| error.contains("explicitly assigned rdbms unanalyzed grant"),
+                        &format!("{case}: {operation}: {statement}"),
                     );
                     let after: i32 =
                         sqlx::query_scalar(&format!("SELECT value FROM {schema}.secret"))
@@ -7467,14 +7301,13 @@ async fn rdbms_explicit_expression_dispatch_requires_broad_authority(
             "INSERT INTO {schema}.allowed VALUES (1) ON CONFLICT (id) WHERE {schema}.reader() > 0 DO NOTHING"
         );
         let result = executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<Result<String, String>>(
                 &component,
                 &agent,
                 "postgres_operation_result",
                 data_value!("connection-execute", address.clone(), predicate),
             )
-            .await?
-            .into_typed::<Result<String, String>>()?;
+            .await?;
         assert_eq!(
             result.is_ok(),
             broad,
@@ -7493,14 +7326,13 @@ async fn rdbms_explicit_expression_dispatch_requires_broad_authority(
                 format!("SELECT '{schema}.allowed'::regclass"),
             ] {
                 let result = executor
-                    .invoke_and_await_agent(
+                    .invoke_and_await_typed::<Result<String, String>>(
                         &component,
                         &agent,
                         "postgres_operation_result",
                         data_value!(operation, shadow_address.to_string(), statement),
                     )
-                    .await?
-                    .into_typed::<Result<String, String>>()?;
+                    .await?;
                 assert!(result.is_ok(), "{case}: trusted dispatch: {result:?}");
             }
         }
@@ -7531,9 +7363,11 @@ async fn every_protected_rdbms_transaction_import_enforces_permissions(
     permission_ignite: &DockerIgniteRdb,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .without_default_host_permissions("RelationalDatabases")
@@ -7574,8 +7408,7 @@ async fn every_protected_rdbms_transaction_import_enforces_permissions(
         "RelationalDatabases",
         "every-protected-rdbms-transaction-import"
     );
-    configure_scope_card_root(&authority, &component, &agent)?;
-    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let (_, worker) = start_card_agent(&executor, &authority, &component, &agent).await?;
 
     for (method, address, functions) in [
         (
@@ -7628,21 +7461,21 @@ async fn every_protected_rdbms_transaction_import_enforces_permissions(
         .zip(functions)
         {
             // Lose the denial's End and reconstruct from its immutable Start alone.
-            let (entered, release) =
-                executor.gate_next_oplog_function_end(&worker.agent_id, function, true);
             let args = data_value!(operation, address.clone(), statement);
-            let invocation = executor.invoke_and_await_agent(&component, &agent, method, args);
-            let fail_end = async {
-                entered.await.expect("denied call must reach its End");
-                release.send(()).expect("denied End must still be waiting");
-            };
-            let (denied, ()) = tokio::join!(invocation, fail_end);
-            let denied = denied?.into_typed::<Result<String, String>>()?;
-            assert!(
-                denied
-                    .as_ref()
-                    .is_err_and(|error| error.to_ascii_lowercase().contains("permission")),
-                "{method} {operation} must return a typed permission denial, got {denied:?}"
+            let denied = invoke_losing_end(
+                &executor,
+                &worker.agent_id,
+                function,
+                executor.invoke_and_await_typed::<Result<String, String>>(
+                    &component, &agent, method, args,
+                ),
+                || {},
+            )
+            .await?;
+            assert_guest_error(
+                &denied,
+                |error| error.to_ascii_lowercase().contains("permission"),
+                &format!("{method} {operation} must return a typed permission denial"),
             );
             let before = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
             let denied_start = before.iter().rev().find(|entry| {
@@ -7667,14 +7500,13 @@ async fn every_protected_rdbms_transaction_import_enforces_permissions(
         }
         for operation in ["transaction-commit", "transaction-rollback"] {
             let allowed = executor
-                .invoke_and_await_agent(
+                .invoke_and_await_typed::<Result<String, String>>(
                     &component,
                     &agent,
                     method,
                     data_value!(operation, address.clone(), ""),
                 )
-                .await?
-                .into_typed::<Result<String, String>>()?;
+                .await?;
             assert_eq!(
                 allowed,
                 Ok(operation.trim_start_matches("transaction-").to_string()),
@@ -7694,62 +7526,51 @@ async fn blobstore_authorization_preserves_valid_utf8_container_names(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
     let agent = agent_key!("BlobStore", "utf8-container-name");
-    configure_scope_card_root(&authority, &component, &agent)?;
-    executor.start_agent(&component.id, agent.clone()).await?;
+    start_card_agent(&executor, &authority, &component, &agent).await?;
 
     let result = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<(), String>>(
             &component,
             &agent,
             "blobstore_probe",
             data_value!("create-container", "valid.name", "", "", ""),
         )
-        .await?
-        .into_typed::<Result<(), String>>()?;
+        .await?;
 
     assert_eq!(result, Ok(()));
     Ok(())
 }
 
-#[test]
-#[timeout("2m")]
-#[tracing::instrument]
-async fn remaining_host_facing_permission_classes_allow_their_backends(
+/// Starts an executor with an environment state service and stores a component that grants
+/// one backend of each remaining host-facing permission class.
+async fn start_remaining_host_facing_test(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
+    host_api_tests: &PrecompiledComponent,
+) -> anyhow::Result<(
+    ScopeCardTest,
+    ComponentDto,
+    Arc<TestEnvironmentStateService>,
+)> {
     let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
     let environment_state_service = Arc::new(TestEnvironmentStateService::default());
-    let executor = start_with_overrides(
-        deps,
-        &context,
-        TestExecutorOverrides {
-            create_card_service: Some(Arc::new({
-                let authority = authority.clone();
-                move || {
-                    Arc::new(ScopeCardService {
-                        authority: authority.clone(),
-                    })
-                }
-            })),
-            environment_state_service: Some(environment_state_service.clone()),
-            ..Default::default()
-        },
-    )
+    let test = ScopeCardTest::start_with(deps, context, |overrides| {
+        overrides.with_environment_state(&environment_state_service)
+    })
     .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
+    let component = test
+        .executor
+        .component_dep(&test.context.default_environment_id, host_api_tests)
         .name("remaining-host-permission-allows")
         .without_default_host_permissions("Environment")
         .without_default_host_permissions("KeyValue")
@@ -7764,65 +7585,61 @@ async fn remaining_host_facing_permission_classes_allow_their_backends(
         )
         .with_agent_config(
             "WasiConfig",
-            vec![
-                AgentConfigEntryDto {
-                    path: vec!["k1".to_string()],
-                    value: serde_json::Value::String("visible".to_string()).into(),
-                },
-                AgentConfigEntryDto {
-                    path: vec!["k2".to_string()],
-                    value: serde_json::Value::String("hidden".to_string()).into(),
-                },
-            ],
+            config_entries(&[("k1", "visible"), ("k2", "hidden")]),
         )
-        .update_agent_provision_config("Environment", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .push(env_permission("ALLOWED_ENV"));
-        })
-        .update_agent_provision_config("KeyValue", |config| {
-            config.initial_permissions.lower_bound.positive.extend([
+        .grant("Environment", [env_permission("ALLOWED_ENV")])
+        .grant(
+            "KeyValue",
+            [
                 kv_permission("write", "allowed-store", "allowed-key"),
                 kv_permission("read", "allowed-store", "allowed-key"),
-            ]);
-        })
-        .update_agent_provision_config("WasiConfig", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .push(config_permission("k1"));
-        })
-        .try_update_agent_provision_config("GolemHostApi", |config| {
-            for grant in [
+            ],
+        )
+        .grant("WasiConfig", [config_permission("k1")])
+        .grant(
+            "GolemHostApi",
+            parse_grants(&[
                 "agent(?agent) @ * : view : *",
                 "config(?agent) @ * : read : private",
                 "oplog(?agent) @ * : read : *",
                 "tool(?env/*/*) @ * : invoke : *",
-            ] {
-                config
-                    .initial_permissions
-                    .lower_bound
-                    .positive
-                    .push(parse_polymorphic_permission(grant)?);
-            }
-            Ok::<_, golem_common::model::card::CardParseError>(())
-        })?
+            ]),
+        )
         .store()
         .await?;
+    Ok((test, component, environment_state_service))
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn remaining_host_facing_environment_permission_allows_its_backend(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let (
+        ScopeCardTest {
+            authority,
+            executor,
+            ..
+        },
+        component,
+        _,
+    ) = start_remaining_host_facing_test(last_unique_id, deps, host_api_tests).await?;
 
     let environment = agent_key!("Environment", "allowed-environment");
-    configure_scope_card_root(&authority, &component, &environment)?;
-    executor
-        .start_agent(&component.id, environment.clone())
-        .await?;
+    start_card_agent(&executor, &authority, &component, &environment).await?;
     for method in ["get_environment", "get_environment_p3"] {
         let visible = executor
-            .invoke_and_await_agent(&component, &environment, method, data_value!())
+            .invoke_and_await_typed::<Result<Vec<(String, String)>, String>>(
+                &component,
+                &environment,
+                method,
+                data_value!(),
+            )
             .await?
-            .into_typed::<Result<Vec<(String, String)>, String>>()?
             .expect("environment getter must remain available");
         assert!(
             visible
@@ -7831,82 +7648,143 @@ async fn remaining_host_facing_permission_classes_allow_their_backends(
         );
         assert!(visible.iter().all(|(name, _)| name != "DENIED_ENV"));
     }
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn remaining_host_facing_key_value_permission_allows_its_backend(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let (
+        ScopeCardTest {
+            authority,
+            executor,
+            ..
+        },
+        component,
+        _,
+    ) = start_remaining_host_facing_test(last_unique_id, deps, host_api_tests).await?;
 
     let key_value = agent_key!("KeyValue", "allowed-key-value");
-    configure_scope_card_root(&authority, &component, &key_value)?;
-    executor
-        .start_agent(&component.id, key_value.clone())
-        .await?;
+    start_card_agent(&executor, &authority, &component, &key_value).await?;
     assert_eq!(
         executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<Result<(), String>>(
                 &component,
                 &key_value,
                 "set_result",
                 data_value!("allowed-store", "allowed-key", vec![1u8, 2, 3]),
             )
-            .await?
-            .into_typed::<Result<(), String>>()?,
+            .await?,
         Ok(())
     );
     assert_eq!(
         executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<Result<Option<Vec<u8>>, String>>(
                 &component,
                 &key_value,
                 "get_result",
                 data_value!("allowed-store", "allowed-key"),
             )
-            .await?
-            .into_typed::<Result<Option<Vec<u8>>, String>>()?,
+            .await?,
         Ok(Some(vec![1, 2, 3]))
     );
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn remaining_host_facing_config_permission_allows_its_backend(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let (
+        ScopeCardTest {
+            authority,
+            executor,
+            ..
+        },
+        component,
+        _,
+    ) = start_remaining_host_facing_test(last_unique_id, deps, host_api_tests).await?;
 
     let config = agent_key!("WasiConfig", "allowed-config");
-    configure_scope_card_root(&authority, &component, &config)?;
-    executor.start_agent(&component.id, config.clone()).await?;
+    start_card_agent(&executor, &authority, &component, &config).await?;
     assert_eq!(
         executor
-            .invoke_and_await_agent(&component, &config, "get_result", data_value!("k1"))
-            .await?
-            .into_typed::<Result<Option<String>, String>>()?,
+            .invoke_and_await_typed::<Result<Option<String>, String>>(
+                &component,
+                &config,
+                "get_result",
+                data_value!("k1")
+            )
+            .await?,
         Ok(Some("visible".to_string()))
     );
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn remaining_host_facing_oplog_and_tool_permissions_allow_their_backends(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let (
+        ScopeCardTest {
+            authority,
+            executor,
+            ..
+        },
+        component,
+        environment_state_service,
+    ) = start_remaining_host_facing_test(last_unique_id, deps, host_api_tests).await?;
 
     let host = agent_key!("GolemHostApi", "allowed-oplog-and-tool");
-    configure_scope_card_root(&authority, &component, &host)?;
-    executor.start_agent(&component.id, host.clone()).await?;
+    start_card_agent(&executor, &authority, &component, &host).await?;
     assert_eq!(
         executor
-            .invoke_and_await_agent(&component, &host, "read_own_oplog_result", data_value!())
-            .await?
-            .into_typed::<Result<(), String>>()?,
+            .invoke_and_await_typed::<Result<(), String>>(
+                &component,
+                &host,
+                "read_own_oplog_result",
+                data_value!()
+            )
+            .await?,
         Ok(())
     );
     assert_eq!(
         executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<Result<(), String>>(
                 &component,
                 &host,
                 "search_own_oplog_result",
                 data_value!("payload"),
             )
-            .await?
-            .into_typed::<Result<(), String>>()?,
+            .await?,
         Ok(())
     );
 
     let tool_name = "allowed-tool";
-    environment_state_service.set_tool_deployment(
-        context.default_environment_id,
-        component.id,
-        component.revision,
-        Some(deployment_state(
+    environment_state_service.deploy_tools(
+        &component,
+        deployment_state(
             &AgentTypeName("GolemHostApi".to_string()),
             1,
             component.revision,
             &[(tool_name, component.id, true)],
-        )),
+        ),
     );
     for method in [
         "tool_rpc_invoke_result",
@@ -7914,14 +7792,13 @@ async fn remaining_host_facing_permission_classes_allow_their_backends(
         "tool_rpc_invoke_and_await_result",
     ] {
         let tool_result = executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<Result<(), String>>(
                 &component,
                 &host,
                 method,
                 data_value!(tool_name, Vec::<String>::new(), String::new()),
             )
-            .await?
-            .into_typed::<Result<(), String>>()?;
+            .await?;
         assert!(
             !tool_result
                 .as_ref()
@@ -7941,9 +7818,11 @@ async fn protected_host_families_return_typed_default_denials(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .without_default_host_permissions("KeyValue")
@@ -7957,171 +7836,209 @@ async fn protected_host_families_return_typed_default_denials(
         .without_default_host_permissions("GolemHostApi")
         .with_agent_config(
             "WasiConfig",
-            vec![
-                AgentConfigEntryDto {
-                    path: vec!["k1".to_string()],
-                    value: serde_json::Value::String("private-1".to_string()).into(),
-                },
-                AgentConfigEntryDto {
-                    path: vec!["k2".to_string()],
-                    value: serde_json::Value::String("private-2".to_string()).into(),
-                },
-            ],
+            config_entries(&[("k1", "private-1"), ("k2", "private-2")]),
         )
         .with_env(
             "Environment",
             vec![("PRIVATE_ENV".to_string(), "must-not-leak".to_string())],
         )
-        .update_agent_provision_config("GolemHostApi", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .retain(|permission| !matches!(permission, PolymorphicPermissionPattern::Agent(_)));
-            config.initial_permissions.lower_bound.positive.push(
-                parse_polymorphic_permission("agent(?agent) @ * : view : *")
-                    .expect("valid self-view permission"),
-            );
-        })
+        .update_agent_provision_config("GolemHostApi", only_self_view)
         .store()
         .await?;
 
+    assert_key_value_typed_default_denial(&executor, &authority, &component).await?;
+    assert_blobstore_typed_default_denial(&executor, &authority, &component).await?;
+    assert_config_typed_default_denial(&executor, &authority, &component).await?;
+    assert_environment_filtered_by_default(&executor, &authority, &component).await?;
+    assert_network_typed_default_denial(&executor, &authority, &component).await?;
+    assert_http_typed_default_denial(&executor, &authority, &component).await?;
+    assert_websocket_typed_default_denial(&executor, &authority, &component).await?;
+    assert_rdbms_typed_default_denial(&executor, &authority, &component).await?;
+    assert_rpc_and_oplog_typed_default_denial(&executor, &authority, &component).await?;
+    Ok(())
+}
+
+/// KV and cache writes return typed denials.
+async fn assert_key_value_typed_default_denial(
+    executor: &TestWorkerExecutor,
+    authority: &ScopeCardAuthority,
+    component: &ComponentDto,
+) -> anyhow::Result<()> {
     let key_value = agent_key!("KeyValue", "typed-denial-kv");
-    configure_scope_card_root(&authority, &component, &key_value)?;
-    executor
-        .start_agent(&component.id, key_value.clone())
-        .await?;
+    start_card_agent(executor, authority, component, &key_value).await?;
     let kv_denied = executor
-        .invoke_and_await_agent(
-            &component,
+        .invoke_and_await_typed::<Result<(), String>>(
+            component,
             &key_value,
             "set_result",
             data_value!("denied-bucket", "denied-key", vec![1u8, 2, 3]),
         )
-        .await?
-        .into_typed::<Result<(), String>>()?;
+        .await?;
     assert!(kv_denied.is_err(), "KV denial must be a typed error");
     let cache_denied = executor
-        .invoke_and_await_agent(
-            &component,
+        .invoke_and_await_typed::<Result<(), String>>(
+            component,
             &key_value,
             "cache_set_result",
             data_value!("denied-cache-key", vec![1u8, 2, 3]),
         )
-        .await?
-        .into_typed::<Result<(), String>>()?;
+        .await?;
     assert!(
         cache_denied.is_err(),
         "cache KV denial must be a typed error"
     );
+    Ok(())
+}
 
+/// A blobstore read returns a typed denial.
+async fn assert_blobstore_typed_default_denial(
+    executor: &TestWorkerExecutor,
+    authority: &ScopeCardAuthority,
+    component: &ComponentDto,
+) -> anyhow::Result<()> {
     let blobstore = agent_key!("BlobStore", "typed-denial-blob");
-    configure_scope_card_root(&authority, &component, &blobstore)?;
-    executor
-        .start_agent(&component.id, blobstore.clone())
-        .await?;
+    start_card_agent(executor, authority, component, &blobstore).await?;
     let blob_denied = executor
-        .invoke_and_await_agent(
-            &component,
+        .invoke_and_await_typed::<Result<bool, String>>(
+            component,
             &blobstore,
             "container_exists_result",
             data_value!("denied-container"),
         )
-        .await?
-        .into_typed::<Result<bool, String>>()?;
+        .await?;
     assert!(blob_denied.is_err(), "blob denial must be a typed error");
+    Ok(())
+}
 
+/// A config read returns a typed denial.
+async fn assert_config_typed_default_denial(
+    executor: &TestWorkerExecutor,
+    authority: &ScopeCardAuthority,
+    component: &ComponentDto,
+) -> anyhow::Result<()> {
     let config = agent_key!("WasiConfig", "typed-denial-config");
-    configure_scope_card_root(&authority, &component, &config)?;
-    executor.start_agent(&component.id, config.clone()).await?;
+    start_card_agent(executor, authority, component, &config).await?;
     let config_denied = executor
-        .invoke_and_await_agent(&component, &config, "get_result", data_value!("k1"))
-        .await?
-        .into_typed::<Result<Option<String>, String>>()?;
+        .invoke_and_await_typed::<Result<Option<String>, String>>(
+            component,
+            &config,
+            "get_result",
+            data_value!("k1"),
+        )
+        .await?;
     assert!(
         config_denied.is_err(),
         "config denial must be a typed error"
     );
+    Ok(())
+}
 
+/// The environment getters stay available but leave out ungranted variables.
+async fn assert_environment_filtered_by_default(
+    executor: &TestWorkerExecutor,
+    authority: &ScopeCardAuthority,
+    component: &ComponentDto,
+) -> anyhow::Result<()> {
     let environment = agent_key!("Environment", "filtered-environment");
-    configure_scope_card_root(&authority, &component, &environment)?;
-    executor
-        .start_agent(&component.id, environment.clone())
-        .await?;
+    start_card_agent(executor, authority, component, &environment).await?;
     for method in ["get_environment", "get_environment_p3"] {
         let visible = executor
-            .invoke_and_await_agent(&component, &environment, method, data_value!())
+            .invoke_and_await_typed::<Result<Vec<(String, String)>, String>>(
+                component,
+                &environment,
+                method,
+                data_value!(),
+            )
             .await?
-            .into_typed::<Result<Vec<(String, String)>, String>>()?
             .expect("environment access itself must remain available");
         assert!(visible.iter().all(|(name, _)| name != "PRIVATE_ENV"));
     }
+    Ok(())
+}
 
+/// DNS and UDP return typed denials.
+async fn assert_network_typed_default_denial(
+    executor: &TestWorkerExecutor,
+    authority: &ScopeCardAuthority,
+    component: &ComponentDto,
+) -> anyhow::Result<()> {
     let networking = agent_key!("Networking", "typed-denial-network");
-    configure_scope_card_root(&authority, &component, &networking)?;
-    executor
-        .start_agent(&component.id, networking.clone())
-        .await?;
+    start_card_agent(executor, authority, component, &networking).await?;
     let dns_denied = executor
-        .invoke_and_await_agent(
-            &component,
+        .invoke_and_await_typed::<Result<Vec<String>, String>>(
+            component,
             &networking,
             "resolve_p3",
             data_value!("localhost"),
         )
-        .await?
-        .into_typed::<Result<Vec<String>, String>>()?;
+        .await?;
     assert!(dns_denied.is_err(), "DNS denial must be a typed error");
     let udp_denied = executor
-        .invoke_and_await_agent(
-            &component,
+        .invoke_and_await_typed::<Result<(), String>>(
+            component,
             &networking,
             "udp_send_p3",
             data_value!(9u16, vec![1u8]),
         )
-        .await?
-        .into_typed::<Result<(), String>>()?;
+        .await?;
     assert!(udp_denied.is_err(), "UDP denial must be a typed error");
+    Ok(())
+}
 
+/// An HTTP send returns a typed denial.
+async fn assert_http_typed_default_denial(
+    executor: &TestWorkerExecutor,
+    authority: &ScopeCardAuthority,
+    component: &ComponentDto,
+) -> anyhow::Result<()> {
     let http = agent_key!("RawWasiHttp", "typed-denial-http");
-    configure_scope_card_root(&authority, &component, &http)?;
-    executor.start_agent(&component.id, http.clone()).await?;
+    start_card_agent(executor, authority, component, &http).await?;
     let http_denied = executor
-        .invoke_and_await_agent(
-            &component,
+        .invoke_and_await_typed::<Result<u16, String>>(
+            component,
             &http,
             "dispatch_result",
             data_value!("127.0.0.1:9"),
         )
-        .await?
-        .into_typed::<Result<u16, String>>()?;
-    assert!(http_denied.is_err(), "HTTP denial must be a typed error");
-
-    let websocket = agent_key!("WebsocketTest", "typed-denial-websocket");
-    configure_scope_card_root(&authority, &component, &websocket)?;
-    executor
-        .start_agent(&component.id, websocket.clone())
         .await?;
+    assert!(http_denied.is_err(), "HTTP denial must be a typed error");
+    Ok(())
+}
+
+/// A WebSocket connect returns a typed denial.
+async fn assert_websocket_typed_default_denial(
+    executor: &TestWorkerExecutor,
+    authority: &ScopeCardAuthority,
+    component: &ComponentDto,
+) -> anyhow::Result<()> {
+    let websocket = agent_key!("WebsocketTest", "typed-denial-websocket");
+    start_card_agent(executor, authority, component, &websocket).await?;
     let websocket_denied = executor
-        .invoke_and_await_agent(
-            &component,
+        .invoke_and_await_typed::<Result<(), String>>(
+            component,
             &websocket,
             "connect_result",
             data_value!("ws://127.0.0.1:9"),
         )
-        .await?
-        .into_typed::<Result<(), String>>()?;
+        .await?;
     assert!(
         websocket_denied.is_err(),
         "WebSocket denial must be a typed error"
     );
+    Ok(())
+}
 
+/// Each RDBMS returns a typed denial.
+async fn assert_rdbms_typed_default_denial(
+    executor: &TestWorkerExecutor,
+    authority: &ScopeCardAuthority,
+    component: &ComponentDto,
+) -> anyhow::Result<()> {
     let rdbms = agent_key!("RelationalDatabases", "typed-denial-rdbms");
-    configure_scope_card_root(&authority, &component, &rdbms)?;
-    executor.start_agent(&component.id, rdbms.clone()).await?;
+    start_card_agent(executor, authority, component, &rdbms).await?;
     let rdbms_denied = executor
-        .invoke_and_await_agent(
-            &component,
+        .invoke_and_await_typed::<Result<String, String>>(
+            component,
             &rdbms,
             "postgres_operation_result",
             data_value!(
@@ -8130,12 +8047,11 @@ async fn protected_host_families_return_typed_default_denials(
                 "SELECT * FROM denied_table"
             ),
         )
-        .await?
-        .into_typed::<Result<String, String>>()?;
+        .await?;
     assert!(rdbms_denied.is_err(), "RDBMS denial must be a typed error");
     let mysql_denied = executor
-        .invoke_and_await_agent(
-            &component,
+        .invoke_and_await_typed::<Result<String, String>>(
+            component,
             &rdbms,
             "mysql_operation_result",
             data_value!(
@@ -8144,12 +8060,11 @@ async fn protected_host_families_return_typed_default_denials(
                 "SELECT * FROM denied_table"
             ),
         )
-        .await?
-        .into_typed::<Result<String, String>>()?;
+        .await?;
     assert!(mysql_denied.is_err(), "MySQL denial must be a typed error");
     let ignite_denied = executor
-        .invoke_and_await_agent(
-            &component,
+        .invoke_and_await_typed::<Result<String, String>>(
+            component,
             &rdbms,
             "ignite_operation_result",
             data_value!(
@@ -8158,35 +8073,43 @@ async fn protected_host_families_return_typed_default_denials(
                 "SELECT * FROM denied_table"
             ),
         )
-        .await?
-        .into_typed::<Result<String, String>>()?;
+        .await?;
     assert!(
         ignite_denied.is_err(),
         "Ignite denial must be a typed error"
     );
+    Ok(())
+}
 
+/// Agent RPC and an own-oplog read return typed denials.
+async fn assert_rpc_and_oplog_typed_default_denial(
+    executor: &TestWorkerExecutor,
+    authority: &ScopeCardAuthority,
+    component: &ComponentDto,
+) -> anyhow::Result<()> {
     let rpc = agent_key!("GolemHostApi", "typed-denial-rpc");
-    configure_scope_card_root(&authority, &component, &rpc)?;
-    executor.start_agent(&component.id, rpc.clone()).await?;
+    start_card_agent(executor, authority, component, &rpc).await?;
     let rpc_denied = executor
-        .invoke_and_await_agent(
-            &component,
+        .invoke_and_await_typed::<Result<(), String>>(
+            component,
             &rpc,
             "outbound_agent_rpc_invoke_result",
             data_value!("ScopeCardAgent", "never-started", "wallet_card_count"),
         )
-        .await?
-        .into_typed::<Result<(), String>>()?;
+        .await?;
     assert!(
         rpc_denied.is_err(),
         "agent RPC denial must be a typed error"
     );
     let oplog_denied = executor
-        .invoke_and_await_agent(&component, &rpc, "read_own_oplog_result", data_value!())
-        .await?
-        .into_typed::<Result<(), String>>()?;
+        .invoke_and_await_typed::<Result<(), String>>(
+            component,
+            &rpc,
+            "read_own_oplog_result",
+            data_value!(),
+        )
+        .await?;
     assert!(oplog_denied.is_err(), "oplog denial must be a typed error");
-
     Ok(())
 }
 
@@ -8200,53 +8123,34 @@ async fn denied_tool_invocation_does_not_start_the_tool_component(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
     let environment_state_service = Arc::new(TestEnvironmentStateService::default());
-    let executor = start_with_overrides(
-        deps,
-        &context,
-        TestExecutorOverrides {
-            create_card_service: Some(Arc::new({
-                let authority = authority.clone();
-                move || {
-                    Arc::new(ScopeCardService {
-                        authority: authority.clone(),
-                    })
-                }
-            })),
-            environment_state_service: Some(environment_state_service.clone()),
-            ..Default::default()
-        },
-    )
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start_with(deps, context, |overrides| {
+        overrides.with_environment_state(&environment_state_service)
+    })
     .await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .without_default_host_permissions("GolemHostApi")
-        .update_agent_provision_config("GolemHostApi", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .extend(scope_card_initial_permissions());
-        })
+        .grant("GolemHostApi", scope_card_initial_permissions())
         .store()
         .await?;
     let tool_component_id = ComponentId::new();
     let tool_name = "scope-tool";
-    environment_state_service.set_tool_deployment(
-        context.default_environment_id,
-        component.id,
-        component.revision,
-        Some(deployment_state(
+    environment_state_service.deploy_tools(
+        &component,
+        deployment_state(
             &AgentTypeName("GolemHostApi".to_string()),
             1,
             component.revision,
             &[(tool_name, tool_component_id, true)],
-        )),
+        ),
     );
     let agent = agent_key!("GolemHostApi", "denied-tool-invocation");
-    configure_scope_card_root(&authority, &component, &agent)?;
-    executor.start_agent(&component.id, agent.clone()).await?;
+    start_card_agent(&executor, &authority, &component, &agent).await?;
 
     // An owner of a component tool has no agent type, so the executor's active agents are
     // searched for one that runs the tool component.
@@ -8263,18 +8167,14 @@ async fn denied_tool_invocation_does_not_start_the_tool_component(
     };
     assert_eq!(tool_owner_count().await, 0);
     let denied = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<(), String>>(
             &component,
             &agent,
             "tool_rpc_invoke_and_await_result",
             data_value!(tool_name, Vec::<String>::new(), String::new()),
         )
-        .await?
-        .into_typed::<Result<(), String>>()?;
-    assert!(
-        denied.as_ref().is_err_and(|error| error.contains("Denied")),
-        "unexpected tool invocation result: {denied:?}"
-    );
+        .await?;
+    assert_guest_error(&denied, self::denied, "unexpected tool invocation result");
     assert_eq!(
         tool_owner_count().await,
         0,
@@ -8294,70 +8194,45 @@ async fn secret_reveal_authorizes_before_secret_revision_lookup(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
     let environment_state_service = Arc::new(TestEnvironmentStateService::default());
-    let secret_path = CanonicalAgentSecretPath(vec!["secretPath".to_string()]);
     let secret_value = "secret-value-that-must-not-leak";
-    environment_state_service.set_agent_secret(AgentSecret {
-        id: AgentSecretId::new(),
-        environment_id: context.default_environment_id,
-        path: secret_path,
-        revision: AgentSecretRevision::INITIAL,
-        secret_type: SchemaGraph::anonymous(SchemaType::string()),
-        secret_value: Some(SchemaValue::String(secret_value.to_string())),
-    });
-    let executor = start_with_overrides(
-        deps,
-        &context,
-        TestExecutorOverrides {
-            create_card_service: Some(Arc::new({
-                let authority = authority.clone();
-                move || {
-                    Arc::new(ScopeCardService {
-                        authority: authority.clone(),
-                    })
-                }
-            })),
-            environment_state_service: Some(environment_state_service.clone()),
-            ..Default::default()
-        },
-    )
+    environment_state_service
+        .set_agent_secret(string_secret(context.default_environment_id, secret_value));
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start_with(deps, context, |overrides| {
+        overrides.with_environment_state(&environment_state_service)
+    })
     .await?;
 
     let denied_component = executor
         .component_dep(&context.default_environment_id, agent_sdk_rust)
         .unique()
         .without_default_host_permissions("SecretHandleAgent")
-        .update_agent_provision_config("SecretHandleAgent", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .extend([config_permission("*"), secret_permission("hold", "*")]);
-        })
+        .grant(
+            "SecretHandleAgent",
+            [config_permission("*"), secret_permission("hold", "*")],
+        )
         .store()
         .await?;
     let denied_agent = agent_key!("SecretHandleAgent", "denied-secret-reveal");
-    configure_scope_card_root(&authority, &denied_component, &denied_agent)?;
-    executor
-        .start_agent(&denied_component.id, denied_agent.clone())
-        .await?;
+    start_card_agent(&executor, &authority, &denied_component, &denied_agent).await?;
     authority.reset_check_cards_count();
 
     let denied = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<String, String>>(
             &denied_component,
             &denied_agent,
             "reveal_secret_result",
             data_value!(),
         )
-        .await?
-        .into_typed::<Result<String, String>>()?;
-    assert!(
-        denied
-            .as_ref()
-            .is_err_and(|error| { error.contains("Unavailable") && !error.contains(secret_value) }),
-        "unexpected secret denial: {denied:?}"
+        .await?;
+    assert_guest_error(
+        &denied,
+        |error| error.contains("Unavailable") && !error.contains(secret_value),
+        "unexpected secret denial",
     );
     assert_eq!(
         authority.check_cards_count(),
@@ -8370,31 +8245,28 @@ async fn secret_reveal_authorizes_before_secret_revision_lookup(
         .component_dep(&context.default_environment_id, agent_sdk_rust)
         .unique()
         .without_default_host_permissions("SecretHandleAgent")
-        .update_agent_provision_config("SecretHandleAgent", |config| {
-            config.initial_permissions.lower_bound.positive.extend([
+        .grant(
+            "SecretHandleAgent",
+            [
                 config_permission("*"),
                 secret_permission("hold", "*"),
                 secret_permission("reveal", "secretPath"),
-            ]);
-        })
+            ],
+        )
         .store()
         .await?;
     let allowed_agent = agent_key!("SecretHandleAgent", "allowed-secret-reveal");
-    configure_scope_card_root(&authority, &allowed_component, &allowed_agent)?;
-    executor
-        .start_agent(&allowed_component.id, allowed_agent.clone())
-        .await?;
+    start_card_agent(&executor, &authority, &allowed_component, &allowed_agent).await?;
     authority.reset_check_cards_count();
 
     let allowed = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<String, String>>(
             &allowed_component,
             &allowed_agent,
             "reveal_secret_result",
             data_value!(),
         )
-        .await?
-        .into_typed::<Result<String, String>>()?;
+        .await?;
     assert_eq!(allowed, Ok(secret_value.to_string()));
     assert_eq!(
         authority.check_cards_count(),
@@ -8405,69 +8277,64 @@ async fn secret_reveal_authorizes_before_secret_revision_lookup(
     Ok(())
 }
 
+/// The value of the agent secret that the capability RPC tests seed.
+const CAPABILITY_RPC_SECRET: &str = "capability-rpc-secret";
+
+/// Starts an executor whose environment holds the capability RPC secret, and stores the
+/// component of the `CapabilityRpcSender` agent.
+async fn start_capability_rpc_test(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    agent_sdk_rust: &PrecompiledComponent,
+) -> anyhow::Result<(ScopeCardTest, ComponentDto)> {
+    let context = TestContext::new(last_unique_id);
+    let environment_state_service = Arc::new(TestEnvironmentStateService::default());
+    environment_state_service.set_agent_secret(string_secret(
+        context.default_environment_id,
+        CAPABILITY_RPC_SECRET,
+    ));
+    let test = ScopeCardTest::start_with(deps, context, |overrides| {
+        overrides.with_environment_state(&environment_state_service)
+    })
+    .await?;
+    let component = test
+        .executor
+        .component_dep(&test.context.default_environment_id, agent_sdk_rust)
+        .unique()
+        .grant("CapabilityRpcSender", scope_card_initial_permissions())
+        .store()
+        .await?;
+    Ok((test, component))
+}
+
 #[test]
 #[timeout("3m")]
 #[tracing::instrument]
-async fn capabilities_round_trip_between_agents_and_codec_rejects_reuse(
+async fn capabilities_round_trip_between_agents(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let environment_state_service = Arc::new(TestEnvironmentStateService::default());
-    let secret_value = "capability-rpc-secret";
-    environment_state_service.set_agent_secret(AgentSecret {
-        id: AgentSecretId::new(),
-        environment_id: context.default_environment_id,
-        path: CanonicalAgentSecretPath(vec!["secretPath".to_string()]),
-        revision: AgentSecretRevision::INITIAL,
-        secret_type: SchemaGraph::anonymous(SchemaType::string()),
-        secret_value: Some(SchemaValue::String(secret_value.to_string())),
-    });
-    let executor = start_with_overrides(
-        deps,
-        &context,
-        TestExecutorOverrides {
-            create_card_service: Some(Arc::new({
-                let authority = authority.clone();
-                move || {
-                    Arc::new(ScopeCardService {
-                        authority: authority.clone(),
-                    })
-                }
-            })),
-            environment_state_service: Some(environment_state_service),
-            ..Default::default()
+    let (
+        ScopeCardTest {
+            authority,
+            executor,
+            ..
         },
-    )
-    .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .unique()
-        .update_agent_provision_config("CapabilityRpcSender", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .extend(scope_card_initial_permissions());
-        })
-        .store()
-        .await?;
+        component,
+    ) = start_capability_rpc_test(last_unique_id, deps, agent_sdk_rust).await?;
 
     let sender = agent_key!("CapabilityRpcSender", "capability-round-trip");
-    configure_scope_card_root(&authority, &component, &sender)?;
-    executor.start_agent(&component.id, sender.clone()).await?;
+    start_card_agent(&executor, &authority, &component, &sender).await?;
     let observations = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<(Vec<String>, bool, bool, bool, Option<String>), String>>(
             &component,
             &sender,
             "round_trip",
             data_value!("capability-round-trip-receiver"),
         )
         .await?
-        .into_typed::<Result<(Vec<String>, bool, bool, bool, Option<String>), String>>()?
         .map_err(anyhow::Error::msg)?;
     let (
         secret_observations,
@@ -8479,7 +8346,7 @@ async fn capabilities_round_trip_between_agents_and_codec_rejects_reuse(
     assert_eq!(secret_observations.len(), 4);
     assert_eq!(secret_observations[0], secret_observations[1]);
     assert_eq!(secret_observations[0], secret_observations[2]);
-    assert_eq!(secret_observations[3], secret_value);
+    assert_eq!(secret_observations[3], CAPABILITY_RPC_SECRET);
     assert!(
         receiver_got_sent_card,
         "the receiver must get the sent card"
@@ -8500,16 +8367,37 @@ async fn capabilities_round_trip_between_agents_and_codec_rejects_reuse(
         mismatched_kind_error.contains("expected polymorphic `false`, found `true`"),
         "unexpected refusal of a template card: {mismatched_kind_error}"
     );
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+#[tracing::instrument]
+async fn capabilities_codec_rejects_reuse(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let (
+        ScopeCardTest {
+            authority,
+            executor,
+            ..
+        },
+        component,
+    ) = start_capability_rpc_test(last_unique_id, deps, agent_sdk_rust).await?;
 
     let codec_sender = agent_key!("CapabilityRpcSender", "capability-codec-rejections");
-    configure_scope_card_root(&authority, &component, &codec_sender)?;
-    executor
-        .start_agent(&component.id, codec_sender.clone())
-        .await?;
+    start_card_agent(&executor, &authority, &component, &codec_sender).await?;
     let errors = executor
-        .invoke_and_await_agent(&component, &codec_sender, "codec_rejections", data_value!())
+        .invoke_and_await_typed::<Result<Vec<String>, String>>(
+            &component,
+            &codec_sender,
+            "codec_rejections",
+            data_value!(),
+        )
         .await?
-        .into_typed::<Result<Vec<String>, String>>()?
         .map_err(anyhow::Error::msg)?;
     assert_eq!(errors.len(), 8);
     for (error, expected) in errors.iter().zip([
@@ -8540,55 +8428,50 @@ async fn snapshot_restores_admitted_secret_handle_without_reauthorization(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
     let environment_state_service = Arc::new(TestEnvironmentStateService::default());
     let secret_value = "snapshot-secret-value";
-    environment_state_service.set_agent_secret(AgentSecret {
-        id: AgentSecretId::new(),
-        environment_id: context.default_environment_id,
-        path: CanonicalAgentSecretPath(vec!["secretPath".to_string()]),
-        revision: AgentSecretRevision::INITIAL,
-        secret_type: SchemaGraph::anonymous(SchemaType::string()),
-        secret_value: Some(SchemaValue::String(secret_value.to_string())),
-    });
-    let make_overrides = || TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.oplog.default_snapshotting = SnapshotPolicy::EveryNInvocation { count: 1 };
-        })),
-        create_card_service: Some(Arc::new({
-            let authority = authority.clone();
-            move || {
-                Arc::new(ScopeCardService {
-                    authority: authority.clone(),
-                })
-            }
-        })),
-        environment_state_service: Some(environment_state_service.clone()),
-        ..Default::default()
-    };
-    let executor = start_with_overrides(deps, &context, make_overrides()).await?;
+    environment_state_service
+        .set_agent_secret(string_secret(context.default_environment_id, secret_value));
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start_with(deps, context, |overrides| {
+        TestExecutorOverrides {
+            configure: Some(Arc::new(|config| {
+                config.oplog.default_snapshotting = SnapshotPolicy::EveryNInvocation { count: 1 };
+            })),
+            ..overrides
+        }
+        .with_environment_state(&environment_state_service)
+    })
+    .await?;
     let component = executor
         .component_dep(&context.default_environment_id, agent_sdk_rust)
         .unique()
         .without_default_host_permissions("SecretHandleAgent")
-        .update_agent_provision_config("SecretHandleAgent", |config| {
-            config.initial_permissions.lower_bound.positive.extend([
+        .grant(
+            "SecretHandleAgent",
+            [
                 config_permission("*"),
                 secret_permission("hold", "*"),
                 secret_permission("reveal", "secretPath"),
-            ]);
-        })
+            ],
+        )
         .store()
         .await?;
     let agent = agent_key!("SecretHandleAgent", "snapshot-secret-handle");
-    configure_scope_card_root(&authority, &component, &agent)?;
-    let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let (_, worker_id) = start_card_agent(&executor, &authority, &component, &agent).await?;
     authority.reset_check_cards_count();
 
     let before_restart = executor
-        .invoke_and_await_agent(&component, &agent, "reveal_secret_result", data_value!())
-        .await?
-        .into_typed::<Result<String, String>>()?;
+        .invoke_and_await_typed::<Result<String, String>>(
+            &component,
+            &agent,
+            "reveal_secret_result",
+            data_value!(),
+        )
+        .await?;
     assert_eq!(before_restart, Ok(secret_value.to_string()));
     assert_eq!(
         authority.check_cards_count(),
@@ -8610,14 +8493,17 @@ async fn snapshot_restores_admitted_secret_handle_without_reauthorization(
         .reject_automatic_snapshots(&worker_id.agent_id, [reveal_snapshot])
         .await?;
 
-    drop(executor);
-    let executor = start_with_overrides(deps, &context, make_overrides()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let mut events = executor.capture_output(&worker_id).await?;
     authority.reset_check_cards_count();
     let after_restart = executor
-        .invoke_and_await_agent(&component, &agent, "reveal_secret_result", data_value!())
-        .await?
-        .into_typed::<Result<String, String>>()?;
+        .invoke_and_await_typed::<Result<String, String>>(
+            &component,
+            &agent,
+            "reveal_secret_result",
+            data_value!(),
+        )
+        .await?;
     assert_snapshot_recovery_loaded(&mut events).await;
 
     assert_eq!(after_restart, Ok(secret_value.to_string()));
@@ -8637,79 +8523,65 @@ async fn snapshot_restores_admitted_secret_handle_without_reauthorization(
 #[test]
 #[timeout("2m")]
 #[tracing::instrument]
-async fn golem_host_agent_operations_are_typed_default_deny_and_allow_when_granted(
+async fn golem_host_agent_operations_are_typed_and_denied_by_default(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
 
     let denied_component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .name("gated-host-api-denied")
         .without_default_host_permissions("GolemHostApi")
-        .update_agent_provision_config("GolemHostApi", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .retain(|permission| !matches!(permission, PolymorphicPermissionPattern::Agent(_)));
-            config.initial_permissions.lower_bound.positive.push(
-                parse_polymorphic_permission("agent(?agent) @ * : view : *")
-                    .expect("valid self-view permission"),
-            );
-        })
+        .update_agent_provision_config("GolemHostApi", only_self_view)
         .store()
         .await?;
     let denied_agent = agent_key!("GolemHostApi", "host-operation-denied");
-    configure_scope_card_root(&authority, &denied_component, &denied_agent)?;
-    let denied_agent_id = executor
-        .start_agent(&denied_component.id, denied_agent.clone())
-        .await?;
+    let (_, denied_agent_id) =
+        start_card_agent(&executor, &authority, &denied_component, &denied_agent).await?;
 
     let denied_get_next = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<u64, String>>(
             &denied_component,
             &denied_agent,
             "get_agents_next_result",
             data_value!("GolemHostApi"),
         )
-        .await?
-        .into_typed::<Result<u64, String>>()?;
+        .await?;
     assert!(
         denied_get_next.is_err(),
         "get-next must return a typed denial"
     );
     let denied_self_metadata = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<String, String>>(
             &denied_component,
             &denied_agent,
             "get_self_metadata_result",
             data_value!(),
         )
-        .await?
-        .into_typed::<Result<String, String>>()?;
+        .await?;
     assert_eq!(
         denied_self_metadata,
         Ok(denied_agent_id.agent_id.to_string())
     );
     let denied_lookup = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<bool, String>>(
             &denied_component,
             &denied_agent,
             "lookup_agent_id_result",
             data_value!("GolemHostApi", "other"),
         )
-        .await?
-        .into_typed::<Result<bool, String>>()?;
-    assert!(
-        denied_lookup
-            .as_ref()
-            .is_err_and(|error| error.contains("Denied")),
-        "agent ID lookup must return a typed denial, got {denied_lookup:?}"
+        .await?;
+    assert_guest_error(
+        &denied_lookup,
+        denied,
+        "agent ID lookup must return a typed denial",
     );
     let agent_type = AgentTypeName("GolemHostApi".to_string());
     let workers_before_denied_fork = executor
@@ -8717,14 +8589,13 @@ async fn golem_host_agent_operations_are_typed_default_deny_and_allow_when_grant
         .await?
         .len();
     let denied_fork = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<String, String>>(
             &denied_component,
             &denied_agent,
             "self_fork_result",
             data_value!(),
         )
-        .await?
-        .into_typed::<Result<String, String>>()?;
+        .await?;
     assert!(denied_fork.is_err(), "fork must return a typed denial");
     assert_eq!(
         executor
@@ -8734,78 +8605,83 @@ async fn golem_host_agent_operations_are_typed_default_deny_and_allow_when_grant
         workers_before_denied_fork,
         "fork authorization must run before creating the forked agent"
     );
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn golem_host_agent_operations_are_allowed_when_granted(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
 
     let allowed_component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .unique()
         .name("gated-host-api-allowed")
         .without_default_host_permissions("GolemHostApi")
-        .try_update_agent_provision_config("GolemHostApi", |config| {
-            for grant in [
+        .grant(
+            "GolemHostApi",
+            parse_grants(&[
                 "agent(?env/*/*) @ * : view : *",
                 "agent(?agent) @ * : fork :",
-            ] {
-                config
-                    .initial_permissions
-                    .lower_bound
-                    .positive
-                    .push(parse_polymorphic_permission(grant)?);
-            }
-            Ok::<_, golem_common::model::card::CardParseError>(())
-        })?
+            ]),
+        )
         .store()
         .await?;
     let allowed_agent = agent_key!("GolemHostApi", "host-operation-allowed");
-    configure_scope_card_root(&authority, &allowed_component, &allowed_agent)?;
-    let allowed_agent_id = executor
-        .start_agent(&allowed_component.id, allowed_agent.clone())
-        .await?;
+    let (_, allowed_agent_id) =
+        start_card_agent(&executor, &authority, &allowed_component, &allowed_agent).await?;
 
     assert!(
         executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<Result<u64, String>>(
                 &allowed_component,
                 &allowed_agent,
                 "get_agents_next_result",
                 data_value!("GolemHostApi"),
             )
             .await?
-            .into_typed::<Result<u64, String>>()?
             .is_ok()
     );
     assert_eq!(
         executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<Result<String, String>>(
                 &allowed_component,
                 &allowed_agent,
                 "get_self_metadata_result",
                 data_value!(),
             )
-            .await?
-            .into_typed::<Result<String, String>>()?,
+            .await?,
         Ok(allowed_agent_id.agent_id.to_string())
     );
     assert_eq!(
         executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<Result<bool, String>>(
                 &allowed_component,
                 &allowed_agent,
                 "lookup_agent_id_result",
                 data_value!("GolemHostApi", "host-operation-allowed"),
             )
-            .await?
-            .into_typed::<Result<bool, String>>()?,
+            .await?,
         Ok(true)
     );
     let allowed_fork = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<String, String>>(
             &allowed_component,
             &allowed_agent,
             "self_fork_result",
             data_value!(),
         )
-        .await?
-        .into_typed::<Result<String, String>>()?;
+        .await?;
     assert!(
         !allowed_fork
             .as_ref()
@@ -8821,9 +8697,11 @@ async fn assert_environment_observes_revocation_at_the_next_host_boundary(
     host_api_tests: &PrecompiledComponent,
     p3: bool,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .without_default_host_permissions("Environment")
@@ -8837,45 +8715,25 @@ async fn assert_environment_observes_revocation_at_the_next_host_boundary(
             "p2-revocation-boundary"
         }
     );
-    let root_card_id = configure_scope_card_root(&authority, &component, &agent)?;
-    let worker = executor.start_agent(&component.id, agent.clone()).await?;
-    let release = executor
-        .invoke_and_await_agent(&component, &agent, "create_release_promise", data_value!())
-        .await?
-        .into_typed::<PromiseId>()?;
-    let key = IdempotencyKey::fresh();
-    let params = data_value!(release.clone(), p3);
+    let (root_card_id, worker) =
+        start_card_agent(&executor, &authority, &component, &agent).await?;
+    let held = hold_invocation(
+        &executor,
+        &component,
+        &agent,
+        &agent,
+        "get_environment_after_promise",
+        |release| data_value!(release, p3),
+    )
+    .await?;
+    executor
+        .wait_for_status(&worker, AgentStatus::Suspended, SUSPEND_TIMEOUT)
+        .await?;
+    revoke_and_queue(&executor, &authority, &worker, root_card_id).await?;
 
-    executor
-        .invoke_agent_with_key(
-            &component,
-            &agent,
-            &key,
-            "get_environment_after_promise",
-            params.clone(),
-        )
-        .await?;
-    executor
-        .wait_for_status(&worker, AgentStatus::Suspended, Duration::from_secs(10))
-        .await?;
-    authority.revoke();
-    executor
-        .queue_card_revocation(&worker.agent_id, root_card_id)
-        .await?;
-    executor
-        .complete_promise(&executor.context.default_environment_id, &release, vec![1])
-        .await?;
-
-    let environment = executor
-        .invoke_and_await_agent_with_key(
-            &component,
-            &agent,
-            &key,
-            "get_environment_after_promise",
-            params,
-        )
+    let environment = held
+        .release_and_await::<Result<Vec<(String, String)>, String>>(&executor, &component, &agent)
         .await?
-        .into_typed::<Result<Vec<(String, String)>, String>>()?
         .map_err(anyhow::Error::msg)?;
     for metadata_name in [
         "GOLEM_AGENT_ID",
@@ -8894,7 +8752,7 @@ async fn assert_environment_observes_revocation_at_the_next_host_boundary(
 #[test]
 #[timeout("2m")]
 #[tracing::instrument]
-async fn p2_and_p3_environment_observe_revocation_at_the_next_host_boundary(
+async fn p2_environment_observes_revocation_at_the_next_host_boundary(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
@@ -8906,7 +8764,18 @@ async fn p2_and_p3_environment_observe_revocation_at_the_next_host_boundary(
         host_api_tests,
         false,
     )
-    .await?;
+    .await
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn p3_environment_observes_revocation_at_the_next_host_boundary(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
     assert_environment_observes_revocation_at_the_next_host_boundary(
         last_unique_id,
         deps,
@@ -8922,9 +8791,11 @@ async fn assert_environment_replay_uses_the_recorded_filtered_result(
     host_api_tests: &PrecompiledComponent,
     p3: bool,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .without_default_host_permissions("Environment")
@@ -8938,45 +8809,26 @@ async fn assert_environment_replay_uses_the_recorded_filtered_result(
             "p2-environment-replay"
         }
     );
-    configure_scope_card_root(&authority, &component, &agent)?;
-    let worker = executor.start_agent(&component.id, agent.clone()).await?;
-    let release = executor
-        .invoke_and_await_agent(&component, &agent, "create_release_promise", data_value!())
-        .await?
-        .into_typed::<PromiseId>()?;
-    let key = IdempotencyKey::fresh();
-    let params = data_value!(release.clone(), p3);
-
+    let (_, worker) = start_card_agent(&executor, &authority, &component, &agent).await?;
+    let held = hold_invocation(
+        &executor,
+        &component,
+        &agent,
+        &agent,
+        "get_environment_before_promise",
+        |release| data_value!(release, p3),
+    )
+    .await?;
     executor
-        .invoke_agent_with_key(
-            &component,
-            &agent,
-            &key,
-            "get_environment_before_promise",
-            params.clone(),
-        )
-        .await?;
-    executor
-        .wait_for_status(&worker, AgentStatus::Suspended, Duration::from_secs(10))
+        .wait_for_status(&worker, AgentStatus::Suspended, SUSPEND_TIMEOUT)
         .await?;
     executor.check_oplog_is_queryable(&worker).await?;
     authority.revoke();
-    drop(executor);
+    let executor = executor.restart(Teardown::Drop).await?;
 
-    let executor = start_scope_card_executor(deps, &context, authority).await?;
-    executor
-        .complete_promise(&executor.context.default_environment_id, &release, vec![1])
-        .await?;
-    let environment = executor
-        .invoke_and_await_agent_with_key(
-            &component,
-            &agent,
-            &key,
-            "get_environment_before_promise",
-            params,
-        )
+    let environment = held
+        .release_and_await::<Result<Vec<(String, String)>, String>>(&executor, &component, &agent)
         .await?
-        .into_typed::<Result<Vec<(String, String)>, String>>()?
         .map_err(anyhow::Error::msg)?;
     for metadata_name in [
         "GOLEM_AGENT_ID",
@@ -9001,7 +8853,7 @@ async fn assert_environment_replay_uses_the_recorded_filtered_result(
 #[test]
 #[timeout("2m")]
 #[tracing::instrument]
-async fn p2_and_p3_environment_replay_uses_the_recorded_filtered_result(
+async fn p2_environment_replay_uses_the_recorded_filtered_result(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
@@ -9013,7 +8865,18 @@ async fn p2_and_p3_environment_replay_uses_the_recorded_filtered_result(
         host_api_tests,
         false,
     )
-    .await?;
+    .await
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn p3_environment_replay_uses_the_recorded_filtered_result(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
     assert_environment_replay_uses_the_recorded_filtered_result(
         last_unique_id,
         deps,
@@ -9035,48 +8898,29 @@ async fn start_card_handle_agent(
     context: &TestContext,
     host_api_tests: &PrecompiledComponent,
     agent_name: &str,
-) -> anyhow::Result<(
-    golem_common::model::component::ComponentDto,
-    golem_common::model::agent::ParsedAgentKey,
-    OwnedAgentId,
-)> {
+) -> anyhow::Result<(ComponentDto, ParsedAgentKey, OwnedAgentId)> {
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
-        .update_agent_provision_config("ScopeCardAgent", |config| {
-            let positive = &mut config.initial_permissions.lower_bound.positive;
-            positive.extend(scope_card_initial_permissions());
-            positive.push(parse_polymorphic_permission("card(*) @ * : revoke : *").unwrap());
-            positive.push(parse_polymorphic_permission("card(*) @ * : install : *").unwrap());
-        })
+        .grant("ScopeCardAgent", scope_card_initial_permissions())
+        .grant(
+            "ScopeCardAgent",
+            parse_grants(&["card(*) @ * : revoke : *", "card(*) @ * : install : *"]),
+        )
         .store()
         .await?;
     let agent = agent_key!("ScopeCardAgent", agent_name);
-    configure_scope_card_root(authority, &component, &agent)?;
-    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let (_, worker) = start_card_agent(executor, authority, &component, &agent).await?;
     Ok((component, agent, worker))
 }
 
 async fn use_kept_child(
     executor: &TestWorkerExecutor,
-    component: &golem_common::model::component::ComponentDto,
-    agent: &golem_common::model::agent::ParsedAgentKey,
+    component: &ComponentDto,
+    agent: &ParsedAgentKey,
 ) -> anyhow::Result<Vec<String>> {
     executor
-        .invoke_and_await_agent(component, agent, "use_kept_child", data_value!())
-        .await?
-        .into_typed::<Vec<String>>()
-}
-
-fn count_starts(oplog: &[PublicOplogEntryWithIndex], function_name: &str) -> usize {
-    oplog
-        .iter()
-        .filter(|entry| {
-            matches!(
-                &entry.entry,
-                PublicOplogEntry::Start(params) if params.function_name == function_name
-            )
-        })
-        .count()
+        .invoke_and_await_typed::<Vec<String>>(component, agent, "use_kept_child", data_value!())
+        .await
 }
 
 #[test]
@@ -9088,9 +8932,11 @@ async fn cached_child_handle_reports_its_self_revoked_card_before_and_after_repl
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let (component, holder, holder_worker) = start_card_handle_agent(
         &executor,
         &authority,
@@ -9100,14 +8946,13 @@ async fn cached_child_handle_reports_its_self_revoked_card_before_and_after_repl
     )
     .await?;
     let (parent_id, child_id) = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<(SchemaCardId, SchemaCardId)>(
             &component,
             &holder,
             "keep_derived_cards",
             data_value!(None::<String>),
         )
-        .await?
-        .into_typed::<(SchemaCardId, SchemaCardId)>()?;
+        .await?;
     assert_ne!(parent_id, child_id);
     assert_eq!(
         use_kept_child(&executor, &component, &holder).await?,
@@ -9118,9 +8963,8 @@ async fn cached_child_handle_reports_its_self_revoked_card_before_and_after_repl
     // The parent's subtree is the parent, the kept child and the grandchild that the first use
     // derived.
     let revoked = executor
-        .invoke_and_await_agent(&component, &holder, "revoke_kept_parent", data_value!())
-        .await?
-        .into_typed::<u32>()?;
+        .invoke_and_await_typed::<u32>(&component, &holder, "revoke_kept_parent", data_value!())
+        .await?;
     assert_eq!(revoked, 3);
     assert_eq!(
         use_kept_child(&executor, &component, &holder).await?,
@@ -9128,8 +8972,7 @@ async fn cached_child_handle_reports_its_self_revoked_card_before_and_after_repl
         "the cached handle of a child revoked by the parent's cascade must report card-revoked"
     );
 
-    drop(executor);
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     assert_eq!(
         use_kept_child(&executor, &component, &holder).await?,
         vec!["card-revoked", "card-revoked"],
@@ -9141,14 +8984,13 @@ async fn cached_child_handle_reports_its_self_revoked_card_before_and_after_repl
         &agent_key!("ScopeCardAgent", "self-revoked-handle-target"),
     );
     let install = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<String>(
             &component,
             &holder,
             "install_kept_child",
             data_value!(target.agent_id),
         )
-        .await?
-        .into_typed::<String>()?;
+        .await?;
     assert_eq!(
         install, "card-revoked",
         "installing a revoked card must fail before the transfer starts"
@@ -9158,14 +9000,16 @@ async fn cached_child_handle_reports_its_self_revoked_card_before_and_after_repl
         .get_oplog(&holder_worker, OplogIndex::INITIAL)
         .await?;
     assert_eq!(
-        count_starts(&oplog, "golem::permissions::wallet::install-card-transfer"),
+        oplog
+            .starts_of("golem::permissions::wallet::install-card-transfer")
+            .len(),
         0,
         "a refused install must not start a transfer"
     );
     // Every operation on a persistent handle records one liveness check: keeping the cards
     // inspects the template and the parent, derives from the parent and reads both ids, each of
     // the three uses inspects and derives from the child, and the install checks the child.
-    assert_eq!(count_starts(&oplog, CARD_LIVENESS_FUNCTION), 12);
+    assert_eq!(oplog.starts_of(CARD_LIVENESS_FUNCTION).len(), 12);
     executor.check_oplog_is_queryable(&holder_worker).await?;
     Ok(())
 }
@@ -9179,9 +9023,11 @@ async fn received_card_replays_its_recorded_liveness_after_an_external_revocatio
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let (component, sender, _sender_worker) = start_card_handle_agent(
         &executor,
         &authority,
@@ -9197,32 +9043,29 @@ async fn received_card_replays_its_recorded_liveness_after_an_external_revocatio
         .await?;
 
     let received = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Vec<String>>(
             &component,
             &sender,
             "send_derived_card",
             data_value!(receiver_name),
         )
-        .await?
-        .into_typed::<Vec<String>>()?;
+        .await?;
     assert_eq!(received, vec!["ok", "ok"]);
 
     authority.revoke_runtime_cards_externally();
-    drop(executor);
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
 
     // Reconstructing the receiver replays its use of the received card against the recorded
     // liveness. A registry lookup during replay would now report the card revoked, so the
     // replayed invocation would diverge from its recorded result.
     let wallet_cards = executor
-        .invoke_and_await_agent(&component, &receiver, "wallet_card_count", data_value!())
-        .await?
-        .into_typed::<u32>()?;
+        .invoke_and_await_typed::<u32>(&component, &receiver, "wallet_card_count", data_value!())
+        .await?;
     assert_eq!(wallet_cards, 1);
     let oplog = executor
         .get_oplog(&receiver_worker, OplogIndex::INITIAL)
         .await?;
-    assert_eq!(count_starts(&oplog, CARD_LIVENESS_FUNCTION), 2);
+    assert_eq!(oplog.starts_of(CARD_LIVENESS_FUNCTION).len(), 2);
     executor.check_oplog_is_queryable(&receiver_worker).await?;
     Ok(())
 }
@@ -9236,9 +9079,11 @@ async fn externally_revoked_cached_handle_returns_typed_errors_and_its_accessors
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let (component, holder, _holder_worker) = start_card_handle_agent(
         &executor,
         &authority,
@@ -9248,18 +9093,16 @@ async fn externally_revoked_cached_handle_returns_typed_errors_and_its_accessors
     )
     .await?;
     let (_, child_id) = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<(SchemaCardId, SchemaCardId)>(
             &component,
             &holder,
             "keep_derived_cards",
             data_value!(None::<String>),
         )
-        .await?
-        .into_typed::<(SchemaCardId, SchemaCardId)>()?;
+        .await?;
     let kept_id = executor
-        .invoke_and_await_agent(&component, &holder, "kept_child_id", data_value!())
-        .await?
-        .into_typed::<SchemaCardId>()?;
+        .invoke_and_await_typed::<SchemaCardId>(&component, &holder, "kept_child_id", data_value!())
+        .await?;
     assert_eq!(kept_id, child_id);
 
     authority.revoke_runtime_cards_externally();
@@ -9271,13 +9114,11 @@ async fn externally_revoked_cached_handle_returns_typed_errors_and_its_accessors
     let accessor = executor
         .invoke_and_await_agent(&component, &holder, "kept_child_id", data_value!())
         .await;
-    let error = format!(
-        "{:?}",
-        accessor.expect_err("the id accessor of a revoked card must trap")
-    );
-    assert!(
-        normalized_error_contains(&error, "cardrevoked"),
-        "the accessor trap must name the revocation: {error}"
+    assert_worker_error!(
+        accessor.expect_err("the id accessor of a revoked card must trap"),
+        WorkerExecutorError::InvocationFailed { error, .. }
+            if normalized_error_contains(error.message(), "cardrevoked"),
+        "the accessor trap must name the revocation"
     );
     Ok(())
 }
@@ -9291,9 +9132,11 @@ async fn derive_from_a_card_revoked_after_its_liveness_check_records_a_typed_ref
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let (component, holder, holder_worker) = start_card_handle_agent(
         &executor,
         &authority,
@@ -9303,14 +9146,13 @@ async fn derive_from_a_card_revoked_after_its_liveness_check_records_a_typed_ref
     )
     .await?;
     executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<(SchemaCardId, SchemaCardId)>(
             &component,
             &holder,
             "keep_derived_cards",
             data_value!(None::<String>),
         )
-        .await?
-        .into_typed::<(SchemaCardId, SchemaCardId)>()?;
+        .await?;
     let created_before = authority.create_card_count.load(Ordering::SeqCst);
 
     // The inspection and the derive each check the child's liveness; the card service then revokes
@@ -9327,8 +9169,7 @@ async fn derive_from_a_card_revoked_after_its_liveness_check_records_a_typed_ref
         "a refused creation must be recorded, not retried"
     );
 
-    drop(executor);
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     assert_eq!(
         use_kept_child(&executor, &component, &holder).await?,
         vec!["card-revoked", "card-revoked"],
@@ -9363,9 +9204,11 @@ async fn derive_from_a_card_that_expires_before_its_creation_records_card_expire
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let (component, holder, _holder_worker) = start_card_handle_agent(
         &executor,
         &authority,
@@ -9375,14 +9218,13 @@ async fn derive_from_a_card_that_expires_before_its_creation_records_card_expire
     )
     .await?;
     let (_, child_id) = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<(SchemaCardId, SchemaCardId)>(
             &component,
             &holder,
             "keep_derived_cards",
             data_value!(Some("PT5S".to_string())),
         )
-        .await?
-        .into_typed::<(SchemaCardId, SchemaCardId)>()?;
+        .await?;
     let child_expires_at = authority
         .card(CardId(child_id.uuid))
         .and_then(|child| child.expires_at())
@@ -9413,8 +9255,7 @@ async fn derive_from_a_card_that_expires_before_its_creation_records_card_expire
         "a parent that expires between the liveness check and the creation must give card-expired"
     );
 
-    drop(executor);
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     assert_eq!(
         use_kept_child(&executor, &component, &holder).await?,
         vec!["card-expired", "card-expired"],
@@ -9432,9 +9273,11 @@ async fn a_refused_repair_that_fails_after_revoking_its_card_settles_with_card_r
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let (component, holder, holder_worker) = start_card_handle_agent(
         &executor,
         &authority,
@@ -9448,7 +9291,7 @@ async fn a_refused_repair_that_fails_after_revoking_its_card_settles_with_card_r
         .ok_or_else(|| anyhow::anyhow!("the scope-card root is not configured"))?;
     // The parent does not descend from the root, so revoking the root takes the card:derive
     // authority of the agent and leaves the parent live.
-    let parent = unparented_card("inspect");
+    let parent = concrete_card(Vec::new(), "inspect", None);
     let parent_id = parent.card_id();
     authority.add_card(parent.clone());
     executor
@@ -9456,14 +9299,13 @@ async fn a_refused_repair_that_fails_after_revoking_its_card_settles_with_card_r
         .await?;
     assert!(
         executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<bool>(
                 &component,
                 &holder,
                 "has_card",
                 data_value!(SchemaCardId::from(parent_id.0))
             )
             .await?
-            .into_typed::<bool>()?
     );
     let owner = executor
         .active_agent(&holder_worker)
@@ -9496,7 +9338,7 @@ async fn a_refused_repair_that_fails_after_revoking_its_card_settles_with_card_r
         revoke_root.await?;
 
         revoke_gate.entered().await?;
-        let derive_authority = unparented_card("derive");
+        let derive_authority = concrete_card(Vec::new(), "derive", None);
         authority.add_card(derive_authority.clone());
         executor
             .queue_card_install(&holder_worker.agent_id, derive_authority)
@@ -9523,18 +9365,16 @@ async fn a_refused_repair_that_fails_after_revoking_its_card_settles_with_card_r
     );
 
     drop(owner);
-    drop(executor);
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     assert!(
         executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<bool>(
                 &component,
                 &holder,
                 "has_card",
                 data_value!(SchemaCardId::from(parent_id.0))
             )
-            .await?
-            .into_typed::<bool>()?,
+            .await?,
         "reconstruction must replay the recorded refusal"
     );
     assert_eq!(
@@ -9543,24 +9383,6 @@ async fn a_refused_repair_that_fails_after_revoking_its_card_settles_with_card_r
         "replay of the recorded refusal must not create the card again"
     );
     Ok(())
-}
-
-/// A concrete card without parents that grants the card `verb`.
-fn unparented_card(verb: &str) -> StoredCard {
-    StoredCard::Concrete(Card {
-        card_id: CardId::new(),
-        parent_ids: Vec::new(),
-        lower_positive: vec![
-            parse_permission_fields("card", "*", "*", verb, "*").expect("valid card grant"),
-        ],
-        lower_negative: Vec::new(),
-        upper_positive: Vec::new(),
-        upper_negative: Vec::new(),
-        created_at: jiff::Timestamp::now(),
-        expires_at: None,
-        system_card: false,
-        managed_by: None,
-    })
 }
 
 #[test]
@@ -9572,9 +9394,11 @@ async fn cached_handle_reports_card_expired_after_its_lifespan(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let (component, holder, _holder_worker) = start_card_handle_agent(
         &executor,
         &authority,
@@ -9584,14 +9408,13 @@ async fn cached_handle_reports_card_expired_after_its_lifespan(
     )
     .await?;
     executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<(SchemaCardId, SchemaCardId)>(
             &component,
             &holder,
             "keep_derived_cards",
             data_value!(Some("PT10S".to_string())),
         )
-        .await?
-        .into_typed::<(SchemaCardId, SchemaCardId)>()?;
+        .await?;
     // An indefinite child would outlive the expiring child, so the derive is refused with
     // card-expired even while the child is live; the inspection tells the two states apart.
     assert_eq!(
@@ -9605,8 +9428,7 @@ async fn cached_handle_reports_card_expired_after_its_lifespan(
         vec!["card-expired", "card-expired"]
     );
 
-    drop(executor);
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     assert_eq!(
         use_kept_child(&executor, &component, &holder).await?,
         vec!["card-expired", "card-expired"]
@@ -9628,48 +9450,46 @@ async fn derived_templates_bind_to_the_install_target_and_survive_reconstruction
         moonbit::start_local_card_transfer_executor(deps, &context, authority.clone()).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
-        .update_agent_provision_config("ScopeCardAgent", |config| {
-            let grants = &mut config.initial_permissions.lower_bound.positive;
-            grants.extend(scope_card_initial_permissions());
-            grants.push(parse_polymorphic_permission("card(*) @ * : install : *").unwrap());
-            grants
-                .push(parse_polymorphic_permission("env(*/*/*/*/*) @ * : read : GOL905").unwrap());
-            grants.push(env_permission("GOL905_SCOPED"));
-        })
+        .grant("ScopeCardAgent", scope_card_initial_permissions())
+        .grant(
+            "ScopeCardAgent",
+            parse_grants(&[
+                "card(*) @ * : install : *",
+                "env(*/*/*/*/*) @ * : read : GOL905",
+            ]),
+        )
+        .grant("ScopeCardAgent", [env_permission("GOL905_SCOPED")])
         .store()
         .await?;
     let caller = agent_key!("ScopeCardAgent", "template-deriver");
     let target = agent_key!("ScopeCardAgent", "template-recipient");
-    configure_scope_card_root(&authority, &component, &caller)?;
-    let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
+    let (_, caller_worker) = start_card_agent(&executor, &authority, &component, &caller).await?;
     let target_worker = executor.start_agent(&component.id, target.clone()).await?;
     let mut results = Vec::new();
     for source in ["concrete", "template", "wallet"] {
         let key = IdempotencyKey::fresh();
         let result = executor
-            .invoke_and_await_agent_with_key(
+            .invoke_and_await_typed_with_key::<(SchemaCardId, SchemaCardId, Vec<(String, bool)>)>(
                 &component,
                 &caller,
                 &key,
                 "derive_and_install_template",
                 data_value!(target_worker.agent_id, source.to_string()),
             )
-            .await?
-            .into_typed::<(SchemaCardId, SchemaCardId, Vec<(String, bool)>)>()?;
+            .await?;
         for (name, passed) in &result.2 {
             assert!(passed, "{source}: {name}");
         }
         results.push((source.to_string(), key, result));
     }
     let installed = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Vec<(SchemaCardId, Vec<SchemaCardId>, String)>>(
             &component,
             &target,
             "installed_template_grants",
             data_value!(),
         )
-        .await?
-        .into_typed::<Vec<(SchemaCardId, Vec<SchemaCardId>, String)>>()?;
+        .await?;
     assert_eq!(installed.len(), 3);
     for (_, _, (_, template_id, _)) in &results {
         let (_, parents, owner) = installed
@@ -9707,26 +9527,24 @@ async fn derived_templates_bind_to_the_install_target_and_survive_reconstruction
         moonbit::start_local_card_transfer_executor(deps, &context, authority.clone()).await?;
     for (source, key, expected) in results {
         let actual = executor
-            .invoke_and_await_agent_with_key(
+            .invoke_and_await_typed_with_key::<(SchemaCardId, SchemaCardId, Vec<(String, bool)>)>(
                 &component,
                 &caller,
                 &key,
                 "derive_and_install_template",
                 data_value!(target_worker.agent_id, source),
             )
-            .await?
-            .into_typed::<(SchemaCardId, SchemaCardId, Vec<(String, bool)>)>()?;
+            .await?;
         assert_eq!(actual, expected);
     }
     let restored = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Vec<(SchemaCardId, Vec<SchemaCardId>, String)>>(
             &component,
             &target,
             "installed_template_grants",
             data_value!(),
         )
-        .await?
-        .into_typed::<Vec<(SchemaCardId, Vec<SchemaCardId>, String)>>()?;
+        .await?;
     assert_eq!(restored, installed);
     // A fresh call forces reconstruction of the caller, rather than only reading cached results.
     executor
@@ -9775,20 +9593,20 @@ async fn template_transfer_repaired_after_its_derived_child_reuses_the_child(
         moonbit::start_local_card_transfer_executor(deps, &context, authority.clone()).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
-        .update_agent_provision_config("ScopeCardAgent", |config| {
-            let grants = &mut config.initial_permissions.lower_bound.positive;
-            grants.extend(scope_card_initial_permissions());
-            grants.push(parse_polymorphic_permission("card(*) @ * : install : *").unwrap());
-            grants
-                .push(parse_polymorphic_permission("env(*/*/*/*/*) @ * : read : GOL905").unwrap());
-            grants.push(env_permission("GOL905_SCOPED"));
-        })
+        .grant("ScopeCardAgent", scope_card_initial_permissions())
+        .grant(
+            "ScopeCardAgent",
+            parse_grants(&[
+                "card(*) @ * : install : *",
+                "env(*/*/*/*/*) @ * : read : GOL905",
+            ]),
+        )
+        .grant("ScopeCardAgent", [env_permission("GOL905_SCOPED")])
         .store()
         .await?;
     let caller = agent_key!("ScopeCardAgent", "repaired-template-deriver");
     let target = agent_key!("ScopeCardAgent", "repaired-template-recipient");
-    configure_scope_card_root(&authority, &component, &caller)?;
-    let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
+    let (_, caller_worker) = start_card_agent(&executor, &authority, &component, &caller).await?;
     let target_worker = executor.start_agent(&component.id, target.clone()).await?;
 
     // The transfer commits the CardDerived of its installed child, and the crash comes before
@@ -9806,7 +9624,12 @@ async fn template_transfer_repaired_after_its_derived_child_reuses_the_child(
             data_value!(target_worker.agent_id, "template".to_string()),
         )
         .await?;
-    tokio::time::timeout(Duration::from_secs(30), gate.entered()).await?;
+    within(
+        SETTLE_TIMEOUT,
+        "the source transfer append gate",
+        gate.entered(),
+    )
+    .await?;
     let created_before_crash = authority.create_card_count.load(Ordering::SeqCst);
     gate.abort();
     executor.shutdown_and_wait_for_invocation_loops().await?;
@@ -9816,15 +9639,14 @@ async fn template_transfer_repaired_after_its_derived_child_reuses_the_child(
     let executor =
         moonbit::start_local_card_transfer_executor(deps, &context, authority.clone()).await?;
     let (_, _, checks) = executor
-        .invoke_and_await_agent_with_key(
+        .invoke_and_await_typed_with_key::<(SchemaCardId, SchemaCardId, Vec<(String, bool)>)>(
             &component,
             &caller,
             &key,
             "derive_and_install_template",
             data_value!(target_worker.agent_id, "template".to_string()),
         )
-        .await?
-        .into_typed::<(SchemaCardId, SchemaCardId, Vec<(String, bool)>)>()?;
+        .await?;
     for (name, passed) in &checks {
         assert!(passed, "{name}");
     }
@@ -9856,14 +9678,13 @@ async fn template_transfer_repaired_after_its_derived_child_reuses_the_child(
         1
     );
     let installed = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Vec<(SchemaCardId, Vec<SchemaCardId>, String)>>(
             &component,
             &target,
             "installed_template_grants",
             data_value!(),
         )
-        .await?
-        .into_typed::<Vec<(SchemaCardId, Vec<SchemaCardId>, String)>>()?;
+        .await?;
     assert_eq!(installed.len(), 1);
     Ok(())
 }
@@ -9899,19 +9720,13 @@ async fn a_type_wide_grant_covers_an_unkeyed_agent_and_its_fork_and_no_other_typ
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .without_default_host_permissions("FileSystem")
-        .try_update_agent_provision_config("FileSystem", |config| {
-            for grant in [
+        .grant(
+            "FileSystem",
+            parse_grants(&[
                 "filesystem(?component/FileSystem(*)) @ * : write : /typed.txt",
                 "filesystem(?component/GolemHostApi(*)) @ * : write : /other-type.txt",
-            ] {
-                config
-                    .initial_permissions
-                    .lower_bound
-                    .positive
-                    .push(parse_polymorphic_permission(grant)?);
-            }
-            Ok::<_, golem_common::model::card::CardParseError>(())
-        })?
+            ]),
+        )
         .store()
         .await?;
     let constructor = agent_key!("FileSystem", "type-wide");
@@ -9940,11 +9755,10 @@ async fn a_type_wide_grant_covers_an_unkeyed_agent_and_its_fork_and_no_other_typ
     for agent in [&unkeyed, &fork] {
         assert_eq!(write(agent, "/typed.txt").await?, Ok(()), "{agent}");
         let denied = write(agent, "/other-type.txt").await?;
-        assert!(
-            denied
-                .as_ref()
-                .is_err_and(|error| error.contains("not permitted")),
-            "{agent}: {denied:?}"
+        assert_guest_error(
+            &denied,
+            |error| error.contains("not permitted"),
+            &agent.to_string(),
         );
         assert!(
             executor

@@ -16,8 +16,11 @@
 //! `MoonBitPermissionAgent` of the MoonBit tool-streaming test component.
 
 use super::*;
-use golem_worker_executor_test_utils::{EmulatedWorkerService, WorkerServiceOptions};
-
+use golem_common::model::component::ComponentDto;
+use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_worker_executor_test_utils::{
+    EmulatedWorkerService, WorkerServiceOptions, assert_worker_error,
+};
 use test_r::{test, timeout};
 
 const AGENT_TYPE: &str = "MoonBitPermissionAgent";
@@ -32,15 +35,7 @@ pub(super) async fn start_local_card_transfer_executor(
     start_with_overrides(
         deps,
         context,
-        TestExecutorOverrides {
-            create_card_service: Some(Arc::new(move || {
-                Arc::new(ScopeCardService {
-                    authority: authority.clone(),
-                })
-            })),
-            ..Default::default()
-        }
-        .with_worker_service(&worker_service),
+        scope_card_overrides(&authority).with_worker_service(&worker_service),
     )
     .await
 }
@@ -50,46 +45,33 @@ pub(super) async fn start_local_card_transfer_executor(
 /// permission agent.
 async fn start_moonbit_permission_executor(
     deps: &WorkerExecutorTestDependencies,
-    context: &TestContext,
-    authority: Arc<ScopeCardAuthority>,
+    last_unique_id: &LastUniqueId,
     component: &PrecompiledComponent,
-) -> anyhow::Result<(
-    TestWorkerExecutor,
-    golem_common::model::component::ComponentDto,
-)> {
-    let executor = start_local_card_transfer_executor(deps, context, authority).await?;
+) -> anyhow::Result<(ScopeCardTest, ComponentDto)> {
+    let context = TestContext::new(last_unique_id);
+    let authority = Arc::new(ScopeCardAuthority::default());
+    let executor = start_local_card_transfer_executor(deps, &context, authority.clone()).await?;
     let component = executor
         .component_dep(&context.default_environment_id, component)
-        .update_agent_provision_config(AGENT_TYPE, |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .extend(scope_card_initial_permissions());
-            config.initial_permissions.lower_bound.positive.extend(
-                [
-                    "card(*) @ * : install : *",
-                    "card(*) @ * : revoke : *",
-                    "agent(?agent) @ * : view : *",
-                ]
-                .map(|pattern| parse_polymorphic_permission(pattern).unwrap()),
-            );
-        })
+        .grant(AGENT_TYPE, scope_card_initial_permissions())
+        .grant(
+            AGENT_TYPE,
+            parse_grants(&[
+                "card(*) @ * : install : *",
+                "card(*) @ * : revoke : *",
+                "agent(?agent) @ * : view : *",
+            ]),
+        )
         .store()
         .await?;
-    Ok((executor, component))
-}
-
-async fn invoke(
-    executor: &TestWorkerExecutor,
-    component: &golem_common::model::component::ComponentDto,
-    agent: &golem_common::model::agent::ParsedAgentKey,
-    method: &str,
-    params: golem_common::schema::TypedSchemaValue,
-) -> anyhow::Result<golem_test_framework::dsl::AgentResult> {
-    executor
-        .invoke_and_await_agent(component, agent, method, params)
-        .await
+    Ok((
+        ScopeCardTest {
+            context,
+            authority,
+            executor,
+        },
+        component,
+    ))
 }
 
 #[test]
@@ -101,31 +83,28 @@ async fn moonbit_sdk_derives_inspects_and_rejects_permission_cards(
     #[tagged_as("tool_streaming_moonbit")] tool_streaming_moonbit: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let (executor, component) = start_moonbit_permission_executor(
-        deps,
-        &context,
-        authority.clone(),
-        tool_streaming_moonbit,
-    )
-    .await?;
+    let (
+        ScopeCardTest {
+            authority,
+            executor,
+            ..
+        },
+        component,
+    ) = start_moonbit_permission_executor(deps, last_unique_id, tool_streaming_moonbit).await?;
     let caller = agent_key!(AGENT_TYPE, "derive-caller");
     let target = agent_key!(AGENT_TYPE, "derive-target");
-    configure_scope_card_root(&authority, &component, &caller)?;
-    executor.start_agent(&component.id, caller.clone()).await?;
+    start_card_agent(&executor, &authority, &component, &caller).await?;
     let target_id = executor.start_agent(&component.id, target.clone()).await?;
 
-    let observations = invoke(
-        &executor,
-        &component,
-        &caller,
-        "derive_chain",
-        data_value!(),
-    )
-    .await?
-    .into_typed::<Result<Vec<String>, String>>()?
-    .map_err(|error| anyhow::anyhow!("derive_chain failed: {error}"))?;
+    let observations = executor
+        .invoke_and_await_typed::<Result<Vec<String>, String>>(
+            &component,
+            &caller,
+            "derive_chain",
+            data_value!(),
+        )
+        .await?
+        .map_err(|error| anyhow::anyhow!("derive_chain failed: {error}"))?;
     assert_eq!(
         observations,
         vec![
@@ -145,16 +124,15 @@ async fn moonbit_sdk_derives_inspects_and_rejects_permission_cards(
         ]
     );
 
-    let negatives = invoke(
-        &executor,
-        &component,
-        &caller,
-        "negative_cases",
-        data_value!(target_id.agent_id.to_string()),
-    )
-    .await?
-    .into_typed::<Result<Vec<String>, String>>()?
-    .map_err(|error| anyhow::anyhow!("negative_cases failed: {error}"))?;
+    let negatives = executor
+        .invoke_and_await_typed::<Result<Vec<String>, String>>(
+            &component,
+            &caller,
+            "negative_cases",
+            data_value!(target_id.agent_id.to_string()),
+        )
+        .await?
+        .map_err(|error| anyhow::anyhow!("negative_cases failed: {error}"))?;
     assert_eq!(
         negatives,
         vec![
@@ -167,30 +145,21 @@ async fn moonbit_sdk_derives_inspects_and_rejects_permission_cards(
 
     // The same read succeeds while the card is held, so the abort below comes
     // from the move and not from a missing root.
-    let held = invoke(
-        &executor,
-        &component,
-        &caller,
-        "use_after_move",
-        data_value!(false),
-    )
-    .await?
-    .into_typed::<String>()?;
+    let held = executor
+        .invoke_and_await_typed::<String>(&component, &caller, "use_after_move", data_value!(false))
+        .await?;
     assert_eq!(held, "root-present");
-    let error = invoke(
-        &executor,
-        &component,
-        &caller,
-        "use_after_move",
-        data_value!(true),
-    )
-    .await
-    .expect_err("using a moved card must abort the invocation");
+    let error = executor
+        .invoke_and_await_agent(&component, &caller, "use_after_move", data_value!(true))
+        .await
+        .expect_err("using a moved card must abort the invocation");
     // MoonBit's `abort` traps with `unreachable`; its message is not part of
     // the invocation error.
-    assert!(
-        format!("{error:#}").contains("wasm `unreachable` instruction executed"),
-        "unexpected moved-card failure: {error:#}"
+    assert_worker_error!(
+        error,
+        WorkerExecutorError::InvocationFailed { error, .. }
+            if error.message().contains("wasm `unreachable` instruction executed"),
+        "unexpected moved-card failure"
     );
     Ok(())
 }
@@ -204,21 +173,19 @@ async fn moonbit_sdk_lends_scope_cards_installs_and_revokes(
     #[tagged_as("tool_streaming_moonbit")] tool_streaming_moonbit: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let (executor, component) = start_moonbit_permission_executor(
-        deps,
-        &context,
-        authority.clone(),
-        tool_streaming_moonbit,
-    )
-    .await?;
+    let (
+        ScopeCardTest {
+            authority,
+            executor,
+            ..
+        },
+        component,
+    ) = start_moonbit_permission_executor(deps, last_unique_id, tool_streaming_moonbit).await?;
     let caller = agent_key!(AGENT_TYPE, "scope-caller");
     let scope_target_name = "scope-target";
     let scope_target = agent_key!(AGENT_TYPE, scope_target_name);
     let install_target = agent_key!(AGENT_TYPE, "install-target");
-    configure_scope_card_root(&authority, &component, &caller)?;
-    let caller_id = executor.start_agent(&component.id, caller.clone()).await?;
+    let (_, caller_id) = start_card_agent(&executor, &authority, &component, &caller).await?;
     executor
         .start_agent(&component.id, scope_target.clone())
         .await?;
@@ -241,16 +208,15 @@ async fn moonbit_sdk_lends_scope_cards_installs_and_revokes(
     // attach it, and loses it when the invocation ends. Only the scope card
     // lets the callee read the caller's oplog. The inspected `?agent`
     // template grant is not a valid request.
-    let scope = invoke(
-        &executor,
-        &component,
-        &caller,
-        "scope_rpc",
-        data_value!(scope_target_name, caller_owner.clone()),
-    )
-    .await?
-    .into_typed::<Result<Vec<String>, String>>()?
-    .map_err(|error| anyhow::anyhow!("scope_rpc failed: {error}"))?;
+    let scope = executor
+        .invoke_and_await_typed::<Result<Vec<String>, String>>(
+            &component,
+            &caller,
+            "scope_rpc",
+            data_value!(scope_target_name, caller_owner.clone()),
+        )
+        .await?
+        .map_err(|error| anyhow::anyhow!("scope_rpc failed: {error}"))?;
     assert_eq!(
         scope,
         vec![
@@ -261,15 +227,14 @@ async fn moonbit_sdk_lends_scope_cards_installs_and_revokes(
             "scope-kept=true",
         ]
     );
-    let scope_target_cards = invoke(
-        &executor,
-        &component,
-        &scope_target,
-        "wallet_card_count",
-        data_value!(),
-    )
-    .await?
-    .into_typed::<u32>()?;
+    let scope_target_cards = executor
+        .invoke_and_await_typed::<u32>(
+            &component,
+            &scope_target,
+            "wallet_card_count",
+            data_value!(),
+        )
+        .await?;
     assert_eq!(
         scope_target_cards, 1,
         "the scope card must not survive the call"
@@ -279,42 +244,39 @@ async fn moonbit_sdk_lends_scope_cards_installs_and_revokes(
     // the authority to read the caller's oplog.
     let caller_name = caller_id.agent_id.to_string();
     let can_read_caller_oplog = async || -> anyhow::Result<bool> {
-        invoke(
-            &executor,
-            &component,
-            &install_target,
-            "can_read_oplog",
-            data_value!(caller_name.clone()),
-        )
-        .await?
-        .into_typed::<bool>()
+        executor
+            .invoke_and_await_typed(
+                &component,
+                &install_target,
+                "can_read_oplog",
+                data_value!(caller_name.clone()),
+            )
+            .await
     };
     let wallet_count = async || -> anyhow::Result<u32> {
-        invoke(
-            &executor,
-            &component,
-            &install_target,
-            "wallet_card_count",
-            data_value!(),
-        )
-        .await?
-        .into_typed::<u32>()
+        executor
+            .invoke_and_await_typed(
+                &component,
+                &install_target,
+                "wallet_card_count",
+                data_value!(),
+            )
+            .await
     };
     let before = wallet_count().await?;
     assert!(
         !can_read_caller_oplog().await?,
         "the target must not read the caller's oplog yet"
     );
-    let moved = invoke(
-        &executor,
-        &component,
-        &caller,
-        "install_on",
-        data_value!(install_target_id.agent_id.to_string(), caller_owner.clone()),
-    )
-    .await?
-    .into_typed::<Result<bool, String>>()?
-    .map_err(|error| anyhow::anyhow!("install_on failed: {error}"))?;
+    let moved = executor
+        .invoke_and_await_typed::<Result<bool, String>>(
+            &component,
+            &caller,
+            "install_on",
+            data_value!(install_target_id.agent_id.to_string(), caller_owner.clone()),
+        )
+        .await?
+        .map_err(|error| anyhow::anyhow!("install_on failed: {error}"))?;
     assert!(moved, "install must move the card");
     assert_eq!(
         wallet_count().await?,
@@ -328,16 +290,15 @@ async fn moonbit_sdk_lends_scope_cards_installs_and_revokes(
 
     // Step 6: revoking the installed card removes it and its authority from
     // the target.
-    let revoked_installed = invoke(
-        &executor,
-        &component,
-        &install_target,
-        "revoke_installed_card",
-        data_value!(),
-    )
-    .await?
-    .into_typed::<Result<Vec<String>, String>>()?
-    .map_err(|error| anyhow::anyhow!("revoke_installed_card failed: {error}"))?;
+    let revoked_installed = executor
+        .invoke_and_await_typed::<Result<Vec<String>, String>>(
+            &component,
+            &install_target,
+            "revoke_installed_card",
+            data_value!(),
+        )
+        .await?
+        .map_err(|error| anyhow::anyhow!("revoke_installed_card failed: {error}"))?;
     assert_eq!(revoked_installed, vec!["revoked=1", "card-moved=true"]);
     assert_eq!(
         wallet_count().await?,
@@ -351,9 +312,14 @@ async fn moonbit_sdk_lends_scope_cards_installs_and_revokes(
 
     // Revoking the wallet root returns the revoked-card count.
     let revoke_calls = authority.revoke_card_count();
-    let revoked = invoke(&executor, &component, &caller, "revoke_root", data_value!())
+    let revoked = executor
+        .invoke_and_await_typed::<Result<u32, String>>(
+            &component,
+            &caller,
+            "revoke_root",
+            data_value!(),
+        )
         .await?
-        .into_typed::<Result<u32, String>>()?
         .map_err(|error| anyhow::anyhow!("revoke_root failed: {error}"))?;
     assert_eq!(revoked, 1);
     assert_eq!(authority.revoke_card_count(), revoke_calls + 1);
@@ -371,59 +337,59 @@ async fn moonbit_sdk_derive_from_wallet_reports_permission_errors(
     #[tagged_as("tool_streaming_moonbit")] tool_streaming_moonbit: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let (executor, component) = start_moonbit_permission_executor(
-        deps,
-        &context,
-        authority.clone(),
-        tool_streaming_moonbit,
-    )
-    .await?;
+    let (
+        ScopeCardTest {
+            authority,
+            executor,
+            ..
+        },
+        component,
+    ) = start_moonbit_permission_executor(deps, last_unique_id, tool_streaming_moonbit).await?;
     let caller = agent_key!(AGENT_TYPE, "wallet-errors-caller");
-    configure_scope_card_root(&authority, &component, &caller)?;
-    executor.start_agent(&component.id, caller.clone()).await?;
+    start_card_agent(&executor, &authority, &component, &caller).await?;
 
-    let beyond_wallet = invoke(
-        &executor,
-        &component,
-        &caller,
-        "derive_beyond_wallet",
-        data_value!(),
-    )
-    .await?
-    .into_typed::<String>()?;
+    let beyond_wallet = executor
+        .invoke_and_await_typed::<String>(
+            &component,
+            &caller,
+            "derive_beyond_wallet",
+            data_value!(),
+        )
+        .await?;
     assert_eq!(beyond_wallet, "lower-bound-too-broad");
 
     assert_eq!(
-        invoke(
-            &executor,
+        executor
+            .invoke_and_await_typed::<String>(
+                &component,
+                &caller,
+                "derive_from_wallet_kind",
+                data_value!(),
+            )
+            .await?,
+        "derived"
+    );
+    let revoked = executor
+        .invoke_and_await_typed::<Result<u32, String>>(
             &component,
             &caller,
-            "derive_from_wallet_kind",
+            "revoke_root",
             data_value!(),
         )
         .await?
-        .into_typed::<String>()?,
-        "derived"
-    );
-    let revoked = invoke(&executor, &component, &caller, "revoke_root", data_value!())
-        .await?
-        .into_typed::<Result<u32, String>>()?
         .map_err(|error| anyhow::anyhow!("revoke_root failed: {error}"))?;
     assert_eq!(
         revoked, 2,
         "revoking the root also revokes the card derived from the wallet"
     );
-    let after_revoke = invoke(
-        &executor,
-        &component,
-        &caller,
-        "derive_from_wallet_kind",
-        data_value!(),
-    )
-    .await?
-    .into_typed::<String>()?;
+    let after_revoke = executor
+        .invoke_and_await_typed::<String>(
+            &component,
+            &caller,
+            "derive_from_wallet_kind",
+            data_value!(),
+        )
+        .await?;
     assert_eq!(after_revoke, "not-permitted");
     Ok(())
 }
