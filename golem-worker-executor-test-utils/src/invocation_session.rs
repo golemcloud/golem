@@ -39,6 +39,14 @@ impl TestWorkerExecutor {
             .local_type_ids(local_type_id)
     }
 
+    /// Starts an [`InvocationStartBuilder`] for a lookup of a recorded invocation of an agent of
+    /// `component`, with the executor's auth context and the component's owner.
+    pub fn lookup<'a>(&self, component: &'a ComponentDto) -> InvocationStartBuilder<'a> {
+        InvocationStartBuilder::for_lookup(component, self.auth_ctx())
+            .component_owner()
+            .local_type_ids(local_type_id)
+    }
+
     /// Sends `start` and opens its session. Reads no response. The session validates every
     /// frame in both directions.
     pub async fn open_session(&self, start: InvocationStart) -> anyhow::Result<InvocationSession> {

@@ -15,8 +15,9 @@
 //! Restarting a test executor on the same storage, so that a test reconstructs its agents.
 
 use crate::{
-    TestContext, TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies,
-    start_customized, start_with_overrides, start_with_redis_oplog_config,
+    AgentInitializationEnqueueGateHandle, TestContext, TestExecutorOverrides, TestWorkerExecutor,
+    WorkerExecutorTestDependencies, start_customized, start_with_overrides,
+    start_with_redis_oplog_config,
 };
 use anyhow::anyhow;
 use golem_common::model::RetryConfig;
@@ -156,6 +157,21 @@ impl TestWorkerExecutor {
         let _ = invocation.await;
         self.tear_down(teardown).await?;
         Box::pin(started_with.start(&deps, &context)).await
+    }
+
+    /// Crashes this executor while an agent is held at `gate`, then restarts it as
+    /// [`TestWorkerExecutor::restart`] does: marks the held append or commit to be refused,
+    /// shuts the executor down (which fences the oplog, so the refusal takes effect), drops the
+    /// gate, and starts the new executor. The gate is dropped before the new executor starts, so
+    /// the new executor never meets it.
+    pub async fn crash_at_gate(
+        self,
+        gate: AgentInitializationEnqueueGateHandle,
+    ) -> anyhow::Result<Self> {
+        gate.abort();
+        self.shutdown_and_wait_for_invocation_loops().await?;
+        drop(gate);
+        self.restart(Teardown::Drop).await
     }
 
     async fn tear_down(self, teardown: Teardown) -> anyhow::Result<()> {

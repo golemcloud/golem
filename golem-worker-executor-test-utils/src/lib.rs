@@ -2186,6 +2186,24 @@ impl TestWorkerExecutor {
         }
     }
 
+    /// Waits until the executor no longer holds the agent in its cache.
+    pub async fn wait_until_uncached(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        timeout: Duration,
+    ) -> anyhow::Result<()> {
+        golem_test_framework::dsl::within(
+            timeout,
+            format!("{owned_agent_id} to leave the cache"),
+            async {
+                while self.worker_is_cached(owned_agent_id).await {
+                    tokio::task::yield_now().await;
+                }
+            },
+        )
+        .await
+    }
+
     pub async fn tracked_card_ids(&self) -> Vec<CardId> {
         match self.additional_test_deps.active_agents.get() {
             Some(active_agents) => active_agents.tracked_card_ids().await,

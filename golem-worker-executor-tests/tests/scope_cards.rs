@@ -3440,10 +3440,7 @@ async fn runtime_card_audit_recovers_after_unrelated_committed_hint(
             .any(|entry| matches!(&entry.entry, PublicOplogEntry::CardDerived(_)))
     );
     assert_eq!(authority.create_card_count.load(Ordering::SeqCst), 1);
-    gate.abort();
-    executor.shutdown_and_wait_for_invocation_loops().await?;
-    drop(gate);
-    let executor = executor.restart(Teardown::Drop).await?;
+    let executor = executor.crash_at_gate(gate).await?;
     executor
         .complete_promise(&executor.context.default_environment_id, &release, vec![1])
         .await?;

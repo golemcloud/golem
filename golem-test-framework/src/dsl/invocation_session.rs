@@ -99,6 +99,12 @@ impl<'a> InvocationStartBuilder<'a> {
         builder
     }
 
+    /// Starts a lookup of a recorded invocation of an agent of `component`, which names no
+    /// method. Name the invocation with [`Self::idempotency_key`].
+    pub fn for_lookup(component: &'a ComponentDto, auth_ctx: AuthCtx) -> Self {
+        Self::base(component, auth_ctx).mode(AgentInvocationMode::Lookup)
+    }
+
     fn base(component: &'a ComponentDto, auth_ctx: AuthCtx) -> Self {
         Self {
             component,
