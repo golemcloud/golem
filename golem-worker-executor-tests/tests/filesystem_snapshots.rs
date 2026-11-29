@@ -30,7 +30,7 @@ use golem_common::model::{AgentFingerprint, AgentId, IdempotencyKey, OplogIndex,
 use golem_common::schema::{SchemaValue, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
-use golem_test_framework::dsl::{AgentResult, TestDsl};
+use golem_test_framework::dsl::{AgentResult, TestDsl, failed_updates, successful_updates};
 use golem_test_framework::model::IFSEntry;
 use golem_worker_executor::filesystem_snapshot_testing::{
     TestFilesystemSnapshotStore, with_snapshot_store,
@@ -557,17 +557,12 @@ impl Agent {
         let metadata = executor
             .wait_for_component_revision(&self.worker_id, updated.revision, Duration::from_secs(60))
             .await?;
-        let selected = metadata
-            .updates
-            .iter()
-            .rev()
-            .find_map(|record| match record {
-                UpdateRecord::SuccessfulUpdate(update) => update
-                    .snapshot_assisted_details
-                    .as_ref()
-                    .map(|details| details.snapshot_index),
-                _ => None,
-            });
+        let selected = successful_updates(&metadata).rev().find_map(|update| {
+            update
+                .snapshot_assisted_details
+                .as_ref()
+                .map(|details| details.snapshot_index)
+        });
         Ok((
             Agent {
                 component: updated,
@@ -601,21 +596,11 @@ impl Agent {
         &self,
         executor: &TestWorkerExecutor,
     ) -> anyhow::Result<Option<(OplogIndex, Option<String>)>> {
-        Ok(executor
-            .get_worker_metadata(&self.worker_id)
-            .await?
-            .updates
-            .iter()
-            .rev()
-            .find_map(|record| match record {
-                UpdateRecord::SuccessfulUpdate(update) => {
-                    Some(update.snapshot_assisted_details.as_ref().map(|details| {
-                        (details.snapshot_index, details.filesystem_snapshot.clone())
-                    }))
-                }
-                _ => None,
-            })
-            .flatten())
+        let metadata = executor.get_worker_metadata(&self.worker_id).await?;
+        Ok(successful_updates(&metadata)
+            .next_back()
+            .and_then(|update| update.snapshot_assisted_details.as_ref())
+            .map(|details| (details.snapshot_index, details.filesystem_snapshot.clone())))
     }
 
     /// The same agent on the revision of `component`.
@@ -5938,14 +5923,12 @@ async fn without_filesystem_snapshots_a_pending_assisted_update_of_a_named_recor
             "{failed:?}"
         );
         assert_eq!(metadata.component_revision, agent.component.revision);
-        assert!(metadata.updates.iter().any(|record| matches!(
-            record,
-            UpdateRecord::FailedUpdate(update)
-                if update
-                    .snapshot_assisted_details
-                    .as_ref()
-                    .is_some_and(|details| details.snapshot_index == selected_index)
-        )));
+        assert!(failed_updates(&metadata).any(|update| {
+            update
+                .snapshot_assisted_details
+                .as_ref()
+                .is_some_and(|details| details.snapshot_index == selected_index)
+        }));
         assert_eq!(tree, [written("before.txt")]);
         Ok(())
     })

@@ -79,13 +79,9 @@ async fn same_tool_has_fresh_stores_and_owner_isolated_durable_state_after_recon
             .expect("owner is active before reconstruction");
         assert_eq!(active.owner_id(), &owner_id);
         oplog_before_reconstruction.push(active.execution().oplog().current_oplog_index().await);
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !executor.stop_worker_if_idle(&owner_id).await? {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            anyhow::Ok(())
-        })
-        .await??;
+        executor
+            .stop_when_idle(&owner_id, Duration::from_secs(10))
+            .await?;
         executor.retire_unloaded_worker(&owner_id).await?;
         assert!(executor.active_agent(&owner_id).await.is_none());
 
