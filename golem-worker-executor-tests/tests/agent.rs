@@ -1307,10 +1307,15 @@ async fn forged_method_failure_fails_replay_closed(
         .invoke_and_await_agent(&component, &agent, "value", data_value!())
         .await
         .expect_err("incompatible replay must fail closed");
+    // Replay reports the divergence as `UnexpectedOplogEntry`. When the resume races other
+    // work, the same divergence can surface as a runtime error with the same text.
     assert_worker_error!(
         failure,
         WorkerExecutorError::FailedToResumeAgent { reason, .. }
             if matches!(
+                reason.as_ref(),
+                WorkerExecutorError::UnexpectedOplogEntry { .. }
+            ) || matches!(
                 reason.as_ref(),
                 WorkerExecutorError::Runtime { details }
                     if details.starts_with("Unexpected oplog entry")
