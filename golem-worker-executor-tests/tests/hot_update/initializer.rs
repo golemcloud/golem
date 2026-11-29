@@ -192,7 +192,7 @@ async fn a_snapshot_based_update_runs_a_target_initializer_that_makes_durable_ca
     assert_eq!(version, 2);
     assert_eq!(count, 2);
     assert!(environment_size > 0);
-    assert_eq!(update_counts(&metadata), (0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
     assert_eq!(seed_hash_after_restart, seed_hash);
     assert_eq!(count_after_restart, 2);
 
@@ -254,7 +254,7 @@ async fn a_restart_right_after_a_snapshot_based_update_recovers_the_target_initi
     assert_eq!(version, 2);
     assert_eq!(count, 1);
     assert_eq!(seed_hash_after_second_restart, seed_hash);
-    assert_eq!(update_counts(&metadata), (0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
 
     Ok(())
 }
@@ -307,7 +307,9 @@ async fn a_periodic_snapshot_after_a_snapshot_based_update_recovers_from_that_sn
         &executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?,
         |entry| matches!(entry, PublicOplogEntry::SuccessfulUpdate(_)),
     );
-    wait_for_snapshot_after(&executor, &worker_id, successful_update).await?;
+    executor
+        .wait_for_snapshot_after(&worker_id, successful_update, SETTLE_TIMEOUT)
+        .await?;
     drop(executor);
 
     let executor = start_with_snapshot_policy(deps, &context, policy).await?;
@@ -363,20 +365,11 @@ async fn a_failed_snapshot_based_update_keeps_the_source_and_its_initializer_sta
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let outage = Arc::new(Outage::default());
-    let wrapper_outage = outage.clone();
+    let outage = Arc::new(ComponentServiceOutage::default());
     let executor = start_with_overrides(
         deps,
         &context,
-        TestExecutorOverrides {
-            wrap_component_service: Some(Arc::new(move |inner| {
-                Arc::new(FlakyComponentService {
-                    inner,
-                    outage: wrapper_outage.clone(),
-                })
-            })),
-            ..Default::default()
-        },
+        TestExecutorOverrides::default().with_component_service_outage(&outage),
     )
     .await?;
 
@@ -400,7 +393,10 @@ async fn a_failed_snapshot_based_update_keeps_the_source_and_its_initializer_sta
     // The start of the update loads the target only after the update entry is committed. The
     // entry then gives an empty snapshot, which the load of the update refuses after the
     // target's core initializer ran.
-    let (fetch_entered, release_fetch) = outage.gate_component(target.revision);
+    let FetchGate {
+        entered: fetch_entered,
+        release: release_fetch,
+    } = outage.gate_component(target.revision);
     executor
         .manual_update_worker(&worker_id, target.revision, false)
         .await?;
@@ -413,7 +409,9 @@ async fn a_failed_snapshot_based_update_keeps_the_source_and_its_initializer_sta
         .return_empty_snapshot_payload(&worker_id.agent_id, pending_update)
         .await?;
     release_fetch.send(()).unwrap();
-    let failed = wait_for_update_counts(&executor, &worker_id, (0, 0, 1)).await?;
+    let failed = executor
+        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 0, 1), SETTLE_TIMEOUT)
+        .await?;
     let version =
         snapshot_counter_u32(&executor, &component, &agent_id, "component_version").await?;
     let seed_hash_after_failure =
@@ -458,7 +456,7 @@ async fn a_failed_snapshot_based_update_keeps_the_source_and_its_initializer_sta
     assert_eq!(seed_hash_after_restart, seed_hash);
     assert_eq!(version_after_restart, 1);
     assert_eq!(metadata.component_revision, component.revision);
-    assert_eq!(update_counts(&metadata), (0, 0, 1));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 0, 1));
 
     Ok(())
 }
@@ -612,7 +610,7 @@ async fn an_interrupted_snapshot_based_update_attempt_replays_its_initializer_ca
     assert_eq!(version, 2);
     assert_eq!(count, 1);
     assert_eq!(metadata.component_revision, target.revision);
-    assert_eq!(update_counts(&metadata), (0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
     assert_eq!(seed_hash_after_restart, seed_hash);
 
     Ok(())
@@ -701,7 +699,9 @@ async fn a_divergent_bootstrap_block_fails_the_snapshot_based_update(
     drop(executor);
 
     let executor = start(deps, &context).await?;
-    let failed = wait_for_update_counts(&executor, &worker_id, (0, 0, 1)).await?;
+    let failed = executor
+        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 0, 1), SETTLE_TIMEOUT)
+        .await?;
     let version =
         snapshot_counter_u32(&executor, &component, &agent_id, "component_version").await?;
     let seed_hash_after_failure =
@@ -739,7 +739,7 @@ async fn a_divergent_bootstrap_block_fails_the_snapshot_based_update(
     assert_eq!(count_after_restart, 1);
     assert_eq!(seed_hash_after_restart, seed_hash);
     assert_eq!(metadata.component_revision, component.revision);
-    assert_eq!(update_counts(&metadata), (0, 0, 1));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 0, 1));
 
     Ok(())
 }
@@ -775,7 +775,9 @@ async fn assisted_update_source(
         .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
         .await?;
     let increment = last_start_of(executor, &worker_id, "increment").await?;
-    let record = wait_for_snapshot_after(executor, &worker_id, increment).await?;
+    let record = executor
+        .wait_for_snapshot_after(&worker_id, increment, SETTLE_TIMEOUT)
+        .await?;
     Ok((component, agent_id, worker_id, record))
 }
 
@@ -901,7 +903,9 @@ async fn a_snapshot_assisted_update_replays_the_source_initializer_block_for_its
     )
     .await?;
     let (successful_update, _) = successful_update_with_bootstrap(&oplog);
-    let later_record = wait_for_snapshot_after(&executor, &worker_id, successful_update).await?;
+    let later_record = executor
+        .wait_for_snapshot_after(&worker_id, successful_update, SETTLE_TIMEOUT)
+        .await?;
     let oplog_after_promoted_recovery = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     executor.check_oplog_is_queryable(&worker_id).await?;
     drop(executor);
@@ -942,7 +946,7 @@ async fn a_snapshot_assisted_update_replays_the_source_initializer_block_for_its
         Vec::<String>::new(),
         "the recovery from the promoted baseline replayed the target initializer's calls"
     );
-    assert_eq!(update_counts(&metadata), (0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
     assert_eq!(metadata.component_revision, target.revision);
     assert_eq!(version, 2);
     assert!(environment_size > 0);
@@ -1019,7 +1023,7 @@ async fn a_snapshot_assisted_update_requested_right_after_its_record_recovers_th
         starts_in(&oplog, strategy.next()..=successful_update.previous()),
         Vec::<String>::new()
     );
-    assert_eq!(update_counts(&metadata), (0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
     assert_eq!(version, 2);
     assert_eq!(count, 1);
     assert_eq!(seed_hash_after_restart, seed_hash);
@@ -1056,7 +1060,9 @@ async fn a_failed_snapshot_assisted_update_keeps_the_source_and_its_initializer_
     executor
         .auto_update_worker(&worker_id, target.revision, false)
         .await?;
-    wait_for_update_counts(&executor, &worker_id, (0, 0, 1)).await?;
+    executor
+        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 0, 1), SETTLE_TIMEOUT)
+        .await?;
     let version =
         snapshot_counter_u32(&executor, &component, &agent_id, "component_version").await?;
     let seed_hash_after_failure =
@@ -1101,7 +1107,7 @@ async fn a_failed_snapshot_assisted_update_keeps_the_source_and_its_initializer_
     assert_eq!(seed_hash_after_restart, seed_hash);
     assert_eq!(version_after_restart, 1);
     assert_eq!(metadata.component_revision, component.revision);
-    assert_eq!(update_counts(&metadata), (0, 0, 1));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 0, 1));
 
     Ok(())
 }
@@ -1133,7 +1139,9 @@ async fn a_snapshot_assisted_update_replays_a_source_tail_that_depends_on_the_in
     let seed_hash =
         snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
     let read = last_start_of(&executor, &worker_id, "initializer_seed_hash").await?;
-    let record = wait_for_snapshot_after(&executor, &worker_id, read).await?;
+    let record = executor
+        .wait_for_snapshot_after(&worker_id, read, SETTLE_TIMEOUT)
+        .await?;
     let matched = executor
         .invoke_and_await_agent(
             &component,
@@ -1151,7 +1159,9 @@ async fn a_snapshot_assisted_update_replays_a_source_tail_that_depends_on_the_in
     executor
         .auto_update_worker(&worker_id, target.revision, false)
         .await?;
-    let metadata = wait_for_update_counts(&executor, &worker_id, (0, 1, 0)).await?;
+    let metadata = executor
+        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 1, 0), SETTLE_TIMEOUT)
+        .await?;
     let seed_hash_after_update =
         snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
@@ -1227,7 +1237,9 @@ async fn a_manual_update_whose_target_initializer_makes_a_write_fails_and_keeps_
     executor
         .manual_update_worker(&worker_id, target.revision, false)
         .await?;
-    let failed = wait_for_update_counts(&executor, &worker_id, (0, 0, 1)).await?;
+    let failed = executor
+        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 0, 1), SETTLE_TIMEOUT)
+        .await?;
     let count = snapshot_counter_u32(&executor, &component, &agent_id, "get").await?;
     let seed_hash_after_failure =
         snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
@@ -1262,7 +1274,7 @@ async fn a_manual_update_whose_target_initializer_makes_a_write_fails_and_keeps_
     assert_eq!(count_after_restart, 1);
     assert_eq!(seed_hash_after_restart, seed_hash);
     assert_eq!(metadata.component_revision, component.revision);
-    assert_eq!(update_counts(&metadata), (0, 0, 1));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 0, 1));
 
     Ok(())
 }

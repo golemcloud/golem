@@ -153,13 +153,13 @@ async fn a_transient_initial_file_download_at_a_host_call_update_point_retries_a
 
     assert_eq!(during.last_error_kind, Some(OplogErrorKind::Recovery));
     assert_eq!(during.component_revision, component.revision);
-    assert_eq!(update_counts(&during), (1, 0, 0));
+    assert_eq!(UpdateCounts::of(&during), UpdateCounts::new(1, 0, 0));
     assert_eq!(invocation_errors_during, 0);
     assert!(recovery_errors > 0);
     assert_eq!(invocation_errors, 0);
     assert_eq!(result.into_typed::<u64>()?, 150);
     assert_eq!(metadata.component_revision, updated_component.revision);
-    assert_eq!(update_counts(&metadata), (0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
     assert_eq!(file, Bytes::from_static(b"foo\n"));
     Ok(())
 }
@@ -177,21 +177,15 @@ async fn cold_initial_file_starts_wait_for_an_outage_but_fail_for_a_refusal(
     for (permanent, component_unavailable) in [(false, false), (true, false), (false, true)] {
         let context = TestContext::new(last_unique_id);
         let outage = Arc::new(InitialFileOutage::default());
-        let component_outage = Arc::new(Outage::default());
-        let wrapper_component_outage = component_outage.clone();
+        let component_outage = Arc::new(ComponentServiceOutage::default());
         let executor = start_with_overrides(
             deps,
             &context,
             TestExecutorOverrides {
                 wrap_blob_storage: Some(outage.clone().wrap_blob_storage()),
-                wrap_component_service: Some(Arc::new(move |inner| {
-                    Arc::new(FlakyComponentService {
-                        inner,
-                        outage: wrapper_component_outage.clone(),
-                    })
-                })),
                 ..Default::default()
-            },
+            }
+            .with_component_service_outage(&component_outage),
         )
         .await?;
         let component = executor
@@ -221,14 +215,14 @@ async fn cold_initial_file_starts_wait_for_an_outage_but_fail_for_a_refusal(
         })
         .await??;
         if component_unavailable {
-            *component_outage.get_failure.lock().unwrap() = Some((
+            component_outage.fail_next_get(
                 component.revision,
                 WorkerExecutorError::ComponentServiceUnavailable {
                     component_id: component.id,
                     component_revision: Some(component.revision),
                     reason: "injected startup outage".to_string(),
                 },
-            ));
+            );
         } else if permanent {
             outage.refuse(None);
         } else {
@@ -372,7 +366,7 @@ async fn refusing_initial_files_of_both_revisions_fails_the_update_then_the_sour
     let metadata = executor.get_worker_metadata(&worker).await?;
     assert_eq!(metadata.status, AgentStatus::Failed);
     assert_eq!(metadata.component_revision, component.revision);
-    assert_eq!(update_counts(&metadata), (0, 0, 1));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 0, 1));
     assert!(metadata.updates.iter().any(|update| matches!(update,
         UpdateRecord::FailedUpdate(update) if update.details.as_deref().is_some_and(|details| details.starts_with("UPDATE_BLOB_STORAGE_REFUSED:"))
     )), "{metadata:?}");
@@ -462,7 +456,9 @@ async fn a_manual_update_whose_target_initial_file_does_not_load_fails_only_the_
         executor
             .manual_update_worker(&worker_id, target.revision, false)
             .await?;
-        let failed = wait_for_update_counts(&executor, &worker_id, (0, 0, 1)).await?;
+        let failed = executor
+            .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 0, 1), SETTLE_TIMEOUT)
+            .await?;
         let after_update = executor
             .invoke_and_await_agent(&component, &agent_id, "f2", data_value!())
             .await?;
@@ -494,7 +490,7 @@ async fn a_manual_update_whose_target_initial_file_does_not_load_fails_only_the_
         assert_eq!(before_update, after_update);
         assert_eq!(metadata.component_revision, component.revision);
         assert_ne!(metadata.status, AgentStatus::Failed);
-        assert_eq!(update_counts(&metadata), (0, 0, 1));
+        assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 0, 1));
         assert_eq!(outage.refused(), 1, "only the target start reads the file");
     }
     Ok(())
@@ -595,7 +591,9 @@ async fn an_update_to_an_initial_file_under_another_declared_file_fails_only_the
     executor
         .auto_update_worker(&worker, target.revision, false)
         .await?;
-    let failed = wait_for_update_counts(&executor, &worker, (0, 0, 1)).await?;
+    let failed = executor
+        .wait_for_update_counts(&worker, UpdateCounts::new(0, 0, 1), SETTLE_TIMEOUT)
+        .await?;
     let after = executor
         .invoke_and_await_agent(&component, &id, "get_revision_from_env_var", data_value!())
         .await?;

@@ -98,7 +98,9 @@ async fn queued_methods_validate_against_the_selected_update_revision(
     executor
         .manual_update_worker(&worker_id, target.revision, false)
         .await?;
-    let pending = wait_for_update_counts(&executor, &worker_id, (1, 0, 0)).await?;
+    let pending = executor
+        .wait_for_update_counts(&worker_id, UpdateCounts::new(1, 0, 0), SETTLE_TIMEOUT)
+        .await?;
     assert_eq!(pending.component_revision, component.revision);
 
     let invocation = |method_name: &str| AgentInvocation::AgentMethod {
@@ -346,7 +348,7 @@ async fn manual_update_on_idle(
 
     assert_eq!(before_update, after_update);
     assert_eq!(metadata.component_revision, updated_component.revision);
-    assert_eq!(update_counts(&metadata), (0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
     assert_requested_by(&requesters, attempt, &requester, 2);
 
     Ok(())
@@ -532,7 +534,7 @@ async fn manual_update_on_idle_without_save_snapshot(
     // GOLEM_AGENT_KEY, GOLEM_AGENT_TYPE and GOLEM_COMPONENT_REVISION that Golem sets
     assert_eq!(result.into_typed::<u64>()?, 5);
     assert_eq!(metadata.component_revision, ComponentRevision::INITIAL);
-    assert_eq!(update_counts(&metadata), (0, 0, 1));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 0, 1));
     assert_requested_by(&requesters, attempt, &requester, 1);
 
     Ok(())
@@ -632,7 +634,7 @@ async fn auto_update_on_running_followed_by_manual(
     assert_eq!(result1.into_typed::<u64>()?, 150);
     assert_eq!(result2.into_typed::<u64>()?, 150);
     assert_eq!(metadata.component_revision, updated_component_2.revision);
-    assert_eq!(update_counts(&metadata), (0, 2, 0));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 2, 0));
 
     Ok(())
 }
@@ -696,7 +698,7 @@ async fn manual_update_on_idle_with_failing_load(
     // GOLEM_AGENT_KEY, GOLEM_AGENT_TYPE and GOLEM_COMPONENT_REVISION that Golem sets
     assert_eq!(result.into_typed::<u64>()?, 5);
     assert_eq!(metadata.component_revision, ComponentRevision::INITIAL);
-    assert_eq!(update_counts(&metadata), (0, 0, 1));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 0, 1));
 
     Ok(())
 }
@@ -788,7 +790,10 @@ impl SaveFaultAgent {
         self.executor
             .manual_update_worker(&self.worker_id, self.target_revision, false)
             .await?;
-        let failed = wait_for_update_counts(&self.executor, &self.worker_id, (0, 0, 1)).await?;
+        let failed = self
+            .executor
+            .wait_for_update_counts(&self.worker_id, UpdateCounts::new(0, 0, 1), SETTLE_TIMEOUT)
+            .await?;
         Ok(failed
             .updates
             .iter()
@@ -807,7 +812,11 @@ impl SaveFaultAgent {
         let settled = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let metadata = self.executor.get_worker_metadata(&self.worker_id).await?;
-                let (pending, successful, failed) = update_counts(&metadata);
+                let UpdateCounts {
+                    pending,
+                    successful,
+                    failed,
+                } = UpdateCounts::of(&metadata);
                 if pending == 0 && successful + failed == 2 {
                     break anyhow::Ok(metadata);
                 }
@@ -825,8 +834,8 @@ impl SaveFaultAgent {
             .collect();
         let saves = self.saves.load(std::sync::atomic::Ordering::SeqCst);
         assert_eq!(
-            update_counts(&settled),
-            (0, 1, 1),
+            UpdateCounts::of(&settled),
+            UpdateCounts::new(0, 1, 1),
             "{failures:?}, saves: {saves}"
         );
         assert_eq!(settled.component_revision, self.target_revision);
@@ -900,7 +909,10 @@ async fn a_manual_update_whose_save_hook_threw_keeps_the_instance(
         .executor
         .manual_update_worker(&agent.worker_id, agent.target_revision, false)
         .await?;
-    let settled = wait_for_update_counts(&agent.executor, &agent.worker_id, (0, 0, 2)).await?;
+    let settled = agent
+        .executor
+        .wait_for_update_counts(&agent.worker_id, UpdateCounts::new(0, 0, 2), SETTLE_TIMEOUT)
+        .await?;
     let saves = agent.saves.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(saves, 1, "{:?}", settled.updates);
     assert_ne!(settled.component_revision, agent.target_revision);
@@ -1131,10 +1143,10 @@ async fn an_interrupted_snapshot_load_keeps_a_manual_update_pending_and_the_next
     http_server.abort();
 
     assert_eq!(interrupted.component_revision, component.revision);
-    assert_eq!(update_counts(&interrupted), (1, 0, 0));
+    assert_eq!(UpdateCounts::of(&interrupted), UpdateCounts::new(1, 0, 0));
     assert_eq!(before_update, after_update);
     assert_eq!(updated.component_revision, target.revision);
-    assert_eq!(update_counts(&updated), (0, 1, 0));
+    assert_eq!(UpdateCounts::of(&updated), UpdateCounts::new(0, 1, 0));
     assert!(
         !oplog
             .iter()
@@ -1168,7 +1180,9 @@ async fn a_guest_exit_during_the_snapshot_load_fails_a_manual_update_and_keeps_t
     executor
         .manual_update_worker(&worker_id, target.revision, false)
         .await?;
-    let failed = wait_for_update_counts(&executor, &worker_id, (0, 0, 1)).await?;
+    let failed = executor
+        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 0, 1), SETTLE_TIMEOUT)
+        .await?;
     let state = executor
         .invoke_and_await_agent(&component, &agent_id, "f2", data_value!())
         .await?
@@ -1196,7 +1210,7 @@ async fn a_guest_exit_during_the_snapshot_load_fails_a_manual_update_and_keeps_t
     assert_eq!(state, 150);
     assert_eq!(metadata.component_revision, component.revision);
     assert_eq!(metadata.status, AgentStatus::Idle);
-    assert_eq!(update_counts(&metadata), (0, 0, 1));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 0, 1));
     Ok(())
 }
 
@@ -1225,7 +1239,9 @@ async fn a_guest_exit_during_the_snapshot_save_fails_a_manual_update_as_interrup
     executor
         .manual_update_worker(&worker_id, target.revision, false)
         .await?;
-    let failed = wait_for_update_counts(&executor, &worker_id, (0, 0, 1)).await?;
+    let failed = executor
+        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 0, 1), SETTLE_TIMEOUT)
+        .await?;
     http_server.abort();
 
     let (details, class) = failed
@@ -1311,7 +1327,7 @@ async fn manual_update_on_idle_using_v11(
 
     assert_eq!(before_update, after_update);
     assert_eq!(metadata.component_revision, updated_component.revision);
-    assert_eq!(update_counts(&metadata), (0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
 
     Ok(())
 }
@@ -1379,7 +1395,7 @@ async fn manual_update_on_idle_using_golem_rust_sdk(
 
     assert_eq!(before_update, after_update);
     assert_eq!(metadata.component_revision, updated_component.revision);
-    assert_eq!(update_counts(&metadata), (0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
 
     Ok(())
 }
@@ -1439,7 +1455,7 @@ async fn agent_can_be_invoked_after_manual_snapshot_update_and_restart(
 
     assert_eq!(result.into_typed::<u64>()?, 0);
     assert_eq!(metadata.component_revision, updated_component.revision);
-    assert_eq!(update_counts(&metadata), (0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
     assert!(
         oplog
             .iter()
@@ -1536,7 +1552,7 @@ async fn manual_update_on_idle_twice(
     assert_eq!(after_first.into_typed::<u32>()?, 1);
     assert_eq!(after_second.into_typed::<u32>()?, 2);
     assert_eq!(metadata.component_revision, second.revision);
-    assert_eq!(update_counts(&metadata), (0, 2, 0));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 2, 0));
 
     Ok(())
 }
@@ -1621,7 +1637,7 @@ async fn manual_update_on_idle_to_earlier_component(
     assert_eq!(after_forward.into_typed::<u32>()?, 1);
     assert_eq!(after_rollback.into_typed::<u32>()?, 2);
     assert_eq!(metadata.component_revision, back.revision);
-    assert_eq!(update_counts(&metadata), (0, 2, 0));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 2, 0));
 
     Ok(())
 }
@@ -1693,7 +1709,7 @@ async fn auto_update_on_idle_after_manual_update(
     assert_eq!(version_before.into_typed::<u32>()?, 1);
     assert_eq!(count.into_typed::<u32>()?, 2);
     assert_eq!(metadata.component_revision, later.revision);
-    assert_eq!(update_counts(&metadata), (0, 2, 0));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 2, 0));
 
     Ok(())
 }

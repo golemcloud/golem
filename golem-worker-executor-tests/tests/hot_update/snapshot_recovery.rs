@@ -99,7 +99,9 @@ async fn gol838_save_hook_mutations_publish_owner_wallet_before_snapshot(
         executor
             .invoke_and_await_agent(&component, &agent, "observe", data_value!(schema_id))
             .await?;
-        wait_for_snapshot_after(&executor, &worker, OplogIndex::INITIAL).await?;
+        executor
+            .wait_for_snapshot_after(&worker, OplogIndex::INITIAL, SETTLE_TIMEOUT)
+            .await?;
         let card = StoredCard::Concrete(Card {
             card_id,
             parent_ids: Vec::new(),
@@ -146,7 +148,9 @@ async fn gol838_save_hook_mutations_publish_owner_wallet_before_snapshot(
             )
             .await?;
         let before = last_start_of(&executor, &worker, "arm_snapshot_change").await?;
-        let snapshot_index = wait_for_snapshot_after(&executor, &worker, before).await?;
+        let snapshot_index = executor
+            .wait_for_snapshot_after(&worker, before, SETTLE_TIMEOUT)
+            .await?;
         let entries = executor.stored_oplog(&worker.agent_id).await;
         let OplogEntry::Snapshot {
             active_cards,
@@ -189,7 +193,9 @@ async fn gol838_save_hook_mutations_publish_owner_wallet_before_snapshot(
             .into_typed::<(bool, u64, bool, bool)>()?;
         assert_eq!(observed, (false, 2, true, true));
         let observed_start = last_start_of(&executor, &worker, "observe").await?;
-        wait_for_snapshot_after(&executor, &worker, observed_start).await?;
+        executor
+            .wait_for_snapshot_after(&worker, observed_start, SETTLE_TIMEOUT)
+            .await?;
         executor.shutdown_and_wait_for_invocation_loops().await?;
         let executor = start_with_overrides(deps, &context, overrides).await?;
         let mut events = executor.capture_output(&worker).await?;
@@ -324,7 +330,9 @@ async fn snapshot_only_recovery_reconciles_memory_before_subsequent_growth(
             )
             .await?;
         let write_start = last_start_of(&executor, &worker_id, "write_file").await?;
-        let snapshot_index = wait_for_snapshot_after(&executor, &worker_id, write_start).await?;
+        let snapshot_index = executor
+            .wait_for_snapshot_after(&worker_id, write_start, SETTLE_TIMEOUT)
+            .await?;
         let before = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
         assert!(
             before
@@ -496,7 +504,7 @@ async fn manual_periodic_snapshot_valid_tail_recovers(
     assert_snapshot_recovery_loaded(&mut events).await;
     let metadata = executor.get_worker_metadata(&worker_id).await?;
     assert_eq!(metadata.component_revision, component.revision);
-    assert_eq!(update_counts(&metadata), (0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
     Ok(())
 }
 
@@ -585,7 +593,7 @@ async fn manual_periodic_snapshot_result_divergence_uses_manual_baseline(
     assert_eq!(failed_index, snapshot_index);
     let metadata = executor.get_worker_metadata(&worker_id).await?;
     assert_eq!(metadata.component_revision, component.revision);
-    assert_eq!(update_counts(&metadata), (0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
     Ok(())
 }
 
@@ -1061,7 +1069,7 @@ async fn assert_promoted_automatic_snapshot_load_failure_retries_required_baseli
     assert_eq!(replay_revision.into_typed::<u32>()?, 0);
     assert_eq!(revision_two_only.into_typed::<u32>()?, 2);
     assert_eq!(metadata.component_revision, updated_component.revision);
-    assert_eq!(update_counts(&metadata), (0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
     executor.check_oplog_is_queryable(&worker_id).await?;
     Ok(())
 }
@@ -1294,7 +1302,7 @@ async fn assert_manual_snapshot_load_failure_fails_the_start_and_keeps_the_basel
 
     assert_eq!(after_retry.into_typed::<u32>()?, 1);
     assert_eq!(metadata.component_revision, updated_component.revision);
-    assert_eq!(update_counts(&metadata), (0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
     assert_eq!(metadata.last_error_kind, None);
     assert_eq!(metadata.last_error, None);
     assert_eq!(

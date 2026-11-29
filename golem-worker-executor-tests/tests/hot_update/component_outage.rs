@@ -61,17 +61,8 @@ async fn gol838_primary_reconstruction_retains_cancelled_accessor_preparation(
     const CONFIG: &str = "golem::agent::get_config_value";
     for fail_metadata in [false, true] {
         let context = TestContext::new(last_unique_id);
-        let outage = Arc::new(Outage::default());
-        let wrapped_outage = outage.clone();
-        let overrides = TestExecutorOverrides {
-            wrap_component_service: Some(Arc::new(move |inner| {
-                Arc::new(FlakyComponentService {
-                    inner,
-                    outage: wrapped_outage.clone(),
-                })
-            })),
-            ..Default::default()
-        };
+        let outage = Arc::new(ComponentServiceOutage::default());
+        let overrides = TestExecutorOverrides::default().with_component_service_outage(&outage);
         let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
         let component =
             executor
@@ -175,7 +166,10 @@ async fn gol838_primary_reconstruction_retains_cancelled_accessor_preparation(
         drop(end);
         drop(executor);
 
-        let (startup_entered, startup_release) = outage.gate_component(target.revision);
+        let FetchGate {
+            entered: startup_entered,
+            release: startup_release,
+        } = outage.gate_component(target.revision);
         let executor = start_with_overrides(deps, &context, overrides).await?;
         tokio::time::timeout(Duration::from_secs(30), startup_entered).await??;
         let mut a = executor.gate_next_replay_access_admission(
@@ -196,10 +190,13 @@ async fn gol838_primary_reconstruction_retains_cancelled_accessor_preparation(
         .await?;
         // Startup has already fetched its metadata. This gate selects only the update-point
         // preparation in the unfinished guest invocation, not creation of the replacement Store.
-        let (metadata_entered, metadata_release) = outage.gate_metadata(target.revision);
+        let FetchGate {
+            entered: metadata_entered,
+            release: metadata_release,
+        } = outage.gate_metadata(target.revision);
         a.release();
         tokio::time::timeout(Duration::from_secs(10), metadata_entered).await??;
-        let creations_before = outage.gets.lock().unwrap().clone();
+        let creations_before = outage.gets();
         c.release();
         tokio::time::timeout(Duration::from_secs(10), async {
             while let Some(event) = events.recv().await {
@@ -219,7 +216,7 @@ async fn gol838_primary_reconstruction_retains_cancelled_accessor_preparation(
             "the new config decision must wait for retained preparation"
         );
         assert_eq!(
-            *outage.gets.lock().unwrap(),
+            outage.gets(),
             creations_before,
             "dropping an accessor must not replace its Store"
         );
@@ -304,7 +301,7 @@ async fn gol838_primary_reconstruction_retains_cancelled_accessor_preparation(
                 ("ConfigValueError::PermissionDenied".to_string(), true)
             );
             assert_eq!(
-                *outage.gets.lock().unwrap(),
+                outage.gets(),
                 creations_before,
                 "the same Store must finish after helping"
             );
@@ -339,8 +336,7 @@ async fn target_get_regression(
     failure: Option<WorkerExecutorError>,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let outage = Arc::new(Outage::default());
-    let wrapper_outage = outage.clone();
+    let outage = Arc::new(ComponentServiceOutage::default());
     let executor = start_with_overrides(
         deps,
         &context,
@@ -348,14 +344,9 @@ async fn target_get_regression(
             configure: Some(Arc::new(|config| {
                 config.memory.system_memory_override = Some(1024 * 1024 * 1024);
             })),
-            wrap_component_service: Some(Arc::new(move |inner| {
-                Arc::new(FlakyComponentService {
-                    inner,
-                    outage: wrapper_outage.clone(),
-                })
-            })),
             ..Default::default()
-        },
+        }
+        .with_component_service_outage(&outage),
     )
     .await?;
     let component = executor
@@ -372,10 +363,10 @@ async fn target_get_regression(
     let target = executor
         .update_component(&component.id, "it_agent_update_v2_release")
         .await?;
-    *outage.revision.lock().unwrap() = Some(target.revision);
+    outage.affect(target.revision);
     let shared = failure.is_none();
     if let Some(error) = failure {
-        *outage.get_failure.lock().unwrap() = Some((target.revision, error));
+        outage.fail_next_get(target.revision, error);
     } else {
         // The binary is small, but its initial memory is larger than the executor's budget.
         let wasm = wat::parse_str("(component (core module (memory 65536 65536 shared)))")?;
@@ -392,15 +383,20 @@ async fn target_get_regression(
             metadata.initial_linear_memory_bytes(),
             4 * 1024 * 1024 * 1024
         );
-        *outage.shared_metadata.lock().unwrap() =
-            vec![(target.revision, metadata.memories().to_vec())];
+        outage.set_shared_metadata(vec![(target.revision, metadata.memories().to_vec())]);
     }
     executor
         .auto_update_worker(&worker_id, target.revision, false)
         .await?;
     // Observe settlement before invoking again: a fresh invocation must not drive recovery.
-    let expected_counts = if shared { (0, 0, 1) } else { (0, 1, 0) };
-    let metadata = wait_for_update_counts(&executor, &worker_id, expected_counts).await?;
+    let expected_counts = if shared {
+        UpdateCounts::new(0, 0, 1)
+    } else {
+        UpdateCounts::new(0, 1, 0)
+    };
+    let metadata = executor
+        .wait_for_update_counts(&worker_id, expected_counts, SETTLE_TIMEOUT)
+        .await?;
     assert_eq!(metadata.retry_count, 0);
     assert_eq!(
         metadata.component_revision,
@@ -410,10 +406,7 @@ async fn target_get_regression(
             target.revision
         }
     );
-    assert_eq!(
-        outage.target_gets.load(std::sync::atomic::Ordering::SeqCst),
-        if shared { 0 } else { 2 }
-    );
+    assert_eq!(outage.target_gets(), if shared { 0 } else { 2 });
     assert_eq!(outage.refused(), if shared { 0 } else { 1 });
     if shared {
         let details = metadata.updates.iter().find_map(|record| match record {
@@ -439,7 +432,7 @@ async fn target_get_regression(
         .await?;
     assert_eq!(value.into_typed::<u32>()?, 20);
     let metadata = executor.get_worker_metadata(&worker_id).await?;
-    assert_eq!(update_counts(&metadata), expected_counts);
+    assert_eq!(UpdateCounts::of(&metadata), expected_counts);
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     assert!(!oplog.iter().any(|entry| matches!(&entry.entry, PublicOplogEntry::Error(params) if params.kind == OplogErrorKind::Invocation)));
     Ok(())
@@ -503,8 +496,7 @@ async fn refused_shared_target_readmits_the_next_queued_target(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let outage = Arc::new(Outage::default());
-    let wrapper_outage = outage.clone();
+    let outage = Arc::new(ComponentServiceOutage::default());
     let executor = start_with_overrides(
         deps,
         &context,
@@ -512,14 +504,9 @@ async fn refused_shared_target_readmits_the_next_queued_target(
             configure: Some(Arc::new(|config| {
                 config.memory.system_memory_override = Some(1024 * 1024 * 1024);
             })),
-            wrap_component_service: Some(Arc::new(move |inner| {
-                Arc::new(FlakyComponentService {
-                    inner,
-                    outage: wrapper_outage.clone(),
-                })
-            })),
             ..Default::default()
-        },
+        }
+        .with_component_service_outage(&outage),
     )
     .await?;
     let component = executor
@@ -588,7 +575,7 @@ async fn refused_shared_target_readmits_the_next_queued_target(
             )?;
         memories.push((revision, metadata.memories().to_vec()));
     }
-    *outage.shared_metadata.lock().unwrap() = memories;
+    outage.set_shared_metadata(memories);
     executor
         .auto_update_worker(&worker_id, shared.revision, true)
         .await?;
@@ -596,23 +583,25 @@ async fn refused_shared_target_readmits_the_next_queued_target(
         .auto_update_worker(&worker_id, supported.revision, true)
         .await?;
     assert_eq!(
-        update_counts(&executor.get_worker_metadata(&worker_id).await?),
-        (2, 0, 0)
+        UpdateCounts::of(&executor.get_worker_metadata(&worker_id).await?),
+        UpdateCounts::new(2, 0, 0)
     );
     let resume_executor = executor.clone();
     let resume_id = worker_id.clone();
     let resume = spawn(async move { resume_executor.resume(&resume_id, true).await });
-    let metadata = wait_for_update_counts(&executor, &worker_id, (1, 0, 1)).await?;
+    let metadata = executor
+        .wait_for_update_counts(&worker_id, UpdateCounts::new(1, 0, 1), SETTLE_TIMEOUT)
+        .await?;
     assert_eq!(metadata.component_revision, component.revision);
     // The supported target also requires 4 GiB. It cannot fit the 1 GiB budget, so its
     // component must never be loaded using the source's smaller reservation.
     tokio::time::sleep(Duration::from_millis(750)).await;
-    let gets = outage.gets.lock().unwrap().clone();
+    let gets = outage.gets();
     assert_eq!(gets.get(&shared.revision).copied().unwrap_or(0), 0);
     assert_eq!(gets.get(&supported.revision).copied().unwrap_or(0), 0);
     assert_eq!(
-        update_counts(&executor.get_worker_metadata(&worker_id).await?),
-        (1, 0, 1)
+        UpdateCounts::of(&executor.get_worker_metadata(&worker_id).await?),
+        UpdateCounts::new(1, 0, 1)
     );
     executor.interrupt(&worker_id).await?;
     let _ = resume.await?;
@@ -632,20 +621,11 @@ async fn an_unavailable_component_service_delays_the_update_and_fails_nothing(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let outage = Arc::new(Outage::default());
-    let wrapper_outage = outage.clone();
+    let outage = Arc::new(ComponentServiceOutage::default());
     let executor = start_with_overrides(
         deps,
         &context,
-        TestExecutorOverrides {
-            wrap_component_service: Some(Arc::new(move |inner| {
-                Arc::new(FlakyComponentService {
-                    inner,
-                    outage: wrapper_outage.clone(),
-                })
-            })),
-            ..Default::default()
-        },
+        TestExecutorOverrides::default().with_component_service_outage(&outage),
     )
     .await?;
 
@@ -701,9 +681,9 @@ async fn an_unavailable_component_service_delays_the_update_and_fails_nothing(
     let metadata = executor.get_worker_metadata(&worker_id).await?;
 
     assert_eq!(during.component_revision, component.revision);
-    assert_eq!(update_counts(&during), (1, 0, 0));
+    assert_eq!(UpdateCounts::of(&during), UpdateCounts::new(1, 0, 0));
     assert_eq!(metadata.component_revision, updated_component.revision);
-    assert_eq!(update_counts(&metadata), (0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
     Ok(())
 }
 
@@ -719,20 +699,11 @@ async fn a_failure_at_the_update_point_fails_the_update_once_and_keeps_the_sourc
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let outage = Arc::new(Outage::default());
-    let wrapper_outage = outage.clone();
+    let outage = Arc::new(ComponentServiceOutage::default());
     let executor = start_with_overrides(
         deps,
         &context,
-        TestExecutorOverrides {
-            wrap_component_service: Some(Arc::new(move |inner| {
-                Arc::new(FlakyComponentService {
-                    inner,
-                    outage: wrapper_outage.clone(),
-                })
-            })),
-            ..Default::default()
-        },
+        TestExecutorOverrides::default().with_component_service_outage(&outage),
     )
     .await?;
 
@@ -757,7 +728,9 @@ async fn a_failure_at_the_update_point_fails_the_update_once_and_keeps_the_sourc
     executor
         .auto_update_worker(&worker_id, updated_component.revision, false)
         .await?;
-    let metadata = wait_for_update_counts(&executor, &worker_id, (0, 0, 1)).await?;
+    let metadata = executor
+        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 0, 1), SETTLE_TIMEOUT)
+        .await?;
     let details = metadata
         .updates
         .iter()
@@ -785,7 +758,7 @@ async fn a_failure_at_the_update_point_fails_the_update_once_and_keeps_the_sourc
 
     assert_eq!(accumulated.into_typed::<u32>()?, 30);
     assert_eq!(metadata.component_revision, component.revision);
-    assert_eq!(update_counts(&metadata), (0, 0, 1));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 0, 1));
     Ok(())
 }
 
@@ -802,20 +775,11 @@ async fn an_unavailable_component_service_at_a_host_call_update_point_retries_an
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let outage = Arc::new(Outage::default());
-    let wrapper_outage = outage.clone();
+    let outage = Arc::new(ComponentServiceOutage::default());
     let executor = start_with_overrides(
         deps,
         &context,
-        TestExecutorOverrides {
-            wrap_component_service: Some(Arc::new(move |inner| {
-                Arc::new(FlakyComponentService {
-                    inner,
-                    outage: wrapper_outage.clone(),
-                })
-            })),
-            ..Default::default()
-        },
+        TestExecutorOverrides::default().with_component_service_outage(&outage),
     )
     .await?;
 
@@ -891,10 +855,10 @@ async fn an_unavailable_component_service_at_a_host_call_update_point_retries_an
     assert_eq!(during.last_error_kind, Some(OplogErrorKind::Recovery));
     assert!(recovery_errors > 0);
     assert_eq!(during.component_revision, component.revision);
-    assert_eq!(update_counts(&during), (1, 0, 0));
+    assert_eq!(UpdateCounts::of(&during), UpdateCounts::new(1, 0, 0));
     assert_eq!(invocation_errors, 0);
     assert_eq!(result.into_typed::<u64>()?, 150);
     assert_eq!(metadata.component_revision, updated_component.revision);
-    assert_eq!(update_counts(&metadata), (0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
     Ok(())
 }

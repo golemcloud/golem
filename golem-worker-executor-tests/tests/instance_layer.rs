@@ -20,7 +20,6 @@
 //! exercised through a public tool call without also testing the routing adapter above them.
 
 use crate::Tracing;
-use crate::hot_update::{FlakyComponentService, Outage};
 use async_trait::async_trait;
 use golem_common::base_model::json::NormalizedJsonValue;
 use golem_common::model::account::{AccountEmail, AccountId};
@@ -115,10 +114,10 @@ use golem_worker_executor::workerctx::{
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
-    EmulatedWorkerService, ExecutorTest, LastUniqueId, PrecompiledComponent, TestCardService,
-    TestContext, TestExecutorOverrides, TestWorkerCtx, TestWorkerExecutor,
-    WorkerExecutorTestDependencies, WorkerServiceOptions, registry_test_card, start,
-    start_with_overrides,
+    ComponentServiceOutage, EmulatedWorkerService, ExecutorTest, FetchGate, LastUniqueId,
+    PrecompiledComponent, TestCardService, TestContext, TestExecutorOverrides, TestWorkerCtx,
+    TestWorkerExecutor, WorkerExecutorTestDependencies, WorkerServiceOptions, registry_test_card,
+    start, start_with_overrides,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
@@ -1295,8 +1294,7 @@ async fn retained_replay_preparation_case(
     refuse_admission: bool,
 ) -> anyhow::Result<()> {
     // The primary bootstrap context tests preparation ownership, not guest reconstruction.
-    let outage = Arc::new(Outage::default());
-    let wrapped_outage = outage.clone();
+    let outage = Arc::new(ComponentServiceOutage::default());
     let ExecutorTest {
         context,
         executor,
@@ -1305,15 +1303,7 @@ async fn retained_replay_preparation_case(
         deps,
         last_unique_id,
         fixture,
-        TestExecutorOverrides {
-            wrap_component_service: Some(Arc::new(move |inner| {
-                Arc::new(FlakyComponentService {
-                    inner,
-                    outage: wrapped_outage.clone(),
-                })
-            })),
-            ..Default::default()
-        },
+        TestExecutorOverrides::default().with_component_service_outage(&outage),
     )
     .await?;
     let agent = agent_key!("RpcCounter", "replay-preparation-help");
@@ -1349,7 +1339,7 @@ async fn retained_replay_preparation_case(
                 assert_eq!(outage.metadata_fetches().len(), fetches_before, "refusal must not poll either preparation");
                 return result;
             } else {
-                let (entered, release) = outage.gate_metadata(first_target.revision);
+                let FetchGate { entered, release } = outage.gate_metadata(first_target.revision);
                 ctx.test_stage_replay_applications(vec![
                     TestReplayEvent::UpdateReplayed { new_revision: first_target.revision },
                     TestReplayEvent::UpdateReplayed { new_revision: target.revision },
@@ -5023,20 +5013,11 @@ async fn entity_agent_config_uses_owner_component_declarations(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let outage = Arc::new(Outage::default());
-    let wrapped_outage = outage.clone();
+    let outage = Arc::new(ComponentServiceOutage::default());
     let executor = start_with_overrides(
         deps,
         &context,
-        TestExecutorOverrides {
-            wrap_component_service: Some(Arc::new(move |inner| {
-                Arc::new(FlakyComponentService {
-                    inner,
-                    outage: wrapped_outage.clone(),
-                })
-            })),
-            ..Default::default()
-        },
+        TestExecutorOverrides::default().with_component_service_outage(&outage),
     )
     .await?;
     // Keep the declaring owner and the executable tool in separate components so consulting the

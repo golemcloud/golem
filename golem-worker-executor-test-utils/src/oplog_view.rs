@@ -82,6 +82,12 @@ pub trait OplogView {
     /// The index of the last entry that `predicate` accepts.
     fn last_index_of(&self, predicate: impl Fn(&PublicOplogEntry) -> bool) -> Option<OplogIndex>;
 
+    /// The index of the first entry that `predicate` accepts.
+    fn first_index_of(&self, predicate: impl Fn(&PublicOplogEntry) -> bool) -> Option<OplogIndex>;
+
+    /// The number of entries that `predicate` accepts.
+    fn count_of(&self, predicate: impl Fn(&PublicOplogEntry) -> bool) -> usize;
+
     /// The `Start` and the terminals and completion markers of the call that starts at `start`.
     fn call(&self, start: OplogIndex) -> CallRecord<'_>;
 
@@ -127,6 +133,16 @@ impl OplogView for [PublicOplogEntryWithIndex] {
             .rev()
             .find(|entry| predicate(&entry.entry))
             .map(|entry| entry.oplog_index)
+    }
+
+    fn first_index_of(&self, predicate: impl Fn(&PublicOplogEntry) -> bool) -> Option<OplogIndex> {
+        self.iter()
+            .find(|entry| predicate(&entry.entry))
+            .map(|entry| entry.oplog_index)
+    }
+
+    fn count_of(&self, predicate: impl Fn(&PublicOplogEntry) -> bool) -> usize {
+        self.iter().filter(|entry| predicate(&entry.entry)).count()
     }
 
     fn call(&self, start: OplogIndex) -> CallRecord<'_> {

@@ -50,7 +50,8 @@ use golem_common::model::component::{
 use golem_common::schema::{FromSchema, SchemaValue, TypedSchemaValue};
 
 use golem_common::model::agent::{
-    AgentConfigEntryDto, AgentFileSystemNode, AgentMetadataDto, RevertWorkerTarget, UpdateRecord,
+    AgentConfigEntryDto, AgentFileSystemNode, AgentMetadataDto, FailedUpdate, RevertWorkerTarget,
+    SuccessfulUpdate, UpdateRecord,
 };
 use golem_common::model::deployment::{
     CurrentDeployment, DeploymentCreation, DeploymentPlan, DeploymentRevision, DeploymentVersion,
@@ -939,6 +940,44 @@ pub trait TestDsl {
         ))
     }
 
+    /// Reads the agent's metadata until `predicate` holds, and returns that metadata. Fails after
+    /// `timeout` with `what` and the last metadata read.
+    async fn wait_for_metadata(
+        &self,
+        agent_id: &OwnedAgentId,
+        timeout: Duration,
+        what: impl Display + Send + Sync,
+        predicate: impl for<'m> Fn(&'m AgentMetadataDto) -> bool + Send + Sync,
+    ) -> anyhow::Result<AgentMetadataDto> {
+        within(timeout, what, async {
+            loop {
+                let metadata = self.get_worker_metadata(agent_id).await?;
+                if predicate(&metadata) {
+                    return Ok(metadata);
+                }
+                tokio::time::sleep(METADATA_POLL_INTERVAL).await;
+            }
+        })
+        .await?
+    }
+
+    /// Reads the agent's metadata until its update counts equal `expected`, and returns that
+    /// metadata.
+    async fn wait_for_update_counts(
+        &self,
+        agent_id: &OwnedAgentId,
+        expected: UpdateCounts,
+        timeout: Duration,
+    ) -> anyhow::Result<AgentMetadataDto> {
+        self.wait_for_metadata(
+            agent_id,
+            timeout,
+            format!("{agent_id} to have the update counts {expected:?}"),
+            |metadata| UpdateCounts::of(metadata) == expected,
+        )
+        .await
+    }
+
     #[tracing::instrument(level = "info", skip(self, timeout), fields(%agent_id))]
     async fn wait_for_component_revision(
         &self,
@@ -1303,20 +1342,54 @@ impl<'a, Dsl: TestDsl + ?Sized> StoreComponentBuilder<'a, Dsl> {
     }
 }
 
-pub fn update_counts(metadata: &AgentMetadataDto) -> (usize, usize, usize) {
-    let mut pending_updates = 0;
-    let mut successful_updates = 0;
-    let mut failed_updates = 0;
+/// The numbers of pending, successful and failed update records in an agent's metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpdateCounts {
+    pub pending: usize,
+    pub successful: usize,
+    pub failed: usize,
+}
 
-    for update in &metadata.updates {
-        match update {
-            UpdateRecord::PendingUpdate(_) => pending_updates += 1,
-            UpdateRecord::SuccessfulUpdate(_) => successful_updates += 1,
-            UpdateRecord::FailedUpdate(_) => failed_updates += 1,
+impl UpdateCounts {
+    pub const fn new(pending: usize, successful: usize, failed: usize) -> Self {
+        Self {
+            pending,
+            successful,
+            failed,
         }
     }
 
-    (pending_updates, successful_updates, failed_updates)
+    pub fn of(metadata: &AgentMetadataDto) -> Self {
+        let mut counts = Self::new(0, 0, 0);
+        for update in &metadata.updates {
+            match update {
+                UpdateRecord::PendingUpdate(_) => counts.pending += 1,
+                UpdateRecord::SuccessfulUpdate(_) => counts.successful += 1,
+                UpdateRecord::FailedUpdate(_) => counts.failed += 1,
+            }
+        }
+        counts
+    }
+}
+
+/// The successful update records of the agent's metadata, in order.
+pub fn successful_updates(
+    metadata: &AgentMetadataDto,
+) -> impl DoubleEndedIterator<Item = &SuccessfulUpdate> {
+    metadata.updates.iter().filter_map(|update| match update {
+        UpdateRecord::SuccessfulUpdate(update) => Some(update),
+        _ => None,
+    })
+}
+
+/// The failed update records of the agent's metadata, in order.
+pub fn failed_updates(
+    metadata: &AgentMetadataDto,
+) -> impl DoubleEndedIterator<Item = &FailedUpdate> {
+    metadata.updates.iter().filter_map(|update| match update {
+        UpdateRecord::FailedUpdate(update) => Some(update),
+        _ => None,
+    })
 }
 
 pub fn stdout_events(events: impl Iterator<Item = LogEvent>) -> Vec<String> {
@@ -1332,6 +1405,9 @@ pub fn stdout_events(events: impl Iterator<Item = LogEvent>) -> Vec<String> {
 
 /// How long a test waits for a gate or signal it armed itself; such a wait ends almost at once.
 pub const GATE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often [`TestDsl::wait_for_metadata`] reads the metadata again.
+const METADATA_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// How long a test waits for one executor call, a status change or a gate entry that the
 /// executor reaches on its own.

@@ -8483,9 +8483,9 @@ async fn snapshot_restores_admitted_secret_handle_without_reauthorization(
         .expect("secret-handle agent must have a recovery snapshot before restart")
         .oplog_index;
     // Keep the completed reveal outside the selected snapshot so recovery must replay it.
-    let reveal_snapshot =
-        crate::hot_update::wait_for_snapshot_after(&executor, &worker_id, constructor_snapshot)
-            .await?;
+    let reveal_snapshot = executor
+        .wait_for_snapshot_after(&worker_id, constructor_snapshot, SETTLE_TIMEOUT)
+        .await?;
     executor
         .reject_automatic_snapshots(&worker_id.agent_id, [reveal_snapshot])
         .await?;

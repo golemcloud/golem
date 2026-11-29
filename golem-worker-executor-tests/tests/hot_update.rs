@@ -33,7 +33,7 @@ use golem_common::model::oplog::{
 };
 use golem_common::model::{AgentEvent, AgentStatus, OwnedAgentId, ScanCursor, Timestamp};
 use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::{TestDsl, update_counts};
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, UpdateCounts};
 
 use golem_common::model::account::AccountId;
 use golem_common::model::caller::{Caller, ClaimVisibility, PublicCaller};
@@ -47,17 +47,17 @@ use golem_test_framework::model::IFSEntry;
 use golem_worker_executor::filesystem_snapshot_testing::{
     TestFilesystemSnapshotStore, with_snapshot_store,
 };
-use golem_worker_executor::services::component::ComponentService;
 use golem_worker_executor::services::golem_config::{
     FilesystemSnapshotUploadConfig, OplogConfig, SnapshotPolicy,
 };
 use golem_worker_executor::services::key_value::KeyValueService;
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
-    BlobStorageDecorator, BlobStorageInner, EmulatedWorkerService, LastUniqueId, LocalHttpServer,
-    PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
-    WorkerExecutorTestDependencies, WorkerServiceOptions, WrappedBlobStorage, start,
-    start_customized, start_with_overrides, start_with_snapshot_policy,
+    BlobStorageDecorator, BlobStorageInner, ComponentServiceOutage, EmulatedWorkerService,
+    FetchGate, LastUniqueId, LocalHttpServer, PrecompiledComponent, TestContext,
+    TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies,
+    WorkerServiceOptions, WrappedBlobStorage, start, start_customized, start_with_overrides,
+    start_with_snapshot_policy,
 };
 use http::StatusCode;
 use log::info;
@@ -221,7 +221,9 @@ impl AgentFiles {
     ) -> anyhow::Result<()> {
         if self.snapshotted() {
             let after = last_start_of(executor, worker_id, method).await?;
-            let record = wait_for_snapshot_after(executor, worker_id, after).await?;
+            let record = executor
+                .wait_for_snapshot_after(worker_id, after, SETTLE_TIMEOUT)
+                .await?;
             executor
                 .reject_automatic_snapshots(&worker_id.agent_id, [record])
                 .await?;
@@ -335,7 +337,9 @@ impl AgentFiles {
         } else {
             untouched_after
         };
-        wait_for_snapshot_after(executor, worker_id, after).await
+        executor
+            .wait_for_snapshot_after(worker_id, after, SETTLE_TIMEOUT)
+            .await
     }
 }
 
@@ -363,42 +367,6 @@ async fn last_start_of(
             _ => None,
         })
         .ok_or_else(|| anyhow::anyhow!("no invocation of {method} started"))
-}
-
-pub(crate) async fn wait_for_snapshot_after(
-    executor: &TestWorkerExecutor,
-    worker_id: &OwnedAgentId,
-    after: OplogIndex,
-) -> anyhow::Result<OplogIndex> {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let oplog = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
-            if let Some(snapshot) = oplog.iter().find(|entry| {
-                entry.oplog_index > after && matches!(entry.entry, PublicOplogEntry::Snapshot(_))
-            }) {
-                break anyhow::Ok(snapshot.oplog_index);
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await?
-}
-
-async fn wait_for_update_counts(
-    executor: &TestWorkerExecutor,
-    worker_id: &OwnedAgentId,
-    expected: (usize, usize, usize),
-) -> anyhow::Result<golem_common::model::agent::AgentMetadataDto> {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let metadata = executor.get_worker_metadata(worker_id).await?;
-            if update_counts(&metadata) == expected {
-                break anyhow::Ok(metadata);
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await?
 }
 
 #[derive(Default)]
@@ -489,7 +457,9 @@ async fn assert_automatic_update_rejects_agent_mode_change(
         .await?;
     assert_eq!(source_value.into_typed::<u32>()?, 0);
     if expect_snapshot {
-        wait_for_snapshot_after(&executor, &worker_id, OplogIndex::INITIAL).await?;
+        executor
+            .wait_for_snapshot_after(&worker_id, OplogIndex::INITIAL, SETTLE_TIMEOUT)
+            .await?;
     }
 
     let target = executor
@@ -498,7 +468,9 @@ async fn assert_automatic_update_rejects_agent_mode_change(
     executor
         .auto_update_worker(&worker_id, target.revision, false)
         .await?;
-    let metadata = wait_for_update_counts(&executor, &worker_id, (0, 0, 1)).await?;
+    let metadata = executor
+        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 0, 1), SETTLE_TIMEOUT)
+        .await?;
     let failure = metadata
         .updates
         .iter()
@@ -545,344 +517,6 @@ async fn assert_automatic_update_rejects_agent_mode_change(
         1
     );
     Ok(())
-}
-
-/// A component service that cannot give one component revision while it is down.
-pub(crate) struct FlakyComponentService {
-    pub(crate) inner: Arc<dyn ComponentService>,
-    pub(crate) outage: Arc<Outage>,
-}
-
-struct ComponentFetchGate {
-    revision: ComponentRevision,
-    entered: tokio::sync::oneshot::Sender<()>,
-    release: tokio::sync::oneshot::Receiver<()>,
-}
-
-/// The revision that a [`FlakyComponentService`] cannot give, whether it is down, and how many
-/// fetches it refused. A revision whose metadata is lost gives its component, and after that no
-/// metadata, as if the revision were deleted between the two fetches. A revision whose metadata
-/// is unavailable gives its component, and after that no metadata while the service is down.
-#[derive(Default)]
-pub(crate) struct Outage {
-    revision: std::sync::Mutex<Option<ComponentRevision>>,
-    down: std::sync::atomic::AtomicBool,
-    refused: std::sync::atomic::AtomicUsize,
-    get_failure: std::sync::Mutex<Option<(ComponentRevision, WorkerExecutorError)>>,
-    target_gets: std::sync::atomic::AtomicUsize,
-    gets: std::sync::Mutex<HashMap<ComponentRevision, usize>>,
-    shared_metadata: std::sync::Mutex<
-        Vec<(
-            ComponentRevision,
-            Vec<golem_common::model::component_metadata::LinearMemory>,
-        )>,
-    >,
-    metadata_lost: std::sync::Mutex<Option<ComponentRevision>>,
-    metadata_unavailable: std::sync::Mutex<Option<ComponentRevision>>,
-    fetched: std::sync::atomic::AtomicBool,
-    metadata_gate: std::sync::Mutex<Option<ComponentFetchGate>>,
-    component_gate: std::sync::Mutex<Option<ComponentFetchGate>>,
-    metadata_fetches: std::sync::Mutex<Vec<ComponentRevision>>,
-}
-
-impl Outage {
-    fn gate_component(
-        &self,
-        revision: ComponentRevision,
-    ) -> (
-        tokio::sync::oneshot::Receiver<()>,
-        tokio::sync::oneshot::Sender<()>,
-    ) {
-        let (entered, receipt) = tokio::sync::oneshot::channel();
-        let (release, released) = tokio::sync::oneshot::channel();
-        assert!(
-            self.component_gate
-                .lock()
-                .unwrap()
-                .replace(ComponentFetchGate {
-                    revision,
-                    entered,
-                    release: released,
-                })
-                .is_none()
-        );
-        (receipt, release)
-    }
-
-    pub(crate) fn gate_metadata(
-        &self,
-        revision: ComponentRevision,
-    ) -> (
-        tokio::sync::oneshot::Receiver<()>,
-        tokio::sync::oneshot::Sender<()>,
-    ) {
-        let (entered, receipt) = tokio::sync::oneshot::channel();
-        let (release, released) = tokio::sync::oneshot::channel();
-        assert!(
-            self.metadata_gate
-                .lock()
-                .unwrap()
-                .replace(ComponentFetchGate {
-                    revision,
-                    entered,
-                    release: released,
-                })
-                .is_none()
-        );
-        (receipt, release)
-    }
-
-    pub(crate) fn metadata_fetches(&self) -> Vec<ComponentRevision> {
-        self.metadata_fetches.lock().unwrap().clone()
-    }
-
-    pub(crate) fn begin(&self, revision: ComponentRevision) {
-        *self.revision.lock().unwrap() = Some(revision);
-        self.down.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    pub(crate) fn end(&self) {
-        self.down.store(false, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    pub(crate) fn refused(&self) -> usize {
-        self.refused.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    fn lose_metadata_after_get(&self, revision: ComponentRevision) {
-        *self.metadata_lost.lock().unwrap() = Some(revision);
-    }
-
-    fn make_metadata_unavailable_after_get(&self, revision: ComponentRevision) {
-        *self.metadata_unavailable.lock().unwrap() = Some(revision);
-        self.down.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    fn got(&self, revision: ComponentRevision) {
-        if *self.metadata_lost.lock().unwrap() == Some(revision)
-            || *self.metadata_unavailable.lock().unwrap() == Some(revision)
-        {
-            self.fetched
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-
-    /// Fails a fetch of the metadata of the revision after its component was fetched.
-    fn check_metadata(
-        &self,
-        component_id: golem_common::model::component::ComponentId,
-        revision: Option<ComponentRevision>,
-    ) -> Result<(), WorkerExecutorError> {
-        let lost = revision.is_some()
-            && *self.metadata_lost.lock().unwrap() == revision
-            && self.fetched.load(std::sync::atomic::Ordering::SeqCst);
-        let unavailable = revision.is_some()
-            && *self.metadata_unavailable.lock().unwrap() == revision
-            && self.fetched.load(std::sync::atomic::Ordering::SeqCst)
-            && self.down.load(std::sync::atomic::Ordering::SeqCst);
-        if lost {
-            self.refused
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Err(WorkerExecutorError::ComponentNotFound { component_id })
-        } else if unavailable {
-            self.refused
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Err(WorkerExecutorError::ComponentServiceUnavailable {
-                component_id,
-                component_revision: revision,
-                reason: "the component service is down".to_string(),
-            })
-        } else {
-            self.check(component_id, revision)
-        }
-    }
-
-    /// Fails a fetch of the revision while the service is down.
-    fn check(
-        &self,
-        component_id: golem_common::model::component::ComponentId,
-        revision: Option<ComponentRevision>,
-    ) -> Result<(), WorkerExecutorError> {
-        let affected = revision.is_some() && *self.revision.lock().unwrap() == revision;
-        if affected && self.down.load(std::sync::atomic::Ordering::SeqCst) {
-            self.refused
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Err(WorkerExecutorError::ComponentServiceUnavailable {
-                component_id,
-                component_revision: revision,
-                reason: "the component service is down".to_string(),
-            })
-        } else {
-            Ok(())
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl ComponentService for FlakyComponentService {
-    async fn get(
-        &self,
-        engine: &wasmtime::Engine,
-        component_id: golem_common::model::component::ComponentId,
-        component_revision: ComponentRevision,
-    ) -> Result<
-        (
-            wasmtime::component::Component,
-            golem_service_base::model::component::Component,
-        ),
-        WorkerExecutorError,
-    > {
-        let gate = {
-            let mut gate = self.outage.component_gate.lock().unwrap();
-            if gate
-                .as_ref()
-                .is_some_and(|gate| gate.revision == component_revision)
-            {
-                gate.take()
-            } else {
-                None
-            }
-        };
-        if let Some(gate) = gate {
-            let _ = gate.entered.send(());
-            gate.release
-                .await
-                .map_err(|_| WorkerExecutorError::runtime("component gate dropped"))?;
-        }
-        *self
-            .outage
-            .gets
-            .lock()
-            .unwrap()
-            .entry(component_revision)
-            .or_default() += 1;
-        if *self.outage.revision.lock().unwrap() == Some(component_revision) {
-            self.outage
-                .target_gets
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-        {
-            let mut failure = self.outage.get_failure.lock().unwrap();
-            if failure
-                .as_ref()
-                .is_some_and(|(revision, _)| *revision == component_revision)
-            {
-                let (_, error) = failure.take().unwrap();
-                self.outage
-                    .refused
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                return Err(error);
-            }
-        }
-        self.outage.check(component_id, Some(component_revision))?;
-        let result = self
-            .inner
-            .get(engine, component_id, component_revision)
-            .await?;
-        self.outage.got(component_revision);
-        Ok(result)
-    }
-
-    async fn get_metadata(
-        &self,
-        component_id: golem_common::model::component::ComponentId,
-        forced_revision: Option<ComponentRevision>,
-    ) -> Result<golem_service_base::model::component::Component, WorkerExecutorError> {
-        if let Some(revision) = forced_revision {
-            self.outage.metadata_fetches.lock().unwrap().push(revision);
-        }
-        let gate = {
-            let mut gate = self.outage.metadata_gate.lock().unwrap();
-            if gate
-                .as_ref()
-                .is_some_and(|gate| Some(gate.revision) == forced_revision)
-            {
-                gate.take()
-            } else {
-                None
-            }
-        };
-        if let Some(gate) = gate {
-            let _ = gate.entered.send(());
-            gate.release
-                .await
-                .map_err(|_| WorkerExecutorError::runtime("metadata gate dropped"))?;
-        }
-        self.outage.check_metadata(component_id, forced_revision)?;
-        let mut component = self
-            .inner
-            .get_metadata(component_id, forced_revision)
-            .await?;
-        if let Some((_, memories)) = self
-            .outage
-            .shared_metadata
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(revision, _)| component.revision == *revision)
-        {
-            let metadata = &component.metadata;
-            component.metadata =
-                golem_common::model::component_metadata::ComponentMetadata::from_parts(
-                    metadata.known_exports().clone(),
-                    memories.clone(),
-                    metadata.agent_types().to_vec(),
-                    metadata.agent_type_provision_configs().clone(),
-                )
-                .with_component_config(
-                    metadata.config_schema().clone(),
-                    metadata.component_provision_config().clone(),
-                );
-        }
-        Ok(component)
-    }
-
-    async fn resolve_component(
-        &self,
-        component_reference: String,
-        resolving_environment: golem_common::model::environment::EnvironmentId,
-        resolving_application: golem_common::model::application::ApplicationId,
-        resolving_account: golem_common::model::account::AccountId,
-    ) -> Result<Option<golem_common::model::component::ComponentId>, WorkerExecutorError> {
-        self.inner
-            .resolve_component(
-                component_reference,
-                resolving_environment,
-                resolving_application,
-                resolving_account,
-            )
-            .await
-    }
-
-    async fn all_cached_metadata(&self) -> Vec<golem_service_base::model::component::Component> {
-        self.inner.all_cached_metadata().await
-    }
-
-    async fn invalidate_current_deployed_metadata(&self) {
-        self.inner.invalidate_current_deployed_metadata().await;
-    }
-
-    async fn invalidate_current_deployed_metadata_for_environment(
-        &self,
-        environment_id: golem_common::model::environment::EnvironmentId,
-    ) {
-        self.inner
-            .invalidate_current_deployed_metadata_for_environment(environment_id)
-            .await;
-    }
-
-    async fn invalidate_all_metadata_for_environment(
-        &self,
-        environment_id: golem_common::model::environment::EnvironmentId,
-    ) {
-        self.inner
-            .invalidate_all_metadata_for_environment(environment_id)
-            .await;
-    }
-
-    async fn invalidate_all(&self) {
-        self.inner.invalidate_all().await;
-    }
 }
 
 /// The descriptions of the `PendingUpdate` entries of the agent, and whether its oplog holds a

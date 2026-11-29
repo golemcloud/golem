@@ -118,7 +118,7 @@ async fn auto_update_on_running(
     // and eventually finishes with 150. The update is marked as a success.
     assert_eq!(result.into_typed::<u64>()?, 150);
     assert_eq!(metadata.component_revision, updated_component.revision);
-    assert_eq!(update_counts(&metadata), (0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
     Ok(())
 }
 
@@ -169,7 +169,7 @@ async fn auto_update_on_idle(
     // the current state which is 0
     assert_eq!(result.into_typed::<u64>()?, 0);
     assert_eq!(metadata.component_revision, updated_component.revision);
-    assert_eq!(update_counts(&metadata), (0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
     Ok(())
 }
 
@@ -197,20 +197,11 @@ async fn incompatible_http_timeout_update_rejects_and_recovers_queued_work(
     let server = LocalHttpServer::serve(router).await?;
     let url = server.url("/message");
     let context = TestContext::new(last_unique_id);
-    let outage = Arc::new(Outage::default());
-    let wrapper_outage = outage.clone();
+    let outage = Arc::new(ComponentServiceOutage::default());
     let executor = start_with_overrides(
         deps,
         &context,
-        TestExecutorOverrides {
-            wrap_component_service: Some(Arc::new(move |inner| {
-                Arc::new(FlakyComponentService {
-                    inner,
-                    outage: wrapper_outage.clone(),
-                })
-            })),
-            ..Default::default()
-        },
+        TestExecutorOverrides::default().with_component_service_outage(&outage),
     )
     .await?;
     let component = executor
@@ -240,11 +231,14 @@ async fn incompatible_http_timeout_update_rejects_and_recovers_queued_work(
         .await?;
     assert_eq!(result.into_typed::<String>()?, "timeout");
     assert_eq!(
-        update_counts(&executor.get_worker_metadata(&control).await?),
-        (0, 1, 0)
+        UpdateCounts::of(&executor.get_worker_metadata(&control).await?),
+        UpdateCounts::new(0, 1, 0)
     );
 
-    let (fetch_entered, release_fetch) = outage.gate_component(updated.revision);
+    let FetchGate {
+        entered: fetch_entered,
+        release: release_fetch,
+    } = outage.gate_component(updated.revision);
     executor
         .auto_update_worker(&worker, updated.revision, false)
         .await?;
@@ -268,14 +262,14 @@ async fn incompatible_http_timeout_update_rejects_and_recovers_queued_work(
     result_wait.entered().await?;
     let queued = executor.get_worker_metadata(&worker).await?;
     assert_eq!(queued.pending_invocation_count, 1);
-    assert_eq!(update_counts(&queued), (1, 0, 0));
+    assert_eq!(UpdateCounts::of(&queued), UpdateCounts::new(1, 0, 0));
     release_fetch.send(()).unwrap();
     let result = tokio::time::timeout(Duration::from_secs(20), ping).await???;
     assert_eq!(result.into_typed::<String>()?, "baseline");
     let metadata = executor.get_worker_metadata(&worker).await?;
     assert_eq!(metadata.component_revision, component.revision);
     assert_eq!(metadata.pending_invocation_count, 0);
-    assert_eq!(update_counts(&metadata), (0, 0, 1));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 0, 1));
     assert!(metadata.updates.iter().any(|update| matches!(update,
         UpdateRecord::FailedUpdate(update) if update.details.as_deref().is_some_and(|details|
             details.starts_with("UPDATE_REPLAY_FAILED:")))));
@@ -376,7 +370,9 @@ async fn automatic_update_without_snapshot_falls_back_to_full_replay(
         .auto_update_worker(&worker_id, updated_component.revision, false)
         .await?;
 
-    let metadata = wait_for_update_counts(&executor, &worker_id, (0, 1, 0)).await?;
+    let metadata = executor
+        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 1, 0), SETTLE_TIMEOUT)
+        .await?;
     assert_eq!(metadata.component_revision, updated_component.revision);
     assert_eq!(metadata.retry_count, 0);
     assert_eq!(metadata.last_error, None);
@@ -468,7 +464,9 @@ async fn an_interrupt_during_the_full_replay_of_a_pending_automatic_update_of_an
     executor
         .wait_for_component_revision(&worker_id, target.revision, Duration::from_secs(30))
         .await?;
-    let updated = wait_for_update_counts(&executor, &worker_id, (0, 1, 0)).await?;
+    let updated = executor
+        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 1, 0), SETTLE_TIMEOUT)
+        .await?;
     let (descriptions, _) = update_entries(&executor, &worker_id).await?;
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     let stable = executor
@@ -481,7 +479,7 @@ async fn an_interrupt_during_the_full_replay_of_a_pending_automatic_update_of_an
         "{interrupted_while_held:?}"
     );
     assert_eq!(while_held.status, AgentStatus::Idle);
-    assert_eq!(update_counts(&while_held), (1, 0, 0));
+    assert_eq!(UpdateCounts::of(&while_held), UpdateCounts::new(1, 0, 0));
     assert_eq!(while_held.component_revision, component.revision);
     assert_eq!(updated.status, AgentStatus::Idle);
     assert_eq!(updated.component_revision, target.revision);
@@ -574,7 +572,7 @@ async fn failing_auto_update_on_idle(
     assert_ne!(result.clone().into_typed::<u64>()?, 150);
     assert_ne!(result.into_typed::<u64>()?, 300);
     assert_eq!(metadata.component_revision, ComponentRevision::INITIAL);
-    assert_eq!(update_counts(&metadata), (0, 0, 1));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 0, 1));
     Ok(())
 }
 
@@ -636,7 +634,7 @@ async fn auto_update_on_idle_with_non_diverging_history(
     // the current state which is 0
     assert_eq!(result.into_typed::<u64>()?, 11);
     assert_eq!(metadata.component_revision, updated_component.revision);
-    assert_eq!(update_counts(&metadata), (0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
     Ok(())
 }
 
@@ -724,7 +722,7 @@ async fn failing_auto_update_on_running(
     // with the original version, resulting in 300.
     assert_eq!(result.into_typed::<u64>()?, 300);
     assert_eq!(metadata.component_revision, ComponentRevision::INITIAL);
-    assert_eq!(update_counts(&metadata), (0, 0, 1));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 0, 1));
     Ok(())
 }
 
@@ -786,7 +784,7 @@ async fn auto_update_on_idle_to_non_existing(
     assert_eq!(result1.into_typed::<u64>()?, 0);
     assert_eq!(result2.into_typed::<u64>()?, 0);
     assert_eq!(metadata.component_revision, updated_component.revision);
-    assert_eq!(update_counts(&metadata), (0, 1, 1));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 1));
     let failed = metadata
         .updates
         .iter()
@@ -996,7 +994,7 @@ async fn auto_update_with_disable_wakeup_keeps_worker_interrupted(
     // The worker should still be interrupted since disable_wakeup was true
     assert_eq!(metadata.status, AgentStatus::Interrupted);
     // The update should be pending, not yet applied
-    assert_eq!(update_counts(&metadata), (1, 0, 0));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(1, 0, 0));
 
     Ok(())
 }
@@ -1035,7 +1033,9 @@ async fn a_diverging_automatic_update_keeps_its_class_and_divergence_across_a_re
     executor
         .auto_update_worker(&worker_id, updated.revision, false)
         .await?;
-    wait_for_update_counts(&executor, &worker_id, (0, 0, 1)).await?;
+    executor
+        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 0, 1), SETTLE_TIMEOUT)
+        .await?;
     drop(executor);
 
     let executor = start(deps, &context).await?;

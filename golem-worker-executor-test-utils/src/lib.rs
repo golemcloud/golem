@@ -22,6 +22,7 @@ pub mod blob_storage_decorator;
 pub mod callers;
 pub mod checkpoint_server;
 pub mod component_service;
+pub mod component_service_outage;
 pub mod component_writer;
 pub mod dsl_impl;
 pub mod emulated_registry_service;
@@ -42,6 +43,7 @@ pub use blob_storage_decorator::{
 pub use checkpoint_server::{
     CrashCheckpoint, CrashCheckpointServer, PromiseCheckpoint, PromiseCheckpointServer,
 };
+pub use component_service_outage::{ComponentServiceOutage, FetchGate};
 pub use emulated_registry_service::EmulatedRegistryService;
 pub use emulated_worker_service::{
     EmulatedWorkerService, RecordedCardTransfer, RemoteRpcEvidence, WorkerServiceOptions,
@@ -2255,6 +2257,22 @@ impl TestWorkerExecutor {
             active_agents.remove_worker(&worker, false).await;
         }
         Ok(())
+    }
+
+    /// Retries [`TestWorkerExecutor::stop_worker_if_idle`] until it stops the agent. Fails after
+    /// `timeout`.
+    pub async fn stop_when_idle(
+        &self,
+        agent_id: &OwnedAgentId,
+        timeout: Duration,
+    ) -> anyhow::Result<()> {
+        golem_test_framework::dsl::within(timeout, format!("{agent_id} to stop when idle"), async {
+            while !self.stop_worker_if_idle(agent_id).await? {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            anyhow::Ok(())
+        })
+        .await?
     }
 
     pub async fn stop_worker_if_idle(&self, owned_agent_id: &OwnedAgentId) -> anyhow::Result<bool> {

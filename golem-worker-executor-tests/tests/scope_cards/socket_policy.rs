@@ -18,7 +18,6 @@
 
 use super::*;
 use crate::durability::assert_snapshot_recovery_loaded;
-use crate::hot_update::wait_for_snapshot_after;
 use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{AgentError, OplogIndex};
@@ -661,7 +660,9 @@ async fn hostname_links_are_rebuilt_after_snapshot_recovery(
     executor
         .invoke_and_await_agent(&component, &agent, "close", data_value!("a"))
         .await?;
-    wait_for_snapshot_after(&executor, &worker, before_close).await?;
+    executor
+        .wait_for_snapshot_after(&worker, before_close, SETTLE_TIMEOUT)
+        .await?;
 
     // The recovery loads the snapshot, so it does not replay the lookup: only the links that
     // the status record folded from the oplog give the connect its link.

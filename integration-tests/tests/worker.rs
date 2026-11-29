@@ -41,7 +41,7 @@ use golem_common::schema::schema_value::ResultValuePayload;
 use golem_common::schema::{FromSchema, SchemaValue};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
-use golem_test_framework::dsl::{TestDsl, TestDslExtended, WorkerLogEventStream, update_counts};
+use golem_test_framework::dsl::{TestDsl, TestDslExtended, UpdateCounts, WorkerLogEventStream};
 use golem_test_framework::model::IFSEntry;
 use integration_tests::agents::{
     agent_type_id, create_agent_with, invoke_agent_by_id, invoke_and_await_agent_by_id,
@@ -1434,7 +1434,7 @@ async fn auto_update_on_idle(
     // the current state which is 0
     assert_eq!(result.into_return_value(), Some(SchemaValue::U64(0)));
     assert_eq!(metadata.component_revision, updated_component.revision);
-    assert_eq!(update_counts(&metadata), (0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
     Ok(())
 }
 
@@ -1513,7 +1513,7 @@ async fn auto_update_on_idle_via_host_function(
     // the current state which is 0
     assert_eq!(result.into_return_value(), Some(SchemaValue::U64(0)));
     assert_eq!(metadata.component_revision, updated_component.revision);
-    assert_eq!(update_counts(&metadata), (0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
 
     // The update has the caller of every call that an agent makes. The account that called the
     // updating agent is the original requester, and the updating agent is the immediate one.

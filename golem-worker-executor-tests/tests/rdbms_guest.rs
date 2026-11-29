@@ -26,7 +26,7 @@ use golem_common::schema::schema_value::ResultValuePayload;
 use golem_common::{agent_key, data_value};
 use golem_test_framework::components::rdb::docker_mysql::DockerMysqlRdb;
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
-use golem_test_framework::dsl::{AgentResult, TestDsl};
+use golem_test_framework::dsl::{AgentResult, SETTLE_TIMEOUT, TestDsl};
 use golem_worker_executor::services::rdbms::RdbmsType;
 use golem_worker_executor::services::rdbms::mysql::MysqlType;
 use golem_worker_executor::services::rdbms::postgres::PostgresType;
@@ -204,12 +204,9 @@ async fn rdbms_postgres_snapshot_changes_transaction_drop_schedule(
                 .invoke_and_await_agent(&component, &id, "inspect", data_value!())
                 .await?;
         }
-        crate::hot_update::wait_for_snapshot_after(
-            &executor,
-            &worker,
-            before.last().unwrap().oplog_index,
-        )
-        .await?;
+        executor
+            .wait_for_snapshot_after(&worker, before.last().unwrap().oplog_index, SETTLE_TIMEOUT)
+            .await?;
         let after = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
         assert!(
             after

@@ -1528,9 +1528,9 @@ async fn gol838_entity_mutations_reconstruct_from_oplog_and_exact_snapshot(
                 1
             );
             let selected = if snapshot {
-                let selected =
-                    crate::hot_update::wait_for_snapshot_after(&executor, &worker, entity_start)
-                        .await?;
+                let selected = executor
+                    .wait_for_snapshot_after(&worker, entity_start, SETTLE_TIMEOUT)
+                    .await?;
                 let records = executor.stored_oplog(&worker.agent_id).await;
                 let OplogEntry::Snapshot {
                     active_cards,

@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use crate::Tracing;
-use crate::hot_update::{FlakyComponentService, Outage};
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     ResolveRevertLastInvocationsRequest, RevertWorkerRequest,
     resolve_revert_last_invocations_response, revert_worker_response,
@@ -23,10 +22,10 @@ use golem_common::model::component::ComponentRevision;
 use golem_common::model::oplog::PublicOplogEntry;
 use golem_common::model::{AgentStatus, OplogIndex};
 use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::{TestDsl, update_counts};
+use golem_test_framework::dsl::{TestDsl, UpdateCounts};
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
+    ComponentServiceOutage, LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
     WorkerExecutorTestDependencies, start, start_with_overrides,
 };
 use log::info;
@@ -898,7 +897,7 @@ async fn revert_auto_update(
     assert_eq!(result1.into_typed::<u64>()?, 0);
     assert_ne!(result2.into_typed::<u64>()?, 0);
     assert_eq!(metadata.component_revision, ComponentRevision::INITIAL);
-    assert_eq!(update_counts(&metadata), (0, 0, 0));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 0, 0));
 
     Ok(())
 }
@@ -1027,7 +1026,7 @@ async fn revert_across_two_successful_manual_updates(
     let metadata = executor.get_worker_metadata(&worker_id).await?;
     assert_eq!(after_middle_revert.into_typed::<u32>()?, 1);
     assert_eq!(metadata.component_revision, revision_two.revision);
-    assert_eq!(update_counts(&metadata), (0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
 
     executor.simulated_crash(&worker_id).await?;
     let middle_after_restart = executor
@@ -1061,7 +1060,7 @@ async fn revert_across_two_successful_manual_updates(
     assert_eq!(initial.into_typed::<u32>()?, 0);
     assert_eq!(after_revert.into_typed::<u32>()?, 0);
     assert_eq!(metadata.component_revision, ComponentRevision::INITIAL);
-    assert_eq!(update_counts(&metadata), (0, 0, 0));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 0, 0));
 
     executor.simulated_crash(&worker_id).await?;
     let after_restart = executor
@@ -1118,7 +1117,7 @@ async fn revert_across_two_successful_manual_updates(
     let metadata = executor.get_worker_metadata(&worker_id).await?;
     assert_eq!(after_count_revert.into_typed::<u32>()?, 0);
     assert_eq!(metadata.component_revision, ComponentRevision::INITIAL);
-    assert_eq!(update_counts(&metadata), (0, 0, 0));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 0, 0));
     executor.check_oplog_is_queryable(&worker_id).await?;
 
     Ok(())
@@ -1137,20 +1136,11 @@ async fn revert_to_an_automatic_update_without_a_strategy_ignores_its_unavailabl
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let outage = Arc::new(Outage::default());
-    let wrapper_outage = outage.clone();
+    let outage = Arc::new(ComponentServiceOutage::default());
     let executor = start_with_overrides(
         deps,
         &context,
-        TestExecutorOverrides {
-            wrap_component_service: Some(Arc::new(move |inner| {
-                Arc::new(FlakyComponentService {
-                    inner,
-                    outage: wrapper_outage.clone(),
-                })
-            })),
-            ..Default::default()
-        },
+        TestExecutorOverrides::default().with_component_service_outage(&outage),
     )
     .await?;
 
@@ -1225,6 +1215,6 @@ async fn revert_to_an_automatic_update_without_a_strategy_ignores_its_unavailabl
     let metadata = executor.get_worker_metadata(&worker_id).await?;
 
     assert_eq!(metadata.component_revision, updated_component.revision);
-    assert_eq!(update_counts(&metadata), (0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
     Ok(())
 }

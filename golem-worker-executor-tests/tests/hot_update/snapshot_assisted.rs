@@ -78,7 +78,9 @@ async fn automatic_update_promotes_snapshot_from_previous_revision(
 
     // Invocation completion does not wait for its queued automatic snapshot.
     let invocation_start = last_start_of(&executor, &worker_id, "loaded_snapshot_revision").await?;
-    wait_for_snapshot_after(&executor, &worker_id, invocation_start).await?;
+    executor
+        .wait_for_snapshot_after(&worker_id, invocation_start, SETTLE_TIMEOUT)
+        .await?;
 
     let snapshots_before_update = executor
         .get_oplog(&worker_id, OplogIndex::INITIAL)
@@ -130,7 +132,7 @@ async fn automatic_update_promotes_snapshot_from_previous_revision(
 
     assert_eq!(loaded_snapshot_revision.into_typed::<u32>()?, 1);
     assert_eq!(metadata.component_revision, updated_component.revision);
-    assert_eq!(update_counts(&metadata), (0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
     executor.check_oplog_is_queryable(&worker_id).await?;
     Ok(())
 }
@@ -182,7 +184,9 @@ async fn snapshot_after_auto_update_recovers_with_updated_component_context(
 
     // Automatic snapshot creation is queued after the invocation result is published.
     let invocation_start = last_start_of(&executor, &worker_id, "revision_two_only").await?;
-    wait_for_snapshot_after(&executor, &worker_id, invocation_start).await?;
+    executor
+        .wait_for_snapshot_after(&worker_id, invocation_start, SETTLE_TIMEOUT)
+        .await?;
 
     drop(executor);
     let executor = start_with_snapshot_policy(
@@ -210,7 +214,7 @@ async fn snapshot_after_auto_update_recovers_with_updated_component_context(
     assert_eq!(revision.into_typed::<u32>()?, 2);
     assert_eq!(loaded_snapshot_revision.into_typed::<u32>()?, 2);
     assert_eq!(metadata.component_revision, updated_component.revision);
-    assert_eq!(update_counts(&metadata), (0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
     executor.check_oplog_is_queryable(&worker_id).await?;
     Ok(())
 }
@@ -292,7 +296,11 @@ async fn skips_pre_snapshot_history_and_replays_in_flight_tail(
     let untouched_snapshot = if files.snapshotted() {
         None
     } else {
-        Some(wait_for_snapshot_after(&executor, &worker_id, OplogIndex::INITIAL).await?)
+        Some(
+            executor
+                .wait_for_snapshot_after(&worker_id, OplogIndex::INITIAL, SETTLE_TIMEOUT)
+                .await?,
+        )
     };
     let post_snapshot = executor
         .invoke_and_await_agent(&component, &agent_id, "stable_value", data_value!())
@@ -421,7 +429,9 @@ async fn skips_pre_snapshot_history_and_replays_in_flight_tail(
         .await?;
     assert_eq!(accumulated.into_typed::<u32>()?, 111);
 
-    let metadata = wait_for_update_counts(&executor, &worker_id, (0, 1, 0)).await?;
+    let metadata = executor
+        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 1, 0), SETTLE_TIMEOUT)
+        .await?;
     let success = metadata
         .updates
         .iter()
@@ -465,7 +475,9 @@ async fn skips_pre_snapshot_history_and_replays_in_flight_tail(
         .assert_files(&executor, &component, &fork, &["/before.txt", "/tail.txt"])
         .await?;
 
-    let later_snapshot = wait_for_snapshot_after(&executor, &worker_id, success_index).await?;
+    let later_snapshot = executor
+        .wait_for_snapshot_after(&worker_id, success_index, SETTLE_TIMEOUT)
+        .await?;
     executor
         .return_empty_snapshot_payload(&worker_id.agent_id, later_snapshot)
         .await?;
@@ -565,8 +577,9 @@ async fn snapshot_assisted_replay_mismatch_fails_once_and_preserves_source(
             .await?;
         assert_eq!(stable.into_typed::<u32>()?, 7);
     }
-    let snapshot_index =
-        wait_for_snapshot_after(&executor, &worker_id, OplogIndex::INITIAL).await?;
+    let snapshot_index = executor
+        .wait_for_snapshot_after(&worker_id, OplogIndex::INITIAL, SETTLE_TIMEOUT)
+        .await?;
     let source_value = executor
         .invoke_and_await_agent(&component, &agent_id, "pre_snapshot_value", data_value!())
         .await?;
@@ -579,7 +592,9 @@ async fn snapshot_assisted_replay_mismatch_fails_once_and_preserves_source(
         .auto_update_worker(&worker_id, updated_component.revision, false)
         .await?;
 
-    let metadata = wait_for_update_counts(&executor, &worker_id, (0, 0, 1)).await?;
+    let metadata = executor
+        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 0, 1), SETTLE_TIMEOUT)
+        .await?;
     assert_eq!(metadata.component_revision, component.revision);
     assert_eq!(metadata.retry_count, 0);
     assert_eq!(metadata.last_error, None);
@@ -709,7 +724,9 @@ async fn assert_snapshot_assisted_suffix_failure(
     executor
         .auto_update_worker(&worker_id, updated_component.revision, false)
         .await?;
-    let metadata = wait_for_update_counts(&executor, &worker_id, (0, 0, 1)).await?;
+    let metadata = executor
+        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 0, 1), SETTLE_TIMEOUT)
+        .await?;
     assert_eq!(metadata.component_revision, component.revision);
     assert_eq!(metadata.retry_count, 0);
     assert_eq!(metadata.last_error, None);
@@ -879,7 +896,9 @@ async fn snapshot_assisted_schema_rejection_fails_once_and_allows_later_update(
     executor
         .invoke_and_await_agent(&component, &agent_id, "stable_value", data_value!())
         .await?;
-    wait_for_snapshot_after(&executor, &worker_id, OplogIndex::INITIAL).await?;
+    executor
+        .wait_for_snapshot_after(&worker_id, OplogIndex::INITIAL, SETTLE_TIMEOUT)
+        .await?;
 
     let rejecting = executor
         .update_component(&component.id, "it_agent_update_v4_release")
@@ -887,7 +906,9 @@ async fn snapshot_assisted_schema_rejection_fails_once_and_allows_later_update(
     executor
         .auto_update_worker(&worker_id, rejecting.revision, false)
         .await?;
-    let failed = wait_for_update_counts(&executor, &worker_id, (0, 0, 1)).await?;
+    let failed = executor
+        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 0, 1), SETTLE_TIMEOUT)
+        .await?;
     assert_eq!(failed.component_revision, component.revision);
     let cause = failed
         .updates
@@ -952,8 +973,9 @@ async fn snapshot_assisted_payload_download_failure_retries_the_same_record(
             data_value!(),
         )
         .await?;
-    let snapshot_index =
-        wait_for_snapshot_after(&executor, &worker_id, OplogIndex::INITIAL).await?;
+    let snapshot_index = executor
+        .wait_for_snapshot_after(&worker_id, OplogIndex::INITIAL, SETTLE_TIMEOUT)
+        .await?;
     executor.fail_snapshot_download_once(&worker_id.agent_id, snapshot_index);
 
     let updated_component = executor
@@ -962,7 +984,9 @@ async fn snapshot_assisted_payload_download_failure_retries_the_same_record(
     executor
         .auto_update_worker(&worker_id, updated_component.revision, false)
         .await?;
-    let metadata = wait_for_update_counts(&executor, &worker_id, (0, 1, 0)).await?;
+    let metadata = executor
+        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 1, 0), SETTLE_TIMEOUT)
+        .await?;
     let success = metadata
         .updates
         .iter()
@@ -1018,8 +1042,9 @@ async fn snapshot_assisted_missing_payload_fails_the_update_once(
             data_value!(),
         )
         .await?;
-    let snapshot_index =
-        wait_for_snapshot_after(&executor, &worker_id, OplogIndex::INITIAL).await?;
+    let snapshot_index = executor
+        .wait_for_snapshot_after(&worker_id, OplogIndex::INITIAL, SETTLE_TIMEOUT)
+        .await?;
     executor.lose_snapshot_payload(&worker_id.agent_id, snapshot_index);
 
     let updated_component = executor
@@ -1028,7 +1053,9 @@ async fn snapshot_assisted_missing_payload_fails_the_update_once(
     executor
         .auto_update_worker(&worker_id, updated_component.revision, false)
         .await?;
-    let metadata = wait_for_update_counts(&executor, &worker_id, (0, 0, 1)).await?;
+    let metadata = executor
+        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 0, 1), SETTLE_TIMEOUT)
+        .await?;
     let failed = metadata
         .updates
         .iter()
@@ -1070,7 +1097,9 @@ async fn snapshot_assisted_missing_payload_fails_the_update_once(
         )
         .await?
         .into_typed::<u32>()?;
-    let metadata = wait_for_update_counts(&executor, &worker_id, (0, 0, 1)).await?;
+    let metadata = executor
+        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 0, 1), SETTLE_TIMEOUT)
+        .await?;
     assert_eq!(loaded, 0);
     assert_eq!(metadata.component_revision, component.revision);
     Ok(())
@@ -1107,14 +1136,18 @@ async fn automatic_and_manual_update_contracts_remain_distinct(
             data_value!(),
         )
         .await?;
-    wait_for_snapshot_after(&strict, &strict_worker, OplogIndex::INITIAL).await?;
+    strict
+        .wait_for_snapshot_after(&strict_worker, OplogIndex::INITIAL, SETTLE_TIMEOUT)
+        .await?;
     let strict_target = strict
         .update_component(&strict_component.id, "it_agent_update_v2_release")
         .await?;
     strict
         .auto_update_worker(&strict_worker, strict_target.revision, false)
         .await?;
-    let automatic_metadata = wait_for_update_counts(&strict, &strict_worker, (0, 1, 0)).await?;
+    let automatic_metadata = strict
+        .wait_for_update_counts(&strict_worker, UpdateCounts::new(0, 1, 0), SETTLE_TIMEOUT)
+        .await?;
     assert_eq!(
         automatic_metadata.component_revision,
         strict_target.revision
@@ -1166,7 +1199,9 @@ async fn automatic_and_manual_update_contracts_remain_distinct(
     manual
         .manual_update_worker(&manual_worker, manual_target.revision, false)
         .await?;
-    let pending = wait_for_update_counts(&manual, &manual_worker, (1, 0, 0)).await?;
+    let pending = manual
+        .wait_for_update_counts(&manual_worker, UpdateCounts::new(1, 0, 0), SETTLE_TIMEOUT)
+        .await?;
     assert_eq!(pending.component_revision, manual_component.revision);
     assert!(!invocation.is_finished());
     control.resume();
@@ -1179,8 +1214,8 @@ async fn automatic_and_manual_update_contracts_remain_distinct(
         )
         .await?;
     assert_eq!(
-        update_counts(&manual.get_worker_metadata(&manual_worker).await?),
-        (0, 1, 0)
+        UpdateCounts::of(&manual.get_worker_metadata(&manual_worker).await?),
+        UpdateCounts::new(0, 1, 0)
     );
     http_server.abort();
     Ok(())
@@ -1314,7 +1349,9 @@ async fn restart_before_attempt_and_later_update_modes_succeed(
             assisted_requester.clone(),
         )
         .await?;
-    let pending = wait_for_update_counts(&executor, &worker_id, (1, 0, 0)).await?;
+    let pending = executor
+        .wait_for_update_counts(&worker_id, UpdateCounts::new(1, 0, 0), SETTLE_TIMEOUT)
+        .await?;
     assert_eq!(pending.component_revision, component.revision);
     drop(executor);
 
@@ -1324,7 +1361,7 @@ async fn restart_before_attempt_and_later_update_modes_succeed(
         .wait_for_component_revision(&worker_id, assisted.revision, Duration::from_secs(30))
         .await?;
     let first_update = executor.get_worker_metadata(&worker_id).await?;
-    assert_eq!(update_counts(&first_update), (0, 1, 0));
+    assert_eq!(UpdateCounts::of(&first_update), UpdateCounts::new(0, 1, 0));
     assert_eq!(
         first_update.updates.iter().find_map(|record| match record {
             UpdateRecord::SuccessfulUpdate(update) => update
@@ -1381,7 +1418,9 @@ async fn restart_before_attempt_and_later_update_modes_succeed(
             .invoke_and_await_agent(&component, &agent_id, "stable_value", data_value!())
             .await?;
     }
-    wait_for_snapshot_after(&executor, &worker_id, before_snapshot).await?;
+    executor
+        .wait_for_snapshot_after(&worker_id, before_snapshot, SETTLE_TIMEOUT)
+        .await?;
 
     let assisted_again = executor
         .update_component(&component.id, "it_agent_update_v2_release")
@@ -1393,8 +1432,8 @@ async fn restart_before_attempt_and_later_update_modes_succeed(
         .wait_for_component_revision(&worker_id, assisted_again.revision, Duration::from_secs(30))
         .await?;
     assert_eq!(
-        update_counts(&executor.get_worker_metadata(&worker_id).await?),
-        (0, 4, 0)
+        UpdateCounts::of(&executor.get_worker_metadata(&worker_id).await?),
+        UpdateCounts::new(0, 4, 0)
     );
     // The admission and the strategy entry of the first update, and the queued manual update
     // and its `PendingUpdate`, each name their own requester.
@@ -1446,7 +1485,9 @@ async fn queued_automatic_targets_select_strategy_when_each_reaches_queue_head(
     executor
         .invoke_and_await_agent(&component, &agent_id, "stable_value", data_value!())
         .await?;
-    wait_for_snapshot_after(&executor, &worker_id, OplogIndex::INITIAL).await?;
+    executor
+        .wait_for_snapshot_after(&worker_id, OplogIndex::INITIAL, SETTLE_TIMEOUT)
+        .await?;
     let mut control = http_server.f1_control(902).await;
     let executor_clone = executor.clone();
     let component_clone = component.clone();
@@ -1505,7 +1546,9 @@ async fn queued_automatic_targets_select_strategy_when_each_reaches_queue_head(
         )
         .await?;
 
-    let pending = wait_for_update_counts(&executor, &worker_id, (2, 0, 0)).await?;
+    let pending = executor
+        .wait_for_update_counts(&worker_id, UpdateCounts::new(2, 0, 0), SETTLE_TIMEOUT)
+        .await?;
     assert_eq!(pending.component_revision, component.revision);
     let pending_attempts = pending
         .updates
@@ -1521,7 +1564,9 @@ async fn queued_automatic_targets_select_strategy_when_each_reaches_queue_head(
     executor
         .wait_for_component_revision(&worker_id, revision_three.revision, Duration::from_secs(30))
         .await?;
-    let completed = wait_for_update_counts(&executor, &worker_id, (0, 2, 0)).await?;
+    let completed = executor
+        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 2, 0), SETTLE_TIMEOUT)
+        .await?;
     assert_eq!(completed.component_revision, revision_three.revision);
     let successes = completed
         .updates
@@ -1644,8 +1689,14 @@ async fn revert_retries_retained_successful_and_failed_requests(
         executor
             .auto_update_worker(&worker_id, target.revision, false)
             .await?;
-        let expected = if succeeds { (0, 1, 0) } else { (0, 0, 1) };
-        let first_terminal = wait_for_update_counts(&executor, &worker_id, expected).await?;
+        let expected = if succeeds {
+            UpdateCounts::new(0, 1, 0)
+        } else {
+            UpdateCounts::new(0, 0, 1)
+        };
+        let first_terminal = executor
+            .wait_for_update_counts(&worker_id, expected, SETTLE_TIMEOUT)
+            .await?;
         let (attempt_index, assisted_details) = first_terminal
             .updates
             .iter()
@@ -1703,7 +1754,9 @@ async fn revert_retries_retained_successful_and_failed_requests(
             )
             .await?;
         executor.resume(&worker_id, true).await?;
-        let retried = wait_for_update_counts(&executor, &worker_id, expected).await?;
+        let retried = executor
+            .wait_for_update_counts(&worker_id, expected, SETTLE_TIMEOUT)
+            .await?;
         assert_eq!(
             retried.component_revision,
             if succeeds {
@@ -1831,7 +1884,9 @@ async fn automatic_update_does_not_fallback_after_selected_snapshot_is_rejected(
     executor
         .auto_update_worker(&worker_id, revision_four.revision, false)
         .await?;
-    let failed = wait_for_update_counts(&executor, &worker_id, (0, 1, 1)).await?;
+    let failed = executor
+        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 1, 1), SETTLE_TIMEOUT)
+        .await?;
     failed
         .updates
         .iter()
@@ -1859,7 +1914,7 @@ async fn automatic_update_does_not_fallback_after_selected_snapshot_is_rejected(
     // falling back to full replay or an older snapshot. The source remains healthy.
     assert_eq!(loaded_snapshot_revision.into_typed::<u32>()?, 2);
     assert_eq!(metadata.component_revision, revision_two.revision);
-    assert_eq!(update_counts(&metadata), (0, 1, 1));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 1));
     executor.check_oplog_is_queryable(&worker_id).await?;
     Ok(())
 }
@@ -1951,7 +2006,9 @@ async fn an_automatic_update_after_a_file_write_without_filesystem_snapshots_rep
     executor
         .wait_for_component_revision(&worker_id, updated.revision, Duration::from_secs(30))
         .await?;
-    let metadata = wait_for_update_counts(&executor, &worker_id, (0, 1, 0)).await?;
+    let metadata = executor
+        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 1, 0), SETTLE_TIMEOUT)
+        .await?;
     let (descriptions, has_snapshot_record) = update_entries(&executor, &worker_id).await?;
     let file_after_update = written_file(&executor, &component, &agent_id).await?;
     let accumulated_after_update = executor
@@ -2008,7 +2065,9 @@ async fn a_host_call_divergence_of_an_automatic_update_after_a_file_write_withou
     executor
         .auto_update_worker(&worker_id, updated.revision, false)
         .await?;
-    let metadata = wait_for_update_counts(&executor, &worker_id, (0, 0, 1)).await?;
+    let metadata = executor
+        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 0, 1), SETTLE_TIMEOUT)
+        .await?;
     let failed = metadata
         .updates
         .iter()
@@ -2090,7 +2149,9 @@ async fn an_automatic_update_after_a_file_write_without_filesystem_snapshots_sur
     executor
         .auto_update_worker(&worker_id, updated.revision, true)
         .await?;
-    let pending = wait_for_update_counts(&executor, &worker_id, (1, 0, 0)).await?;
+    let pending = executor
+        .wait_for_update_counts(&worker_id, UpdateCounts::new(1, 0, 0), SETTLE_TIMEOUT)
+        .await?;
     drop(executor);
 
     let executor = start_with_snapshot_policy(deps, &context, policy).await?;
@@ -2098,7 +2159,9 @@ async fn an_automatic_update_after_a_file_write_without_filesystem_snapshots_sur
     executor
         .wait_for_component_revision(&worker_id, updated.revision, Duration::from_secs(30))
         .await?;
-    let metadata = wait_for_update_counts(&executor, &worker_id, (0, 1, 0)).await?;
+    let metadata = executor
+        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 1, 0), SETTLE_TIMEOUT)
+        .await?;
     let (descriptions, has_snapshot_record) = update_entries(&executor, &worker_id).await?;
     let file = written_file(&executor, &component, &agent_id).await?;
 
@@ -2159,8 +2222,14 @@ async fn a_revert_of_an_automatic_update_after_a_file_write_without_filesystem_s
             executor
                 .auto_update_worker(&worker_id, target.revision, false)
                 .await?;
-            let expected = if succeeds { (0, 1, 0) } else { (0, 0, 1) };
-            wait_for_update_counts(&executor, &worker_id, expected).await?;
+            let expected = if succeeds {
+                UpdateCounts::new(0, 1, 0)
+            } else {
+                UpdateCounts::new(0, 0, 1)
+            };
+            executor
+                .wait_for_update_counts(&worker_id, expected, SETTLE_TIMEOUT)
+                .await?;
             let strategy_index = executor
                 .get_oplog(&worker_id, OplogIndex::INITIAL)
                 .await?
@@ -2178,7 +2247,9 @@ async fn a_revert_of_an_automatic_update_after_a_file_write_without_filesystem_s
                 )
                 .await?;
             executor.resume(&worker_id, true).await?;
-            let retried = wait_for_update_counts(&executor, &worker_id, expected).await?;
+            let retried = executor
+                .wait_for_update_counts(&worker_id, expected, SETTLE_TIMEOUT)
+                .await?;
             let (descriptions, has_snapshot_record) = update_entries(&executor, &worker_id).await?;
             let file = written_file(&executor, &component, &agent_id).await?;
 
@@ -2261,8 +2332,9 @@ async fn a_snapshot_the_target_cannot_load_makes_the_next_request_of_the_same_up
     executor
         .invoke_and_await_agent(&component, &agent_id, "stable_value", data_value!())
         .await?;
-    let snapshot_index =
-        wait_for_snapshot_after(&executor, &worker_id, OplogIndex::INITIAL).await?;
+    let snapshot_index = executor
+        .wait_for_snapshot_after(&worker_id, OplogIndex::INITIAL, SETTLE_TIMEOUT)
+        .await?;
     // The target cannot load an empty snapshot; a full replay does not read it.
     executor
         .return_empty_snapshot_payload(&worker_id.agent_id, snapshot_index)
@@ -2274,11 +2346,15 @@ async fn a_snapshot_the_target_cannot_load_makes_the_next_request_of_the_same_up
     executor
         .auto_update_worker(&worker_id, target.revision, false)
         .await?;
-    wait_for_update_counts(&executor, &worker_id, (0, 0, 1)).await?;
+    executor
+        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 0, 1), SETTLE_TIMEOUT)
+        .await?;
     executor
         .auto_update_worker(&worker_id, target.revision, false)
         .await?;
-    let metadata = wait_for_update_counts(&executor, &worker_id, (0, 1, 1)).await?;
+    let metadata = executor
+        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 1, 1), SETTLE_TIMEOUT)
+        .await?;
     let (failures, strategies) = failures_and_strategies(&executor, &worker_id).await?;
     let accumulated = executor
         .invoke_and_await_agent(&component, &agent_id, "accumulated_value", data_value!())
@@ -2334,14 +2410,18 @@ async fn an_automatic_update_from_a_promoted_snapshot_that_the_target_cannot_loa
     executor
         .invoke_and_await_agent(&component, &agent_id, "stable_value", data_value!())
         .await?;
-    wait_for_snapshot_after(&executor, &worker_id, OplogIndex::INITIAL).await?;
+    executor
+        .wait_for_snapshot_after(&worker_id, OplogIndex::INITIAL, SETTLE_TIMEOUT)
+        .await?;
     let assisted = executor
         .update_component(&component.id, "it_agent_update_v2_release")
         .await?;
     executor
         .auto_update_worker(&worker_id, assisted.revision, false)
         .await?;
-    wait_for_update_counts(&executor, &worker_id, (0, 1, 0)).await?;
+    executor
+        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 1, 0), SETTLE_TIMEOUT)
+        .await?;
     let rejecting = executor
         .update_component(&component.id, "it_agent_update_v4_release")
         .await?;
@@ -2349,7 +2429,9 @@ async fn an_automatic_update_from_a_promoted_snapshot_that_the_target_cannot_loa
     executor
         .auto_update_worker(&worker_id, rejecting.revision, false)
         .await?;
-    let metadata = wait_for_update_counts(&executor, &worker_id, (0, 1, 1)).await?;
+    let metadata = executor
+        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 1, 1), SETTLE_TIMEOUT)
+        .await?;
     let (failures, strategies) = failures_and_strategies(&executor, &worker_id).await?;
     let accumulated = executor
         .invoke_and_await_agent(&component, &agent_id, "accumulated_value", data_value!())

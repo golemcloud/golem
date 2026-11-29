@@ -18,13 +18,15 @@
 use crate::{
     LastUniqueId, OplogView, PrecompiledComponent, TestContext, TestExecutorOverrides,
     TestWorkerExecutor, WorkerExecutorTestDependencies, start, start_with_overrides,
+    start_with_snapshot_policy,
 };
 use golem_common::model::agent::{OwnedAgentId, ParsedAgentKey};
 use golem_common::model::component::ComponentDto;
-use golem_common::model::oplog::{OplogIndex, PublicOplogEntryWithIndex};
+use golem_common::model::oplog::{OplogIndex, PublicOplogEntry, PublicOplogEntryWithIndex};
 use golem_common::model::{AgentStatus, IdempotencyKey};
 use golem_common::schema::TypedSchemaValue;
 use golem_test_framework::dsl::{AgentResult, TestDsl, within};
+use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use std::fmt::Display;
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
@@ -62,6 +64,18 @@ impl ExecutorTest {
     ) -> anyhow::Result<Self> {
         let context = TestContext::new(last_unique_id);
         let executor = start_with_overrides(deps, &context, overrides).await?;
+        Self::store(context, executor, component).await
+    }
+
+    /// Starts the executor with [`start_with_snapshot_policy`] and stores `component` unchanged.
+    pub async fn start_with_snapshot_policy(
+        deps: &WorkerExecutorTestDependencies,
+        last_unique_id: &LastUniqueId,
+        component: &PrecompiledComponent,
+        snapshot_policy: SnapshotPolicy,
+    ) -> anyhow::Result<Self> {
+        let context = TestContext::new(last_unique_id);
+        let executor = start_with_snapshot_policy(deps, &context, snapshot_policy).await?;
         Self::store(context, executor, component).await
     }
 
@@ -161,6 +175,29 @@ impl TestWorkerExecutor {
     ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
         self.poll_oplog(agent_id, true, timeout, what, predicate)
             .await
+    }
+
+    /// Waits for a `Snapshot` entry after `after` in the agent's oplog, and returns the index of
+    /// the first one.
+    pub async fn wait_for_snapshot_after(
+        &self,
+        agent_id: &OwnedAgentId,
+        after: OplogIndex,
+        timeout: Duration,
+    ) -> anyhow::Result<OplogIndex> {
+        within(timeout, format!("a snapshot after {after}"), async {
+            loop {
+                let oplog = self.get_oplog(agent_id, OplogIndex::INITIAL).await?;
+                if let Some(snapshot) = oplog.iter().find(|entry| {
+                    entry.oplog_index > after
+                        && matches!(entry.entry, PublicOplogEntry::Snapshot(_))
+                }) {
+                    return Ok(snapshot.oplog_index);
+                }
+                tokio::time::sleep(OPLOG_POLL_INTERVAL).await;
+            }
+        })
+        .await?
     }
 
     /// Commits the agent's oplog, then reads it from the start.
