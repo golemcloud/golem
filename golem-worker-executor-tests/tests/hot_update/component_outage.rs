@@ -13,8 +13,19 @@
 // limitations under the License.
 
 use super::*;
+use golem_api_grpc::proto::golem::worker::LogEvent;
+use golem_common::model::agent::AgentConfigSource;
+use golem_common::model::card::parse_polymorphic_permission;
+use golem_common::model::component_metadata::ComponentMetadata;
+use golem_common::model::{IdempotencyKey, PromiseId};
+use golem_common::schema::TypedSchemaValue;
+use golem_service_base::error::worker_executor::InterruptKind;
+use golem_test_framework::dsl::{GATE_TIMEOUT, stdout_event_matching, within};
+use golem_worker_executor_test_utils::{ReplayAdmissionGateHandle, ReplayAdmissionStage};
 use pretty_assertions::assert_eq;
 use test_r::{inherit_test_dep, test, timeout};
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::oneshot;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -40,293 +51,437 @@ inherit_test_dep!(
 );
 inherit_test_dep!(Tracing);
 
+const ONE_SUCCEEDED: UpdateCounts = UpdateCounts::new(0, 1, 0);
+const ONE_FAILED: UpdateCounts = UpdateCounts::new(0, 0, 1);
+
+/// The host functions of `cancel_then_read_config`: the promise read it cancels (A), the clock
+/// wait that completes (C), and the config read it decides after them.
+const PROMISE: &str = "golem::api::get_promise_result";
+const CLOCK: &str = "clocks::monotonic-clock::wait-until";
+const CONFIG: &str = "golem::agent::get_config_value";
+
+/// How long the retained-preparation tests wait for a step that the executor reaches on its own.
+const STEP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The memory budget of an executor that cannot fit a 4 GiB target.
+const SYSTEM_MEMORY_BUDGET: u64 = 1024 * 1024 * 1024;
+
+/// How long a test watches for a component fetch that must not happen.
+const NO_FETCH_WINDOW: Duration = Duration::from_millis(750);
+
+/// A reconstruction of `WalletReplayProbe` on the target of a persisted automatic update, held
+/// with the update-point preparation of the unfinished `cancel_then_read_config` retained after
+/// its accessor was dropped, and the metadata fetch of that preparation held at its gate.
+struct RetainedPreparation {
+    _events: UnboundedReceiver<LogEvent>,
+    _replay_gates: [ReplayAdmissionGateHandle; 2],
+    executor: TestWorkerExecutor,
+    component: ComponentDto,
+    target: ComponentDto,
+    agent: ParsedAgentKey,
+    worker_id: OwnedAgentId,
+    /// The key and parameters of the retained `cancel_then_read_config` call.
+    key: IdempotencyKey,
+    params: TypedSchemaValue,
+    clock_start: OplogIndex,
+    invocation_start: OplogIndex,
+    /// The component fetches of each revision before the clock wait was released.
+    creations_before: HashMap<ComponentRevision, usize>,
+    /// Releases the held metadata fetch of the update-point preparation.
+    metadata_release: oneshot::Sender<()>,
+    outage: Arc<ComponentServiceOutage>,
+    _context: TestContext,
+}
+
+/// Holds `cancel_then_read_config` after the end of its clock wait with its promise read
+/// incomplete, persists an automatic update, restarts the executor, and replays up to the
+/// update-point preparation, whose metadata fetch is held while the guest drops its accessor.
+async fn retain_cancelled_accessor_preparation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    agent_update_v1: &PrecompiledComponent,
+) -> anyhow::Result<RetainedPreparation> {
+    let context = TestContext::new(last_unique_id);
+    let outage = Arc::new(ComponentServiceOutage::default());
+    let overrides = TestExecutorOverrides::default().with_component_service_outage(&outage);
+    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_update_v1)
+        .update_agent_provision_config("WalletReplayProbe", |config| {
+            config
+                .initial_permissions
+                .lower_bound
+                .positive
+                .push(parse_polymorphic_permission("config(?agent) @ * : read : *").unwrap());
+            config
+                .initial_permissions
+                .lower_bound
+                .negative
+                .push(parse_polymorphic_permission("secret(?env) @ * : hold : probe").unwrap());
+        })
+        .store()
+        .await?;
+    let agent = agent_key!("WalletReplayProbe", "primary-preparation-cancellation");
+    let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let promise = executor
+        .invoke_and_await_typed::<PromiseId>(
+            &component,
+            &agent,
+            "create_release_promise",
+            data_value!(),
+        )
+        .await?;
+
+    // Hold the call after the End of its clock wait, with the promise read incomplete.
+    let key = IdempotencyKey::fresh();
+    let params = data_value!(promise);
+    let mut end = executor.gate_next_call_end(&worker_id.agent_id, true).await;
+    executor
+        .invoke_agent_with_key(
+            &component,
+            &agent,
+            &key,
+            "cancel_then_read_config",
+            params.clone(),
+        )
+        .await?;
+    within(
+        GATE_TIMEOUT,
+        "the End gate of the clock wait",
+        end.entered(),
+    )
+    .await?;
+    let clock_start = end.start_index();
+    let invocation_start = within(STEP_TIMEOUT, "the committed cut", async {
+        loop {
+            executor.commit_oplog(&worker_id.agent_id).await?;
+            let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+            assert!(entries.iter().any(|entry| entry.oplog_index == clock_start
+                && matches!(&entry.entry, PublicOplogEntry::Start(call) if call.function_name == CLOCK)));
+            let promise_start = entries.first_index_of(
+                |entry| matches!(entry, PublicOplogEntry::Start(call) if call.function_name == PROMISE),
+            );
+            let invocation_start = entries
+                .method_starts("cancel_then_read_config")
+                .first()
+                .map(|entry| entry.oplog_index);
+            if let (Some(promise_start), Some(invocation_start)) = (promise_start, invocation_start)
+            {
+                assert!(entries.iter().any(|entry| matches!(&entry.entry,
+                    PublicOplogEntry::End(call) if call.start_index == clock_start)));
+                assert!(
+                    !entries.iter().any(|entry| match &entry.entry {
+                        PublicOplogEntry::End(call) => call.start_index == promise_start,
+                        PublicOplogEntry::Cancelled(call) => call.start_index == promise_start,
+                        PublicOplogEntry::CompletionDelivered(call) =>
+                            call.start_index == clock_start,
+                        PublicOplogEntry::CompletionDiscarded(call) =>
+                            call.start_index == clock_start,
+                        PublicOplogEntry::AgentInvocationFinished(_) =>
+                            entry.oplog_index > invocation_start,
+                        _ => false,
+                    }),
+                    "the committed cut must retain incomplete A and markerless completed C"
+                );
+                break anyhow::Ok(invocation_start);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+
+    // The source reads the config locally, the target from a secret.
+    let target = executor.update_component(&component.id, V2).await?;
+    for (metadata, source) in [
+        (&component.metadata, AgentConfigSource::Local),
+        (&target.metadata, AgentConfigSource::Secret),
+    ] {
+        let agent_type = metadata
+            .agent_types
+            .iter()
+            .find(|agent_type| agent_type.declaration.type_name == agent.agent_type)
+            .map(|agent_type| agent_type.declaration.clone())
+            .unwrap();
+        assert_eq!(
+            agent_type
+                .config
+                .iter()
+                .find(|entry| entry.path == ["probe"])
+                .unwrap()
+                .source,
+            source
+        );
+    }
+
+    // Persist the update before restart so background recovery cannot enter source replay
+    // and consume the admission gates before the target revision's startup preflight.
+    within(
+        STEP_TIMEOUT,
+        "the automatic update request",
+        executor.auto_update_worker(&worker_id, target.revision, false),
+    )
+    .await??;
+    end.abort();
+    executor.shutdown_and_wait_for_invocation_loops().await?;
+    drop(end);
+    drop(executor);
+
+    // The restarted executor holds the startup fetch of the target, then the replayed promise
+    // read and clock wait.
+    let FetchGate {
+        entered: startup_entered,
+        release: startup_release,
+    } = outage.gate_component(target.revision);
+    let executor = start_with_overrides(deps, &context, overrides).await?;
+    within(
+        SETTLE_TIMEOUT,
+        "the startup fetch of the target",
+        startup_entered,
+    )
+    .await??;
+    let mut a = executor.gate_next_replay_access_admission(
+        &worker_id.agent_id,
+        PROMISE,
+        ReplayAdmissionStage::AfterStart,
+    );
+    let mut c = executor.gate_next_replay_access_admission(
+        &worker_id.agent_id,
+        CLOCK,
+        ReplayAdmissionStage::AfterStart,
+    );
+    let mut events = executor.capture_output(&worker_id).await?;
+    startup_release.send(()).unwrap();
+    within(
+        SETTLE_TIMEOUT,
+        "the replayed promise read and clock wait",
+        async {
+            tokio::join!(a.entered(), c.entered());
+        },
+    )
+    .await?;
+    // Startup has already fetched its metadata. This gate selects only the update-point
+    // preparation in the unfinished guest invocation, not creation of the replacement Store.
+    let FetchGate {
+        entered: metadata_entered,
+        release: metadata_release,
+    } = outage.gate_metadata(target.revision);
+    a.release();
+    within(
+        GATE_TIMEOUT,
+        "the metadata fetch of the update-point preparation",
+        metadata_entered,
+    )
+    .await??;
+    let creations_before = outage.gets();
+    c.release();
+    within(STEP_TIMEOUT, "the guest to drop its accessor", async {
+        while let Some(event) = events.recv().await {
+            if stdout_event_matching(&event, "wallet-replay-accessor-dropped\n") {
+                return anyhow::Ok(());
+            }
+        }
+        anyhow::bail!("log stream ended before the guest dropped its accessor")
+    })
+    .await??;
+
+    // The retained preparation holds back the config decision and keeps its Store.
+    executor.commit_oplog(&worker_id.agent_id).await?;
+    let held = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    assert!(
+        !held.iter().any(|entry| entry.oplog_index > invocation_start
+            && matches!(&entry.entry,
+        PublicOplogEntry::Start(call) if call.function_name == CONFIG)),
+        "the new config decision must wait for retained preparation"
+    );
+    assert_eq!(
+        outage.gets(),
+        creations_before,
+        "dropping an accessor must not replace its Store"
+    );
+
+    Ok(RetainedPreparation {
+        _events: events,
+        _replay_gates: [a, c],
+        executor,
+        component,
+        target,
+        agent,
+        worker_id,
+        key,
+        params,
+        clock_start,
+        invocation_start,
+        creations_before,
+        metadata_release,
+        outage,
+        _context: context,
+    })
+}
+
 #[test]
 #[timeout("120s")]
 #[tracing::instrument]
-async fn gol838_primary_reconstruction_retains_cancelled_accessor_preparation(
+async fn gol838_primary_reconstruction_retains_cancelled_accessor_preparation_when_the_component_is_held(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
     #[tagged_as("agent_update_v2")] _agent_update_v2: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::agent::AgentConfigSource;
-    use golem_common::model::card::parse_polymorphic_permission;
-    use golem_common::model::{IdempotencyKey, PromiseId};
-    use golem_test_framework::dsl::stdout_event_matching;
-    use golem_worker_executor_test_utils::ReplayAdmissionStage;
+    let retained =
+        retain_cancelled_accessor_preparation(last_unique_id, deps, agent_update_v1).await?;
+    let executor = &retained.executor;
+    let worker_id = &retained.worker_id;
 
-    const PROMISE: &str = "golem::api::get_promise_result";
-    const CLOCK: &str = "clocks::monotonic-clock::wait-until";
-    const CONFIG: &str = "golem::agent::get_config_value";
-    for fail_metadata in [false, true] {
-        let context = TestContext::new(last_unique_id);
-        let outage = Arc::new(ComponentServiceOutage::default());
-        let overrides = TestExecutorOverrides::default().with_component_service_outage(&outage);
-        let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
-        let component =
-            executor
-                .component_dep(&context.default_environment_id, agent_update_v1)
-                .update_agent_provision_config("WalletReplayProbe", |config| {
-                    config.initial_permissions.lower_bound.positive.push(
-                        parse_polymorphic_permission("config(?agent) @ * : read : *").unwrap(),
-                    );
-                    config.initial_permissions.lower_bound.negative.push(
-                        parse_polymorphic_permission("secret(?env) @ * : hold : probe").unwrap(),
-                    );
-                })
-                .store()
-                .await?;
-        let agent = agent_key!("WalletReplayProbe", "primary-preparation-cancellation");
-        let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
-        let promise = executor
-            .invoke_and_await_agent(&component, &agent, "create_release_promise", data_value!())
-            .await?
-            .into_typed::<PromiseId>()?;
-        let key = IdempotencyKey::fresh();
-        let params = data_value!(promise);
-        let mut end = executor.gate_next_call_end(&worker_id.agent_id, true).await;
-        executor
-            .invoke_agent_with_key(
-                &component,
-                &agent,
-                &key,
-                "cancel_then_read_config",
-                params.clone(),
-            )
-            .await?;
-        tokio::time::timeout(Duration::from_secs(10), end.entered()).await?;
-        let clock_start = end.start_index();
-        let invocation_start = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                executor.commit_oplog(&worker_id.agent_id).await?;
-                let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-                assert!(entries.iter().any(|entry| entry.oplog_index == clock_start
-                    && matches!(&entry.entry, PublicOplogEntry::Start(call) if call.function_name == CLOCK)));
-                let promise_start = entries.iter().find_map(|entry| match &entry.entry {
-                    PublicOplogEntry::Start(call) if call.function_name == PROMISE => Some(entry.oplog_index),
-                    _ => None,
-                });
-                let invocation_start = entries.iter().find_map(|entry| match &entry.entry {
-                    PublicOplogEntry::AgentInvocationStarted(start) => match &start.invocation {
-                        PublicAgentInvocation::AgentMethodInvocation(call)
-                            if call.method_name == "cancel_then_read_config" => Some(entry.oplog_index),
-                        _ => None,
-                    },
-                    _ => None,
-                });
-                if let (Some(promise_start), Some(invocation_start)) = (promise_start, invocation_start) {
-                    assert!(entries.iter().any(|entry| matches!(&entry.entry,
-                        PublicOplogEntry::End(call) if call.start_index == clock_start)));
-                    assert!(!entries.iter().any(|entry| match &entry.entry {
-                        PublicOplogEntry::End(call) => call.start_index == promise_start,
-                        PublicOplogEntry::Cancelled(call) => call.start_index == promise_start,
-                        PublicOplogEntry::CompletionDelivered(call) => call.start_index == clock_start,
-                        PublicOplogEntry::CompletionDiscarded(call) => call.start_index == clock_start,
-                        PublicOplogEntry::AgentInvocationFinished(_) => entry.oplog_index > invocation_start,
-                        _ => false,
-                    }), "the committed cut must retain incomplete A and markerless completed C");
-                    break anyhow::Ok(invocation_start);
-                }
-                tokio::task::yield_now().await;
+    // The preparation finishes once its metadata fetch is released, and the retried call
+    // completes.
+    retained.metadata_release.send(()).unwrap();
+    let result = within(
+        SETTLE_TIMEOUT,
+        "the retained call",
+        executor.invoke_and_await_typed_with_key::<(String, bool)>(
+            &retained.component,
+            &retained.agent,
+            &retained.key,
+            "cancel_then_read_config",
+            retained.params.clone(),
+        ),
+    )
+    .await??;
+    assert_eq!(
+        result,
+        ("ConfigValueError::PermissionDenied".to_string(), true)
+    );
+    assert_eq!(
+        retained.outage.gets(),
+        retained.creations_before,
+        "the same Store must finish after helping"
+    );
+
+    // The reconstruction reuses the promise Start, delivers the clock wait and records the
+    // successful update.
+    executor.commit_oplog(&worker_id.agent_id).await?;
+    let completed = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
+    assert_eq!(
+        completed.count_of(
+            |entry| matches!(entry, PublicOplogEntry::Start(call) if call.function_name == PROMISE)
+        ),
+        1,
+        "reconstruction reuses the incomplete promise Start"
+    );
+    assert!(completed.iter().any(|entry| matches!(&entry.entry,
+        PublicOplogEntry::CompletionDelivered(call) if call.start_index == retained.clock_start)));
+    assert!(
+        completed
+            .iter()
+            .any(|entry| entry.oplog_index > retained.invocation_start
+                && matches!(&entry.entry, PublicOplogEntry::SuccessfulUpdate(_)))
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn gol838_primary_reconstruction_retains_cancelled_accessor_preparation_when_the_metadata_fails(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    #[tagged_as("agent_update_v2")] _agent_update_v2: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let retained =
+        retain_cancelled_accessor_preparation(last_unique_id, deps, agent_update_v1).await?;
+    let executor = &retained.executor;
+    let worker_id = &retained.worker_id;
+    let outage = &retained.outage;
+
+    // The held metadata fetch fails, so the agent retries through recovery.
+    outage.begin(retained.target.revision);
+    retained.metadata_release.send(()).unwrap();
+    within(STEP_TIMEOUT, "a refused recovery", async {
+        loop {
+            let metadata = executor.get_worker_metadata(worker_id).await?;
+            if outage.refused() > 0 && metadata.last_error_kind == Some(OplogErrorKind::Recovery) {
+                break anyhow::Ok(());
             }
-        }).await??;
-        let target = executor
-            .update_component(&component.id, "it_agent_update_v2_release")
-            .await?;
-        for (metadata, source) in [
-            (&component.metadata, AgentConfigSource::Local),
-            (&target.metadata, AgentConfigSource::Secret),
-        ] {
-            let agent_type = metadata
-                .agent_types
-                .iter()
-                .find(|agent_type| agent_type.declaration.type_name == agent.agent_type)
-                .map(|agent_type| agent_type.declaration.clone())
-                .unwrap();
-            assert_eq!(
-                agent_type
-                    .config
-                    .iter()
-                    .find(|entry| entry.path == ["probe"])
-                    .unwrap()
-                    .source,
-                source
-            );
+            tokio::task::yield_now().await;
         }
-        // Persist the update before restart so background recovery cannot enter source replay
-        // and consume the admission gates before the target revision's startup preflight.
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            executor.auto_update_worker(&worker_id, target.revision, false),
-        )
-        .await??;
-        end.abort();
-        executor.shutdown_and_wait_for_invocation_loops().await?;
-        drop(end);
-        drop(executor);
+    })
+    .await??;
 
-        let FetchGate {
-            entered: startup_entered,
-            release: startup_release,
-        } = outage.gate_component(target.revision);
-        let executor = start_with_overrides(deps, &context, overrides).await?;
-        tokio::time::timeout(Duration::from_secs(30), startup_entered).await??;
-        let mut a = executor.gate_next_replay_access_admission(
-            &worker_id.agent_id,
-            PROMISE,
-            ReplayAdmissionStage::AfterStart,
-        );
-        let mut c = executor.gate_next_replay_access_admission(
-            &worker_id.agent_id,
-            CLOCK,
-            ReplayAdmissionStage::AfterStart,
-        );
-        let mut events = executor.capture_output(&worker_id).await?;
-        startup_release.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(30), async {
-            tokio::join!(a.entered(), c.entered());
-        })
-        .await?;
-        // Startup has already fetched its metadata. This gate selects only the update-point
-        // preparation in the unfinished guest invocation, not creation of the replacement Store.
-        let FetchGate {
-            entered: metadata_entered,
-            release: metadata_release,
-        } = outage.gate_metadata(target.revision);
-        a.release();
-        tokio::time::timeout(Duration::from_secs(10), metadata_entered).await??;
-        let creations_before = outage.gets();
-        c.release();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while let Some(event) = events.recv().await {
-                if stdout_event_matching(&event, "wallet-replay-accessor-dropped\n") {
-                    return anyhow::Ok(());
-                }
-            }
-            anyhow::bail!("log stream ended before the guest dropped its accessor")
-        })
-        .await??;
-        executor.commit_oplog(&worker_id.agent_id).await?;
-        let held = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-        assert!(
-            !held.iter().any(|entry| entry.oplog_index > invocation_start
+    // The failure admits no config decision from the stale prefix and records no invocation
+    // error.
+    let failed = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
+    assert!(
+        !failed
+            .iter()
+            .any(|entry| entry.oplog_index > retained.invocation_start
                 && matches!(&entry.entry,
             PublicOplogEntry::Start(call) if call.function_name == CONFIG)),
-            "the new config decision must wait for retained preparation"
-        );
-        assert_eq!(
-            outage.gets(),
-            creations_before,
-            "dropping an accessor must not replace its Store"
-        );
-        if fail_metadata {
-            outage.begin(target.revision);
-        }
-        metadata_release.send(()).unwrap();
-        if fail_metadata {
-            tokio::time::timeout(Duration::from_secs(10), async {
-                loop {
-                    let metadata = executor.get_worker_metadata(&worker_id).await?;
-                    if outage.refused() > 0
-                        && metadata.last_error_kind == Some(OplogErrorKind::Recovery)
-                    {
-                        break anyhow::Ok(());
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await??;
-            let failed = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-            assert!(
-                !failed
-                    .iter()
-                    .any(|entry| entry.oplog_index > invocation_start
-                        && matches!(&entry.entry,
-                PublicOplogEntry::Start(call) if call.function_name == CONFIG)),
-                "metadata failure must not admit a config decision from the stale prefix"
-            );
-            assert!(!failed.iter().any(|entry| matches!(
-                &entry.entry,
-                PublicOplogEntry::Error(error) if error.kind == OplogErrorKind::Invocation
-            )));
-            outage.end();
-            let result = tokio::time::timeout(
-                Duration::from_secs(30),
-                executor.invoke_and_await_agent_with_key(
-                    &component,
-                    &agent,
-                    &key,
-                    "cancel_then_read_config",
-                    params,
-                ),
-            )
-            .await??
-            .into_typed::<(String, bool)>()?;
-            assert_eq!(
-                result,
-                ("ConfigValueError::PermissionDenied".to_string(), true)
-            );
-            let completed = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-            assert!(!completed.iter().any(|entry| matches!(
-                &entry.entry,
-                PublicOplogEntry::Error(error) if error.kind == OplogErrorKind::Invocation
-            )));
-            assert_eq!(
-                completed
-                    .iter()
-                    .filter(|entry| matches!(
-                        &entry.entry,
-                        PublicOplogEntry::Start(call) if call.function_name == PROMISE
-                    ))
-                    .count(),
-                1,
-                "recovery reuses the incomplete promise Start"
-            );
-        } else {
-            let result = tokio::time::timeout(
-                Duration::from_secs(30),
-                executor.invoke_and_await_agent_with_key(
-                    &component,
-                    &agent,
-                    &key,
-                    "cancel_then_read_config",
-                    params,
-                ),
-            )
-            .await??
-            .into_typed::<(String, bool)>()?;
-            assert_eq!(
-                result,
-                ("ConfigValueError::PermissionDenied".to_string(), true)
-            );
-            assert_eq!(
-                outage.gets(),
-                creations_before,
-                "the same Store must finish after helping"
-            );
-            executor.commit_oplog(&worker_id.agent_id).await?;
-            let completed = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-            assert_eq!(
-                completed
-                    .iter()
-                    .filter(|entry| matches!(&entry.entry,
-                PublicOplogEntry::Start(call) if call.function_name == PROMISE))
-                    .count(),
-                1,
-                "reconstruction reuses the incomplete promise Start"
-            );
-            assert!(completed.iter().any(|entry| matches!(&entry.entry,
-                PublicOplogEntry::CompletionDelivered(call) if call.start_index == clock_start)));
-            assert!(
-                completed
-                    .iter()
-                    .any(|entry| entry.oplog_index > invocation_start
-                        && matches!(&entry.entry, PublicOplogEntry::SuccessfulUpdate(_)))
-            );
-        }
-    }
+        "metadata failure must not admit a config decision from the stale prefix"
+    );
+    assert!(!failed.iter().any(|entry| matches!(
+        &entry.entry,
+        PublicOplogEntry::Error(error) if error.kind == OplogErrorKind::Invocation
+    )));
+
+    // After the outage the retried call completes, reusing the promise Start.
+    outage.end();
+    let result = within(
+        SETTLE_TIMEOUT,
+        "the retained call",
+        executor.invoke_and_await_typed_with_key::<(String, bool)>(
+            &retained.component,
+            &retained.agent,
+            &retained.key,
+            "cancel_then_read_config",
+            retained.params.clone(),
+        ),
+    )
+    .await??;
+    assert_eq!(
+        result,
+        ("ConfigValueError::PermissionDenied".to_string(), true)
+    );
+    let completed = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
+    assert!(!completed.iter().any(|entry| matches!(
+        &entry.entry,
+        PublicOplogEntry::Error(error) if error.kind == OplogErrorKind::Invocation
+    )));
+    assert_eq!(
+        completed.count_of(
+            |entry| matches!(entry, PublicOplogEntry::Start(call) if call.function_name == PROMISE)
+        ),
+        1,
+        "recovery reuses the incomplete promise Start"
+    );
     Ok(())
+}
+
+/// The overrides of an executor whose memory budget is [`SYSTEM_MEMORY_BUDGET`], with the
+/// component service faults of `outage`.
+fn memory_budget_overrides(outage: &Arc<ComponentServiceOutage>) -> TestExecutorOverrides {
+    TestExecutorOverrides {
+        configure: Some(Arc::new(|config| {
+            config.memory.system_memory_override = Some(SYSTEM_MEMORY_BUDGET);
+        })),
+        ..Default::default()
+    }
+    .with_component_service_outage(outage)
+}
+
+/// The metadata of a component with one core module that declares `memory_wat`, such as
+/// `(memory 65536 65536 shared)`, whose initial memory is 4 GiB.
+fn shared_memory_metadata(memory_wat: &str) -> anyhow::Result<ComponentMetadata> {
+    let wasm = wat::parse_str(format!("(component (core module {memory_wat}))"))?;
+    Ok(ComponentMetadata::analyse_component(
+        &wasm,
+        Vec::new(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+    )?)
 }
 
 async fn target_get_regression(
@@ -335,24 +490,18 @@ async fn target_get_regression(
     agent_update_v1: &PrecompiledComponent,
     failure: Option<WorkerExecutorError>,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
     let outage = Arc::new(ComponentServiceOutage::default());
-    let executor = start_with_overrides(
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_overrides(
         deps,
-        &context,
-        TestExecutorOverrides {
-            configure: Some(Arc::new(|config| {
-                config.memory.system_memory_override = Some(1024 * 1024 * 1024);
-            })),
-            ..Default::default()
-        }
-        .with_component_service_outage(&outage),
+        last_unique_id,
+        agent_update_v1,
+        memory_budget_overrides(&outage),
     )
     .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v1)
-        .store()
-        .await?;
     let agent_id = agent_key!("SnapshotUpdateTest");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
@@ -360,24 +509,14 @@ async fn target_get_regression(
     executor
         .invoke_and_await_agent(&component, &agent_id, "stable_value", data_value!())
         .await?;
-    let target = executor
-        .update_component(&component.id, "it_agent_update_v2_release")
-        .await?;
+    let target = executor.update_component(&component.id, V2).await?;
     outage.affect(target.revision);
     let shared = failure.is_none();
     if let Some(error) = failure {
         outage.fail_next_get(target.revision, error);
     } else {
         // The binary is small, but its initial memory is larger than the executor's budget.
-        let wasm = wat::parse_str("(component (core module (memory 65536 65536 shared)))")?;
-        let metadata =
-            golem_common::model::component_metadata::ComponentMetadata::analyse_component(
-                &wasm,
-                Vec::new(),
-                Default::default(),
-                Default::default(),
-                Default::default(),
-            )?;
+        let metadata = shared_memory_metadata("(memory 65536 65536 shared)")?;
         assert!(metadata.has_shared_linear_memory());
         assert_eq!(
             metadata.initial_linear_memory_bytes(),
@@ -389,14 +528,13 @@ async fn target_get_regression(
         .auto_update_worker(&worker_id, target.revision, false)
         .await?;
     // Observe settlement before invoking again: a fresh invocation must not drive recovery.
-    let expected_counts = if shared {
-        UpdateCounts::new(0, 0, 1)
-    } else {
-        UpdateCounts::new(0, 1, 0)
-    };
+    let expected_counts = if shared { ONE_FAILED } else { ONE_SUCCEEDED };
     let metadata = executor
         .wait_for_update_counts(&worker_id, expected_counts, SETTLE_TIMEOUT)
         .await?;
+
+    // A shared target is refused before its fetch; a failed fetch is retried once, without
+    // a resume.
     assert_eq!(metadata.retry_count, 0);
     assert_eq!(
         metadata.component_revision,
@@ -409,10 +547,7 @@ async fn target_get_regression(
     assert_eq!(outage.target_gets(), if shared { 0 } else { 2 });
     assert_eq!(outage.refused(), if shared { 0 } else { 1 });
     if shared {
-        let details = metadata.updates.iter().find_map(|record| match record {
-            UpdateRecord::FailedUpdate(update) => update.details.as_deref(),
-            _ => None,
-        });
+        let details = failed_updates(&metadata).find_map(|update| update.details.as_deref());
         assert_eq!(
             details,
             Some(
@@ -420,17 +555,19 @@ async fn target_get_regression(
             )
         );
     }
+
+    // The agent keeps its state and works on, with no invocation error.
     let value = executor
-        .invoke_and_await_agent(&component, &agent_id, "accumulated_value", data_value!())
+        .invoke_and_await_typed::<u32>(&component, &agent_id, "accumulated_value", data_value!())
         .await?;
-    assert_eq!(value.into_typed::<u32>()?, 10);
+    assert_eq!(value, 10);
     executor
         .invoke_and_await_agent(&component, &agent_id, "stable_value", data_value!())
         .await?;
     let value = executor
-        .invoke_and_await_agent(&component, &agent_id, "accumulated_value", data_value!())
+        .invoke_and_await_typed::<u32>(&component, &agent_id, "accumulated_value", data_value!())
         .await?;
-    assert_eq!(value.into_typed::<u32>()?, 20);
+    assert_eq!(value, 20);
     let metadata = executor.get_worker_metadata(&worker_id).await?;
     assert_eq!(UpdateCounts::of(&metadata), expected_counts);
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
@@ -470,7 +607,7 @@ async fn restart_target_get_retries_update_without_resume(
         deps,
         agent_update_v1,
         Some(WorkerExecutorError::Interrupted {
-            kind: golem_service_base::error::worker_executor::InterruptKind::Restart,
+            kind: InterruptKind::Restart,
         }),
     )
     .await
@@ -495,85 +632,56 @@ async fn refused_shared_target_readmits_the_next_queued_target(
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
     let outage = Arc::new(ComponentServiceOutage::default());
-    let executor = start_with_overrides(
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_overrides(
         deps,
-        &context,
-        TestExecutorOverrides {
-            configure: Some(Arc::new(|config| {
-                config.memory.system_memory_override = Some(1024 * 1024 * 1024);
-            })),
-            ..Default::default()
-        }
-        .with_component_service_outage(&outage),
+        last_unique_id,
+        agent_update_v1,
+        memory_budget_overrides(&outage),
     )
     .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v1)
-        .store()
-        .await?;
-    let agent_id = agent_key!("SnapshotUpdateTest");
     let mut http_server = TestHttpServer::start().await;
-    let worker_id = executor
-        .start_agent_with(
-            &component.id,
-            agent_id.clone(),
-            HashMap::from([("PORT".to_string(), http_server.port().to_string())]),
-            Vec::new(),
-        )
-        .await?;
+    let UpdateAgent {
+        agent_id,
+        worker_id,
+    } = start_snapshot_update_agent(&executor, &component, http_server.env()).await?;
     executor
         .invoke_and_await_agent(&component, &agent_id, "stable_value", data_value!())
         .await?;
+
     // An idle agent ignores an interrupt and restarts for an automatic update even with
     // `disable_wakeup`. Interrupt it while it runs, so both updates stay queued.
     let mut control = http_server.f1_control(903).await;
-    let executor_clone = executor.clone();
-    let component_clone = component.clone();
-    let agent_id_clone = agent_id.clone();
-    let invocation = spawn(async move {
-        executor_clone
-            .invoke_and_await_agent(
-                &component_clone,
-                &agent_id_clone,
-                "blocking_stable",
-                data_value!(903u64),
-            )
-            .await
-    });
+    let invocation = executor.spawn_invoke_and_await(
+        &component,
+        &agent_id,
+        "blocking_stable",
+        data_value!(903u64),
+    );
     control.await_reached().await;
     executor.interrupt(&worker_id).await?;
     control.resume();
     let _ = invocation.await?;
     executor
-        .wait_for_status(
-            &worker_id,
-            AgentStatus::Interrupted,
-            Duration::from_secs(10),
-        )
+        .wait_for_status(&worker_id, AgentStatus::Interrupted, STATUS_TIMEOUT)
         .await?;
-    let shared = executor
-        .update_component(&component.id, "it_agent_update_v2_release")
-        .await?;
-    let supported = executor
-        .update_component(&component.id, "it_agent_update_v2_release")
-        .await?;
+
+    // Queue a shared target, then a supported target, as two revisions of the same wasm.
+    let shared = executor.update_component(&component.id, V2).await?;
+    let supported = executor.update_component(&component.id, V2).await?;
     let mut memories = Vec::new();
     for (revision, memory) in [
         (shared.revision, "(memory 65536 65536 shared)"),
         (supported.revision, "(memory 65536 65536)"),
     ] {
-        let wasm = wat::parse_str(format!("(component (core module {memory}))"))?;
-        let metadata =
-            golem_common::model::component_metadata::ComponentMetadata::analyse_component(
-                &wasm,
-                Vec::new(),
-                Default::default(),
-                Default::default(),
-                Default::default(),
-            )?;
-        memories.push((revision, metadata.memories().to_vec()));
+        memories.push((
+            revision,
+            shared_memory_metadata(memory)?.memories().to_vec(),
+        ));
     }
     outage.set_shared_metadata(memories);
     executor
@@ -586,6 +694,8 @@ async fn refused_shared_target_readmits_the_next_queued_target(
         UpdateCounts::of(&executor.get_worker_metadata(&worker_id).await?),
         UpdateCounts::new(2, 0, 0)
     );
+
+    // The resume refuses the shared target and admits the supported one.
     let resume_executor = executor.clone();
     let resume_id = worker_id.clone();
     let resume = spawn(async move { resume_executor.resume(&resume_id, true).await });
@@ -593,9 +703,10 @@ async fn refused_shared_target_readmits_the_next_queued_target(
         .wait_for_update_counts(&worker_id, UpdateCounts::new(1, 0, 1), SETTLE_TIMEOUT)
         .await?;
     assert_eq!(metadata.component_revision, component.revision);
+
     // The supported target also requires 4 GiB. It cannot fit the 1 GiB budget, so its
     // component must never be loaded using the source's smaller reservation.
-    tokio::time::sleep(Duration::from_millis(750)).await;
+    tokio::time::sleep(NO_FETCH_WINDOW).await;
     let gets = outage.gets();
     assert_eq!(gets.get(&shared.revision).copied().unwrap_or(0), 0);
     assert_eq!(gets.get(&supported.revision).copied().unwrap_or(0), 0);
@@ -620,70 +731,56 @@ async fn an_unavailable_component_service_delays_the_update_and_fails_nothing(
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
     let outage = Arc::new(ComponentServiceOutage::default());
-    let executor = start_with_overrides(
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_overrides(
         deps,
-        &context,
+        last_unique_id,
+        agent_update_v1,
         TestExecutorOverrides::default().with_component_service_outage(&outage),
     )
     .await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v1)
-        .store()
-        .await?;
     let agent_id = agent_key!("UpdateTest");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
+    let updated_component = executor.update_component(&component.id, V2).await?;
 
-    let updated_component = executor
-        .update_component(&component.id, "it_agent_update_v2_release")
-        .await?;
+    // Request the update while the component service is down for the target.
     outage.begin(updated_component.revision);
     executor
         .auto_update_worker(&worker_id, updated_component.revision, false)
         .await?;
-    let polled = (&executor, &worker_id, &outage);
-    let during = tokio::time::timeout(
-        Duration::from_secs(60),
-        futures::StreamExt::into_future(futures::StreamExt::boxed(
-            futures::TryStreamExt::try_skip_while(
-                futures::StreamExt::then(
-                    futures::stream::repeat(polled),
-                    |(executor, worker_id, _)| async move {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        executor.get_worker_metadata(worker_id).await
-                    },
-                ),
-                |metadata| {
-                    futures::future::ready(Ok(!(polled.2.refused() > 0
-                        && metadata.last_error.as_deref().is_some_and(|error| {
-                            error.contains("component service is unavailable")
-                        }))))
-                },
-            ),
-        )),
-    )
-    .await?
-    .0
-    .expect("the metadata polls do not end")?;
+    let during = executor
+        .wait_for_metadata(
+            &worker_id,
+            RECOVERY_RETRY_TIMEOUT,
+            "a refused fetch of the unavailable target",
+            |metadata| {
+                outage.refused() > 0
+                    && metadata
+                        .last_error
+                        .as_deref()
+                        .is_some_and(|error| error.contains("component service is unavailable"))
+            },
+        )
+        .await?;
+
+    // After the outage, a resume applies the update.
     outage.end();
     executor.resume(&worker_id, true).await?;
     executor
-        .wait_for_component_revision(
-            &worker_id,
-            updated_component.revision,
-            Duration::from_secs(30),
-        )
+        .wait_for_component_revision(&worker_id, updated_component.revision, SETTLE_TIMEOUT)
         .await?;
     let metadata = executor.get_worker_metadata(&worker_id).await?;
 
     assert_eq!(during.component_revision, component.revision);
     assert_eq!(UpdateCounts::of(&during), UpdateCounts::new(1, 0, 0));
     assert_eq!(metadata.component_revision, updated_component.revision);
-    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), ONE_SUCCEEDED);
     Ok(())
 }
 
@@ -698,19 +795,18 @@ async fn a_failure_at_the_update_point_fails_the_update_once_and_keeps_the_sourc
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
     let outage = Arc::new(ComponentServiceOutage::default());
-    let executor = start_with_overrides(
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_overrides(
         deps,
-        &context,
+        last_unique_id,
+        agent_update_v1,
         TestExecutorOverrides::default().with_component_service_outage(&outage),
     )
     .await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v1)
-        .store()
-        .await?;
     let agent_id = agent_key!("SnapshotUpdateTest");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
@@ -721,44 +817,40 @@ async fn a_failure_at_the_update_point_fails_the_update_once_and_keeps_the_sourc
             .await?;
     }
 
-    let updated_component = executor
-        .update_component(&component.id, "it_agent_update_v2_release")
-        .await?;
+    // The target's metadata is lost once its component was fetched.
+    let updated_component = executor.update_component(&component.id, V2).await?;
     outage.lose_metadata_after_get(updated_component.revision);
     executor
         .auto_update_worker(&worker_id, updated_component.revision, false)
         .await?;
     let metadata = executor
-        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 0, 1), SETTLE_TIMEOUT)
+        .wait_for_update_counts(&worker_id, ONE_FAILED, SETTLE_TIMEOUT)
         .await?;
-    let details = metadata
-        .updates
-        .iter()
-        .find_map(|record| match record {
-            UpdateRecord::FailedUpdate(update) => update.details.clone(),
-            _ => None,
-        })
+    let details = failed_updates(&metadata)
+        .find_map(|update| update.details.clone())
         .unwrap_or_default();
 
+    // The update fails with its code, and the agent stays on the source.
     assert!(details.starts_with("UPDATE_TARGET_NOT_FOUND"), "{details}");
     assert!(outage.refused() > 0);
     assert_eq!(metadata.component_revision, component.revision);
 
+    // The agent keeps the state that the source built, and the failure is not repeated.
     let accumulated = executor
-        .invoke_and_await_agent(&component, &agent_id, "accumulated_value", data_value!())
+        .invoke_and_await_typed::<u32>(&component, &agent_id, "accumulated_value", data_value!())
         .await?;
-    assert_eq!(accumulated.into_typed::<u32>()?, 20);
+    assert_eq!(accumulated, 20);
     executor
         .invoke_and_await_agent(&component, &agent_id, "stable_value", data_value!())
         .await?;
     let accumulated = executor
-        .invoke_and_await_agent(&component, &agent_id, "accumulated_value", data_value!())
+        .invoke_and_await_typed::<u32>(&component, &agent_id, "accumulated_value", data_value!())
         .await?;
     let metadata = executor.get_worker_metadata(&worker_id).await?;
 
-    assert_eq!(accumulated.into_typed::<u32>()?, 30);
+    assert_eq!(accumulated, 30);
     assert_eq!(metadata.component_revision, component.revision);
-    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 0, 1));
+    assert_eq!(UpdateCounts::of(&metadata), ONE_FAILED);
     Ok(())
 }
 
@@ -774,63 +866,53 @@ async fn an_unavailable_component_service_at_a_host_call_update_point_retries_an
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
     let outage = Arc::new(ComponentServiceOutage::default());
-    let executor = start_with_overrides(
+    let mut http_server = TestHttpServer::start().await;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_overrides(
         deps,
-        &context,
+        last_unique_id,
+        agent_update_v1,
         TestExecutorOverrides::default().with_component_service_outage(&outage),
     )
     .await?;
-
-    let mut http_server = TestHttpServer::start().await;
-    let mut env = HashMap::new();
-    env.insert("PORT".to_string(), http_server.port().to_string());
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v1)
-        .store()
-        .await?;
     let agent_id = agent_key!("UpdateTest");
     let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
+        .start_agent_with(
+            &component.id,
+            agent_id.clone(),
+            http_server.env(),
+            Vec::new(),
+        )
         .await?;
+    let updated_component = executor.update_component(&component.id, V2).await?;
 
-    let updated_component = executor
-        .update_component(&component.id, "it_agent_update_v2_release")
-        .await?;
-
-    let executor_clone = executor.clone();
-    let component_clone = component.clone();
-    let agent_id_clone = agent_id.clone();
+    // Request the update while `f1` is held, with the target's metadata unavailable once its
+    // component was fetched.
     let mut control = http_server.f1_control(100).await;
-    let fiber = spawn(
-        async move {
-            executor_clone
-                .invoke_and_await_agent(&component_clone, &agent_id_clone, "f1", data_value!(50u64))
-                .await
-        }
-        .in_current_span(),
-    );
+    let fiber = executor.spawn_invoke_and_await(&component, &agent_id, "f1", data_value!(50u64));
     control.await_reached().await;
-
     outage.make_metadata_unavailable_after_get(updated_component.revision);
     executor
         .auto_update_worker(&worker_id, updated_component.revision, false)
         .await?;
-    tokio::time::timeout(Duration::from_secs(60), async {
-        loop {
-            let metadata = executor.get_worker_metadata(&worker_id).await?;
-            if outage.refused() > 0 && metadata.last_error_kind == Some(OplogErrorKind::Recovery) {
-                break anyhow::Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await??;
+    executor
+        .wait_for_metadata(
+            &worker_id,
+            RECOVERY_RETRY_TIMEOUT,
+            "a refused recovery",
+            |metadata| {
+                outage.refused() > 0 && metadata.last_error_kind == Some(OplogErrorKind::Recovery)
+            },
+        )
+        .await?;
     let during = executor.get_worker_metadata(&worker_id).await?;
-    outage.end();
 
+    // After the outage, the restarted `f1` runs to its end on the target.
+    outage.end();
     control.resume();
     let mut control2 = http_server.f1_control(110).await;
     control2.await_reached().await;
@@ -838,27 +920,26 @@ async fn an_unavailable_component_service_at_a_host_call_update_point_retries_an
     let result = fiber.await??;
     let metadata = executor.get_worker_metadata(&worker_id).await?;
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let error_count = |kind: OplogErrorKind| {
-        oplog
-            .iter()
-            .filter(|entry| {
-                matches!(&entry.entry, PublicOplogEntry::Error(params) if params.kind == kind)
-            })
-            .count()
-    };
-    let invocation_errors = error_count(OplogErrorKind::Invocation);
-    let recovery_errors = error_count(OplogErrorKind::Recovery);
-
+    let invocation_errors = oplog.count_of(|entry| {
+        matches!(entry, PublicOplogEntry::Error(params) if params.kind == OplogErrorKind::Invocation)
+    });
+    let recovery_errors = oplog.count_of(|entry| {
+        matches!(entry, PublicOplogEntry::Error(params) if params.kind == OplogErrorKind::Recovery)
+    });
     drop(executor);
     http_server.abort();
 
+    // During the outage the agent retried through recovery, on the source, with the update
+    // pending.
     assert_eq!(during.last_error_kind, Some(OplogErrorKind::Recovery));
     assert!(recovery_errors > 0);
     assert_eq!(during.component_revision, component.revision);
     assert_eq!(UpdateCounts::of(&during), UpdateCounts::new(1, 0, 0));
+
+    // The invocation recorded no error and finished on the target.
     assert_eq!(invocation_errors, 0);
     assert_eq!(result.into_typed::<u64>()?, 150);
     assert_eq!(metadata.component_revision, updated_component.revision);
-    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), ONE_SUCCEEDED);
     Ok(())
 }

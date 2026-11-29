@@ -13,8 +13,14 @@
 // limitations under the License.
 
 use super::*;
+use golem_common::model::IdempotencyKey;
+use golem_common::model::oplog::{ReplayStep, StartIdentityField};
+use golem_test_framework::dsl::{CALL_TIMEOUT, within};
+use golem_worker_executor_test_utils::{ReplayAdmissionStage, Teardown};
 use pretty_assertions::{assert_eq, assert_ne};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use test_r::{inherit_test_dep, test, timeout};
+use tokio_util::task::AbortOnDropHandle;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -40,6 +46,18 @@ inherit_test_dep!(
 );
 inherit_test_dep!(Tracing);
 
+const ONE_PENDING: UpdateCounts = UpdateCounts::new(1, 0, 0);
+const ONE_SUCCEEDED: UpdateCounts = UpdateCounts::new(0, 1, 0);
+const ONE_FAILED: UpdateCounts = UpdateCounts::new(0, 0, 1);
+
+/// The `f1` call value that the first run of a running `f1` holds at.
+const HELD_F1_VALUE: u64 = 100;
+/// The `f1` call value that `f1` holds at after the update restarted it.
+const RESTARTED_F1_VALUE: u64 = 110;
+
+/// How long a test watches an interrupted agent for a wake-up that must not happen.
+const NO_WAKEUP_WINDOW: Duration = Duration::from_secs(2);
+
 #[test]
 #[tracing::instrument]
 async fn auto_update_on_running(
@@ -48,77 +66,52 @@ async fn auto_update_on_running(
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
     let mut http_server = TestHttpServer::start().await;
-    let mut env = HashMap::new();
-    env.insert("PORT".to_string(), http_server.port().to_string());
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v1)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_update_v1).await?;
     let agent_id = agent_key!("UpdateTest");
     let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
+        .start_agent_with(
+            &component.id,
+            agent_id.clone(),
+            http_server.env(),
+            Vec::new(),
+        )
         .await?;
-    let mut _log_output_guards = Vec::new();
-    _log_output_guards.push(executor.log_output_scoped(&worker_id).await?);
+    let _logs = executor.log_output_scoped(&worker_id).await?;
+    let updated_component = executor.update_component(&component.id, V2).await?;
 
-    let updated_component = executor
-        .update_component(&component.id, "it_agent_update_v2_release")
-        .await?;
-    info!(
-        "Updated component to version {}",
-        updated_component.revision
-    );
-
-    let executor_clone = executor.clone();
-    let component_clone = component.clone();
-    let agent_id_clone = agent_id.clone();
-
-    let mut control = http_server.f1_control(100).await;
-    let fiber = spawn(
-        async move {
-            executor_clone
-                .invoke_and_await_agent(&component_clone, &agent_id_clone, "f1", data_value!(50u64))
-                .await
-        }
-        .in_current_span(),
-    );
-
+    // Update the agent while `f1` is held, then let the restarted `f1` run to its end.
+    let mut control = http_server.f1_control(HELD_F1_VALUE).await;
+    let fiber = executor.spawn_invoke_and_await(&component, &agent_id, "f1", data_value!(50u64));
     control.await_reached().await;
     executor
         .auto_update_worker(&worker_id, updated_component.revision, false)
         .await?;
-
     control.resume();
-    let mut control2 = http_server.f1_control(110).await;
-
+    let mut control2 = http_server.f1_control(RESTARTED_F1_VALUE).await;
     control2.await_reached().await;
-    let mut _log_output_guards = Vec::new();
-    _log_output_guards.push(executor.log_output_scoped(&worker_id).await?);
+    let _logs_after_restart = executor.log_output_scoped(&worker_id).await?;
     control2.resume();
-
     let result = fiber.await??;
-    info!("result: {result:?}");
 
+    // Awaiting a result from f3 makes sure the metadata already contains the updates.
     executor
         .invoke_and_await_agent(&component, &agent_id, "f3", data_value!())
-        .await?; // awaiting a result from f3 to make sure the metadata already contains the updates
+        .await?;
     let metadata = executor.get_worker_metadata(&worker_id).await?;
-
     executor.check_oplog_is_queryable(&worker_id).await?;
-
     drop(executor);
     http_server.abort();
 
-    // Expectation: f1 is interrupted in the middle to update the worker, so it get restarted
-    // and eventually finishes with 150. The update is marked as a success.
+    // f1 is interrupted in the middle to update the worker, so it gets restarted and eventually
+    // finishes with 150. The update is marked as a success.
     assert_eq!(result.into_typed::<u64>()?, 150);
     assert_eq!(metadata.component_revision, updated_component.revision);
-    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), ONE_SUCCEEDED);
     Ok(())
 }
 
@@ -130,46 +123,32 @@ async fn auto_update_on_idle(
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v1)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_update_v1).await?;
     let agent_id = agent_key!("UpdateTest");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
-    let mut _log_output_guards = Vec::new();
-    _log_output_guards.push(executor.log_output_scoped(&worker_id).await?);
+    let _logs = executor.log_output_scoped(&worker_id).await?;
+    let updated_component = executor.update_component(&component.id, V2).await?;
 
-    let updated_component = executor
-        .update_component(&component.id, "it_agent_update_v2_release")
-        .await?;
-    info!(
-        "Updated component to version {}",
-        updated_component.revision
-    );
-
+    // The invocation queues behind the update.
     executor
         .auto_update_worker(&worker_id, updated_component.revision, false)
         .await?;
-
     let result = executor
-        .invoke_and_await_agent(&component, &agent_id, "f2", data_value!())
+        .invoke_and_await_typed::<u64>(&component, &agent_id, "f2", data_value!())
         .await?;
-
-    info!("result: {result:?}");
     let metadata = executor.get_worker_metadata(&worker_id).await?;
-
     executor.check_oplog_is_queryable(&worker_id).await?;
 
-    // Expectation: the worker has no history so the update succeeds and then calling f2 returns
-    // the current state which is 0
-    assert_eq!(result.into_typed::<u64>()?, 0);
+    // The worker has no history, so the update succeeds and f2 returns the current state, 0.
+    assert_eq!(result, 0);
     assert_eq!(metadata.component_revision, updated_component.revision);
-    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), ONE_SUCCEEDED);
     Ok(())
 }
 
@@ -181,7 +160,6 @@ async fn incompatible_http_timeout_update_rejects_and_recovers_queued_work(
     #[tagged_as("http_update_effect")] baseline: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     let requests = Arc::new(AtomicUsize::new(0));
     let observed = requests.clone();
     let router = Router::new().route(
@@ -196,26 +174,27 @@ async fn incompatible_http_timeout_update_rejects_and_recovers_queued_work(
     );
     let server = LocalHttpServer::serve(router).await?;
     let url = server.url("/message");
-    let context = TestContext::new(last_unique_id);
     let outage = Arc::new(ComponentServiceOutage::default());
-    let executor = start_with_overrides(
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start_with_overrides(
         deps,
-        &context,
+        last_unique_id,
+        baseline,
         TestExecutorOverrides::default().with_component_service_outage(&outage),
     )
     .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, baseline)
-        .store()
-        .await?;
     let id = agent_key!("HttpUpdateProbe", "http-history");
     let worker = executor.start_agent(&component.id, id.clone()).await?;
     let result = executor
-        .invoke_and_await_agent(&component, &id, "run", data_value!(url.clone()))
+        .invoke_and_await_typed::<String>(&component, &id, "run", data_value!(url.clone()))
         .await?;
-    assert_eq!(result.into_typed::<String>()?, "response-1");
+    assert_eq!(result, "response-1");
     assert_eq!(requests.load(Ordering::SeqCst), 1);
 
+    // An agent without HTTP history takes the update.
     let control_id = agent_key!("HttpUpdateProbe", "no-http-history");
     let control = executor
         .start_agent(&component.id, control_id.clone())
@@ -227,14 +206,16 @@ async fn incompatible_http_timeout_update_rejects_and_recovers_queued_work(
         .auto_update_worker(&control, updated.revision, false)
         .await?;
     let result = executor
-        .invoke_and_await_agent(&component, &control_id, "ping", data_value!())
+        .invoke_and_await_typed::<String>(&component, &control_id, "ping", data_value!())
         .await?;
-    assert_eq!(result.into_typed::<String>()?, "timeout");
+    assert_eq!(result, "timeout");
     assert_eq!(
         UpdateCounts::of(&executor.get_worker_metadata(&control).await?),
-        UpdateCounts::new(0, 1, 0)
+        ONE_SUCCEEDED
     );
 
+    // A ping queues behind the update of the agent with HTTP history while the target fetch is
+    // held.
     let FetchGate {
         entered: fetch_entered,
         release: release_fetch,
@@ -243,97 +224,88 @@ async fn incompatible_http_timeout_update_rejects_and_recovers_queued_work(
         .auto_update_worker(&worker, updated.revision, false)
         .await?;
     fetch_entered.await?;
-    let ping_key = golem_common::model::IdempotencyKey::fresh();
+    let ping_key = IdempotencyKey::fresh();
     let stored_ping_key = executor
         .external_invocation_key(&worker.agent_id, &ping_key, "ping")
         .await?;
     let mut result_wait = crate::invocation_waits::result_wait(&worker.agent_id, &stored_ping_key);
-    let ping = {
-        let executor = executor.clone();
-        let component = component.clone();
-        let id = id.clone();
-        let key = ping_key.clone();
-        tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-            executor
-                .invoke_and_await_agent_with_key(&component, &id, &key, "ping", data_value!())
-                .await
-        }))
-    };
+    let ping = AbortOnDropHandle::new(executor.spawn_invoke_and_await_with_key(
+        &component,
+        &id,
+        &ping_key,
+        "ping",
+        data_value!(),
+    ));
     result_wait.entered().await?;
     let queued = executor.get_worker_metadata(&worker).await?;
     assert_eq!(queued.pending_invocation_count, 1);
-    assert_eq!(UpdateCounts::of(&queued), UpdateCounts::new(1, 0, 0));
+    assert_eq!(UpdateCounts::of(&queued), ONE_PENDING);
+
+    // The update is rejected, and the queued ping runs on the source.
     release_fetch.send(()).unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(20), ping).await???;
+    let result = within(CALL_TIMEOUT, "the queued ping", ping).await???;
     assert_eq!(result.into_typed::<String>()?, "baseline");
     let metadata = executor.get_worker_metadata(&worker).await?;
     assert_eq!(metadata.component_revision, component.revision);
     assert_eq!(metadata.pending_invocation_count, 0);
-    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 0, 1));
-    assert!(metadata.updates.iter().any(|update| matches!(update,
-        UpdateRecord::FailedUpdate(update) if update.details.as_deref().is_some_and(|details|
-            details.starts_with("UPDATE_REPLAY_FAILED:")))));
+    assert_eq!(UpdateCounts::of(&metadata), ONE_FAILED);
+    assert!(failed_updates(&metadata).any(|update| {
+        update
+            .details
+            .as_deref()
+            .is_some_and(|details| details.starts_with("UPDATE_REPLAY_FAILED:"))
+    }));
     assert_eq!(requests.load(Ordering::SeqCst), 1);
     drop(executor);
 
+    // The restart uses the plain executor, without the component service outage.
     let executor = start(deps, &context).await?;
     let result = executor
-        .invoke_and_await_agent(&component, &id, "ping", data_value!())
+        .invoke_and_await_typed::<String>(&component, &id, "ping", data_value!())
         .await?;
-    assert_eq!(result.into_typed::<String>()?, "baseline");
+    assert_eq!(result, "baseline");
     assert_eq!(
         requests.load(Ordering::SeqCst),
         1,
         "completed replay must not repeat HTTP"
     );
+
+    // The oplog orders the update request, the queued ping and the rejection.
     let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
     let queued_ping = oplog
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::PendingAgentInvocation(params)
+        .first_index_of(|entry| {
+            matches!(entry, PublicOplogEntry::PendingAgentInvocation(params)
                 if matches!(&params.invocation,
                     PublicAgentInvocation::AgentMethodInvocation(method)
-                        if method.invocation_id == stored_ping_key) =>
-            {
-                Some(entry.oplog_index)
-            }
-            _ => None,
+                        if method.invocation_id == stored_ping_key))
         })
         .expect("the ping must be durably queued");
     let pending_update = oplog
-        .iter()
-        .find(|entry| matches!(entry.entry, PublicOplogEntry::PendingUpdate(_)))
-        .expect("the update must be enqueued")
-        .oplog_index;
+        .first_index_of(|entry| matches!(entry, PublicOplogEntry::PendingUpdate(_)))
+        .expect("the update must be enqueued");
     let failed_update = oplog
-        .iter()
-        .find(|entry| matches!(entry.entry, PublicOplogEntry::FailedUpdate(_)))
-        .expect("the update must be rejected")
-        .oplog_index;
+        .first_index_of(|entry| matches!(entry, PublicOplogEntry::FailedUpdate(_)))
+        .expect("the update must be rejected");
     assert!(pending_update < queued_ping && queued_ping < failed_update);
     assert_eq!(
-        oplog
-            .iter()
-            .filter(|entry| matches!(entry.entry, PublicOplogEntry::FailedUpdate(_)))
-            .count(),
+        oplog.count_of(|entry| matches!(entry, PublicOplogEntry::FailedUpdate(_))),
         1
     );
     for (method_name, expected_completions) in [("run", 1), ("ping", 2)] {
         assert_eq!(
-            oplog
-                .iter()
-                .filter(|entry| matches!(&entry.entry,
-                    PublicOplogEntry::AgentInvocationFinished(finished)
-                        if finished.method_name.as_deref() == Some(method_name)))
-                .count(),
+            oplog.count_of(|entry| matches!(entry,
+                PublicOplogEntry::AgentInvocationFinished(finished)
+                    if finished.method_name.as_deref() == Some(method_name))),
             expected_completions,
             "unexpected completion count for {method_name}"
         );
     }
+
+    // A fresh call makes a new HTTP request.
     let fresh = executor
-        .invoke_and_await_agent(&component, &id, "run", data_value!(url))
+        .invoke_and_await_typed::<String>(&component, &id, "run", data_value!(url))
         .await?;
-    assert_eq!(fresh.into_typed::<String>()?, "response-2");
+    assert_eq!(fresh, "response-2");
     assert_eq!(requests.load(Ordering::SeqCst), 2);
     executor.check_oplog_is_queryable(&worker).await?;
     Ok(())
@@ -348,55 +320,46 @@ async fn automatic_update_without_snapshot_falls_back_to_full_replay(
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v1)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_update_v1).await?;
     let agent_id = agent_key!("SnapshotUpdateTest");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
-
     let stable = executor
-        .invoke_and_await_agent(&component, &agent_id, "stable_value", data_value!())
+        .invoke_and_await_typed::<u32>(&component, &agent_id, "stable_value", data_value!())
         .await?;
-    assert_eq!(stable.into_typed::<u32>()?, 7);
-    let updated_component = executor
-        .update_component(&component.id, "it_agent_update_v2_release")
-        .await?;
+    assert_eq!(stable, 7);
+
+    let updated_component = executor.update_component(&component.id, V2).await?;
     executor
         .auto_update_worker(&worker_id, updated_component.revision, false)
         .await?;
-
     let metadata = executor
-        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 1, 0), SETTLE_TIMEOUT)
+        .wait_for_update_counts(&worker_id, ONE_SUCCEEDED, SETTLE_TIMEOUT)
         .await?;
+
+    // The update succeeds as a plain automatic update, without errors.
     assert_eq!(metadata.component_revision, updated_component.revision);
     assert_eq!(metadata.retry_count, 0);
     assert_eq!(metadata.last_error, None);
-    let success = metadata
-        .updates
-        .iter()
-        .find_map(|record| match record {
-            UpdateRecord::SuccessfulUpdate(update) => Some(update),
-            _ => None,
-        })
+    let success = successful_updates(&metadata)
+        .next()
         .expect("automatic fallback must record a successful terminal outcome");
     assert_eq!(success.mode, AgentUpdateMode::Automatic);
     assert!(success.snapshot_assisted_details.is_none());
 
+    // The full replay rebuilt the state, and the oplog records one success and no error.
     let source = executor
-        .invoke_and_await_agent(&component, &agent_id, "pre_snapshot_value", data_value!())
+        .invoke_and_await_typed::<u32>(&component, &agent_id, "pre_snapshot_value", data_value!())
         .await?;
-    assert_eq!(source.into_typed::<u32>()?, 2);
+    assert_eq!(source, 2);
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     assert_eq!(
-        oplog
-            .iter()
-            .filter(|entry| matches!(entry.entry, PublicOplogEntry::SuccessfulUpdate(_)))
-            .count(),
+        oplog.count_of(|entry| matches!(entry, PublicOplogEntry::SuccessfulUpdate(_))),
         1
     );
     assert!(
@@ -420,22 +383,16 @@ async fn an_interrupt_during_the_full_replay_of_a_pending_automatic_update_of_an
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
     let http_server = TestHttpServer::start().await;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v1)
-        .store()
-        .await?;
-    let agent_id = agent_key!("SnapshotUpdateTest");
-    let worker_id = executor
-        .start_agent_with(
-            &component.id,
-            agent_id.clone(),
-            HashMap::from([("PORT".to_string(), http_server.port().to_string())]),
-            Vec::new(),
-        )
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_update_v1).await?;
+    let UpdateAgent {
+        agent_id,
+        worker_id,
+    } = start_snapshot_update_agent(&executor, &component, http_server.env()).await?;
     executor
         .invoke_and_await_agent(
             &component,
@@ -444,43 +401,53 @@ async fn an_interrupt_during_the_full_replay_of_a_pending_automatic_update_of_an
             data_value!(903u64),
         )
         .await?;
-    let target = executor
-        .update_component(&component.id, "it_agent_update_v2_release")
-        .await?;
+    let target = executor.update_component(&component.id, V2).await?;
 
+    // Interrupt the agent while the update's replay is held at the HTTP call.
     let mut replaying = executor.gate_next_replay_access_admission(
         &worker_id.agent_id,
         "client::send",
-        golem_worker_executor_test_utils::ReplayAdmissionStage::BeforeScope,
+        ReplayAdmissionStage::BeforeScope,
     );
     executor
         .auto_update_worker(&worker_id, target.revision, false)
         .await?;
-    tokio::time::timeout(Duration::from_secs(30), replaying.entered()).await?;
-    let interrupt = executor.interrupt(&worker_id);
-    let interrupted_while_held = tokio::time::timeout(Duration::from_secs(10), interrupt).await;
+    within(
+        SETTLE_TIMEOUT,
+        "the replay to reach the HTTP call",
+        replaying.entered(),
+    )
+    .await?;
+    let interrupted_while_held = within(
+        STATUS_TIMEOUT,
+        "the interrupt",
+        executor.interrupt(&worker_id),
+    )
+    .await;
     let while_held = executor.get_worker_metadata(&worker_id).await?;
     replaying.release();
     executor
-        .wait_for_component_revision(&worker_id, target.revision, Duration::from_secs(30))
+        .wait_for_component_revision(&worker_id, target.revision, SETTLE_TIMEOUT)
         .await?;
     let updated = executor
-        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 1, 0), SETTLE_TIMEOUT)
+        .wait_for_update_counts(&worker_id, ONE_SUCCEEDED, SETTLE_TIMEOUT)
         .await?;
-    let (descriptions, _) = update_entries(&executor, &worker_id).await?;
+    let UpdateEntries { descriptions, .. } = update_entries(&executor, &worker_id).await?;
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     let stable = executor
-        .invoke_and_await_agent(&component, &agent_id, "stable_value", data_value!())
-        .await?
-        .into_typed::<u32>()?;
+        .invoke_and_await_typed::<u32>(&component, &agent_id, "stable_value", data_value!())
+        .await?;
 
+    // The interrupt returns at once and the idle agent stays idle with its update pending.
     assert!(
         matches!(interrupted_while_held, Ok(Ok(()))),
         "{interrupted_while_held:?}"
     );
     assert_eq!(while_held.status, AgentStatus::Idle);
-    assert_eq!(UpdateCounts::of(&while_held), UpdateCounts::new(1, 0, 0));
+    assert_eq!(UpdateCounts::of(&while_held), ONE_PENDING);
     assert_eq!(while_held.component_revision, component.revision);
+
+    // The plain automatic update completes and the agent keeps working on the target.
     assert_eq!(updated.status, AgentStatus::Idle);
     assert_eq!(updated.component_revision, target.revision);
     assert!(all_automatic(&descriptions), "{descriptions:?}");
@@ -519,60 +486,45 @@ async fn failing_auto_update_on_idle(
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
     let http_server = TestHttpServer::start().await;
-    let mut env = HashMap::new();
-
-    env.insert("PORT".to_string(), http_server.port().to_string());
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v1)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_update_v1).await?;
     let agent_id = agent_key!("UpdateTest");
     let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
+        .start_agent_with(
+            &component.id,
+            agent_id.clone(),
+            http_server.env(),
+            Vec::new(),
+        )
         .await?;
-    let mut _log_output_guards = Vec::new();
-    _log_output_guards.push(executor.log_output_scoped(&worker_id).await?);
-
-    let updated_component = executor
-        .update_component(&component.id, "it_agent_update_v2_release")
-        .await?;
-    info!(
-        "Updated component to version {}",
-        updated_component.revision
-    );
-
+    let _logs = executor.log_output_scoped(&worker_id).await?;
+    let updated_component = executor.update_component(&component.id, V2).await?;
     executor
         .invoke_and_await_agent(&component, &agent_id, "f1", data_value!(0u64))
         .await?;
 
+    // The invocation queues behind the update.
     executor
         .auto_update_worker(&worker_id, updated_component.revision, false)
         .await?;
-
     let result = executor
-        .invoke_and_await_agent(&component, &agent_id, "f2", data_value!())
+        .invoke_and_await_typed::<u64>(&component, &agent_id, "f2", data_value!())
         .await?;
-
-    info!("result: {result:?}");
     let metadata = executor.get_worker_metadata(&worker_id).await?;
-
     executor.check_oplog_is_queryable(&worker_id).await?;
-
     drop(executor);
     http_server.abort();
 
-    // Expectation: we finish executing f1 which returns with 300. Then we try updating, but the
-    // updated f1 would return 150 which we detect as a divergence and fail the update. After this
-    // f2's original version is executed which returns random u64.
-    assert_ne!(result.clone().into_typed::<u64>()?, 150);
-    assert_ne!(result.into_typed::<u64>()?, 300);
+    // f1 finished with 300. The updated f1 would return 150, which is detected as a divergence,
+    // so the update fails. After this f2's original version runs, which returns a random u64.
+    assert_ne!(result, 150);
+    assert_ne!(result, 300);
     assert_eq!(metadata.component_revision, ComponentRevision::INITIAL);
-    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 0, 1));
+    assert_eq!(UpdateCounts::of(&metadata), ONE_FAILED);
     Ok(())
 }
 
@@ -584,57 +536,39 @@ async fn auto_update_on_idle_with_non_diverging_history(
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v1)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_update_v1).await?;
     let agent_id = agent_key!("UpdateTest");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
-
-    let mut _log_output_guards = Vec::new();
-    _log_output_guards.push(executor.log_output_scoped(&worker_id).await?);
-
-    let updated_component = executor
-        .update_component(&component.id, "it_agent_update_v2_release")
+    let _logs = executor.log_output_scoped(&worker_id).await?;
+    let updated_component = executor.update_component(&component.id, V2).await?;
+    executor
+        .invoke_and_await_agent(&component, &agent_id, "f3", data_value!())
         .await?;
-
-    info!(
-        "Updated component to version {}",
-        updated_component.revision
-    );
-
     executor
         .invoke_and_await_agent(&component, &agent_id, "f3", data_value!())
         .await?;
 
-    executor
-        .invoke_and_await_agent(&component, &agent_id, "f3", data_value!())
-        .await?;
-
+    // The invocation queues behind the update.
     executor
         .auto_update_worker(&worker_id, updated_component.revision, false)
         .await?;
-
     let result = executor
-        .invoke_and_await_agent(&component, &agent_id, "f4", data_value!())
+        .invoke_and_await_typed::<u64>(&component, &agent_id, "f4", data_value!())
         .await?;
-
-    info!("result: {result:?}");
     let metadata = executor.get_worker_metadata(&worker_id).await?;
-
     executor.check_oplog_is_queryable(&worker_id).await?;
 
-    // Expectation: the f3 function is not changing between the versions, so we can safely
-    // update the component and call f4 which only exists in the new version.
-    // the current state which is 0
-    assert_eq!(result.into_typed::<u64>()?, 11);
+    // f3 does not change between the versions, so the update succeeds, and f4, which only
+    // exists in the new version, can be called.
+    assert_eq!(result, 11);
     assert_eq!(metadata.component_revision, updated_component.revision);
-    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), ONE_SUCCEEDED);
     Ok(())
 }
 
@@ -646,83 +580,56 @@ async fn failing_auto_update_on_running(
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
     let mut http_server = TestHttpServer::start().await;
-    let mut env = HashMap::new();
-    env.insert("PORT".to_string(), http_server.port().to_string());
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v1)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_update_v1).await?;
     let agent_id = agent_key!("UpdateTest");
     let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
+        .start_agent_with(
+            &component.id,
+            agent_id.clone(),
+            http_server.env(),
+            Vec::new(),
+        )
         .await?;
-    let mut _log_output_guards = Vec::new();
-    _log_output_guards.push(executor.log_output_scoped(&worker_id).await?);
-
-    let updated_component = executor
-        .update_component(&component.id, "it_agent_update_v2_release")
-        .await?;
-    info!(
-        "Updated component to version {}",
-        updated_component.revision
-    );
-
+    let _logs = executor.log_output_scoped(&worker_id).await?;
+    let updated_component = executor.update_component(&component.id, V2).await?;
     let _ = executor
         .invoke_and_await_agent(&component, &agent_id, "f2", data_value!())
         .await?;
 
-    let executor_clone = executor.clone();
-    let component_clone = component.clone();
-    let agent_id_clone = agent_id.clone();
-
-    let mut control = http_server.f1_control(100).await;
-    let fiber = spawn(
-        async move {
-            executor_clone
-                .invoke_and_await_agent(&component_clone, &agent_id_clone, "f1", data_value!(20u64))
-                .await
-        }
-        .in_current_span(),
-    );
-
+    // Update the agent while `f1` is held, then let the restarted `f1` run to its end.
+    let mut control = http_server.f1_control(HELD_F1_VALUE).await;
+    let fiber = executor.spawn_invoke_and_await(&component, &agent_id, "f1", data_value!(20u64));
     control.await_reached().await;
     executor
         .auto_update_worker(&worker_id, updated_component.revision, false)
         .await?;
-
     control.resume();
-    let mut control2 = http_server.f1_control(110).await;
-
+    let mut control2 = http_server.f1_control(RESTARTED_F1_VALUE).await;
     control2.await_reached().await;
-    let mut _log_output_guards = Vec::new();
-    _log_output_guards.push(executor.log_output_scoped(&worker_id).await?);
+    let _logs_after_restart = executor.log_output_scoped(&worker_id).await?;
     control2.resume();
-
     let result = fiber.await??;
-    info!("result: {result:?}");
 
+    // Awaiting a result from f3 makes sure the metadata already contains the updates.
     executor
         .invoke_and_await_agent(&component, &agent_id, "f3", data_value!())
-        .await?; // awaiting a result from f3 to make sure the metadata already contains the updates
+        .await?;
     let metadata = executor.get_worker_metadata(&worker_id).await?;
-
     executor.check_oplog_is_queryable(&worker_id).await?;
-
     drop(executor);
     http_server.abort();
 
-    // Expectation: f1 is interrupted in the middle to update the worker, so it get restarted
-    // and tries to get updated, but it fails because f2 was previously executed, and it is
-    // diverging from the new version. The update is marked as a failure and the invocation continues
-    // with the original version, resulting in 300.
+    // f1 is interrupted in the middle to update the worker, so it gets restarted and tries to
+    // get updated, but the update fails because the earlier f2 diverges from the new version.
+    // The invocation continues with the original version, resulting in 300.
     assert_eq!(result.into_typed::<u64>()?, 300);
     assert_eq!(metadata.component_revision, ComponentRevision::INITIAL);
-    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 0, 1));
+    assert_eq!(UpdateCounts::of(&metadata), ONE_FAILED);
     Ok(())
 }
 
@@ -734,67 +641,47 @@ async fn auto_update_on_idle_to_non_existing(
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v1)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_update_v1).await?;
     let agent_id = agent_key!("UpdateTest");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
-    let mut _log_output_guards = Vec::new();
-    _log_output_guards.push(executor.log_output_scoped(&worker_id).await?);
+    let _logs = executor.log_output_scoped(&worker_id).await?;
+    let updated_component = executor.update_component(&component.id, V2).await?;
 
-    let updated_component = executor
-        .update_component(&component.id, "it_agent_update_v2_release")
-        .await?;
-    info!(
-        "Updated component to version {}",
-        updated_component.revision
-    );
-
+    // The invocation queues behind the update.
     executor
         .auto_update_worker(&worker_id, updated_component.revision, false)
         .await?;
-
     let result1 = executor
-        .invoke_and_await_agent(&component, &agent_id, "f2", data_value!())
+        .invoke_and_await_typed::<u64>(&component, &agent_id, "f2", data_value!())
         .await?;
 
-    // Now we try to update to version target_version + 1, which does not exist.
+    // The next revision does not exist. The update to it fails, and the agent stays on the
+    // first target and keeps answering invocations.
     executor
         .auto_update_worker(&worker_id, updated_component.revision.next()?, false)
         .await?;
-
-    // We expect this update to fail, and the component to remain on `target_version` and remain
-    // responsible to further invocations:
-
     let result2 = executor
-        .invoke_and_await_agent(&component, &agent_id, "f2", data_value!())
+        .invoke_and_await_typed::<u64>(&component, &agent_id, "f2", data_value!())
         .await?;
-
     let metadata = executor.get_worker_metadata(&worker_id).await?;
     executor.check_oplog_is_queryable(&worker_id).await?;
 
-    // Expectation: the worker has no history so the update succeeds and then calling f2 returns
-    // the current state which is 0
-    assert_eq!(result1.into_typed::<u64>()?, 0);
-    assert_eq!(result2.into_typed::<u64>()?, 0);
+    // The worker has no history, so the first update succeeds and f2 returns the current
+    // state, 0.
+    assert_eq!(result1, 0);
+    assert_eq!(result2, 0);
     assert_eq!(metadata.component_revision, updated_component.revision);
     assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 1));
-    let failed = metadata
-        .updates
-        .iter()
-        .find_map(|record| match record {
-            UpdateRecord::FailedUpdate(update) => update.details.clone(),
-            _ => None,
-        })
+    let failed = failed_updates(&metadata)
+        .find_map(|update| update.details.clone())
         .unwrap_or_default();
     assert!(failed.starts_with("UPDATE_TARGET_NOT_FOUND: "), "{failed}");
-
     Ok(())
 }
 
@@ -807,97 +694,72 @@ async fn update_component_revision_environment_variable(
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v1)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_update_v1).await?;
     let agent_id = agent_key!("RevisionEnvAgent");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
-
-    {
-        let result = executor
-            .invoke_and_await_agent(
-                &component,
-                &agent_id,
-                "get_revision_from_env_var",
-                data_value!(),
-            )
-            .await?;
-
-        assert_eq!(result.into_typed::<String>()?, "0");
-    }
-
-    let updated_component_1 = executor
-        .update_component(&component.id, "it_agent_update_v1_release")
-        .await?;
-
-    executor
-        .auto_update_worker(&worker_id, updated_component_1.revision, false)
-        .await?;
-
-    {
-        let result = executor
-            .invoke_and_await_agent(
-                &component,
-                &agent_id,
-                "get_revision_from_env_var",
-                data_value!(),
-            )
-            .await?;
-
-        assert_eq!(result.into_typed::<String>()?, "0");
-
-        // FIXME: broken as get-environment during the replay is getting cached
-        // assert_eq!(result, data_value!("1"));
-    }
-
-    // agent created on the new version sees correct component version
-    {
-        let worker2 = crate::agent::create_unkeyed_agent(
-            &executor,
+    let revision = executor
+        .invoke_and_await_typed::<String>(
             &component,
-            &agent_key!("RevisionEnvAgent"),
-        )
-        .await?;
-
-        let result = crate::agent::invoke_and_await_agent_by_id(
-            &executor,
-            &component,
-            &worker2,
-            None,
+            &agent_id,
             "get_revision_from_env_var",
             data_value!(),
         )
         .await?;
+    assert_eq!(revision, "0");
 
-        assert_eq!(result.into_typed::<String>()?, "1");
-    }
-
-    let updated_component_2 = executor
-        .update_component(&component.id, "it_agent_update_v1_release")
+    // After an automatic update, the agent still sees the revision of its creation.
+    let updated_component_1 = executor.update_component(&component.id, V1).await?;
+    executor
+        .auto_update_worker(&worker_id, updated_component_1.revision, false)
         .await?;
+    let revision = executor
+        .invoke_and_await_typed::<String>(
+            &component,
+            &agent_id,
+            "get_revision_from_env_var",
+            data_value!(),
+        )
+        .await?;
+    assert_eq!(revision, "0");
+    // FIXME: broken as get-environment during the replay is getting cached
+    // assert_eq!(result, data_value!("1"));
 
+    // An agent created on the new revision sees that revision.
+    let worker2 =
+        crate::agent::create_unkeyed_agent(&executor, &component, &agent_key!("RevisionEnvAgent"))
+            .await?;
+    let revision = crate::agent::invoke_and_await_agent_by_id(
+        &executor,
+        &component,
+        &worker2,
+        None,
+        "get_revision_from_env_var",
+        data_value!(),
+    )
+    .await?
+    .into_typed::<String>()?;
+    assert_eq!(revision, "1");
+
+    // After a manual update, the agent sees the new revision.
+    let updated_component_2 = executor.update_component(&component.id, V1).await?;
     executor
         .manual_update_worker(&worker_id, updated_component_2.revision, false)
         .await?;
-
-    {
-        let result = executor
-            .invoke_and_await_agent(
-                &component,
-                &agent_id,
-                "get_revision_from_env_var",
-                data_value!(),
-            )
-            .await?;
-
-        assert_eq!(result.into_typed::<String>()?, "2");
-    }
+    let revision = executor
+        .invoke_and_await_typed::<String>(
+            &component,
+            &agent_id,
+            "get_revision_from_env_var",
+            data_value!(),
+        )
+        .await?;
+    assert_eq!(revision, "2");
 
     executor.check_oplog_is_queryable(&worker_id).await?;
     Ok(())
@@ -911,91 +773,43 @@ async fn auto_update_with_disable_wakeup_keeps_worker_interrupted(
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
     let mut http_server = TestHttpServer::start().await;
-    let mut env = HashMap::new();
-    env.insert("PORT".to_string(), http_server.port().to_string());
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v1)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_update_v1).await?;
     let agent_id = agent_key!("UpdateTest");
     let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
-        .await?;
-    let mut _log_output_guards = Vec::new();
-    _log_output_guards.push(executor.log_output_scoped(&worker_id).await?);
-
-    // Invoke f1 with a blocking control point so the worker stays Running
-    let mut control = http_server.f1_control(100).await;
-    let executor_clone = executor.clone();
-    let component_clone = component.clone();
-    let agent_id_clone = agent_id.clone();
-    let fiber = spawn(
-        async move {
-            executor_clone
-                .invoke_and_await_agent(&component_clone, &agent_id_clone, "f1", data_value!(50u64))
-                .await
-        }
-        .in_current_span(),
-    );
-
-    // Wait until the worker reaches the blocking point (Running state)
-    control.await_reached().await;
-
-    // Interrupt and resume concurrently: interrupt() blocks until the worker is
-    // actually interrupted, but the worker is waiting for the HTTP response,
-    // so we must resume the HTTP server in parallel to avoid a deadlock.
-    let executor_clone2 = executor.clone();
-    let worker_id_clone2 = worker_id.clone();
-    let interrupt_fiber = spawn(async move { executor_clone2.interrupt(&worker_id_clone2).await });
-    control.resume();
-    interrupt_fiber.await??;
-
-    // The invoke should fail due to interruption
-    let _ = fiber.await?;
-
-    executor
-        .wait_for_status(
-            &worker_id,
-            AgentStatus::Interrupted,
-            Duration::from_secs(10),
+        .start_agent_with(
+            &component.id,
+            agent_id.clone(),
+            http_server.env(),
+            Vec::new(),
         )
         .await?;
+    let _logs = executor.log_output_scoped(&worker_id).await?;
 
-    // Upload an updated component
-    let updated_component = executor
-        .update_component(&component.id, "it_agent_update_v2_release")
-        .await?;
-    info!(
-        "Updated component to version {}",
-        updated_component.revision
-    );
+    // Interrupt the agent while `f1` is held, so it is `Interrupted`.
+    let control = http_server.f1_control(HELD_F1_VALUE).await;
+    let fiber = executor.spawn_invoke_and_await(&component, &agent_id, "f1", data_value!(50u64));
+    interrupt_held_invocation(&executor, &worker_id, control, fiber).await?;
 
-    // Request auto-update with disable_wakeup=true
+    // Request an automatic update with disable_wakeup=true, and give an unintended wake-up time
+    // to happen.
+    let updated_component = executor.update_component(&component.id, V2).await?;
     executor
         .auto_update_worker(&worker_id, updated_component.revision, true)
         .await?;
-
-    // Give some time for any unintended wake-up to happen
-    tokio::time::sleep(Duration::from_secs(2)).await;
-
-    // Verify the worker is still Interrupted (not woken up)
+    tokio::time::sleep(NO_WAKEUP_WINDOW).await;
     let metadata = executor.get_worker_metadata(&worker_id).await?;
-
     executor.check_oplog_is_queryable(&worker_id).await?;
-
     drop(executor);
     http_server.abort();
 
-    // The worker should still be interrupted since disable_wakeup was true
+    // The agent is not woken up, and the update stays pending.
     assert_eq!(metadata.status, AgentStatus::Interrupted);
-    // The update should be pending, not yet applied
-    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(1, 0, 0));
-
+    assert_eq!(UpdateCounts::of(&metadata), ONE_PENDING);
     Ok(())
 }
 
@@ -1011,45 +825,31 @@ async fn a_diverging_automatic_update_keeps_its_class_and_divergence_across_a_re
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::oplog::{ReplayStep, StartIdentityField};
-
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v1)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_update_v1).await?;
     let agent_id = agent_key!("SnapshotUpdateTest");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
     let source_result = executor
-        .invoke_and_await_agent(&component, &agent_id, "suffix_host_value", data_value!())
+        .invoke_and_await_typed::<u32>(&component, &agent_id, "suffix_host_value", data_value!())
         .await?;
-    assert_eq!(source_result.into_typed::<u32>()?, 7);
-    let updated = executor
-        .update_component(&component.id, "it_agent_update_v2_release")
-        .await?;
+    assert_eq!(source_result, 7);
+    let updated = executor.update_component(&component.id, V2).await?;
     executor
         .auto_update_worker(&worker_id, updated.revision, false)
         .await?;
     executor
-        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 0, 1), SETTLE_TIMEOUT)
+        .wait_for_update_counts(&worker_id, ONE_FAILED, SETTLE_TIMEOUT)
         .await?;
-    drop(executor);
 
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let metadata = executor.get_worker_metadata(&worker_id).await?;
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-
-    let from_metadata = metadata
-        .updates
-        .iter()
-        .find_map(|record| match record {
-            UpdateRecord::FailedUpdate(update) => Some(update),
-            _ => None,
-        })
-        .expect("the update fails");
+    let from_metadata = failed_updates(&metadata).next().expect("the update fails");
     let from_oplog = oplog
         .iter()
         .find_map(|entry| match &entry.entry {
@@ -1057,6 +857,8 @@ async fn a_diverging_automatic_update_keeps_its_class_and_divergence_across_a_re
             _ => None,
         })
         .expect("the oplog records the failed update");
+
+    // The metadata and the oplog keep the class and the divergence.
     assert_eq!(metadata.component_revision, component.revision);
     assert_eq!(from_metadata.failure_class, UpdateFailureClass::Divergence);
     assert_eq!(from_oplog.failure_class, UpdateFailureClass::Divergence);

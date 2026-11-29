@@ -13,7 +13,17 @@
 // limitations under the License.
 
 use super::*;
+use axum::routing::get;
+use golem_api_grpc::proto::golem::worker::{AgentInvocationMode, InvocationStart};
+use golem_common::model::invocation_context::InvocationContextStack;
+use golem_common::model::{AgentInvocation, AgentInvocationResult, IdempotencyKey, InvocationId};
+use golem_common::schema::SchemaValue;
+use golem_service_base::error::worker_executor::InterruptKind;
+use golem_test_framework::dsl::{assert_pending, within};
+use golem_worker_executor::worker::ResultOrSubscription;
+use golem_worker_executor_test_utils::Teardown;
 use pretty_assertions::{assert_eq, assert_ne};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use test_r::{inherit_test_dep, test, timeout};
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
@@ -40,6 +50,19 @@ inherit_test_dep!(
 );
 inherit_test_dep!(Tracing);
 
+const ONE_FAILED: UpdateCounts = UpdateCounts::new(0, 0, 1);
+const ONE_SUCCEEDED: UpdateCounts = UpdateCounts::new(0, 1, 0);
+const TWO_SUCCEEDED: UpdateCounts = UpdateCounts::new(0, 2, 0);
+
+/// The value at which the test server holds `blocking_stable` while an update is requested.
+const BLOCKING_STABLE_HOLD: u64 = 2117;
+
+/// How long a stop racing a manual update may take at each step. A step that does not come back
+/// within it is the deadlock the test detects.
+const DEADLOCK_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the interrupt gets to reach the worker lifecycle lock that the held enqueue keeps.
+const STOP_REACHES_LOCK_WINDOW: Duration = Duration::from_millis(200);
+
 #[test]
 #[timeout("120s")]
 async fn queued_methods_validate_against_the_selected_update_revision(
@@ -48,52 +71,35 @@ async fn queued_methods_validate_against_the_selected_update_revision(
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::caller::Caller;
-    use golem_common::model::invocation_context::InvocationContextStack;
-    use golem_common::model::{AgentInvocation, InvocationId};
-    use golem_common::schema::SchemaValue;
-    use golem_worker_executor::worker::ResultOrSubscription;
-
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_update_v1).await?;
     let mut http_server = TestHttpServer::start().await;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v1)
-        .store()
-        .await?;
-    let agent_id = agent_key!("SnapshotUpdateTest");
-    let worker_id = executor
-        .start_agent_with(
-            &component.id,
-            agent_id.clone(),
-            HashMap::from([("PORT".to_string(), http_server.port().to_string())]),
-            Vec::new(),
-        )
-        .await?;
+    let UpdateAgent {
+        agent_id,
+        worker_id,
+    } = start_snapshot_update_agent(&executor, &component, http_server.env()).await?;
     assert_eq!(
         executor
-            .invoke_and_await_agent(&component, &agent_id, "revision_one_only", data_value!())
-            .await?
-            .into_typed::<u32>()?,
+            .invoke_and_await_typed::<u32>(
+                &component,
+                &agent_id,
+                "revision_one_only",
+                data_value!()
+            )
+            .await?,
         1
     );
-    let target = executor
-        .update_component(&component.id, "it_agent_update_v2_release")
-        .await?;
-    let mut control = http_server.f1_control(2117).await;
-    let executor_clone = executor.clone();
-    let component_clone = component.clone();
-    let agent_clone = agent_id.clone();
-    let held = spawn(async move {
-        executor_clone
-            .invoke_and_await_agent(
-                &component_clone,
-                &agent_clone,
-                "blocking_stable",
-                data_value!(2117u64),
-            )
-            .await
-    });
+    let target = executor.update_component(&component.id, V2).await?;
+    let mut control = http_server.f1_control(BLOCKING_STABLE_HOLD).await;
+    let held = executor.spawn_invoke_and_await(
+        &component,
+        &agent_id,
+        "blocking_stable",
+        data_value!(BLOCKING_STABLE_HOLD),
+    );
     control.await_reached().await;
     executor
         .manual_update_worker(&worker_id, target.revision, false)
@@ -103,11 +109,12 @@ async fn queued_methods_validate_against_the_selected_update_revision(
         .await?;
     assert_eq!(pending.component_revision, component.revision);
 
+    // Raw invocations on the primary worker observe `Pending` and the revision each one ran on.
     let invocation = |method_name: &str| AgentInvocation::AgentMethod {
         idempotency_key: InvocationId(uuid::Uuid::new_v4()),
         method_name: method_name.to_string(),
         allow_streams: false,
-        input: SchemaValue::Record { fields: vec![] }.try_into().unwrap(),
+        input: data_value!().value().clone().try_into().unwrap(),
         invocation_context: InvocationContextStack::fresh(),
         caller: Caller::anonymous(),
         scope_card: None,
@@ -137,17 +144,14 @@ async fn queued_methods_validate_against_the_selected_update_revision(
         ),
     ];
     for read in &mut reads {
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), read)
-                .await
-                .is_err(),
-            "a cache miss cannot complete while the gate is held"
-        );
+        assert_pending(read, "a cache miss cannot complete while the gate is held").await;
     }
     assert!(!held.is_finished());
     control.resume();
     assert_eq!(held.await??.into_typed::<u32>()?, 100);
 
+    // The queued calls validate against revision two: the removed method is rejected and the
+    // added one runs on the selected revision.
     assert!(matches!(
         worker.clone().invoke_and_await(removed).await,
         Err(WorkerExecutorError::InvalidRequest { details })
@@ -157,15 +161,17 @@ async fn queued_methods_validate_against_the_selected_update_revision(
     assert_eq!(output.component_revision, Some(target.revision));
     assert!(matches!(
         output.result,
-        golem_common::model::AgentInvocationResult::AgentMethod {
+        AgentInvocationResult::AgentMethod {
             output: SchemaValue::U32(2)
         }
     ));
+
+    // Each held read executes on revision two on its own.
     let mut values = Vec::new();
     for read in reads {
         let output = read.await?;
         assert_eq!(output.component_revision, Some(target.revision));
-        let golem_common::model::AgentInvocationResult::AgentMethod {
+        let AgentInvocationResult::AgentMethod {
             output: SchemaValue::U32(value),
         } = output.result
         else {
@@ -177,9 +183,13 @@ async fn queued_methods_validate_against_the_selected_update_revision(
     assert_eq!(values, vec![101, 102]);
     assert_eq!(
         executor
-            .invoke_and_await_agent(&component, &agent_id, "accumulated_value", data_value!())
-            .await?
-            .into_typed::<u32>()?,
+            .invoke_and_await_typed::<u32>(
+                &component,
+                &agent_id,
+                "accumulated_value",
+                data_value!()
+            )
+            .await?,
         102
     );
     http_server.abort();
@@ -196,25 +206,16 @@ async fn repeated_trigger_after_an_update_keeps_the_retained_invocation(
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::worker::{AgentInvocationMode, InvocationStart};
-    use golem_common::model::IdempotencyKey;
-
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_update_v1).await?;
     let http_server = TestHttpServer::start().await;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v1)
-        .store()
-        .await?;
-    let agent_id = agent_key!("SnapshotUpdateTest");
-    let worker_id = executor
-        .start_agent_with(
-            &component.id,
-            agent_id.clone(),
-            HashMap::from([("PORT".to_string(), http_server.port().to_string())]),
-            Vec::new(),
-        )
-        .await?;
+    let UpdateAgent {
+        agent_id,
+        worker_id,
+    } = start_snapshot_update_agent(&executor, &component, http_server.env()).await?;
     let key = IdempotencyKey::fresh();
     let (_, input) = data_value!().into_parts();
     let trigger = |method_name: &str| -> anyhow::Result<InvocationStart> {
@@ -231,18 +232,6 @@ async fn repeated_trigger_after_an_update_keeps_the_retained_invocation(
             start
         })
     };
-    let starts = |entries: &[golem_common::model::oplog::PublicOplogEntryWithIndex]| {
-        entries
-            .iter()
-            .filter(|entry| {
-                matches!(&entry.entry,
-                    PublicOplogEntry::AgentInvocationStarted(start)
-                        if matches!(&start.invocation,
-                            PublicAgentInvocation::AgentMethodInvocation(call)
-                                if call.method_name == "revision_one_only"))
-            })
-            .count()
-    };
 
     executor
         .invoke_agent_session(trigger("revision_one_only")?)
@@ -252,21 +241,23 @@ async fn repeated_trigger_after_an_update_keeps_the_retained_invocation(
         .invoke_and_await_agent(&component, &agent_id, "accumulated_value", data_value!())
         .await?;
     // Revision two cannot replay the removed method, so the update restores a snapshot.
-    let target = executor
-        .update_component(&component.id, "it_agent_update_v2_release")
-        .await?;
+    let target = executor.update_component(&component.id, V2).await?;
     executor
         .manual_update_worker(&worker_id, target.revision, false)
         .await?;
     executor
-        .wait_for_component_revision(&worker_id, target.revision, Duration::from_secs(30))
+        .wait_for_component_revision(&worker_id, target.revision, SETTLE_TIMEOUT)
         .await?;
 
     executor
         .invoke_agent_session(trigger("revision_one_only")?)
         .await?;
     assert_eq!(
-        starts(&executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?),
+        executor
+            .get_oplog(&worker_id, OplogIndex::INITIAL)
+            .await?
+            .method_starts("revision_one_only")
+            .len(),
         1,
         "the repeated trigger must not execute the method again"
     );
@@ -283,31 +274,24 @@ async fn manual_update_on_idle(
     #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_update_v2).await?;
     let http_server = TestHttpServer::start().await;
-    let mut env = HashMap::new();
-    env.insert("PORT".to_string(), http_server.port().to_string());
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v2)
-        .store()
-        .await?;
     let agent_id = agent_key!("UpdateTest");
     let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
+        .start_agent_with(
+            &component.id,
+            agent_id.clone(),
+            http_server.env(),
+            Vec::new(),
+        )
         .await?;
-    let mut _log_output_guards = Vec::new();
-    _log_output_guards.push(executor.log_output_scoped(&worker_id).await?);
+    let _logs = executor.log_output_scoped(&worker_id).await?;
 
-    let updated_component = executor
-        .update_component(&component.id, "it_agent_update_v3_release")
-        .await?;
-    info!(
-        "Updated component to version {}",
-        updated_component.revision
-    );
+    let updated_component = executor.update_component(&component.id, V3).await?;
 
     executor
         .invoke_and_await_agent(&component, &agent_id, "f1", data_value!(0u64))
@@ -339,16 +323,17 @@ async fn manual_update_on_idle(
 
     executor.check_oplog_is_queryable(&worker_id).await?;
 
-    // Explanation: we can call 'get' on the updated component that does not exist in previous
-    // versions, and it returns the previous global state which has been transferred to it
-    // using the v2 component's 'save' function through the v3 component's load function.
-
     drop(executor);
     http_server.abort();
 
+    // We can call 'get' on the updated component that does not exist in previous versions, and
+    // it returns the previous global state which has been transferred to it using the v2
+    // component's 'save' function through the v3 component's load function.
     assert_eq!(before_update, after_update);
     assert_eq!(metadata.component_revision, updated_component.revision);
-    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), ONE_SUCCEEDED);
+
+    // The requester of the update is recorded.
     assert_requested_by(&requesters, attempt, &requester, 2);
 
     Ok(())
@@ -369,27 +354,24 @@ async fn a_stop_racing_a_manual_update_never_deadlocks(
     #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_update_v2).await?;
     let http_server = TestHttpServer::start().await;
-    let mut env = HashMap::new();
-    env.insert("PORT".to_string(), http_server.port().to_string());
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v2)
-        .store()
-        .await?;
     let agent_id = agent_key!("UpdateTest");
     let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
+        .start_agent_with(
+            &component.id,
+            agent_id.clone(),
+            http_server.env(),
+            Vec::new(),
+        )
         .await?;
-    let mut _log_output_guards = Vec::new();
-    _log_output_guards.push(executor.log_output_scoped(&worker_id).await?);
+    let _logs = executor.log_output_scoped(&worker_id).await?;
 
-    let updated_component = executor
-        .update_component(&component.id, "it_agent_update_v3_release")
-        .await?;
+    let updated_component = executor.update_component(&component.id, V3).await?;
 
     executor
         .invoke_and_await_agent(&component, &agent_id, "f1", data_value!(0u64))
@@ -413,9 +395,12 @@ async fn a_stop_racing_a_manual_update_never_deadlocks(
             .in_current_span(),
         )
     };
-    tokio::time::timeout(Duration::from_secs(60), gate.entered())
-        .await
-        .map_err(|_| anyhow::anyhow!("the loop never reached the update's enqueue"))?;
+    within(
+        DEADLOCK_TIMEOUT,
+        "the loop to reach the update's enqueue",
+        gate.entered(),
+    )
+    .await?;
     let stop = {
         let executor = executor.clone();
         let worker_id = worker_id.clone();
@@ -423,16 +408,15 @@ async fn a_stop_racing_a_manual_update_never_deadlocks(
     };
     // The interrupt has to take the worker down while the loop holds the lock; a short wait
     // without a hook for "the stop is waiting on the loop", then the enqueue is released.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::sleep(STOP_REACHES_LOCK_WINDOW).await;
     drop(gate);
 
-    let (update, stop) = tokio::time::timeout(Duration::from_secs(60), async {
-        tokio::join!(update, stop)
-    })
-    .await
-    .map_err(|_| {
-        anyhow::anyhow!("a stop racing a manual update deadlocked: neither call came back")
-    })?;
+    let (update, stop) = within(
+        DEADLOCK_TIMEOUT,
+        "the update and the stop to come back; a stop racing a manual update deadlocked",
+        async { tokio::join!(update, stop) },
+    )
+    .await?;
     // Either may fail on its own terms - the worker is being stopped - but neither may hang, and
     // the executor has to stay usable afterwards.
     let _ = update?;
@@ -440,12 +424,12 @@ async fn a_stop_racing_a_manual_update_never_deadlocks(
 
     // The worker is still answerable, and on a revision that is one of the two legal outcomes -
     // the method set differs between them, so the probe is the metadata rather than a call.
-    let metadata = tokio::time::timeout(
-        Duration::from_secs(60),
+    let metadata = within(
+        DEADLOCK_TIMEOUT,
+        "the agent to answer again after the race",
         executor.get_worker_metadata(&worker_id),
     )
-    .await
-    .map_err(|_| anyhow::anyhow!("the agent never answered again after the race"))??;
+    .await??;
     assert!(
         metadata.component_revision == updated_component.revision
             || metadata.component_revision == ComponentRevision::INITIAL,
@@ -472,31 +456,24 @@ async fn manual_update_on_idle_without_save_snapshot(
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_update_v1).await?;
     let http_server = TestHttpServer::start().await;
-    let mut env = HashMap::new();
-    env.insert("PORT".to_string(), http_server.port().to_string());
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v1)
-        .store()
-        .await?;
     let agent_id = agent_key!("UpdateTest");
     let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
+        .start_agent_with(
+            &component.id,
+            agent_id.clone(),
+            http_server.env(),
+            Vec::new(),
+        )
         .await?;
-    let mut _log_output_guards = Vec::new();
-    _log_output_guards.push(executor.log_output_scoped(&worker_id).await?);
+    let _logs = executor.log_output_scoped(&worker_id).await?;
 
-    let updated_component = executor
-        .update_component(&component.id, "it_agent_update_v3_release")
-        .await?;
-    info!(
-        "Updated component to version {}",
-        updated_component.revision
-    );
+    let updated_component = executor.update_component(&component.id, V3).await?;
 
     executor
         .invoke_and_await_agent(&component, &agent_id, "f1", data_value!(0u64))
@@ -527,14 +504,16 @@ async fn manual_update_on_idle_without_save_snapshot(
     drop(executor);
     http_server.abort();
 
-    // Explanation: We are trying to update v1 to v3 using snapshots, but v1 does not
-    // export a save function, so the update attempt fails and the worker continues running
-    // the original version which we can invoke.
+    // We are trying to update v1 to v3 using snapshots, but v1 does not export a save function,
+    // so the update attempt fails and the worker continues running the original version which
+    // we can invoke.
     // f3 returns args.len() + env_vars.len(): no args, PORT, and the GOLEM_AGENT_ID,
     // GOLEM_AGENT_KEY, GOLEM_AGENT_TYPE and GOLEM_COMPONENT_REVISION that Golem sets
     assert_eq!(result.into_typed::<u64>()?, 5);
     assert_eq!(metadata.component_revision, ComponentRevision::INITIAL);
-    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 0, 1));
+    assert_eq!(UpdateCounts::of(&metadata), ONE_FAILED);
+
+    // The requester of the failed update is recorded.
     assert_requested_by(&requesters, attempt, &requester, 1);
 
     Ok(())
@@ -548,54 +527,30 @@ async fn auto_update_on_running_followed_by_manual(
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_update_v1).await?;
     let mut http_server = TestHttpServer::start().await;
-    let mut env = HashMap::new();
-    env.insert("PORT".to_string(), http_server.port().to_string());
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v1)
-        .store()
-        .await?;
     let agent_id = agent_key!("UpdateTest");
     let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
+        .start_agent_with(
+            &component.id,
+            agent_id.clone(),
+            http_server.env(),
+            Vec::new(),
+        )
         .await?;
-    let mut _log_output_guards = Vec::new();
-    _log_output_guards.push(executor.log_output_scoped(&worker_id).await?);
+    let _logs = executor.log_output_scoped(&worker_id).await?;
 
-    let updated_component_1 = executor
-        .update_component(&component.id, "it_agent_update_v2_release")
-        .await?;
-    info!(
-        "Updated component to version {}",
-        updated_component_1.revision
-    );
+    let updated_component_1 = executor.update_component(&component.id, V2).await?;
+    let updated_component_2 = executor.update_component(&component.id, V3).await?;
 
-    let updated_component_2 = executor
-        .update_component(&component.id, "it_agent_update_v3_release")
-        .await?;
-    info!(
-        "Updated component to version {}",
-        updated_component_2.revision
-    );
-
-    let executor_clone = executor.clone();
-    let component_clone = component.clone();
-    let agent_id_clone = agent_id.clone();
-
+    // f1 is held at 100 while both updates are requested, and at 110 after the update restarted
+    // it.
     let mut control = http_server.f1_control(100).await;
-
-    let fiber = spawn(
-        async move {
-            executor_clone
-                .invoke_and_await_agent(&component_clone, &agent_id_clone, "f1", data_value!(20u64))
-                .await
-        }
-        .in_current_span(),
-    );
+    let fiber = executor.spawn_invoke_and_await(&component, &agent_id, "f1", data_value!(20u64));
 
     control.await_reached().await;
     executor
@@ -608,17 +563,14 @@ async fn auto_update_on_running_followed_by_manual(
 
     let mut control2 = http_server.f1_control(110).await;
     control2.await_reached().await;
-    let mut _log_output_guards = Vec::new();
-    _log_output_guards.push(executor.log_output_scoped(&worker_id).await?);
+    let _logs_after_restart = executor.log_output_scoped(&worker_id).await?;
     control2.resume();
 
     let result1 = fiber.await??;
-    info!("result1: {result1:?}");
 
     let result2 = executor
         .invoke_and_await_agent(&component, &agent_id, "get", data_value!())
         .await?;
-    info!("result2: {result2:?}");
 
     let metadata = executor.get_worker_metadata(&worker_id).await?;
 
@@ -627,14 +579,14 @@ async fn auto_update_on_running_followed_by_manual(
     drop(executor);
     http_server.abort();
 
-    // Expectation: f1 is interrupted in the middle to update the worker, so it get restarted
-    // and eventually finishes with 150. The update is marked as a success, but immediately
-    // it gets updated again to v3 on which we can call the previously non-existent 'get'
-    // function to get the same state that was generated by 'v2'.
+    // f1 is interrupted in the middle to update the worker, so it gets restarted and eventually
+    // finishes with 150. The update is marked as a success, but immediately it gets updated again
+    // to v3 on which we can call the previously non-existent 'get' function to get the same state
+    // that was generated by 'v2'.
     assert_eq!(result1.into_typed::<u64>()?, 150);
     assert_eq!(result2.into_typed::<u64>()?, 150);
     assert_eq!(metadata.component_revision, updated_component_2.revision);
-    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 2, 0));
+    assert_eq!(UpdateCounts::of(&metadata), TWO_SUCCEEDED);
 
     Ok(())
 }
@@ -647,31 +599,24 @@ async fn manual_update_on_idle_with_failing_load(
     #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_update_v2).await?;
     let http_server = TestHttpServer::start().await;
-    let mut env = HashMap::new();
-    env.insert("PORT".to_string(), http_server.port().to_string());
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v2)
-        .store()
-        .await?;
     let agent_id = agent_key!("UpdateTest");
     let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
+        .start_agent_with(
+            &component.id,
+            agent_id.clone(),
+            http_server.env(),
+            Vec::new(),
+        )
         .await?;
-    let mut _log_output_guards = Vec::new();
-    _log_output_guards.push(executor.log_output_scoped(&worker_id).await?);
+    let _logs = executor.log_output_scoped(&worker_id).await?;
 
-    let updated_component = executor
-        .update_component(&component.id, "it_agent_update_v4_release")
-        .await?;
-    info!(
-        "Updated component to version {}",
-        updated_component.revision
-    );
+    let updated_component = executor.update_component(&component.id, V4).await?;
 
     executor
         .invoke_and_await_agent(&component, &agent_id, "f1", data_value!(0u64))
@@ -692,13 +637,13 @@ async fn manual_update_on_idle_with_failing_load(
     drop(executor);
     http_server.abort();
 
-    // Explanation: We try to update v2 to v4, but v4's load function always fails. So
-    // the component must stay on v2, on which we can invoke f3.
+    // We try to update v2 to v4, but v4's load function always fails. So the component must stay
+    // on v2, on which we can invoke f3.
     // f3 returns args.len() + env_vars.len(): no args, PORT, and the GOLEM_AGENT_ID,
     // GOLEM_AGENT_KEY, GOLEM_AGENT_TYPE and GOLEM_COMPONENT_REVISION that Golem sets
     assert_eq!(result.into_typed::<u64>()?, 5);
     assert_eq!(metadata.component_revision, ComponentRevision::INITIAL);
-    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 0, 1));
+    assert_eq!(UpdateCounts::of(&metadata), ONE_FAILED);
 
     Ok(())
 }
@@ -712,13 +657,13 @@ async fn start_save_fault_agent(
     constructor_parameter_echo: &PrecompiledComponent,
     faults: &'static [&'static str],
 ) -> anyhow::Result<SaveFaultAgent> {
-    let saves = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let saves = Arc::new(AtomicUsize::new(0));
     let route = {
         let saves = saves.clone();
         Router::new().route(
             "/save-fault",
-            axum::routing::get(move || {
-                let save = saves.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            get(move || {
+                let save = saves.fetch_add(1, Ordering::SeqCst);
                 async move { faults.get(save).copied().unwrap_or("ok") }
             }),
         )
@@ -780,7 +725,7 @@ struct SaveFaultAgent {
     agent_id: ParsedAgentKey,
     worker_id: OwnedAgentId,
     target_revision: ComponentRevision,
-    saves: Arc<std::sync::atomic::AtomicUsize>,
+    saves: Arc<AtomicUsize>,
     fault_server: LocalHttpServer,
 }
 
@@ -792,15 +737,10 @@ impl SaveFaultAgent {
             .await?;
         let failed = self
             .executor
-            .wait_for_update_counts(&self.worker_id, UpdateCounts::new(0, 0, 1), SETTLE_TIMEOUT)
+            .wait_for_update_counts(&self.worker_id, ONE_FAILED, SETTLE_TIMEOUT)
             .await?;
-        Ok(failed
-            .updates
-            .iter()
-            .find_map(|record| match record {
-                UpdateRecord::FailedUpdate(update) => update.details.clone(),
-                _ => None,
-            })
+        Ok(failed_updates(&failed)
+            .find_map(|update| update.details.clone())
             .unwrap_or_default())
     }
 
@@ -809,30 +749,26 @@ impl SaveFaultAgent {
         self.executor
             .manual_update_worker(&self.worker_id, self.target_revision, false)
             .await?;
-        let settled = tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                let metadata = self.executor.get_worker_metadata(&self.worker_id).await?;
-                let UpdateCounts {
-                    pending,
-                    successful,
-                    failed,
-                } = UpdateCounts::of(&metadata);
-                if pending == 0 && successful + failed == 2 {
-                    break anyhow::Ok(metadata);
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await??;
-        let failures: Vec<_> = settled
-            .updates
-            .iter()
-            .filter_map(|record| match record {
-                UpdateRecord::FailedUpdate(update) => update.details.clone(),
-                _ => None,
-            })
+        let settled = self
+            .executor
+            .wait_for_metadata(
+                &self.worker_id,
+                SETTLE_TIMEOUT,
+                "both manual updates to settle",
+                |metadata| {
+                    let UpdateCounts {
+                        pending,
+                        successful,
+                        failed,
+                    } = UpdateCounts::of(metadata);
+                    pending == 0 && successful + failed == 2
+                },
+            )
+            .await?;
+        let failures: Vec<_> = failed_updates(&settled)
+            .filter_map(|update| update.details.clone())
             .collect();
-        let saves = self.saves.load(std::sync::atomic::Ordering::SeqCst);
+        let saves = self.saves.load(Ordering::SeqCst);
         assert_eq!(
             UpdateCounts::of(&settled),
             UpdateCounts::new(0, 1, 1),
@@ -913,7 +849,9 @@ async fn a_manual_update_whose_save_hook_threw_keeps_the_instance(
         .executor
         .wait_for_update_counts(&agent.worker_id, UpdateCounts::new(0, 0, 2), SETTLE_TIMEOUT)
         .await?;
-    let saves = agent.saves.load(std::sync::atomic::Ordering::SeqCst);
+
+    // The second update failed without running the save hook again.
+    let saves = agent.saves.load(Ordering::SeqCst);
     assert_eq!(saves, 1, "{:?}", settled.updates);
     assert_ne!(settled.component_revision, agent.target_revision);
     drop(agent.fault_server);
@@ -1009,6 +947,14 @@ impl KeyValueService for SnapshotLoadKeyValueService {
     }
 }
 
+/// An `UpdateTest` agent on revision 2, with revision 3 uploaded as the update target.
+struct SnapshotEnvAgent {
+    component: ComponentDto,
+    agent_id: ParsedAgentKey,
+    worker_id: OwnedAgentId,
+    target: ComponentDto,
+}
+
 /// The update agent of a manual update test, on revision 2 with `f1` called once, so its state is
 /// 150. The env variable `snapshot_env` of the agent steers the save of revision 2
 /// (`SAVE_SNAPSHOT`) or the load of the target revision 3 (`LOAD_SNAPSHOT`).
@@ -1018,35 +964,27 @@ async fn manual_update_agent_with_snapshot_env(
     agent_update_v2: &PrecompiledComponent,
     http_server: &TestHttpServer,
     snapshot_env: (&str, &str),
-) -> anyhow::Result<(
-    ComponentDto,
-    golem_common::model::agent::ParsedAgentKey,
-    OwnedAgentId,
-    ComponentDto,
-)> {
+) -> anyhow::Result<SnapshotEnvAgent> {
     let component = executor
         .component_dep(&context.default_environment_id, agent_update_v2)
         .store()
         .await?;
     let agent_id = agent_key!("UpdateTest");
+    let mut env = http_server.env();
+    env.insert(snapshot_env.0.to_string(), snapshot_env.1.to_string());
     let worker_id = executor
-        .start_agent_with(
-            &component.id,
-            agent_id.clone(),
-            HashMap::from([
-                ("PORT".to_string(), http_server.port().to_string()),
-                (snapshot_env.0.to_string(), snapshot_env.1.to_string()),
-            ]),
-            Vec::new(),
-        )
+        .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
-    let target = executor
-        .update_component(&component.id, "it_agent_update_v3_release")
-        .await?;
+    let target = executor.update_component(&component.id, V3).await?;
     executor
         .invoke_and_await_agent(&component, &agent_id, "f1", data_value!(0u64))
         .await?;
-    Ok((component, agent_id, worker_id, target))
+    Ok(SnapshotEnvAgent {
+        component,
+        agent_id,
+        worker_id,
+        target,
+    })
 }
 
 /// An interrupt during the snapshot load of a manual update leaves the update pending. The load is
@@ -1081,7 +1019,12 @@ async fn an_interrupted_snapshot_load_keeps_a_manual_update_pending_and_the_next
     )
     .await?;
     let http_server = TestHttpServer::start().await;
-    let (component, agent_id, worker_id, target) = manual_update_agent_with_snapshot_env(
+    let SnapshotEnvAgent {
+        component,
+        agent_id,
+        worker_id,
+        target,
+    } = manual_update_agent_with_snapshot_env(
         &executor,
         &context,
         agent_update_v2,
@@ -1093,46 +1036,51 @@ async fn an_interrupted_snapshot_load_keeps_a_manual_update_pending_and_the_next
         .invoke_and_await_agent(&component, &agent_id, "f2", data_value!())
         .await?;
 
-    let owned_agent_id = OwnedAgentId::new(context.default_environment_id, &worker_id.agent_id);
+    // The first snapshot load is held at its read and interrupted.
     let snapshot_key = before_update.clone().into_typed::<u64>()?.to_string();
     executor
         .manual_update_worker(&worker_id, target.revision, false)
         .await?;
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(30), loads.recv()).await?,
+        within(
+            SETTLE_TIMEOUT,
+            "the first snapshot load to read its key",
+            loads.recv()
+        )
+        .await?,
         Some(snapshot_key.clone())
     );
     executor
         .interrupt_loaded_worker(
             &worker_id.agent_id,
-            golem_service_base::error::worker_executor::InterruptKind::Interrupt(
-                golem_common::model::Timestamp::now_utc(),
-            ),
+            InterruptKind::Interrupt(Timestamp::now_utc()),
         )
         .await?;
     release.add_permits(1);
     let interrupted = executor
-        .wait_for_status(
-            &worker_id,
-            AgentStatus::Interrupted,
-            Duration::from_secs(30),
-        )
+        .wait_for_status(&worker_id, AgentStatus::Interrupted, SETTLE_TIMEOUT)
         .await?;
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while executor.worker_is_loaded(&owned_agent_id).await {
+    within(SETTLE_TIMEOUT, "the interrupted agent to unload", async {
+        while executor.worker_is_loaded(&worker_id).await {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await?;
 
+    // The resumed start loads the snapshot again and applies the update.
     executor.resume(&worker_id, false).await?;
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(30), loads.recv()).await?,
+        within(
+            SETTLE_TIMEOUT,
+            "the second snapshot load to read its key",
+            loads.recv()
+        )
+        .await?,
         Some(snapshot_key)
     );
     release.add_permits(1);
     executor
-        .wait_for_component_revision(&worker_id, target.revision, Duration::from_secs(30))
+        .wait_for_component_revision(&worker_id, target.revision, SETTLE_TIMEOUT)
         .await?;
     let after_update = executor
         .invoke_and_await_agent(&component, &agent_id, "get", data_value!())
@@ -1142,11 +1090,14 @@ async fn an_interrupted_snapshot_load_keeps_a_manual_update_pending_and_the_next
     executor.check_oplog_is_queryable(&worker_id).await?;
     http_server.abort();
 
+    // The interrupted load left the update pending on the source revision.
     assert_eq!(interrupted.component_revision, component.revision);
     assert_eq!(UpdateCounts::of(&interrupted), UpdateCounts::new(1, 0, 0));
+
+    // The next load applied the update with the agent's state, and no update failed.
     assert_eq!(before_update, after_update);
     assert_eq!(updated.component_revision, target.revision);
-    assert_eq!(UpdateCounts::of(&updated), UpdateCounts::new(0, 1, 0));
+    assert_eq!(UpdateCounts::of(&updated), ONE_SUCCEEDED);
     assert!(
         !oplog
             .iter()
@@ -1168,7 +1119,12 @@ async fn a_guest_exit_during_the_snapshot_load_fails_a_manual_update_and_keeps_t
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
     let http_server = TestHttpServer::start().await;
-    let (component, agent_id, worker_id, target) = manual_update_agent_with_snapshot_env(
+    let SnapshotEnvAgent {
+        component,
+        agent_id,
+        worker_id,
+        target,
+    } = manual_update_agent_with_snapshot_env(
         &executor,
         &context,
         agent_update_v2,
@@ -1181,25 +1137,23 @@ async fn a_guest_exit_during_the_snapshot_load_fails_a_manual_update_and_keeps_t
         .manual_update_worker(&worker_id, target.revision, false)
         .await?;
     let failed = executor
-        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 0, 1), SETTLE_TIMEOUT)
+        .wait_for_update_counts(&worker_id, ONE_FAILED, SETTLE_TIMEOUT)
         .await?;
     let state = executor
-        .invoke_and_await_agent(&component, &agent_id, "f2", data_value!())
-        .await?
-        .into_typed::<u64>()?;
+        .invoke_and_await_typed::<u64>(&component, &agent_id, "f2", data_value!())
+        .await?;
     let metadata = executor.get_worker_metadata(&worker_id).await?;
     executor.check_oplog_is_queryable(&worker_id).await?;
     http_server.abort();
 
-    let (details, class) = failed
-        .updates
-        .iter()
-        .find_map(|record| match record {
-            UpdateRecord::FailedUpdate(update) => Some((
+    // The failed update names the exit and is classed as an interruption.
+    let (details, class) = failed_updates(&failed)
+        .next()
+        .map(|update| {
+            (
                 update.details.clone().unwrap_or_default(),
                 update.failure_class,
-            )),
-            _ => None,
+            )
         })
         .expect("the exit must record a failed update");
     assert_eq!(
@@ -1207,10 +1161,12 @@ async fn a_guest_exit_during_the_snapshot_load_fails_a_manual_update_and_keeps_t
         "Manual update failed to load snapshot: the agent exited during the snapshot load"
     );
     assert_eq!(class, UpdateFailureClass::Interrupted);
+
+    // The agent stays on its source revision with its state.
     assert_eq!(state, 150);
     assert_eq!(metadata.component_revision, component.revision);
     assert_eq!(metadata.status, AgentStatus::Idle);
-    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 0, 1));
+    assert_eq!(UpdateCounts::of(&metadata), ONE_FAILED);
     Ok(())
 }
 
@@ -1227,7 +1183,12 @@ async fn a_guest_exit_during_the_snapshot_save_fails_a_manual_update_as_interrup
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
     let http_server = TestHttpServer::start().await;
-    let (component, _agent_id, worker_id, target) = manual_update_agent_with_snapshot_env(
+    let SnapshotEnvAgent {
+        component,
+        worker_id,
+        target,
+        ..
+    } = manual_update_agent_with_snapshot_env(
         &executor,
         &context,
         agent_update_v2,
@@ -1240,19 +1201,17 @@ async fn a_guest_exit_during_the_snapshot_save_fails_a_manual_update_as_interrup
         .manual_update_worker(&worker_id, target.revision, false)
         .await?;
     let failed = executor
-        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 0, 1), SETTLE_TIMEOUT)
+        .wait_for_update_counts(&worker_id, ONE_FAILED, SETTLE_TIMEOUT)
         .await?;
     http_server.abort();
 
-    let (details, class) = failed
-        .updates
-        .iter()
-        .find_map(|record| match record {
-            UpdateRecord::FailedUpdate(update) => Some((
+    let (details, class) = failed_updates(&failed)
+        .next()
+        .map(|update| {
+            (
                 update.details.clone().unwrap_or_default(),
                 update.failure_class,
-            )),
-            _ => None,
+            )
         })
         .expect("the exit must record a failed update");
     assert_eq!(
@@ -1272,64 +1231,7 @@ async fn manual_update_on_idle_using_v11(
     #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let http_server = TestHttpServer::start().await;
-    let mut env = HashMap::new();
-    env.insert("PORT".to_string(), http_server.port().to_string());
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v2)
-        .store()
-        .await?;
-    let agent_id = agent_key!("UpdateTest");
-    let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
-        .await?;
-    let mut _log_output_guards = Vec::new();
-    _log_output_guards.push(executor.log_output_scoped(&worker_id).await?);
-
-    let updated_component = executor
-        .update_component(&component.id, "it_agent_update_v3_release")
-        .await?;
-    info!(
-        "Updated component to version {}",
-        updated_component.revision
-    );
-
-    executor
-        .invoke_and_await_agent(&component, &agent_id, "f1", data_value!(0u64))
-        .await?;
-
-    let before_update = executor
-        .invoke_and_await_agent(&component, &agent_id, "f2", data_value!())
-        .await?;
-
-    executor
-        .manual_update_worker(&worker_id, updated_component.revision, false)
-        .await?;
-
-    let after_update = executor
-        .invoke_and_await_agent(&component, &agent_id, "get", data_value!())
-        .await?;
-
-    let metadata = executor.get_worker_metadata(&worker_id).await?;
-
-    executor.check_oplog_is_queryable(&worker_id).await?;
-
-    // Explanation: we can call 'get' on the updated component that does not exist in previous
-    // versions, and it returns the previous global state which has been transferred to it
-    // using the v2 component's 'save' function through the v3 component's load function.
-
-    drop(executor);
-    http_server.abort();
-
-    assert_eq!(before_update, after_update);
-    assert_eq!(metadata.component_revision, updated_component.revision);
-    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
-
-    Ok(())
+    manual_update_on_idle_transfers_the_state(last_unique_id, deps, agent_update_v2).await
 }
 
 #[test]
@@ -1340,31 +1242,34 @@ async fn manual_update_on_idle_using_golem_rust_sdk(
     #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
+    manual_update_on_idle_transfers_the_state(last_unique_id, deps, agent_update_v2).await
+}
 
+/// Updates an idle `UpdateTest` agent manually from revision 2 to revision 3, and checks that
+/// revision 3 answers with the state that revision 2 saved.
+async fn manual_update_on_idle_transfers_the_state(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    agent_update_v2: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_update_v2).await?;
     let http_server = TestHttpServer::start().await;
-    let mut env = HashMap::new();
-    env.insert("PORT".to_string(), http_server.port().to_string());
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v2)
-        .store()
-        .await?;
     let agent_id = agent_key!("UpdateTest");
     let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
+        .start_agent_with(
+            &component.id,
+            agent_id.clone(),
+            http_server.env(),
+            Vec::new(),
+        )
         .await?;
-    let mut _log_output_guards = Vec::new();
-    _log_output_guards.push(executor.log_output_scoped(&worker_id).await?);
+    let _logs = executor.log_output_scoped(&worker_id).await?;
 
-    let updated_component = executor
-        .update_component(&component.id, "it_agent_update_v3_release")
-        .await?;
-    info!(
-        "Updated component to version {}",
-        updated_component.revision
-    );
+    let updated_component = executor.update_component(&component.id, V3).await?;
 
     executor
         .invoke_and_await_agent(&component, &agent_id, "f1", data_value!(0u64))
@@ -1386,16 +1291,15 @@ async fn manual_update_on_idle_using_golem_rust_sdk(
 
     executor.check_oplog_is_queryable(&worker_id).await?;
 
-    // Explanation: we can call 'get' on the updated component that does not exist in previous
-    // versions, and it returns the previous global state which has been transferred to it
-    // using the v2 component's 'save' function through the v3 component's load function.
-
     drop(executor);
     http_server.abort();
 
+    // We can call 'get' on the updated component that does not exist in previous versions, and
+    // it returns the previous global state which has been transferred to it using the v2
+    // component's 'save' function through the v3 component's load function.
     assert_eq!(before_update, after_update);
     assert_eq!(metadata.component_revision, updated_component.revision);
-    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), ONE_SUCCEEDED);
 
     Ok(())
 }
@@ -1408,41 +1312,29 @@ async fn agent_can_be_invoked_after_manual_snapshot_update_and_restart(
     #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v2)
-        .store()
-        .await?;
-
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_update_v2).await?;
     let agent_id = agent_key!("UpdateTest");
-
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
-    let mut _log_output_guards = Vec::new();
-    _log_output_guards.push(executor.log_output_scoped(&worker_id).await?);
+    let _logs = executor.log_output_scoped(&worker_id).await?;
 
-    let updated_component = executor
-        .update_component(&component.id, "it_agent_update_v3_release")
-        .await?;
+    let updated_component = executor.update_component(&component.id, V3).await?;
 
     executor
         .manual_update_worker(&worker_id, updated_component.revision, false)
         .await?;
 
     executor
-        .wait_for_component_revision(
-            &worker_id,
-            updated_component.revision,
-            Duration::from_secs(30),
-        )
+        .wait_for_component_revision(&worker_id, updated_component.revision, SETTLE_TIMEOUT)
         .await?;
 
     // restart and force the agent to reload the last snapshot
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
 
     let result = executor
         .invoke_and_await_agent(&component, &agent_id, "get", data_value!())
@@ -1453,9 +1345,11 @@ async fn agent_can_be_invoked_after_manual_snapshot_update_and_restart(
 
     executor.check_oplog_is_queryable(&worker_id).await?;
 
+    // The restarted agent answers on the updated revision.
     assert_eq!(result.into_typed::<u64>()?, 0);
     assert_eq!(metadata.component_revision, updated_component.revision);
-    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), ONE_SUCCEEDED);
+
     assert!(
         oplog
             .iter()
@@ -1481,21 +1375,19 @@ async fn manual_update_on_idle_twice(
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v1)
-        .store()
-        .await?;
-    let agent_id = agent_key!("SnapshotUpdateTest");
-    let worker_id = executor
-        .start_agent(&component.id, agent_id.clone())
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_update_v1).await?;
+    let UpdateAgent {
+        agent_id,
+        worker_id,
+    } = start_snapshot_update_agent(&executor, &component, HashMap::new()).await?;
 
     // A suffix between the two snapshots for the second update to account for.
     let initial = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<u32>(
             &component,
             &agent_id,
             "loaded_snapshot_revision",
@@ -1504,18 +1396,16 @@ async fn manual_update_on_idle_twice(
         .await?;
 
     // Both revisions carry the same build, so nothing depends on a behaviour change.
-    let first = executor
-        .update_component(&component.id, "it_agent_update_v2_release")
-        .await?;
+    let first = executor.update_component(&component.id, V2).await?;
     executor
         .manual_update_worker(&worker_id, first.revision, false)
         .await?;
     executor
-        .wait_for_component_revision(&worker_id, first.revision, Duration::from_secs(30))
+        .wait_for_component_revision(&worker_id, first.revision, SETTLE_TIMEOUT)
         .await?;
 
     let after_first = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<u32>(
             &component,
             &agent_id,
             "loaded_snapshot_revision",
@@ -1523,18 +1413,16 @@ async fn manual_update_on_idle_twice(
         )
         .await?;
 
-    let second = executor
-        .update_component(&component.id, "it_agent_update_v2_release")
-        .await?;
+    let second = executor.update_component(&component.id, V2).await?;
     executor
         .manual_update_worker(&worker_id, second.revision, false)
         .await?;
     executor
-        .wait_for_component_revision(&worker_id, second.revision, Duration::from_secs(30))
+        .wait_for_component_revision(&worker_id, second.revision, SETTLE_TIMEOUT)
         .await?;
 
     let after_second = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<u32>(
             &component,
             &agent_id,
             "loaded_snapshot_revision",
@@ -1547,12 +1435,13 @@ async fn manual_update_on_idle_twice(
 
     drop(executor);
 
+    // Each update made its own snapshot round-trip.
     assert_ne!(second.revision, first.revision);
-    assert_eq!(initial.into_typed::<u32>()?, 0);
-    assert_eq!(after_first.into_typed::<u32>()?, 1);
-    assert_eq!(after_second.into_typed::<u32>()?, 2);
+    assert_eq!(initial, 0);
+    assert_eq!(after_first, 1);
+    assert_eq!(after_second, 2);
     assert_eq!(metadata.component_revision, second.revision);
-    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 2, 0));
+    assert_eq!(UpdateCounts::of(&metadata), TWO_SUCCEEDED);
 
     Ok(())
 }
@@ -1568,17 +1457,15 @@ async fn manual_update_on_idle_to_earlier_component(
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v1)
-        .store()
-        .await?;
-    let agent_id = agent_key!("SnapshotUpdateTest");
-    let worker_id = executor
-        .start_agent(&component.id, agent_id.clone())
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_update_v1).await?;
+    let UpdateAgent {
+        agent_id,
+        worker_id,
+    } = start_snapshot_update_agent(&executor, &component, HashMap::new()).await?;
 
     executor
         .invoke_and_await_agent(
@@ -1589,18 +1476,16 @@ async fn manual_update_on_idle_to_earlier_component(
         )
         .await?;
 
-    let forward = executor
-        .update_component(&component.id, "it_agent_update_v2_release")
-        .await?;
+    let forward = executor.update_component(&component.id, V2).await?;
     executor
         .manual_update_worker(&worker_id, forward.revision, false)
         .await?;
     executor
-        .wait_for_component_revision(&worker_id, forward.revision, Duration::from_secs(30))
+        .wait_for_component_revision(&worker_id, forward.revision, SETTLE_TIMEOUT)
         .await?;
 
     let after_forward = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<u32>(
             &component,
             &agent_id,
             "loaded_snapshot_revision",
@@ -1609,18 +1494,16 @@ async fn manual_update_on_idle_to_earlier_component(
         .await?;
 
     // Re-uploading the original build as a new revision is what a rollback is.
-    let back = executor
-        .update_component(&component.id, "it_agent_update_v1_release")
-        .await?;
+    let back = executor.update_component(&component.id, V1).await?;
     executor
         .manual_update_worker(&worker_id, back.revision, false)
         .await?;
     executor
-        .wait_for_component_revision(&worker_id, back.revision, Duration::from_secs(30))
+        .wait_for_component_revision(&worker_id, back.revision, SETTLE_TIMEOUT)
         .await?;
 
     let after_rollback = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<u32>(
             &component,
             &agent_id,
             "loaded_snapshot_revision",
@@ -1634,10 +1517,10 @@ async fn manual_update_on_idle_to_earlier_component(
     drop(executor);
 
     // The snapshot carries the agent's state across both builds.
-    assert_eq!(after_forward.into_typed::<u32>()?, 1);
-    assert_eq!(after_rollback.into_typed::<u32>()?, 2);
+    assert_eq!(after_forward, 1);
+    assert_eq!(after_rollback, 2);
     assert_eq!(metadata.component_revision, back.revision);
-    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 2, 0));
+    assert_eq!(UpdateCounts::of(&metadata), TWO_SUCCEEDED);
 
     Ok(())
 }
@@ -1660,13 +1543,11 @@ async fn auto_update_on_idle_after_manual_update(
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_counters).await?;
     let counter_id = agent_key!("SnapshotCounter", "auto-after-manual");
     let worker_id = executor
         .start_agent(&component.id, counter_id.clone())
@@ -1677,11 +1558,11 @@ async fn auto_update_on_idle_after_manual_update(
         .await?;
     // Recorded under the original build, and unreplayable under any other one.
     let version_before = executor
-        .invoke_and_await_agent(&component, &counter_id, "component_version", data_value!())
+        .invoke_and_await_typed::<u32>(&component, &counter_id, "component_version", data_value!())
         .await?;
 
     let migrated = executor
-        .update_component(&component.id, "it_agent_counters_v2_release")
+        .update_component(&component.id, COUNTERS_V2)
         .await?;
     executor
         .manual_update_worker(&worker_id, migrated.revision, false)
@@ -1692,13 +1573,13 @@ async fn auto_update_on_idle_after_manual_update(
 
     // Same build again, so nothing after the snapshot can diverge.
     let later = executor
-        .update_component(&component.id, "it_agent_counters_v2_release")
+        .update_component(&component.id, COUNTERS_V2)
         .await?;
     executor
         .auto_update_worker(&worker_id, later.revision, false)
         .await?;
     let count = executor
-        .invoke_and_await_agent(&component, &counter_id, "get", data_value!())
+        .invoke_and_await_typed::<u32>(&component, &counter_id, "get", data_value!())
         .await?;
     let metadata = executor.get_worker_metadata(&worker_id).await?;
 
@@ -1706,10 +1587,11 @@ async fn auto_update_on_idle_after_manual_update(
 
     drop(executor);
 
-    assert_eq!(version_before.into_typed::<u32>()?, 1);
-    assert_eq!(count.into_typed::<u32>()?, 2);
+    // The automatic update replayed only the suffix after the manual update's snapshot.
+    assert_eq!(version_before, 1);
+    assert_eq!(count, 2);
     assert_eq!(metadata.component_revision, later.revision);
-    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 2, 0));
+    assert_eq!(UpdateCounts::of(&metadata), TWO_SUCCEEDED);
 
     Ok(())
 }

@@ -33,7 +33,9 @@ use golem_common::model::oplog::{
 };
 use golem_common::model::{AgentEvent, AgentStatus, OwnedAgentId, ScanCursor, Timestamp};
 use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, UpdateCounts};
+use golem_test_framework::dsl::{
+    AgentResult, SETTLE_TIMEOUT, TestDsl, UpdateCounts, failed_updates, successful_updates,
+};
 
 use golem_common::model::account::AccountId;
 use golem_common::model::caller::{Caller, ClaimVisibility, PublicCaller};
@@ -54,13 +56,12 @@ use golem_worker_executor::services::key_value::KeyValueService;
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
     BlobStorageDecorator, BlobStorageInner, ComponentServiceOutage, EmulatedWorkerService,
-    FetchGate, LastUniqueId, LocalHttpServer, PrecompiledComponent, TestContext,
-    TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies,
+    ExecutorTest, FetchGate, LastUniqueId, LocalHttpServer, OplogView, PrecompiledComponent,
+    TestContext, TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies,
     WorkerServiceOptions, WrappedBlobStorage, start, start_customized, start_with_overrides,
     start_with_snapshot_policy,
 };
 use http::StatusCode;
-use log::info;
 use pretty_assertions::assert_eq;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -101,6 +102,69 @@ mod initializer;
 mod manual;
 mod snapshot_assisted;
 mod snapshot_recovery;
+
+/// The wasm names of the revisions of the update-test component.
+const V1: &str = "it_agent_update_v1_release";
+const V2: &str = "it_agent_update_v2_release";
+const V3: &str = "it_agent_update_v3_release";
+const V4: &str = "it_agent_update_v4_release";
+/// The wasm names of the revisions of the counters component.
+const COUNTERS_V2: &str = "it_agent_counters_v2_release";
+
+const EVERY_INVOCATION: SnapshotPolicy = SnapshotPolicy::EveryNInvocation { count: 1 };
+const EVERY_SECOND_INVOCATION: SnapshotPolicy = SnapshotPolicy::EveryNInvocation { count: 2 };
+const EVERY_THIRD_INVOCATION: SnapshotPolicy = SnapshotPolicy::EveryNInvocation { count: 3 };
+
+/// How long a test waits for the executor to retry a refused recovery.
+const RECOVERY_RETRY_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a test waits for an agent to reach a status, such as `Interrupted`.
+const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A started `SnapshotUpdateTest` agent.
+struct UpdateAgent {
+    agent_id: ParsedAgentKey,
+    worker_id: OwnedAgentId,
+}
+
+/// Starts the `SnapshotUpdateTest` agent of `component` with `env`.
+async fn start_snapshot_update_agent(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    env: HashMap<String, String>,
+) -> anyhow::Result<UpdateAgent> {
+    let agent_id = agent_key!("SnapshotUpdateTest");
+    let worker_id = executor
+        .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
+        .await?;
+    Ok(UpdateAgent {
+        agent_id,
+        worker_id,
+    })
+}
+
+/// Waits until `invocation` is held at `control`, interrupts the agent while it is held,
+/// releases the hold so that the interrupt can land, and waits until the agent is
+/// `Interrupted`. The result of `invocation` is not checked.
+async fn interrupt_held_invocation(
+    executor: &TestWorkerExecutor,
+    worker_id: &OwnedAgentId,
+    mut control: F1Control,
+    invocation: tokio::task::JoinHandle<anyhow::Result<AgentResult>>,
+) -> anyhow::Result<()> {
+    control.await_reached().await;
+    let interrupt = {
+        let executor = executor.clone();
+        let worker_id = worker_id.clone();
+        spawn(async move { executor.interrupt(&worker_id).await })
+    };
+    control.resume();
+    interrupt.await??;
+    let _ = invocation.await?;
+    executor
+        .wait_for_status(worker_id, AgentStatus::Interrupted, STATUS_TIMEOUT)
+        .await?;
+    Ok(())
+}
 
 pub struct F1Blocker {
     pub value: u64,
@@ -173,6 +237,11 @@ impl TestHttpServer {
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// The environment of an agent that calls this server.
+    pub fn env(&self) -> HashMap<String, String> {
+        HashMap::from([("PORT".to_string(), self.port.to_string())])
     }
 
     pub fn abort(self) {
@@ -352,20 +421,9 @@ async fn last_start_of(
     executor
         .get_oplog(worker_id, OplogIndex::INITIAL)
         .await?
-        .iter()
-        .rev()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::AgentInvocationStarted(params)
-                if matches!(
-                    &params.invocation,
-                    PublicAgentInvocation::AgentMethodInvocation(invoked)
-                        if invoked.method_name == method
-                ) =>
-            {
-                Some(entry.oplog_index)
-            }
-            _ => None,
-        })
+        .method_starts(method)
+        .last()
+        .map(|start| start.oplog_index)
         .ok_or_else(|| anyhow::anyhow!("no invocation of {method} started"))
 }
 
@@ -440,50 +498,51 @@ async fn assert_automatic_update_rejects_agent_mode_change(
     agent_update_v1: &PrecompiledComponent,
     snapshot_policy: SnapshotPolicy,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
     let expect_snapshot = !matches!(snapshot_policy, SnapshotPolicy::Disabled);
-    let executor = start_with_snapshot_policy(deps, &context, snapshot_policy).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v1)
-        .store()
-        .await?;
-    let agent_id = agent_key!("SnapshotUpdateTest");
-    let worker_id = executor
-        .start_agent(&component.id, agent_id.clone())
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_snapshot_policy(
+        deps,
+        last_unique_id,
+        agent_update_v1,
+        snapshot_policy,
+    )
+    .await?;
+    let UpdateAgent {
+        agent_id,
+        worker_id,
+    } = start_snapshot_update_agent(&executor, &component, HashMap::new()).await?;
 
     let source_value = executor
-        .invoke_and_await_agent(&component, &agent_id, "replay_revision", data_value!())
+        .invoke_and_await_typed::<u32>(&component, &agent_id, "replay_revision", data_value!())
         .await?;
-    assert_eq!(source_value.into_typed::<u32>()?, 0);
+    assert_eq!(source_value, 0);
     if expect_snapshot {
         executor
             .wait_for_snapshot_after(&worker_id, OplogIndex::INITIAL, SETTLE_TIMEOUT)
             .await?;
     }
 
-    let target = executor
-        .update_component(&component.id, "it_agent_update_v3_release")
-        .await?;
+    let target = executor.update_component(&component.id, V3).await?;
     executor
         .auto_update_worker(&worker_id, target.revision, false)
         .await?;
     let metadata = executor
         .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 0, 1), SETTLE_TIMEOUT)
         .await?;
-    let failure = metadata
-        .updates
-        .iter()
-        .find_map(|record| match record {
-            UpdateRecord::FailedUpdate(update) => Some(update),
-            _ => None,
-        })
+
+    // The update fails, and the agent stays at its revision without an error.
+    let failure = failed_updates(&metadata)
+        .next()
         .expect("mode-changing automatic update must fail");
     assert!(
         failure
             .details
             .as_deref()
-            .is_some_and(|details| details.contains("mode Ephemeral"))
+            .is_some_and(|details| details.contains("mode Ephemeral")),
+        "{failure:?}"
     );
     assert_eq!(metadata.component_revision, component.revision);
     assert_eq!(metadata.status, AgentStatus::Idle);
@@ -496,6 +555,7 @@ async fn assert_automatic_update_rejects_agent_mode_change(
     } else {
         assert!(failure.snapshot_assisted_details.is_none());
     }
+
     // The latest revision declares the type ephemeral, so a key no longer names the agent;
     // its ID still reaches the existing durable agent at its original revision.
     let source_value = crate::agent::invoke_and_await_agent_by_id(
@@ -510,34 +570,37 @@ async fn assert_automatic_update_rejects_agent_mode_change(
     assert_eq!(source_value.into_typed::<u32>()?, 0);
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     assert_eq!(
-        oplog
-            .iter()
-            .filter(|entry| matches!(entry.entry, PublicOplogEntry::FailedUpdate(_)))
-            .count(),
-        1
+        oplog.count_of(|entry| matches!(entry, PublicOplogEntry::FailedUpdate(_))),
+        1,
+        "one failed update entry"
     );
     Ok(())
 }
 
-/// The descriptions of the `PendingUpdate` entries of the agent, and whether its oplog holds a
-/// snapshot record.
+/// The update entries of an agent's oplog.
+struct UpdateEntries {
+    /// The descriptions of the `PendingUpdate` entries, in order.
+    descriptions: Vec<PublicUpdateDescription>,
+    /// Whether the oplog holds a snapshot record.
+    has_snapshot_record: bool,
+}
+
 async fn update_entries(
     executor: &TestWorkerExecutor,
     worker_id: &OwnedAgentId,
-) -> anyhow::Result<(Vec<PublicUpdateDescription>, bool)> {
+) -> anyhow::Result<UpdateEntries> {
     let oplog = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
-    Ok((
-        oplog
+    Ok(UpdateEntries {
+        descriptions: oplog
             .iter()
             .filter_map(|entry| match &entry.entry {
                 PublicOplogEntry::PendingUpdate(params) => Some(params.description.clone()),
                 _ => None,
             })
             .collect(),
-        oplog
-            .iter()
-            .any(|entry| matches!(entry.entry, PublicOplogEntry::Snapshot(_))),
-    ))
+        has_snapshot_record: oplog.count_of(|entry| matches!(entry, PublicOplogEntry::Snapshot(_)))
+            > 0,
+    })
 }
 
 /// Whether each description is a plain automatic update.
