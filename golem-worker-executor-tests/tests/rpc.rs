@@ -6707,7 +6707,7 @@ impl ForkExecutor {
         remote: bool,
     ) -> anyhow::Result<Self> {
         let (executor, remote_evidence) = if remote {
-            let (executor, evidence) =
+            let crate::fork::RemoteStreamingRpc { executor, evidence } =
                 crate::fork::start_with_remote_streaming_rpc(deps, context).await?;
             (executor, Some(evidence))
         } else {
@@ -7165,7 +7165,8 @@ async fn fork_drop_case(
     forwarded_drop: bool,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let (executor, _) = crate::fork::start_with_remote_streaming_rpc(deps, &context).await?;
+    let crate::fork::RemoteStreamingRpc { executor, .. } =
+        crate::fork::start_with_remote_streaming_rpc(deps, &context).await?;
     let component = executor
         .component_dep(&context.default_environment_id, agent_rpc_rust)
         .store()
@@ -7347,7 +7348,8 @@ async fn fork_drop_case(
     invocation.abort();
     let _ = invocation.await;
     drop(executor);
-    let (executor, _) = crate::fork::start_with_remote_streaming_rpc(deps, &context).await?;
+    let crate::fork::RemoteStreamingRpc { executor, .. } =
+        crate::fork::start_with_remote_streaming_rpc(deps, &context).await?;
     executor
         .complete_promise(&executor.context.default_environment_id, &gate, Vec::new())
         .await?;
