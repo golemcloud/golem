@@ -302,10 +302,7 @@ async fn recover_concurrent_post(
     // is incomplete and the guest has observed a committed prefix under it. The next read's
     // Start may still be buffered, so it cannot synchronize a crash through the public oplog.
     // The sibling GET (send and body) is complete either way.
-    let before_crash = wait_for_oplog(
-        &executor,
-        &worker_id,
-        "a completed sibling send next to the incomplete inference request",
+    let before_crash = executor.wait_for_committed_oplog(&worker_id, CALL_TIMEOUT, "a completed sibling send next to the incomplete inference request",
         |oplog| {
             let sends = partition_starts(oplog, "http::client::send");
             let bodies = partition_starts(oplog, "http::types::response::consume-body");
@@ -644,7 +641,7 @@ async fn reconstruct_upload_completion(
         tokio::pin!(invocation);
         if cancel {
             tokio::select! {
-            entries = wait_for_oplog(&executor, &worker_id, "a completed upload before dropping its reader", |entries| {
+            entries = executor.wait_for_committed_oplog(&worker_id, CALL_TIMEOUT, "a completed upload before dropping its reader", |entries| {
                 !partition_starts(entries, "http::types::request::body-transmission").ended.is_empty()
             }) => { entries?; },
             result = &mut invocation => panic!("the upload reader must remain alive until its End: {result:?}"),
@@ -1595,10 +1592,11 @@ async fn parent_only_response_repair_reports_loss_after_delivered_eof(
     executor
         .invoke_agent_with_key(&component, &agent, &key, method, data_value!())
         .await?;
-    wait_for_oplog(&executor, &worker, "completed sibling body", |entries| {
-        partition_starts(entries, "http::types::response::consume-body").counts() == (0, 1, 0)
-    })
-    .await?;
+    executor
+        .wait_for_committed_oplog(&worker, CALL_TIMEOUT, "completed sibling body", |entries| {
+            partition_starts(entries, "http::types::response::consume-body").counts() == (0, 1, 0)
+        })
+        .await?;
     let (entered, release_end) = executor.gate_next_oplog_function_end(
         &worker.agent_id,
         HostFunctionName::P3HttpClientConsumeBody,

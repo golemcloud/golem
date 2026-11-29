@@ -174,33 +174,34 @@ async fn recover_event_source(
     .await??;
     // Crash only once the guest received the first events: the send is complete, its body is
     // open, and a body chunk under it has its delivery marker.
-    wait_for_oplog(
-        &executor,
-        &worker_id,
-        "a delivered event chunk under the open response body",
-        |oplog| {
-            let sends = partition_starts(oplog, "http::client::send");
-            let bodies = partition_starts(oplog, "http::types::response::consume-body");
-            let chunks = partition_starts(oplog, "http::types::response::consume-body-chunk");
-            sends.counts() == (0, 1, 0)
-                && bodies.counts() == (0, 0, 1)
-                && oplog.iter().any(|entry| {
-                    let PublicOplogEntry::Start(start) = &entry.entry else {
-                        return false;
-                    };
-                    start.parent_start_index == bodies.incomplete.first().copied()
-                        && chunks.ended.contains(&entry.oplog_index)
-                        && oplog.iter().any(|delivery| {
-                            matches!(
-                                &delivery.entry,
-                                PublicOplogEntry::CompletionDelivered(delivered)
-                                    if delivered.start_index == entry.oplog_index
-                            )
-                        })
-                })
-        },
-    )
-    .await?;
+    executor
+        .wait_for_committed_oplog(
+            &worker_id,
+            CALL_TIMEOUT,
+            "a delivered event chunk under the open response body",
+            |oplog| {
+                let sends = partition_starts(oplog, "http::client::send");
+                let bodies = partition_starts(oplog, "http::types::response::consume-body");
+                let chunks = partition_starts(oplog, "http::types::response::consume-body-chunk");
+                sends.counts() == (0, 1, 0)
+                    && bodies.counts() == (0, 0, 1)
+                    && oplog.iter().any(|entry| {
+                        let PublicOplogEntry::Start(start) = &entry.entry else {
+                            return false;
+                        };
+                        start.parent_start_index == bodies.incomplete.first().copied()
+                            && chunks.ended.contains(&entry.oplog_index)
+                            && oplog.iter().any(|delivery| {
+                                matches!(
+                                    &delivery.entry,
+                                    PublicOplogEntry::CompletionDelivered(delivered)
+                                        if delivered.start_index == entry.oplog_index
+                                )
+                            })
+                    })
+            },
+        )
+        .await?;
     assert_eq!(source.count.load(Ordering::SeqCst), 1);
 
     drop(executor);

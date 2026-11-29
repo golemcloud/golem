@@ -93,7 +93,7 @@ use golem_mcp_import::tool::{Limits, ProjectedTool};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::component::Component as ComponentMetadata;
 use golem_service_base::model::mcp_import::McpImportObservation;
-use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl};
+use golem_test_framework::dsl::{CALL_TIMEOUT, SETTLE_TIMEOUT, TestDsl};
 use golem_worker_executor::durable_host::tool::{
     ToolAttachmentModeMetadata, ToolBodyAdmissionMetadata, ToolOperationLaneMetadata,
     ToolOperationMetadata, ToolOperationWinnerMetadata, ToolOwnerFailureMetadata,
@@ -15497,29 +15497,30 @@ async fn entity_http_key_recovery(
         assert!(!first_key.is_empty());
 
         let oplog = if http_error_mode.is_some() {
-            crate::http::wait_for_oplog(
-                &executor,
-                &worker_id,
-                "the entity's recorded HTTP error beside its incomplete effect",
-                |oplog| {
-                    let sends = oplog
-                        .iter()
-                        .filter_map(|entry| match &entry.entry {
-                            PublicOplogEntry::Start(params)
-                                if params.function_name == "http::client::send" =>
-                            {
-                                Some(entry.oplog_index)
-                            }
-                            _ => None,
-                        })
-                        .collect::<Box<[_]>>();
-                    sends.len() == 2 && oplog.iter().filter(|entry| matches!(
+            executor
+                .wait_for_committed_oplog(
+                    &worker_id,
+                    CALL_TIMEOUT,
+                    "the entity's recorded HTTP error beside its incomplete effect",
+                    |oplog| {
+                        let sends = oplog
+                            .iter()
+                            .filter_map(|entry| match &entry.entry {
+                                PublicOplogEntry::Start(params)
+                                    if params.function_name == "http::client::send" =>
+                                {
+                                    Some(entry.oplog_index)
+                                }
+                                _ => None,
+                            })
+                            .collect::<Box<[_]>>();
+                        sends.len() == 2 && oplog.iter().filter(|entry| matches!(
                         &entry.entry,
                         PublicOplogEntry::End(params) if sends.contains(&params.start_index)
                     )).count() == 1
-                },
-            )
-            .await?
+                    },
+                )
+                .await?
         } else {
             executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?
         };
@@ -15619,20 +15620,21 @@ async fn entity_http_key_recovery(
     let (result, (parent_start, child_start, sends, first_key)) = tokio::try_join!(call, recover)?;
     let result: StreamEvidence = result.into_typed()?;
     assert_evidence(&result, input, 1, input.len() as u64);
-    let oplog = crate::http::wait_for_oplog(
-        &executor,
-        &worker_id,
-        "the repaired entity invocation's settlement",
-        |oplog| {
-            oplog.iter().any(|entry| {
-                matches!(&entry.entry,
-                    PublicOplogEntry::AgentInvocationSettled(settled)
-                        if settled.invocation_id == invocation_id
-                )
-            })
-        },
-    )
-    .await?;
+    let oplog = executor
+        .wait_for_committed_oplog(
+            &worker_id,
+            CALL_TIMEOUT,
+            "the repaired entity invocation's settlement",
+            |oplog| {
+                oplog.iter().any(|entry| {
+                    matches!(&entry.entry,
+                        PublicOplogEntry::AgentInvocationSettled(settled)
+                            if settled.invocation_id == invocation_id
+                    )
+                })
+            },
+        )
+        .await?;
     let assert_repaired_history = |oplog: &[PublicOplogEntryWithIndex]| {
         let started = oplog
             .iter()
@@ -15824,17 +15826,18 @@ async fn entity_http_key_recovery(
         .await?
         .into_typed()?;
     assert_eq!(replayed, "replayed");
-    let oplog = crate::http::wait_for_oplog(
-        &executor,
-        &worker_id,
-        "the completed-history replay probe's settlement",
-        |oplog| {
-            oplog.iter().any(|entry| matches!(&entry.entry,
+    let oplog = executor
+        .wait_for_committed_oplog(
+            &worker_id,
+            CALL_TIMEOUT,
+            "the completed-history replay probe's settlement",
+            |oplog| {
+                oplog.iter().any(|entry| matches!(&entry.entry,
             PublicOplogEntry::AgentInvocationSettled(settled) if settled.invocation_id == probe_id
         ))
-        },
-    )
-    .await?;
+            },
+        )
+        .await?;
     assert_repaired_history(&oplog);
     assert_eq!(
         attempt_keys.lock().await.len(),
@@ -15866,17 +15869,18 @@ async fn entity_http_key_recovery(
         .await?
         .into_typed()?;
     assert_evidence(&fresh, fresh_input, 1, fresh_input.len() as u64);
-    let oplog = crate::http::wait_for_oplog(
-        &executor,
-        &worker_id,
-        "the fresh entity invocation's settlement",
-        |oplog| {
-            oplog.iter().any(|entry| matches!(&entry.entry,
+    let oplog = executor
+        .wait_for_committed_oplog(
+            &worker_id,
+            CALL_TIMEOUT,
+            "the fresh entity invocation's settlement",
+            |oplog| {
+                oplog.iter().any(|entry| matches!(&entry.entry,
             PublicOplogEntry::AgentInvocationSettled(settled) if settled.invocation_id == fresh_id
         ))
-        },
-    )
-    .await?;
+            },
+        )
+        .await?;
     assert_repaired_history(&oplog);
     let fresh_effect_key = attempts.try_recv()?.into_boxed_str();
     assert!(!fresh_effect_key.is_empty());

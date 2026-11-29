@@ -20,10 +20,10 @@ use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
 use golem_common::model::{AgentStatus, IdempotencyKey};
 use golem_common::schema::SchemaValue;
 use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{CALL_TIMEOUT, TestDsl};
 use golem_worker_executor_test_utils::{
     LastUniqueId, LocalHttpServer, PrecompiledComponent, TestContext,
-    WorkerExecutorTestDependencies, start,
+    WorkerExecutorTestDependencies, read_request_headers, start,
 };
 use http::HeaderMap;
 use pretty_assertions::assert_eq;
@@ -713,22 +713,6 @@ async fn outgoing_http_response_dropped_without_consuming_body_replays(
     Ok(())
 }
 
-async fn read_request_headers(stream: &mut tokio::net::TcpStream) -> anyhow::Result<Vec<u8>> {
-    let mut request = Vec::new();
-    let mut buffer = [0u8; 256];
-    loop {
-        let read = stream.read(&mut buffer).await?;
-        if read == 0 {
-            break;
-        }
-        request.extend_from_slice(&buffer[..read]);
-        if request.windows(4).any(|window| window == b"\r\n\r\n") {
-            break;
-        }
-    }
-    Ok(request)
-}
-
 async fn wait_for_peer_close(stream: &mut tokio::net::TcpStream) -> anyhow::Result<bool> {
     let mut byte = [0u8; 1];
     let closed = timeout(Duration::from_secs(5), stream.read(&mut byte)).await?? == 0;
@@ -789,29 +773,6 @@ impl std::fmt::Debug for PartitionedStarts {
             .field("ended", &self.ended)
             .field("incomplete", &self.incomplete)
             .finish()
-    }
-}
-
-pub(crate) async fn wait_for_oplog(
-    executor: &golem_worker_executor_test_utils::TestWorkerExecutor,
-    worker_id: &golem_common::model::OwnedAgentId,
-    description: &str,
-    predicate: impl Fn(&[golem_common::model::oplog::PublicOplogEntryWithIndex]) -> bool,
-) -> anyhow::Result<Vec<golem_common::model::oplog::PublicOplogEntryWithIndex>> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    loop {
-        // A pending chunk's Start can follow the guest's last commit. Flush the resident
-        // buffer so this checkpoint observes a durable prefix, not the commit race.
-        executor.commit_oplog(&worker_id.agent_id).await?;
-        let oplog = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
-        if predicate(&oplog) {
-            return Ok(oplog);
-        }
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for the oplog to show {description}: {oplog:#?}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 

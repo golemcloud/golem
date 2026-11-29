@@ -56,7 +56,7 @@ pub use golem_test_framework::dsl::invocation_session::{
     InvocationSession, InvocationSessionResultExt, InvocationStartBuilder, SessionOutcome,
     SessionTerminal, id_target, key_target, resume_attach, start_target_id, stream_reference,
 };
-pub use local_http_server::LocalHttpServer;
+pub use local_http_server::{LocalHttpServer, RawHttpServer, read_request_headers};
 pub use oplog_shape::OplogShape;
 pub use oplog_view::{
     CallRecord, InvocationCounts, InvocationRecord, OplogView, StoredInvocationRecord,
