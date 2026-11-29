@@ -1017,6 +1017,11 @@ pub enum GolemCliSubcommand {
         #[clap(subcommand)]
         subcommand: RetryPolicySubcommand,
     },
+    /// Manage the environment's volume catalog
+    Volume {
+        #[clap(subcommand)]
+        subcommand: VolumeSubcommand,
+    },
     /// Manage quota resource definitions
     Resource {
         #[clap(subcommand)]
@@ -2819,6 +2824,45 @@ pub mod invocation {
         Constructor,
         Tool,
     }
+}
+
+#[derive(Debug, Clone, clap::Subcommand)]
+pub enum VolumeSubcommand {
+    /// Register an S3 volume
+    Create {
+        name: String,
+        #[clap(flatten)]
+        target: VolumeTargetArgs,
+    },
+    /// Replace the storage target or secret reference
+    Update {
+        name: String,
+        #[clap(flatten)]
+        target: VolumeTargetArgs,
+    },
+    /// Retire the name without deleting files or entry revisions
+    Delete { name: String },
+    /// List active catalog entries
+    List,
+}
+
+#[derive(Debug, Clone, clap::Args)]
+pub struct VolumeTargetArgs {
+    /// S3 bucket name
+    #[clap(long)]
+    pub bucket: String,
+    /// Object key prefix
+    #[clap(long, default_value = "")]
+    pub prefix: String,
+    /// AWS signing region
+    #[clap(long)]
+    pub region: String,
+    /// S3-compatible endpoint, if different from AWS
+    #[clap(long)]
+    pub endpoint: Option<String>,
+    /// Secret reference that holds static AWS keys
+    #[clap(long)]
+    pub auth: String,
 }
 
 pub mod retry_policy {

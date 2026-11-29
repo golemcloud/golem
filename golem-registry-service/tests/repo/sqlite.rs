@@ -350,6 +350,21 @@ async fn test_retry_policy_and_agent_secret_natural_key_lookups(deps: &Deps) {
 }
 
 #[test]
+async fn volume_catalog_revisions(deps: &Deps) {
+    crate::repo::common::volume_catalog_revisions(deps).await;
+}
+
+#[test]
+async fn volume_catalog_rest(db: &SqliteDb) {
+    super::volumes::volume_catalog_rest(golem_common::config::DbConfig::Sqlite(DbSqliteConfig {
+        database: db.db_path.clone(),
+        max_connections: 3,
+        foreign_keys: true,
+    }))
+    .await;
+}
+
+#[test]
 async fn test_component_upload_reference_lifetime(deps: &Deps) {
     crate::repo::common::test_component_upload_reference_lifetime(deps).await;
 }

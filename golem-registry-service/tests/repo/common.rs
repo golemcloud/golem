@@ -23,6 +23,7 @@ use golem_common::base_model::agent::{
     HttpEndpointDetails, HttpMethod, HttpMountDetails, PathSegment, Snapshotting,
 };
 use golem_common::base_model::component_metadata::KnownExports;
+use golem_common::base_model::volume::{VolumeConfig, VolumeKind, VolumeRevision};
 use golem_common::model::account::{AccountEmail, AccountId, AccountRevision, AccountSetPlan};
 use golem_common::model::account_usage::{
     AccountUsagePeriod, AdminResourceGrantChangeValue, AdminResourceGrantDimension,
@@ -154,6 +155,7 @@ use golem_registry_service::repo::tool_middleware_release::{
     DbToolMiddlewareReleaseRepo, ToolMiddlewareReleaseRepoError,
 };
 use golem_registry_service::repo::tool_release::{DbToolReleaseRepo, ToolReleaseRepoError};
+use golem_registry_service::repo::volume::{DbVolumeRepo, VolumeRepo, VolumeRepoError};
 use golem_registry_service::services::component_object_store::ComponentObjectStore;
 use golem_registry_service::services::registry_change_notifier::RequiresNotificationSignalExt;
 use golem_registry_service::services::registry_change_notifier::{
@@ -3076,6 +3078,90 @@ pub async fn test_agent_secret_environment_restore(deps: &Deps) {
             }
         }
     }
+}
+
+pub async fn volume_catalog_revisions(deps: &Deps) {
+    let owner = deps.create_account().await;
+    let app = deps.create_application(owner.revision.account_id).await;
+    let first = deps.create_env(app.revision.application_id).await;
+    let second = deps.create_env(app.revision.application_id).await;
+    let first = EnvironmentId(first.revision.environment_id);
+    let second = EnvironmentId(second.revision.environment_id);
+    let actor = AccountId(owner.revision.account_id);
+    let repo: Box<dyn VolumeRepo> = match &deps.test_db {
+        TestDb::Postgres(pool) => Box::new(DbVolumeRepo::new(pool.clone())),
+        TestDb::Sqlite(pool) => Box::new(DbVolumeRepo::new(pool.clone())),
+    };
+    let mut config = VolumeConfig {
+        kind: VolumeKind::S3,
+        endpoint: None,
+        bucket: "first-bucket".to_string(),
+        prefix: "corpus/".to_string(),
+        region: "us-east-1".to_string(),
+        auth: "aws-keys".to_string(),
+    };
+    let original = repo.create(first, "corpus", &config, actor).await.unwrap();
+    config.bucket = "second-bucket".to_string();
+    let other = repo.create(second, "corpus", &config, actor).await.unwrap();
+    assert_ne!(other.id, original.id);
+    assert_eq!(repo.get(second, "corpus").await.unwrap().unwrap(), other);
+
+    config.bucket = "replacement-bucket".to_string();
+    let updated = repo
+        .update(first, original.id, original.revision, &config, actor)
+        .await
+        .unwrap();
+    assert_eq!(updated.revision, VolumeRevision::INITIAL.next().unwrap());
+    assert_eq!(repo.get(first, "corpus").await.unwrap().unwrap(), updated);
+    assert_eq!(updated.config.bucket, "replacement-bucket");
+
+    assert!(matches!(
+        repo.update(
+            first,
+            original.id,
+            original.revision,
+            &original.config,
+            actor
+        )
+        .await,
+        Err(VolumeRepoError::RevisionConflict)
+    ));
+    assert!(matches!(
+        repo.delete(first, original.id, original.revision, actor)
+            .await,
+        Err(VolumeRepoError::RevisionConflict)
+    ));
+    repo.delete(first, original.id, updated.revision, actor)
+        .await
+        .unwrap();
+    assert!(repo.get(first, "corpus").await.unwrap().is_none());
+    let recreated = repo.create(first, "corpus", &config, actor).await.unwrap();
+    assert_ne!(recreated.id, original.id);
+    assert_eq!(repo.list(first).await.unwrap(), vec![recreated]);
+
+    // Check the stored history without adding a catalog history operation.
+    let statement = "SELECT config FROM volume_revisions WHERE volume_id = $1 ORDER BY revision_id";
+    let history: Vec<(String,)> = match &deps.test_db {
+        TestDb::Postgres(pool) => pool
+            .with_ro("volume-test", "history")
+            .fetch_all_as(sqlx::query_as(statement).bind(original.id.0))
+            .await
+            .unwrap(),
+        TestDb::Sqlite(pool) => pool
+            .with_ro("volume-test", "history")
+            .fetch_all_as(sqlx::query_as(statement).bind(original.id.0))
+            .await
+            .unwrap(),
+    };
+    assert_eq!(history.len(), 2);
+    assert_eq!(
+        serde_json::from_str::<VolumeConfig>(&history[0].0).unwrap(),
+        original.config
+    );
+    assert_eq!(
+        serde_json::from_str::<VolumeConfig>(&history[1].0).unwrap(),
+        config
+    );
 }
 
 pub async fn test_retry_policy_and_agent_secret_natural_key_lookups(deps: &Deps) {

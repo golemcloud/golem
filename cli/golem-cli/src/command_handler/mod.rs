@@ -95,6 +95,7 @@ mod secret;
 mod ssh;
 pub(crate) mod template;
 mod tool;
+mod volume;
 
 // NOTE: We are explicitly not using #[async_trait] here to be able to NOT have a Send bound
 // on the `handler_server_commands` method. Having a Send bound there causes "Send is not generic enough"
@@ -583,6 +584,9 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
                         .retry_policy_handler()
                         .handle_command(subcommand)
                         .await
+                }
+                GolemCliSubcommand::Volume { subcommand } => {
+                    volume::handle_command(&ctx.get_or_init().await?, subcommand).await
                 }
                 GolemCliSubcommand::Resource { subcommand } => {
                     ctx.get_or_init()

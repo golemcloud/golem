@@ -569,6 +569,19 @@ async fn test_retry_policy_and_agent_secret_natural_key_lookups(
 }
 
 #[test]
+async fn volume_catalog_revisions(#[dimension(postgres_variant)] deps: &Deps) {
+    crate::repo::common::volume_catalog_revisions(deps).await;
+}
+
+#[test]
+async fn volume_catalog_rest(db: &PostgresDb) {
+    super::volumes::volume_catalog_rest(golem_common::config::DbConfig::Postgres(
+        db.config.clone(),
+    ))
+    .await;
+}
+
+#[test]
 async fn test_component_upload_reference_lifetime(#[dimension(postgres_variant)] deps: &Deps) {
     crate::repo::common::test_component_upload_reference_lifetime(deps).await;
 }
