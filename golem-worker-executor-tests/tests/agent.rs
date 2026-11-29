@@ -13,47 +13,77 @@
 // limitations under the License.
 
 use crate::Tracing;
-use golem_worker_executor_test_utils::callers;
-
-use golem_api_grpc::proto::golem::worker::AgentInvocationMode;
-use golem_api_grpc::proto::golem::worker::InvocationStart;
+use crate::api::MutableResourceLimitsRegistry;
+use async_trait::async_trait;
+use golem_api_grpc::proto::golem::worker::{
+    AgentInvocationMode, AgentTarget, InvocationStart, InvocationStatus, invocation_session_result,
+};
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     CreateWorkerRequest, create_worker_response,
 };
-use golem_common::model::agent::AgentConfigEntryDto;
-use golem_common::model::agent::{AgentKey, AgentMode, ParsedAgentKey};
+use golem_common::model::account::AccountId;
+use golem_common::model::account_usage::{AccountUsagePeriod, MonthlyUsageMode};
+use golem_common::model::agent::{
+    AgentConfigEntryDto, AgentKey, AgentMethodInput, AgentMode, NativeMethodInput, ParsedAgentKey,
+    RevertLastInvocations, RevertWorkerTarget,
+};
 use golem_common::model::component::{ComponentDto, ComponentRevision};
+use golem_common::model::durable_stream::StreamSessionRecord;
 use golem_common::model::environment::EnvironmentId;
+use golem_common::model::invocation_context::InvocationContextStack;
+use golem_common::model::oplog::host_functions::HostFunctionName;
+use golem_common::model::oplog::public_oplog_entry::CreateParams;
 use golem_common::model::oplog::{
-    AgentError, EphemeralCannotSuspendError, OplogIndex, PublicAgentInvocation, PublicOplogEntry,
+    AgentError, CreateParameters, EphemeralCannotSuspendError, OplogEntry, OplogIndex,
+    OplogPayload, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
 };
 use golem_common::model::{
-    AgentId, IdempotencyKey, InvocationId, InvocationRequestKey, OwnedAgentId,
+    AgentFingerprint, AgentId, AgentInvocation, AgentMetadata, AgentStatus, IdempotencyKey,
+    InvocationId, InvocationRequestKey, OwnedAgentId, ShardAssignment, ShardId,
 };
-use golem_common::schema::SchemaValue;
 use golem_common::schema::graph::TypedSchemaValue;
+use golem_common::schema::{FromSchema, SchemaValue};
+use golem_common::serialization::serialize;
 use golem_common::{agent_key, data_value};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
-use golem_test_framework::dsl::{AgentResult, TestDsl, within};
+use golem_service_base::model::MonthlyResourcePolicy;
+use golem_test_framework::dsl::invocation_error::InvocationErrorExt;
+use golem_test_framework::dsl::{AgentResult, GATE_TIMEOUT, SETTLE_TIMEOUT, TestDsl, within};
 use golem_worker_executor::services::agent_types::local_type_id;
+use golem_worker_executor::services::golem_config::ResourceUsageMeteringConfig;
+use golem_worker_executor::services::resource_limits::{
+    AtomicResourceEntry, ResourceLimits, ResourceLimitsGrpc,
+};
+use golem_worker_executor::services::{HasOplog, UsesAllDeps};
 use golem_worker_executor::storage::scheduler::SchedulerStorage;
 use golem_worker_executor::storage::scheduler::sqlite::SqliteSchedulerStorage;
-use golem_worker_executor_test_utils::assert_worker_error;
+use golem_worker_executor::worker::Worker;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, LocalHttpServer, PrecompiledComponent, Teardown, TestContext, TestWorkerExecutor,
-    WorkerExecutorTestDependencies, copy_create_entry_to, scheduler_sqlite_storage_config, start,
+    AgentInitializationEnqueueGateHandle, ExecutorTest, LastUniqueId, LocalHttpServer, OplogView,
+    PrecompiledComponent, StoredOplogView, Teardown, TestContext, TestExecutorOverrides,
+    TestWorkerCtx, TestWorkerExecutor, WorkerExecutorTestDependencies, assert_worker_error,
+    callers, copy_agent_oplog_to, copy_create_entry_to, id_target, key_target,
+    scheduler_sqlite_storage_config, start, start_with_resource_limits,
+    start_with_resource_limits_and_configure,
 };
-use golem_worker_executor_test_utils::{id_target, key_target};
+use jiff::SignedDuration;
 use pretty_assertions::assert_eq;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
+use tokio_util::sync::CancellationToken;
 
 /// The custom error of the `RustMethodFailure` methods, as the executor renders it.
 const RUST_METHOD_GAVE_UP: &str = "\"method gave up\"";
 /// The custom error of the `RustMethodFailure` constructor, as the executor renders it.
 const RUST_CONSTRUCTOR_GAVE_UP: &str = "\"constructor gave up\"";
+/// The host function that reads a chunk of an HTTP response body.
+const CONSUME_BODY_CHUNK: &str = "http::types::response::consume-body-chunk";
+/// The host function that takes the body of an HTTP response.
+const CONSUME_BODY: &str = "http::types::response::consume-body";
 /// How long a test waits for a finished agent to leave the executor's cache.
 const EVICTION_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a test watches that a method failure stays unpublished while its response-body work
@@ -65,6 +95,33 @@ const MEMORY_GROWTH_TIMEOUT: Duration = Duration::from_secs(30);
 const PENDING_PAYLOAD_GATE_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a test waits for an invocation that its completion restart re-runs.
 const RESTARTED_INVOCATION_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long an idle agent stays cached in the ephemeral archival tests.
+const EPHEMERAL_TTL: Duration = Duration::from_secs(2);
+/// How often the oplog sweep runs in the ephemeral archival tests.
+const SWEEP_INTERVAL: Duration = Duration::from_millis(100);
+/// How often a test looks an invocation up again while it waits for its recorded failure.
+const LOOKUP_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// How far in the future a delayed schedule of a stream method is requested.
+const DELAYED_SCHEDULE: SignedDuration = SignedDuration::from_secs(1);
+/// How long a test watches that a rejected delayed schedule creates nothing.
+const DELAYED_SCHEDULE_WINDOW: Duration = Duration::from_secs(2);
+/// How far ahead a test counts the scheduled actions that are due.
+const SCHEDULER_HORIZON: SignedDuration = SignedDuration::from_hours(24);
+/// How far in the future a delayed ephemeral invocation is scheduled.
+const EPHEMERAL_SCHEDULE_DELAY: SignedDuration = SignedDuration::from_secs(3);
+/// How long a test waits for the delayed ephemeral invocation to run.
+const SCHEDULED_RUN_WAIT: Duration = Duration::from_secs(5);
+/// A schedule time that no test reaches.
+const FAR_FUTURE: SignedDuration = SignedDuration::from_hours(1);
+/// The delay between the out-of-memory retries of the memory-pressure test.
+const OOM_RETRY_DELAY: Duration = Duration::from_millis(100);
+/// How long the blocker agent of the memory-pressure test stays running, in milliseconds.
+const BLOCKER_BUSY_MS: u32 = 3_000;
+/// How long the ephemeral method stays active while its memory limit is lowered, in
+/// milliseconds.
+const ACTIVE_METHOD_BUSY_MS: u32 = 60_000;
+/// How often the resource limits of the lowered-limit test are metered.
+const METERING_BATCH_INTERVAL: Duration = Duration::from_millis(10);
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -119,22 +176,199 @@ inherit_test_dep!(
     PrecompiledComponent
 );
 
-async fn external_invocation_id(
+/// Asserts that `error` is the recorded failure of a `RustMethodFailure` method.
+fn assert_rust_method_gave_up(error: &anyhow::Error) {
+    assert_worker_error!(
+        error,
+        WorkerExecutorError::InvocationFailed {
+            error: AgentError::InternalError(message),
+            ..
+        } if message == RUST_METHOD_GAVE_UP
+    );
+}
+
+/// The `AgentInvocationStarted` entries of the agent method invocation `invocation_id`.
+fn method_invocation_starts(
+    oplog: &[PublicOplogEntryWithIndex],
+    invocation_id: InvocationId,
+) -> Vec<&PublicOplogEntryWithIndex> {
+    oplog
+        .iter()
+        .filter(|entry| {
+            matches!(
+                &entry.entry, PublicOplogEntry::AgentInvocationStarted(start)
+                    if matches!(&start.invocation, PublicAgentInvocation::AgentMethodInvocation(method)
+                        if method.invocation_id == invocation_id)
+            )
+        })
+        .collect()
+}
+
+/// Asserts that the method invocation `invocation_id` started once, and that its start has
+/// `expected_failures` `AgentInvocationFailed` entries.
+fn assert_failed_once(
+    oplog: &[PublicOplogEntryWithIndex],
+    invocation_id: InvocationId,
+    expected_failures: usize,
+) {
+    let starts = method_invocation_starts(oplog, invocation_id);
+    assert_eq!(starts.len(), 1);
+    assert_eq!(
+        oplog
+            .iter()
+            .filter(|entry| matches!(
+                &entry.entry, PublicOplogEntry::AgentInvocationFailed(failure)
+                    if failure.start_index == starts[0].oplog_index
+            ))
+            .count(),
+        expected_failures
+    );
+}
+
+/// Gates the next `Start` of the wall clock on `worker`, which a `RustMethodFailure` method
+/// records after its HTTP effect.
+async fn gate_after_http_effect(
     executor: &TestWorkerExecutor,
     worker: &OwnedAgentId,
-    key: &IdempotencyKey,
-    method: &str,
-) -> anyhow::Result<InvocationId> {
-    let fingerprint = executor.get_worker_metadata(worker).await?.fingerprint;
-    Ok(
-        InvocationRequestKey::external(executor.auth_ctx().idempotency_scope(), Some(key))
-            .finalize(worker.agent_id, fingerprint, method)
-            .id(),
-    )
+) -> AgentInitializationEnqueueGateHandle {
+    executor
+        .gate_after_next_append(&worker.agent_id, |entry| {
+            matches!(
+                entry,
+                OplogEntry::Start {
+                    function_name: HostFunctionName::WallClockNow,
+                    ..
+                }
+            )
+        })
+        .await
+}
+
+/// An HTTP server that counts the POST requests to its root, and its URL.
+struct EffectServer {
+    server: LocalHttpServer,
+    url: String,
+    requests: Arc<AtomicUsize>,
+}
+
+async fn counting_effect_server() -> anyhow::Result<EffectServer> {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let route = {
+        let requests = requests.clone();
+        axum::Router::new().route(
+            "/",
+            axum::routing::post(move || {
+                let requests = requests.clone();
+                async move {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    "effect completed"
+                }
+            }),
+        )
+    };
+    let server = LocalHttpServer::serve(route).await?;
+    let url = format!("http://localhost:{}/", server.port());
+    Ok(EffectServer {
+        server,
+        url,
+        requests,
+    })
+}
+
+/// Waits until the executor no longer caches the ephemeral `worker` and its compressed layers
+/// have no rows.
+async fn wait_for_ephemeral_archive(
+    executor: &TestWorkerExecutor,
+    deps: &WorkerExecutorTestDependencies,
+    context: &TestContext,
+    worker: &OwnedAgentId,
+) -> anyhow::Result<()> {
+    within(EVICTION_TIMEOUT, "the agent to leave the cache", async {
+        while executor.worker_is_cached(worker).await
+            || crate::oplog_sweep::ephemeral_layer_rows(deps, context, &worker.agent_id).await? != 0
+        {
+            tokio::task::yield_now().await;
+        }
+        anyhow::Ok(())
+    })
+    .await?
+}
+
+/// The keyed agent whose constructor failed, and the error of its creation.
+struct FailedConstructor {
+    worker: OwnedAgentId,
+    error: anyhow::Error,
+}
+
+/// Creates the keyed agent of `key`, whose constructor fails, and waits until it is `Failed`.
+async fn fail_constructor(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    key: &ParsedAgentKey,
+) -> anyhow::Result<FailedConstructor> {
+    let error = executor
+        .start_agent(&component.id, key.clone())
+        .await
+        .expect_err("create must report the constructor failure");
+    let worker = keyed_agent_id(component.environment_id, key);
+    executor
+        .wait_for_status(&worker, AgentStatus::Failed, GATE_TIMEOUT)
+        .await?;
+    Ok(FailedConstructor { worker, error })
+}
+
+/// The metadata the executor created the cached agent `worker` with.
+async fn cached_identity(executor: &TestWorkerExecutor, worker: &OwnedAgentId) -> AgentMetadata {
+    executor
+        .active_agents()
+        .try_get(worker)
+        .await
+        .unwrap_or_else(|| panic!("{worker} is cached"))
+        .get_initial_worker_metadata()
+}
+
+/// The parameters of the `Create` entry of `oplog`.
+fn create_params(oplog: &[PublicOplogEntryWithIndex]) -> &CreateParams {
+    oplog
+        .iter()
+        .find_map(|entry| match &entry.entry {
+            PublicOplogEntry::Create(params) => Some(params),
+            _ => None,
+        })
+        .expect("Expected a Create entry at the start of the oplog")
+}
+
+/// The parameters of the stored `Create` entry of `worker`.
+async fn stored_create(worker: &Worker<TestWorkerCtx>) -> anyhow::Result<Box<CreateParameters>> {
+    let OplogEntry::Create { parameters, .. } =
+        HasOplog::oplog(worker).read(OplogIndex::INITIAL).await?
+    else {
+        panic!("expected stored Create");
+    };
+    Ok(parameters)
+}
+
+/// An `EnvVar` of the agent-rpc test component.
+#[derive(FromSchema)]
+struct EnvVar {
+    key: String,
+    value: String,
+}
+
+/// The result of `TestAgent.envVarTest` of the agent-rpc test component.
+#[derive(FromSchema)]
+struct EnvVarReport {
+    parent: Vec<EnvVar>,
+    child: Vec<EnvVar>,
+}
+
+/// The environment variables of `vars` by name.
+fn env_var_map(vars: Vec<EnvVar>) -> BTreeMap<String, String> {
+    vars.into_iter().map(|var| (var.key, var.value)).collect()
 }
 
 macro_rules! method_failure_test {
-    ($test_name:ident, $fixture:literal, $agent_type:literal, $declared:literal, [$($failure:literal),+]) => {
+    ($test_name:ident, $fixture:literal, $agent_type:literal, $declared:literal, $failure:literal) => {
         #[test]
         #[timeout("2m")]
         async fn $test_name(
@@ -143,59 +377,86 @@ macro_rules! method_failure_test {
             _tracing: &Tracing,
             #[tagged_as($fixture)] fixture: &PrecompiledComponent,
         ) -> anyhow::Result<()> {
-            let context = TestContext::new(last_unique_id);
-            let mut executor = start(deps, &context).await?;
-            let component = executor
-                .component_dep(&context.default_environment_id, fixture)
-                .store()
-                .await?;
-            for failure in [$($failure),+] {
-                let agent = agent_key!($agent_type, failure);
-                let worker = executor.start_agent(&component.id, agent.clone()).await?;
-                assert_eq!(
-                    executor.invoke_and_await_agent(&component, &agent, $declared, data_value!())
-                        .await?.into_typed::<Result<i64, String>>()?,
-                    Err("declared error".to_string())
-                );
-                assert_eq!(
-                    executor.invoke_and_await_agent(&component, &agent, "value", data_value!())
-                        .await?.into_typed::<i64>()?,
-                    0
-                );
-                let key = IdempotencyKey::fresh();
-                let error = executor.invoke_and_await_agent_with_key(&component, &agent, &key, failure, data_value!())
-                    .await.expect_err("the method must fail its invocation");
-                assert!(format!("{error:#}").contains("method gave up"), "unexpected error: {error:#}");
-                assert_eq!(
-                    executor.invoke_and_await_agent(&component, &agent, "value", data_value!())
-                        .await?.into_typed::<i64>()?,
-                    7,
-                    "a fresh call must observe the mutation made before the failure"
-                );
-                assert_eq!(
-                    executor.invoke_and_await_agent(&component, &agent, "increment", data_value!())
-                        .await?.into_typed::<i64>()?,
-                    8,
-                    "the agent must still accept mutations after the failed invocation"
-                );
-                let before = executor.get_oplog_last_index(&worker).await?;
-                executor = executor.restart(Teardown::Release).await?;
-                let error = executor.invoke_and_await_agent_with_key(&component, &agent, &key, failure, data_value!())
-                    .await.expect_err("cold lookup must preserve the original failure");
-                assert!(format!("{error:#}").contains("method gave up"), "{error:#}");
-                assert_eq!(executor.get_oplog_last_index(&worker).await?, before);
-                assert_eq!(
-                    executor.invoke_and_await_agent(&component, &agent, "value", data_value!())
-                        .await?.into_typed::<i64>()?,
-                    8,
-                    "reconstruction must retain the failed mutation and subsequent work"
-                );
-                assert_eq!(
-                    executor.invoke_and_await_agent(&component, &agent, "increment", data_value!())
-                        .await?.into_typed::<i64>()?,
-                    9
-                );
-            }
+            let ExecutorTest {
+                mut executor,
+                component,
+                ..
+            } = ExecutorTest::start(deps, last_unique_id, fixture).await?;
+            let failure = $failure;
+            let agent = agent_key!($agent_type, failure);
+            let worker = executor.start_agent(&component.id, agent.clone()).await?;
+            assert_eq!(
+                executor
+                    .invoke_and_await_typed::<Result<i64, String>>(
+                        &component,
+                        &agent,
+                        $declared,
+                        data_value!()
+                    )
+                    .await?,
+                Err("declared error".to_string())
+            );
+            assert_eq!(
+                executor
+                    .invoke_and_await_typed::<i64>(&component, &agent, "value", data_value!())
+                    .await?,
+                0
+            );
+            let key = IdempotencyKey::fresh();
+            let error = executor
+                .invoke_and_await_agent_with_key(&component, &agent, &key, failure, data_value!())
+                .await
+                .expect_err("the method must fail its invocation");
+            assert_worker_error!(
+                error,
+                WorkerExecutorError::InvocationFailed {
+                    error: AgentError::InternalError(message),
+                    ..
+                } if message.contains("method gave up"),
+                "the method failure must fail only its invocation"
+            );
+            assert_eq!(
+                executor
+                    .invoke_and_await_typed::<i64>(&component, &agent, "value", data_value!())
+                    .await?,
+                7,
+                "a fresh call must observe the mutation made before the failure"
+            );
+            assert_eq!(
+                executor
+                    .invoke_and_await_typed::<i64>(&component, &agent, "increment", data_value!())
+                    .await?,
+                8,
+                "the agent must still accept mutations after the failed invocation"
+            );
+            let before = executor.get_oplog_last_index(&worker).await?;
+            executor = executor.restart(Teardown::Release).await?;
+            let error = executor
+                .invoke_and_await_agent_with_key(&component, &agent, &key, failure, data_value!())
+                .await
+                .expect_err("cold lookup must preserve the original failure");
+            assert_worker_error!(
+                error,
+                WorkerExecutorError::InvocationFailed {
+                    error: AgentError::InternalError(message),
+                    ..
+                } if message.contains("method gave up"),
+                "the cold lookup must return the recorded failure"
+            );
+            assert_eq!(executor.get_oplog_last_index(&worker).await?, before);
+            assert_eq!(
+                executor
+                    .invoke_and_await_typed::<i64>(&component, &agent, "value", data_value!())
+                    .await?,
+                8,
+                "reconstruction must retain the failed mutation and subsequent work"
+            );
+            assert_eq!(
+                executor
+                    .invoke_and_await_typed::<i64>(&component, &agent, "increment", data_value!())
+                    .await?,
+                9
+            );
             Ok(())
         }
     };
@@ -206,7 +467,7 @@ method_failure_test!(
     "agent_sdk_rust",
     "RustMethodFailure",
     "declared_error",
-    ["fail"]
+    "fail"
 );
 
 #[test]
@@ -217,12 +478,11 @@ async fn method_failure_tail_survives_cold_lookup_and_state_reconstruction(
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_rust")] fixture: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, fixture).await?;
     let agent = agent_key!("RustMethodFailure", "cold-failure-tail");
     let worker = executor.start_agent(&component.id, agent.clone()).await?;
     let key = IdempotencyKey::fresh();
@@ -230,13 +490,7 @@ async fn method_failure_tail_survives_cold_lookup_and_state_reconstruction(
         .invoke_and_await_agent_with_key(&component, &agent, &key, "fail", data_value!())
         .await
         .expect_err("the invocation must fail");
-    assert_worker_error!(
-        failure,
-        WorkerExecutorError::InvocationFailed {
-                error: AgentError::InternalError(message),
-                ..
-            } if message == RUST_METHOD_GAVE_UP
-    );
+    assert_rust_method_gave_up(&failure);
     let before = executor.get_oplog_last_index(&worker).await?;
 
     let executor = executor.restart(Teardown::Drop).await?;
@@ -244,13 +498,7 @@ async fn method_failure_tail_survives_cold_lookup_and_state_reconstruction(
         .invoke_and_await_agent_with_key(&component, &agent, &key, "fail", data_value!())
         .await
         .expect_err("cold lookup must retain the failure");
-    assert_worker_error!(
-        failure,
-        WorkerExecutorError::InvocationFailed {
-                error: AgentError::InternalError(message),
-                ..
-            } if message == RUST_METHOD_GAVE_UP
-    );
+    assert_rust_method_gave_up(&failure);
     assert_eq!(
         executor.get_oplog_last_index(&worker).await?,
         before,
@@ -258,35 +506,21 @@ async fn method_failure_tail_survives_cold_lookup_and_state_reconstruction(
     );
     assert_eq!(
         executor
-            .invoke_and_await_agent(&component, &agent, "value", data_value!())
-            .await?
-            .into_typed::<i64>()?,
+            .invoke_and_await_typed::<i64>(&component, &agent, "value", data_value!())
+            .await?,
         7
     );
     assert_eq!(
         executor
-            .invoke_and_await_agent(&component, &agent, "increment", data_value!())
-            .await?
-            .into_typed::<i64>()?,
+            .invoke_and_await_typed::<i64>(&component, &agent, "increment", data_value!())
+            .await?,
         8
     );
-    let invocation_id = external_invocation_id(&executor, &worker, &key, "fail").await?;
+    let invocation_id = executor
+        .external_invocation_key(&worker.agent_id, &key, "fail")
+        .await?;
     let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    let starts: Vec<_> = oplog.iter().filter(|entry| matches!(
-        &entry.entry, PublicOplogEntry::AgentInvocationStarted(start)
-            if matches!(&start.invocation, PublicAgentInvocation::AgentMethodInvocation(method) if method.invocation_id == invocation_id)
-    )).collect();
-    assert_eq!(starts.len(), 1);
-    assert_eq!(
-        oplog
-            .iter()
-            .filter(|entry| matches!(
-                &entry.entry, PublicOplogEntry::AgentInvocationFailed(failure)
-                    if failure.start_index == starts[0].oplog_index
-            ))
-            .count(),
-        1
-    );
+    assert_failed_once(&oplog, invocation_id, 1);
     Ok(())
 }
 
@@ -298,13 +532,11 @@ async fn stream_method_failure_settles_active_http_tail_before_publication_and_r
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_rust")] fixture: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::oplog::OplogEntry;
-    use golem_common::model::oplog::host_functions::HostFunctionName;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, fixture).await?;
     let requests = Arc::new(AtomicUsize::new(0));
     let release_body = Arc::new(tokio::sync::Notify::new());
     let route = {
@@ -332,33 +564,18 @@ async fn stream_method_failure_settles_active_http_tail_before_publication_and_r
     };
     let server = LocalHttpServer::serve(route).await?;
     let url = format!("http://localhost:{}/", server.port());
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
     let agent = agent_key!("RustMethodFailure", "stream-failure-tail");
     let worker = executor.start_agent(&component.id, agent.clone()).await?;
     executor
         .invoke_and_await_agent(&component, &agent, "value", data_value!())
         .await?;
-    let mut gate = executor
-        .gate_after_next_append(&worker.agent_id, |entry| {
-            matches!(
-                entry,
-                OplogEntry::Start {
-                    function_name: HostFunctionName::WallClockNow,
-                    ..
-                }
-            )
-        })
-        .await;
+    let mut gate = gate_after_http_effect(&executor, &worker).await;
     let key = IdempotencyKey::fresh();
     let metadata = executor.get_worker_metadata(&worker).await?;
-    let invocation_id =
-        external_invocation_id(&executor, &worker, &key, "fail_stream_after_http").await?;
-    let request_key =
-        InvocationRequestKey::external(executor.auth_ctx().idempotency_scope(), Some(&key));
-    let mut invocation = executor
+    let invocation_id = executor
+        .external_invocation_key(&worker.agent_id, &key, "fail_stream_after_http")
+        .await?;
+    let invocation = executor
         .invocation(&component, "fail_stream_after_http")
         .on_agent(&worker)
         .with_component_id()
@@ -366,9 +583,9 @@ async fn stream_method_failure_settles_active_http_tail_before_publication_and_r
         .fresh_attempt()
         .expect_fingerprint(metadata.fingerprint.0)
         .input(data_value!(url))?
+        .idempotency_key(&key)
+        .with_request_key()
         .build()?;
-    invocation.idempotency_key = Some(key.clone().into());
-    invocation.request_key = Some(request_key.into());
     let mut failure = Box::pin(executor.invoke_agent_session(invocation));
     tokio::select! {
         _ = gate.entered() => {}
@@ -376,7 +593,9 @@ async fn stream_method_failure_settles_active_http_tail_before_publication_and_r
     }
     assert_eq!(requests.load(Ordering::SeqCst), 1);
     let queued = IdempotencyKey::fresh();
-    let queued_id = external_invocation_id(&executor, &worker, &queued, "value").await?;
+    let queued_id = executor
+        .external_invocation_key(&worker.agent_id, &queued, "value")
+        .await?;
     executor
         .invoke_agent_with_key(&component, &agent, &queued, "value", data_value!())
         .await?;
@@ -393,14 +612,9 @@ async fn stream_method_failure_settles_active_http_tail_before_publication_and_r
     );
     let held = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
     assert!(
-        held.iter().any(|entry| {
-            matches!(
-                &entry.entry, PublicOplogEntry::Start(start)
-                    if start.function_name == "http::types::response::consume-body-chunk"
-            ) && !held.iter().any(|terminal| matches!(
-                &terminal.entry, PublicOplogEntry::End(end) if end.start_index == entry.oplog_index
-            ))
-        }),
+        held.starts_of(CONSUME_BODY_CHUNK)
+            .iter()
+            .any(|start| held.call(start.oplog_index).ends.is_empty()),
         "the host must be waiting for real response-body I/O"
     );
     assert!(
@@ -408,58 +622,37 @@ async fn stream_method_failure_settles_active_http_tail_before_publication_and_r
             .iter()
             .any(|entry| matches!(&entry.entry, PublicOplogEntry::AgentInvocationFailed(_)))
     );
-    assert!(!held.iter().any(|entry| matches!(
-        &entry.entry, PublicOplogEntry::AgentInvocationStarted(start)
-            if matches!(&start.invocation, PublicAgentInvocation::AgentMethodInvocation(method)
-                if method.invocation_id == queued_id)
-    )));
+    assert!(method_invocation_starts(&held, queued_id).is_empty());
     release_body.notify_one();
     let error = failure
         .as_mut()
         .await
         .expect_err("the method must fail after settling its tail");
-    assert_worker_error!(
-        error,
-        WorkerExecutorError::InvocationFailed {
-                error: AgentError::InternalError(message),
-                ..
-            } if message == RUST_METHOD_GAVE_UP
-    );
+    assert_rust_method_gave_up(&error);
     assert_eq!(
         executor
-            .invoke_and_await_agent_with_key(&component, &agent, &queued, "value", data_value!())
-            .await?
-            .into_typed::<i64>()?,
+            .invoke_and_await_typed_with_key::<i64>(
+                &component,
+                &agent,
+                &queued,
+                "value",
+                data_value!()
+            )
+            .await?,
         7
     );
     let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    assert_eq!(entries.iter().filter(|entry| matches!(
-        &entry.entry, PublicOplogEntry::AgentInvocationStarted(start)
-            if matches!(&start.invocation, PublicAgentInvocation::AgentMethodInvocation(method)
-                if method.invocation_id == invocation_id)
-    )).count(), 1);
+    assert_eq!(method_invocation_starts(&entries, invocation_id).len(), 1);
     let terminal = entries
         .iter()
         .find(|entry| matches!(&entry.entry, PublicOplogEntry::AgentInvocationFailed(_)))
         .unwrap()
         .oplog_index;
-    let body = entries
-        .iter()
-        .find(|entry| {
-            matches!(
-                &entry.entry, PublicOplogEntry::Start(start)
-                    if start.function_name == "http::types::response::consume-body"
-            )
-        })
-        .unwrap()
-        .oplog_index;
+    let body = entries.starts_of(CONSUME_BODY).first().unwrap().oplog_index;
     let body_end = entries
-        .iter()
-        .find(|entry| {
-            matches!(
-                &entry.entry, PublicOplogEntry::End(end) if end.start_index == body
-            )
-        })
+        .call(body)
+        .ends
+        .first()
         .expect("the response body must have a completed durable outcome")
         .oplog_index;
     assert!(body_end < terminal);
@@ -468,9 +661,8 @@ async fn stream_method_failure_settles_active_http_tail_before_publication_and_r
     let executor = executor.restart(Teardown::Drop).await?;
     assert_eq!(
         executor
-            .invoke_and_await_agent(&component, &agent, "increment", data_value!())
-            .await?
-            .into_typed::<i64>()?,
+            .invoke_and_await_typed::<i64>(&component, &agent, "increment", data_value!())
+            .await?,
         8
     );
     assert_eq!(
@@ -497,49 +689,22 @@ async fn method_failure_repairs_an_incomplete_tail_without_repeating_completed_e
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_rust")] fixture: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::oplog::OplogEntry;
-    use golem_common::model::oplog::host_functions::HostFunctionName;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let requests = Arc::new(AtomicUsize::new(0));
-    let route = {
-        let requests = requests.clone();
-        axum::Router::new().route(
-            "/",
-            axum::routing::post(move || {
-                let requests = requests.clone();
-                async move {
-                    requests.fetch_add(1, Ordering::SeqCst);
-                    "effect completed"
-                }
-            }),
-        )
-    };
-    let server = LocalHttpServer::serve(route).await?;
-    let url = format!("http://localhost:{}/", server.port());
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, fixture).await?;
+    let EffectServer {
+        server: _server,
+        url,
+        requests,
+    } = counting_effect_server().await?;
     let agent = agent_key!("RustMethodFailure", "incomplete-failure-tail");
     let worker = executor.start_agent(&component.id, agent.clone()).await?;
     executor
         .invoke_and_await_agent(&component, &agent, "value", data_value!())
         .await?;
-    let mut gate = executor
-        .gate_after_next_append(&worker.agent_id, |entry| {
-            matches!(
-                entry,
-                OplogEntry::Start {
-                    function_name: HostFunctionName::WallClockNow,
-                    ..
-                }
-            )
-        })
-        .await;
+    let mut gate = gate_after_http_effect(&executor, &worker).await;
     let key = IdempotencyKey::fresh();
     executor
         .invoke_agent_with_key(
@@ -563,11 +728,7 @@ async fn method_failure_repairs_an_incomplete_tail_without_repeating_completed_e
             .iter()
             .any(|entry| matches!(&entry.entry, PublicOplogEntry::AgentInvocationFailed(_)))
     );
-    gate.abort();
-    executor.shutdown_and_wait_for_invocation_loops().await?;
-    drop(gate);
-
-    let executor = executor.restart(Teardown::Drop).await?;
+    let executor = executor.crash_at_gate(gate).await?;
     let failure = executor
         .invoke_and_await_agent_with_key(
             &component,
@@ -578,26 +739,24 @@ async fn method_failure_repairs_an_incomplete_tail_without_repeating_completed_e
         )
         .await
         .expect_err("recovery must finish the original failed invocation");
-    assert_worker_error!(
-        failure,
-        WorkerExecutorError::InvocationFailed {
-                error: AgentError::InternalError(message),
-                ..
-            } if message == RUST_METHOD_GAVE_UP
-    );
+    assert_rust_method_gave_up(&failure);
     assert_eq!(
         executor
-            .invoke_and_await_agent_with_key(&component, &agent, &queued, "value", data_value!())
-            .await?
-            .into_typed::<i64>()?,
+            .invoke_and_await_typed_with_key::<i64>(
+                &component,
+                &agent,
+                &queued,
+                "value",
+                data_value!()
+            )
+            .await?,
         7,
         "already queued work must not fail with the method"
     );
     assert_eq!(
         executor
-            .invoke_and_await_agent(&component, &agent, "increment", data_value!())
-            .await?
-            .into_typed::<i64>()?,
+            .invoke_and_await_typed::<i64>(&component, &agent, "increment", data_value!())
+            .await?,
         8
     );
     assert_eq!(
@@ -605,181 +764,129 @@ async fn method_failure_repairs_an_incomplete_tail_without_repeating_completed_e
         1,
         "replay must not repeat the completed HTTP effect"
     );
-    let invocation_id = external_invocation_id(&executor, &worker, &key, "fail_after_http").await?;
+    let invocation_id = executor
+        .external_invocation_key(&worker.agent_id, &key, "fail_after_http")
+        .await?;
     let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    let starts: Vec<_> = entries.iter().filter(|entry| matches!(
-        &entry.entry, PublicOplogEntry::AgentInvocationStarted(start)
-            if matches!(&start.invocation, PublicAgentInvocation::AgentMethodInvocation(method) if method.invocation_id == invocation_id)
-    )).collect();
-    assert_eq!(starts.len(), 1);
-    assert_eq!(
-        entries
-            .iter()
-            .filter(|entry| matches!(
-                &entry.entry, PublicOplogEntry::AgentInvocationFailed(failure)
-                    if failure.start_index == starts[0].oplog_index
-            ))
-            .count(),
-        1
-    );
+    assert_failed_once(&entries, invocation_id, 1);
     Ok(())
 }
 
 #[test]
 #[timeout("2m")]
-async fn ephemeral_method_failure_keeps_archived_results_and_never_repairs_a_started_method(
+async fn ephemeral_method_failure_keeps_archived_results_and_never_repairs_a_started_method_completed(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_rust")] fixture: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::oplog::{OplogEntry, host_functions::HostFunctionName};
-    use golem_worker_executor_test_utils::{TestExecutorOverrides, start_with_overrides};
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
+    ephemeral_method_failure_keeps_archived_results(last_unique_id, deps, fixture, false).await
+}
 
-    let context = TestContext::new(last_unique_id);
-    let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.active_agents.ttl = std::time::Duration::from_secs(2);
-            config.oplog.sweep.interval = std::time::Duration::from_millis(100);
-        })),
-        ..Default::default()
-    };
-    let mut executor = start_with_overrides(deps, &context, overrides).await?;
-    let requests = Arc::new(AtomicUsize::new(0));
-    let route = {
-        let requests = requests.clone();
-        axum::Router::new().route(
-            "/",
-            axum::routing::post(move || {
-                let requests = requests.clone();
-                async move {
-                    requests.fetch_add(1, Ordering::SeqCst);
-                    "effect completed"
-                }
-            }),
-        )
-    };
-    let server = LocalHttpServer::serve(route).await?;
-    let url = format!("http://localhost:{}/", server.port());
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
-    for (index, incomplete) in [false, true].into_iter().enumerate() {
-        let agent = agent_key!(
-            "RustEphemeralMethodFailure",
-            format!("failure-{incomplete}")
+#[test]
+#[timeout("2m")]
+async fn ephemeral_method_failure_keeps_archived_results_and_never_repairs_a_started_method_crashed_mid_call(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("agent_sdk_rust")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    ephemeral_method_failure_keeps_archived_results(last_unique_id, deps, fixture, true).await
+}
+
+/// An ephemeral method failure stays terminal, whether the method completed (`incomplete` is
+/// false) or the executor crashed after its HTTP effect (`incomplete` is true). Archival and
+/// cold lookup do not repeat the HTTP effect.
+async fn ephemeral_method_failure_keeps_archived_results(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    fixture: &PrecompiledComponent,
+    incomplete: bool,
+) -> anyhow::Result<()> {
+    let overrides = TestExecutorOverrides::configured(|config| {
+        config.active_agents.ttl = EPHEMERAL_TTL;
+        config.oplog.sweep.interval = SWEEP_INTERVAL;
+    });
+    let ExecutorTest {
+        context,
+        mut executor,
+        component,
+    } = ExecutorTest::start_with_overrides(deps, last_unique_id, fixture, overrides).await?;
+    let EffectServer {
+        server: _server,
+        url,
+        requests,
+    } = counting_effect_server().await?;
+    let agent = agent_key!(
+        "RustEphemeralMethodFailure",
+        format!("failure-{incomplete}")
+    );
+    let key = IdempotencyKey::fresh();
+    let worker = ephemeral_agent_id(
+        &executor,
+        component.environment_id,
+        &agent,
+        &key,
+        "fail_after_http",
+    );
+    if incomplete {
+        let mut gate = gate_after_http_effect(&executor, &worker).await;
+        executor
+            .invoke_agent_with_key(
+                &component,
+                &agent,
+                &key,
+                "fail_after_http",
+                data_value!(url.clone()),
+            )
+            .await?;
+        gate.entered().await;
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert!(
+            !executor
+                .get_oplog(&worker, OplogIndex::INITIAL)
+                .await?
+                .iter()
+                .any(|entry| matches!(&entry.entry, PublicOplogEntry::AgentInvocationFailed(_)))
         );
-        let key = IdempotencyKey::fresh();
-        let worker = ephemeral_agent_id(
-            &executor,
-            component.environment_id,
+        executor = executor.crash_at_gate(gate).await?;
+    }
+    let failure = executor
+        .invoke_and_await_agent_with_key(
+            &component,
             &agent,
             &key,
             "fail_after_http",
-        );
-        if incomplete {
-            let mut gate = executor
-                .gate_after_next_append(&worker.agent_id, |entry| {
-                    matches!(
-                        entry,
-                        OplogEntry::Start {
-                            function_name: HostFunctionName::WallClockNow,
-                            ..
-                        }
-                    )
-                })
-                .await;
-            executor
-                .invoke_agent_with_key(
-                    &component,
-                    &agent,
-                    &key,
-                    "fail_after_http",
-                    data_value!(url.clone()),
-                )
-                .await?;
-            gate.entered().await;
-            assert_eq!(requests.load(Ordering::SeqCst), index + 1);
-            assert!(
-                !executor
-                    .get_oplog(&worker, OplogIndex::INITIAL)
-                    .await?
-                    .iter()
-                    .any(|entry| matches!(
-                        &entry.entry,
-                        PublicOplogEntry::AgentInvocationFailed(_)
-                    ))
-            );
-            gate.abort();
-            executor.shutdown_and_wait_for_invocation_loops().await?;
-            drop(gate);
-            executor = executor.restart(Teardown::Drop).await?;
-        }
-        let failure = executor
-            .invoke_and_await_agent_with_key(
-                &component,
-                &agent,
-                &key,
-                "fail_after_http",
-                data_value!(url.clone()),
-            )
-            .await
-            .expect_err("an ephemeral method failure must remain terminal");
-        assert_ephemeral_method_failure(&failure, incomplete);
-        within(EVICTION_TIMEOUT, "the agent to leave the cache", async {
-            while executor.worker_is_cached(&worker).await
-                || crate::oplog_sweep::ephemeral_layer_rows(deps, &context, &worker.agent_id)
-                    .await?
-                    != 0
-            {
-                tokio::task::yield_now().await;
-            }
-            anyhow::Ok(())
-        })
-        .await??;
-        let invocation_id =
-            external_invocation_id(&executor, &worker, &key, "fail_after_http").await?;
-        let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-        let starts: Vec<_> = entries.iter().filter(|entry| matches!(
-            &entry.entry, PublicOplogEntry::AgentInvocationStarted(start)
-                if matches!(&start.invocation, PublicAgentInvocation::AgentMethodInvocation(method) if method.invocation_id == invocation_id)
-        )).collect();
-        assert_eq!(starts.len(), 1);
-        assert_eq!(
-            entries
-                .iter()
-                .filter(|entry| matches!(
-                    &entry.entry, PublicOplogEntry::AgentInvocationFailed(failure)
-                        if failure.start_index == starts[0].oplog_index
-                ))
-                .count(),
-            usize::from(!incomplete)
-        );
-        let before = executor.get_oplog_last_index(&worker).await?;
-        executor = executor.restart(Teardown::Release).await?;
-        let failure = executor
-            .invoke_and_await_agent_with_key(
-                &component,
-                &agent,
-                &key,
-                "fail_after_http",
-                data_value!(url.clone()),
-            )
-            .await
-            .expect_err("cold lookup must retain the archived failure");
-        assert_ephemeral_method_failure(&failure, incomplete);
-        assert_eq!(executor.get_oplog_last_index(&worker).await?, before);
-        assert_eq!(
-            requests.load(Ordering::SeqCst),
-            index + 1,
-            "archival and cold lookup must not repeat HTTP"
-        );
-    }
+            data_value!(url.clone()),
+        )
+        .await
+        .expect_err("an ephemeral method failure must remain terminal");
+    assert_ephemeral_method_failure(&failure, incomplete);
+    wait_for_ephemeral_archive(&executor, deps, &context, &worker).await?;
+    let invocation_id = executor
+        .external_invocation_key(&worker.agent_id, &key, "fail_after_http")
+        .await?;
+    let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    assert_failed_once(&entries, invocation_id, usize::from(!incomplete));
+    let before = executor.get_oplog_last_index(&worker).await?;
+    executor = executor.restart(Teardown::Release).await?;
+    let failure = executor
+        .invoke_and_await_agent_with_key(
+            &component,
+            &agent,
+            &key,
+            "fail_after_http",
+            data_value!(url.clone()),
+        )
+        .await
+        .expect_err("cold lookup must retain the archived failure");
+    assert_ephemeral_method_failure(&failure, incomplete);
+    assert_eq!(executor.get_oplog_last_index(&worker).await?, before);
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        1,
+        "archival and cold lookup must not repeat HTTP"
+    );
     Ok(())
 }
 
@@ -793,13 +900,7 @@ fn assert_ephemeral_method_failure(failure: &anyhow::Error, incomplete: bool) {
                 if details == "An ephemeral agent cannot accept another invocation or be resumed"
         );
     } else {
-        assert_worker_error!(
-            failure,
-            WorkerExecutorError::InvocationFailed {
-                error: AgentError::InternalError(message),
-                ..
-            } if message == RUST_METHOD_GAVE_UP
-        );
+        assert_rust_method_gave_up(failure);
     }
 }
 
@@ -811,16 +912,11 @@ async fn constructor_failure_refuses_admission_on_an_already_acquired_worker(
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_rust")] fixture: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::invocation_context::InvocationContextStack;
-    use golem_common::model::{AgentInvocation, AgentStatus};
-    use golem_worker_executor::services::UsesAllDeps;
-
-    let context = TestContext::new(last_unique_id);
-    let mut executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
+    let ExecutorTest {
+        mut executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, fixture).await?;
     let agent = agent_key!("RustMethodFailure", "fail-constructor");
     let worker_id = keyed_agent_id(component.environment_id, &agent);
     let creation_error = executor
@@ -831,7 +927,7 @@ async fn constructor_failure_refuses_admission_on_an_already_acquired_worker(
     // Use the acquired shell directly, as ingress does if construction fails after acquisition.
     let mut worker = executor.active_agent(&worker_id).await.unwrap().primary();
     executor
-        .wait_for_status(&worker_id, AgentStatus::Failed, Duration::from_secs(10))
+        .wait_for_status(&worker_id, AgentStatus::Failed, GATE_TIMEOUT)
         .await?;
 
     for cold in [false, true] {
@@ -842,17 +938,12 @@ async fn constructor_failure_refuses_admission_on_an_already_acquired_worker(
             let healthy_id = executor.start_agent(&component.id, healthy.clone()).await?;
             assert_eq!(
                 executor
-                    .invoke_and_await_agent(&component, &healthy, "increment", data_value!())
-                    .await?
-                    .into_typed::<i64>()?,
+                    .invoke_and_await_typed::<i64>(&component, &healthy, "increment", data_value!())
+                    .await?,
                 1
             );
             let healthy_worker = executor.active_agent(&healthy_id).await.unwrap().primary();
-            worker = golem_worker_executor::worker::Worker::get_exact_existing_suspended(
-                healthy_worker.all(),
-                &worker_id,
-            )
-            .await?;
+            worker = Worker::get_exact_existing_suspended(healthy_worker.all(), &worker_id).await?;
         }
         let before = executor.stored_oplog(&worker_id.agent_id).await;
         for scheduled in [false, true] {
@@ -867,10 +958,7 @@ async fn constructor_failure_refuses_admission_on_an_already_acquired_worker(
             };
             let error = if scheduled {
                 worker
-                    .schedule_invocation(
-                        invocation,
-                        jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
-                    )
+                    .schedule_invocation(invocation, jiff::Timestamp::now() + FAR_FUTURE)
                     .await
                     .expect_err("a failed constructor must refuse a new schedule")
             } else {
@@ -896,252 +984,366 @@ async fn constructor_failure_refuses_admission_on_an_already_acquired_worker(
 
 #[test]
 #[timeout("2m")]
-async fn method_failure_classification_keeps_constructors_and_rust_panics_fatal(
+async fn method_failure_classification_keeps_constructors_and_rust_panics_fatal_rust_constructor(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_rust")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    fatal_control_stays_fatal(
+        deps,
+        last_unique_id,
+        FatalControl {
+            fixture,
+            agent_type: "RustMethodFailure",
+            name: "fail-constructor",
+            method: "value",
+            detail: "constructor gave up",
+        },
+    )
+    .await
+}
+
+#[test]
+#[timeout("2m")]
+async fn method_failure_classification_keeps_constructors_and_rust_panics_fatal_rust_panic(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("agent_sdk_rust")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    fatal_control_stays_fatal(
+        deps,
+        last_unique_id,
+        FatalControl {
+            fixture,
+            agent_type: "RustMethodFailure",
+            name: "panic-control",
+            method: "panic",
+            detail: "method panicked",
+        },
+    )
+    .await
+}
+
+#[test]
+#[timeout("2m")]
+async fn method_failure_classification_keeps_constructors_and_rust_panics_fatal_go_constructor(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
     #[tagged_as("agent_sdk_go")] go_fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    fatal_control_stays_fatal(
+        deps,
+        last_unique_id,
+        FatalControl {
+            fixture: go_fixture,
+            agent_type: "CounterAgent",
+            name: "fail-constructor",
+            method: "value",
+            detail: "wasm trap",
+        },
+    )
+    .await
+}
+
+#[test]
+#[timeout("2m")]
+async fn method_failure_classification_keeps_constructors_and_rust_panics_fatal_scala_constructor(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
     #[tagged_as("tool_streaming_scala")] scala_fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    fatal_control_stays_fatal(
+        deps,
+        last_unique_id,
+        FatalControl {
+            fixture: scala_fixture,
+            agent_type: "ScalaMethodFailure",
+            name: "fail-constructor",
+            method: "value",
+            detail: "ScalaMethodFailureImpl",
+        },
+    )
+    .await
+}
+
+#[test]
+#[timeout("2m")]
+async fn method_failure_classification_keeps_constructors_and_rust_panics_fatal_effect_constructor(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
     #[tagged_as("permissions_effect")] effect_fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    fatal_control_stays_fatal(
+        deps,
+        last_unique_id,
+        FatalControl {
+            fixture: effect_fixture,
+            agent_type: "EffectMethodFailure",
+            name: "fail-constructor",
+            method: "value",
+            detail: "constructor gave up",
+        },
+    )
+    .await
+}
+
+#[test]
+#[timeout("2m")]
+async fn method_failure_classification_keeps_constructors_and_rust_panics_fatal_ts_constructor(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
     #[tagged_as("agent_sdk_ts")] ts_fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    fatal_control_stays_fatal(
+        deps,
+        last_unique_id,
+        FatalControl {
+            fixture: ts_fixture,
+            agent_type: "TsMethodFailure",
+            name: "fail-constructor",
+            method: "value",
+            detail: "constructor gave up",
+        },
+    )
+    .await
+}
+
+#[test]
+#[timeout("2m")]
+async fn method_failure_classification_keeps_constructors_and_rust_panics_fatal_moonbit_constructor(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
     #[tagged_as("tool_streaming_moonbit")] moonbit_fixture: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::AgentStatus;
+    fatal_control_stays_fatal(
+        deps,
+        last_unique_id,
+        FatalControl {
+            fixture: moonbit_fixture,
+            agent_type: "MoonBitMethodFailure",
+            name: "fail-constructor",
+            method: "value",
+            detail: "constructor gave up",
+        },
+    )
+    .await
+}
 
-    let context = TestContext::new(last_unique_id);
-    let mut executor = start(deps, &context).await?;
-    for (fixture, agent_type, name, method, detail) in [
-        (
-            fixture,
-            "RustMethodFailure",
-            "fail-constructor",
-            "value",
-            "constructor gave up",
-        ),
-        (
-            fixture,
-            "RustMethodFailure",
-            "panic-control",
-            "panic",
-            "method panicked",
-        ),
-        (
-            go_fixture,
-            "CounterAgent",
-            "fail-constructor",
-            "value",
-            "wasm trap",
-        ),
-        (
-            scala_fixture,
-            "ScalaMethodFailure",
-            "fail-constructor",
-            "value",
-            "ScalaMethodFailureImpl",
-        ),
-        (
-            effect_fixture,
-            "EffectMethodFailure",
-            "fail-constructor",
-            "value",
-            "constructor gave up",
-        ),
-        (
-            ts_fixture,
-            "TsMethodFailure",
-            "fail-constructor",
-            "value",
-            "constructor gave up",
-        ),
-        (
-            moonbit_fixture,
-            "MoonBitMethodFailure",
-            "fail-constructor",
-            "value",
-            "constructor gave up",
-        ),
-    ] {
-        let component = executor
-            .component_dep(&context.default_environment_id, fixture)
-            .store()
-            .await?;
-        let agent = agent_key!(agent_type, name);
-        let worker = if name == "fail-constructor" {
-            executor
-                .start_agent(&component.id, agent.clone())
-                .await
-                .expect_err("create must report the constructor failure");
-            let worker = keyed_agent_id(component.environment_id, &agent);
-            executor
-                .wait_for_status(&worker, AgentStatus::Failed, Duration::from_secs(10))
-                .await?;
-            worker
-        } else {
-            executor.start_agent(&component.id, agent.clone()).await?
-        };
-        let key = IdempotencyKey::fresh();
-        let failure = executor
-            .invoke_and_await_agent_with_key(&component, &agent, &key, method, data_value!())
-            .await
-            .expect_err("the control must remain fatal");
-        assert!(
-            format!("{failure:#}").contains(detail),
-            "unexpected fatal error: {failure:#}"
-        );
-        for cold in [false, true] {
-            if cold {
-                executor = executor.restart(Teardown::Release).await?;
-            }
-            let failure = executor
-                .invoke_and_await_agent(&component, &agent, "value", data_value!())
-                .await
-                .expect_err("a fatal control must reject a later invocation");
-            let expected = if !cold {
-                "Previous invocation failed"
-            } else if matches!(agent_type, "ScalaMethodFailure" | "EffectMethodFailure") {
-                "golem:agent/guest@2.0.0#initialize"
-            } else {
-                detail
-            };
-            assert!(
-                format!("{failure:#}").contains(expected),
-                "unexpected rejection: {failure:#}"
-            );
-            assert_eq!(
-                executor.get_worker_metadata(&worker).await?.status,
-                AgentStatus::Failed
-            );
-            assert!(
-                !executor
-                    .get_oplog(&worker, OplogIndex::INITIAL)
-                    .await?
-                    .iter()
-                    .any(|entry| matches!(
-                        &entry.entry,
-                        PublicOplogEntry::AgentInvocationFailed(_)
-                    ))
-            );
+/// A fatal control: an agent whose constructor fails (`name` is `fail-constructor`) or whose
+/// `method` panics, and the text its failure carries.
+struct FatalControl<'a> {
+    fixture: &'a PrecompiledComponent,
+    agent_type: &'static str,
+    name: &'static str,
+    method: &'static str,
+    detail: &'static str,
+}
+
+/// The control fails fatally, records no `AgentInvocationFailed`, and rejects a later
+/// invocation before and after a restart.
+async fn fatal_control_stays_fatal(
+    deps: &WorkerExecutorTestDependencies,
+    last_unique_id: &LastUniqueId,
+    control: FatalControl<'_>,
+) -> anyhow::Result<()> {
+    let FatalControl {
+        fixture,
+        agent_type,
+        name,
+        method,
+        detail,
+    } = control;
+    let ExecutorTest {
+        mut executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, fixture).await?;
+    let agent = agent_key!(agent_type, name);
+    let worker = if name == "fail-constructor" {
+        fail_constructor(&executor, &component, &agent)
+            .await?
+            .worker
+    } else {
+        executor.start_agent(&component.id, agent.clone()).await?
+    };
+    let key = IdempotencyKey::fresh();
+    let failure = executor
+        .invoke_and_await_agent_with_key(&component, &agent, &key, method, data_value!())
+        .await
+        .expect_err("the control must remain fatal");
+    assert_worker_error!(
+        failure,
+        WorkerExecutorError::PreviousInvocationFailed { error, stderr }
+            | WorkerExecutorError::InvocationFailed { error, stderr }
+            if error.message().contains(detail) || stderr.contains(detail),
+        "the fatal control must fail with {detail:?}"
+    );
+    for cold in [false, true] {
+        if cold {
+            executor = executor.restart(Teardown::Release).await?;
         }
+        let failure = executor
+            .invoke_and_await_agent(&component, &agent, "value", data_value!())
+            .await
+            .expect_err("a fatal control must reject a later invocation");
+        let expected = if !cold {
+            None
+        } else if matches!(agent_type, "ScalaMethodFailure" | "EffectMethodFailure") {
+            Some("golem:agent/guest@2.0.0#initialize")
+        } else {
+            Some(detail)
+        };
+        // Warm, the variant is the whole check; cold, the recorded failure must also name its
+        // cause.
+        assert_worker_error!(
+            failure,
+            WorkerExecutorError::PreviousInvocationFailed { error, stderr }
+                if expected.is_none_or(|expected| {
+                    error.message().contains(expected) || stderr.contains(expected)
+                }),
+            "a fatal control must reject a later invocation (cold: {cold})"
+        );
+        assert_eq!(
+            executor.get_worker_metadata(&worker).await?.status,
+            AgentStatus::Failed
+        );
+        assert!(
+            !executor
+                .get_oplog(&worker, OplogIndex::INITIAL)
+                .await?
+                .iter()
+                .any(|entry| matches!(&entry.entry, PublicOplogEntry::AgentInvocationFailed(_)))
+        );
     }
     Ok(())
 }
 
 #[test]
 #[timeout("2m")]
-async fn method_failure_replay_rejects_success_or_trap_in_place_of_a_local_terminal(
+async fn method_failure_replay_rejects_success_or_trap_in_place_of_a_local_terminal_success(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_rust")] fixture: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::oplog::{AgentError, OplogEntry};
+    forged_method_failure_fails_replay_closed(last_unique_id, deps, fixture, "value").await
+}
 
-    let context = TestContext::new(last_unique_id);
-    let mut executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
+#[test]
+#[timeout("2m")]
+async fn method_failure_replay_rejects_success_or_trap_in_place_of_a_local_terminal_trap(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("agent_sdk_rust")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    forged_method_failure_fails_replay_closed(last_unique_id, deps, fixture, "panic").await
+}
+
+/// Forges a recorded method failure for a started call of `method`, which actually succeeds
+/// (`value`) or traps (`panic`). Replay fails closed, and the recorded outcome stays.
+async fn forged_method_failure_fails_replay_closed(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    fixture: &PrecompiledComponent,
+    method: &str,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        mut executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, fixture).await?;
+    let agent = agent_key!("RustMethodFailure", format!("mismatched-{method}"));
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    executor
+        .invoke_and_await_agent(&component, &agent, "value", data_value!())
         .await?;
-    for method in ["value", "panic"] {
-        let agent = agent_key!("RustMethodFailure", format!("mismatched-{method}"));
-        let worker = executor.start_agent(&component.id, agent.clone()).await?;
-        executor
-            .invoke_and_await_agent(&component, &agent, "value", data_value!())
-            .await?;
-        let mut gate = executor
-            .gate_after_next_append(&worker.agent_id, |entry| {
-                matches!(entry, OplogEntry::AgentInvocationStarted { .. })
-            })
-            .await;
-        let key = IdempotencyKey::fresh();
-        let invocation_id = external_invocation_id(&executor, &worker, &key, method).await?;
-        executor
-            .invoke_agent_with_key(&component, &agent, &key, method, data_value!())
-            .await?;
-        gate.entered().await;
-        // The gate holds the status actor's append receipt, so inspect storage directly.
-        let entries = executor.stored_oplog(&worker.agent_id).await;
-        let anchor = OplogIndex::from_u64(
-            entries
-                .iter()
-                .position(|entry| {
-                    matches!(
-                        entry, OplogEntry::AgentInvocationStarted { invocation_id: started, .. }
-                            if *started == invocation_id
-                    )
-                })
-                .expect("the gated invocation start must be committed") as u64
-                + 1,
-        );
-        // Deliberately forge an incompatible completed outcome. Reconstruction must not
-        // accept a successful body or an actual Wasm trap as the recorded method error.
-        let terminal = OplogEntry::agent_invocation_failed(
-            None,
-            invocation_id,
-            AgentError::InternalError("recorded method failure".into()),
-            anchor,
-            false,
-        );
-        let terminal_index = executor
-            .commit_oplog_entry_bypassing_worker_status(&worker.agent_id, terminal.clone())
-            .await?;
-        let persisted_terminal = executor.stored_oplog(&worker.agent_id).await
-            [terminal_index.as_u64() as usize - 1]
-            .clone();
-        gate.abort();
-        executor.shutdown_and_wait_for_invocation_loops().await?;
-        drop(gate);
-
-        executor = executor.restart(Teardown::Drop).await?;
-        let failure = executor
-            .invoke_and_await_agent(&component, &agent, "value", data_value!())
-            .await
-            .expect_err("incompatible replay must fail closed");
-        assert_worker_error!(
-            failure,
-            WorkerExecutorError::FailedToResumeAgent { reason, .. }
-                if matches!(
-                    reason.as_ref(),
-                    WorkerExecutorError::Runtime { details }
-                        if details.starts_with("Unexpected oplog entry")
-                ),
-            "unexpected recovery failure"
-        );
-        let entries = executor.stored_oplog(&worker.agent_id).await;
-        assert_eq!(
-            &entries[terminal_index.as_u64() as usize - 1],
-            &persisted_terminal
-        );
-        assert_eq!(entries.iter().filter(|entry| matches!(
+    let mut gate = executor
+        .gate_after_next_append(&worker.agent_id, |entry| {
+            matches!(entry, OplogEntry::AgentInvocationStarted { .. })
+        })
+        .await;
+    let key = IdempotencyKey::fresh();
+    let invocation_id = executor
+        .external_invocation_key(&worker.agent_id, &key, method)
+        .await?;
+    executor
+        .invoke_agent_with_key(&component, &agent, &key, method, data_value!())
+        .await?;
+    gate.entered().await;
+    // The gate holds the status actor's append receipt, so inspect storage directly.
+    let entries = executor.stored_oplog(&worker.agent_id).await;
+    let anchor = OplogIndex::from_u64(
+        *entries
+            .invocation(&invocation_id)
+            .started
+            .first()
+            .expect("the gated invocation start must be committed") as u64
+            + 1,
+    );
+    // Deliberately forge an incompatible completed outcome. Reconstruction must not
+    // accept a successful body or an actual Wasm trap as the recorded method error.
+    let terminal = OplogEntry::agent_invocation_failed(
+        None,
+        invocation_id,
+        AgentError::InternalError("recorded method failure".into()),
+        anchor,
+        false,
+    );
+    let terminal_index = executor
+        .commit_oplog_entry_bypassing_worker_status(&worker.agent_id, terminal.clone())
+        .await?;
+    let persisted_terminal =
+        executor.stored_oplog(&worker.agent_id).await[terminal_index.as_u64() as usize - 1].clone();
+    executor = executor.crash_at_gate(gate).await?;
+    let failure = executor
+        .invoke_and_await_agent(&component, &agent, "value", data_value!())
+        .await
+        .expect_err("incompatible replay must fail closed");
+    assert_worker_error!(
+        failure,
+        WorkerExecutorError::FailedToResumeAgent { reason, .. }
+            if matches!(
+                reason.as_ref(),
+                WorkerExecutorError::Runtime { details }
+                    if details.starts_with("Unexpected oplog entry")
+            ),
+        "unexpected recovery failure"
+    );
+    let entries = executor.stored_oplog(&worker.agent_id).await;
+    assert_eq!(
+        &entries[terminal_index.as_u64() as usize - 1],
+        &persisted_terminal
+    );
+    assert_eq!(entries.iter().filter(|entry| matches!(
             entry, OplogEntry::AgentInvocationFailed { start_index, .. } if *start_index == anchor
         )).count(), 1, "recovery must not replace or duplicate the recorded method failure");
-        let lookup = executor
-            .invoke_agent_session(InvocationStart {
-                target: Some(id_target(&worker)),
-                component_id: Some(component.id.into()),
-                mode: golem_api_grpc::proto::golem::worker::AgentInvocationMode::Lookup as i32,
-                idempotency_key: Some(IdempotencyKey::new(invocation_id.to_string()).into()),
-                component_owner_account_id: Some(component.account_id.into()),
-                environment_id: Some(component.environment_id.into()),
-                auth_ctx: Some(executor.auth_ctx().into()),
-                freshness_disposition:
-                    golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::MayExist
-                        as i32,
-                caller: Some(callers::anonymous().into()),
-                ..Default::default()
-            })
-            .await
-            .expect_err("the original key must keep its recorded failure");
-        assert_worker_error!(
-            lookup,
-            WorkerExecutorError::InvocationFailed {
-                error: AgentError::InternalError(message),
-                ..
-            } if message == "recorded method failure",
-            "recorded outcome changed"
-        );
-    }
+    let lookup = executor
+        .invoke_agent_session(
+            executor
+                .lookup(&component)
+                .on_agent(&worker)
+                .with_component_id()
+                .idempotency_key(&IdempotencyKey::new(invocation_id.to_string()))
+                .build()?,
+        )
+        .await
+        .expect_err("the original key must keep its recorded failure");
+    assert_worker_error!(
+        lookup,
+        WorkerExecutorError::InvocationFailed {
+            error: AgentError::InternalError(message),
+            ..
+        } if message == "recorded method failure",
+        "recorded outcome changed"
+    );
     Ok(())
 }
 
@@ -1153,17 +1355,11 @@ async fn lookup_of_a_completed_method_returns_its_value_and_revision(
     _tracing: &Tracing,
     #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::worker::{
-        AgentInvocationMode, InvocationFreshnessDisposition, InvocationStatus,
-        invocation_session_result,
-    };
-
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, fixture).await?;
     let agent = agent_key!("RpcBlockingCounter", "lookup-value");
     let worker = executor.start_agent(&component.id, agent.clone()).await?;
     executor
@@ -1176,20 +1372,18 @@ async fn lookup_of_a_completed_method_returns_its_value_and_revision(
     executor
         .invoke_and_await_agent(&component, &agent, "inc_by", data_value!(2u64))
         .await?;
-    let invocation_id = external_invocation_id(&executor, &worker, &key, "get_value").await?;
+    let invocation_id = executor
+        .external_invocation_key(&worker.agent_id, &key, "get_value")
+        .await?;
 
     let lookup = executor
-        .invoke_agent_session(InvocationStart {
-            target: Some(id_target(&worker)),
-            mode: AgentInvocationMode::Lookup as i32,
-            idempotency_key: Some(IdempotencyKey::new(invocation_id.to_string()).into()),
-            component_owner_account_id: Some(component.account_id.into()),
-            environment_id: Some(component.environment_id.into()),
-            auth_ctx: Some(executor.auth_ctx().into()),
-            freshness_disposition: InvocationFreshnessDisposition::MayExist as i32,
-            caller: Some(callers::anonymous().into()),
-            ..Default::default()
-        })
+        .invoke_agent_session(
+            executor
+                .lookup(&component)
+                .on_agent(&worker)
+                .idempotency_key(&IdempotencyKey::new(invocation_id.to_string()))
+                .build()?,
+        )
         .await?;
     assert_eq!(lookup.status, Some(InvocationStatus::Complete as i32));
     assert_eq!(lookup.component_revision, Some(component.revision.get()));
@@ -1209,42 +1403,42 @@ method_failure_test!(
     "agent_sdk_ts",
     "TsMethodFailure",
     "declaredError",
-    ["fail"]
+    "fail"
 );
 method_failure_test!(
     ts_async_method_error_fails_only_its_invocation,
     "agent_sdk_ts",
     "TsMethodFailure",
     "declaredError",
-    ["failAsync"]
+    "failAsync"
 );
 method_failure_test!(
     effect_method_error_fails_only_its_invocation,
     "permissions_effect",
     "EffectMethodFailure",
     "declaredError",
-    ["fail"]
+    "fail"
 );
 method_failure_test!(
     scala_method_error_fails_only_its_invocation,
     "tool_streaming_scala",
     "ScalaMethodFailure",
     "declaredError",
-    ["fail"]
+    "fail"
 );
 method_failure_test!(
     scala_async_method_error_fails_only_its_invocation,
     "tool_streaming_scala",
     "ScalaMethodFailure",
     "declaredError",
-    ["failAsync"]
+    "failAsync"
 );
 method_failure_test!(
     moonbit_method_error_fails_only_its_invocation,
     "tool_streaming_moonbit",
     "MoonBitMethodFailure",
     "declared_error",
-    ["fail"]
+    "fail"
 );
 
 #[test]
@@ -1255,13 +1449,11 @@ async fn agent_self_rpc_is_not_allowed(
     #[tagged_as("agent_rpc")] agent_rpc: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_rpc)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_rpc).await?;
     let agent_id = agent_key!("SelfRpcAgent", "worker-name");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
@@ -1272,9 +1464,11 @@ async fn agent_self_rpc_is_not_allowed(
         .await;
 
     let err = result.expect_err("Expected an error");
-    assert!(
-        err.to_string()
-            .contains("RPC calls to the same agent are not supported")
+    assert_worker_error!(
+        err,
+        WorkerExecutorError::InvocationFailed { error, .. }
+            if error.message().contains("RPC calls to the same agent are not supported"),
+        "self-RPC must fail the invocation"
     );
 
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
@@ -1287,12 +1481,7 @@ async fn agent_self_rpc_is_not_allowed(
         .collect();
     for start_index in scope_starts {
         assert!(
-            oplog.iter().any(|entry| {
-                matches!(
-                    &entry.entry,
-                    PublicOplogEntry::End(params) if params.start_index == start_index
-                )
-            }),
+            !oplog.call(start_index).ends.is_empty(),
             "durable scope opened at {start_index} was not closed"
         );
     }
@@ -1309,26 +1498,25 @@ async fn await_recorded_failure(
     invocation_id: InvocationId,
     expected: &str,
 ) -> anyhow::Result<String> {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let deadline = tokio::time::Instant::now() + SETTLE_TIMEOUT;
     loop {
         let lookup = executor
-            .invoke_agent_session(InvocationStart {
-                target: Some(id_target(worker)),
-                component_id: Some(component.id.into()),
-                mode: golem_api_grpc::proto::golem::worker::AgentInvocationMode::Lookup as i32,
-                idempotency_key: Some(IdempotencyKey::new(invocation_id.to_string()).into()),
-                component_owner_account_id: Some(component.account_id.into()),
-                environment_id: Some(component.environment_id.into()),
-                auth_ctx: Some(executor.auth_ctx().into()),
-                freshness_disposition:
-                    golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::MayExist
-                        as i32,
-                caller: Some(callers::anonymous().into()),
-                ..Default::default()
-            })
+            .invoke_agent_session(
+                executor
+                    .lookup(component)
+                    .on_agent(worker)
+                    .with_component_id()
+                    .idempotency_key(&IdempotencyKey::new(invocation_id.to_string()))
+                    .build()?,
+            )
             .await;
         let observed = match lookup {
-            Err(error) if format!("{error:#}").contains(expected) => {
+            Err(error)
+                if matches!(
+                    error.worker_error(),
+                    Some(WorkerExecutorError::InvalidRequest { details }) if details.contains(expected)
+                ) =>
+            {
                 return Ok(format!("{error:#}"));
             }
             other => format!("{other:?}"),
@@ -1336,7 +1524,7 @@ async fn await_recorded_failure(
         if tokio::time::Instant::now() > deadline {
             anyhow::bail!("no recorded failure containing {expected:?}; last lookup: {observed}");
         }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        tokio::time::sleep(LOOKUP_POLL_INTERVAL).await;
     }
 }
 
@@ -1352,21 +1540,17 @@ async fn streaming_schedule_is_rejected_without_creating_or_queueing_a_worker(
     #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_rpc_rust)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_rpc_rust).await?;
     let scheduler =
         SqliteSchedulerStorage::configured(&scheduler_sqlite_storage_config(deps, &context))
             .await
             .map_err(anyhow::Error::msg)?;
     let agent_id = agent_key!("StreamingRpcTarget", "rejected-schedule");
     let worker_id = keyed_agent_id(component.environment_id, &agent_id);
-    let (_, input) = data_value!(vec![1_u32, 2, 3]).into_parts();
-    let input: golem_schema::proto::golem::schema::SchemaValue =
-        input.try_into().map_err(anyhow::Error::msg)?;
     let component_id = component.id.to_string();
     let blobs_before = files_below(&deps.blob_storage_root())?
         .into_iter()
@@ -1376,7 +1560,7 @@ async fn streaming_schedule_is_rejected_without_creating_or_queueing_a_worker(
     for schedule_at in [
         None,
         Some(prost_types::Timestamp {
-            seconds: jiff::Timestamp::now().as_second() + 1,
+            seconds: jiff::Timestamp::now().as_second() + DELAYED_SCHEDULE.as_secs(),
             nanos: 0,
         }),
     ] {
@@ -1384,12 +1568,12 @@ async fn streaming_schedule_is_rejected_without_creating_or_queueing_a_worker(
             .invoke_agent_session({
                 let mut start = executor
                     .invocation(&component, "produce")
+                    .target(key_target(&agent_id)?)
                     .with_component_id()
                     .allow_streams()
                     .mode(AgentInvocationMode::Schedule)
+                    .input(data_value!(vec![1_u32, 2, 3]))?
                     .build()?;
-                start.target = Some(key_target(&agent_id)?);
-                start.input = Some(input.clone());
                 start.schedule_at = schedule_at;
                 start.request_key = Some(InvocationRequestKey::external(None, None).into());
                 start
@@ -1403,16 +1587,12 @@ async fn streaming_schedule_is_rejected_without_creating_or_queueing_a_worker(
         );
     }
 
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    tokio::time::sleep(DELAYED_SCHEDULE_WINDOW).await;
     assert_eq!(executor.get_worker_metadata_opt(&worker_id).await?, None);
-    let assignment =
-        golem_common::model::ShardAssignment::unexpiring(1, [golem_common::model::ShardId::new(0)]);
+    let assignment = ShardAssignment::unexpiring(1, [ShardId::new(0)]);
     assert_eq!(
         scheduler
-            .count_due(
-                jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24),
-                &assignment
-            )
+            .count_due(jiff::Timestamp::now() + SCHEDULER_HORIZON, &assignment)
             .await?,
         0,
         "rejection must not create an immediate or delayed scheduled action"
@@ -1434,8 +1614,8 @@ async fn streaming_schedule_is_rejected_without_creating_or_queueing_a_worker(
         .await?;
     let key = IdempotencyKey::fresh();
     executor
-        .invoke_agent_session({
-            let mut start = executor
+        .invoke_agent_session(
+            executor
                 .invocation(&component, "produce")
                 .on_agent(&existing_worker)
                 .with_component_id()
@@ -1443,13 +1623,13 @@ async fn streaming_schedule_is_rejected_without_creating_or_queueing_a_worker(
                 .idempotency_key(&key)
                 .with_request_key()
                 .mode(AgentInvocationMode::Schedule)
-                .build()?;
-            start.input = Some(input.clone());
-            start
-        })
+                .input(data_value!(vec![1_u32, 2, 3]))?
+                .build()?,
+        )
         .await?;
-    let invocation_id =
-        external_invocation_id(&executor, &existing_worker, &key, "produce").await?;
+    let invocation_id = executor
+        .external_invocation_key(&existing_worker.agent_id, &key, "produce")
+        .await?;
     await_recorded_failure(
         &executor,
         &component,
@@ -1464,20 +1644,18 @@ async fn streaming_schedule_is_rejected_without_creating_or_queueing_a_worker(
 #[test]
 #[timeout("2 minutes")]
 #[tracing::instrument]
-async fn invocation_classification_uses_the_existing_workers_component_revision(
+async fn invocation_classification_uses_the_existing_workers_component_revision_streaming(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc")] agent_rpc: &PrecompiledComponent,
     #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let streaming_component = executor
-        .component_dep(&context.default_environment_id, agent_rpc_rust)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component: streaming_component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_rpc_rust).await?;
     let streaming_agent_id = agent_key!("StreamingRpcTarget", "pinned-streaming-revision");
     let streaming_worker_id = executor
         .start_agent(&streaming_component.id, streaming_agent_id.clone())
@@ -1503,8 +1681,9 @@ async fn invocation_classification_uses_the_existing_workers_component_revision(
         .await?;
     // The old revision declares `produce` as a stream method, so its scheduled execution fails
     // even though the current revision has no such stream.
-    let invocation_id =
-        external_invocation_id(&executor, &streaming_worker_id, &key, "produce").await?;
+    let invocation_id = executor
+        .external_invocation_key(&streaming_worker_id.agent_id, &key, "produce")
+        .await?;
     await_recorded_failure(
         &executor,
         &streaming_component,
@@ -1519,11 +1698,24 @@ async fn invocation_classification_uses_the_existing_workers_component_revision(
         ComponentRevision::INITIAL
     );
     assert_eq!(streaming_metadata.pending_invocation_count, 0);
+    Ok(())
+}
 
-    let stream_free_component = executor
-        .component_dep(&context.default_environment_id, agent_rpc)
-        .store()
-        .await?;
+#[test]
+#[timeout("2 minutes")]
+#[tracing::instrument]
+async fn invocation_classification_uses_the_existing_workers_component_revision_stream_free(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc")] agent_rpc: &PrecompiledComponent,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component: stream_free_component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_rpc).await?;
     let stream_free_agent_id = agent_key!("TestAgent", "pinned-stream-free-revision");
     let stream_free_worker_id = executor
         .start_agent(&stream_free_component.id, stream_free_agent_id.clone())
@@ -1570,42 +1762,33 @@ async fn rest_retry_of_a_session_result_uses_the_recorded_revision(
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::agent::{AgentMethodInput, NativeMethodInput};
-
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
     let agent = agent_key!("RustMethodFailure", "rest-retry-recorded-revision");
     let worker = executor.start_agent(&component.id, agent.clone()).await?;
     let key = IdempotencyKey::fresh();
-    let start_for = |executor: &TestWorkerExecutor,
-                     target: golem_api_grpc::proto::golem::worker::AgentTarget|
-     -> anyhow::Result<InvocationStart> {
-        Ok({
-            let mut start = executor
+    let start_for =
+        |executor: &TestWorkerExecutor, target: AgentTarget| -> anyhow::Result<InvocationStart> {
+            executor
                 .invocation(&component, "increment")
                 .with_component_id()
                 .idempotency_key(&key)
                 .with_request_key()
                 .input(data_value!())?
-                .build()?;
-            start.target = Some(target);
-            start
-        })
-    };
+                .target(target)
+                .build()
+        };
     let rest_retry = async |executor: &TestWorkerExecutor| -> anyhow::Result<_> {
         let mut start = start_for(executor, id_target(&worker))?;
         let (native, _) =
             NativeMethodInput::capture(start.input.take().expect("input"), Vec::new())
                 .map_err(anyhow::Error::msg)?;
         start.captured_method_input = Some(
-            golem_common::serialization::serialize(&AgentMethodInput::Native(
-                native.for_external_rest(),
-            ))
-            .map_err(anyhow::Error::msg)?,
+            serialize(&AgentMethodInput::Native(native.for_external_rest()))
+                .map_err(anyhow::Error::msg)?,
         );
         Ok(executor.invoke_agent_session(start).await?.result)
     };
@@ -1662,13 +1845,11 @@ async fn agent_await_parallel_rpc_calls(
     #[tagged_as("agent_rpc")] agent_rpc: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_rpc)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_rpc).await?;
 
     let unique_id = context.redis_prefix();
     let agent_id = agent_key!("TestAgent", unique_id);
@@ -1734,18 +1915,8 @@ async fn rpc_created_agents_do_not_inherit_the_caller_environment(
     executor.check_oplog_is_queryable(&child_worker_id).await?;
 
     let child_metadata = executor.get_worker_metadata(&child_worker_id).await?;
-    let parent_identity = executor
-        .active_agents()
-        .try_get(&worker_id)
-        .await
-        .expect("parent is cached")
-        .get_initial_worker_metadata();
-    let child_identity = executor
-        .active_agents()
-        .try_get(&child_worker_id)
-        .await
-        .expect("child is cached")
-        .get_initial_worker_metadata();
+    let parent_identity = cached_identity(&executor, &worker_id).await;
+    let child_identity = cached_identity(&executor, &child_worker_id).await;
     assert_eq!(parent_identity.component_id, component.id);
     assert_eq!(
         parent_identity
@@ -1768,64 +1939,21 @@ async fn rpc_created_agents_do_not_inherit_the_caller_environment(
         Some(child_agent_id.to_string())
     );
 
-    let mut parent_env_vars = BTreeMap::new();
-    let mut child_env_vars = BTreeMap::new();
-
-    if let Ok(data_value) = result
-        && let Some(SchemaValue::Record { fields }) = data_value.into_return_value().as_ref()
-    {
-        let parent = &fields[0];
-        let child = &fields[1];
-
-        if let SchemaValue::List {
-            elements: parent_env_vars_list,
-        } = parent
-        {
-            for env_var in parent_env_vars_list {
-                if let SchemaValue::Record { fields: env_var_kv } = env_var
-                    && let SchemaValue::String(key) = &env_var_kv[0]
-                {
-                    parent_env_vars.insert(key.clone(), env_var_kv[1].clone());
-                }
-            }
-        }
-
-        if let SchemaValue::List {
-            elements: child_env_vars_list,
-        } = child
-        {
-            for env_var in child_env_vars_list {
-                if let SchemaValue::Record { fields: env_var_kv } = env_var
-                    && let SchemaValue::String(key) = &env_var_kv[0]
-                {
-                    child_env_vars.insert(key.clone(), env_var_kv[1].clone());
-                }
-            }
-        }
-    }
+    let result = result?;
+    let report = result.into_typed::<EnvVarReport>()?;
+    let parent_env_vars = env_var_map(report.parent);
+    let child_env_vars = env_var_map(report.child);
 
     assert_eq!(
         parent_env_vars.into_iter().collect::<Vec<_>>(),
         vec![
-            ("ENV1".to_string(), SchemaValue::String("1".to_string())),
-            ("ENV2".to_string(), SchemaValue::String("22".to_string())),
-            ("ENV3".to_string(), SchemaValue::String("33".to_string())),
-            (
-                "GOLEM_AGENT_ID".to_string(),
-                SchemaValue::String(worker_id.agent_id.to_string())
-            ),
-            (
-                "GOLEM_AGENT_KEY".to_string(),
-                SchemaValue::String(agent_id.to_string())
-            ),
-            (
-                "GOLEM_AGENT_TYPE".to_string(),
-                SchemaValue::String("TestAgent".to_string())
-            ),
-            (
-                "GOLEM_COMPONENT_REVISION".to_string(),
-                SchemaValue::String("0".to_string())
-            ),
+            ("ENV1".to_string(), "1".to_string()),
+            ("ENV2".to_string(), "22".to_string()),
+            ("ENV3".to_string(), "33".to_string()),
+            ("GOLEM_AGENT_ID".to_string(), worker_id.agent_id.to_string()),
+            ("GOLEM_AGENT_KEY".to_string(), agent_id.to_string()),
+            ("GOLEM_AGENT_TYPE".to_string(), "TestAgent".to_string()),
+            ("GOLEM_COMPONENT_REVISION".to_string(), "0".to_string()),
         ]
     );
     // An agent created by RPC does not inherit its caller's environment: the child sees only
@@ -1835,20 +1963,11 @@ async fn rpc_created_agents_do_not_inherit_the_caller_environment(
         vec![
             (
                 "GOLEM_AGENT_ID".to_string(),
-                SchemaValue::String(child_worker_id.agent_id.to_string())
+                child_worker_id.agent_id.to_string()
             ),
-            (
-                "GOLEM_AGENT_KEY".to_string(),
-                SchemaValue::String(child_agent_id.to_string())
-            ),
-            (
-                "GOLEM_AGENT_TYPE".to_string(),
-                SchemaValue::String("ChildAgent".to_string())
-            ),
-            (
-                "GOLEM_COMPONENT_REVISION".to_string(),
-                SchemaValue::String("0".to_string())
-            ),
+            ("GOLEM_AGENT_KEY".to_string(), child_agent_id.to_string()),
+            ("GOLEM_AGENT_TYPE".to_string(), "ChildAgent".to_string()),
+            ("GOLEM_COMPONENT_REVISION".to_string(), "0".to_string()),
         ]
     );
     assert_eq!(child_metadata.env, HashMap::new());
@@ -1865,51 +1984,42 @@ async fn ephemeral_agent_works(
     constructor_parameter_echo_unnamed: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await.unwrap();
-
-    let component = executor
-        .component_dep(
-            &context.default_environment_id,
-            constructor_parameter_echo_unnamed,
-        )
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, constructor_parameter_echo_unnamed).await?;
 
     let agent_id1 = agent_key!("EphemeralEchoAgent", "param1");
     let agent_id2 = agent_key!("EphemeralEchoAgent", "param2");
     let idempotency_key = IdempotencyKey::fresh();
     let result1 = executor
-        .invoke_and_await_agent_with_key(
+        .invoke_and_await_typed_with_key::<String>(
             &component,
             &agent_id1,
             &idempotency_key,
             "changeAndGet",
             data_value!(),
         )
-        .await?
-        .into_typed::<String>()?;
+        .await?;
 
     let result2 = executor
-        .invoke_and_await_agent_with_key(
+        .invoke_and_await_typed_with_key::<String>(
             &component,
             &agent_id1,
             &idempotency_key,
             "changeAndGet",
             data_value!(),
         )
-        .await?
-        .into_typed::<String>()?;
+        .await?;
 
     let result3 = executor
-        .invoke_and_await_agent(&component, &agent_id2, "changeAndGet", data_value!())
-        .await?
-        .into_typed::<String>()?;
+        .invoke_and_await_typed::<String>(&component, &agent_id2, "changeAndGet", data_value!())
+        .await?;
 
     let result4 = executor
-        .invoke_and_await_agent(&component, &agent_id2, "changeAndGet", data_value!())
-        .await?
-        .into_typed::<String>()?;
+        .invoke_and_await_typed::<String>(&component, &agent_id2, "changeAndGet", data_value!())
+        .await?;
 
     assert_eq!(result1, "param1!");
     assert_eq!(result2, "param1!");
@@ -1927,14 +2037,6 @@ async fn ephemeral_agent_rejects_start_when_monthly_memory_is_exhausted(
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use async_trait::async_trait;
-    use golem_common::model::account::AccountId;
-    use golem_common::model::account_usage::{AccountUsagePeriod, MonthlyUsageMode};
-    use golem_service_base::model::MonthlyResourcePolicy;
-    use golem_worker_executor::services::resource_limits::{AtomicResourceEntry, ResourceLimits};
-    use golem_worker_executor_test_utils::start_with_resource_limits;
-    use std::sync::Arc;
-
     struct ExhaustedMonthlyMemory;
 
     #[async_trait]
@@ -2001,34 +2103,25 @@ async fn immediate_scheduled_ephemeral_invocation_reuses_completed_result(
     constructor_parameter_echo_unnamed: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(
-            &context.default_environment_id,
-            constructor_parameter_echo_unnamed,
-        )
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, constructor_parameter_echo_unnamed).await?;
     let logical_agent_id = agent_key!("EphemeralEchoAgent", "immediate-schedule-retry");
     let idempotency_key = IdempotencyKey::fresh();
 
     let initial_result = executor
-        .invoke_and_await_agent_with_key(
+        .invoke_and_await_typed_with_key::<String>(
             &component,
             &logical_agent_id,
             &idempotency_key,
             "changeAndGet",
             data_value!(),
         )
-        .await?
-        .into_typed::<String>()?;
+        .await?;
     assert_eq!(initial_result, "immediate-schedule-retry!");
 
-    let request_key = InvocationRequestKey::external(
-        executor.auth_ctx().idempotency_scope(),
-        Some(&idempotency_key),
-    );
     let worker_id = ephemeral_agent_id(
         &executor,
         component.environment_id,
@@ -2044,15 +2137,11 @@ async fn immediate_scheduled_ephemeral_invocation_reuses_completed_result(
                 .on_agent(&worker_id)
                 .with_component_id()
                 .idempotency_key(&idempotency_key)
+                .with_request_key()
                 .mode(AgentInvocationMode::Schedule)
+                .input(data_value!())?
                 .build()?;
             start.constructor = Some(proto_agent_key(&logical_agent_id)?);
-            start.input = Some(
-                SchemaValue::Record { fields: vec![] }
-                    .try_into()
-                    .map_err(anyhow::Error::msg)?,
-            );
-            start.request_key = Some(request_key.into());
             start
         })
         .await?;
@@ -2070,15 +2159,11 @@ async fn ephemeral_invocation_lookup_does_not_create_unknown_agent(
     constructor_parameter_echo_unnamed: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(
-            &context.default_environment_id,
-            constructor_parameter_echo_unnamed,
-        )
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, constructor_parameter_echo_unnamed).await?;
     let idempotency_key = IdempotencyKey::fresh();
     let worker_id = ephemeral_agent_id(
         &executor,
@@ -2089,34 +2174,14 @@ async fn ephemeral_invocation_lookup_does_not_create_unknown_agent(
     );
 
     executor
-        .invoke_agent_session(InvocationStart {
-            target: Some(id_target(&worker_id)),
-            constructor: None,
-            component_id: Some(component.id.into()),
-            method_name: None,
-            allow_streams: false,
-            captured_method_input: None,
-            input: None,
-            mode: golem_api_grpc::proto::golem::worker::AgentInvocationMode::Lookup as i32,
-            schedule_at: None,
-            idempotency_key: Some(idempotency_key.into()),
-            component_owner_account_id: Some(component.account_id.into()),
-            environment_id: Some(component.environment_id.into()),
-            auth_ctx: Some(executor.auth_ctx().into()),
-            context: None,
-            caller: Some(callers::anonymous().into()),
-            freshness_disposition:
-                golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::MayExist
-                    as i32,
-            config: Vec::new(),
-            attempt_id: None,
-            expected_callee_fingerprint: None,
-            durable_input_mappings: Vec::new(),
-            scope_card: None,
-            origin_invocation: None,
-            external_tool: None,
-            request_key: None,
-        })
+        .invoke_agent_session(
+            executor
+                .lookup(&component)
+                .on_agent(&worker_id)
+                .with_component_id()
+                .idempotency_key(&idempotency_key)
+                .build()?,
+        )
         .await?;
     assert_eq!(executor.get_worker_metadata_opt(&worker_id).await?, None);
 
@@ -2133,20 +2198,12 @@ async fn scheduled_ephemeral_invocation_uses_schedule_time_component_revision(
     constructor_parameter_echo_unnamed: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(
-            &context.default_environment_id,
-            constructor_parameter_echo_unnamed,
-        )
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, constructor_parameter_echo_unnamed).await?;
     let idempotency_key = IdempotencyKey::fresh();
-    let request_key = InvocationRequestKey::external(
-        executor.auth_ctx().idempotency_scope(),
-        Some(&idempotency_key),
-    );
     let logical_agent_id = agent_key!("EphemeralEchoAgent", "scheduled-revision");
     let worker_id = ephemeral_agent_id(
         &executor,
@@ -2163,19 +2220,15 @@ async fn scheduled_ephemeral_invocation_uses_schedule_time_component_revision(
                 .on_agent(&worker_id)
                 .with_component_id()
                 .idempotency_key(&idempotency_key)
+                .with_request_key()
                 .mode(AgentInvocationMode::Schedule)
+                .input(data_value!())?
                 .build()?;
             start.constructor = Some(proto_agent_key(&logical_agent_id)?);
-            start.input = Some(
-                SchemaValue::Record { fields: vec![] }
-                    .try_into()
-                    .map_err(anyhow::Error::msg)?,
-            );
             start.schedule_at = Some(prost_types::Timestamp {
-                seconds: jiff::Timestamp::now().as_second() + 3,
+                seconds: jiff::Timestamp::now().as_second() + EPHEMERAL_SCHEDULE_DELAY.as_secs(),
                 nanos: 0,
             });
-            start.request_key = Some(request_key.into());
             start
         })
         .await?;
@@ -2185,7 +2238,7 @@ async fn scheduled_ephemeral_invocation_uses_schedule_time_component_revision(
         .await?;
     assert_ne!(component.revision, updated_component.revision);
 
-    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    tokio::time::sleep(SCHEDULED_RUN_WAIT).await;
     let metadata = executor.get_worker_metadata(&worker_id).await?;
     assert_eq!(metadata.component_revision, component.revision);
 
@@ -2228,26 +2281,13 @@ async fn create_oplog_entry_persists_durable_agent_mode(
         .await?;
 
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let create_entry = oplog
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::Create(params) => Some(params),
-            _ => None,
-        })
-        .expect("Expected a Create entry at the start of the oplog");
-
-    assert_eq!(create_entry.agent_mode, AgentMode::Durable);
+    assert_eq!(create_params(&oplog).agent_mode, AgentMode::Durable);
 
     // The worker remains queryable using its persisted mode.
     executor.check_oplog_is_queryable(&worker_id).await?;
     let metadata = executor.get_worker_metadata(&worker_id).await?;
     assert_eq!(metadata.agent_id, worker_id.agent_id);
-    let identity = executor
-        .active_agents()
-        .try_get(&worker_id)
-        .await
-        .expect("durable agent is cached")
-        .get_initial_worker_metadata();
+    let identity = cached_identity(&executor, &worker_id).await;
     assert_eq!(identity.component_id, component.id);
     assert_eq!(
         identity
@@ -2274,12 +2314,7 @@ async fn create_oplog_entry_persists_durable_agent_mode(
     assert_eq!(unkeyed_metadata.agent_type_name, identity.agent_type_name);
     assert_eq!(unkeyed_metadata.agent_mode, AgentMode::Durable);
     assert_eq!(unkeyed_metadata.canonical_key, None);
-    let unkeyed_oplog = golem_worker_executor::services::HasOplog::oplog(unkeyed_worker.as_ref());
-    let golem_common::model::oplog::OplogEntry::Create { parameters, .. } =
-        unkeyed_oplog.read(OplogIndex::INITIAL).await?
-    else {
-        panic!("expected stored Create");
-    };
+    let parameters = stored_create(&unkeyed_worker).await?;
     assert_eq!(parameters.component_id, component.id);
     assert_eq!(parameters.agent_type_name, unkeyed_metadata.agent_type_name);
     assert_eq!(parameters.canonical_key, None);
@@ -2298,16 +2333,11 @@ async fn create_oplog_entry_persists_ephemeral_agent_mode(
     constructor_parameter_echo_unnamed: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(
-            &context.default_environment_id,
-            constructor_parameter_echo_unnamed,
-        )
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, constructor_parameter_echo_unnamed).await?;
     let agent_id = agent_key!("EphemeralEchoAgent", "persistence-test");
     let idempotency_key = IdempotencyKey::fresh();
     let worker_id = ephemeral_agent_id(
@@ -2323,12 +2353,7 @@ async fn create_oplog_entry_persists_ephemeral_agent_mode(
     let component_id = component.id;
     let identity_checked = executor.probe_next_primary_context(&worker_id.agent_id, move |ctx| {
         Box::pin(async move {
-            let identity = identity_executor
-                .active_agents()
-                .try_get(ctx.owned_agent_id())
-                .await
-                .expect("ephemeral agent is cached during context construction")
-                .get_initial_worker_metadata();
+            let identity = cached_identity(&identity_executor, ctx.owned_agent_id()).await;
             assert_eq!(identity.component_id, component_id);
             assert_eq!(
                 identity
@@ -2352,15 +2377,7 @@ async fn create_oplog_entry_persists_ephemeral_agent_mode(
         .await?;
 
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let create_entry = oplog
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::Create(params) => Some(params),
-            _ => None,
-        })
-        .expect("Expected a Create entry at the start of the oplog");
-
-    assert_eq!(create_entry.agent_mode, AgentMode::Ephemeral);
+    assert_eq!(create_params(&oplog).agent_mode, AgentMode::Ephemeral);
     identity_checked.await??;
     Ok(())
 }
@@ -2374,15 +2391,11 @@ async fn explicit_structural_ephemeral_creation_has_no_canonical_key(
     constructor_parameter_echo_unnamed: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(
-            &context.default_environment_id,
-            constructor_parameter_echo_unnamed,
-        )
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, constructor_parameter_echo_unnamed).await?;
     let agent_id = agent_key!("EphemeralEchoAgent", "explicit-creation");
     let worker_id = executor
         .create_unkeyed_agent(&component.id, None, agent_id, HashMap::new())
@@ -2394,12 +2407,7 @@ async fn explicit_structural_ephemeral_creation_has_no_canonical_key(
         .expect("explicitly created ephemeral agent is cached");
     let metadata = worker.get_initial_worker_metadata();
     assert_eq!(metadata.agent_mode, AgentMode::Ephemeral);
-    let oplog = golem_worker_executor::services::HasOplog::oplog(worker.as_ref());
-    let golem_common::model::oplog::OplogEntry::Create { parameters, .. } =
-        oplog.read(OplogIndex::INITIAL).await?
-    else {
-        panic!("expected stored Create");
-    };
+    let parameters = stored_create(&worker).await?;
     assert_eq!(parameters.agent_mode, AgentMode::Ephemeral);
     assert_eq!(parameters.canonical_key, None);
     assert_eq!(metadata.canonical_key, None);
@@ -2415,27 +2423,20 @@ async fn reverted_inactive_ephemeral_agent_stays_inactive(
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::agent::{RevertLastInvocations, RevertWorkerTarget};
-
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_counters).await?;
     let logical_agent_id = agent_key!("EphemeralCounter", "reverted-inactive");
 
     let result = executor
         .invoke_and_await_agent(&component, &logical_agent_id, "increment", data_value!())
         .await?;
     let final_agent_id = result.agent_id().clone();
-    let owned_agent_id = final_agent_id.clone();
-    within(EVICTION_TIMEOUT, "the agent to leave the cache", async {
-        while executor.worker_is_cached(&owned_agent_id).await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await?;
+    executor
+        .wait_until_uncached(&final_agent_id, EVICTION_TIMEOUT)
+        .await?;
 
     // The revert reconstructs the agent for observation only and stops it externally before it
     // appends the cut. The retained `Restart` keeps the agent fail-stop afterwards.
@@ -2478,15 +2479,11 @@ async fn archived_ephemeral_agent_remains_observable_and_can_be_deleted(
     constructor_parameter_echo_unnamed: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(
-            &context.default_environment_id,
-            constructor_parameter_echo_unnamed,
-        )
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, constructor_parameter_echo_unnamed).await?;
     let logical_agent_id = agent_key!("EphemeralEchoAgent", "archived-delete");
 
     let result = executor
@@ -2494,14 +2491,10 @@ async fn archived_ephemeral_agent_remains_observable_and_can_be_deleted(
         .await?;
     let final_agent_id = result.agent_id().clone();
     assert_eq!(result.into_typed::<String>()?, "archived-delete!");
-    let owned_agent_id = final_agent_id.clone();
 
-    within(EVICTION_TIMEOUT, "the agent to leave the cache", async {
-        while executor.worker_is_cached(&owned_agent_id).await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await?;
+    executor
+        .wait_until_uncached(&final_agent_id, EVICTION_TIMEOUT)
+        .await?;
 
     let metadata = executor.get_worker_metadata(&final_agent_id).await?;
     assert_eq!(metadata.agent_id, final_agent_id.agent_id);
@@ -2529,40 +2522,28 @@ async fn ephemeral_agent_fails_terminally_instead_of_restarting_after_live_metho
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::AgentStatus;
-    use golem_worker_executor_test_utils::{TestExecutorOverrides, start_with_overrides};
-    use std::sync::Arc;
-
     const EXECUTOR_MEMORY_BYTES: u64 = 32 * 1024 * 1024;
     const GROWTH_MARGIN_BYTES: u64 = 512 * 1024;
 
-    let context = TestContext::new(last_unique_id);
-    let executor = start_with_overrides(
-        deps,
-        &context,
-        TestExecutorOverrides {
-            configure: Some(Arc::new(|config| {
-                config.memory.system_memory_override = Some(EXECUTOR_MEMORY_BYTES);
-                config.memory.worker_memory_ratio = 1.0;
-                config.memory.component_size_coefficient = 0.0;
-                config.memory.oom_retry_config.min_delay = Duration::from_millis(100);
-                config.memory.oom_retry_config.max_delay = Duration::from_millis(100);
-            })),
-            ..Default::default()
-        },
-    )
-    .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
-        .await?;
+    let overrides = TestExecutorOverrides::configured(|config| {
+        config.memory.system_memory_override = Some(EXECUTOR_MEMORY_BYTES);
+        config.memory.worker_memory_ratio = 1.0;
+        config.memory.component_size_coefficient = 0.0;
+        config.memory.oom_retry_config.min_delay = OOM_RETRY_DELAY;
+        config.memory.oom_retry_config.max_delay = OOM_RETRY_DELAY;
+    });
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_overrides(deps, last_unique_id, agent_counters, overrides).await?;
     let blocker_agent = agent_key!("Counter", "ephemeral-restart-blocker");
     let blocker_worker = executor
         .start_agent(&component.id, blocker_agent.clone())
         .await?;
     let blocker_owned = blocker_worker.clone();
     executor
-        .wait_for_status(&blocker_worker, AgentStatus::Idle, Duration::from_secs(10))
+        .wait_for_status(&blocker_worker, AgentStatus::Idle, GATE_TIMEOUT)
         .await?;
     let blocker_bytes = executor.worker_memory_requirement(&blocker_owned).await?;
     assert!(blocker_bytes > GROWTH_MARGIN_BYTES);
@@ -2574,15 +2555,11 @@ async fn ephemeral_agent_fails_terminally_instead_of_restarting_after_live_metho
             &component,
             &blocker_agent,
             "busy_for",
-            data_value!(3_000u32),
+            data_value!(BLOCKER_BUSY_MS),
         )
         .await?;
     executor
-        .wait_for_status(
-            &blocker_worker,
-            AgentStatus::Running,
-            Duration::from_secs(10),
-        )
+        .wait_for_status(&blocker_worker, AgentStatus::Running, GATE_TIMEOUT)
         .await?;
 
     let ephemeral_agent = agent_key!("EphemeralCounter", "ephemeral-restart-growing");
@@ -2612,23 +2589,13 @@ async fn ephemeral_agent_fails_terminally_instead_of_restarting_after_live_metho
         &idempotency_key,
         "allocate_memory",
     );
-    let owned = worker.clone();
-    within(EVICTION_TIMEOUT, "the agent to leave the cache", async {
-        while executor.worker_is_cached(&owned).await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await?;
+    executor
+        .wait_until_uncached(&worker, EVICTION_TIMEOUT)
+        .await?;
     let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
     let method_starts: Vec<_> = oplog
+        .method_starts("allocate_memory")
         .iter()
-        .filter(|entry| {
-            matches!(&entry.entry,
-            PublicOplogEntry::AgentInvocationStarted(started)
-                if matches!(&started.invocation,
-                    PublicAgentInvocation::AgentMethodInvocation(method)
-                        if method.method_name == "allocate_memory"))
-        })
         .map(|entry| entry.oplog_index)
         .collect();
     assert_eq!(method_starts.len(), 1, "{oplog:#?}");
@@ -2666,17 +2633,6 @@ async fn ephemeral_agent_fails_terminally_when_active_memory_limit_is_lowered(
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use crate::api::MutableResourceLimitsRegistry;
-    use golem_common::model::AgentStatus;
-    use golem_common::model::account_usage::{AccountUsagePeriod, MonthlyUsageMode};
-    use golem_common::model::oplog::PublicAgentInvocation;
-    use golem_service_base::model::MonthlyResourcePolicy;
-    use golem_worker_executor::services::golem_config::ResourceUsageMeteringConfig;
-    use golem_worker_executor::services::resource_limits::ResourceLimitsGrpc;
-    use golem_worker_executor_test_utils::start_with_resource_limits_and_configure;
-    use std::sync::Arc;
-    use tokio_util::sync::CancellationToken;
-
     const ALLOCATION: u32 = 16 * 1024 * 1024;
     const METHOD: &str = "allocate_memory_and_busy_for";
     let registry = Arc::new(MutableResourceLimitsRegistry::new(MonthlyResourcePolicy {
@@ -2695,7 +2651,7 @@ async fn ephemeral_agent_fails_terminally_when_active_memory_limit_is_lowered(
     let metering = ResourceUsageMeteringConfig::default();
     let limits = ResourceLimitsGrpc::new(
         registry.clone(),
-        Duration::from_millis(10),
+        METERING_BATCH_INTERVAL,
         Duration::ZERO,
         metering,
         shutdown,
@@ -2715,13 +2671,12 @@ async fn ephemeral_agent_fails_terminally_when_active_memory_limit_is_lowered(
     let agent = agent_key!("EphemeralCounter", "active-memory-limit");
     let key = IdempotencyKey::fresh();
     let worker = ephemeral_agent_id(&executor, component.environment_id, &agent, &key, METHOD);
-    let owned = worker.clone();
     let invocation = executor.invoke_and_await_agent_with_key(
         &component,
         &agent,
         &key,
         METHOD,
-        data_value!(ALLOCATION, 60_000u32),
+        data_value!(ALLOCATION, ACTIVE_METHOD_BUSY_MS),
     );
     let lower_limit = async {
         within(
@@ -2730,13 +2685,7 @@ async fn ephemeral_agent_fails_terminally_when_active_memory_limit_is_lowered(
             async {
                 loop {
                     if let Ok(oplog) = executor.get_oplog(&worker, OplogIndex::INITIAL).await
-                        && let Some(start) = oplog.iter().find(|entry| {
-                            matches!(&entry.entry,
-                            PublicOplogEntry::AgentInvocationStarted(started)
-                                if matches!(&started.invocation,
-                                    PublicAgentInvocation::AgentMethodInvocation(method)
-                                        if method.method_name == METHOD))
-                        })
+                        && let Some(start) = oplog.method_starts(METHOD).first()
                         && oplog.iter().any(|entry| {
                             entry.oplog_index > start.oplog_index
                                 && matches!(entry.entry, PublicOplogEntry::GrowMemory(_))
@@ -2763,30 +2712,15 @@ async fn ephemeral_agent_fails_terminally_when_active_memory_limit_is_lowered(
             ..
         } if reason == "suspended while an invocation was active"
     );
-    within(EVICTION_TIMEOUT, "the agent to leave the cache", async {
-        while executor.worker_is_cached(&owned).await
-            || crate::oplog_sweep::ephemeral_layer_rows(deps, &context, &worker.agent_id).await?
-                != 0
-        {
-            tokio::task::yield_now().await;
-        }
-        anyhow::Ok(())
-    })
-    .await??;
+    wait_for_ephemeral_archive(&executor, deps, &context, &worker).await?;
     assert_eq!(
         executor.get_worker_metadata(&worker).await?.status,
         AgentStatus::Failed
     );
     let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
     let starts: Vec<_> = oplog
+        .method_starts(METHOD)
         .iter()
-        .filter(|entry| {
-            matches!(&entry.entry,
-            PublicOplogEntry::AgentInvocationStarted(started)
-                if matches!(&started.invocation,
-                    PublicAgentInvocation::AgentMethodInvocation(method)
-                        if method.method_name == METHOD))
-        })
         .map(|entry| entry.oplog_index)
         .collect();
     assert_eq!(starts.len(), 1, "{oplog:#?}");
@@ -2806,7 +2740,7 @@ async fn ephemeral_agent_fails_terminally_when_active_memory_limit_is_lowered(
             &agent,
             &key,
             METHOD,
-            data_value!(ALLOCATION, 60_000u32),
+            data_value!(ALLOCATION, ACTIVE_METHOD_BUSY_MS),
         )
         .await
         .expect_err("same-key invocation must return the recorded failure");
@@ -2836,9 +2770,6 @@ async fn fork_publication_retry_preserves_independent_state_across_restart(
     #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::durable_stream::StreamSessionRecord;
-    use golem_common::schema::FromSchema;
-
     let context = TestContext::new(last_unique_id);
     let executor = crate::fork::start_with_local_resume(deps, &context, true).await?;
     let component = executor
@@ -2853,12 +2784,7 @@ async fn fork_publication_retry_preserves_independent_state_across_restart(
     let prefix = executor.get_oplog(&source_id, OplogIndex::INITIAL).await?;
     let cut = prefix.last().unwrap().oplog_index;
     let target_id = crate::fork::fresh_fork_target(&source_id);
-    let source_metadata = executor
-        .active_agents()
-        .try_get(&source_id)
-        .await
-        .expect("source is cached")
-        .get_initial_worker_metadata();
+    let source_metadata = cached_identity(&executor, &source_id).await;
     assert_eq!(source_metadata.component_id, component.id);
     assert_eq!(
         source_metadata
@@ -2888,12 +2814,7 @@ async fn fork_publication_retry_preserves_independent_state_across_restart(
         data_value!(2u64),
     )
     .await?;
-    let fork_metadata = executor
-        .active_agents()
-        .try_get(&target_id)
-        .await
-        .expect("fork is cached")
-        .get_initial_worker_metadata();
+    let fork_metadata = cached_identity(&executor, &target_id).await;
     assert_eq!(fork_metadata.component_id, component.id);
     assert_eq!(
         fork_metadata.agent_type_name,
@@ -2922,17 +2843,11 @@ async fn fork_publication_retry_preserves_independent_state_across_restart(
     .into_typed::<u64>()?;
     assert_eq!(actual, 7);
     let actual = executor
-        .invoke_and_await_agent(&component, &source, "get_value", data_value!())
-        .await?
-        .into_typed::<u64>()?;
+        .invoke_and_await_typed::<u64>(&component, &source, "get_value", data_value!())
+        .await?;
     assert_eq!(actual, 16);
     for (id, expected) in [(&source_id, &source_metadata), (&target_id, &fork_metadata)] {
-        let reloaded = executor
-            .active_agents()
-            .try_get(id)
-            .await
-            .expect("restarted agent is cached")
-            .get_initial_worker_metadata();
+        let reloaded = cached_identity(&executor, id).await;
         assert_eq!(reloaded.component_id, expected.component_id);
         assert_eq!(reloaded.agent_type_name, expected.agent_type_name);
         assert_eq!(reloaded.canonical_key, expected.canonical_key);
@@ -2964,239 +2879,219 @@ async fn fork_publication_retry_preserves_independent_state_across_restart(
 
 #[test]
 #[timeout("180s")]
-async fn pending_payload_reuse_preserves_counter_effects_across_restart_and_replay(
+async fn pending_payload_reuse_preserves_counter_effects_across_restart_and_replay_external(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::oplog::{OplogEntry, OplogPayload};
-    use golem_worker_executor_test_utils::{TestExecutorOverrides, start_with_overrides};
-    use std::sync::Arc;
+    pending_payload_reuse_preserves_counter_effects(last_unique_id, deps, agent_rpc_rust, 1).await
+}
 
-    for max_payload_size in [1, 1_000_000] {
-        let context = TestContext::new(last_unique_id);
-        let overrides = TestExecutorOverrides {
-            configure: Some(Arc::new(move |config| {
-                config.oplog.max_payload_size = max_payload_size;
-            })),
-            ..Default::default()
-        };
-        let executor = start_with_overrides(deps, &context, overrides).await?;
-        let component = executor
-            .component_dep(&context.default_environment_id, agent_rpc_rust)
-            .store()
-            .await?;
-        let agent = agent_key!("RpcCounter", format!("payload-reuse-{max_payload_size}"));
-        let worker_id = executor
-            .start_agent(&component.id, agent.clone())
-            .await?
-            .agent_id;
-        assert_eq!(
-            executor
-                .invoke_and_await_agent(&component, &agent, "get_value", data_value!())
-                .await?
-                .into_typed::<u64>()?,
-            0
-        );
-        let first_key = IdempotencyKey::fresh();
-        let stored_first_key = executor
-            .external_invocation_key(&worker_id, &first_key, "inc_by")
-            .await?;
-        let mut started = executor
-            .gate_next_invocation_started_append(&worker_id)
-            .await;
-        let first = {
-            let executor = executor.clone();
-            let component = component.clone();
-            let agent = agent.clone();
-            let key = first_key.clone();
-            tokio::spawn(async move {
-                executor
-                    .invoke_and_await_agent_with_key(
-                        &component,
-                        &agent,
-                        &key,
-                        "inc_by",
-                        data_value!(7u64),
-                    )
-                    .await
-            })
-        };
-        within(
-            PENDING_PAYLOAD_GATE_TIMEOUT,
-            "the first invocation's start gate",
-            started.entered(),
-        )
-        .await?;
-        let history = executor.stored_oplog(&worker_id).await;
-        assert!(history.iter().any(|entry| matches!(entry,
-            OplogEntry::PendingAgentInvocation { invocation_id: idempotency_key, .. } if *idempotency_key == stored_first_key)));
-        assert!(!history.iter().any(|entry| matches!(entry,
-            OplogEntry::AgentInvocationStarted { invocation_id: idempotency_key, .. } if *idempotency_key == stored_first_key)));
-        started.abort();
-        first.abort();
-        let _ = first.await;
+#[test]
+#[timeout("180s")]
+async fn pending_payload_reuse_preserves_counter_effects_across_restart_and_replay_inline(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    pending_payload_reuse_preserves_counter_effects(last_unique_id, deps, agent_rpc_rust, 1_000_000)
+        .await
+}
 
-        let executor = executor.restart(Teardown::Drop).await?;
+/// With oplog payloads up to `max_payload_size` inline, every `AgentInvocationStarted` of an
+/// invocation reuses the payload of its `PendingAgentInvocation`, across a crash before the
+/// start, a crash at completion and a replay, and each invocation finishes once.
+async fn pending_payload_reuse_preserves_counter_effects(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    agent_rpc_rust: &PrecompiledComponent,
+    max_payload_size: usize,
+) -> anyhow::Result<()> {
+    let overrides = TestExecutorOverrides::configured(move |config| {
+        config.oplog.max_payload_size = max_payload_size;
+    });
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_overrides(deps, last_unique_id, agent_rpc_rust, overrides).await?;
+    let agent = agent_key!("RpcCounter", format!("payload-reuse-{max_payload_size}"));
+    let worker_id = executor
+        .start_agent(&component.id, agent.clone())
+        .await?
+        .agent_id;
+    assert_eq!(
         executor
-            .invoke_and_await_agent_with_key(
-                &component,
-                &agent,
-                &first_key,
-                "inc_by",
-                data_value!(7u64),
-            )
-            .await?;
-        assert!(executor.instance_load_count(&worker_id) > 0);
+            .invoke_and_await_typed::<u64>(&component, &agent, "get_value", data_value!())
+            .await?,
+        0
+    );
+    let first_key = IdempotencyKey::fresh();
+    let stored_first_key = executor
+        .external_invocation_key(&worker_id, &first_key, "inc_by")
+        .await?;
+    let mut started = executor
+        .gate_next_invocation_started_append(&worker_id)
+        .await;
+    let first = executor.spawn_invoke_and_await_with_key(
+        &component,
+        &agent,
+        &first_key,
+        "inc_by",
+        data_value!(7u64),
+    );
+    within(
+        PENDING_PAYLOAD_GATE_TIMEOUT,
+        "the first invocation's start gate",
+        started.entered(),
+    )
+    .await?;
+    let history = executor.stored_oplog(&worker_id).await;
+    let first_record = history.invocation(&stored_first_key);
+    assert!(!first_record.pending.is_empty());
+    assert!(first_record.started.is_empty());
+    started.abort();
 
-        let second_key = IdempotencyKey::fresh();
-        let stored_second_key = executor
-            .external_invocation_key(&worker_id, &second_key, "inc_by")
-            .await?;
-        let before_completion_restart = executor.instance_load_count(&worker_id);
-        let mut completion = executor.gate_next_agent_invocation_success(&worker_id);
-        let second = {
-            let executor = executor.clone();
-            let component = component.clone();
-            let agent = agent.clone();
-            let key = second_key.clone();
-            tokio::spawn(async move {
-                executor
-                    .invoke_and_await_agent_with_key(
-                        &component,
-                        &agent,
-                        &key,
-                        "inc_by",
-                        data_value!(11u64),
-                    )
-                    .await
-            })
-        };
-        within(
-            PENDING_PAYLOAD_GATE_TIMEOUT,
-            "the second invocation's completion gate",
-            completion.entered(),
+    let executor = executor.abort_and_restart(first, Teardown::Drop).await?;
+    executor
+        .invoke_and_await_agent_with_key(
+            &component,
+            &agent,
+            &first_key,
+            "inc_by",
+            data_value!(7u64),
         )
         .await?;
-        let history = executor.stored_oplog(&worker_id).await;
-        assert!(history.iter().any(|entry| matches!(entry,
-            OplogEntry::AgentInvocationStarted { invocation_id: idempotency_key, .. } if *idempotency_key == stored_second_key)));
-        assert!(!history.iter().rev().take_while(|entry| !matches!(entry,
+    assert!(executor.instance_load_count(&worker_id) > 0);
+
+    let second_key = IdempotencyKey::fresh();
+    let stored_second_key = executor
+        .external_invocation_key(&worker_id, &second_key, "inc_by")
+        .await?;
+    let before_completion_restart = executor.instance_load_count(&worker_id);
+    let mut completion = executor.gate_next_agent_invocation_success(&worker_id);
+    let second = executor.spawn_invoke_and_await_with_key(
+        &component,
+        &agent,
+        &second_key,
+        "inc_by",
+        data_value!(11u64),
+    );
+    within(
+        PENDING_PAYLOAD_GATE_TIMEOUT,
+        "the second invocation's completion gate",
+        completion.entered(),
+    )
+    .await?;
+    let history = executor.stored_oplog(&worker_id).await;
+    assert!(!history.invocation(&stored_second_key).started.is_empty());
+    assert!(!history.iter().rev().take_while(|entry| !matches!(entry,
             OplogEntry::AgentInvocationStarted { invocation_id: idempotency_key, .. } if *idempotency_key == stored_second_key))
             .any(|entry| matches!(entry, OplogEntry::AgentInvocationFinished { .. })));
-        completion.abort_as_restart();
-        within(
-            RESTARTED_INVOCATION_TIMEOUT,
-            "the second invocation after its restart",
-            second,
-        )
-        .await???;
-        assert!(executor.instance_load_count(&worker_id) > before_completion_restart);
-        let output_key = IdempotencyKey::fresh();
-        let stored_output_key = executor
-            .external_invocation_key(&worker_id, &output_key, "inc_and_return_text")
-            .await?;
-        let expected_output = "x".repeat(10_000);
-        assert_eq!(
-            executor
-                .invoke_and_await_agent_with_key(
-                    &component,
-                    &agent,
-                    &output_key,
-                    "inc_and_return_text",
-                    data_value!(10_000u32),
-                )
-                .await?
-                .into_typed::<String>()?,
-            expected_output
-        );
+    completion.abort_as_restart();
+    within(
+        RESTARTED_INVOCATION_TIMEOUT,
+        "the second invocation after its restart",
+        second,
+    )
+    .await???;
+    assert!(executor.instance_load_count(&worker_id) > before_completion_restart);
+    let output_key = IdempotencyKey::fresh();
+    let stored_output_key = executor
+        .external_invocation_key(&worker_id, &output_key, "inc_and_return_text")
+        .await?;
+    let expected_output = "x".repeat(10_000);
+    assert_eq!(
+        executor
+            .invoke_and_await_typed_with_key::<String>(
+                &component,
+                &agent,
+                &output_key,
+                "inc_and_return_text",
+                data_value!(10_000u32),
+            )
+            .await?,
+        expected_output
+    );
 
-        let executor = executor.restart(Teardown::Drop).await?;
-        for (key, amount) in [(&first_key, 7u64), (&second_key, 11u64)] {
-            executor
-                .invoke_and_await_agent_with_key(
-                    &component,
-                    &agent,
-                    key,
-                    "inc_by",
-                    data_value!(amount),
-                )
-                .await?;
+    let executor = executor.restart(Teardown::Drop).await?;
+    for (key, amount) in [(&first_key, 7u64), (&second_key, 11u64)] {
+        executor
+            .invoke_and_await_agent_with_key(&component, &agent, key, "inc_by", data_value!(amount))
+            .await?;
+    }
+    assert_eq!(
+        executor
+            .invoke_and_await_typed_with_key::<String>(
+                &component,
+                &agent,
+                &output_key,
+                "inc_and_return_text",
+                data_value!(10_000u32),
+            )
+            .await?,
+        expected_output
+    );
+    assert_eq!(
+        executor
+            .invoke_and_await_typed::<u64>(&component, &agent, "get_value", data_value!())
+            .await?,
+        19
+    );
+    let history = executor.stored_oplog(&worker_id).await;
+    let mut active_key = None;
+    let mut completions = HashMap::new();
+    for entry in &history {
+        match entry {
+            OplogEntry::AgentInvocationStarted {
+                invocation_id: idempotency_key,
+                ..
+            } => {
+                active_key = Some(idempotency_key);
+            }
+            OplogEntry::AgentInvocationFinished { .. } => {
+                *completions
+                    .entry(active_key.take().expect("Started before Finished"))
+                    .or_insert(0usize) += 1;
+            }
+            _ => {}
         }
+    }
+    for key in [&stored_first_key, &stored_second_key, &stored_output_key] {
+        let pending = history
+            .iter()
+            .filter_map(|entry| match entry {
+                OplogEntry::PendingAgentInvocation {
+                    invocation_id: idempotency_key,
+                    payload,
+                    ..
+                } if idempotency_key == key => Some(payload),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(pending.len(), 1);
         assert_eq!(
-            executor
-                .invoke_and_await_agent_with_key(
-                    &component,
-                    &agent,
-                    &output_key,
-                    "inc_and_return_text",
-                    data_value!(10_000u32),
-                )
-                .await?
-                .into_typed::<String>()?,
-            expected_output
+            matches!(pending[0], OplogPayload::External { .. }),
+            max_payload_size == 1
         );
-        assert_eq!(
-            executor
-                .invoke_and_await_agent(&component, &agent, "get_value", data_value!())
-                .await?
-                .into_typed::<u64>()?,
-            19
-        );
-        let history = executor.stored_oplog(&worker_id).await;
-        let mut active_key = None;
-        let mut completions = HashMap::new();
-        for entry in &history {
-            match entry {
+        let starts = history
+            .iter()
+            .filter_map(|entry| match entry {
                 OplogEntry::AgentInvocationStarted {
                     invocation_id: idempotency_key,
+                    payload,
                     ..
-                } => {
-                    active_key = Some(idempotency_key);
-                }
-                OplogEntry::AgentInvocationFinished { .. } => {
-                    *completions
-                        .entry(active_key.take().expect("Started before Finished"))
-                        .or_insert(0usize) += 1;
-                }
-                _ => {}
-            }
+                } if idempotency_key == key => Some(payload),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(!starts.is_empty());
+        for payload in starts {
+            assert_eq!(payload, pending[0]);
         }
-        for key in [&stored_first_key, &stored_second_key, &stored_output_key] {
-            let pending = history
-                .iter()
-                .filter_map(|entry| match entry {
-                    OplogEntry::PendingAgentInvocation {
-                        invocation_id: idempotency_key,
-                        payload,
-                        ..
-                    } if idempotency_key == key => Some(payload),
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(pending.len(), 1);
-            assert_eq!(
-                matches!(pending[0], OplogPayload::External { .. }),
-                max_payload_size == 1
-            );
-            let starts = history
-                .iter()
-                .filter_map(|entry| match entry {
-                    OplogEntry::AgentInvocationStarted {
-                        invocation_id: idempotency_key,
-                        payload,
-                        ..
-                    } if idempotency_key == key => Some(payload),
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            assert!(!starts.is_empty());
-            for payload in starts {
-                assert_eq!(payload, pending[0]);
-            }
-            assert_eq!(completions.get(key), Some(&1));
-        }
+        assert_eq!(completions.get(key), Some(&1));
     }
     Ok(())
 }
@@ -3209,26 +3104,24 @@ async fn pending_payload_reuse_keeps_manual_snapshot_update_distinct_from_method
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v1)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_update_v1).await?;
     let agent = agent_key!("SnapshotUpdateTest");
     let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
     let key = IdempotencyKey::fresh();
     assert_eq!(
         executor
-            .invoke_and_await_agent_with_key(
+            .invoke_and_await_typed_with_key::<u32>(
                 &component,
                 &agent,
                 &key,
                 "stable_value",
                 data_value!()
             )
-            .await?
-            .into_typed::<u32>()?,
+            .await?,
         7
     );
     executor
@@ -3241,18 +3134,17 @@ async fn pending_payload_reuse_keeps_manual_snapshot_update_distinct_from_method
         .manual_update_worker(&worker_id, target.revision, false)
         .await?;
     executor
-        .wait_for_component_revision(&worker_id, target.revision, Duration::from_secs(30))
+        .wait_for_component_revision(&worker_id, target.revision, SETTLE_TIMEOUT)
         .await?;
     assert_eq!(
         executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<u32>(
                 &component,
                 &agent,
                 "loaded_snapshot_revision",
                 data_value!()
             )
-            .await?
-            .into_typed::<u32>()?,
+            .await?,
         1
     );
 
@@ -3262,9 +3154,8 @@ async fn pending_payload_reuse_keeps_manual_snapshot_update_distinct_from_method
         .await?;
     assert_eq!(
         executor
-            .invoke_and_await_agent(&component, &agent, "accumulated_value", data_value!())
-            .await?
-            .into_typed::<u32>()?,
+            .invoke_and_await_typed::<u32>(&component, &agent, "accumulated_value", data_value!())
+            .await?,
         11
     );
     executor
@@ -3272,70 +3163,54 @@ async fn pending_payload_reuse_keeps_manual_snapshot_update_distinct_from_method
         .await?;
     assert_eq!(
         executor
-            .invoke_and_await_agent(&component, &agent, "accumulated_value", data_value!())
-            .await?
-            .into_typed::<u32>()?,
+            .invoke_and_await_typed::<u32>(&component, &agent, "accumulated_value", data_value!())
+            .await?,
         21
     );
     Ok(())
 }
 
+/// A call of `increment` on the counter `worker_id` in `mode`, or a lookup of a fresh key, with
+/// a fresh idempotency key.
 fn counter_invocation(
-    component: &golem_common::model::component::ComponentDto,
-    executor: &golem_worker_executor_test_utils::TestWorkerExecutor,
+    component: &ComponentDto,
+    executor: &TestWorkerExecutor,
     worker_id: &OwnedAgentId,
-    mode: golem_api_grpc::proto::golem::worker::AgentInvocationMode,
+    mode: AgentInvocationMode,
     schedule_at: Option<prost_types::Timestamp>,
-    expected_fingerprint: Option<golem_common::model::AgentFingerprint>,
+    expected_fingerprint: Option<AgentFingerprint>,
 ) -> anyhow::Result<InvocationStart> {
-    let lookup = mode == golem_api_grpc::proto::golem::worker::AgentInvocationMode::Lookup;
-    Ok(InvocationStart {
-        target: Some(id_target(worker_id)),
-        constructor: None,
-        component_id: Some(component.id.into()),
-        method_name: (!lookup).then(|| "increment".to_string()),
-        allow_streams: false,
-        captured_method_input: None,
-        input: if lookup {
-            None
-        } else {
-            Some(
-                SchemaValue::Record { fields: vec![] }
-                    .try_into()
-                    .map_err(anyhow::Error::msg)?,
-            )
-        },
-        mode: mode as i32,
-        schedule_at,
-        idempotency_key: Some(IdempotencyKey::fresh().into()),
-        component_owner_account_id: Some(component.account_id.into()),
-        environment_id: Some(component.environment_id.into()),
-        auth_ctx: Some(executor.auth_ctx().into()),
-        context: None,
-        caller: Some(callers::anonymous().into()),
-        freshness_disposition:
-            golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::MayExist as i32,
-        config: Vec::new(),
-        attempt_id: None,
-        expected_callee_fingerprint: expected_fingerprint.map(|fingerprint| fingerprint.0.into()),
-        durable_input_mappings: Vec::new(),
-        scope_card: None,
-        origin_invocation: None,
-        external_tool: None,
-        request_key: (!lookup).then(|| InvocationRequestKey::external(None, None).into()),
-    })
+    let lookup = mode == AgentInvocationMode::Lookup;
+    let builder = if lookup {
+        executor.lookup(component)
+    } else {
+        executor
+            .invocation(component, "increment")
+            .mode(mode)
+            .input(data_value!())?
+    };
+    let builder = builder.on_agent(worker_id).with_component_id();
+    let builder = match expected_fingerprint {
+        Some(fingerprint) => builder.expect_fingerprint(fingerprint.0),
+        None => builder,
+    };
+    let mut start = builder.build()?;
+    start.schedule_at = schedule_at;
+    if !lookup {
+        start.request_key = Some(InvocationRequestKey::external(None, None).into());
+    }
+    Ok(start)
 }
 
 /// Every invocation mode with `expected_fingerprint`, which must each fail as not found.
 async fn assert_every_mode_refuses_fingerprint(
-    component: &golem_common::model::component::ComponentDto,
-    executor: &golem_worker_executor_test_utils::TestWorkerExecutor,
+    component: &ComponentDto,
+    executor: &TestWorkerExecutor,
     worker_id: &OwnedAgentId,
-    expected_fingerprint: golem_common::model::AgentFingerprint,
+    expected_fingerprint: AgentFingerprint,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::worker::AgentInvocationMode;
     let later = prost_types::Timestamp {
-        seconds: jiff::Timestamp::now().as_second() + 3600,
+        seconds: jiff::Timestamp::now().as_second() + FAR_FUTURE.as_secs(),
         nanos: 0,
     };
     for (mode, schedule_at) in [
@@ -3373,14 +3248,11 @@ async fn expected_fingerprint_admits_only_the_named_incarnation(
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::worker::AgentInvocationMode;
-
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_counters).await?;
     let agent = agent_key!("Counter", "expected-fingerprint");
     let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
     let first = executor.get_worker_metadata(&worker_id).await?.fingerprint;
@@ -3399,9 +3271,8 @@ async fn expected_fingerprint_admits_only_the_named_incarnation(
     }
     assert_eq!(
         executor
-            .invoke_and_await_agent(&component, &agent, "increment", data_value!())
-            .await?
-            .into_typed::<u32>()?,
+            .invoke_and_await_typed::<u32>(&component, &agent, "increment", data_value!())
+            .await?,
         3,
         "the call with the matching fingerprint and the call without one both ran"
     );
@@ -3432,9 +3303,8 @@ async fn expected_fingerprint_admits_only_the_named_incarnation(
     );
     assert_eq!(
         executor
-            .invoke_and_await_agent(&component, &agent, "increment", data_value!())
-            .await?
-            .into_typed::<u32>()?,
+            .invoke_and_await_typed::<u32>(&component, &agent, "increment", data_value!())
+            .await?,
         1,
         "no refused call ran on the new incarnation"
     );
@@ -3587,12 +3457,11 @@ async fn a_key_whose_id_holds_an_agent_of_another_key_collides(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, host_api_tests).await?;
     let owner = executor
         .start_agent(&component.id, agent_key!("GolemHostApi", "collision-owner"))
         .await?;
@@ -3614,14 +3483,13 @@ async fn a_key_whose_id_holds_an_agent_of_another_key_collides(
         WorkerExecutorError::AgentKeyCollision { agent_id, .. } if *agent_id == collided.agent_id
     );
     let upserted = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<(), String>>(
             &component,
             &caller,
             "outbound_agent_rpc_invoke_and_await_result",
             data_value!("GolemHostApi", "collision-requested", "get_self_uri"),
         )
-        .await?
-        .into_typed::<Result<(), String>>()?;
+        .await?;
     let error = upserted.expect_err("a guest upsert of a colliding key must fail");
     assert!(
         error.contains("has another key than the requested"),
@@ -3658,31 +3526,22 @@ async fn a_key_collision_hides_the_other_agents_constructor_failure(
     #[tagged_as("agent_sdk_rust")] fixture: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::AgentStatus;
-    use golem_worker_executor::services::UsesAllDeps;
-
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, fixture).await?;
     let owner = agent_key!("RustMethodFailure", "fail-constructor");
-    let owner_id = keyed_agent_id(component.environment_id, &owner);
-    let error = executor
-        .start_agent(&component.id, owner.clone())
-        .await
-        .unwrap_err();
+    let FailedConstructor {
+        worker: owner_id,
+        error,
+    } = fail_constructor(&executor, &component, &owner).await?;
     assert!(format!("{error:#}").contains("constructor gave up"));
-    executor
-        .wait_for_status(&owner_id, AgentStatus::Failed, Duration::from_secs(10))
-        .await?;
     executor.shutdown_and_wait_for_invocation_loops().await?;
     drop(executor);
     let requested = agent_key!("RustMethodFailure", "collision-requested");
     let collided = keyed_agent_id(component.environment_id, &requested);
-    golem_worker_executor_test_utils::copy_agent_oplog_to(deps, &context, &owner_id, &collided)
-        .await?;
+    copy_agent_oplog_to(deps, &context, &owner_id, &collided).await?;
 
     let executor = start(deps, &context).await?;
     let before = executor.stored_oplog(&collided.agent_id).await;
@@ -3692,11 +3551,7 @@ async fn a_key_collision_hides_the_other_agents_constructor_failure(
                 .start_agent(&component.id, agent_key!("RustMethodFailure", "healthy"))
                 .await?;
             let worker = executor.active_agent(&healthy).await.unwrap().primary();
-            golem_worker_executor::worker::Worker::get_exact_existing_suspended(
-                worker.all(),
-                &collided,
-            )
-            .await?;
+            Worker::get_exact_existing_suspended(worker.all(), &collided).await?;
         }
         let error = executor
             .invoke_and_await_agent(&component, &requested, "increment", data_value!())
@@ -3739,12 +3594,11 @@ async fn concurrent_upserts_and_a_keyed_create_of_one_key_make_one_agent(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     const UPSERTS: usize = 8;
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_counters).await?;
 
     let mut outcomes = Vec::new();
     for round in 0..10 {
@@ -3758,14 +3612,7 @@ async fn concurrent_upserts_and_a_keyed_create_of_one_key_make_one_agent(
                 env: [("OWNER".to_string(), "keyed-create".to_string())].into(),
                 ..executor.create_keyed_worker_request(&component.id, &key)?
             };
-            Ok::<_, anyhow::Error>(
-                executor
-                    .client
-                    .clone()
-                    .create_worker(request)
-                    .await?
-                    .into_inner(),
-            )
+            executor.send_create_worker(request).await
         };
         let (upserts, keyed_create) = if round % 2 == 0 {
             let (keyed_create, upserts) = tokio::join!(keyed_create, upserts);
@@ -3779,8 +3626,8 @@ async fn concurrent_upserts_and_a_keyed_create_of_one_key_make_one_agent(
             upserts.iter().all(|id| *id == agent_id),
             "round {round}: {upserts:?}"
         );
-        let create_won = match keyed_create?.result {
-            Some(create_worker_response::Result::Success(success)) => {
+        let create_won = match keyed_create? {
+            Ok(success) => {
                 let created: AgentId = success
                     .agent_id
                     .ok_or_else(|| anyhow::anyhow!("the create response has no agent ID"))?
@@ -3789,22 +3636,19 @@ async fn concurrent_upserts_and_a_keyed_create_of_one_key_make_one_agent(
                 assert_eq!(created, agent_id.agent_id, "round {round}");
                 true
             }
-            Some(create_worker_response::Result::Failure(error)) => {
-                let error = WorkerExecutorError::try_from(error).map_err(anyhow::Error::msg)?;
+            Err(error) => {
                 assert!(
                     matches!(error, WorkerExecutorError::AgentAlreadyExists { .. }),
                     "round {round}: {error:?}"
                 );
                 false
             }
-            None => anyhow::bail!("round {round}: missing create result"),
         };
 
         assert_eq!(
             executor
-                .invoke_and_await_agent(&component, &key, "increment", data_value!())
-                .await?
-                .into_typed::<u32>()?,
+                .invoke_and_await_typed::<u32>(&component, &key, "increment", data_value!())
+                .await?,
             1,
             "round {round}"
         );
