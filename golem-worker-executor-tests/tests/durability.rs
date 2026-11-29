@@ -74,6 +74,30 @@ fn total_memory_growth(entries: &[PublicOplogEntryWithIndex]) -> u64 {
         .sum()
 }
 
+/// The snapshot record that the next recovery reported by `events` loaded: `Ok` with its index, or
+/// `Err` with the index and the error of a failed load, or with a note that the events ended.
+pub(crate) async fn recovered_snapshot(
+    events: &mut UnboundedReceiver<LogEvent>,
+) -> anyhow::Result<Result<OplogIndex, String>> {
+    Ok(tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = events.recv().await {
+            match AgentEvent::try_from(event) {
+                Ok(AgentEvent::SnapshotRecoverySucceeded { snapshot_index, .. }) => {
+                    return Ok(snapshot_index);
+                }
+                Ok(AgentEvent::SnapshotRecoveryFailed {
+                    snapshot_index,
+                    error,
+                    ..
+                }) => return Err(format!("{snapshot_index}: {error}")),
+                _ => {}
+            }
+        }
+        Err("the event stream ended".to_string())
+    })
+    .await?)
+}
+
 /// Expects the snapshot to be loaded and kept during recovery. Must be called after the first
 /// invocation on the recovered worker completed: the events are read up to that invocation's
 /// `InvocationFinished`, so a snapshot that was loaded but abandoned afterwards because its replayed

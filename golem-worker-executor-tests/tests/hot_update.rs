@@ -109,6 +109,7 @@ const V2: &str = "it_agent_update_v2_release";
 const V3: &str = "it_agent_update_v3_release";
 const V4: &str = "it_agent_update_v4_release";
 /// The wasm names of the revisions of the counters component.
+const COUNTERS: &str = "it_agent_counters_release";
 const COUNTERS_V2: &str = "it_agent_counters_v2_release";
 
 const EVERY_INVOCATION: SnapshotPolicy = SnapshotPolicy::EveryNInvocation { count: 1 };

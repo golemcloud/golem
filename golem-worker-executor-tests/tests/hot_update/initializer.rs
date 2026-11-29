@@ -13,7 +13,14 @@
 // limitations under the License.
 
 use super::*;
+use crate::durability::recovered_snapshot;
+use golem_common::model::agent::AgentMetadataDto;
+use golem_common::model::oplog::PublicOplogEntryWithIndex;
+use golem_common::model::regions::OplogRegion;
+use golem_test_framework::dsl::within;
+use golem_worker_executor_test_utils::{AgentInitializationEnqueueGateHandle, Teardown};
 use pretty_assertions::assert_eq;
+use std::ops::RangeInclusive;
 use test_r::{inherit_test_dep, test, timeout};
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
@@ -40,58 +47,12 @@ inherit_test_dep!(
 );
 inherit_test_dep!(Tracing);
 
-/// The `u64` answer of `method` of the `SnapshotCounter` agent `agent_id`.
-async fn snapshot_counter_u64(
-    executor: &TestWorkerExecutor,
-    component: &ComponentDto,
-    agent_id: &golem_common::model::agent::ParsedAgentKey,
-    method: &str,
-) -> anyhow::Result<u64> {
-    executor
-        .invoke_and_await_agent(component, agent_id, method, data_value!())
-        .await?
-        .into_typed::<u64>()
-}
+const ONE_SUCCEEDED: UpdateCounts = UpdateCounts::new(0, 1, 0);
+const ONE_FAILED: UpdateCounts = UpdateCounts::new(0, 0, 1);
 
-/// The `u32` answer of `method` of the `SnapshotCounter` agent `agent_id`.
-async fn snapshot_counter_u32(
-    executor: &TestWorkerExecutor,
-    component: &ComponentDto,
-    agent_id: &golem_common::model::agent::ParsedAgentKey,
-    method: &str,
-) -> anyhow::Result<u32> {
-    executor
-        .invoke_and_await_agent(component, agent_id, method, data_value!())
-        .await?
-        .into_typed::<u32>()
-}
-
-/// The function names of the durable calls whose `Start` entries are in `range` of `oplog`.
-fn starts_in(
-    oplog: &[golem_common::model::oplog::PublicOplogEntryWithIndex],
-    range: std::ops::RangeInclusive<OplogIndex>,
-) -> Vec<String> {
-    oplog
-        .iter()
-        .filter(|entry| range.contains(&entry.oplog_index))
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(params) => Some(params.function_name.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-/// The index of the first entry of `oplog` that `matches` accepts.
-fn first_index_of(
-    oplog: &[golem_common::model::oplog::PublicOplogEntryWithIndex],
-    matches: impl Fn(&PublicOplogEntry) -> bool,
-) -> OplogIndex {
-    oplog
-        .iter()
-        .find(|entry| matches(&entry.entry))
-        .expect("the oplog has the entry")
-        .oplog_index
-}
+/// The increments that the generation of an update runs after its first read, so that it takes
+/// a periodic snapshot under [`EVERY_SECOND_INVOCATION`].
+const GENERATION_INCREMENTS: usize = 4;
 
 /// The durable calls of the core initializer of agent-counters, in the order the constructors
 /// make them. The core initializer runs every constructor of the component. The first agent
@@ -105,6 +66,88 @@ const INITIALIZER_CALLS: [&str; 3] = [
 
 /// The last durable call of the core initializer of agent-counters.
 const LAST_INITIALIZER_CALL: &str = INITIALIZER_CALLS[INITIALIZER_CALLS.len() - 1];
+
+/// The function names of the durable calls whose `Start` entries are in `range` of `oplog`.
+fn starts_in(
+    oplog: &[PublicOplogEntryWithIndex],
+    range: RangeInclusive<OplogIndex>,
+) -> Vec<String> {
+    oplog
+        .iter()
+        .filter(|entry| range.contains(&entry.oplog_index))
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::Start(params) => Some(params.function_name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether the entry at `index` of `oplog` is the `Start` of a durable call of `function_name`.
+fn is_start_of(
+    oplog: &[PublicOplogEntryWithIndex],
+    index: OplogIndex,
+    function_name: &str,
+) -> bool {
+    oplog.iter().any(|entry| {
+        entry.oplog_index == index
+            && matches!(&entry.entry, PublicOplogEntry::Start(params)
+                if params.function_name == function_name)
+    })
+}
+
+/// The `SuccessfulUpdate` entry of an oplog.
+struct SuccessfulUpdateEntry {
+    index: OplogIndex,
+    bootstrap: Option<OplogRegion>,
+}
+
+/// The index and the bootstrap range of the `SuccessfulUpdate` entry of `oplog`.
+fn successful_update_with_bootstrap(oplog: &[PublicOplogEntryWithIndex]) -> SuccessfulUpdateEntry {
+    oplog
+        .iter()
+        .find_map(|entry| match &entry.entry {
+            PublicOplogEntry::SuccessfulUpdate(params) => Some(SuccessfulUpdateEntry {
+                index: entry.oplog_index,
+                bootstrap: params.bootstrap.clone(),
+            }),
+            _ => None,
+        })
+        .expect("the update succeeded")
+}
+
+/// An agent held at the End of a durable call, and the oplog read when the hold was accepted.
+struct HeldCallEnd {
+    gate: AgentInitializationEnqueueGateHandle,
+    start: OplogIndex,
+    oplog: Vec<PublicOplogEntryWithIndex>,
+}
+
+/// Arms a gate on the next call End of `worker_id`, requests a manual update to
+/// `target_revision`, and holds the update at the first call End that `accept` accepts. `accept`
+/// gets the oplog and the index of the `Start` of the held call; each rejected hold is replaced
+/// by a gate on the next call End before it is released.
+async fn hold_call_end_where(
+    executor: &TestWorkerExecutor,
+    worker_id: &OwnedAgentId,
+    target_revision: ComponentRevision,
+    accept: impl Fn(&[PublicOplogEntryWithIndex], OplogIndex) -> bool,
+) -> anyhow::Result<HeldCallEnd> {
+    let mut gate = executor.gate_next_call_end(&worker_id.agent_id, true).await;
+    executor
+        .manual_update_worker(worker_id, target_revision, false)
+        .await?;
+    loop {
+        within(SETTLE_TIMEOUT, "the next held call End", gate.entered()).await?;
+        let start = gate.start_index();
+        let oplog = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
+        if accept(&oplog, start) {
+            return Ok(HeldCallEnd { gate, start, oplog });
+        }
+        let next = executor.gate_next_call_end(&worker_id.agent_id, true).await;
+        drop(gate);
+        gate = next;
+    }
+}
 
 /// A snapshot-based update to a target whose core initializer makes durable calls, the
 /// environment read among them. The update appends the calls of the target's initializer after
@@ -120,13 +163,11 @@ async fn a_snapshot_based_update_runs_a_target_initializer_that_makes_durable_ca
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_counters).await?;
     let agent_id = agent_key!("SnapshotCounter", "initializer-calls");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
@@ -136,63 +177,80 @@ async fn a_snapshot_based_update_runs_a_target_initializer_that_makes_durable_ca
         .await?;
 
     let target = executor
-        .update_component(&component.id, "it_agent_counters_v2_release")
+        .update_component(&component.id, COUNTERS_V2)
         .await?;
     executor
         .manual_update_worker(&worker_id, target.revision, false)
         .await?;
     executor
-        .wait_for_component_revision(&worker_id, target.revision, Duration::from_secs(30))
+        .wait_for_component_revision(&worker_id, target.revision, SETTLE_TIMEOUT)
         .await?;
-    let version =
-        snapshot_counter_u32(&executor, &component, &agent_id, "component_version").await?;
-    let count = snapshot_counter_u32(&executor, &component, &agent_id, "increment").await?;
-    let environment_size = snapshot_counter_u32(
-        &executor,
-        &component,
-        &agent_id,
-        "initializer_environment_size",
-    )
-    .await?;
-    let seed_hash =
-        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    let version = executor
+        .invoke_and_await_typed::<u32>(&component, &agent_id, "component_version", data_value!())
+        .await?;
+    let count = executor
+        .invoke_and_await_typed::<u32>(&component, &agent_id, "increment", data_value!())
+        .await?;
+    let environment_size = executor
+        .invoke_and_await_typed::<u32>(
+            &component,
+            &agent_id,
+            "initializer_environment_size",
+            data_value!(),
+        )
+        .await?;
+    let seed_hash = executor
+        .invoke_and_await_typed::<u64>(
+            &component,
+            &agent_id,
+            "initializer_seed_hash",
+            data_value!(),
+        )
+        .await?;
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     let metadata = executor.get_worker_metadata(&worker_id).await?;
     executor.check_oplog_is_queryable(&worker_id).await?;
-    drop(executor);
 
-    let executor = start(deps, &context).await?;
-    let seed_hash_after_restart =
-        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
-    let count_after_restart = snapshot_counter_u32(&executor, &component, &agent_id, "get").await?;
+    let executor = executor.restart(Teardown::Drop).await?;
+    let seed_hash_after_restart = executor
+        .invoke_and_await_typed::<u64>(
+            &component,
+            &agent_id,
+            "initializer_seed_hash",
+            data_value!(),
+        )
+        .await?;
+    let count_after_restart = executor
+        .invoke_and_await_typed::<u32>(&component, &agent_id, "get", data_value!())
+        .await?;
     executor.check_oplog_is_queryable(&worker_id).await?;
     drop(executor);
 
-    let pending_update = first_index_of(&oplog, |entry| {
-        matches!(entry, PublicOplogEntry::PendingUpdate(_))
-    });
-    let (successful_update, bootstrap) = oplog
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::SuccessfulUpdate(params) => {
-                Some((entry.oplog_index, params.bootstrap.clone()))
-            }
-            _ => None,
-        })
-        .expect("the update succeeded");
-    let bootstrap = bootstrap.expect("the target initializer made durable calls");
+    // The update recorded the calls of the target initializer as its bootstrap range.
+    let pending_update = oplog
+        .first_index_of(|entry| matches!(entry, PublicOplogEntry::PendingUpdate(_)))
+        .expect("the update is pending in the oplog");
+    let successful_update = successful_update_with_bootstrap(&oplog);
+    let bootstrap = successful_update
+        .bootstrap
+        .expect("the target initializer made durable calls");
     assert!(
-        pending_update < bootstrap.start && bootstrap.end < successful_update,
-        "the bootstrap range {bootstrap} lies between the update entries {pending_update} and {successful_update}"
+        pending_update < bootstrap.start && bootstrap.end < successful_update.index,
+        "the bootstrap range {bootstrap} lies between the update entries {pending_update} and {}",
+        successful_update.index
     );
     assert_eq!(
         starts_in(&oplog, bootstrap.start..=bootstrap.end),
         INITIALIZER_CALLS
     );
+
+    // The target runs with the state of its initializer.
     assert_eq!(version, 2);
     assert_eq!(count, 2);
     assert!(environment_size > 0);
-    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), ONE_SUCCEEDED);
+
+    // The restart reproduces the initializer state from the bootstrap range.
     assert_eq!(seed_hash_after_restart, seed_hash);
     assert_eq!(count_after_restart, 2);
 
@@ -211,13 +269,11 @@ async fn a_restart_right_after_a_snapshot_based_update_recovers_the_target_initi
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_counters).await?;
     let agent_id = agent_key!("SnapshotCounter", "restart-after-update");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
@@ -226,35 +282,50 @@ async fn a_restart_right_after_a_snapshot_based_update_recovers_the_target_initi
         .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
         .await?;
     let target = executor
-        .update_component(&component.id, "it_agent_counters_v2_release")
+        .update_component(&component.id, COUNTERS_V2)
         .await?;
     executor
         .manual_update_worker(&worker_id, target.revision, false)
         .await?;
     executor
-        .wait_for_component_revision(&worker_id, target.revision, Duration::from_secs(30))
+        .wait_for_component_revision(&worker_id, target.revision, SETTLE_TIMEOUT)
         .await?;
-    drop(executor);
 
-    let executor = start(deps, &context).await?;
-    let version =
-        snapshot_counter_u32(&executor, &component, &agent_id, "component_version").await?;
-    let count = snapshot_counter_u32(&executor, &component, &agent_id, "get").await?;
-    let seed_hash =
-        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
-    drop(executor);
+    let executor = executor.restart(Teardown::Drop).await?;
+    let version = executor
+        .invoke_and_await_typed::<u32>(&component, &agent_id, "component_version", data_value!())
+        .await?;
+    let count = executor
+        .invoke_and_await_typed::<u32>(&component, &agent_id, "get", data_value!())
+        .await?;
+    let seed_hash = executor
+        .invoke_and_await_typed::<u64>(
+            &component,
+            &agent_id,
+            "initializer_seed_hash",
+            data_value!(),
+        )
+        .await?;
 
-    let executor = start(deps, &context).await?;
-    let seed_hash_after_second_restart =
-        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    let executor = executor.restart(Teardown::Drop).await?;
+    let seed_hash_after_second_restart = executor
+        .invoke_and_await_typed::<u64>(
+            &component,
+            &agent_id,
+            "initializer_seed_hash",
+            data_value!(),
+        )
+        .await?;
     let metadata = executor.get_worker_metadata(&worker_id).await?;
     executor.check_oplog_is_queryable(&worker_id).await?;
     drop(executor);
 
+    // The first recovery runs the target from the promoted baseline.
     assert_eq!(version, 2);
     assert_eq!(count, 1);
+    // A later recovery reproduces the same initializer state.
     assert_eq!(seed_hash_after_second_restart, seed_hash);
-    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), ONE_SUCCEEDED);
 
     Ok(())
 }
@@ -271,14 +342,17 @@ async fn a_periodic_snapshot_after_a_snapshot_based_update_recovers_from_that_sn
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let policy = SnapshotPolicy::EveryNInvocation { count: 2 };
-    let executor = start_with_snapshot_policy(deps, &context, policy.clone()).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_snapshot_policy(
+        deps,
+        last_unique_id,
+        agent_counters,
+        EVERY_SECOND_INVOCATION,
+    )
+    .await?;
     let agent_id = agent_key!("SnapshotCounter", "periodic-after-manual");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
@@ -288,64 +362,62 @@ async fn a_periodic_snapshot_after_a_snapshot_based_update_recovers_from_that_sn
         .await?;
 
     let target = executor
-        .update_component(&component.id, "it_agent_counters_v2_release")
+        .update_component(&component.id, COUNTERS_V2)
         .await?;
     executor
         .manual_update_worker(&worker_id, target.revision, false)
         .await?;
     executor
-        .wait_for_component_revision(&worker_id, target.revision, Duration::from_secs(30))
+        .wait_for_component_revision(&worker_id, target.revision, SETTLE_TIMEOUT)
         .await?;
-    let seed_hash =
-        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
-    for _ in 0..4 {
+    let seed_hash = executor
+        .invoke_and_await_typed::<u64>(
+            &component,
+            &agent_id,
+            "initializer_seed_hash",
+            data_value!(),
+        )
+        .await?;
+    for _ in 0..GENERATION_INCREMENTS {
         executor
             .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
             .await?;
     }
-    let successful_update = first_index_of(
-        &executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?,
-        |entry| matches!(entry, PublicOplogEntry::SuccessfulUpdate(_)),
-    );
+    let successful_update = executor
+        .get_oplog(&worker_id, OplogIndex::INITIAL)
+        .await?
+        .first_index_of(|entry| matches!(entry, PublicOplogEntry::SuccessfulUpdate(_)))
+        .expect("the update succeeded");
     executor
         .wait_for_snapshot_after(&worker_id, successful_update, SETTLE_TIMEOUT)
         .await?;
-    drop(executor);
 
-    let executor = start_with_snapshot_policy(deps, &context, policy).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let last_snapshot = executor
         .get_oplog(&worker_id, OplogIndex::INITIAL)
         .await?
-        .iter()
-        .rfind(|entry| matches!(entry.entry, PublicOplogEntry::Snapshot(_)))
-        .expect("the generation of the update took a periodic snapshot")
-        .oplog_index;
+        .last_index_of(|entry| matches!(entry, PublicOplogEntry::Snapshot(_)))
+        .expect("the generation of the update took a periodic snapshot");
     let mut events = executor.capture_output(&worker_id).await?;
-    let count = snapshot_counter_u32(&executor, &component, &agent_id, "get").await?;
-    let recovery = tokio::time::timeout(Duration::from_secs(10), async {
-        while let Some(event) = events.recv().await {
-            match AgentEvent::try_from(event) {
-                Ok(AgentEvent::SnapshotRecoverySucceeded { snapshot_index, .. }) => {
-                    return Ok(snapshot_index);
-                }
-                Ok(AgentEvent::SnapshotRecoveryFailed {
-                    snapshot_index,
-                    error,
-                    ..
-                }) => return Err(format!("{snapshot_index}: {error}")),
-                _ => {}
-            }
-        }
-        Err("the event stream ended".to_string())
-    })
-    .await?;
-    let seed_hash_after_restart =
-        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    let count = executor
+        .invoke_and_await_typed::<u32>(&component, &agent_id, "get", data_value!())
+        .await?;
+    let recovery = recovered_snapshot(&mut events).await?;
+    let seed_hash_after_restart = executor
+        .invoke_and_await_typed::<u64>(
+            &component,
+            &agent_id,
+            "initializer_seed_hash",
+            data_value!(),
+        )
+        .await?;
     executor.check_oplog_is_queryable(&worker_id).await?;
     drop(executor);
 
+    // The recovery loaded the periodic snapshot of the generation of the update.
     assert!(last_snapshot > successful_update);
     assert_eq!(recovery, Ok(last_snapshot));
+    // It reproduced the state of the update, initializer state included.
     assert_eq!(count, 5);
     assert_eq!(seed_hash_after_restart, seed_hash);
 
@@ -364,19 +436,18 @@ async fn a_failed_snapshot_based_update_keeps_the_source_and_its_initializer_sta
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
     let outage = Arc::new(ComponentServiceOutage::default());
-    let executor = start_with_overrides(
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start_with_overrides(
         deps,
-        &context,
+        last_unique_id,
+        agent_counters,
         TestExecutorOverrides::default().with_component_service_outage(&outage),
     )
     .await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
-        .await?;
     let agent_id = agent_key!("SnapshotCounter", "failed-update");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
@@ -384,11 +455,17 @@ async fn a_failed_snapshot_based_update_keeps_the_source_and_its_initializer_sta
     executor
         .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
         .await?;
-    let seed_hash =
-        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    let seed_hash = executor
+        .invoke_and_await_typed::<u64>(
+            &component,
+            &agent_id,
+            "initializer_seed_hash",
+            data_value!(),
+        )
+        .await?;
 
     let target = executor
-        .update_component(&component.id, "it_agent_counters_v2_release")
+        .update_component(&component.id, COUNTERS_V2)
         .await?;
     // The start of the update loads the target only after the update entry is committed. The
     // entry then gives an empty snapshot, which the load of the update refuses after the
@@ -401,45 +478,59 @@ async fn a_failed_snapshot_based_update_keeps_the_source_and_its_initializer_sta
         .manual_update_worker(&worker_id, target.revision, false)
         .await?;
     fetch_entered.await?;
-    let pending_update = first_index_of(
-        &executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?,
-        |entry| matches!(entry, PublicOplogEntry::PendingUpdate(_)),
-    );
+    let pending_update = executor
+        .get_oplog(&worker_id, OplogIndex::INITIAL)
+        .await?
+        .first_index_of(|entry| matches!(entry, PublicOplogEntry::PendingUpdate(_)))
+        .expect("the update is pending in the oplog");
     executor
         .return_empty_snapshot_payload(&worker_id.agent_id, pending_update)
         .await?;
     release_fetch.send(()).unwrap();
     let failed = executor
-        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 0, 1), SETTLE_TIMEOUT)
+        .wait_for_update_counts(&worker_id, ONE_FAILED, SETTLE_TIMEOUT)
         .await?;
-    let version =
-        snapshot_counter_u32(&executor, &component, &agent_id, "component_version").await?;
-    let seed_hash_after_failure =
-        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    let version = executor
+        .invoke_and_await_typed::<u32>(&component, &agent_id, "component_version", data_value!())
+        .await?;
+    let seed_hash_after_failure = executor
+        .invoke_and_await_typed::<u64>(
+            &component,
+            &agent_id,
+            "initializer_seed_hash",
+            data_value!(),
+        )
+        .await?;
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     executor.check_oplog_is_queryable(&worker_id).await?;
     drop(executor);
 
+    // The restart uses the plain executor, without the component service outage.
     let executor = start(deps, &context).await?;
-    let count_after_restart = snapshot_counter_u32(&executor, &component, &agent_id, "get").await?;
-    let seed_hash_after_restart =
-        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
-    let version_after_restart =
-        snapshot_counter_u32(&executor, &component, &agent_id, "component_version").await?;
+    let count_after_restart = executor
+        .invoke_and_await_typed::<u32>(&component, &agent_id, "get", data_value!())
+        .await?;
+    let seed_hash_after_restart = executor
+        .invoke_and_await_typed::<u64>(
+            &component,
+            &agent_id,
+            "initializer_seed_hash",
+            data_value!(),
+        )
+        .await?;
+    let version_after_restart = executor
+        .invoke_and_await_typed::<u32>(&component, &agent_id, "component_version", data_value!())
+        .await?;
     let metadata = executor.get_worker_metadata(&worker_id).await?;
     executor.check_oplog_is_queryable(&worker_id).await?;
     drop(executor);
 
-    let failed_update = first_index_of(&oplog, |entry| {
-        matches!(entry, PublicOplogEntry::FailedUpdate(_))
-    });
-    let details = failed
-        .updates
-        .iter()
-        .find_map(|record| match record {
-            UpdateRecord::FailedUpdate(update) => update.details.clone(),
-            _ => None,
-        })
+    // The snapshot load failed the update after the target initializer recorded its calls.
+    let failed_update = oplog
+        .first_index_of(|entry| matches!(entry, PublicOplogEntry::FailedUpdate(_)))
+        .expect("the update failed in the oplog");
+    let details = failed_updates(&failed)
+        .find_map(|update| update.details.clone())
         .unwrap_or_default();
     assert_eq!(
         details,
@@ -450,15 +541,87 @@ async fn a_failed_snapshot_based_update_keeps_the_source_and_its_initializer_sta
         INITIALIZER_CALLS,
         "the attempt recorded the durable calls of the target initializer"
     );
+
+    // The source keeps its own initializer state, before and after a restart.
     assert_eq!(version, 1);
     assert_eq!(seed_hash_after_failure, seed_hash);
     assert_eq!(count_after_restart, 1);
     assert_eq!(seed_hash_after_restart, seed_hash);
     assert_eq!(version_after_restart, 1);
     assert_eq!(metadata.component_revision, component.revision);
-    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 0, 1));
+    assert_eq!(UpdateCounts::of(&metadata), ONE_FAILED);
 
     Ok(())
+}
+
+/// The first attempt of an update, held at the End of the last durable call of the target
+/// initializer.
+struct HeldFirstAttempt {
+    gate: AgentInitializationEnqueueGateHandle,
+    last_call_start: OplogIndex,
+    oplog: Vec<PublicOplogEntryWithIndex>,
+}
+
+/// Requests a manual update to `target_revision` and holds its first attempt at the End of the
+/// last durable call of the target initializer, after the gate committed the prefix and that
+/// End, and before the snapshot load.
+async fn hold_at_last_initializer_call(
+    executor: &TestWorkerExecutor,
+    worker_id: &OwnedAgentId,
+    target_revision: ComponentRevision,
+) -> anyhow::Result<HeldFirstAttempt> {
+    let held = hold_call_end_where(executor, worker_id, target_revision, |oplog, start| {
+        is_start_of(oplog, start, LAST_INITIALIZER_CALL)
+    })
+    .await?;
+    let oplog = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
+    Ok(HeldFirstAttempt {
+        gate: held.gate,
+        last_call_start: held.start,
+        oplog,
+    })
+}
+
+/// What the executor that restarted after the crash of the first attempt observes.
+struct CompletedNextAttempt {
+    version: u32,
+    count: u32,
+    seed_hash: u64,
+    oplog: Vec<PublicOplogEntryWithIndex>,
+    metadata: AgentMetadataDto,
+}
+
+/// Waits until the next attempt of the update brings the agent to `target_revision`, and reads
+/// its state, oplog and metadata.
+async fn complete_next_attempt(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    agent_id: &ParsedAgentKey,
+    worker_id: &OwnedAgentId,
+    target_revision: ComponentRevision,
+) -> anyhow::Result<CompletedNextAttempt> {
+    executor
+        .wait_for_component_revision(worker_id, target_revision, SETTLE_TIMEOUT)
+        .await?;
+    let version = executor
+        .invoke_and_await_typed::<u32>(component, agent_id, "component_version", data_value!())
+        .await?;
+    let count = executor
+        .invoke_and_await_typed::<u32>(component, agent_id, "get", data_value!())
+        .await?;
+    let seed_hash = executor
+        .invoke_and_await_typed::<u64>(component, agent_id, "initializer_seed_hash", data_value!())
+        .await?;
+    let oplog = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
+    let metadata = executor.get_worker_metadata(worker_id).await?;
+    executor.check_oplog_is_queryable(worker_id).await?;
+    Ok(CompletedNextAttempt {
+        version,
+        count,
+        seed_hash,
+        oplog,
+        metadata,
+    })
 }
 
 /// An executor restart interrupts a snapshot-based update after the target's core initializer
@@ -474,13 +637,11 @@ async fn an_interrupted_snapshot_based_update_attempt_replays_its_initializer_ca
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_counters).await?;
     let agent_id = agent_key!("SnapshotCounter", "interrupted-update");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
@@ -488,69 +649,50 @@ async fn an_interrupted_snapshot_based_update_attempt_replays_its_initializer_ca
     executor
         .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
         .await?;
-
     let target = executor
-        .update_component(&component.id, "it_agent_counters_v2_release")
+        .update_component(&component.id, COUNTERS_V2)
         .await?;
-    // Holds the first attempt at the End of the last durable call of the target initializer,
-    // after the gate committed the prefix and that End, and before the snapshot load.
-    let mut gate = executor.gate_next_call_end(&worker_id.agent_id, true).await;
-    executor
-        .manual_update_worker(&worker_id, target.revision, false)
-        .await?;
-    let last_call_start = loop {
-        tokio::time::timeout(Duration::from_secs(30), gate.entered()).await?;
-        let start = gate.start_index();
-        let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-        if oplog.iter().any(|entry| {
-            entry.oplog_index == start
-                && matches!(&entry.entry, PublicOplogEntry::Start(params)
-                    if params.function_name == LAST_INITIALIZER_CALL)
-        }) {
-            break start;
-        }
-        let next = executor.gate_next_call_end(&worker_id.agent_id, true).await;
-        drop(gate);
-        gate = next;
-    };
-    let first_attempt = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    gate.abort();
-    executor.shutdown_and_wait_for_invocation_loops().await?;
-    drop(gate);
-    drop(executor);
 
-    let executor = start(deps, &context).await?;
-    executor
-        .wait_for_component_revision(&worker_id, target.revision, Duration::from_secs(30))
+    let first_attempt =
+        hold_at_last_initializer_call(&executor, &worker_id, target.revision).await?;
+    let executor = executor.crash_at_gate(first_attempt.gate).await?;
+    let next_attempt = complete_next_attempt(
+        &executor,
+        &component,
+        &agent_id,
+        &worker_id,
+        target.revision,
+    )
+    .await?;
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    let seed_hash_after_restart = executor
+        .invoke_and_await_typed::<u64>(
+            &component,
+            &agent_id,
+            "initializer_seed_hash",
+            data_value!(),
+        )
         .await?;
-    let version =
-        snapshot_counter_u32(&executor, &component, &agent_id, "component_version").await?;
-    let count = snapshot_counter_u32(&executor, &component, &agent_id, "get").await?;
-    let seed_hash =
-        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
-    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let metadata = executor.get_worker_metadata(&worker_id).await?;
     executor.check_oplog_is_queryable(&worker_id).await?;
     drop(executor);
 
-    let executor = start(deps, &context).await?;
-    let seed_hash_after_restart =
-        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
-    executor.check_oplog_is_queryable(&worker_id).await?;
-    drop(executor);
-
-    let pending_update = first_index_of(&first_attempt, |entry| {
-        matches!(entry, PublicOplogEntry::PendingUpdate(_))
-    });
-    let first_attempt_tip = first_attempt
+    // The first attempt committed the initializer calls and was interrupted before its outcome.
+    let first_oplog = &first_attempt.oplog;
+    let pending_update = first_oplog
+        .first_index_of(|entry| matches!(entry, PublicOplogEntry::PendingUpdate(_)))
+        .expect("the first attempt is pending in the oplog");
+    let first_attempt_tip = first_oplog
         .last()
         .expect("the oplog is not empty")
         .oplog_index;
-    let last_call_end = first_index_of(&first_attempt, |entry| match entry {
-        PublicOplogEntry::End(params) => params.start_index == last_call_start,
-        _ => false,
-    });
-    let first_attempt_first_call_start = first_attempt
+    let last_call_end = first_oplog
+        .first_index_of(|entry| match entry {
+            PublicOplogEntry::End(params) => params.start_index == first_attempt.last_call_start,
+            _ => false,
+        })
+        .expect("the first attempt committed the End of the last initializer call");
+    let first_attempt_first_call_start = first_oplog
         .iter()
         .find(|entry| {
             entry.oplog_index > pending_update
@@ -560,12 +702,12 @@ async fn an_interrupted_snapshot_based_update_attempt_replays_its_initializer_ca
         .expect("the first attempt made the first initializer call")
         .oplog_index;
     assert_eq!(
-        starts_in(&first_attempt, pending_update.next()..=first_attempt_tip),
+        starts_in(first_oplog, pending_update.next()..=first_attempt_tip),
         INITIALIZER_CALLS,
         "the first attempt committed the durable calls of the target initializer"
     );
     assert!(
-        !first_attempt.iter().any(|entry| matches!(
+        !first_oplog.iter().any(|entry| matches!(
             entry.entry,
             PublicOplogEntry::SuccessfulUpdate(_) | PublicOplogEntry::FailedUpdate(_)
         )),
@@ -574,16 +716,12 @@ async fn an_interrupted_snapshot_based_update_attempt_replays_its_initializer_ca
     assert!(pending_update < first_attempt_first_call_start);
     assert_eq!(last_call_end, first_attempt_tip);
 
-    let (successful_update, bootstrap) = oplog
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::SuccessfulUpdate(params) => {
-                Some((entry.oplog_index, params.bootstrap.clone()))
-            }
-            _ => None,
-        })
-        .expect("the update succeeded");
-    let bootstrap = bootstrap.expect("the target initializer made durable calls");
+    // The next attempt succeeded by replaying the calls of the interrupted attempt.
+    let oplog = &next_attempt.oplog;
+    let successful_update = successful_update_with_bootstrap(oplog);
+    let bootstrap = successful_update
+        .bootstrap
+        .expect("the target initializer made durable calls");
     assert!(
         !oplog
             .iter()
@@ -595,87 +733,61 @@ async fn an_interrupted_snapshot_based_update_attempt_replays_its_initializer_ca
         "the bootstrap range starts at the first durable call of the interrupted attempt"
     );
     assert!(
-        last_call_end <= bootstrap.end && bootstrap.end < successful_update,
+        last_call_end <= bootstrap.end && bootstrap.end < successful_update.index,
         "the bootstrap range {bootstrap} covers every entry of the interrupted attempt up to {last_call_end}"
     );
     assert_eq!(
-        starts_in(&oplog, pending_update.next()..=successful_update.previous()),
+        starts_in(
+            oplog,
+            pending_update.next()..=successful_update.index.previous()
+        ),
         INITIALIZER_CALLS,
         "the next attempt replayed the calls of the interrupted attempt instead of recording new ones"
     );
     assert_eq!(
-        starts_in(&oplog, bootstrap.start..=bootstrap.end),
+        starts_in(oplog, bootstrap.start..=bootstrap.end),
         INITIALIZER_CALLS
     );
-    assert_eq!(version, 2);
-    assert_eq!(count, 1);
-    assert_eq!(metadata.component_revision, target.revision);
-    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
-    assert_eq!(seed_hash_after_restart, seed_hash);
+
+    // The target runs with the initializer state, before and after a restart.
+    assert_eq!(next_attempt.version, 2);
+    assert_eq!(next_attempt.count, 1);
+    assert_eq!(next_attempt.metadata.component_revision, target.revision);
+    assert_eq!(UpdateCounts::of(&next_attempt.metadata), ONE_SUCCEEDED);
+    assert_eq!(seed_hash_after_restart, next_attempt.seed_hash);
 
     Ok(())
 }
 
-/// The next attempt of an interrupted snapshot-based update finds a durable call after the first
-/// call of the target initializer that the initializer does not make. The replay of the bootstrap
-/// block diverges, which fails the manual update; the source replays its history without the
-/// attempt and keeps the state that its own initializer derived.
-#[test]
-#[timeout("120s")]
-#[tracing::instrument]
-async fn a_divergent_bootstrap_block_fails_the_snapshot_based_update(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
+/// The first attempt of an update, held at the End of the first durable call of the target
+/// initializer, with a foreign durable call committed after it.
+struct DivergedFirstAttempt {
+    gate: AgentInitializationEnqueueGateHandle,
+    pending_update: OplogIndex,
+    foreign: OplogIndex,
+}
 
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
-        .await?;
-    let agent_id = agent_key!("SnapshotCounter", "divergent-update");
-    let worker_id = executor
-        .start_agent(&component.id, agent_id.clone())
-        .await?;
-    executor
-        .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
-        .await?;
-    let seed_hash =
-        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
-
-    let target = executor
-        .update_component(&component.id, "it_agent_counters_v2_release")
-        .await?;
-    // Holds the first attempt at the End of the first durable call of the target initializer.
-    let mut gate = executor.gate_next_call_end(&worker_id.agent_id, true).await;
-    executor
-        .manual_update_worker(&worker_id, target.revision, false)
-        .await?;
-    let pending_update = loop {
-        tokio::time::timeout(Duration::from_secs(30), gate.entered()).await?;
-        let start = gate.start_index();
-        let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-        let pending_update = oplog
-            .iter()
-            .find(|entry| matches!(entry.entry, PublicOplogEntry::PendingUpdate(_)))
-            .map(|entry| entry.oplog_index);
-        if let Some(pending_update) = pending_update
-            && start > pending_update
-            && oplog.iter().any(|entry| {
-                entry.oplog_index == start
-                    && matches!(&entry.entry, PublicOplogEntry::Start(params)
-                        if params.function_name == INITIALIZER_CALLS[0])
+/// Requests a manual update to `target_revision`, holds its first attempt at the End of the
+/// first durable call of the target initializer, and commits a `Start` of a call that the
+/// initializer does not make.
+async fn diverge_at_first_initializer_call(
+    executor: &TestWorkerExecutor,
+    worker_id: &OwnedAgentId,
+    target_revision: ComponentRevision,
+) -> anyhow::Result<DivergedFirstAttempt> {
+    let held = hold_call_end_where(executor, worker_id, target_revision, |oplog, start| {
+        oplog
+            .first_index_of(|entry| matches!(entry, PublicOplogEntry::PendingUpdate(_)))
+            .is_some_and(|pending_update| {
+                start > pending_update && is_start_of(oplog, start, INITIALIZER_CALLS[0])
             })
-        {
-            break pending_update;
-        }
-        let next = executor.gate_next_call_end(&worker_id.agent_id, true).await;
-        drop(gate);
-        gate = next;
-    };
+    })
+    .await?;
+    let pending_update = held
+        .oplog
+        .first_index_of(|entry| matches!(entry, PublicOplogEntry::PendingUpdate(_)))
+        .expect("the accepted hold follows the PendingUpdate entry");
+    // A forged durable call that the target initializer does not make.
     let foreign = executor
         .add_and_commit_oplog_entry(
             &worker_id.agent_id,
@@ -693,76 +805,152 @@ async fn a_divergent_bootstrap_block_fails_the_snapshot_based_update(
             },
         )
         .await?;
-    gate.abort();
-    executor.shutdown_and_wait_for_invocation_loops().await?;
-    drop(gate);
-    drop(executor);
+    Ok(DivergedFirstAttempt {
+        gate: held.gate,
+        pending_update,
+        foreign,
+    })
+}
 
-    let executor = start(deps, &context).await?;
+/// What the executor that restarted after the crash of the first attempt observes.
+struct FailedNextAttempt {
+    failed: AgentMetadataDto,
+    version: u32,
+    seed_hash: u64,
+    oplog: Vec<PublicOplogEntryWithIndex>,
+}
+
+/// Waits until the next attempt of the update fails, and reads the state and the oplog of the
+/// source.
+async fn fail_next_attempt(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    agent_id: &ParsedAgentKey,
+    worker_id: &OwnedAgentId,
+) -> anyhow::Result<FailedNextAttempt> {
     let failed = executor
-        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 0, 1), SETTLE_TIMEOUT)
+        .wait_for_update_counts(worker_id, ONE_FAILED, SETTLE_TIMEOUT)
         .await?;
-    let version =
-        snapshot_counter_u32(&executor, &component, &agent_id, "component_version").await?;
-    let seed_hash_after_failure =
-        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
-    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    executor.check_oplog_is_queryable(&worker_id).await?;
-    drop(executor);
+    let version = executor
+        .invoke_and_await_typed::<u32>(component, agent_id, "component_version", data_value!())
+        .await?;
+    let seed_hash = executor
+        .invoke_and_await_typed::<u64>(component, agent_id, "initializer_seed_hash", data_value!())
+        .await?;
+    let oplog = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
+    executor.check_oplog_is_queryable(worker_id).await?;
+    Ok(FailedNextAttempt {
+        failed,
+        version,
+        seed_hash,
+        oplog,
+    })
+}
 
-    let executor = start(deps, &context).await?;
-    let count_after_restart = snapshot_counter_u32(&executor, &component, &agent_id, "get").await?;
-    let seed_hash_after_restart =
-        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+/// The next attempt of an interrupted snapshot-based update finds a durable call after the first
+/// call of the target initializer that the initializer does not make. The replay of the bootstrap
+/// block diverges, which fails the manual update; the source replays its history without the
+/// attempt and keeps the state that its own initializer derived.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn a_divergent_bootstrap_block_fails_the_snapshot_based_update(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_counters).await?;
+    let agent_id = agent_key!("SnapshotCounter", "divergent-update");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    executor
+        .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
+        .await?;
+    let seed_hash = executor
+        .invoke_and_await_typed::<u64>(
+            &component,
+            &agent_id,
+            "initializer_seed_hash",
+            data_value!(),
+        )
+        .await?;
+    let target = executor
+        .update_component(&component.id, COUNTERS_V2)
+        .await?;
+
+    let first_attempt =
+        diverge_at_first_initializer_call(&executor, &worker_id, target.revision).await?;
+    let executor = executor.crash_at_gate(first_attempt.gate).await?;
+    let next_attempt = fail_next_attempt(&executor, &component, &agent_id, &worker_id).await?;
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    let count_after_restart = executor
+        .invoke_and_await_typed::<u32>(&component, &agent_id, "get", data_value!())
+        .await?;
+    let seed_hash_after_restart = executor
+        .invoke_and_await_typed::<u64>(
+            &component,
+            &agent_id,
+            "initializer_seed_hash",
+            data_value!(),
+        )
+        .await?;
     let metadata = executor.get_worker_metadata(&worker_id).await?;
     executor.check_oplog_is_queryable(&worker_id).await?;
     drop(executor);
 
-    let failed_update = first_index_of(&oplog, |entry| {
-        matches!(entry, PublicOplogEntry::FailedUpdate(_))
-    });
-    let details = failed
-        .updates
-        .iter()
-        .find_map(|record| match record {
-            UpdateRecord::FailedUpdate(update) => update.details.clone(),
-            _ => None,
-        })
+    // The divergence after the first initializer call failed the manual update.
+    let failed_update = next_attempt
+        .oplog
+        .first_index_of(|entry| matches!(entry, PublicOplogEntry::FailedUpdate(_)))
+        .expect("the update failed in the oplog");
+    let details = failed_updates(&next_attempt.failed)
+        .find_map(|update| update.details.clone())
         .unwrap_or_default();
     assert!(
         details.starts_with("Manual update failed: "),
         "the divergence failed the manual update: {details}"
     );
-    assert!(pending_update < foreign && foreign < failed_update);
-    assert_eq!(version, 1);
-    assert_eq!(seed_hash_after_failure, seed_hash);
+    assert!(
+        first_attempt.pending_update < first_attempt.foreign
+            && first_attempt.foreign < failed_update
+    );
+
+    // The source keeps its own initializer state, before and after a restart.
+    assert_eq!(next_attempt.version, 1);
+    assert_eq!(next_attempt.seed_hash, seed_hash);
     assert_eq!(count_after_restart, 1);
     assert_eq!(seed_hash_after_restart, seed_hash);
     assert_eq!(metadata.component_revision, component.revision);
-    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 0, 1));
+    assert_eq!(UpdateCounts::of(&metadata), ONE_FAILED);
 
     Ok(())
 }
 
-/// The snapshot policy of the snapshot-assisted update tests of agent-counters: a generation
-/// takes a periodic record after every second invocation that it runs.
-const ASSISTED_POLICY: SnapshotPolicy = SnapshotPolicy::EveryNInvocation { count: 2 };
+/// The source agent of a snapshot-assisted update test.
+struct AssistedSource {
+    component: ComponentDto,
+    agent_id: ParsedAgentKey,
+    worker_id: OwnedAgentId,
+    /// The index of the periodic record that the update selects.
+    record: OplogIndex,
+}
 
 /// Stores agent-counters v1 and starts its `SnapshotCounter` agent `name` on `executor`, whose
-/// snapshot policy is [`ASSISTED_POLICY`]. The agent initialization and one increment end with the
-/// periodic record that a snapshot-assisted update selects. Gives the component, the agent, its
-/// id and the index of that record.
+/// snapshot policy is [`EVERY_SECOND_INVOCATION`]. The agent initialization and one increment end
+/// with the periodic record that a snapshot-assisted update selects.
 async fn assisted_update_source(
     executor: &TestWorkerExecutor,
     context: &TestContext,
     agent_counters: &PrecompiledComponent,
     name: &str,
-) -> anyhow::Result<(
-    ComponentDto,
-    golem_common::model::agent::ParsedAgentKey,
-    OwnedAgentId,
-    OplogIndex,
-)> {
+) -> anyhow::Result<AssistedSource> {
     let component = executor
         .component_dep(&context.default_environment_id, agent_counters)
         .store()
@@ -778,42 +966,29 @@ async fn assisted_update_source(
     let record = executor
         .wait_for_snapshot_after(&worker_id, increment, SETTLE_TIMEOUT)
         .await?;
-    Ok((component, agent_id, worker_id, record))
-}
-
-/// The index of the strategy entry of the snapshot-assisted update in `oplog`.
-fn assisted_strategy_entry(
-    oplog: &[golem_common::model::oplog::PublicOplogEntryWithIndex],
-) -> OplogIndex {
-    first_index_of(oplog, |entry| {
-        matches!(entry, PublicOplogEntry::PendingUpdate(params)
-            if matches!(params.description, PublicUpdateDescription::SnapshotAssistedAutomatic(_)))
+    Ok(AssistedSource {
+        component,
+        agent_id,
+        worker_id,
+        record,
     })
 }
 
-/// The index and the bootstrap range of the `SuccessfulUpdate` entry of `oplog`.
-fn successful_update_with_bootstrap(
-    oplog: &[golem_common::model::oplog::PublicOplogEntryWithIndex],
-) -> (
-    OplogIndex,
-    Option<golem_common::model::regions::OplogRegion>,
-) {
+/// The index of the strategy entry of the snapshot-assisted update in `oplog`.
+fn assisted_strategy_entry(oplog: &[PublicOplogEntryWithIndex]) -> OplogIndex {
     oplog
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::SuccessfulUpdate(params) => {
-                Some((entry.oplog_index, params.bootstrap.clone()))
-            }
-            _ => None,
+        .first_index_of(|entry| {
+            matches!(entry, PublicOplogEntry::PendingUpdate(params)
+                if matches!(params.description, PublicUpdateDescription::SnapshotAssistedAutomatic(_)))
         })
-        .expect("the update succeeded")
+        .expect("the oplog has the strategy entry of the snapshot-assisted update")
 }
 
 /// The bootstrap range that the `Snapshot` entry at `record` of `oplog` names.
 fn record_bootstrap(
-    oplog: &[golem_common::model::oplog::PublicOplogEntryWithIndex],
+    oplog: &[PublicOplogEntryWithIndex],
     record: OplogIndex,
-) -> Option<golem_common::model::regions::OplogRegion> {
+) -> Option<OplogRegion> {
     oplog
         .iter()
         .find_map(|entry| match &entry.entry {
@@ -823,31 +998,6 @@ fn record_bootstrap(
             _ => None,
         })
         .expect("the record is a Snapshot entry")
-}
-
-/// The index of the periodic record that the recovery reported by `events` loaded.
-async fn recovered_record(
-    events: &mut tokio::sync::mpsc::UnboundedReceiver<
-        golem_api_grpc::proto::golem::worker::LogEvent,
-    >,
-) -> anyhow::Result<Result<OplogIndex, String>> {
-    Ok(tokio::time::timeout(Duration::from_secs(10), async {
-        while let Some(event) = events.recv().await {
-            match AgentEvent::try_from(event) {
-                Ok(AgentEvent::SnapshotRecoverySucceeded { snapshot_index, .. }) => {
-                    return Ok(snapshot_index);
-                }
-                Ok(AgentEvent::SnapshotRecoveryFailed {
-                    snapshot_index,
-                    error,
-                    ..
-                }) => return Err(format!("{snapshot_index}: {error}")),
-                _ => {}
-            }
-        }
-        Err("the event stream ended".to_string())
-    })
-    .await?)
 }
 
 /// A snapshot-assisted update to a target whose core initializer makes the durable calls of the
@@ -866,63 +1016,95 @@ async fn a_snapshot_assisted_update_replays_the_source_initializer_block_for_its
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let executor = start_with_snapshot_policy(deps, &context, ASSISTED_POLICY).await?;
-    let (component, agent_id, worker_id, record) =
-        assisted_update_source(&executor, &context, agent_counters, "assisted-initializer").await?;
+    let executor = start_with_snapshot_policy(deps, &context, EVERY_SECOND_INVOCATION).await?;
+    let AssistedSource {
+        component,
+        agent_id,
+        worker_id,
+        record,
+    } = assisted_update_source(&executor, &context, agent_counters, "assisted-initializer").await?;
     // The source tail after the record.
-    let source_seed_hash =
-        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    let source_seed_hash = executor
+        .invoke_and_await_typed::<u64>(
+            &component,
+            &agent_id,
+            "initializer_seed_hash",
+            data_value!(),
+        )
+        .await?;
 
     let target = executor
-        .update_component(&component.id, "it_agent_counters_v2_release")
+        .update_component(&component.id, COUNTERS_V2)
         .await?;
     executor
         .auto_update_worker(&worker_id, target.revision, false)
         .await?;
     executor
-        .wait_for_component_revision(&worker_id, target.revision, Duration::from_secs(30))
+        .wait_for_component_revision(&worker_id, target.revision, SETTLE_TIMEOUT)
         .await?;
     // One invocation of the generation of the update, so it takes no periodic record and a
     // restart recovers from the promoted baseline of the update.
-    let seed_hash =
-        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    let seed_hash = executor
+        .invoke_and_await_typed::<u64>(
+            &component,
+            &agent_id,
+            "initializer_seed_hash",
+            data_value!(),
+        )
+        .await?;
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     executor.check_oplog_is_queryable(&worker_id).await?;
-    drop(executor);
 
-    let executor = start_with_snapshot_policy(deps, &context, ASSISTED_POLICY).await?;
-    let seed_hash_from_promoted_baseline =
-        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
-    let version =
-        snapshot_counter_u32(&executor, &component, &agent_id, "component_version").await?;
-    let environment_size = snapshot_counter_u32(
-        &executor,
-        &component,
-        &agent_id,
-        "initializer_environment_size",
-    )
-    .await?;
-    let (successful_update, _) = successful_update_with_bootstrap(&oplog);
+    let executor = executor.restart(Teardown::Drop).await?;
+    let seed_hash_from_promoted_baseline = executor
+        .invoke_and_await_typed::<u64>(
+            &component,
+            &agent_id,
+            "initializer_seed_hash",
+            data_value!(),
+        )
+        .await?;
+    let version = executor
+        .invoke_and_await_typed::<u32>(&component, &agent_id, "component_version", data_value!())
+        .await?;
+    let environment_size = executor
+        .invoke_and_await_typed::<u32>(
+            &component,
+            &agent_id,
+            "initializer_environment_size",
+            data_value!(),
+        )
+        .await?;
+    let successful_update = successful_update_with_bootstrap(&oplog);
     let later_record = executor
-        .wait_for_snapshot_after(&worker_id, successful_update, SETTLE_TIMEOUT)
+        .wait_for_snapshot_after(&worker_id, successful_update.index, SETTLE_TIMEOUT)
         .await?;
     let oplog_after_promoted_recovery = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     executor.check_oplog_is_queryable(&worker_id).await?;
-    drop(executor);
 
-    let executor = start_with_snapshot_policy(deps, &context, ASSISTED_POLICY).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let mut events = executor.capture_output(&worker_id).await?;
-    let count = snapshot_counter_u32(&executor, &component, &agent_id, "get").await?;
-    let recovery = recovered_record(&mut events).await?;
-    let seed_hash_from_later_record =
-        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    let count = executor
+        .invoke_and_await_typed::<u32>(&component, &agent_id, "get", data_value!())
+        .await?;
+    let recovery = recovered_snapshot(&mut events).await?;
+    let seed_hash_from_later_record = executor
+        .invoke_and_await_typed::<u64>(
+            &component,
+            &agent_id,
+            "initializer_seed_hash",
+            data_value!(),
+        )
+        .await?;
     let metadata = executor.get_worker_metadata(&worker_id).await?;
     executor.check_oplog_is_queryable(&worker_id).await?;
     drop(executor);
 
+    // The update names the bootstrap block of its record and records no initializer call.
     let strategy = assisted_strategy_entry(&oplog);
-    let (successful_update, bootstrap) = successful_update_with_bootstrap(&oplog);
-    let bootstrap = bootstrap.expect("the target initializer made durable calls");
+    let bootstrap = successful_update
+        .bootstrap
+        .expect("the target initializer made durable calls");
     assert_eq!(
         Some(bootstrap.clone()),
         record_bootstrap(&oplog, record),
@@ -934,19 +1116,21 @@ async fn a_snapshot_assisted_update_replays_the_source_initializer_block_for_its
         INITIALIZER_CALLS
     );
     assert_eq!(
-        starts_in(&oplog, strategy.next()..=successful_update.previous()),
+        starts_in(&oplog, strategy.next()..=successful_update.index.previous()),
         Vec::<String>::new(),
         "the target initializer replayed the block of the record instead of recording one"
     );
     assert_eq!(
         starts_in(
             &oplog_after_promoted_recovery,
-            successful_update.next()..=later_record
+            successful_update.index.next()..=later_record
         ),
         Vec::<String>::new(),
         "the recovery from the promoted baseline replayed the target initializer's calls"
     );
-    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
+
+    // The target runs with the source's initializer state, from every recovery point.
+    assert_eq!(UpdateCounts::of(&metadata), ONE_SUCCEEDED);
     assert_eq!(metadata.component_revision, target.revision);
     assert_eq!(version, 2);
     assert!(environment_size > 0);
@@ -971,39 +1155,63 @@ async fn a_snapshot_assisted_update_requested_right_after_its_record_recovers_th
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let executor = start_with_snapshot_policy(deps, &context, ASSISTED_POLICY).await?;
-    let (component, agent_id, worker_id, record) =
-        assisted_update_source(&executor, &context, agent_counters, "assisted-right-after").await?;
+    let executor = start_with_snapshot_policy(deps, &context, EVERY_SECOND_INVOCATION).await?;
+    let AssistedSource {
+        component,
+        agent_id,
+        worker_id,
+        record,
+    } = assisted_update_source(&executor, &context, agent_counters, "assisted-right-after").await?;
 
     let target = executor
-        .update_component(&component.id, "it_agent_counters_v2_release")
+        .update_component(&component.id, COUNTERS_V2)
         .await?;
     executor
         .auto_update_worker(&worker_id, target.revision, false)
         .await?;
     executor
-        .wait_for_component_revision(&worker_id, target.revision, Duration::from_secs(30))
+        .wait_for_component_revision(&worker_id, target.revision, SETTLE_TIMEOUT)
         .await?;
-    let seed_hash =
-        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    let seed_hash = executor
+        .invoke_and_await_typed::<u64>(
+            &component,
+            &agent_id,
+            "initializer_seed_hash",
+            data_value!(),
+        )
+        .await?;
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     executor.check_oplog_is_queryable(&worker_id).await?;
-    drop(executor);
 
-    let executor = start_with_snapshot_policy(deps, &context, ASSISTED_POLICY).await?;
-    let seed_hash_after_restart =
-        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
-    let count = snapshot_counter_u32(&executor, &component, &agent_id, "get").await?;
-    let version =
-        snapshot_counter_u32(&executor, &component, &agent_id, "component_version").await?;
+    let executor = executor.restart(Teardown::Drop).await?;
+    let seed_hash_after_restart = executor
+        .invoke_and_await_typed::<u64>(
+            &component,
+            &agent_id,
+            "initializer_seed_hash",
+            data_value!(),
+        )
+        .await?;
+    let count = executor
+        .invoke_and_await_typed::<u32>(&component, &agent_id, "get", data_value!())
+        .await?;
+    let version = executor
+        .invoke_and_await_typed::<u32>(&component, &agent_id, "component_version", data_value!())
+        .await?;
     let metadata = executor.get_worker_metadata(&worker_id).await?;
     executor.check_oplog_is_queryable(&worker_id).await?;
     drop(executor);
 
+    // The source tail is empty, and the target replays the block of the record.
     let strategy = assisted_strategy_entry(&oplog);
-    let (successful_update, bootstrap) = successful_update_with_bootstrap(&oplog);
-    assert_eq!(bootstrap, record_bootstrap(&oplog, record));
-    let bootstrap = bootstrap.expect("the target initializer made durable calls");
+    let successful_update = successful_update_with_bootstrap(&oplog);
+    assert_eq!(
+        successful_update.bootstrap,
+        record_bootstrap(&oplog, record)
+    );
+    let bootstrap = successful_update
+        .bootstrap
+        .expect("the target initializer made durable calls");
     assert!(
         !oplog.iter().any(|entry| {
             record < entry.oplog_index
@@ -1020,10 +1228,12 @@ async fn a_snapshot_assisted_update_requested_right_after_its_record_recovers_th
         INITIALIZER_CALLS
     );
     assert_eq!(
-        starts_in(&oplog, strategy.next()..=successful_update.previous()),
+        starts_in(&oplog, strategy.next()..=successful_update.index.previous()),
         Vec::<String>::new()
     );
-    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
+
+    // The target recovers with the initializer state of the update.
+    assert_eq!(UpdateCounts::of(&metadata), ONE_SUCCEEDED);
     assert_eq!(version, 2);
     assert_eq!(count, 1);
     assert_eq!(seed_hash_after_restart, seed_hash);
@@ -1044,43 +1254,69 @@ async fn a_failed_snapshot_assisted_update_keeps_the_source_and_its_initializer_
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let executor = start_with_snapshot_policy(deps, &context, ASSISTED_POLICY).await?;
-    let (component, agent_id, worker_id, record) =
-        assisted_update_source(&executor, &context, agent_counters, "assisted-failed").await?;
-    let seed_hash =
-        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    let executor = start_with_snapshot_policy(deps, &context, EVERY_SECOND_INVOCATION).await?;
+    let AssistedSource {
+        component,
+        agent_id,
+        worker_id,
+        record,
+    } = assisted_update_source(&executor, &context, agent_counters, "assisted-failed").await?;
+    let seed_hash = executor
+        .invoke_and_await_typed::<u64>(
+            &component,
+            &agent_id,
+            "initializer_seed_hash",
+            data_value!(),
+        )
+        .await?;
     // The target cannot load an empty snapshot.
     executor
         .return_empty_snapshot_payload(&worker_id.agent_id, record)
         .await?;
 
     let target = executor
-        .update_component(&component.id, "it_agent_counters_v2_release")
+        .update_component(&component.id, COUNTERS_V2)
         .await?;
     executor
         .auto_update_worker(&worker_id, target.revision, false)
         .await?;
     executor
-        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 0, 1), SETTLE_TIMEOUT)
+        .wait_for_update_counts(&worker_id, ONE_FAILED, SETTLE_TIMEOUT)
         .await?;
-    let version =
-        snapshot_counter_u32(&executor, &component, &agent_id, "component_version").await?;
-    let seed_hash_after_failure =
-        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    let version = executor
+        .invoke_and_await_typed::<u32>(&component, &agent_id, "component_version", data_value!())
+        .await?;
+    let seed_hash_after_failure = executor
+        .invoke_and_await_typed::<u64>(
+            &component,
+            &agent_id,
+            "initializer_seed_hash",
+            data_value!(),
+        )
+        .await?;
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     executor.check_oplog_is_queryable(&worker_id).await?;
-    drop(executor);
 
-    let executor = start_with_snapshot_policy(deps, &context, ASSISTED_POLICY).await?;
-    let count_after_restart = snapshot_counter_u32(&executor, &component, &agent_id, "get").await?;
-    let seed_hash_after_restart =
-        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
-    let version_after_restart =
-        snapshot_counter_u32(&executor, &component, &agent_id, "component_version").await?;
+    let executor = executor.restart(Teardown::Drop).await?;
+    let count_after_restart = executor
+        .invoke_and_await_typed::<u32>(&component, &agent_id, "get", data_value!())
+        .await?;
+    let seed_hash_after_restart = executor
+        .invoke_and_await_typed::<u64>(
+            &component,
+            &agent_id,
+            "initializer_seed_hash",
+            data_value!(),
+        )
+        .await?;
+    let version_after_restart = executor
+        .invoke_and_await_typed::<u32>(&component, &agent_id, "component_version", data_value!())
+        .await?;
     let metadata = executor.get_worker_metadata(&worker_id).await?;
     executor.check_oplog_is_queryable(&worker_id).await?;
     drop(executor);
 
+    // The record load failed the update, which appended no durable call.
     let strategy = assisted_strategy_entry(&oplog);
     let (failed_update, details) = oplog
         .iter()
@@ -1101,13 +1337,15 @@ async fn a_failed_snapshot_assisted_update_keeps_the_source_and_its_initializer_
         Vec::<String>::new(),
         "the attempt appended no durable call"
     );
+
+    // The source keeps its own initializer state, before and after a restart.
     assert_eq!(version, 1);
     assert_eq!(seed_hash_after_failure, seed_hash);
     assert_eq!(count_after_restart, 1);
     assert_eq!(seed_hash_after_restart, seed_hash);
     assert_eq!(version_after_restart, 1);
     assert_eq!(metadata.component_revision, component.revision);
-    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 0, 1));
+    assert_eq!(UpdateCounts::of(&metadata), ONE_FAILED);
 
     Ok(())
 }
@@ -1125,55 +1363,75 @@ async fn a_snapshot_assisted_update_replays_a_source_tail_that_depends_on_the_in
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start_with_snapshot_policy(deps, &context, ASSISTED_POLICY).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_snapshot_policy(
+        deps,
+        last_unique_id,
+        agent_counters,
+        EVERY_SECOND_INVOCATION,
+    )
+    .await?;
     let agent_id = agent_key!("SnapshotCounter", "assisted-seed-tail");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
     // The agent initialization and this read end with the record that the update selects.
-    let seed_hash =
-        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    let seed_hash = executor
+        .invoke_and_await_typed::<u64>(
+            &component,
+            &agent_id,
+            "initializer_seed_hash",
+            data_value!(),
+        )
+        .await?;
     let read = last_start_of(&executor, &worker_id, "initializer_seed_hash").await?;
     let record = executor
         .wait_for_snapshot_after(&worker_id, read, SETTLE_TIMEOUT)
         .await?;
     let matched = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<bool>(
             &component,
             &agent_id,
             "check_initializer_seed",
             data_value!(seed_hash),
         )
-        .await?
-        .into_typed::<bool>()?;
+        .await?;
     let check = last_start_of(&executor, &worker_id, "check_initializer_seed").await?;
 
-    let target = executor
-        .update_component(&component.id, "it_agent_counters_release")
-        .await?;
+    let target = executor.update_component(&component.id, COUNTERS).await?;
     executor
         .auto_update_worker(&worker_id, target.revision, false)
         .await?;
     let metadata = executor
-        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 1, 0), SETTLE_TIMEOUT)
+        .wait_for_update_counts(&worker_id, ONE_SUCCEEDED, SETTLE_TIMEOUT)
         .await?;
-    let seed_hash_after_update =
-        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    let seed_hash_after_update = executor
+        .invoke_and_await_typed::<u64>(
+            &component,
+            &agent_id,
+            "initializer_seed_hash",
+            data_value!(),
+        )
+        .await?;
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     executor.check_oplog_is_queryable(&worker_id).await?;
-    drop(executor);
 
-    let executor = start_with_snapshot_policy(deps, &context, ASSISTED_POLICY).await?;
-    let seed_hash_after_restart =
-        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    let executor = executor.restart(Teardown::Drop).await?;
+    let seed_hash_after_restart = executor
+        .invoke_and_await_typed::<u64>(
+            &component,
+            &agent_id,
+            "initializer_seed_hash",
+            data_value!(),
+        )
+        .await?;
     executor.check_oplog_is_queryable(&worker_id).await?;
     drop(executor);
 
+    // The update selected the record, and the seed-dependent check lies in the source tail.
     let strategy = assisted_strategy_entry(&oplog);
     let selected = oplog.iter().find_map(|entry| match &entry.entry {
         PublicOplogEntry::SuccessfulUpdate(params) => params
@@ -1188,6 +1446,8 @@ async fn a_snapshot_assisted_update_replays_a_source_tail_that_depends_on_the_in
         record < check && check < strategy,
         "the source tail between the record {record} and the strategy entry {strategy} holds the check at {check}"
     );
+
+    // The target keeps the seed of the record's bootstrap block, also after a restart.
     assert_eq!(metadata.component_revision, target.revision);
     assert_eq!(seed_hash_after_update, seed_hash);
     assert_eq!(seed_hash_after_restart, seed_hash);
@@ -1228,39 +1488,54 @@ async fn a_manual_update_whose_target_initializer_makes_a_write_fails_and_keeps_
     executor
         .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
         .await?;
-    let seed_hash =
-        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
-
-    let target = executor
-        .update_component(&component.id, "it_agent_counters_release")
+    let seed_hash = executor
+        .invoke_and_await_typed::<u64>(
+            &component,
+            &agent_id,
+            "initializer_seed_hash",
+            data_value!(),
+        )
         .await?;
+
+    let target = executor.update_component(&component.id, COUNTERS).await?;
     executor
         .manual_update_worker(&worker_id, target.revision, false)
         .await?;
     let failed = executor
-        .wait_for_update_counts(&worker_id, UpdateCounts::new(0, 0, 1), SETTLE_TIMEOUT)
+        .wait_for_update_counts(&worker_id, ONE_FAILED, SETTLE_TIMEOUT)
         .await?;
-    let count = snapshot_counter_u32(&executor, &component, &agent_id, "get").await?;
-    let seed_hash_after_failure =
-        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    let count = executor
+        .invoke_and_await_typed::<u32>(&component, &agent_id, "get", data_value!())
+        .await?;
+    let seed_hash_after_failure = executor
+        .invoke_and_await_typed::<u64>(
+            &component,
+            &agent_id,
+            "initializer_seed_hash",
+            data_value!(),
+        )
+        .await?;
     executor.check_oplog_is_queryable(&worker_id).await?;
-    drop(executor);
 
-    let executor = start(deps, &context).await?;
-    let count_after_restart = snapshot_counter_u32(&executor, &component, &agent_id, "get").await?;
-    let seed_hash_after_restart =
-        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    let executor = executor.restart(Teardown::Drop).await?;
+    let count_after_restart = executor
+        .invoke_and_await_typed::<u32>(&component, &agent_id, "get", data_value!())
+        .await?;
+    let seed_hash_after_restart = executor
+        .invoke_and_await_typed::<u64>(
+            &component,
+            &agent_id,
+            "initializer_seed_hash",
+            data_value!(),
+        )
+        .await?;
     let metadata = executor.get_worker_metadata(&worker_id).await?;
     executor.check_oplog_is_queryable(&worker_id).await?;
     drop(executor);
 
-    let details = failed
-        .updates
-        .iter()
-        .find_map(|record| match record {
-            UpdateRecord::FailedUpdate(update) => update.details.clone(),
-            _ => None,
-        })
+    // The write of the target initializer failed the manual update.
+    let details = failed_updates(&failed)
+        .find_map(|update| update.details.clone())
         .unwrap_or_default();
     assert!(
         details.starts_with("Manual update failed: ")
@@ -1269,12 +1544,14 @@ async fn a_manual_update_whose_target_initializer_makes_a_write_fails_and_keeps_
         "the write of the target initializer failed the manual update: {details}"
     );
     assert_eq!(failed.component_revision, component.revision);
+
+    // The source keeps its own initializer state, before and after a restart.
     assert_eq!(count, 1);
     assert_eq!(seed_hash_after_failure, seed_hash);
     assert_eq!(count_after_restart, 1);
     assert_eq!(seed_hash_after_restart, seed_hash);
     assert_eq!(metadata.component_revision, component.revision);
-    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 0, 1));
+    assert_eq!(UpdateCounts::of(&metadata), ONE_FAILED);
 
     Ok(())
 }
