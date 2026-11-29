@@ -432,7 +432,7 @@ async fn snapshot_attachment_constructors_and_reads_are_suppressed(
                 .invoke_and_await_agent(&component, &agent, method, data_value!())
                 .await?
                 .into_typed()?;
-            crate::durability::assert_snapshot_recovery_loaded(&mut events).await;
+            golem_worker_executor_test_utils::assert_snapshot_recovery_loaded(&mut events).await;
             assert_eq!(
                 result,
                 if mode == "retained" {

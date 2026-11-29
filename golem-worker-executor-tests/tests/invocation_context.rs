@@ -16,7 +16,6 @@
 //! Exercises the `InvocationContextProbe` agent of the shared `agent_sdk_rust` component.
 
 use crate::Tracing;
-use crate::durability::assert_snapshot_recovery_loaded;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::AgentUpdateMode;
 use golem_common::model::caller::{ClaimVisibility, PublicCaller};
@@ -28,6 +27,7 @@ use golem_common::schema::FromSchema;
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
+use golem_worker_executor_test_utils::assert_snapshot_recovery_loaded;
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,

@@ -13,9 +13,9 @@
 // limitations under the License.
 
 use crate::Tracing;
-use crate::durability::assert_snapshot_recovery_loaded;
 use crate::tool_discovery::deployment_state;
 use async_trait::async_trait;
+use golem_worker_executor_test_utils::assert_snapshot_recovery_loaded;
 
 use golem_common::base_model::oplog::QueuedCardEvent;
 use golem_common::model::agent::AgentTypeName;

@@ -18,11 +18,11 @@
 //! actually called the type's Save/Load.
 
 use crate::Tracing;
-use crate::durability::assert_snapshot_recovery_loaded;
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
+use golem_worker_executor_test_utils::assert_snapshot_recovery_loaded;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, WorkerExecutorTestDependencies,
     start_with_snapshot_policy,

@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use super::*;
-use crate::durability::recovered_snapshot;
 use golem_api_grpc::proto::golem::worker::LogEvent;
 use golem_common::model::InvocationId;
 use golem_common::model::card::{
@@ -24,6 +23,7 @@ use golem_common::model::oplog::{AgentError, PublicOplogEntryWithIndex};
 use golem_schema::model::CardId as SchemaCardId;
 use golem_test_framework::dsl::within;
 use golem_worker_executor::services::card::CardService;
+use golem_worker_executor_test_utils::recovered_snapshot;
 use golem_worker_executor_test_utils::{Teardown, assert_worker_error};
 use pretty_assertions::{assert_eq, assert_ne};
 use test_r::{inherit_test_dep, test, timeout};

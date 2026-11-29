@@ -14,6 +14,7 @@
 
 use anyhow::Context;
 use axum::Router;
+use std::collections::HashMap;
 use tokio::net::TcpListener;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
@@ -44,6 +45,11 @@ impl LocalHttpServer {
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// The `PORT` environment variable that a test component reads to reach this server.
+    pub fn env(&self) -> HashMap<String, String> {
+        HashMap::from([("PORT".to_string(), self.port.to_string())])
     }
 
     /// `http://127.0.0.1:{port}{path}`

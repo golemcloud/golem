@@ -34,6 +34,7 @@ pub mod oplog_shape;
 pub mod oplog_view;
 pub mod restart;
 pub mod rpc_decorator;
+pub mod snapshot_recovery_events;
 pub mod standalone_tool;
 pub mod tool_deployment;
 
@@ -63,6 +64,10 @@ pub use oplog_view::{
 };
 pub use restart::Teardown;
 pub use rpc_decorator::{DecoratedRpc, RpcDecorator};
+pub use snapshot_recovery_events::{
+    SNAPSHOT_RECOVERY_TIMEOUT, assert_snapshot_recovery_failed, assert_snapshot_recovery_loaded,
+    recovered_snapshot,
+};
 pub use tool_deployment::ToolDeployment;
 
 use self::agent_deployments_service::{

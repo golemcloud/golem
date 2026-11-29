@@ -88,6 +88,13 @@ pub trait OplogView {
     /// The number of entries that `predicate` accepts.
     fn count_of(&self, predicate: impl Fn(&PublicOplogEntry) -> bool) -> usize;
 
+    /// The indexes of the `Snapshot` entries, in oplog order.
+    fn snapshot_indexes(&self) -> Vec<OplogIndex>;
+
+    /// The `Start` entries whose `observational_owner` is `owner`: the host calls made inside
+    /// the custom durable operation that starts at `owner`, in oplog order.
+    fn owned_starts(&self, owner: OplogIndex) -> Vec<&PublicOplogEntryWithIndex>;
+
     /// The `Start` and the terminals and completion markers of the call that starts at `start`.
     fn call(&self, start: OplogIndex) -> CallRecord<'_>;
 
@@ -143,6 +150,24 @@ impl OplogView for [PublicOplogEntryWithIndex] {
 
     fn count_of(&self, predicate: impl Fn(&PublicOplogEntry) -> bool) -> usize {
         self.iter().filter(|entry| predicate(&entry.entry)).count()
+    }
+
+    fn snapshot_indexes(&self) -> Vec<OplogIndex> {
+        self.iter()
+            .filter(|entry| matches!(entry.entry, PublicOplogEntry::Snapshot(_)))
+            .map(|entry| entry.oplog_index)
+            .collect()
+    }
+
+    fn owned_starts(&self, owner: OplogIndex) -> Vec<&PublicOplogEntryWithIndex> {
+        self.iter()
+            .filter(|entry| {
+                matches!(
+                    &entry.entry,
+                    PublicOplogEntry::Start(start) if start.observational_owner == Some(owner)
+                )
+            })
+            .collect()
     }
 
     fn call(&self, start: OplogIndex) -> CallRecord<'_> {

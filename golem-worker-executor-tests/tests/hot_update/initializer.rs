@@ -13,11 +13,11 @@
 // limitations under the License.
 
 use super::*;
-use crate::durability::recovered_snapshot;
 use golem_common::model::agent::AgentMetadataDto;
 use golem_common::model::oplog::PublicOplogEntryWithIndex;
 use golem_common::model::regions::OplogRegion;
 use golem_test_framework::dsl::within;
+use golem_worker_executor_test_utils::recovered_snapshot;
 use golem_worker_executor_test_utils::{AgentInitializationEnqueueGateHandle, Teardown};
 use pretty_assertions::assert_eq;
 use std::ops::RangeInclusive;

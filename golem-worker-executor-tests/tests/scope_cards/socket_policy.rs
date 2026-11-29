@@ -17,12 +17,12 @@
 //! connections, so a refusal is checked at the peer as well as in the guest's error.
 
 use super::*;
-use crate::durability::assert_snapshot_recovery_loaded;
 use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{AgentError, OplogIndex};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
+use golem_worker_executor_test_utils::assert_snapshot_recovery_loaded;
 use golem_worker_executor_test_utils::{
     OplogView, Teardown, TestExecutorOverrides, assert_worker_error,
 };

@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use crate::Tracing;
-use crate::durability::{assert_snapshot_recovery_failed, assert_snapshot_recovery_loaded};
 use async_lock::Mutex;
 use axum::Router;
 use axum::routing::post;
@@ -58,7 +57,8 @@ use golem_worker_executor_test_utils::{
     BlobStorageDecorator, BlobStorageInner, ComponentServiceOutage, EmulatedWorkerService,
     ExecutorTest, FetchGate, LastUniqueId, LocalHttpServer, OplogView, PrecompiledComponent,
     TestContext, TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies,
-    WorkerServiceOptions, WrappedBlobStorage, start, start_customized, start_with_overrides,
+    WorkerServiceOptions, WrappedBlobStorage, assert_snapshot_recovery_failed,
+    assert_snapshot_recovery_loaded, start, start_customized, start_with_overrides,
     start_with_snapshot_policy,
 };
 use http::StatusCode;
