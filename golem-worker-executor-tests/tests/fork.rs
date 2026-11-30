@@ -17,6 +17,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
     StreamSessionCreationIntent, create_worker_response, fork_worker_response,
     resume_worker_response, worker_executor_client::WorkerExecutorClient,
 };
+use golem_common::model::InterruptKind;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::{AgentConfigEntryDto, ResolvedRevert, RevertWorkerTarget};
 use golem_common::model::agent::{
@@ -37,7 +38,7 @@ use golem_common::model::{
 };
 use golem_common::schema::{FromSchema, SchemaValue};
 use golem_schema::proto::golem::schema::SchemaValue as ProtoSchemaValue;
-use golem_service_base::error::worker_executor::{InterruptKind, WorkerExecutorError};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor::services::rpc::{

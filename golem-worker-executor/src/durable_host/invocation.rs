@@ -13,7 +13,24 @@
 // limitations under the License.
 
 use super::*;
+use golem_common::model::durable_stream::SessionFailure;
 use golem_common::schema::SchemaValue;
+
+pub(super) fn stream_session_failure(
+    trap_type: &TrapType,
+    giving_up: bool,
+    authoritative: bool,
+) -> Option<SessionFailure> {
+    match trap_type {
+        TrapType::Interrupt(kind @ InterruptKind::Interrupt(_)) => {
+            Some(SessionFailure::Interrupted(*kind))
+        }
+        TrapType::Exit | TrapType::Error { .. } if giving_up && authoritative => {
+            Some(SessionFailure::Invocation)
+        }
+        _ => None,
+    }
+}
 
 /// Reads the recorded terminal of the invocation the loop replays from its open invocation
 /// anchor, while the background work of the invocation replays.
@@ -267,7 +284,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         }
 
         let worker = store.data().durable_ctx().public_state.worker();
-        if uses_streams {
+        if uses_streams && recorded_at != ResultRecordedAt::ExportReturn {
             let key = store
                 .data()
                 .durable_ctx()
@@ -987,6 +1004,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
         &mut self,
         full_function_name: &str,
         trap_type: &TrapType,
+        streaming_session: Option<(&golem_common::model::InvocationId, String)>,
     ) -> InvocationFailureDecision {
         let current_idempotency_key = self.get_current_idempotency_key().await;
 
@@ -1238,6 +1256,37 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                 .reach_final_outcome();
             self.rederive_agent_effective_surface_from_wallet();
             self.clear_invocation_scope_card().await;
+        }
+        // The durable failure precedes the session terminal, and both precede notification:
+        // a start-side observer must not select a different cause for the same failure.
+        if let Some((key, details)) = streaming_session
+            && let Some(cause) = stream_session_failure(
+                trap_type,
+                giving_up,
+                self.state.is_live()
+                    || self
+                        .state
+                        .authoritative_replay_failure
+                        .load(Ordering::Acquire),
+            )
+        {
+            let worker = self.public_state.worker();
+            let finished = match cause {
+                SessionFailure::Interrupted(_) | SessionFailure::Protocol(_) => {
+                    worker
+                        .finish_durable_streaming_session(key, Err((cause, details)))
+                        .await
+                }
+                SessionFailure::Invocation => {
+                    worker.fail_durable_streaming_session(key, details).await
+                }
+            };
+            if let Err(error) = finished {
+                worker.retire_if_shard_lost(&error);
+                return InvocationFailureDecision::Infrastructure(error);
+            }
+        }
+        if giving_up {
             // Terminal worker failures also fail queued invocations. A rejected request completes
             // only its own idempotency key so later queued work remains available. An invocation
             // that recorded its result keeps it.
@@ -1466,7 +1515,38 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                 }
             };
             if let Some((finished_index, recorded_result)) = response {
-                if !recorded_result.replay_equivalent(&output.result) {
+                let worker = self.public_state.worker();
+                let refers_to_return = if let OplogEntry::AgentInvocationFinished {
+                    result: golem_common::model::oplog::FinishedResult::Returned(index),
+                    ..
+                } = worker.oplog().read(finished_index).await?
+                {
+                    let producer = worker.durable_stream_producer().await?;
+                    let session_key = producer.qualify_session(
+                        &golem_common::model::durable_stream::StreamRegistrationInvocation::Local(
+                            invocation_id,
+                        ),
+                    );
+                    let status = worker
+                        .oplog()
+                        .raw_durable_stream_session_status(&session_key)
+                        .await;
+                    let expected = status
+                        .status
+                        .map_err(WorkerExecutorError::runtime)?
+                        .and_then(|status| status.invocation_result);
+                    if expected != Some(index) {
+                        return Err(WorkerExecutorError::unexpected_oplog_entry(
+                            finished_index,
+                            format!("FinishedResult::Returned({expected:?})"),
+                            format!("FinishedResult::Returned({index})"),
+                        ));
+                    }
+                    true
+                } else {
+                    false
+                };
+                if !refers_to_return && !recorded_result.replay_equivalent(&output.result) {
                     return Err(WorkerExecutorError::unexpected_oplog_entry(
                         finished_index,
                         format!(
@@ -1523,6 +1603,18 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                 _ => None,
             };
 
+            let status = self.public_state.worker().get_repaired_status().await?;
+            let returned = status
+                .running
+                .as_ref()
+                .filter(|running| running.key == invocation_id)
+                .and_then(|running| running.returned);
+            // Only a prepared, unfinished stream session has finishing work for the
+            // maintenance loop once this invocation's result is committed.
+            let finishes_stream_session = status
+                .durable_stream_sessions
+                .get(&invocation_id)
+                .is_some_and(|session| session.prepared.is_some() && session.finished.is_none());
             let finished_index = self
                 .public_state
                 .worker()
@@ -1530,6 +1622,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                 .add_agent_invocation_finished(
                     invocation_id,
                     &output.result,
+                    returned,
                     method_name,
                     consumed_fuel,
                     component_revision,
@@ -1551,6 +1644,9 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                 .worker()
                 .commit_oplog_before_status_update(commit_level)
                 .await?;
+            if finishes_stream_session {
+                self.public_state.worker().notify_stream_invocation_result();
+            }
             self.close_loop_invocation_at_settled_terminal(at_return);
 
             // Bump the read-only cache epoch after the

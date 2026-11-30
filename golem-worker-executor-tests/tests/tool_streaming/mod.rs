@@ -26,6 +26,7 @@ use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use axum::routing::{get, post};
 use futures::StreamExt;
+use golem_api_grpc::proto::golem::shardmanager::{ShardEpochEntry, ShardId as ProtoShardId};
 use golem_api_grpc::proto::golem::worker::AgentInvocationMode as ProtoInvocationMode;
 use golem_api_grpc::proto::golem::worker::InvocationRejectionReason;
 use golem_api_grpc::proto::golem::worker::invocation_session_result;
@@ -36,7 +37,7 @@ use golem_api_grpc::proto::golem::worker::{
 };
 use golem_api_grpc::proto::golem::worker::{InvocationSessionResult, InvocationStart};
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
-    InvocationLifecycleState, InvocationSummary,
+    AssignShardsRequest, InvocationLifecycleState, InvocationSummary, assign_shards_response,
 };
 use golem_common::agent_key;
 use golem_common::model::account::{AccountEmail, AccountId};
@@ -48,14 +49,16 @@ use golem_common::model::caller::Caller;
 use golem_common::model::component::{ComponentId, ComponentName, ComponentRevision};
 use golem_common::model::component_metadata::ComponentProvisionConfig;
 use golem_common::model::deployment::DeploymentRevision;
-use golem_common::model::durable_stream::{StreamError, StreamSessionRecord, StreamTerminal};
+use golem_common::model::durable_stream::{
+    SessionFailure, StreamError, StreamSessionRecord, StreamTerminal,
+};
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::json::NormalizedJsonValue;
 use golem_common::model::mcp_import::{McpImport, McpImportSource};
 use golem_common::model::oplog::PublicExternalToolResult;
 use golem_common::model::oplog::payload::types::{
-    SerializableEntityBodyExecution, SerializableToolError, SerializableToolOperationTerminal,
+    PublicToolOperationTerminal, SerializableEntityBodyExecution, SerializableToolError,
     SerializableToolRpcError,
 };
 use golem_common::model::oplog::{
@@ -112,11 +115,12 @@ use golem_worker_executor_test_utils::{
     AgentInvocationSuccessGateHandle, LastUniqueId, PrecompiledComponent, ReplayAdmissionStage,
     TestContext, TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies,
     native_streaming_tool_metadata, native_test_tool_metadata, start_with_overrides,
+    take_agent_oplog_over_at_epoch,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 use tokio_stream::wrappers::ReceiverStream;
@@ -2068,6 +2072,7 @@ struct ReorderedToolActivationService {
     inner: TestEnvironmentStateService,
     first_deployment: std::sync::RwLock<Option<Arc<ToolDeploymentState>>>,
     activation_calls: AtomicUsize,
+    unavailable: AtomicBool,
     first_call_blocked: tokio::sync::Notify,
     release_first_call: tokio::sync::Notify,
 }
@@ -2078,6 +2083,7 @@ impl Default for ReorderedToolActivationService {
             inner: TestEnvironmentStateService::default(),
             first_deployment: std::sync::RwLock::new(None),
             activation_calls: AtomicUsize::new(0),
+            unavailable: AtomicBool::new(false),
             first_call_blocked: tokio::sync::Notify::new(),
             release_first_call: tokio::sync::Notify::new(),
         }
@@ -2179,6 +2185,12 @@ impl EnvironmentStateService for ReorderedToolActivationService {
         component_id: golem_common::model::component::ComponentId,
         component_revision: ComponentRevision,
     ) -> Result<Option<Arc<ToolDeploymentState>>, ToolDiscoveryError> {
+        if self.unavailable.load(Ordering::SeqCst) {
+            self.activation_calls.fetch_add(1, Ordering::SeqCst);
+            return Err(ToolDiscoveryError::Retrieval(WorkerExecutorError::runtime(
+                "discovery unavailable",
+            )));
+        }
         match self.activation_calls.fetch_add(1, Ordering::SeqCst) {
             0 => {
                 self.first_call_blocked.notify_one();
@@ -3166,9 +3178,9 @@ async fn nested_guest_traps_isolate_children_and_settle_parent_descendants(
         if let PublicOplogEntry::End(end) = &entry.entry
             && starts.contains(&end.start_index)
             && end.response.as_ref().is_some_and(|response| {
-                SerializableToolOperationTerminal::from_value(response.value()).is_ok_and(
-                    |terminal| terminal.body_execution == SerializableEntityBodyExecution::Trapped,
-                )
+                PublicToolOperationTerminal::from_value(response.value()).is_ok_and(|terminal| {
+                    terminal.body_execution == SerializableEntityBodyExecution::Trapped
+                })
             })
         {
             trapped += 1;
@@ -6006,6 +6018,258 @@ async fn typed_tool_output_stream_waits_for_producer_and_is_durable_through_noni
 #[test]
 #[tracing::instrument]
 #[timeout("3m")]
+async fn component_tool_result_journal_survives_a_crash_before_its_entity_terminal(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_common::model::durable_stream::StreamSessionRecord;
+    use golem_common::model::oplog::payload::types::{
+        RecordedToolResult, SerializableToolOperationTerminal,
+    };
+    use golem_common::model::oplog::{HostResponse, OplogEntry};
+    use golem_worker_executor_test_utils::RpcCheckpoint;
+
+    let context = TestContext::new(last_unique_id);
+    let environment_state = Arc::new(TestEnvironmentStateService::default());
+    let overrides = || TestExecutorOverrides {
+        environment_state_service: Some(environment_state.clone()),
+        ..Default::default()
+    };
+    let executor = start_with_overrides(deps, &context, overrides()).await?;
+    let (provider_port, provider_server, mut provider_arrivals) =
+        start_promise_checkpoint_server().await;
+    let (caller_port, caller_server, mut caller_arrivals) = start_promise_checkpoint_server().await;
+    let provider_component = executor
+        .component_dep(&context.default_environment_id, provider)
+        .store()
+        .await?;
+    let caller_component = executor
+        .component_dep(&context.default_environment_id, caller)
+        .store()
+        .await?;
+    let metadata = extract_component_metadata(
+        &deps
+            .component_directory
+            .join(format!("{}.wasm", provider.wasm_name)),
+        false,
+        true,
+    )
+    .await?;
+    environment_state.set_tool_deployment(
+        context.default_environment_id,
+        caller_component.id,
+        caller_component.revision,
+        Some(deployment_state(
+            context.account_id,
+            provider_component.id,
+            provider_component.revision,
+            "golem-it:tool-streaming-rust-provider",
+            "ToolStreamingCaller",
+            metadata.tools,
+        )),
+    );
+    let agent = agent_key!("ToolStreamingCaller", "journal-before-tool-end");
+    let worker = executor
+        .start_agent_with(
+            &caller_component.id,
+            agent.clone(),
+            HashMap::from([
+                (
+                    "PROVIDER_PROMISE_CHECKPOINT_PORT".into(),
+                    provider_port.to_string(),
+                ),
+                (
+                    "CALLER_PROMISE_CHECKPOINT_PORT".into(),
+                    caller_port.to_string(),
+                ),
+            ]),
+            vec![],
+        )
+        .await?;
+    let key = IdempotencyKey::fresh();
+    let mut gate = executor
+        .gate_next_rpc_commit(&worker.agent_id, RpcCheckpoint::ResultJournal)
+        .await;
+    let invocation = tokio::spawn({
+        let executor = executor.clone();
+        let component = caller_component.clone();
+        let agent = agent.clone();
+        let key = key.clone();
+        async move {
+            executor
+                .invoke_and_await_agent_with_key(
+                    &component,
+                    &agent,
+                    &key,
+                    "consume_typed_output",
+                    data_value!(false, "journal"),
+                )
+                .await
+        }
+    });
+    gate.committed().await;
+    let prefix = executor.stored_oplog(&worker.agent_id).await;
+    let mut journals = Vec::new();
+    for (offset, entry) in prefix.iter().enumerate() {
+        if let OplogEntry::StreamSession {
+            record,
+            entity_parent_start_index,
+            ..
+        } = entry
+            && let StreamSessionRecord::RemoteResult(result) = executor
+                .stored_payload(&worker.agent_id, record.clone())
+                .await?
+        {
+            journals.push((
+                OplogIndex::from_u64(offset as u64 + 1),
+                *entity_parent_start_index,
+                result,
+            ));
+        }
+    }
+    assert_eq!(journals.len(), 1);
+    let (index, Some(entity), _) = &journals[0] else {
+        panic!("tool journal must have entity attribution")
+    };
+    assert!(!prefix.iter().any(
+        |entry| matches!(entry, OplogEntry::End { start_index, .. } if start_index == entity)
+    ));
+    gate.abort_return();
+    invocation.abort();
+    let _ = invocation.await;
+    drop(gate);
+    drop(executor);
+    let executor = start_with_overrides(deps, &context, overrides()).await?;
+    let resumed = tokio::spawn({
+        let executor = executor.clone();
+        let component = caller_component.clone();
+        let agent = agent.clone();
+        async move {
+            executor
+                .invoke_and_await_agent_with_key(
+                    &component,
+                    &agent,
+                    &key,
+                    "consume_typed_output",
+                    data_value!(false, "journal"),
+                )
+                .await
+        }
+    });
+    let provider_checkpoint =
+        next_promise_checkpoint(&mut provider_arrivals, "typed-output-after-first").await?;
+    wait_for_promise_checkpoint_to_await(&executor, &worker.agent_id, &provider_checkpoint).await?;
+    executor
+        .complete_promise(
+            &context.default_environment_id,
+            &PromiseId {
+                agent_id: worker.agent_id,
+                fingerprint: executor.get_worker_metadata(&worker).await?.fingerprint,
+                oplog_idx: provider_checkpoint.oplog_idx,
+            },
+            vec![],
+        )
+        .await?;
+    let caller_checkpoint =
+        next_promise_checkpoint(&mut caller_arrivals, "caller-consumed-first-typed-output").await?;
+    wait_for_promise_checkpoint_to_await(&executor, &worker.agent_id, &caller_checkpoint).await?;
+    executor
+        .complete_promise(
+            &context.default_environment_id,
+            &PromiseId {
+                agent_id: worker.agent_id,
+                fingerprint: executor.get_worker_metadata(&worker).await?.fingerprint,
+                oplog_idx: caller_checkpoint.oplog_idx,
+            },
+            vec![],
+        )
+        .await?;
+    let result = resumed.await??.into_typed::<Vec<TypedOutputEvidence>>()?;
+    assert_eq!(
+        result,
+        vec![
+            TypedOutputEvidence {
+                label: "journal-first".into(),
+                ordinal: 11
+            },
+            TypedOutputEvidence {
+                label: "journal-second".into(),
+                ordinal: 29
+            },
+            TypedOutputEvidence {
+                label: "journal-third".into(),
+                ordinal: 47
+            },
+        ]
+    );
+    let history = executor.stored_oplog(&worker.agent_id).await;
+    let mut recovered = Vec::new();
+    let mut terminals = Vec::new();
+    for (offset, entry) in history.iter().enumerate() {
+        match entry {
+            OplogEntry::StreamSession {
+                record,
+                entity_parent_start_index,
+                ..
+            } => {
+                if let StreamSessionRecord::RemoteResult(result) = executor
+                    .stored_payload(&worker.agent_id, record.clone())
+                    .await?
+                {
+                    recovered.push((
+                        OplogIndex::from_u64(offset as u64 + 1),
+                        *entity_parent_start_index,
+                        result,
+                    ));
+                }
+            }
+            OplogEntry::End {
+                start_index,
+                response: Some(response),
+                ..
+            } if start_index == entity => {
+                let HostResponse::EntityInvocation(response) = executor
+                    .stored_payload(&worker.agent_id, response.clone())
+                    .await?
+                else {
+                    panic!("expected entity terminal")
+                };
+                terminals.push(
+                    SerializableToolOperationTerminal::from_value(response.result.unwrap().value())
+                        .unwrap(),
+                );
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(recovered, journals);
+    let [terminal] = terminals.as_slice() else {
+        panic!("expected one entity terminal")
+    };
+    let RecordedToolResult::Remote { reference, .. } = &terminal.result else {
+        panic!("terminal duplicates the result")
+    };
+    assert_eq!(reference.index, *index);
+    assert_eq!(reference.session_key, journals[0].2.session_key);
+    let public = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    assert!(public.iter().any(
+        |entry| matches!(&entry.entry, PublicOplogEntry::End(end) if end.start_index == *entity)
+    ));
+    assert!(
+        provider_arrivals.try_recv().is_err(),
+        "replay must not repeat the producer effect"
+    );
+    provider_server.abort();
+    caller_server.abort();
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
 async fn typed_tool_output_tcp_atomic_checkpoint_survives_executor_restart(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
@@ -6621,7 +6885,9 @@ async fn cancelled_typed_tool_with_an_input_stream_fails_its_session_live_and_af
     let live = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
     assert_eq!(
         finished_sessions(&live),
-        vec![Err(b"tool invocation was cancelled".to_vec())]
+        vec![Err(SessionFailure::Interrupted(
+            golem_common::model::InterruptKind::EntityCancellation
+        ))]
     );
     assert!(live.iter().any(|entry| matches!(&entry.entry, PublicOplogEntry::Cancelled(cancel)
         if live.iter().any(|entry| entry.oplog_index == cancel.start_index
@@ -7447,7 +7713,7 @@ async fn native_incomplete_replay_rejects_attachment_upgrade_without_fencing(
         })
         .collect::<Vec<_>>();
     assert_eq!(ends.len(), 1);
-    let terminal = SerializableToolOperationTerminal::from_value(ends[0].1.value())?;
+    let terminal = PublicToolOperationTerminal::from_value(ends[0].1.value())?;
     assert_eq!(
         terminal.body_execution,
         SerializableEntityBodyExecution::Executed
@@ -8502,9 +8768,7 @@ async fn rust_tool_trap_isolated_with_partial_effects_and_completed_replay(
                 PublicOplogEntry::End(params) => params.response.as_ref(),
                 _ => None,
             })
-            .filter_map(|response| {
-                SerializableToolOperationTerminal::from_value(response.value()).ok()
-            })
+            .filter_map(|response| PublicToolOperationTerminal::from_value(response.value()).ok())
             .collect::<Vec<_>>();
         assert_eq!(terminals.len(), 2, "both same-tool operations settle");
         assert_eq!(
@@ -8588,9 +8852,7 @@ async fn rust_tool_trap_isolated_with_partial_effects_and_completed_replay(
                 PublicOplogEntry::End(params) => params.response.as_ref(),
                 _ => None,
             })
-            .filter_map(|response| {
-                SerializableToolOperationTerminal::from_value(response.value()).ok()
-            })
+            .filter_map(|response| PublicToolOperationTerminal::from_value(response.value()).ok())
             .collect::<Vec<_>>();
         assert_eq!(
             replayed_terminals.len(),
@@ -9153,7 +9415,7 @@ async fn detached_and_fire_and_forget_traps_settle_without_failing_the_owner(
             })
             .collect::<Vec<_>>();
         assert_eq!(responses.len(), 1, "{method} has exactly one terminal");
-        let terminal = SerializableToolOperationTerminal::from_value(responses[0].value())?;
+        let terminal = PublicToolOperationTerminal::from_value(responses[0].value())?;
         assert_eq!(
             terminal.body_execution,
             SerializableEntityBodyExecution::Trapped
@@ -11463,7 +11725,7 @@ async fn capable_streams_enforce_completion_limits_without_leaks(
         })
         .expect("tool entity End");
     assert!(write_ends[0] < discards[0] && discards[0] < entity_end);
-    let terminal = SerializableToolOperationTerminal::from_value(terminal_response.value())?;
+    let terminal = PublicToolOperationTerminal::from_value(terminal_response.value())?;
     assert!(matches!(
         terminal.result,
         Err(SerializableToolRpcError::ResourceExhausted(_))
@@ -12149,7 +12411,7 @@ async fn incomplete_tool_replay_persists_attachment_upgrade_rejection(
             _ => None,
         })
         .expect("incomplete attachment upgrade rejection has one durable terminal");
-    let terminal = SerializableToolOperationTerminal::from_value(terminal_response.value())?;
+    let terminal = PublicToolOperationTerminal::from_value(terminal_response.value())?;
     assert_eq!(
         terminal.body_execution,
         SerializableEntityBodyExecution::Executed
@@ -13176,7 +13438,7 @@ async fn a_stop_while_the_result_is_recorded_interrupts_a_drain_with_a_staged_ca
     });
     assert!(matches!(
         tokio::time::timeout(std::time::Duration::from_secs(30), accepted).await?,
-        golem_service_base::error::worker_executor::InterruptKind::Interrupt(_)
+        golem_common::model::InterruptKind::Interrupt(_)
     ));
     tokio::time::timeout(
         std::time::Duration::from_secs(30),
@@ -13603,7 +13865,7 @@ async fn suspended_restart_replays_completed_tool_without_semantic_retry(
     let restart = tokio::spawn(async move {
         let worker = drain_worker.primary();
         worker
-            .set_interrupting(golem_service_base::error::worker_executor::InterruptKind::Restart)
+            .set_interrupting(golem_common::model::InterruptKind::Restart)
             .await?;
         worker.join_accepted_stops_for_test().await
     });
@@ -17248,6 +17510,7 @@ async fn native_external_tool_session_delivers_stdout_before_input_eof(
                 owner_loads: Default::default(),
                 http_port: 0,
                 extra_env: Default::default(),
+                plugins: Default::default(),
             })
         })),
         ..Default::default()
@@ -23985,6 +24248,7 @@ async fn tool_guest_invocation_id_names_its_public_owner_and_can_call_an_agent(
                 owner_loads: Default::default(),
                 http_port: 0,
                 extra_env: Default::default(),
+                plugins: Default::default(),
             })
         })),
         ..Default::default()
@@ -24072,11 +24336,18 @@ async fn tool_guest_invocation_id_names_its_public_owner_and_can_call_an_agent(
     Ok(())
 }
 
+#[derive(Default)]
+struct BaselineOwnerPlugins {
+    baseline: Vec<golem_common::model::component::InstalledPlugin>,
+    agent: Vec<golem_common::model::component::InstalledPlugin>,
+}
+
 struct BaselineOwnerComponentService {
     inner: Arc<dyn ComponentService>,
     owner_loads: Arc<AtomicUsize>,
     http_port: u16,
     extra_env: BTreeMap<String, String>,
+    plugins: Arc<std::sync::RwLock<BaselineOwnerPlugins>>,
 }
 
 #[async_trait::async_trait]
@@ -24122,6 +24393,7 @@ impl ComponentService for BaselineOwnerComponentService {
                 Default::default(),
                 ComponentProvisionConfig {
                     initial_permissions: permissions,
+                    plugins: self.plugins.read().unwrap().baseline.clone(),
                     env: BTreeMap::from([
                         (
                             "NATIVE_ORDER_HTTP_PORT".to_string(),
@@ -24135,6 +24407,12 @@ impl ComponentService for BaselineOwnerComponentService {
                     ..Default::default()
                 },
             );
+            let mut provisions = component.metadata.agent_type_provision_configs().clone();
+            provisions
+                .get_mut(&AgentTypeName("ToolStreamingCaller".into()))
+                .unwrap()
+                .plugins = self.plugins.read().unwrap().agent.clone();
+            component.metadata = component.metadata.with_provision_configs(provisions);
         }
         Ok(component)
     }
@@ -24383,6 +24661,12 @@ async fn standalone_scheduled_and_cancelled_invocations_survive_restart(
     }
     // Schedule pending entry; restart before due → no execution before the deadline.
     assert_eq!(effects.load(Ordering::SeqCst), 0);
+    fixture.environment.set_tool_deployment(
+        fixture.context.default_environment_id,
+        fixture.tools.component.id,
+        fixture.tools.component.revision,
+        None,
+    );
     drop(executor);
     verify_scheduled_and_cancelled_after_restart(
         deps,
@@ -24510,7 +24794,7 @@ async fn verify_scheduled_and_cancelled_after_restart(
 #[test]
 #[tracing::instrument]
 #[timeout("3m")]
-async fn standalone_unaccepted_owner_rechecks_the_component_tool_activation(
+async fn standalone_invalid_activation_does_not_create_an_owner(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
@@ -24519,14 +24803,7 @@ async fn standalone_unaccepted_owner_rechecks_the_component_tool_activation(
 ) -> anyhow::Result<()> {
     let StandaloneSetup { fixture, executor } =
         StandaloneFixture::start(last_unique_id, deps, provider, caller).await?;
-    let context = &fixture.context;
-    let component = &fixture.tools.component;
-    let deployment = &fixture.tools.deployment;
-    let environment_state = &fixture.environment;
-    let tool_name = ToolName::try_from("streaming").unwrap();
-
-    // A rejected preparation can leave Create without an accepted payload. A retry must check
-    // the actual activation again, rather than admitting a newly deployed host implementation.
+    // Both deployment and canonical-command validation precede the durable Create pin.
     let StandaloneToolCall {
         owned: unaccepted_owner,
         request: mut unaccepted,
@@ -24537,52 +24814,268 @@ async fn standalone_unaccepted_owner_rechecks_the_component_tool_activation(
         .as_mut()
         .unwrap()
         .expected_deployment_revision = Some(999);
+    let error = executor
+        .invoke_agent_session(unaccepted.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error.downcast_ref::<InvocationSessionRejection>().expect("typed rejection").worker_error,
+            Some(WorkerExecutorError::InvalidRequest { details }) if details == "external tool deployment revision does not match"),
+        "{error:#}"
+    );
     assert!(
         executor
-            .invoke_agent_session(unaccepted.clone())
+            .get_worker_metadata(&unaccepted_owner)
             .await
             .is_err()
     );
-    let unaccepted_oplog = executor
-        .get_oplog(&unaccepted_owner, OplogIndex::INITIAL)
-        .await?;
-    assert_eq!(unaccepted_oplog.len(), 1);
-    assert!(matches!(
-        unaccepted_oplog[0].entry,
-        PublicOplogEntry::Create(_)
-    ));
-    let host_deployment = fixture.tools.replaced_by_host(&tool_name);
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        component.id,
-        component.revision,
-        Some(host_deployment.clone()),
+    assert!(
+        executor
+            .stored_oplog(&unaccepted_owner.agent_id)
+            .await
+            .is_empty()
     );
     unaccepted
         .external_tool
         .as_mut()
         .unwrap()
         .expected_deployment_revision = None;
-    let rejected = executor.invoke_agent_session(unaccepted).await.unwrap_err();
+    unaccepted.external_tool.as_mut().unwrap().command_path = vec!["not-a-command".into()];
+    let error = executor.invoke_agent_session(unaccepted).await.unwrap_err();
     assert!(
-        matches!(
-            &rejected.downcast_ref::<InvocationSessionRejection>().expect("typed rejection").worker_error,
-            Some(WorkerExecutorError::InvalidRequest { details }) if details == "standalone durable owners require a component tool"
-        ),
-        "{rejected:#}"
+        matches!(&error.downcast_ref::<InvocationSessionRejection>().expect("typed rejection").worker_error,
+        Some(WorkerExecutorError::InvalidRequest { details }) if details.contains("canonical names")),
+        "{error:#}"
     );
-    assert_eq!(
+    assert!(
         executor
-            .get_oplog(&unaccepted_owner, OplogIndex::INITIAL)
-            .await?,
-        unaccepted_oplog
+            .get_worker_metadata(&unaccepted_owner)
+            .await
+            .is_err()
+    );
+    assert!(
+        executor
+            .stored_oplog(&unaccepted_owner.agent_id)
+            .await
+            .is_empty()
     );
     assert_eq!(fixture.effects.load(Ordering::SeqCst), 0);
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        component.id,
-        component.revision,
-        Some(deployment.clone()),
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn standalone_create_pin_survives_loss_before_pending_and_unavailable_discovery(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let discovery = Arc::new(ReorderedToolActivationService::default());
+    let StandaloneSetup { fixture, executor } = StandaloneFixture::start_with_environment(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        Some(discovery.clone()),
+    )
+    .await?;
+    *discovery.first_deployment.write().unwrap() = Some(Arc::new(fixture.tools.deployment.clone()));
+    discovery.release_first_call();
+    let call = fixture.call(&executor, "create-before-pending", "native-order")?;
+    let mut gate = executor
+        .gate_before_next_oplog_commit(&call.owned.agent_id, |entry| {
+            matches!(entry, OplogEntry::PendingAgentInvocation { .. })
+        })
+        .await;
+    {
+        let accepting = call.attach(&executor);
+        tokio::pin!(accepting);
+        tokio::select! {
+            _ = gate.entered() => {}
+            _ = &mut accepting => panic!("acceptance escaped the Pending commit gate"),
+        }
+    }
+    let before = executor.stored_oplog(&call.owned.agent_id).await;
+    assert_eq!(
+        before.len(),
+        1,
+        "only Create may be durable before acceptance"
+    );
+    let OplogEntry::Create { parameters, .. } = &before[0] else {
+        panic!("missing Create");
+    };
+    let pin = parameters
+        .standalone_tool
+        .as_ref()
+        .expect("standalone pin")
+        .activation
+        .clone();
+    assert_eq!(fixture.effects.load(Ordering::SeqCst), 0);
+    // Refuse the buffered Pending at storage, rather than letting shutdown drain it.
+    take_agent_oplog_over_at_epoch(deps, &fixture.context, &call.owned, 1).await?;
+    gate.release();
+    executor.shutdown_and_wait_for_invocation_loops().await?;
+    assert_eq!(
+        executor.stored_oplog(&call.owned.agent_id).await,
+        before,
+        "shutdown must not commit the unaccepted Pending entry"
+    );
+    drop(executor);
+    discovery.unavailable.store(true, Ordering::SeqCst);
+    let executor = start_with_overrides(deps, &fixture.context, fixture.overrides.clone()).await?;
+    let assigned = executor
+        .client
+        .clone()
+        .assign_shards(AssignShardsRequest {
+            shard_epochs: vec![ShardEpochEntry {
+                shard_id: Some(ProtoShardId { value: 0 }),
+                epoch: 1,
+            }],
+            number_of_shards: 1,
+            revision: 1,
+            incarnation_id: "5eed0000-0000-4000-8000-000000000001".into(),
+            executor_count: 1,
+        })
+        .await?
+        .into_inner();
+    assert!(matches!(
+        assigned.result,
+        Some(assign_shards_response::Result::Success(_))
+    ));
+    let pinned_revision = pin.registered_tool.deployment_revision;
+    let mismatched_revision = pinned_revision.next()?;
+    let mut retry = call.request.clone();
+    retry
+        .external_tool
+        .as_mut()
+        .unwrap()
+        .expected_deployment_revision = Some(mismatched_revision.into());
+    let error = executor
+        .invoke_agent_session(retry.clone())
+        .await
+        .expect_err("Create alone must not bypass expected deployment validation");
+    assert!(
+        matches!(&error.downcast_ref::<InvocationSessionRejection>().expect("typed rejection").worker_error,
+            Some(WorkerExecutorError::InvalidRequest { details }) if details == "external tool deployment revision does not match"),
+        "{error:#}"
+    );
+    assert_eq!(
+        executor.stored_oplog(&call.owned.agent_id).await,
+        before,
+        "a revision mismatch must leave only the winning Create"
+    );
+    assert_eq!(fixture.effects.load(Ordering::SeqCst), 0);
+    assert_eq!(discovery.activation_calls(), 1);
+    retry
+        .external_tool
+        .as_mut()
+        .unwrap()
+        .expected_deployment_revision = Some(pinned_revision.into());
+    let result = executor.invoke_agent_session(retry.clone()).await?;
+    retry
+        .external_tool
+        .as_mut()
+        .unwrap()
+        .expected_deployment_revision = Some(mismatched_revision.into());
+    assert_eq!(
+        executor.invoke_agent_session(retry).await?,
+        result,
+        "an accepted retry must retain its result despite a changed expected revision"
+    );
+    assert_eq!(
+        discovery.activation_calls(),
+        1,
+        "the Create pin bypasses unavailable discovery"
+    );
+    assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        executor
+            .stored_oplog(&call.owned.agent_id)
+            .await
+            .iter()
+            .filter(|entry| matches!(entry, OplogEntry::PendingAgentInvocation { .. }))
+            .count(),
+        1,
+        "accepted retries must not append another Pending"
+    );
+    assert_eq!(
+        standalone_middleware::accepted_activation(&executor, &call.owned).await?,
+        pin
+    );
+    let fresh = fixture.call(&executor, "no-pin-during-discovery-outage", "native-order")?;
+    assert!(fresh.result(&executor).await.is_err());
+    assert!(
+        executor
+            .stored_oplog(&fresh.owned.agent_id)
+            .await
+            .is_empty()
+    );
+    assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn standalone_accepted_revision_precedence_running_and_reconstructed(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let StandaloneSetup { fixture, executor } =
+        StandaloneFixture::start(last_unique_id, deps, provider, caller).await?;
+    let call = fixture.call(&executor, "revision-precedence", "native-order")?;
+    fixture.effect_gate.hold_next.store(true, Ordering::SeqCst);
+    let original = call.attach(&executor).await?;
+    tokio::time::timeout(CHECKPOINT_TIMEOUT, fixture.effect_gate.arrived.notified()).await?;
+    let mut retry = call.request.clone();
+    retry
+        .external_tool
+        .as_mut()
+        .unwrap()
+        .expected_deployment_revision = Some(999);
+    let mut retried_call = fixture.call(&executor, "revision-precedence", "native-order")?;
+    retried_call.request = retry.clone();
+    let follower = retried_call.attach(&executor).await?;
+    fixture.effect_gate.release.notify_one();
+    let result = original.result().await?;
+    assert_eq!(follower.result().await?, result);
+    assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
+
+    executor.shutdown_and_wait_for_invocation_loops().await?;
+    drop(executor);
+    let executor = start_with_overrides(deps, &fixture.context, fixture.overrides.clone()).await?;
+    assert_eq!(executor.invoke_agent_session(retry.clone()).await?, result);
+    assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
+
+    let changed_input = ToolValueInput {
+        value: "native-error".into(),
+    }
+    .into_typed_schema_value()?;
+    retry.external_tool.as_mut().unwrap().input =
+        Some(changed_input.try_into().map_err(anyhow::Error::msg)?);
+    let error = executor.invoke_agent_session(retry).await.unwrap_err();
+    assert_eq!(
+        error
+            .downcast_ref::<InvocationSessionRejection>()
+            .expect("typed rejection")
+            .reason,
+        InvocationRejectionReason::IdempotencyConflict
+    );
+    assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        executor
+            .stored_oplog(&call.owned.agent_id)
+            .await
+            .iter()
+            .filter(|entry| matches!(entry, OplogEntry::PendingAgentInvocation { .. }))
+            .count(),
+        1
     );
     Ok(())
 }
@@ -25351,6 +25844,7 @@ async fn ephemeral_external_tool_owner_converges_and_uses_component_baseline(
                 owner_loads: loads.clone(),
                 http_port,
                 extra_env: Default::default(),
+                plugins: Default::default(),
             })
         })),
         ..Default::default()

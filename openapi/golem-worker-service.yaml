@@ -5668,6 +5668,17 @@ components:
           kind:
             type: string
             enum:
+            - json
+          value:
+            type: string
+      - type: object
+        required:
+        - kind
+        - value
+        properties:
+          kind:
+            type: string
+            enum:
             - uuid
           value:
             type: string
@@ -8021,6 +8032,7 @@ components:
       - $ref: '#/components/schemas/PublicOplogEntry_r#EndParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#CancelledParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#AgentInvocationStartedParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#AgentInvocationReturnedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#AgentInvocationFinishedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#AgentInvocationFailedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#AgentInvocationSettledParams'
@@ -8083,6 +8095,7 @@ components:
           End: '#/components/schemas/PublicOplogEntry_r#EndParams'
           Cancelled: '#/components/schemas/PublicOplogEntry_r#CancelledParams'
           AgentInvocationStarted: '#/components/schemas/PublicOplogEntry_r#AgentInvocationStartedParams'
+          AgentInvocationReturned: '#/components/schemas/PublicOplogEntry_r#AgentInvocationReturnedParams'
           AgentInvocationFinished: '#/components/schemas/PublicOplogEntry_r#AgentInvocationFinishedParams'
           AgentInvocationFailed: '#/components/schemas/PublicOplogEntry_r#AgentInvocationFailedParams'
           AgentInvocationSettled: '#/components/schemas/PublicOplogEntry_r#AgentInvocationSettledParams'
@@ -8222,6 +8235,18 @@ components:
             - AgentInvocationFinished
             example: AgentInvocationFinished
       - $ref: '#/components/schemas/r#AgentInvocationFinishedParams'
+    PublicOplogEntry_r#AgentInvocationReturnedParams:
+      allOf:
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - AgentInvocationReturned
+            example: AgentInvocationReturned
+      - $ref: '#/components/schemas/r#AgentInvocationReturnedParams'
     PublicOplogEntry_r#AgentInvocationSettledParams:
       allOf:
       - type: object
@@ -10204,6 +10229,22 @@ components:
       - type: object
         required:
         - tag
+        properties:
+          tag:
+            type: string
+            enum:
+            - standard-multimodal
+      - type: object
+        required:
+        - tag
+        properties:
+          tag:
+            type: string
+            enum:
+            - task-update
+      - type: object
+        required:
+        - tag
         - value
         properties:
           tag:
@@ -10785,6 +10826,20 @@ components:
           kind:
             type: string
             enum:
+            - json
+          value:
+            type: object
+            properties:
+              metadata:
+                $ref: '#/components/schemas/MetadataEnvelope'
+      - type: object
+        required:
+        - kind
+        - value
+        properties:
+          kind:
+            type: string
+            enum:
             - datetime
           value:
             type: object
@@ -11338,6 +11393,17 @@ components:
           value:
             type: string
             format: uuid
+      - type: object
+        required:
+        - kind
+        - value
+        properties:
+          kind:
+            type: string
+            enum:
+            - json
+          value:
+            type: string
       - type: object
         required:
         - kind
@@ -12232,6 +12298,28 @@ components:
         consumedFuel:
           type: integer
           format: int64
+        componentRevision:
+          type: integer
+          format: uint64
+    r#AgentInvocationReturnedParams:
+      type: object
+      title: r#AgentInvocationReturnedParams
+      required:
+      - timestamp
+      - invocationId
+      - result
+      - componentRevision
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        invocationId:
+          type: string
+          format: uuid
+        result:
+          $ref: '#/components/schemas/TypedSchemaValue'
+        methodName:
+          type: string
         componentRevision:
           type: integer
           format: uint64

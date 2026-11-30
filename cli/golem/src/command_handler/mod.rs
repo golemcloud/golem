@@ -14,20 +14,24 @@
 
 use anyhow::{Context as _, anyhow, bail};
 use clap_verbosity_flag::Verbosity;
+use golem_cli::LOG_FILTER_ENV_VAR;
 use golem_cli::command::server::{RunArgs, ServerSubcommand};
 use golem_cli::command_handler::{CommandHandlerHooks, Handlers};
 use golem_cli::config::{DEFAULT_LOCAL_CUSTOM_REQUEST_PORT, DEFAULT_LOCAL_MCP_PORT};
 use golem_cli::context::Context;
 use golem_cli::error::NonSuccessfulExit;
 use golem_cli::fs;
-use golem_cli::log::{LogColorize, log_warn_action};
+use golem_cli::log::{LogColorize, Output as CliOutput, log_warn_action, set_log_output};
 use golem_cli::model::app::ResolvedLocalServer;
+use golem_common::tracing::{Output, TracingConfig, filter};
 use golem_registry_service::services::builtin_artifact::BuiltinArtifactShutdown;
 use golem_worker_executor::services::shutdown::{SHUTDOWN_GRACE, Shutdown};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
+use tracing_subscriber::{EnvFilter, filter::Directive};
 
 use crate::compat::map_local_server_startup_error;
 use crate::config::{GolemServerConfig, SnapshotRepositoryKeySource, load_server_config};
@@ -36,14 +40,23 @@ use crate::well_known_secrets::check_exposure;
 
 pub struct ServerCommandHandler;
 
-impl CommandHandlerHooks for ServerCommandHandler {
-    async fn handler_server_commands(
+impl ServerCommandHandler {
+    async fn handle_with_tracing<G>(
         &self,
         ctx: Arc<Context>,
         subcommand: ServerSubcommand,
+        verbosity: Verbosity,
+        initialize: impl FnOnce(&TracingConfig, &dyn Fn(Output) -> filter::Boxed) -> G,
     ) -> anyhow::Result<()> {
         match subcommand {
             ServerSubcommand::Run { args } => {
+                set_log_output(if verbosity.tracing_level().is_none() {
+                    CliOutput::BufferedUntilErr
+                } else if ctx.format().is_structured() {
+                    CliOutput::Stderr
+                } else {
+                    CliOutput::Stdout
+                });
                 if !ctx.server_no_limit_change() {
                     let file_limit_increase_result = rlimit::increase_nofile_limit(1000000);
                     debug!(
@@ -69,6 +82,69 @@ impl CommandHandlerHooks for ServerCommandHandler {
                     &args,
                     SnapshotRepositoryKeySource::DataDir,
                 )?;
+                check_exposure(&config)?;
+                if config.logging.file.enabled
+                    && let Some(file_name) = &config.logging.file_name
+                {
+                    let log_path = Path::new(config.logging.file_dir.as_deref().unwrap_or("."))
+                        .join(file_name);
+                    if let Some(parent) = log_path.parent() {
+                        std::fs::create_dir_all(parent)
+                            .context("Failed to create the server log directory")?;
+                    }
+                }
+                let rust_log = std::env::var(EnvFilter::DEFAULT_ENV).unwrap_or_default();
+                let defaults = if rust_log
+                    .split(',')
+                    .filter(|entry| !entry.is_empty())
+                    .any(|entry| entry.parse::<Directive>().is_ok())
+                {
+                    ""
+                } else {
+                    "info"
+                };
+                let rmcp_default = if verbosity.is_present() && verbosity.tracing_level().is_none()
+                {
+                    ""
+                } else {
+                    "rmcp=warn"
+                };
+                // Keep the original text so span-field matchers retain their types.
+                let mut ordinary_filter = EnvFilter::builder()
+                    .parse_lossy(format!("{defaults},{rmcp_default},{rust_log}"));
+                if verbosity.is_present() {
+                    ordinary_filter = ordinary_filter.add_directive(
+                        verbosity
+                            .tracing_level()
+                            .map_or("off", |level| level.as_str())
+                            .parse()
+                            .expect("tracing levels are valid directives"),
+                    );
+                }
+                let ordinary_filter = std::env::var(LOG_FILTER_ENV_VAR)
+                    .unwrap_or_default()
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|entry| !entry.is_empty())
+                    .fold(ordinary_filter, |filter, entry| {
+                        match entry.parse::<Directive>() {
+                            Ok(directive) => filter.add_directive(directive),
+                            Err(err) => {
+                                let _ = writeln!(
+                                    golem_cli::log::tracing_writer(),
+                                    "Ignoring invalid {LOG_FILTER_ENV_VAR} directive '{entry}': {err}"
+                                );
+                                filter
+                            }
+                        }
+                    });
+                let make_filter = |output| -> filter::Boxed {
+                    match output {
+                        Output::Otlp => filter::for_all_outputs::DEFAULT_ENV(output),
+                        _ => Box::new(ordinary_filter.clone()),
+                    }
+                };
+                let _tracer = initialize(&config.logging, &make_filter);
                 let data_dir = config.data_dir.clone();
 
                 // A single pinned signal future is shared by both phases below, so the
@@ -138,6 +214,20 @@ impl CommandHandlerHooks for ServerCommandHandler {
                 clean_server_data_dir(&ctx, &config).await
             }
         }
+    }
+}
+
+impl CommandHandlerHooks for ServerCommandHandler {
+    async fn handler_server_commands(
+        &self,
+        ctx: Arc<Context>,
+        subcommand: ServerSubcommand,
+        verbosity: Verbosity,
+    ) -> anyhow::Result<()> {
+        self.handle_with_tracing(ctx, subcommand, verbosity, |logging, make_filter| {
+            golem_common::tracing::init_tracing(logging, make_filter)
+        })
+        .await
     }
 
     async fn run_server() -> anyhow::Result<()> {
@@ -362,158 +452,4 @@ mod signals {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use golem_cli::model::app_raw::LocalServer;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use test_r::test;
-
-    fn local_server(value: LocalServer) -> ResolvedLocalServer {
-        ResolvedLocalServer::from_raw_with_base_dir(&value, Path::new("/tmp/test-app"))
-    }
-
-    #[test]
-    async fn server_shutdown_waits_for_tracked_cleanup() {
-        let shutdown = Shutdown::new();
-        let cleanup_finished = Arc::new(AtomicBool::new(false));
-        let cleanup_finished_clone = cleanup_finished.clone();
-        let shutdown_token = shutdown.token();
-        shutdown.spawn(async move {
-            shutdown_token.cancelled().await;
-            tokio::task::yield_now().await;
-            cleanup_finished_clone.store(true, Ordering::Release);
-        });
-
-        shutdown_golem_services(&mut JoinSet::new(), &shutdown).await;
-
-        assert!(cleanup_finished.load(Ordering::Acquire));
-    }
-
-    #[test]
-    fn subdomain_ports_match_when_bound_ports_equal_manifest_or_default_ports() {
-        let manifest = local_server(LocalServer {
-            custom_request_port: Some(9008),
-            ..LocalServer::default()
-        });
-        let ports = StartupPorts {
-            router_port: 9881,
-            custom_request_port: 9008,
-            mcp_port: DEFAULT_LOCAL_MCP_PORT,
-        };
-
-        assert_eq!(subdomain_port_mismatches(Some(&manifest), &ports), vec![]);
-    }
-
-    #[test]
-    fn subdomain_ports_use_defaults_without_local_server_section() {
-        // e.g. `--custom-request-port 0` in an app whose manifest has no `localServer`
-        let ports = StartupPorts {
-            router_port: 9881,
-            custom_request_port: 41235,
-            mcp_port: DEFAULT_LOCAL_MCP_PORT,
-        };
-
-        assert_eq!(
-            subdomain_port_mismatches(None, &ports),
-            vec![SubdomainPortMismatch {
-                deployment_kind: "HTTP API",
-                manifest_field: "localServer.customRequestPort",
-                flag: "--custom-request-port",
-                expanded_port: DEFAULT_LOCAL_CUSTOM_REQUEST_PORT,
-                bound_port: 41235,
-            }]
-        );
-    }
-
-    #[test]
-    fn subdomain_ports_mismatch_when_bound_ports_differ() {
-        let manifest = local_server(LocalServer {
-            custom_request_port: Some(9008),
-            ..LocalServer::default()
-        });
-        // e.g. `--custom-request-port 0 --mcp-port 0`, OS-assigned ports
-        let ports = StartupPorts {
-            router_port: 9881,
-            custom_request_port: 41235,
-            mcp_port: 41236,
-        };
-
-        assert_eq!(
-            subdomain_port_mismatches(Some(&manifest), &ports),
-            vec![
-                SubdomainPortMismatch {
-                    deployment_kind: "HTTP API",
-                    manifest_field: "localServer.customRequestPort",
-                    flag: "--custom-request-port",
-                    expanded_port: 9008,
-                    bound_port: 41235,
-                },
-                SubdomainPortMismatch {
-                    deployment_kind: "MCP",
-                    manifest_field: "localServer.mcpPort",
-                    flag: "--mcp-port",
-                    expanded_port: DEFAULT_LOCAL_MCP_PORT,
-                    bound_port: 41236,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn clean_rejects_filesystem_root() {
-        let current_dir = std::env::current_dir().unwrap();
-        let root = current_dir.ancestors().last().unwrap();
-
-        let error = resolve_clean_data_dir(root).unwrap_err();
-
-        assert!(
-            error
-                .to_string()
-                .contains("Refusing to clean filesystem root")
-        );
-    }
-
-    #[test]
-    fn clean_resolves_relative_data_dir() {
-        let data_dir = resolve_clean_data_dir(Path::new("local-server-data")).unwrap();
-
-        assert!(data_dir.is_absolute());
-        assert!(data_dir.ends_with(Path::new("local-server-data")));
-
-        let absolute_data_dir = std::env::current_dir().unwrap().join("local-server-data");
-        assert_eq!(
-            resolve_clean_data_dir(&absolute_data_dir).unwrap(),
-            absolute_data_dir
-        );
-    }
-
-    #[cfg(unix)]
-    mod unix {
-        use super::*;
-        use test_r::test;
-
-        #[test]
-        fn clean_resolves_intermediate_symlink_without_following_final_symlink() {
-            use std::os::unix::fs::symlink;
-
-            let test_root = std::env::temp_dir()
-                .join(format!("golem-clean-symlink-test-{}", std::process::id()));
-            let actual_parent = test_root.join("actual");
-            let intermediate_link = test_root.join("intermediate-link");
-            let final_link = actual_parent.join("final-link");
-            std::fs::create_dir_all(&actual_parent).unwrap();
-            symlink(&actual_parent, &intermediate_link).unwrap();
-            symlink(actual_parent.join("final-target"), &final_link).unwrap();
-
-            let resolved_intermediate =
-                resolve_clean_data_dir(&intermediate_link.join("data")).unwrap();
-            let resolved_final = resolve_clean_data_dir(&final_link).unwrap();
-            let canonical_parent = std::fs::canonicalize(&actual_parent).unwrap();
-
-            assert_eq!(resolved_intermediate, canonical_parent.join("data"));
-            assert_eq!(resolved_final, canonical_parent.join("final-link"));
-
-            std::fs::remove_dir_all(&test_root).unwrap();
-        }
-    }
-}
+mod tests;
