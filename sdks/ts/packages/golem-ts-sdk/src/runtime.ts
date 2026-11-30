@@ -60,7 +60,9 @@ import {
   SnapshotError,
   validatePartName,
 } from './snapshot';
-import { compileSchema } from './schema/adapter';
+import { compileSchema, compileSchemaWithMarkers } from './schema/adapter';
+import { fromCanonicalJson, toCanonicalJson } from './schema/render';
+import type { JsonValue } from './schema/ref';
 import { SchemaCodec, SchemaValueWriter, invocationSchemaValueReader } from './schema/codec';
 import { StandardSchemaV1 } from './schema/standardSchema';
 import type {
@@ -194,6 +196,8 @@ export interface AgentRuntime {
   >;
   configAccessor(): ReturnType<typeof buildConfigAccessor>;
   snapshotStateSchema?: StandardSchemaV1;
+  /** Codec of a state schema that holds an SDK marker, such as `s.principalRef()`. */
+  snapshotStateCodec?: SchemaCodec;
   multipartSnapshotSchema?: StandardSchemaV1;
 }
 
@@ -311,6 +315,8 @@ export function registerAgentType(
     configDeclarations,
     configTree,
     snapshotStateSchema,
+    snapshotStateCodec:
+      snapshotStateSchema === undefined ? undefined : compileSchemaWithMarkers(snapshotStateSchema),
     multipartSnapshotSchema,
     readId: compileNamedInputReader(idCodecs),
     runtimeMethods: new Map(
@@ -974,8 +980,11 @@ class ResolvedAgentImpl {
       assertNoNestedSnapshotResources(val, k);
     }
 
-    const state = await validateSnapshotState(this.reg.snapshotStateSchema, ordinary, true);
-    const encodedState = encodeSnapshotState(state);
+    const encodedState = this.reg.snapshotStateCodec
+      ? encodeCodecSnapshotState(this.reg.snapshotStateCodec, ordinary)
+      : encodeSnapshotState(
+          await validateSnapshotState(this.reg.snapshotStateSchema, ordinary, true),
+        );
 
     const stateJson = new TextEncoder().encode(JSON.stringify(encodedState));
     if (databaseParts.length === 0) {
@@ -1003,6 +1012,31 @@ function assertNoNestedSnapshotResources(
     assertNoNestedSnapshotResources(nested, `${path}.${key}`, ancestors);
   }
   ancestors.delete(value);
+}
+
+/**
+ * Encode snapshot state through the codec of its schema, as canonical JSON. A
+ * `PrincipalRef` field becomes the record `{ issuer, subject }`.
+ */
+function encodeCodecSnapshotState(codec: SchemaCodec, state: Record<string, unknown>): JsonValue {
+  const declared = new Set((codec.fields ?? []).map((field) => field.name));
+  const undeclared = Object.keys(state).filter((key) => !declared.has(key));
+  if (undeclared.length > 0) {
+    throw `snapshot state contains undeclared fields: ${undeclared.join(', ')}`;
+  }
+  try {
+    return toCanonicalJson(codec.graph, codec.graph.root, codec.toValue(state));
+  } catch (e) {
+    throw `snapshot state does not match its declared schema: ${errorMessage(e)}`;
+  }
+}
+
+/** Decode canonical JSON snapshot state through the codec of its schema. */
+function decodeCodecSnapshotState(codec: SchemaCodec, json: JsonValue): Record<string, unknown> {
+  return codec.fromValue(fromCanonicalJson(codec.graph, codec.graph.root, json)) as Record<
+    string,
+    unknown
+  >;
 }
 
 /**
@@ -1203,6 +1237,11 @@ export function registerAgentInitiator(
                 agentId: resolved.val.agentId,
                 config,
               }),
+            );
+          } else if (reg.snapshotStateCodec) {
+            state = decodeCodecSnapshotState(
+              reg.snapshotStateCodec,
+              JSON.parse(new TextDecoder().decode(bytes)),
             );
           } else if (reg.snapshotStateSchema) {
             state = await validateSnapshotState(

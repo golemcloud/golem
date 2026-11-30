@@ -11,6 +11,8 @@ import type { ResolvedAgent, SnapshotTransport } from '../src/internal/resolvedA
 import type { SnapshotDatabases } from '../src/internal/databaseSnapshot';
 import { selectSelfAgent, SELF_AGENT_ID } from './selfAgentTestSupport';
 import { anonymousContext } from './callerTestSupport';
+import { PrincipalRef } from '../src/caller';
+import { s } from '../src/schema/markers';
 
 type Resolved = ResolvedAgent;
 
@@ -277,6 +279,70 @@ defineAgent({
 });
 
 describe('snapshot — typed state', () => {
+  it('restores state-held PrincipalRef values without converting ordinary records', async () => {
+    const original = new PrincipalRef('https://login.example/', 'Subject-1');
+    const other = new PrincipalRef('https://other.example/', 'Subject-2');
+    const name = 'PrincipalSnapshot';
+    defineAgent({
+      name,
+      id: { name: z.string() },
+      snapshotting: {
+        state: z.object({
+          creator: s.principalRef(),
+          nested: z.object({ approver: s.principalRef() }),
+          ordinary: z.object({ issuer: z.string(), subject: z.string() }),
+        }),
+      },
+      methods: { check: method({ input: {}, returns: z.void() }) },
+    }).implement({
+      init: () => ({
+        creator: original,
+        nested: { approver: other },
+        ordinary: { issuer: 'https://login.example/', subject: 'Subject-1' },
+      }),
+      methods: {
+        check() {
+          expect(this.creator).toBeInstanceOf(PrincipalRef);
+          expect(this.creator.equals(new PrincipalRef('https://login.example/', 'Subject-1'))).toBe(
+            true,
+          );
+          expect(this.creator.equals(new PrincipalRef('https://login.example', 'Subject-1'))).toBe(
+            false,
+          );
+          expect(this.creator.equals(new PrincipalRef('https://login.example/', 'subject-1'))).toBe(
+            false,
+          );
+          expect(this.nested.approver).toBeInstanceOf(PrincipalRef);
+          expect(this.nested.approver.equals(other)).toBe(true);
+          expect(Object.getPrototypeOf(this.ordinary)).toBe(Object.prototype);
+        },
+      },
+    });
+    const snapshot = simpleSnapshot(await (await initiate(name)).saveSnapshot());
+    expect(jsonOf(snapshot.data)).toEqual({
+      creator: { issuer: 'https://login.example/', subject: 'Subject-1' },
+      nested: {
+        approver: { issuer: 'https://other.example/', subject: 'Subject-2' },
+      },
+      ordinary: { issuer: 'https://login.example/', subject: 'Subject-1' },
+    });
+    const restored = await restore(name, snapshot.data);
+    expect(
+      await restored.invoke('check', schemaValueToWit(v.record([])), anonymousContext),
+    ).toEqual({ tag: 'ok', val: undefined });
+    await expect(
+      restore(
+        name,
+        new TextEncoder().encode(
+          JSON.stringify({
+            ...jsonOf(snapshot.data),
+            creator: { issuer: 'https://login.example/', subject: 42 },
+          }),
+        ),
+      ),
+    ).rejects.toThrow('restoration failed');
+  });
+
   it.each(['config', 'getId'])(
     'rejects the reserved top-level state field %s during initialization and restoration',
     async (key) => {

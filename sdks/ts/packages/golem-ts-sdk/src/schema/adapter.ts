@@ -55,6 +55,24 @@ export function compileSchema(schema: unknown): SchemaCodec {
   );
 }
 
+let markersCompiled = 0;
+
+/**
+ * Compile `schema` when it contains an SDK marker at any depth, else `undefined`.
+ * A vendor validator cannot run a nested marker, so such a schema needs the codec.
+ * A schema the walkers cannot compile also yields `undefined`.
+ */
+export function compileSchemaWithMarkers(schema: unknown): SchemaCodec | undefined {
+  const before = markersCompiled;
+  let codec: SchemaCodec;
+  try {
+    codec = compileSchema(schema);
+  } catch {
+    return undefined;
+  }
+  return markersCompiled > before ? codec : undefined;
+}
+
 /**
  * The cycle-aware recursive entry point walkers call for child schemas: it
  * carries the shared {@link RecursionRegistry} so a recursive back-reference
@@ -67,6 +85,7 @@ function compileSchemaWith(schema: unknown, registry: RecursionRegistry): Schema
   // can express WIT kinds Standard Schema can't. Intercept them BEFORE the
   // vendor dispatch; non-markers fall through to the per-vendor walker path.
   if (isMarkerSchema(schema)) {
+    markersCompiled++;
     return withSourceSchema(schema[WIT_MARKER](recurse), schema);
   }
   if (!isStandardSchema(schema)) {
