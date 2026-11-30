@@ -192,9 +192,13 @@ changes, and the entry was future at the last one, so delivery adds a durable ta
 `RunningWorkers` before the start: the wake is acknowledged once the start begins, and a crash
 before `AgentInvocationStarted` must still be recovered. Cancellation through the invocation
 handle (`golem::rpc::invocation::cancel`, `Rpc::invocation_handle`) authorizes the persisted
-starter of the invocation or a caller with the `CancelInvocation` permission, commits pending removal before removing the wake, and shares the
-instance mutex with the committed pending-to-started transition. If
-cancellation wins, selected-but-not-started work is skipped without executing. The
+starter of the invocation or a caller with the `CancelInvocation` permission. The starter check
+compares the immediate principal; for a tool starter it also compares the original principal,
+because every user of a tool shares the tool's principal. An anonymous original equals no
+principal, so such a tool starter is reached only with management permission. Cancellation
+commits pending removal before removing the wake, and shares the instance mutex with the
+committed pending-to-started transition. If cancellation wins, selected-but-not-started work is
+skipped without executing. The
 `CancelPendingInvocation` entry retains the key in invocation-result membership, so a same-key
 schedule retry cannot restore the pending entry, even after restart or recent-index eviction.
 Result lookup reports cancellation rather than a successful execution. Cancelling an invocation

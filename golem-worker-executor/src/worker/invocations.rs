@@ -16,6 +16,7 @@
 //! oplog. Nothing here is stored besides the per-invocation entries that the status fold keeps.
 
 use crate::worker::*;
+use golem_common::model::caller::Principal;
 use golem_common::model::oplog::OplogErrorKind;
 use golem_common::model::{
     AgentStatus, AgentStatusRecord, InvocationEnd, InvocationId, InvocationOperation,
@@ -132,21 +133,24 @@ impl InvocationListEntry {
 }
 
 impl<Ctx: WorkerCtx> Worker<Ctx> {
-    /// Checks the persisted immediate starter, not the holder of an invocation ID, with the
-    /// identity that scheduled cancellation compares: the principal's pair, which names the
-    /// starter's incarnation. The caller comes from the authenticated calling host; guest input
-    /// must not supply it.
+    /// Checks the persisted starter, not the holder of an invocation ID. The immediate principals
+    /// are compared by their pairs; an agent's pair names the starter's incarnation. Every user
+    /// of a tool shares the tool's principal, so for a tool starter the original principals must
+    /// also be equal: one user's tool run never reaches an invocation that another user's run
+    /// started. An anonymous original equals no principal, so a tool starter with an anonymous
+    /// original is reached only with management permission. The caller comes from the
+    /// authenticated calling host; guest input must not supply it.
     pub async fn invocation_was_started_by(
         &self,
         key: &InvocationId,
-        caller: &golem_common::model::caller::Principal,
+        caller: &Caller,
     ) -> Result<bool, WorkerExecutorError> {
         self.get_pinned_status().await?;
         let payload = self.accepted_invocation_payload(key).await?;
         Ok(matches!(
             payload,
             Some(AgentInvocationPayload::AgentMethod { caller: accepted, .. })
-                if accepted.immediate.equals(caller)
+                if is_same_starter(&accepted, caller)
         ))
     }
 
@@ -746,6 +750,12 @@ fn keep_latest(
             results.insert(key, position);
         }
     }
+}
+
+fn is_same_starter(accepted: &Caller, caller: &Caller) -> bool {
+    accepted.immediate.equals(&caller.immediate)
+        && (!matches!(accepted.immediate, Principal::Tool(_))
+            || accepted.original.equals(&caller.original))
 }
 
 #[cfg(test)]

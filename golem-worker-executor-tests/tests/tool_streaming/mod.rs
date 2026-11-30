@@ -24286,7 +24286,7 @@ async fn standalone_tool_owner_converges_and_recovers_without_repeating_effects(
                     agent_id: Some(owned.agent_id.into()),
                     environment_id: Some(owned.environment_id.into()),
                     invocation_id: Some(call.invocation_id.0.into()),
-                    caller: Some(handle_caller.clone().into()),
+                    caller: Some(Caller::entry(handle_caller.clone()).into()),
                     auth_ctx: Some(golem_service_base::model::auth::AuthCtx::System.into()),
                     operation: operation as i32,
                 },

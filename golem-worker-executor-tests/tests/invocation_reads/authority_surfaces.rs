@@ -21,6 +21,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
 use golem_common::model::OwnedAgentId;
 use golem_common::model::account::AccountEmail;
 use golem_common::model::application::ApplicationName;
+use golem_common::model::caller::Caller;
 use golem_common::model::card::owner::{AgentOwnerLeafPattern, AgentOwnerPattern};
 use golem_common::model::card::recipient::RecipientPattern;
 use golem_common::model::card::{
@@ -116,7 +117,18 @@ async fn operate(
     operation: Operation,
     auth: &AuthCtx,
 ) -> anyhow::Result<response::Result> {
-    let caller = super::agent_principal(executor, caller).await?;
+    let caller = Caller::entry(super::agent_principal(executor, caller).await?);
+    operate_as(executor, target, &caller, key, operation, auth).await
+}
+
+async fn operate_as(
+    executor: &TestWorkerExecutor,
+    target: &OwnedAgentId,
+    caller: &Caller,
+    key: InvocationId,
+    operation: Operation,
+    auth: &AuthCtx,
+) -> anyhow::Result<response::Result> {
     Ok(executor
         .client
         .clone()
@@ -124,7 +136,7 @@ async fn operate(
             agent_id: Some(target.agent_id.into()),
             environment_id: Some(target.environment_id.into()),
             invocation_id: Some(key.0.into()),
-            caller: Some(caller.into()),
+            caller: Some(caller.clone().into()),
             auth_ctx: Some(auth.clone().into()),
             operation: operation as i32,
         })
@@ -459,5 +471,93 @@ async fn a_handle_request_from_a_user_is_an_invalid_request(
             );
         }
     }
+    Ok(())
+}
+
+/// Every user of a tool shares the tool's principal. A handle from one user's tool run is
+/// denied an invocation that another user started through the same tool, as a run of another
+/// tool is, while the run of the starting user reaches it. Anonymous users cannot be told apart,
+/// so an invocation that an anonymous user started through a tool is reached only with
+/// management permission, even by an identical caller.
+#[test]
+#[timeout("4m")]
+async fn a_tool_starter_is_the_tool_and_its_original_user(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let (executor, target, _starter, _other, _key, _other_key) =
+        setup(&context, deps, fixture).await?;
+    let tool = callers::tool_principal(target.environment_id, "shared-tool");
+    let alice = callers::user("https://idp.example", "alice").propagate(tool.clone());
+    let bob = callers::user("https://idp.example", "bob").propagate(tool.clone());
+    let alice_through_other_tool = callers::user("https://idp.example", "alice")
+        .propagate(callers::tool_principal(target.environment_id, "other-tool"));
+    let anonymous = callers::anonymous().propagate(tool);
+    let key = InvocationId(uuid::Uuid::new_v4());
+    let anonymous_key = InvocationId(uuid::Uuid::new_v4());
+    let worker = executor.active_agent(&target).await.unwrap().primary();
+    for (starter, key) in [(&alice, key), (&anonymous, anonymous_key)] {
+        worker
+            .schedule_invocation(
+                AgentInvocation::AgentMethod {
+                    idempotency_key: key,
+                    method_name: "inc_global_by".to_string(),
+                    input: data_value!(4242u64).into_parts().1.try_into().unwrap(),
+                    allow_streams: false,
+                    invocation_context: InvocationContextStack::fresh(),
+                    caller: starter.clone(),
+                    scope_card: None,
+                },
+                jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
+            )
+            .await?;
+    }
+    drop(worker);
+
+    let empty = surface_auth(context.account_id, &target, &[], &[]);
+    for operation in [Operation::Status, Operation::Await, Operation::Cancel] {
+        for caller in [&bob, &alice_through_other_tool] {
+            assert_denied(operate_as(&executor, &target, caller, key, operation, &empty).await?);
+        }
+        assert_denied(
+            operate_as(
+                &executor,
+                &target,
+                &anonymous,
+                anonymous_key,
+                operation,
+                &empty,
+            )
+            .await?,
+        );
+    }
+    assert_success(
+        operate_as(&executor, &target, &alice, key, Operation::Status, &empty).await?,
+        success::Result::Status(InvocationLifecycleState::Scheduled as i32),
+    );
+    assert_success(
+        operate_as(&executor, &target, &alice, key, Operation::Cancel, &empty).await?,
+        success::Result::Cancelled(true),
+    );
+    let viewer = surface_auth(
+        context.account_id,
+        &target,
+        &[(AgentVerb::View, anonymous_key)],
+        &[],
+    );
+    assert_success(
+        operate_as(
+            &executor,
+            &target,
+            &anonymous,
+            anonymous_key,
+            Operation::Status,
+            &viewer,
+        )
+        .await?,
+        success::Result::Status(InvocationLifecycleState::Scheduled as i32),
+    );
     Ok(())
 }

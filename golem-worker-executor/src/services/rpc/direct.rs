@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::*;
-use golem_common::model::caller::{Caller, Principal};
+use golem_common::model::caller::Caller;
 
 impl<Ctx: WorkerCtx> Clone for DirectWorkerInvocationRpc<Ctx> {
     fn clone(&self) -> Self {
@@ -381,7 +381,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
     async fn invocation_handle(
         &self,
         invocation_id: &golem_common::model::OwnedInvocationId,
-        caller: &Principal,
+        caller: &Caller,
         operation: InvocationHandleOperation,
         auth: &AuthCtx,
     ) -> Result<InvocationHandleSuccess, WorkerExecutorError> {
@@ -396,7 +396,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
             ));
         }
         let target = OwnedAgentId::new(
-            super::invocation_handle_environment(caller)?,
+            super::invocation_handle_environment(&caller.immediate)?,
             super::invocation_handle_owner(invocation_id)?,
         );
         if self.shard_service().check_worker(&target.agent_id).is_err() {

@@ -322,7 +322,7 @@ async fn observe<U: Send + 'static, Ctx: WorkerCtx>(
 ) -> Result<Observed, golem_service_base::error::worker_executor::InterruptKind> {
     let (rpc, caller) = with_import_access(accessor, |mut access| {
         let ctx = access.get();
-        (ctx.rpc(), ctx.outgoing_caller().immediate)
+        (ctx.rpc(), ctx.outgoing_caller())
     });
     suspendable(accessor, async move {
         rpc.invocation_handle(id, &caller, operation, &auth).await

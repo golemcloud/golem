@@ -328,7 +328,7 @@ impl Rpc for ActivatingRpc {
     async fn invocation_handle(
         &self,
         _invocation_id: &golem_common::model::OwnedInvocationId,
-        _caller: &golem_common::model::caller::Principal,
+        _caller: &golem_common::model::caller::Caller,
         _operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         _auth: &AuthCtx,
     ) -> Result<
@@ -441,7 +441,7 @@ impl Rpc for RecordingScopeCardRpc {
     async fn invocation_handle(
         &self,
         _invocation_id: &golem_common::model::OwnedInvocationId,
-        _caller: &golem_common::model::caller::Principal,
+        _caller: &golem_common::model::caller::Caller,
         _operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         _auth: &AuthCtx,
     ) -> Result<

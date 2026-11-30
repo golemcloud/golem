@@ -36,7 +36,7 @@ impl<Ctx: WorkerCtx> DirectWorkerInvocationRpc<Ctx> {
         &self,
         target: &OwnedAgentId,
         invocation_id: &golem_common::model::OwnedInvocationId,
-        caller: &Principal,
+        caller: &Caller,
         operation: InvocationHandleOperation,
         auth: &AuthCtx,
     ) -> Result<InvocationHandleSuccess, WorkerExecutorError> {
@@ -74,7 +74,7 @@ impl<Ctx: WorkerCtx> DirectWorkerInvocationRpc<Ctx> {
         &self,
         target: &OwnedAgentId,
         key: &InvocationId,
-        caller: &Principal,
+        caller: &Caller,
         management_authorization: impl Future<Output = Result<A, RpcError>>,
     ) -> Result<HandleAccess<Ctx>, WorkerExecutorError> {
         match Worker::get_exact_existing_suspended(self, target).await {
@@ -115,7 +115,7 @@ async fn managed<A>(
 async fn prove_starter<Ctx: WorkerCtx, A>(
     worker: &Arc<Worker<Ctx>>,
     key: &InvocationId,
-    caller: &Principal,
+    caller: &Caller,
     management_authorization: impl Future<Output = Result<A, RpcError>>,
 ) -> Result<(), WorkerExecutorError> {
     match worker.invocation_was_started_by(key, caller).await {

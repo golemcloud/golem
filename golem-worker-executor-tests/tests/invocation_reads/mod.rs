@@ -22,6 +22,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
 };
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::AgentTypeName;
+use golem_common::model::caller::Caller;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::{AgentInvocation, IdempotencyKey, InvocationId};
 use golem_common::{agent_key, data_value};
@@ -143,7 +144,7 @@ pub async fn handle_operation(
                 agent_id: Some(target.agent_id.into()),
                 environment_id: Some(target.environment_id.into()),
                 invocation_id: Some(key.0.into()),
-                caller: Some(caller.into()),
+                caller: Some(Caller::entry(caller).into()),
                 auth_ctx: Some(AuthCtx::System.into()),
                 operation: operation as i32,
             },

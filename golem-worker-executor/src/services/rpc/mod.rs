@@ -139,15 +139,15 @@ fn invocation_handle_owner(
 
 #[async_trait]
 pub trait Rpc: Send + Sync {
-    /// Observes or cancels an existing accepted invocation in the caller's environment. The
-    /// target answers only its recorded immediate starter, compared with `caller` as scheduled
-    /// cancellation compares it, or a caller with the applicable management permission; any
-    /// other caller is denied before anything about the owner or invocation is answered. Never
-    /// creates, starts or resumes the owner and never admits work.
+    /// Observes or cancels an existing accepted invocation in the environment of the caller's
+    /// immediate principal. The target answers only its recorded starter, or a caller with the
+    /// applicable management permission; any other caller is denied before anything about the
+    /// owner or invocation is answered. Never creates, starts or resumes the owner and never
+    /// admits work.
     async fn invocation_handle(
         &self,
         invocation_id: &golem_common::model::OwnedInvocationId,
-        caller: &Principal,
+        caller: &Caller,
         operation: InvocationHandleOperation,
         auth: &AuthCtx,
     ) -> Result<InvocationHandleSuccess, WorkerExecutorError>;

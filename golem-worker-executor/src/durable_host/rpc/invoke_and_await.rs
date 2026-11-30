@@ -39,7 +39,7 @@ use crate::services::rpc::{Rpc, RpcError as InternalRpcError};
 use crate::workerctx::WorkerCtx;
 use golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation;
 use golem_common::model::agent::InvocationFreshnessDisposition;
-use golem_common::model::caller::Principal;
+use golem_common::model::caller::Caller;
 use golem_common::model::card::ScopeCard;
 use golem_common::model::durable_stream::StreamInvocationId;
 use golem_common::model::invocation_context::SpanId;
@@ -523,7 +523,7 @@ struct PendingWithdrawal {
 struct Withdrawal {
     rpc: Arc<dyn Rpc>,
     invocation_id: OwnedInvocationId,
-    caller: Principal,
+    caller: Caller,
     auth_ctx: AuthCtx,
     streams: Option<StreamSession>,
     teardown: TeardownProbe,
@@ -539,7 +539,7 @@ impl PendingWithdrawal {
     ) -> Self {
         let (rpc, caller) = with_import_access(accessor, |mut access| {
             let ctx = access.get();
-            (ctx.rpc(), ctx.outgoing_caller().immediate)
+            (ctx.rpc(), ctx.outgoing_caller())
         });
         Self {
             armed: Some(Withdrawal {

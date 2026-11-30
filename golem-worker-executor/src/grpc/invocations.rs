@@ -257,12 +257,14 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         use golem_common::model::OwnedInvocationId;
         let target = extract_owned_agent_id(&request, |r| &r.agent_id, |r| &r.environment_id)?;
         self.ensure_worker_belongs_to_this_executor(&target)?;
-        let caller: golem_common::model::caller::Principal = request
+        let caller: golem_common::model::caller::Caller = request
             .caller
             .ok_or_else(|| WorkerExecutorError::invalid_request("caller not found"))?
             .try_into()
             .map_err(WorkerExecutorError::invalid_request)?;
-        if crate::services::rpc::invocation_handle_environment(&caller)? != target.environment_id {
+        if crate::services::rpc::invocation_handle_environment(&caller.immediate)?
+            != target.environment_id
+        {
             return Err(WorkerExecutorError::invalid_request(
                 "the invocation handle caller belongs to another environment",
             ));

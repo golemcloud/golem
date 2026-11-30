@@ -1647,7 +1647,7 @@ async fn internal_invocation_handle_scheduled_rpc_cross_executor(
         agent_id: Some(target.agent_id.into()),
         environment_id: Some(environment.id.into()),
         invocation_id: scheduled.acceptance.idempotency_key,
-        caller: Some(caller_principal.into()),
+        caller: Some(Caller::entry(caller_principal).into()),
         auth_ctx: Some(auth.into()),
         operation: Operation::Status as i32,
     };
@@ -1670,7 +1670,7 @@ async fn internal_invocation_handle_scheduled_rpc_cross_executor(
     for operation in [Operation::Status, Operation::Await, Operation::Cancel] {
         let denied = client
             .invocation_handle(InvocationHandleRequest {
-                caller: Some(other_principal.clone().into()),
+                caller: Some(Caller::entry(other_principal.clone()).into()),
                 operation: operation as i32,
                 ..request.clone()
             })

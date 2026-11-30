@@ -288,7 +288,7 @@ impl Rpc for StreamingRemoteRpc {
     async fn invocation_handle(
         &self,
         invocation_id: &golem_common::model::OwnedInvocationId,
-        caller: &golem_common::model::caller::Principal,
+        caller: &golem_common::model::caller::Caller,
         operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         auth: &AuthCtx,
     ) -> Result<

@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use super::*;
-use golem_common::model::caller::Principal;
 
 impl RemoteInvocationRpc {
     pub fn new(worker_proxy: Arc<dyn WorkerProxy>, shard_service: Arc<dyn ShardService>) -> Self {
@@ -31,11 +30,11 @@ impl Rpc for RemoteInvocationRpc {
     async fn invocation_handle(
         &self,
         invocation_id: &golem_common::model::OwnedInvocationId,
-        caller: &Principal,
+        caller: &Caller,
         operation: InvocationHandleOperation,
         auth: &AuthCtx,
     ) -> Result<InvocationHandleSuccess, WorkerExecutorError> {
-        let environment_id = invocation_handle_environment(caller)?;
+        let environment_id = invocation_handle_environment(&caller.immediate)?;
         let owner = invocation_handle_owner(invocation_id)?;
         self.worker_proxy
             .invocation_handle(

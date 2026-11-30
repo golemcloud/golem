@@ -260,8 +260,7 @@ async fn a_handle_in_another_real_environment_cannot_find_or_create_the_original
             AgentTypeName("ScheduledInvocationServer".to_string()),
             starter_fingerprint,
             caller.environment_id,
-        )
-        .immediate;
+        );
         for operation in [Operation::Status, Operation::Await, Operation::Cancel] {
             let result = rpc
                 .invocation_handle(&handle, &caller, operation, &AuthCtx::System)

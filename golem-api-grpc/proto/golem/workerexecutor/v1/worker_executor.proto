@@ -685,10 +685,10 @@ message InvocationHandleRequest {
   golem.worker.AgentId agent_id = 1;
   golem.common.EnvironmentId environment_id = 2;
   golem.common.UUID invocation_id = 3;
-  // The calling agent as the authenticated calling executor derives it, never guest input:
-  // the immediate caller that a call made by the calling code would get. It belongs to
+  // The calling code as the authenticated calling executor derives it, never guest input: the
+  // caller that a call made by the calling code would get. Its immediate principal belongs to
   // environment_id. Possession of invocation_id alone grants no authority.
-  golem.component.Principal caller = 4;
+  golem.component.Caller caller = 4;
   golem.auth.AuthCtx auth_ctx = 5;
   InvocationHandleOperation operation = 6;
 }
