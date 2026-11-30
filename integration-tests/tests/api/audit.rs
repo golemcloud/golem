@@ -54,7 +54,7 @@ async fn staged_rows(
                 .max_connections(1)
                 .connect_with(
                     SqliteConnectOptions::new()
-                        .filename(root.join("golem_registry.db"))
+                        .filename(root.join("registry.db"))
                         .journal_mode(SqliteJournalMode::Wal),
                 )
                 .await?;
@@ -73,7 +73,7 @@ async fn staged_rows(
                 .connect_with(postgres.to_connect_options())
                 .await?;
             sqlx::query_as(
-                "SELECT record, target_account_id FROM golem_registry.audit_staging \
+                "SELECT record, target_account_id FROM golem_registry_service.audit_staging \
                  WHERE target_environment_id = $1 AND operation = $2",
             )
             .bind(environment_id.0)
