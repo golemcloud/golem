@@ -325,7 +325,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .and_then(|status| status.initial_pending_invocation_oplog_index);
         let accepted_payload = self.accepted_invocation_payload(&idempotency_key).await?;
         let already_accepted = accepted_payload.is_some() || accepted_index.is_some();
-        let activation = if let Some(payload) = accepted_payload {
+        let standalone = self.initial_worker_metadata.standalone_tool.as_ref();
+        let activation = if let Some(standalone) = standalone {
+            Box::new(standalone.activation.clone())
+        } else if let Some(payload) = accepted_payload {
             let AgentInvocationPayload::ExternalTool { activation, .. } = payload else {
                 return Err(WorkerExecutorError::invalid_request(
                     "IdempotencyConflict: invocation key is already bound to an agent method",

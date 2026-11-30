@@ -52,6 +52,7 @@ use golem_common::schema::{
     FromSchema, IntoSchema, SchemaValue, TypedSchemaValue, try_into_typed_schema_value,
 };
 
+use golem_common::model::InterruptKind;
 use golem_common::model::agent::{
     AgentConfigEntryDto, AgentFileSystemNode, AgentMetadataDto, FailedUpdate, RevertWorkerTarget,
     SuccessfulUpdate, UpdateRecord,
@@ -71,7 +72,7 @@ use golem_common::model::tool_middleware::{
     RemoteToolMiddlewareDeployment, ToolMiddlewareInstallation,
 };
 use golem_common::model::{AgentFilter, AgentStatus, IdempotencyKey, OplogIndex, ScanCursor};
-use golem_service_base::error::worker_executor::{InterruptKind, WorkerExecutorError};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Display;
 use std::path::{Path, PathBuf};

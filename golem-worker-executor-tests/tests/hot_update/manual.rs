@@ -15,10 +15,10 @@
 use super::*;
 use axum::routing::get;
 use golem_api_grpc::proto::golem::worker::{AgentInvocationMode, InvocationStart};
+use golem_common::model::InterruptKind;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::{AgentInvocation, AgentInvocationResult, IdempotencyKey, InvocationId};
 use golem_common::schema::SchemaValue;
-use golem_service_base::error::worker_executor::InterruptKind;
 use golem_test_framework::dsl::{assert_pending, within};
 use golem_worker_executor::worker::ResultOrSubscription;
 use golem_worker_executor_test_utils::Teardown;

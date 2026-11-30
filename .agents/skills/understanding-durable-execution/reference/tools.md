@@ -310,9 +310,27 @@ Tool owners use the resolved component baseline, never an arbitrary exported age
 component-implemented standalone invocation persists `OwnerKind::StandaloneTool` (wire value 3)
 and a non-reserved tool type tag. Its T3 address derives from the environment, registered tool
 type ID and invocation's unique part; that unique part is also its `InvocationId`. `Create`
-records the tool name, command path, invocation ID and caller. The accepted pending payload pins
-the activation, and `Create` pins the component revision. Another component or argument set at
-the same address is an idempotency conflict, not another invocation.
+records the tool name, command path, invocation ID, caller and full `ToolActivationSnapshot`,
+along with the component revision. Fresh creation validates the expected deployment and canonical
+command before Create. Pending derives its activation from the returned owner's winning Create
+pin, never an independently resolved candidate. Before Pending is accepted, an expected deployment
+revision must match that winning pin, including Create-only recovery and concurrent creation.
+Already-accepted same-key retries retain the recorded invocation. Existing owners need no deployment or discovery
+lookup, including after a crash between Create and Pending. Acceptance still requires committed
+Pending. Another component or argument set at the same address is an idempotency conflict, not
+another invocation.
+
+Standalone processor selection uses that pin: tool installations, then each middleware occurrence's
+installations in chain order. Repeated environment grants share one checkpoint and use the first
+descriptor and parameters. Status records membership only. New forwarding batches and locality
+recovery use pinned descriptors, not component baseline plugins. Hosted tool entries stay with
+the agent's processors. Standalone activation and deactivation are refused. Public Create and
+confirmed checkpoint descriptions use the pin internally without exposing the activation.
+Enrichment resolves the pinned descriptors once per batch; public oplog readers resolve them once
+per page, including across search chunks. Guest enrichment of standalone Create projections and
+checkpoints requires an oplog grant for index 1 as well as the supplied and divergence indexes.
+Guest standalone page/search reads also require index 1, including incomplete-call repair. An
+already-resolved identity is not authority to disclose processor parameters from its Create pin.
 
 `RunningWorker::create_instance` reads owner
 metadata and instantiates that component through `InstanceHost::instantiate`, with normal executable,
@@ -411,6 +429,13 @@ typed results retain durable stream mappings while the producer and durable sess
 until materialization settles (`tool/streams.rs`). The typed outcome is exposed only through the
 entity completion; there is no separate early-result observation call. Scheduling still uses each
 layer's own filesystem capability.
+The durable session of a typed tool invocation is internal: the owner holds it locally and no
+transport prepares or attaches it, so it has no `Prepared` or `Attached` records. A body that drops
+an unread typed input, as a cancelled body does, journals its consumer cancellation in the
+session's own runtime epoch (`StreamSession::cancellation_epoch`); sessions with a transport
+attachment cancel in the epoch of that attachment. The cancelled invocation then finishes the
+session with a failure. Test:
+`tool_streaming::cancelled_typed_tool_with_an_input_stream_fails_its_session_live_and_after_restart`.
 Underlying stdout uses the ordinary writer path. Forwarded typed stdin preserves item failures;
 Store or executor loss stops resident drains without recording EOF. Reconstruction recreates
 producers and consumers from durable registrations and offsets. Normal operation settlement

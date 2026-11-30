@@ -479,6 +479,13 @@ async fn test_deleted_environment_default_card_revoke_returns_not_found(
 }
 
 #[test]
+async fn test_environment_default_card_ref_names_its_owner_account(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::common::test_environment_default_card_ref_names_its_owner_account(deps).await;
+}
+
+#[test]
 async fn test_deleted_environment_default_card_is_not_reported_existing(
     #[dimension(postgres_variant)] deps: &Deps,
 ) {
@@ -522,6 +529,36 @@ async fn test_agent_secret_get_revision_include_deleted(
     #[dimension(postgres_variant)] deps: &Deps,
 ) {
     crate::repo::common::test_agent_secret_get_revision_include_deleted(deps).await;
+}
+
+#[test]
+async fn test_agent_secret_owner_identity(#[dimension(postgres_variant)] deps: &Deps) {
+    crate::repo::common::test_agent_secret_owner_identity(deps).await;
+}
+
+#[test]
+async fn test_agent_secret_owner_constraints(#[dimension(postgres_variant)] deps: &Deps) {
+    crate::repo::common::test_agent_secret_owner_constraints(deps).await;
+}
+
+#[test]
+async fn test_agent_secret_principal_destinations(#[dimension(postgres_variant)] deps: &Deps) {
+    crate::repo::common::test_agent_secret_principal_destinations(deps).await;
+}
+
+#[test]
+async fn test_agent_secret_revision_destinations(#[dimension(postgres_variant)] deps: &Deps) {
+    crate::repo::common::test_agent_secret_revision_destinations(deps).await;
+}
+
+#[test]
+async fn test_agent_secret_owner_lookups(#[dimension(postgres_variant)] deps: &Deps) {
+    crate::repo::common::test_agent_secret_owner_lookups(deps).await;
+}
+
+#[test]
+async fn test_agent_secret_environment_restore(#[dimension(postgres_variant)] deps: &Deps) {
+    crate::repo::common::test_agent_secret_environment_restore(deps).await;
 }
 
 #[test]

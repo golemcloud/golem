@@ -22,13 +22,14 @@
 use crate::Tracing;
 use async_trait::async_trait;
 use golem_common::base_model::json::NormalizedJsonValue;
+use golem_common::model::InterruptKind;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::{
     AgentConfigEntryDto, AgentTypeName, ParsedAgentKey, ResolvedOwnerContext,
 };
 use golem_common::model::agent_config::CanonicalAgentConfigPath;
 use golem_common::model::agent_secret::{
-    AgentSecretId, AgentSecretRevision, CanonicalAgentSecretPath,
+    AgentSecretId, AgentSecretOwner, AgentSecretRevision, CanonicalAgentSecretPath,
 };
 use golem_common::model::application::ApplicationName;
 use golem_common::model::caller::Caller;
@@ -82,7 +83,7 @@ use golem_schema::schema::wit::{
     PermissionCardHandleRep, PermissionCardResolver, SecretResolver, decode_value,
     decode_value_with, encode_graph,
 };
-use golem_service_base::error::worker_executor::{InterruptKind, WorkerExecutorError};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::agent_secret::AgentSecret;
 use golem_service_base::model::component::Component;
 use golem_service_base::replayable_stream::ReplayableStream;
@@ -395,6 +396,8 @@ fn owner_secret(
 ) -> anyhow::Result<AgentSecret> {
     let (secret_type, secret_value) = value.into_typed_schema_value()?.into_parts();
     Ok(AgentSecret {
+        owner: AgentSecretOwner::Environment,
+        destinations: vec![],
         id,
         environment_id,
         path,

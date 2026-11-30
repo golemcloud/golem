@@ -24,7 +24,8 @@ use golem_common::model::agent::{
     AgentConfigEntryDto, ParsedAgentKey, RevertToOplogIndex, RevertWorkerTarget,
 };
 use golem_common::model::agent_secret::{
-    AgentSecretId, AgentSecretRevision, CanonicalAgentSecretPath,
+    AgentSecretId, AgentSecretOwner, AgentSecretReadMode, AgentSecretRevision,
+    AgentSecretRevisionSelector, CanonicalAgentSecretPath,
 };
 use golem_common::model::card::{
     Card, CardId, CardManagedBy, CardManagedByRuntimeDerived, PolymorphicCard,
@@ -818,6 +819,8 @@ fn concrete_card(
 /// A string agent secret at the path `secretPath`.
 fn string_secret(environment_id: EnvironmentId, value: &str) -> AgentSecret {
     AgentSecret {
+        owner: AgentSecretOwner::Environment,
+        destinations: vec![],
         id: AgentSecretId::new(),
         environment_id,
         path: CanonicalAgentSecretPath(vec!["secretPath".to_string()]),
@@ -8411,6 +8414,7 @@ async fn snapshot_restores_admitted_secret_handle_without_reauthorization(
     let context = TestContext::new(last_unique_id);
     let environment_state_service = Arc::new(TestEnvironmentStateService::default());
     let secret_value = "snapshot-secret-value";
+    let secret_digest = "c9eed3660ac3700afe55aea22b486bf7e3cad726b90778ce4428f9bb472b8490";
     environment_state_service
         .set_agent_secret(string_secret(context.default_environment_id, secret_value));
     let ScopeCardTest {
@@ -8449,18 +8453,26 @@ async fn snapshot_restores_admitted_secret_handle_without_reauthorization(
         .invoke_and_await_typed::<Result<String, String>>(
             &component,
             &agent,
-            "reveal_secret_result",
+            "reveal_secret_digest",
             data_value!(),
         )
         .await?;
-    assert_eq!(before_restart, Ok(secret_value.to_string()));
+    assert_eq!(before_restart, Ok(secret_digest.to_string()));
     assert_eq!(
         authority.check_cards_count(),
         0,
         "stable secret authorization must not refresh card authority"
     );
     assert_eq!(environment_state_service.agent_secret_revision_calls(), 1);
+    assert_eq!(
+        environment_state_service.agent_secret_revision_lookups(),
+        vec![(
+            AgentSecretRevisionSelector::Fixed(AgentSecretRevision::INITIAL),
+            AgentSecretReadMode::Live,
+        )],
+    );
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    assert!(!serde_json::to_string(&oplog)?.contains(secret_value));
     let constructor_snapshot = oplog
         .iter()
         .find(|entry| matches!(entry.entry, PublicOplogEntry::Snapshot(_)))
@@ -8481,13 +8493,13 @@ async fn snapshot_restores_admitted_secret_handle_without_reauthorization(
         .invoke_and_await_typed::<Result<String, String>>(
             &component,
             &agent,
-            "reveal_secret_result",
+            "reveal_secret_digest",
             data_value!(),
         )
         .await?;
     assert_snapshot_recovery_loaded(&mut events).await;
 
-    assert_eq!(after_restart, Ok(secret_value.to_string()));
+    assert_eq!(after_restart, Ok(secret_digest.to_string()));
     assert_eq!(
         authority.check_cards_count(),
         1,
@@ -8498,6 +8510,18 @@ async fn snapshot_restores_admitted_secret_handle_without_reauthorization(
         3,
         "replay must re-materialize the pinned secret without reauthorizing the reveal"
     );
+    let pinned = AgentSecretRevisionSelector::Fixed(AgentSecretRevision::INITIAL);
+    assert_eq!(
+        environment_state_service.agent_secret_revision_lookups(),
+        vec![
+            (pinned, AgentSecretReadMode::Live),
+            (pinned, AgentSecretReadMode::Historical),
+            (pinned, AgentSecretReadMode::Live),
+        ],
+        "the persisted success uses Historical; each new reveal uses Live",
+    );
+    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    assert!(!serde_json::to_string(&oplog)?.contains(secret_value));
     Ok(())
 }
 

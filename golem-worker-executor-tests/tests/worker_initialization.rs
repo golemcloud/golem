@@ -1190,8 +1190,8 @@ async fn grpc_create_preserves_interrupted_constructor_retry_across_restart(
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
     use golem_common::model::AgentStatus;
+    use golem_common::model::InterruptKind;
     use golem_common::model::oplog::{AgentError, OplogErrorKind};
-    use golem_service_base::error::worker_executor::InterruptKind;
 
     let faults = KeyValueStorageFaults::default();
     let mut options = overrides(&faults, RETRY_INTERVAL);
@@ -3263,9 +3263,11 @@ async fn prepare_session(
             .add_and_commit_oplog(OplogEntry::AgentInvocationFinished {
                 timestamp: Timestamp::now_utc(),
                 invocation_id: idempotency_key,
-                result: OplogPayload::Inline(Box::new(AgentInvocationResult::AgentMethod {
-                    output: data_value!(1u32).value().clone(),
-                })),
+                result: golem_common::model::oplog::FinishedResult::Payload(OplogPayload::Inline(
+                    Box::new(AgentInvocationResult::AgentMethod {
+                        output: data_value!(1u32).value().clone(),
+                    }),
+                )),
                 method_name: Some("increment".into()),
                 consumed_fuel: 0,
                 component_revision: metadata.last_known_status.component_revision,
@@ -3342,9 +3344,11 @@ async fn completion_receipt_precedes_fifo_status_fold(
         .add_to_oplog(OplogEntry::AgentInvocationFinished {
             timestamp: Timestamp::now_utc(),
             invocation_id: idempotency_key,
-            result: OplogPayload::Inline(Box::new(AgentInvocationResult::AgentMethod {
-                output: data_value!(1u32).value().clone(),
-            })),
+            result: golem_common::model::oplog::FinishedResult::Payload(OplogPayload::Inline(
+                Box::new(AgentInvocationResult::AgentMethod {
+                    output: data_value!(1u32).value().clone(),
+                }),
+            )),
             method_name: Some("increment".into()),
             consumed_fuel: 0,
             component_revision: metadata.last_known_status.component_revision,
@@ -3506,7 +3510,9 @@ async fn pending_failure_waits_for_completion_projection_without_blocking_succes
         .add_to_oplog(OplogEntry::AgentInvocationFinished {
             timestamp: Timestamp::now_utc(),
             invocation_id: key,
-            result: OplogPayload::Inline(Box::new(result.clone())),
+            result: golem_common::model::oplog::FinishedResult::Payload(OplogPayload::Inline(
+                Box::new(result.clone()),
+            )),
             method_name: Some("increment".into()),
             consumed_fuel: 0,
             component_revision: worker

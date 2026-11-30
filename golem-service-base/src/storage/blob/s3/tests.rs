@@ -494,7 +494,7 @@ async fn with_error_log<T>(future: impl Future<Output = T>) -> (T, Vec<String>) 
     (output, lines.retry_ops())
 }
 
-/// Gives the number of failures that the metric `external_call_failure_total` counts for the
+/// Gives the number of failures that the metric `golem_external_call_failure_total` counts for the
 /// given operation, on every target.
 ///
 /// The counter is cumulative over the process, so a test reads it before and after the
@@ -502,7 +502,7 @@ async fn with_error_log<T>(future: impl Future<Output = T>) -> (T, Vec<String>) 
 fn external_call_failures(op_label: &str) -> f64 {
     prometheus::gather()
         .iter()
-        .filter(|family| family.name() == "external_call_failure_total")
+        .filter(|family| family.name() == "golem_external_call_failure_total")
         .flat_map(|family| family.get_metric())
         .filter(|metric| {
             metric
@@ -744,9 +744,9 @@ async fn delete_many_fails_when_s3_reports_a_key_error() {
     assert_eq!(
         (sent(&requests).len(), error.to_string()),
         (
-            3,
+            1,
             format!(
-                "S3 did not delete 1 of 2 keys in bucket {}; first: {key}: AccessDenied: Access Denied",
+                "S3 did not delete 1 of 2 keys in bucket {}; key error: {key}: AccessDenied: Access Denied",
                 storage.config.custom_data_bucket
             )
         )
@@ -754,17 +754,17 @@ async fn delete_many_fails_when_s3_reports_a_key_error() {
 }
 
 #[test]
-async fn delete_many_sends_a_request_with_a_key_error_again() {
-    let key = format!("{}/bulk/0001", namespace_prefix());
-    let (storage, requests) = scripted_storage("", move |_, earlier| {
-        if earlier == 0 {
-            Answer::new(
-                200,
-                delete_result_with_error(&key, "InternalError", "We encountered an internal error"),
-            )
-        } else {
-            Answer::new(200, EMPTY_DELETE_RESULT)
-        }
+async fn delete_many_retries_only_the_transiently_failed_key() {
+    let first_key = format!("{}/bulk/0001", namespace_prefix());
+    let failed_key = format!("{}/bulk/0002", namespace_prefix());
+    let answered_key = failed_key.clone();
+    let (storage, requests) = scripted_storage("", move |_, earlier| match earlier {
+        0 => Answer::new(
+            200,
+            delete_result_with_error(&answered_key, "InternalError", "Internal error"),
+        ),
+        1 => Answer::transport_error(ConnectorError::io("connection reset".into())),
+        _ => Answer::new(200, EMPTY_DELETE_RESULT),
     });
 
     storage
@@ -772,12 +772,49 @@ async fn delete_many_sends_a_request_with_a_key_error_again() {
             "test",
             "delete-many",
             namespace(),
-            &[PathBuf::from("bulk/0001")],
+            &[PathBuf::from("bulk/0001"), PathBuf::from("bulk/0002")],
         )
         .await
         .unwrap();
 
-    assert_eq!(sent(&requests).len(), 2);
+    assert_eq!(
+        sent(&requests)
+            .iter()
+            .map(SentRequest::deleted_keys)
+            .collect::<Vec<_>>(),
+        vec![
+            vec![first_key, failed_key.clone()],
+            vec![failed_key.clone()],
+            vec![failed_key],
+        ]
+    );
+}
+
+#[test]
+async fn delete_many_stops_on_a_permanent_error_in_a_mixed_response() {
+    let transient_key = format!("{}/bulk/0001", namespace_prefix());
+    let permanent_key = format!("{}/bulk/0002", namespace_prefix());
+    let body = format!(
+        r#"<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Error><Key>{transient_key}</Key><Code>SlowDown</Code></Error><Error><Key>{permanent_key}</Key><Code>AccessDenied</Code></Error></DeleteResult>"#
+    );
+    let (storage, requests) = scripted_storage("", move |_, _| Answer::new(200, body.clone()));
+
+    let error = storage
+        .delete_many(
+            "test",
+            "delete-many",
+            namespace(),
+            &[PathBuf::from("bulk/0001"), PathBuf::from("bulk/0002")],
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(sent(&requests).len(), 1);
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("{permanent_key}: AccessDenied"))
+    );
 }
 
 #[test]

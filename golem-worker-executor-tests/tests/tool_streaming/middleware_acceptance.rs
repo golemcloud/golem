@@ -963,6 +963,8 @@ async fn duplicate_secret_policy_occurrences_are_isolated_from_leaf(
     let secret_path = CanonicalAgentSecretPath(vec!["toolSecret".to_string()]);
     let plaintext = "gol606-runtime-secret";
     environment.set_agent_secret(AgentSecret {
+        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+        destinations: vec![],
         id: AgentSecretId::new(),
         environment_id: context.default_environment_id,
         path: secret_path.clone(),
@@ -1384,6 +1386,8 @@ async fn shipped_audit_duplicate_occurrences_pass_opaque_secret_and_record_safe_
     let environment = Arc::new(TestEnvironmentStateService::default());
     let plaintext = "audit-must-never-record-this-plaintext";
     environment.set_agent_secret(AgentSecret {
+        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+        destinations: vec![],
         id: AgentSecretId::new(),
         environment_id: context.default_environment_id,
         path: CanonicalAgentSecretPath(vec!["toolSecret".to_string()]),
@@ -3755,7 +3759,7 @@ async fn mixed_chain_trap_cascades_through_detached_leaf_and_all_ancestor_stores
                         && matches!(&start.entry, PublicOplogEntry::Start(p)
                             if p.function_name == "golem::entity::invoke")) => end.response.as_ref(),
                 _ => None,
-            }).any(|response| SerializableToolOperationTerminal::from_value(response.value())
+            }).any(|response| PublicToolOperationTerminal::from_value(response.value())
                 .is_ok_and(|terminal| terminal.body_execution == SerializableEntityBodyExecution::Trapped));
             if trapped
                 && worker.owner_execution().tool_operation_metadata().operations.len() == 3
@@ -3837,7 +3841,7 @@ async fn mixed_chain_trap_cascades_through_detached_leaf_and_all_ancestor_stores
         .iter()
         .filter_map(|entry| match &entry.entry {
             PublicOplogEntry::End(end) if starts.contains(&end.start_index) => Some(
-                SerializableToolOperationTerminal::from_value(
+                PublicToolOperationTerminal::from_value(
                     end.response
                         .as_ref()
                         .expect("entity terminal response")

@@ -14,12 +14,12 @@
 
 use super::*;
 use golem_api_grpc::proto::golem::worker::LogEvent;
+use golem_common::model::InterruptKind;
 use golem_common::model::agent::AgentConfigSource;
 use golem_common::model::card::parse_polymorphic_permission;
 use golem_common::model::component_metadata::ComponentMetadata;
 use golem_common::model::{IdempotencyKey, PromiseId};
 use golem_common::schema::TypedSchemaValue;
-use golem_service_base::error::worker_executor::InterruptKind;
 use golem_test_framework::dsl::{GATE_TIMEOUT, stdout_event_matching, within};
 use golem_worker_executor_test_utils::{ReplayAdmissionGateHandle, ReplayAdmissionStage};
 use pretty_assertions::assert_eq;

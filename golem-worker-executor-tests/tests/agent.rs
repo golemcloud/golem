@@ -50,7 +50,7 @@ use golem_service_base::model::MonthlyResourcePolicy;
 use golem_test_framework::dsl::invocation_error::InvocationErrorExt;
 use golem_test_framework::dsl::{AgentResult, GATE_TIMEOUT, SETTLE_TIMEOUT, TestDsl, within};
 use golem_test_framework::local_http::LocalHttpServer;
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{OplogShape, OplogView};
 use golem_worker_executor::services::agent_types::local_type_id;
 use golem_worker_executor::services::golem_config::ResourceUsageMeteringConfig;
 use golem_worker_executor::services::resource_limits::{
@@ -471,6 +471,81 @@ method_failure_test!(
     "declared_error",
     "fail"
 );
+
+#[test]
+#[timeout("3m")]
+async fn native_json_survives_rpc_and_executor_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("agent_sdk_rust")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, fixture)
+        .store()
+        .await?;
+    let agent = agent_key!("RichTypesAgent", "json-history");
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let values = vec![
+        serde_json::json!({"b": [1, null, {"x": "y"}], "a": 1.5}),
+        serde_json::json!([false, 7, null]),
+        serde_json::Value::Null,
+    ];
+    for value in &values {
+        let returned = executor
+            .invoke_and_await_agent(&component, &agent, "echo_json", data_value!(value.clone()))
+            .await?
+            .into_typed::<serde_json::Value>()?;
+        assert_eq!(&returned, value);
+    }
+    let returned = executor
+        .invoke_and_await_agent(
+            &component,
+            &agent,
+            "rpc_json",
+            data_value!(values[0].clone()),
+        )
+        .await?
+        .into_typed::<serde_json::Value>()?;
+    assert_eq!(returned, values[0]);
+    let target = agent_key!("RichTypesAgent", "json-rpc-target");
+    let target_worker = executor.start_agent(&component.id, target.clone()).await?;
+    assert_json_history(&executor, &component, &agent, &values).await?;
+    drop(executor);
+
+    let executor = start(deps, &context).await?;
+    assert_json_history(&executor, &component, &agent, &values).await?;
+    assert_json_history(&executor, &component, &target, &values[..1]).await?;
+    for worker in [&worker, &target_worker] {
+        let oplog = executor.get_oplog(worker, OplogIndex::INITIAL).await?;
+        OplogShape::of(&oplog).assert_settled();
+    }
+    let fresh = serde_json::json!({"after": [true, 19]});
+    executor
+        .invoke_and_await_agent(&component, &target, "echo_json", data_value!(fresh.clone()))
+        .await?;
+    assert_json_history(&executor, &component, &target, &[values[0].clone(), fresh]).await?;
+    Ok(())
+}
+
+async fn assert_json_history(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    agent: &ParsedAgentKey,
+    expected: &[serde_json::Value],
+) -> anyhow::Result<()> {
+    let actual = executor
+        .invoke_and_await_agent(component, agent, "json_values", data_value!())
+        .await?
+        .into_typed::<Vec<serde_json::Value>>()?;
+    assert_eq!(
+        actual, expected,
+        "replay must retain JSON values without repeating an RPC effect"
+    );
+    Ok(())
+}
 
 #[test]
 #[timeout("2m")]
@@ -1806,6 +1881,22 @@ async fn rest_retry_of_a_session_result_uses_the_recorded_revision(
     let recorded = executor.invoke_agent_session(session).await?.result;
     assert!(recorded.is_some());
     assert_eq!(rest_retry(&executor).await?, recorded);
+    let entries = executor.stored_oplog(&worker.agent_id).await;
+    assert!(!entries.iter().any(|entry| matches!(
+        entry,
+        golem_common::model::oplog::OplogEntry::AgentInvocationReturned { .. }
+    )));
+    assert_eq!(entries.iter().filter(|entry| matches!(entry,
+        golem_common::model::oplog::OplogEntry::AgentInvocationFinished {
+            method_name: Some(method), result: golem_common::model::oplog::FinishedResult::Payload(_), ..
+        } if method == "increment"
+    )).count(), 1);
+    let public = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    assert!(!public.iter().any(|entry| matches!(&entry.entry,
+        PublicOplogEntry::StreamSession(record)
+            if matches!(golem_common::model::durable_stream::StreamSessionRecord::from_value(record.record.value()),
+                Ok(golem_common::model::durable_stream::StreamSessionRecord::RemoteResult(_)))
+    )));
 
     // The latest revision has no `RustMethodFailure` type.
     executor

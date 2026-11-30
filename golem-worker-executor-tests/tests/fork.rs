@@ -22,6 +22,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
     append_to_stream_slot_request, append_to_stream_slot_response, create_stream_session_response,
     fork_stream_slot_response, read_stream_slot_response, stream_slot_item,
 };
+use golem_common::model::InterruptKind;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::{
     AgentConfigEntryDto, AgentMetadataDto, AgentOrigin, AgentTypeName,
@@ -39,7 +40,8 @@ use golem_common::model::oplog::{
     CreateRequestKind, OplogIndex, PublicAgentInvocation, PublicOplogEntry,
 };
 use golem_common::model::{
-    AgentFingerprint, AgentId, IdempotencyKey, InvocationId, OwnedAgentId, ScanCursor,
+    AgentFingerprint, AgentId, AgentStatus, IdempotencyKey, InvocationId, OwnedAgentId, ScanCursor,
+    Timestamp,
 };
 use golem_common::schema::{FromSchema, SchemaValue};
 use golem_common::{agent_key, data_value};
@@ -923,7 +925,24 @@ async fn lost_resume_fork_phase(
     };
     let rejected = fork_slot(executor, too_large).await?;
     assert!(rejected_for(&rejected, Reason::TooLarge), "{rejected:?}");
-    executor.interrupt(&fork.source).await?;
+    // Keep the session writable, but unload its guest so no guest commit can consume the
+    // hook or flush the injected entry before the fork commits its captured horizon.
+    let suspend_timeout = Duration::from_secs(30);
+    executor
+        .interrupt_loaded_worker(
+            &fork.source.agent_id,
+            InterruptKind::Suspend(Timestamp::now_utc()),
+        )
+        .await?;
+    executor
+        .wait_for_status(&fork.source, AgentStatus::Suspended, suspend_timeout)
+        .await?;
+    tokio::time::timeout(suspend_timeout, async {
+        while executor.worker_is_loaded(&fork.source).await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
     executor.append_after_next_oplog_commit(&fork.source.agent_id);
     let lost = fork_slot(executor, fork.request.clone()).await?;
     let Some(fork_stream_slot_response::Result::Failure(failure)) = lost.result else {
@@ -965,10 +984,13 @@ async fn lost_resume_fork_phase(
         .append_to_stream_slot(fork.slot.append("source-only", 1)?)
         .await?
         .into_inner();
-    assert!(matches!(
-        accepted.result,
-        Some(append_to_stream_slot_response::Result::Accepted(_))
-    ));
+    assert!(
+        matches!(
+            accepted.result,
+            Some(append_to_stream_slot_response::Result::Accepted(_))
+        ),
+        "source must remain writable after the fork: {accepted:?}"
+    );
     Ok(())
 }
 

@@ -276,6 +276,11 @@ async fn test_deleted_environment_default_card_revoke_returns_not_found(deps: &D
 }
 
 #[test]
+async fn test_environment_default_card_ref_names_its_owner_account(deps: &Deps) {
+    crate::repo::common::test_environment_default_card_ref_names_its_owner_account(deps).await;
+}
+
+#[test]
 async fn test_deleted_environment_default_card_is_not_reported_existing(deps: &Deps) {
     crate::repo::common::test_deleted_environment_default_card_is_not_reported_existing(deps).await;
 }
@@ -307,6 +312,36 @@ async fn test_environment_default_card_tracks_application_rename(deps: &Deps) {
 #[test]
 async fn test_agent_secret_get_revision_include_deleted(deps: &Deps) {
     crate::repo::common::test_agent_secret_get_revision_include_deleted(deps).await;
+}
+
+#[test]
+async fn test_agent_secret_owner_identity(deps: &Deps) {
+    crate::repo::common::test_agent_secret_owner_identity(deps).await;
+}
+
+#[test]
+async fn test_agent_secret_owner_constraints(deps: &Deps) {
+    crate::repo::common::test_agent_secret_owner_constraints(deps).await;
+}
+
+#[test]
+async fn test_agent_secret_principal_destinations(deps: &Deps) {
+    crate::repo::common::test_agent_secret_principal_destinations(deps).await;
+}
+
+#[test]
+async fn test_agent_secret_revision_destinations(deps: &Deps) {
+    crate::repo::common::test_agent_secret_revision_destinations(deps).await;
+}
+
+#[test]
+async fn test_agent_secret_owner_lookups(deps: &Deps) {
+    crate::repo::common::test_agent_secret_owner_lookups(deps).await;
+}
+
+#[test]
+async fn test_agent_secret_environment_restore(deps: &Deps) {
+    crate::repo::common::test_agent_secret_environment_restore(deps).await;
 }
 
 #[test]
