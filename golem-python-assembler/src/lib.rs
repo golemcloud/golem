@@ -235,7 +235,7 @@ fn validate_entry_module(module: &str) -> Result<()> {
 /// Python runtime or another componentize-py build have another identity.
 /// Prepare the assets again and update this value when one of them changes.
 pub const PREPARED_IDENTITY: &str =
-    "7aa30c2b0936dcd83c222399ba91e4423b313ceb1abe3530bdc09a3208e98c23";
+    "1159af889fb1f8c47a4e30af17a2c5bb302684569763783385cea98203d35dc4";
 
 /// Reads and verifies prepared assets, and checks that they are the assets
 /// that this assembler builds with.
