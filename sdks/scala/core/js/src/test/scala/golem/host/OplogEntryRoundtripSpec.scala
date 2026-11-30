@@ -347,22 +347,6 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
     },
     // --- Complex entries ---
 
-    test("Jump from dynamic") {
-      val raw = wrapEntry(
-        "jump",
-        js.Dynamic.literal(
-          timestamp = ts(),
-          jump = js.Dynamic.literal(start = js.BigInt("0"), end = js.BigInt("10"))
-        )
-      )
-      val parsed = OplogEntry.fromJs(raw)
-      val j      = parsed.asInstanceOf[OplogEntry.Jump]
-      assertTrue(
-        parsed.isInstanceOf[OplogEntry.Jump],
-        j.params.jump.start == BigInt(0),
-        j.params.jump.end == BigInt(10)
-      )
-    },
     test("AgentInvocationStarted preserves the required wallet pin") {
       val raw = wrapEntry(
         "agent-invocation-started",

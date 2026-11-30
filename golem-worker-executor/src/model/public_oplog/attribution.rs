@@ -149,10 +149,6 @@ impl<'a> PublicOplogAttributionResolver<'a> {
                 entity_parent_start_index,
                 ..
             }
-            | OplogEntry::Jump {
-                entity_parent_start_index,
-                ..
-            }
             | OplogEntry::CreateResource {
                 entity_parent_start_index,
                 ..

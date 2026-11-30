@@ -35,12 +35,11 @@ pub(crate) struct RegionFold {
     pub(crate) queue: UpdateQueue,
     /// The step of each entry of the range whose step is not [`UpdateStep::Unchanged`].
     pub(crate) steps: BTreeMap<OplogIndex, UpdateStep>,
-    /// The history in the range that no replay of the agent runs: the deleted regions, the
-    /// regions that a `Jump` or a `Revert` in the range skipped, and the attempts of failed
-    /// snapshot-based updates whose `FailedUpdate` is in the range. Unlike `skipped`, it keeps
-    /// the history that a successful update committed: the agent ran it before the update, and
-    /// only its state comes from the snapshot. Each of these regions ends before the entry that
-    /// makes it, so a fold that already passed that history sees it in a later baseline check.
+    /// The history in the range that no replay of the agent runs: the deleted regions and the
+    /// attempts of failed snapshot-based updates whose `FailedUpdate` is in the range. Unlike
+    /// `skipped`, it keeps the history that a successful update committed: the agent ran it before
+    /// the update, and only its state comes from the snapshot. Each of these regions ends before
+    /// the entry that makes it, so a fold that already passed that history sees it in a later baseline check.
     pub(crate) unreplayed: DeletedRegions,
 }
 
@@ -48,7 +47,7 @@ pub(crate) struct RegionFold {
 /// update queue of `pending_updates` and of the pending invocations of `baseline`. The pending
 /// updates of `baseline` are not read.
 ///
-/// `Jump` and `Revert` entries add skipped regions. A successful snapshot-based update commits
+/// `Revert` entries add skipped regions. A successful snapshot-based update commits
 /// the history up to and including its `PendingUpdate` entry, and a successful snapshot-assisted
 /// automatic update commits the history up to and including its selected record, both read from
 /// the paired queue element. A snapshot-based update also commits the bootstrap range of its
@@ -74,7 +73,7 @@ pub(crate) fn skipped_regions(entries: &BTreeMap<OplogIndex, OplogEntry>) -> Del
 /// The skipped regions that a revert which drops `dropped` must respect. The regions of
 /// snapshot-based and snapshot-assisted updates whose outcome (successful or failed) is inside
 /// `dropped`, and the override of a snapshot-based queue head inside `dropped`, are left out;
-/// jumps and earlier reverts stay.
+/// earlier reverts stay.
 pub(crate) fn revert_validation_regions(
     entries: &BTreeMap<OplogIndex, OplogEntry>,
     dropped: &OplogRegion,
@@ -173,17 +172,6 @@ fn fold(
                 _ => queue.after(*index, entry, is_deleted),
             };
             if !is_deleted {
-                match entry {
-                    OplogEntry::Jump { jump, .. } => {
-                        skipped.add(jump.clone());
-                        unreplayed.add(jump.clone());
-                    }
-                    OplogEntry::Revert { dropped_region, .. } => {
-                        skipped.add(dropped_region.clone());
-                        unreplayed.add(dropped_region.clone());
-                    }
-                    _ => {}
-                }
                 if !is_ignored(*index)
                     && let Some(ended) = step.ended()
                 {

@@ -4340,13 +4340,6 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
             invocation_id: Some(invocation_id()),
         }),
         PublicOplogEntry::RecoverySucceeded(RecoverySucceededParams { timestamp: ts() }),
-        PublicOplogEntry::Jump(JumpParams {
-            timestamp: ts(),
-            jump: golem_common::model::regions::OplogRegion {
-                start: OplogIndex::from_u64(1),
-                end: OplogIndex::from_u64(2),
-            },
-        }),
         PublicOplogEntry::Interrupted(InterruptedParams { timestamp: ts() }),
         PublicOplogEntry::Exited(ExitedParams { timestamp: ts() }),
         PublicOplogEntry::SuccessfulUpdate(SuccessfulUpdateParams {

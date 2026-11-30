@@ -1132,7 +1132,7 @@ crash may have reached the peer, and the guest sees only the loss.
 P3 HTTP monthly tests in `tests/api/interruption/host/p3/http/` withhold response headers or the
 body suffix at the peer. Recovery retains the original send, consume-body parent and chunk Starts.
 It verifies an already-delivered prefix before appending the suffix. There is no synthetic batched
-scope or recovery Jump. The assertions require exact output, HTTP key, invocation count, terminals,
+scope or revert. The assertions require exact output, HTTP key, invocation count, terminals,
 delivery markers and the full committed raw prefix. P2 HTTP producers and their dedicated tests
 were removed with that unsupported API.
 
@@ -4105,8 +4105,8 @@ scanned for the links: the status fold keeps them in `AgentStatusRecord::resolve
 for A and AAAA records (an answer holds only the queried type), loads external lookup payloads
 before the fold as it does for `StreamSession` records (the revert fold too), and leaves out
 entity bodies, observational calls
-and history that no replay runs (`RegionFold::unreplayed`: deleted, jumped and failed update
-attempts; a `Jump`, `Revert` or `FailedUpdate` over folded history refolds the status from the
+and history that no replay runs (`RegionFold::unreplayed`: deleted history and failed update
+attempts; a `Revert` or `FailedUpdate` over folded history refolds the status from the
 start). The index uses `im` collections, so a status clone shares it. The status cache keeps the
 links in their own `resolved-names` field and the lookups and entity scopes that the fold still
 follows in `followed-lookups`; each is written only when it changes, so a call that links nothing

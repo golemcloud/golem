@@ -197,14 +197,6 @@ before (value) {}
     RecoverySucceeded { record (ts) {
         timestamp: timestamp_from_datetime(ts.timestamp),
     } }
-    Jump { record (params) {
-        timestamp: timestamp_from_datetime(params.timestamp),
-        entity_parent_start_index: None,
-        jump: golem_common::model::regions::OplogRegion {
-            start: golem_common::model::OplogIndex::from_u64(params.jump.start),
-            end: golem_common::model::OplogIndex::from_u64(params.jump.end),
-        },
-    } }
     Interrupted { record (ts) {
         timestamp: timestamp_from_datetime(ts.timestamp),
     } }
@@ -729,13 +721,6 @@ before (value) {}
         retrying_start_index: retrying_start_index.map(Into::into),
     } }
     RecoverySucceeded { override (M::RecoverySucceeded { timestamp }) => Ok(Self::RecoverySucceeded(timestamp.into())) }
-    Jump { record (entity_parent_start_index) => JumpParameters {
-        timestamp: timestamp.into(),
-        jump: oplog::OplogRegion {
-            start: jump.start.into(),
-            end: jump.end.into(),
-        },
-    } }
     Interrupted { override (M::Interrupted { timestamp }) => Ok(Self::Interrupted(timestamp.into())) }
     Exited { override (M::Exited { timestamp }) => Ok(Self::Exited(timestamp.into())) }
     PendingAgentInvocation { record () => RawPendingAgentInvocationParameters {

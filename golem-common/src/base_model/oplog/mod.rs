@@ -338,22 +338,6 @@ oplog_entry! {
         raw {}
         public {}
     },
-    /// The worker needs to recover up to the given target oplog index and continue running from
-    /// the source oplog index from there.
-    /// `jump` is an oplog region representing that from the end of that region we want to go back to the start and
-    /// ignore all recorded operations in between.
-    Jump {
-        hint: true
-        wit_raw_type: "jump-parameters"
-        wit_public_type: "jump-parameters"
-        raw {
-            entity_parent_start_index: Option<OplogIndex>,
-            jump: OplogRegion,
-        }
-        public {
-            jump: OplogRegion,
-        }
-    },
     /// Indicates that the worker has been interrupted at this point.
     /// Only used to recompute the worker's (cached) status, has no effect on execution.
     Interrupted {
@@ -579,7 +563,7 @@ oplog_entry! {
             plugin: PluginInstallationDescription
         }
     },
-    /// Similar to `Jump` but caused by an external revert request.
+    /// Drops an oplog region after an external revert request.
     Revert {
         hint: true
         wit_raw_type: "revert-parameters"

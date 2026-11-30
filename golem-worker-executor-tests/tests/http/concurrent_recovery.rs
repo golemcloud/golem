@@ -206,10 +206,10 @@ async fn spawn_inference_server(
     Ok((server, port, handle))
 }
 
-fn jump_count(oplog: &[PublicOplogEntryWithIndex]) -> usize {
+fn revert_count(oplog: &[PublicOplogEntryWithIndex]) -> usize {
     oplog
         .iter()
-        .filter(|entry| matches!(entry.entry, PublicOplogEntry::Jump(_)))
+        .filter(|entry| matches!(entry.entry, PublicOplogEntry::Revert(_)))
         .count()
 }
 
@@ -352,7 +352,7 @@ async fn recover_concurrent_post(
     .await?;
     assert_eq!(server.post_count.load(Ordering::SeqCst), 1);
     assert_eq!(server.get_count.load(Ordering::SeqCst), 1);
-    assert_eq!(jump_count(&before_crash), 0);
+    assert_eq!(revert_count(&before_crash), 0);
 
     if corrupt_recording && !before_first_chunk {
         timeout(Duration::from_secs(20), async {
@@ -531,7 +531,7 @@ fn assert_call_local_recovery(run: &RecoveredRun) {
         );
     }
     assert_eq!(
-        jump_count(&run.oplog),
+        revert_count(&run.oplog),
         0,
         "call-local recovery must not roll back any history"
     );
@@ -1392,7 +1392,7 @@ async fn post_crash_corrupt_recording_completes_original_scope_with_typed_loss(
             .incomplete
             .is_empty()
     );
-    assert_eq!(jump_count(&run.oplog), 0);
+    assert_eq!(revert_count(&run.oplog), 0);
     assert_eq!(run.result_after_replay, Ok(full_success()));
     assert_eq!((run.after_replay.posts, run.after_replay.gets), (2, 2));
     Ok(())
@@ -1432,7 +1432,7 @@ async fn post_crash_corrupt_recording_delivers_loss_through_a_new_first_child(
             .incomplete
             .is_empty()
     );
-    assert_eq!(jump_count(&run.oplog), 0);
+    assert_eq!(revert_count(&run.oplog), 0);
     assert_eq!(run.result_after_replay, Ok(full_success()));
     assert_eq!((run.after_replay.posts, run.after_replay.gets), (2, 2));
     Ok(())
@@ -1521,7 +1521,7 @@ async fn incomplete_send_resumes_a_body_kept_open_until_response_read(
         partition_starts(&oplog, "http::client::send").counts(),
         (0, 1, 0)
     );
-    assert_eq!(jump_count(&oplog), 0);
+    assert_eq!(revert_count(&oplog), 0);
     drop(executor);
     server.abort();
     Ok(())

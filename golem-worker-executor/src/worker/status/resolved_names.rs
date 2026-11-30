@@ -377,7 +377,7 @@ mod tests {
             // 9..=10: a lookup that the jump at 11 skips.
             p2_start(None, false, "jumped.test"),
             p2_end(9, "10.0.0.4"),
-            OplogEntry::jump(None, OplogRegion::from_range(9..=10)),
+            OplogEntry::revert(OplogRegion::from_range(9..=10)),
             // 12: a lookup without an `End`.
             p2_start(None, false, "incomplete.test"),
             // 13..=14: a lookup after the jump.
@@ -413,10 +413,7 @@ mod tests {
         assert!(
             fold(
                 before,
-                numbered(
-                    4,
-                    vec![OplogEntry::jump(None, OplogRegion::from_range(2..=3))]
-                )
+                numbered(4, vec![OplogEntry::revert(OplogRegion::from_range(2..=3))])
             )
             .is_none()
         );

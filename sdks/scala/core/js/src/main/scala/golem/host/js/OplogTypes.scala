@@ -226,14 +226,6 @@ sealed trait JsOplogRegion extends js.Object {
   def end: js.BigInt   = js.native
 }
 
-// --- JumpParameters ---
-
-@js.native
-sealed trait JsJumpParameters extends js.Object {
-  def timestamp: JsDatetime = js.native
-  def jump: JsOplogRegion   = js.native
-}
-
 // --- SetRetryPolicyParameters ---
 
 @js.native

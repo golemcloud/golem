@@ -693,9 +693,6 @@ impl PublicOplogEntryOps for PublicOplogEntry {
             OplogEntry::RecoverySucceeded { timestamp } => Ok(PublicOplogEntry::RecoverySucceeded(
                 RecoverySucceededParams { timestamp },
             )),
-            OplogEntry::Jump {
-                timestamp, jump, ..
-            } => Ok(PublicOplogEntry::Jump(JumpParams { timestamp, jump })),
             OplogEntry::Interrupted { timestamp } => {
                 Ok(PublicOplogEntry::Interrupted(InterruptedParams {
                     timestamp,

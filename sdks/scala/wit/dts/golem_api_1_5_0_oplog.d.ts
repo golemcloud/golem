@@ -341,10 +341,6 @@ declare module 'golem:api/oplog@1.5.0' {
     start: OplogIndex;
     end: OplogIndex;
   };
-  export type JumpParameters = {
-    timestamp: Datetime;
-    jump: OplogRegion;
-  };
   /**
    * Parameters for a set-retry-policy oplog entry.
    */
@@ -1482,16 +1478,6 @@ declare module 'golem:api/oplog@1.5.0' {
     val: Timestamp
   } |
   /**
-   * The agent needs to recover up to the given target oplog index and continue running from
-   * the source oplog index from there
-   * `jump` is an oplog region representing that from the end of that region we want to go back to the start and
-   * ignore all recorded operations in between.
-   */
-  {
-    tag: 'jump'
-    val: JumpParameters
-  } |
-  /**
    * Indicates that the agent has been interrupted at this point.
    * Only used to recompute the agent's (cached) status, has no effect on execution.
    */
@@ -1777,16 +1763,6 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'recovery-succeeded'
     val: Timestamp
-  } |
-  /**
-   * The agent needs to recover up to the given target oplog index and continue running from
-   * the source oplog index from there
-   * `jump` is an oplog region representing that from the end of that region we want to go back to the start and
-   * ignore all recorded operations in between.
-   */
-  {
-    tag: 'jump'
-    val: JumpParameters
   } |
   /**
    * Indicates that the agent has been interrupted at this point.

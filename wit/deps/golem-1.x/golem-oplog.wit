@@ -356,11 +356,6 @@ interface oplog {
         end: oplog-index
     }
 
-    record jump-parameters {
-        timestamp: datetime,
-        jump: oplog-region
-    }
-
     /// Parameters for a set-retry-policy oplog entry.
     record set-retry-policy-parameters {
         timestamp: datetime,
@@ -1330,11 +1325,6 @@ interface oplog {
         error(raw-error-parameters),
         /// A previously failed startup or replay completed successfully.
         recovery-succeeded(timestamp),
-        /// The agent needs to recover up to the given target oplog index and continue running from
-        /// the source oplog index from there
-        /// `jump` is an oplog region representing that from the end of that region we want to go back to the start and
-        /// ignore all recorded operations in between.
-        jump(jump-parameters),
         /// Indicates that the agent has been interrupted at this point.
         /// Only used to recompute the agent's (cached) status, has no effect on execution.
         interrupted(timestamp),
@@ -1449,11 +1439,6 @@ interface oplog {
         error(error-parameters),
         /// A previously failed startup or replay completed successfully.
         recovery-succeeded(timestamp),
-        /// The agent needs to recover up to the given target oplog index and continue running from
-        /// the source oplog index from there
-        /// `jump` is an oplog region representing that from the end of that region we want to go back to the start and
-        /// ignore all recorded operations in between.
-        jump(jump-parameters),
         /// Indicates that the agent has been interrupted at this point.
         /// Only used to recompute the agent's (cached) status, has no effect on execution.
         interrupted(timestamp),

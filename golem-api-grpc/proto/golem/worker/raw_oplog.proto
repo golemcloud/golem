@@ -19,8 +19,8 @@ import "google/protobuf/timestamp.proto";
 
 // An oplog entry in its raw/internal representation.
 message RawOplogEntry {
-  reserved 8, 12, 13, 21;
-  reserved "no_op", "begin_atomic_region", "end_atomic_region", "filesystem_storage_usage_update";
+  reserved 8, 9, 12, 13, 21;
+  reserved "no_op", "jump", "begin_atomic_region", "end_atomic_region", "filesystem_storage_usage_update";
 
   google.protobuf.Timestamp timestamp = 1;
   optional uint64 entity_parent_start_index = 3;
@@ -33,7 +33,6 @@ message RawOplogEntry {
     RawAgentInvocationReturnedParameters agent_invocation_returned = 73;
     RawTimestampOnly suspend = 6;
     RawErrorParameters error = 7;
-    RawJumpParameters jump = 9;
     RawTimestampOnly interrupted = 10;
     RawTimestampOnly exited = 11;
     RawPendingAgentInvocationParameters pending_agent_invocation = 16;
@@ -373,10 +372,6 @@ message RawErrorParameters {
   optional golem.common.UUID invocation_id = 6;
   google.protobuf.Timestamp retry_at = 7;
   optional uint64 retrying_start_index = 8;
-}
-
-message RawJumpParameters {
-  RawOplogRegion jump = 1;
 }
 
 message RawPendingAgentInvocationParameters {
