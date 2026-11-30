@@ -1133,6 +1133,10 @@ fn sample_status() -> AgentStatusRecord {
         pending_update: None,
         snapshot_assisted_details: None,
     });
+    status.component_revision_switches = vec![
+        (OplogIndex::INITIAL, ComponentRevision::new(1).unwrap()),
+        (OplogIndex::from_u64(6), ComponentRevision::new(3).unwrap()),
+    ];
     let assisted_name = golem_common::model::oplog::FilesystemSnapshotName::periodic();
     status
         .pending_updates
@@ -1279,6 +1283,41 @@ fn hot_delta_only_writes_changed_fields() {
     assert!(!written.contains(status_source_card_transfer_field(&transfer_id(1)).as_str()));
     assert_eq!(written.len(), 2);
     assert!(dels.is_empty());
+
+    let reassembled = apply_and_reassemble(&mut store, sets, dels).unwrap();
+    assert_eq!(reassembled, new);
+}
+
+/// The revision switches grow with every update and revert, also in deleted history, so the
+/// small `core` that each status publication writes leaves them out. A new switch rewrites only the
+/// updates field.
+#[test]
+fn a_new_revision_switch_writes_the_updates_field_and_not_the_core() {
+    let previous = sample_status();
+    let mut store = HashMap::new();
+    {
+        let mut core = previous.clone();
+        let parts = split_status(&mut core);
+        let (sets, _) = compute_status_field_writes(None, &[], &core, &parts).unwrap();
+        for (field, bytes) in sets {
+            store.insert(field, bytes);
+        }
+    }
+
+    let mut new = previous.clone();
+    new.component_revision_switches
+        .push((OplogIndex::from_u64(12), ComponentRevision::new(1).unwrap()));
+
+    let mut core = new.clone();
+    let parts = split_status(&mut core);
+    assert!(core.component_revision_switches.is_empty());
+    assert!(status_core(&new).component_revision_switches.is_empty());
+    let (sets, dels) = compute_status_field_writes(Some(&previous), &[], &core, &parts).unwrap();
+    let written: HashSet<&str> = sets.iter().map(|(f, _)| f.as_str()).collect();
+    assert_eq!(
+        written,
+        HashSet::from([STATUS_CORE_FIELD, STATUS_UPDATES_FIELD])
+    );
 
     let reassembled = apply_and_reassemble(&mut store, sets, dels).unwrap();
     assert_eq!(reassembled, new);

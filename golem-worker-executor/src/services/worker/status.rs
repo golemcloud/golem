@@ -35,7 +35,8 @@ pub(super) const STATUS_CORE_FIELD: &str = "core";
 pub(super) const STATUS_MEMBERSHIP_FIELD: &str = "membership";
 /// Hash field holding `(skipped_regions, deleted_regions)`. Written only when the regions change.
 pub(super) const STATUS_REGIONS_FIELD: &str = "regions";
-/// Hash field holding `(failed_updates, successful_updates)`. Written only when they change.
+/// Hash field holding `(failed_updates, successful_updates, component_revision_switches)`. Written
+/// only when they change.
 pub(super) const STATUS_UPDATES_FIELD: &str = "updates";
 /// Hash field holding the hostname links of the agent's address lookups. Written only when they
 /// change.
@@ -68,6 +69,7 @@ pub(super) fn split_status(status: &mut AgentStatusRecord) -> SplitStatusParts {
         resolved_names: std::mem::take(&mut status.resolved_names),
         failed_updates: std::mem::take(&mut status.failed_updates),
         successful_updates: std::mem::take(&mut status.successful_updates),
+        component_revision_switches: std::mem::take(&mut status.component_revision_switches),
         skipped_regions: std::mem::replace(&mut status.skipped_regions, DeletedRegions::new()),
         deleted_regions: std::mem::replace(&mut status.deleted_regions, DeletedRegions::new()),
     }
@@ -86,7 +88,7 @@ pub(super) fn status_core(status: &AgentStatusRecord) -> AgentStatusRecord {
         pending_updates: status.pending_updates.clone(),
         failed_updates: Vec::new(),
         successful_updates: Vec::new(),
-        component_revision_switches: status.component_revision_switches.clone(),
+        component_revision_switches: Vec::new(),
         invocation_results: InvocationResultMembership::new(0, 1, 1),
         received_card_transfers: ReceivedCardTransferIndex::default(),
         source_card_transfers: SourceCardTransferIndex::default(),
@@ -251,13 +253,18 @@ pub(super) fn compute_status_field_writes(
         Some(previous) => {
             previous.failed_updates != parts.failed_updates
                 || previous.successful_updates != parts.successful_updates
+                || previous.component_revision_switches != parts.component_revision_switches
         }
         None => true,
     };
     if updates_changed {
         sets.push((
             STATUS_UPDATES_FIELD.to_string(),
-            serialize(&(&parts.failed_updates, &parts.successful_updates))?,
+            serialize(&(
+                &parts.failed_updates,
+                &parts.successful_updates,
+                &parts.component_revision_switches,
+            ))?,
         ));
     }
 
@@ -370,7 +377,11 @@ pub(super) fn reassemble_cached_status(
     let mut core: Option<AgentStatusRecord> = None;
     let mut invocation_results: Option<InvocationResultMembership> = None;
     let mut regions: Option<(DeletedRegions, DeletedRegions)> = None;
-    let mut updates: Option<(Vec<FailedUpdateRecord>, Vec<SuccessfulUpdateRecord>)> = None;
+    let mut updates: Option<(
+        Vec<FailedUpdateRecord>,
+        Vec<SuccessfulUpdateRecord>,
+        Vec<(OplogIndex, ComponentRevision)>,
+    )> = None;
     let mut received_card_transfers = ReceivedCardTransferIndex::default();
     let mut source_card_transfers = SourceCardTransferIndex::default();
     let mut entity_replay_progress = EntityReplayProgress::default();
@@ -387,7 +398,12 @@ pub(super) fn reassemble_cached_status(
             regions = Some(decode::<(DeletedRegions, DeletedRegions)>(&bytes).ok()?);
         } else if name == STATUS_UPDATES_FIELD {
             updates = Some(
-                decode::<(Vec<FailedUpdateRecord>, Vec<SuccessfulUpdateRecord>)>(&bytes).ok()?,
+                decode::<(
+                    Vec<FailedUpdateRecord>,
+                    Vec<SuccessfulUpdateRecord>,
+                    Vec<(OplogIndex, ComponentRevision)>,
+                )>(&bytes)
+                .ok()?,
             );
         } else if name == STATUS_RESOLVED_NAMES_FIELD {
             resolved_name_links = Some(decode(&bytes).ok()?);
@@ -454,9 +470,10 @@ pub(super) fn reassemble_cached_status(
         status.skipped_regions = skipped_regions;
         status.deleted_regions = deleted_regions;
     }
-    if let Some((failed_updates, successful_updates)) = updates {
+    if let Some((failed_updates, successful_updates, component_revision_switches)) = updates {
         status.failed_updates = failed_updates;
         status.successful_updates = successful_updates;
+        status.component_revision_switches = component_revision_switches;
     }
     status.received_card_transfers = received_card_transfers;
     status.source_card_transfers = source_card_transfers;
@@ -690,6 +707,7 @@ impl DefaultWorkerService {
         reassembled.deleted_regions = parts.deleted_regions;
         reassembled.failed_updates = parts.failed_updates;
         reassembled.successful_updates = parts.successful_updates;
+        reassembled.component_revision_switches = parts.component_revision_switches;
         reassembled.received_card_transfers = parts.received_card_transfers;
         reassembled.source_card_transfers = parts.source_card_transfers;
         reassembled.entity_replay_progress = parts.entity_replay_progress;
