@@ -14,8 +14,8 @@
 
 use super::WorkerResult;
 use super::{
-    ConnectWorkerStream, InvocationRequestStream, InvocationResponseStream, OplogRangeRead,
-    WorkerClient, WorkerServiceError,
+    ConnectWorkerStream, FoundAgents, InvocationRequestStream, InvocationResponseStream,
+    OplogRangeRead, WorkerClient, WorkerServiceError,
 };
 use crate::api::agents::{
     AgentInvocationMode, AgentInvocationRequest, AgentInvocationResult, AgentKeyRequest,
@@ -43,6 +43,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
     CreateStreamSessionRequest, CreateStreamSessionSuccess, DurableStreamAttachmentControlRequest,
     ExportStreamControlResult, ReadStreamSlotRequest, ReadStreamSlotSuccess,
 };
+use golem_common::SafeDisplay;
 use golem_common::base_model::json::NormalizedJsonValue;
 use golem_common::model::AgentInvocationOutput;
 use golem_common::model::account::AccountId;
@@ -87,9 +88,10 @@ use golem_common::model::invocation_session_public::{
 use golem_common::model::oplog::OplogCursor;
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntryWithIndex};
 use golem_common::model::tool::{ToolBindingOwner, ToolName, ToolSource};
+use golem_common::model::type_id::TypeId;
 use golem_common::model::{
     AgentFilter, AgentFingerprint, AgentId, IdempotencyKey, InvocationId, InvocationRequestKey,
-    OwnedAgentId, PromiseId, ScanCursor, StandaloneToolInvocation,
+    OwnedAgentId, PageScanRequest, PromiseId, ScanCursor, StandaloneToolInvocation,
 };
 use golem_common::schema::ExternalSchemaValue;
 use golem_common::schema::agent::AgentConfigDeclarationSchema;
@@ -1953,6 +1955,10 @@ impl WorkerService {
     }
 
     /// Lists existing agents of a retained type, including removed declarations.
+    ///
+    /// With `page_scan`, the call is a call of a listing page. It fails with "not found" only
+    /// before the executor scans: a page takes a "not found" as a type with no agents that cost
+    /// nothing, so a "not found" after the scan becomes an internal error that fails the page.
     #[allow(clippy::too_many_arguments)]
     pub async fn find_metadata(
         &self,
@@ -1963,9 +1969,10 @@ impl WorkerService {
         cursor: ScanCursor,
         count: u64,
         precise: bool,
+        page_scan: Option<PageScanRequest>,
         auth_ctx: AuthCtx,
         surface: Surface,
-    ) -> WorkerResult<(Option<ScanCursor>, Vec<AgentMetadataDto>)> {
+    ) -> WorkerResult<FoundAgents<AgentMetadataDto>> {
         let registered = self
             .retained_agent_types(
                 environment_id,
@@ -1975,20 +1982,59 @@ impl WorkerService {
             )
             .await?;
 
-        let (cursor, agents) = self
+        self.find_retained_metadata(
+            registered[0].0.type_id,
+            &registered[0].1,
+            environment_id,
+            agent_type_name,
+            component_name,
+            filter,
+            cursor,
+            count,
+            precise,
+            page_scan,
+            auth_ctx,
+        )
+        .await
+        .map_err(|error| match page_scan {
+            Some(_) if error.is_not_found() => WorkerServiceError::Internal(format!(
+                "A listing page call failed after its scan: {}",
+                error.to_safe_string()
+            )),
+            _ => error,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn find_retained_metadata(
+        &self,
+        type_id: TypeId,
+        listing_component: &Component,
+        environment_id: EnvironmentId,
+        agent_type_name: &AgentTypeName,
+        component_name: Option<&str>,
+        filter: Option<AgentFilter>,
+        cursor: ScanCursor,
+        count: u64,
+        precise: bool,
+        page_scan: Option<PageScanRequest>,
+        auth_ctx: AuthCtx,
+    ) -> WorkerResult<FoundAgents<AgentMetadataDto>> {
+        let found = self
             .worker_client
             .find_metadata(
-                registered[0].0.type_id,
+                type_id,
                 filter,
                 cursor,
                 count,
                 precise,
+                page_scan,
                 environment_id,
                 auth_ctx.clone(),
             )
             .await?;
-        let mut rows = Vec::with_capacity(agents.len());
-        for agent in agents {
+        let mut rows = Vec::with_capacity(found.agents.len());
+        for agent in found.agents {
             let component = self
                 .component_service
                 .get_revision(agent.component_id, agent.metadata.component_revision)
@@ -2005,7 +2051,7 @@ impl WorkerService {
             let check = agent_type_check(&component, agent_type_name);
             rows.push((target, check, agent.metadata));
         }
-        let listing = list_agents(&registered[0].1)?;
+        let listing = list_agents(listing_component)?;
         let visible = if auth_ctx.is_system() {
             rows.iter()
                 .map(|(target, ..)| target.clone())
@@ -2028,7 +2074,11 @@ impl WorkerService {
             .filter(|(target, ..)| visible.contains(target))
             .map(|(_, _, metadata)| metadata)
             .collect();
-        Ok((cursor, metadata))
+        Ok(FoundAgents {
+            cursor: found.cursor,
+            agents: metadata,
+            page_scan: found.page_scan,
+        })
     }
 
     pub async fn resume(
@@ -5531,6 +5581,7 @@ mod tests {
     use crate::service::auth::{AuthService, AuthServiceError};
     use crate::service::component::{ComponentService, ComponentServiceError};
     use crate::service::limit::{LimitService, LimitServiceError};
+    use crate::service::worker::FoundAgents;
     use crate::service::worker::{
         ExistingAgent, RoutedTarget, WorkerClient, WorkerResult, WorkerServiceError, WorkerStream,
     };
@@ -5582,7 +5633,7 @@ mod tests {
     use golem_common::model::type_id::{TypeId, TypeIdKind};
     use golem_common::model::{
         AgentFilter, AgentFingerprint, AgentId, AgentStatus, IdempotencyKey, InvocationRequestKey,
-        OwnedAgentId, ScanCursor, Timestamp,
+        OwnedAgentId, PageScanGrant, PageScanRequest, ScanCursor, Timestamp,
     };
     use golem_common::schema::agent::AgentConfigDeclarationSchema;
     use golem_common::schema::{
@@ -6160,6 +6211,7 @@ mod tests {
         metadata_component_revision: Mutex<Option<ComponentRevision>>,
         listed_agents: Mutex<(Option<ScanCursor>, Vec<ExistingAgent>)>,
         file_read_missing: Mutex<bool>,
+        find_calls: std::sync::atomic::AtomicUsize,
         deleted_agent_ids: Mutex<Vec<AgentId>>,
         fingerprint: AgentFingerprint,
         oplog_entry_reads: Mutex<Vec<(OplogIndex, Option<ComponentRevision>, ClaimVisibility)>>,
@@ -6201,6 +6253,7 @@ mod tests {
                 metadata_component_revision: Mutex::new(None),
                 listed_agents: Mutex::new((None, Vec::new())),
                 file_read_missing: Mutex::new(false),
+                find_calls: std::sync::atomic::AtomicUsize::new(0),
                 deleted_agent_ids: Mutex::new(Vec::new()),
                 fingerprint: AgentFingerprint::new(),
                 oplog_entry_reads: Mutex::new(Vec::new()),
@@ -6460,10 +6513,22 @@ mod tests {
             _: ScanCursor,
             _: u64,
             _: bool,
+            page_scan: Option<PageScanRequest>,
             _: EnvironmentId,
             _: AuthCtx,
-        ) -> WorkerResult<(Option<ScanCursor>, Vec<ExistingAgent>)> {
-            Ok(self.listed_agents.lock().unwrap().clone())
+        ) -> WorkerResult<FoundAgents<ExistingAgent>> {
+            self.find_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (cursor, agents) = self.listed_agents.lock().unwrap().clone();
+            Ok(FoundAgents {
+                cursor,
+                agents,
+                page_scan: page_scan.map(|request| PageScanGrant {
+                    calls: 10,
+                    keys: request.keys.min(10_000),
+                    millis: request.millis.min(5_000),
+                }),
+            })
         }
 
         async fn resume(
@@ -7600,7 +7665,7 @@ mod tests {
             .await
             .unwrap();
         *harness.worker_client.listed_agents.lock().unwrap() = (None, vec![existing]);
-        let (_, agents) = harness
+        let agents = harness
             .worker_service
             .find_metadata(
                 harness.environment_id,
@@ -7610,11 +7675,13 @@ mod tests {
                 ScanCursor::default(),
                 10,
                 false,
+                None,
                 AuthCtx::system(),
                 Surface::Rest,
             )
             .await
-            .unwrap();
+            .unwrap()
+            .agents;
         assert_eq!(agents.len(), 1);
         assert_eq!(agents[0].agent_id, reference.agent_id);
         let mut request = harness.invoke_request();
@@ -7698,7 +7765,11 @@ mod tests {
             (Some("previous-component"), vec![previous_id]),
             (Some("another-component"), vec![]),
         ] {
-            let (next, agents) = harness
+            let FoundAgents {
+                cursor: next,
+                agents,
+                ..
+            } = harness
                 .worker_service
                 .find_metadata(
                     harness.environment_id,
@@ -7708,6 +7779,7 @@ mod tests {
                     ScanCursor::default(),
                     10,
                     false,
+                    None,
                     AuthCtx::system(),
                     Surface::Rest,
                 )
@@ -7722,6 +7794,160 @@ mod tests {
                 expected
             );
         }
+    }
+
+    /// A listing for a caller keeps only the rows that today's check of each agent allows. Each row
+    /// names the component that the agent records, so an agent of a previous component needs a
+    /// grant on that component.
+    #[test]
+    async fn a_listing_keeps_only_the_rows_that_the_callers_card_allows() {
+        let mut harness = RestHarness::new(AgentMode::Durable);
+        harness
+            .worker_client
+            .set_metadata_component_revision(harness.component_revision);
+        let allowed_id = AgentId::from_parts(harness.type_id.get(), 1);
+        let allowed = harness
+            .worker_client
+            .get_metadata(&allowed_id, harness.environment_id, AuthCtx::system())
+            .await
+            .unwrap();
+        let current_component = harness
+            .worker_service
+            .component_service
+            .get_revision(harness.component_id, harness.component_revision)
+            .await
+            .unwrap();
+        let mut previous_component = current_component.clone();
+        previous_component.id = ComponentId::new();
+        previous_component.component_name = ComponentName("previous-component".into());
+        let mut refused = allowed.clone();
+        refused.component_id = previous_component.id;
+        refused.metadata.agent_id = AgentId::from_parts(harness.type_id.get(), 2);
+        let caller = auth_ctx_with_permissions(vec![
+            super::agent_type_check(&current_component, &harness.agent_type_name),
+            PermissionTarget::Environment(ClassPermissionTarget {
+                owner: golem_common::model::card::owner::EnvironmentOwnerPattern::AnyEnvironments,
+                verb: Some(golem_common::model::card::EnvironmentVerb::View),
+                resource: golem_common::model::card::EnvironmentResourcePattern::Any,
+            }),
+        ]);
+        harness.worker_service.component_service = Arc::new(StaticComponentService {
+            components: vec![current_component, previous_component],
+            tool_state: None,
+            tool_queries: Mutex::new(vec![]),
+            revision_gate: Mutex::new(None),
+        });
+        *harness.worker_client.listed_agents.lock().unwrap() = (None, vec![refused, allowed]);
+
+        let agents = harness
+            .worker_service
+            .find_metadata(
+                harness.environment_id,
+                &harness.agent_type_name,
+                None,
+                None,
+                ScanCursor::default(),
+                10,
+                false,
+                None,
+                caller,
+            )
+            .await
+            .unwrap()
+            .agents;
+        assert_eq!(
+            agents
+                .into_iter()
+                .map(|agent| agent.agent_id)
+                .collect::<Vec<_>>(),
+            vec![allowed_id]
+        );
+    }
+
+    fn http_status(error: WorkerServiceError) -> poem::http::StatusCode {
+        use poem::IntoResponse;
+        crate::api::common::ApiEndpointError::from(error)
+            .into_response()
+            .status()
+    }
+
+    /// A page takes a "not found" as a type that it scanned nothing of, so a "not found" after
+    /// the executor scanned fails a page call instead.
+    #[test]
+    async fn a_page_call_fails_when_a_listed_agent_has_no_component() {
+        let harness = RestHarness::new(AgentMode::Durable);
+        harness
+            .worker_client
+            .set_metadata_component_revision(harness.component_revision);
+        let mut orphan = harness
+            .worker_client
+            .get_metadata(
+                &AgentId::from_parts(harness.type_id.get(), 1),
+                harness.environment_id,
+                AuthCtx::system(),
+            )
+            .await
+            .unwrap();
+        orphan.component_id = ComponentId::new();
+        *harness.worker_client.listed_agents.lock().unwrap() = (None, vec![orphan]);
+        let find = async |page_scan| {
+            harness
+                .worker_service
+                .find_metadata(
+                    harness.environment_id,
+                    &harness.agent_type_name,
+                    None,
+                    None,
+                    ScanCursor::default(),
+                    10,
+                    false,
+                    page_scan,
+                    AuthCtx::system(),
+                )
+                .await
+                .expect_err("the listed agent has no component")
+        };
+
+        let error = find(Some(PageScanRequest::FIRST)).await;
+        assert!(
+            matches!(error, WorkerServiceError::Internal(_)),
+            "{error:?}"
+        );
+        assert_eq!(
+            http_status(error),
+            poem::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let error = find(None).await;
+        assert!(error.is_not_found(), "{error:?}");
+        assert_eq!(http_status(error), poem::http::StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    async fn a_page_call_for_a_type_that_the_caller_may_not_view_scans_nothing() {
+        let harness = RestHarness::new(AgentMode::Durable);
+        let error = harness
+            .worker_service
+            .find_metadata(
+                harness.environment_id,
+                &harness.agent_type_name,
+                None,
+                None,
+                ScanCursor::default(),
+                10,
+                false,
+                Some(PageScanRequest::FIRST),
+                auth_ctx_with_permissions(vec![]),
+            )
+            .await
+            .expect_err("the caller may not view the type");
+        assert!(error.is_not_found(), "{error:?}");
+        assert_eq!(
+            harness
+                .worker_client
+                .find_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
     }
 
     #[test]
