@@ -15,12 +15,17 @@
 use super::http_routes;
 use super::{assert_invocation_receipt, assert_json_content_type, assert_no_invocation_receipt};
 use crate::custom_api::http_test_context::{HttpTestContext, per_database_test_context};
+use axum::{Router, body::Bytes, extract::Query, routing::post};
 use golem_test_framework::config::EnvBasedTestDependencies;
+use golem_test_framework::local_http::LocalHttpServer;
 use pretty_assertions::assert_eq;
-use reqwest::Url;
+use reqwest::{Client, StatusCode, Url, header};
 use serde_json::json;
+use std::collections::HashMap;
+use std::sync::Arc;
 use test_r::define_matrix_dimension;
 use test_r::{inherit_test_dep, test};
+use tokio::sync::Mutex;
 
 inherit_test_dep!(EnvBasedTestDependencies);
 inherit_test_dep!(
@@ -78,19 +83,11 @@ async fn remaining_path_missing(#[dimension(db)] agent: &HttpTestContext) -> any
 #[tracing::instrument]
 async fn path_and_query(#[dimension(db)] agent: &HttpTestContext) -> anyhow::Result<()> {
     let response = agent
-        .client
-        .get(
-            agent
-                .base_url
-                .join("/http-agents/test-agent/path-and-query/item-123?limit=10")?,
-        )
+        .get("/http-agents/test-agent/path-and-query/item-123?limit=10")
         .send()
         .await?;
 
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-    assert_json_content_type(&response);
-
-    let body: serde_json::Value = response.json().await?;
+    let body = super::json_body(response, StatusCode::OK).await?;
     assert_eq!(
         body,
         json!({
@@ -106,20 +103,12 @@ async fn path_and_query(#[dimension(db)] agent: &HttpTestContext) -> anyhow::Res
 #[tracing::instrument]
 async fn path_and_header(#[dimension(db)] agent: &HttpTestContext) -> anyhow::Result<()> {
     let response = agent
-        .client
-        .get(
-            agent
-                .base_url
-                .join("/http-agents/test-agent/path-and-header/res-42")?,
-        )
+        .get("/http-agents/test-agent/path-and-header/res-42")
         .header("x-request-id", "req-abc")
         .send()
         .await?;
 
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-    assert_json_content_type(&response);
-
-    let body: serde_json::Value = response.json().await?;
+    let body = super::json_body(response, StatusCode::OK).await?;
     assert_eq!(
         body,
         json!({
@@ -135,12 +124,7 @@ async fn path_and_header(#[dimension(db)] agent: &HttpTestContext) -> anyhow::Re
 #[tracing::instrument]
 async fn json_body(#[dimension(db)] agent: &HttpTestContext) -> anyhow::Result<()> {
     let response = agent
-        .client
-        .post(
-            agent
-                .base_url
-                .join("/http-agents/test-agent/json-body/item-1")?,
-        )
+        .post("/http-agents/test-agent/json-body/item-1")
         .json(&json!({
             "name": "test",
             "count": "42"
@@ -148,10 +132,7 @@ async fn json_body(#[dimension(db)] agent: &HttpTestContext) -> anyhow::Result<(
         .send()
         .await?;
 
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-    assert_json_content_type(&response);
-
-    let body: serde_json::Value = response.json().await?;
+    let body = super::json_body(response, StatusCode::OK).await?;
     assert_eq!(body, json!({ "ok": true }));
 
     Ok(())
@@ -161,19 +142,14 @@ async fn json_body(#[dimension(db)] agent: &HttpTestContext) -> anyhow::Result<(
 #[tracing::instrument]
 async fn json_body_missing_field(#[dimension(db)] agent: &HttpTestContext) -> anyhow::Result<()> {
     let response = agent
-        .client
-        .post(
-            agent
-                .base_url
-                .join("/http-agents/test-agent/json-body/item-1")?,
-        )
+        .post("/http-agents/test-agent/json-body/item-1")
         .json(&json!({
             "name": "test"
         }))
         .send()
         .await?;
 
-    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert_no_invocation_receipt(&response);
     Ok(())
 }
@@ -190,21 +166,13 @@ async fn unrestricted_unstructured_binary_inline(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
     let response = agent
-        .client
-        .post(
-            agent
-                .base_url
-                .join("/http-agents/test-agent/unrestricted-unstructured-binary/my-bucket")?,
-        )
-        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+        .post("/http-agents/test-agent/unrestricted-unstructured-binary/my-bucket")
+        .header(header::CONTENT_TYPE, "application/octet-stream")
         .body(vec![1u8, 2, 3, 4, 5])
         .send()
         .await?;
 
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-    assert_json_content_type(&response);
-
-    let body: serde_json::Value = response.json().await?;
+    let body = super::json_body(response, StatusCode::OK).await?;
     assert_eq!(body, json!("5"));
 
     Ok(())
@@ -216,19 +184,11 @@ async fn unrestricted_unstructured_binary_missing_body(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
     let response = agent
-        .client
-        .post(
-            agent
-                .base_url
-                .join("/http-agents/test-agent/unrestricted-unstructured-binary/my-bucket")?,
-        )
+        .post("/http-agents/test-agent/unrestricted-unstructured-binary/my-bucket")
         .send()
         .await?;
 
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-    assert_json_content_type(&response);
-
-    let body: serde_json::Value = response.json().await?;
+    let body = super::json_body(response, StatusCode::OK).await?;
     assert_eq!(body, json!("0"));
 
     Ok(())
@@ -240,20 +200,12 @@ async fn unrestricted_unstructured_binary_json_content_type(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
     let response = agent
-        .client
-        .post(
-            agent
-                .base_url
-                .join("/http-agents/test-agent/unrestricted-unstructured-binary/my-bucket")?,
-        )
+        .post("/http-agents/test-agent/unrestricted-unstructured-binary/my-bucket")
         .json(&json!({ "oops": true }))
         .send()
         .await?;
 
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-    assert_json_content_type(&response);
-
-    let body: serde_json::Value = response.json().await?;
+    let body = super::json_body(response, StatusCode::OK).await?;
     assert_eq!(body, json!("13"));
 
     Ok(())
@@ -265,21 +217,13 @@ async fn restricted_unstructured_binary_inline(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
     let response = agent
-        .client
-        .post(
-            agent
-                .base_url
-                .join("/http-agents/test-agent/restricted-unstructured-binary/my-bucket")?,
-        )
-        .header(reqwest::header::CONTENT_TYPE, "image/gif")
+        .post("/http-agents/test-agent/restricted-unstructured-binary/my-bucket")
+        .header(header::CONTENT_TYPE, "image/gif")
         .body(vec![1u8, 2, 3, 4, 5])
         .send()
         .await?;
 
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-    assert_json_content_type(&response);
-
-    let body: serde_json::Value = response.json().await?;
+    let body = super::json_body(response, StatusCode::OK).await?;
     assert_eq!(body, json!("5"));
 
     Ok(())
@@ -291,19 +235,11 @@ async fn restricted_unstructured_binary_missing_body(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
     let response = agent
-        .client
-        .post(
-            agent
-                .base_url
-                .join("/http-agents/test-agent/restricted-unstructured-binary/my-bucket")?,
-        )
+        .post("/http-agents/test-agent/restricted-unstructured-binary/my-bucket")
         .send()
         .await?;
 
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-    assert_json_content_type(&response);
-
-    let body: serde_json::Value = response.json().await?;
+    let body = super::json_body(response, StatusCode::OK).await?;
     assert_eq!(body, json!("0"));
 
     Ok(())
@@ -321,16 +257,11 @@ async fn restricted_unstructured_binary_unsupported_mime_type(
 #[tracing::instrument]
 async fn response_no_content(#[dimension(db)] agent: &HttpTestContext) -> anyhow::Result<()> {
     let response = agent
-        .client
-        .get(
-            agent
-                .base_url
-                .join("/http-agents/test-agent/resp/no-content")?,
-        )
+        .get("/http-agents/test-agent/resp/no-content")
         .send()
         .await?;
 
-    assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
     assert_invocation_receipt(agent, &response).await?;
     assert!(response.bytes().await?.is_empty());
 
@@ -355,16 +286,11 @@ async fn response_optional_not_found(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
     let response = agent
-        .client
-        .get(
-            agent
-                .base_url
-                .join("/http-agents/test-agent/resp/optional/false")?,
-        )
+        .get("/http-agents/test-agent/resp/optional/false")
         .send()
         .await?;
 
-    assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
     assert_invocation_receipt(agent, &response).await?;
     assert!(response.bytes().await?.is_empty());
 
@@ -381,19 +307,11 @@ async fn response_result_ok(#[dimension(db)] agent: &HttpTestContext) -> anyhow:
 #[tracing::instrument]
 async fn response_result_err(#[dimension(db)] agent: &HttpTestContext) -> anyhow::Result<()> {
     let response = agent
-        .client
-        .get(
-            agent
-                .base_url
-                .join("/http-agents/test-agent/resp/result-json-json/false")?,
-        )
+        .get("/http-agents/test-agent/resp/result-json-json/false")
         .send()
         .await?;
 
-    assert_eq!(
-        response.status(),
-        reqwest::StatusCode::INTERNAL_SERVER_ERROR
-    );
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert_invocation_receipt(agent, &response).await?;
     assert_json_content_type(&response);
 
@@ -423,21 +341,16 @@ async fn response_binary(#[dimension(db)] agent: &HttpTestContext) -> anyhow::Re
 
 async fn get_test_agent(agent: &HttpTestContext, path: &str) -> anyhow::Result<reqwest::Response> {
     Ok(agent
-        .client
-        .get(
-            agent
-                .base_url
-                .join(&format!("/http-agents/test-agent{path}"))?,
-        )
+        .get(&format!("/http-agents/test-agent{path}"))
         .send()
         .await?)
 }
 
 async fn assert_raw_png(response: reqwest::Response, expected: &[u8]) -> anyhow::Result<()> {
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::OK);
     let content_type = response
         .headers()
-        .get(reqwest::header::CONTENT_TYPE)
+        .get(header::CONTENT_TYPE)
         .unwrap()
         .to_str()?;
     assert_eq!(content_type, "image/png");
@@ -460,7 +373,7 @@ async fn response_optional_binary_not_found(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
     let response = get_test_agent(agent, "/resp/optional-binary/false").await?;
-    assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
     assert!(response.bytes().await?.is_empty());
     Ok(())
 }
@@ -480,7 +393,7 @@ async fn response_guarded_binary_missing(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
     let response = get_test_agent(agent, "/resp/guarded-binary/missing").await?;
-    assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
     assert!(response.bytes().await?.is_empty());
     Ok(())
 }
@@ -491,10 +404,10 @@ async fn response_guarded_text_ready(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
     let response = get_test_agent(agent, "/resp/guarded-text/ready").await?;
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::OK);
     let content_language = response
         .headers()
-        .get(reqwest::header::CONTENT_LANGUAGE)
+        .get(header::CONTENT_LANGUAGE)
         .unwrap()
         .to_str()?;
     assert_eq!(content_language, "en");
@@ -508,13 +421,8 @@ async fn response_guarded_text_missing(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
     let response = get_test_agent(agent, "/resp/guarded-text/missing").await?;
-    assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
-    assert!(
-        response
-            .headers()
-            .get(reqwest::header::CONTENT_LANGUAGE)
-            .is_none()
-    );
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert!(response.headers().get(header::CONTENT_LANGUAGE).is_none());
     Ok(())
 }
 
@@ -524,12 +432,7 @@ async fn response_guarded_binary_pending(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
     let response = get_test_agent(agent, "/resp/guarded-binary/pending").await?;
-    assert_eq!(
-        response.status(),
-        reqwest::StatusCode::INTERNAL_SERVER_ERROR
-    );
-    assert_json_content_type(&response);
-    let body: serde_json::Value = response.json().await?;
+    let body = super::json_body(response, StatusCode::INTERNAL_SERVER_ERROR).await?;
     assert_eq!(body, json!({ "error": "pending" }));
     Ok(())
 }
@@ -609,12 +512,6 @@ async fn cors_get_wildcard_origin(#[dimension(db)] agent: &HttpTestContext) -> a
 #[test]
 #[tracing::instrument]
 async fn webhook_callback(#[dimension(db)] agent: &HttpTestContext) -> anyhow::Result<()> {
-    use axum::{Router, body::Bytes, routing::post};
-    use reqwest::Client;
-    use std::sync::Arc;
-    use tokio::spawn;
-    use tokio::sync::Mutex;
-
     let host_header = agent.host_header.clone();
     let (agent_host, agent_port) = agent.base_url.authority().split_once(':').unwrap();
     let agent_host = agent_host.to_string();
@@ -623,74 +520,55 @@ async fn webhook_callback(#[dimension(db)] agent: &HttpTestContext) -> anyhow::R
     let received_webhook_request = Arc::new(Mutex::new(Vec::new()));
     let received_webhook_request_clone = received_webhook_request.clone();
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let route = Router::new().route(
+        "/",
+        post(move |body: Bytes| {
+            let received_webhook_request_clone = received_webhook_request_clone.clone();
+            async move {
+                let body_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let webhook_url_str = body_json["webhookUrl"].as_str().unwrap();
 
-    let http_server = spawn(async move {
-        let route = Router::new().route(
-            "/",
-            post(move |body: Bytes| {
-                let received_webhook_request_clone = received_webhook_request_clone.clone();
-                async move {
-                    let body_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                    let webhook_url_str = body_json["webhookUrl"].as_str().unwrap();
+                let mut lock = received_webhook_request_clone.lock().await;
+                *lock = body.to_vec();
 
-                    let mut lock = received_webhook_request_clone.lock().await;
-                    *lock = body.to_vec();
+                let mut url: Url = webhook_url_str.parse().unwrap();
+                url.set_host(Some(&agent_host)).unwrap();
+                url.set_port(Some(agent_port)).unwrap();
 
-                    let mut url: Url = webhook_url_str.parse().unwrap();
-                    url.set_host(Some(&agent_host)).unwrap();
-                    url.set_port(Some(agent_port)).unwrap();
+                let client = Client::new();
+                let payload = serde_json::to_vec(&"hello").unwrap();
+                let callback = client
+                    .post(url)
+                    .header("Host", host_header.clone())
+                    .body(payload.clone())
+                    .send()
+                    .await
+                    .unwrap();
+                assert_no_invocation_receipt(&callback);
 
-                    let client = Client::new();
-                    let payload = serde_json::to_vec(&"hello").unwrap();
-                    let callback = client
-                        .post(url)
-                        .header("Host", host_header.clone())
-                        .body(payload.clone())
-                        .send()
-                        .await
-                        .unwrap();
-                    assert_no_invocation_receipt(&callback);
+                "ok"
+            }
+        }),
+    );
+    let server = LocalHttpServer::serve(route).await?;
 
-                    "ok"
-                }
-            }),
-        );
-
-        axum::serve(listener, route).await.unwrap();
-    });
-
-    let test_server_url = format!("http://127.0.0.1:{}/", port);
+    let test_server_url = server.url("/");
     agent
-        .client
-        .post(
-            agent
-                .base_url
-                .join("/webhook-agents/test-agent/set-test-server-url")?,
-        )
-        .json(&serde_json::json!({ "test_server_url": test_server_url }))
+        .post("/webhook-agents/test-agent/set-test-server-url")
+        .json(&json!({ "test_server_url": test_server_url }))
         .send()
         .await?
         .error_for_status()?;
 
     let response = agent
-        .client
-        .post(
-            agent
-                .base_url
-                .join("/webhook-agents/test-agent/test-webhook")?,
-        )
+        .post("/webhook-agents/test-agent/test-webhook")
         .send()
         .await?;
 
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-    assert_json_content_type(&response);
-
-    let body: serde_json::Value = response.json().await?;
+    let body = super::json_body(response, StatusCode::OK).await?;
     assert_eq!(body, json!({ "payload_length": "5" }));
 
-    http_server.abort();
+    drop(server);
 
     Ok(())
 }
@@ -700,13 +578,6 @@ async fn webhook_callback(#[dimension(db)] agent: &HttpTestContext) -> anyhow::R
 async fn webhook_callback_accepts_query_only_test_server_url(
     agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
-    use axum::{Router, body::Bytes, extract::Query, routing::post};
-    use reqwest::Client;
-    use std::collections::HashMap;
-    use std::sync::Arc;
-    use tokio::spawn;
-    use tokio::sync::Mutex;
-
     let host_header = agent.host_header.clone();
     let (agent_host, agent_port) = agent.base_url.authority().split_once(':').unwrap();
     let agent_host = agent_host.to_string();
@@ -715,76 +586,57 @@ async fn webhook_callback_accepts_query_only_test_server_url(
     let received_query = Arc::new(Mutex::new(None::<String>));
     let received_query_clone = received_query.clone();
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let route = Router::new().route(
+        "/",
+        post(
+            move |Query(query): Query<HashMap<String, String>>, body: Bytes| {
+                let received_query_clone = received_query_clone.clone();
+                async move {
+                    let body_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let webhook_url_str = body_json["webhookUrl"].as_str().unwrap();
 
-    let http_server = spawn(async move {
-        let route = Router::new().route(
-            "/",
-            post(
-                move |Query(query): Query<HashMap<String, String>>, body: Bytes| {
-                    let received_query_clone = received_query_clone.clone();
-                    async move {
-                        let body_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                        let webhook_url_str = body_json["webhookUrl"].as_str().unwrap();
+                    let mut lock = received_query_clone.lock().await;
+                    *lock = query.get("token").cloned();
 
-                        let mut lock = received_query_clone.lock().await;
-                        *lock = query.get("token").cloned();
+                    let mut url: Url = webhook_url_str.parse().unwrap();
+                    url.set_host(Some(&agent_host)).unwrap();
+                    url.set_port(Some(agent_port)).unwrap();
 
-                        let mut url: Url = webhook_url_str.parse().unwrap();
-                        url.set_host(Some(&agent_host)).unwrap();
-                        url.set_port(Some(agent_port)).unwrap();
+                    let client = Client::new();
+                    let payload = serde_json::to_vec(&"hello").unwrap();
+                    client
+                        .post(url)
+                        .header("Host", host_header.clone())
+                        .body(payload.clone())
+                        .send()
+                        .await
+                        .unwrap();
 
-                        let client = Client::new();
-                        let payload = serde_json::to_vec(&"hello").unwrap();
-                        client
-                            .post(url)
-                            .header("Host", host_header.clone())
-                            .body(payload.clone())
-                            .send()
-                            .await
-                            .unwrap();
+                    "ok"
+                }
+            },
+        ),
+    );
+    let server = LocalHttpServer::serve(route).await?;
 
-                        "ok"
-                    }
-                },
-            ),
-        );
-
-        axum::serve(listener, route).await.unwrap();
-    });
-
-    let test_server_url = format!("http://127.0.0.1:{port}?token=query-only");
+    let test_server_url = format!("http://127.0.0.1:{}?token=query-only", server.port());
     agent
-        .client
-        .post(
-            agent
-                .base_url
-                .join("/webhook-agents/test-agent/set-test-server-url")?,
-        )
-        .json(&serde_json::json!({ "test_server_url": test_server_url }))
+        .post("/webhook-agents/test-agent/set-test-server-url")
+        .json(&json!({ "test_server_url": test_server_url }))
         .send()
         .await?
         .error_for_status()?;
 
     let response = agent
-        .client
-        .post(
-            agent
-                .base_url
-                .join("/webhook-agents/test-agent/test-webhook")?,
-        )
+        .post("/webhook-agents/test-agent/test-webhook")
         .send()
         .await?;
 
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-    assert_json_content_type(&response);
-
-    let body: serde_json::Value = response.json().await?;
+    let body = super::json_body(response, StatusCode::OK).await?;
     assert_eq!(body, json!({ "payload_length": "5" }));
     assert_eq!(received_query.lock().await.as_deref(), Some("query-only"));
 
-    http_server.abort();
+    drop(server);
 
     Ok(())
 }
