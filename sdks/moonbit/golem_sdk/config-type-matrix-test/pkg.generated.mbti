@@ -1,0 +1,45 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "golemcloud/golem_sdk/config-type-matrix-test"
+
+import {
+  "golemcloud/golem_sdk/schema",
+  "golemcloud/golem_sdk/schema_model",
+  "moonbitlang/core/debug",
+}
+
+// Values
+
+// Errors
+
+// Types and methods
+type Address derive(Eq, @debug.Debug)
+pub impl @schema.FromSchema for Address
+pub impl @schema.FromWire for Address
+pub impl @schema.IntoSchema for Address
+pub impl @schema.IntoWire for Address
+pub impl @schema.WireSchema for Address
+
+type Delivery derive(Eq, @debug.Debug)
+pub impl @schema.FromSchema for Delivery
+pub impl @schema.FromWire for Delivery
+pub impl @schema.IntoSchema for Delivery
+pub impl @schema.IntoWire for Delivery
+pub impl @schema.WireSchema for Delivery
+
+type Mode derive(Eq, @debug.Debug)
+pub impl @schema.FromSchema for Mode
+pub impl @schema.FromWire for Mode
+pub impl @schema.IntoSchema for Mode
+pub impl @schema.IntoWire for Mode
+pub impl @schema.WireSchema for Mode
+
+type Node derive(Eq, @debug.Debug)
+pub impl @schema.FromSchema for Node
+pub impl @schema.FromWire for Node
+pub impl @schema.IntoSchema for Node
+pub impl @schema.IntoWire for Node
+pub impl @schema.WireSchema for Node
+
+// Type aliases
+
+// Traits
