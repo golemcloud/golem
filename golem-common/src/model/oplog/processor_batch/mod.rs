@@ -27,7 +27,7 @@ mod tests;
 use crate::model::StoredAgentInvocationPayload;
 use crate::model::entity::EntityInvocationRequest;
 use crate::model::oplog::{HostRequest, OplogEntry, OplogPayload};
-use crate::serialization::{deserialize, serialize};
+use crate::serialization::{decode, serialize};
 use desert_rust::BinaryCodec;
 use std::fmt::Debug;
 
@@ -135,7 +135,7 @@ where
     match payload {
         OplogPayload::Inline(value) => update(value),
         OplogPayload::SerializedInline { bytes, cached } => {
-            let mut value: T = deserialize(bytes)?;
+            let mut value: T = decode(bytes).map_err(|error| error.to_string())?;
             let changed = update(&mut value)?;
             if changed {
                 *bytes = serialize(&value)?;

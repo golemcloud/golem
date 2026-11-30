@@ -644,3 +644,28 @@ fn an_entry_without_claims_keeps_its_bytes() {
         assert_eq!(crate::serialization::serialize(&received).unwrap(), stored);
     }
 }
+
+/// A batch entry whose inline payload holds `bytes`, prepared for a processor.
+fn prepare_inline_bytes(bytes: Vec<u8>) -> Result<OplogEntry, String> {
+    started(OplogPayload::SerializedInline {
+        bytes,
+        cached: None,
+    })
+    .for_oplog_processor()
+}
+
+#[test]
+fn an_empty_inline_payload_is_an_error() {
+    assert_eq!(
+        prepare_inline_bytes(Vec::new()).unwrap_err(),
+        "missing serialization version"
+    );
+}
+
+#[test]
+fn an_inline_payload_of_an_unknown_version_is_an_error() {
+    assert_eq!(
+        prepare_inline_bytes(vec![255, 10, 20]).unwrap_err(),
+        "unknown serialization version: 255"
+    );
+}
