@@ -21,7 +21,9 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
 };
 use golem_common::model::agent::AgentConfigEntryDto;
 use golem_common::model::agent::{AgentKey, AgentMode, AgentTypeName, ParsedAgentKey};
-use golem_common::model::component::{AgentTypeProvisionConfigUpdate, ComponentDto, ComponentRevision};
+use golem_common::model::component::{
+    AgentTypeProvisionConfigUpdate, ComponentDto, ComponentRevision, ConfigBindingDto,
+};
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::{OplogIndex, PublicAgentInvocation, PublicOplogEntry};
 use golem_common::model::{
@@ -1296,10 +1298,11 @@ async fn scala_static_config_defaults_and_creation_overrides_survive_reconstruct
         (
             "new-revision",
             0,
-            Some(vec![entry(
-                "settings",
-                serde_json::json!({"label": "new-revision", "count": 0}),
-            )]),
+            Some(vec![ConfigBindingDto {
+                path: vec!["settings".into()],
+                value: serde_json::json!({"label": "new-revision", "count": 0}).into(),
+                origins: None,
+            }]),
         ),
         ("new-revision", 0, None),
         ("code-default", 31, Some(vec![])),
