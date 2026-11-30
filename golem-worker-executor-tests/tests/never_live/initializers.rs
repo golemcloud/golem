@@ -16,7 +16,7 @@
 //! `key-value` variant of the component is a later revision whose initializer reads a key after
 //! the recorded environment read.
 
-use super::{Fixture, assert_stopped_for_good, marked_update, the_failure, tip};
+use super::{Fixture, assert_stopped_for_good, assert_successes, marked_update, the_failure, tip};
 use crate::Tracing;
 use golem_common::model::OplogIndex;
 use golem_common::model::oplog::PublicOplogEntry;
@@ -37,11 +37,19 @@ inherit_test_dep!(
 );
 inherit_test_dep!(Tracing);
 
+/// A never-live fork cut after its `Create` only starts from the initial files with no
+/// initialization to replay: the fork cancels the initialization that never started. Its update
+/// to a revision whose core initializer reads a key reaches the end of the history on the main
+/// cursor, where the never-live owner ends the replay instead of publishing Live: one
+/// `SuccessfulUpdate`, no read at the store, no pending update and no further generation. Only a
+/// pending snapshot-based update gives the initializer a bootstrap cursor with a live tail, so
+/// this fork does not reach that tail; the replay-state unit tests cover it.
+///
 /// A never-live fork whose last update fails stops for good: one `FailedUpdate`, no pending
-/// update, and no instance is created after the failure. The target revision adds a key-value read
-/// to the core initializer that the fork's history recorded, so its replay diverges, and the store
-/// counts no read. Of two updates queued together, where the first fails, the second runs once in
-/// a later generation and succeeds.
+/// update, and no instance is created after the failure. A fork of the full history diverges at
+/// the key-value read that the target's initializer adds, and the store counts no read. Of two
+/// updates queued together, where the first fails, the second runs once in a later generation
+/// and succeeds.
 #[test]
 #[timeout("4m")]
 async fn a_failed_update_of_a_never_live_fork_starts_no_further_generation(
@@ -83,7 +91,15 @@ async fn a_failed_update_of_a_never_live_fork_starts_no_further_generation(
         .update_component(&component.id, "it_agent_initializer_release")
         .await?
         .revision;
+    // The smallest cut the fork API accepts: the `Create` entry and the pending invocation of
+    // the agent's initialization, which never started.
+    let create_only = OplogIndex::from_u64(2);
     let reads = storage.calls("get");
+    let (create_fork, outcomes) = marked_update(&executor, &source, create_only, diverging).await?;
+    assert_successes(&outcomes, 1);
+    assert_eq!(storage.calls("get"), reads);
+    assert_stopped_for_good(&executor, &create_fork, 1).await?;
+
     let (fork, outcomes) = marked_update(&executor, &source, cut, diverging).await?;
     the_failure(&outcomes)?;
     assert_eq!(storage.calls("get"), reads);
