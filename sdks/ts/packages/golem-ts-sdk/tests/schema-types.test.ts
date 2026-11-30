@@ -8,6 +8,7 @@ import { s } from '../src/schema/markers';
 import { Result } from '../src/host/result';
 import {
   SchemaRef,
+  compileSchema,
   field,
   schemaGraphsEquivalent,
   schemaGraphFromWit,
@@ -36,7 +37,7 @@ interface CorpusRow {
 
 const corpus = JSON.parse(
   readFileSync(
-    new URL('../../../../../test-data/config-conformance/types.json', import.meta.url),
+    new URL('../../../../../test-data/schema-conformance/types-v1.json', import.meta.url),
     'utf8',
   ),
 ) as {
@@ -149,6 +150,14 @@ function structural(value: SchemaValue): unknown {
       return { kind, value: { inner: value.value === undefined ? null : structural(value.value) } };
     case 'union':
       return { kind, value: { tag: value.unionTag, body: structural(value.body) } };
+    case 'variant':
+      return {
+        kind,
+        value: {
+          case: value.caseIndex,
+          ...(value.payload === undefined ? {} : { payload: structural(value.payload) }),
+        },
+      };
     case 'enum':
       return { kind, value: { case: value.caseIndex } };
     case 'result':
@@ -311,9 +320,6 @@ const nativeValues: Record<string, unknown> = {
 describe.each(['Zod', 'Valibot', 'ArkType'])('%s native type/value corpus', (vendor) => {
   const authored = schemas(vendor);
   const supportedValues = corpus.values.filter((row: any) => Object.hasOwn(authored, row.type));
-  const declarations = new Map(
-    Object.entries(authored).map(([name, schema]) => [name, compileConfig({ setting: schema })[0]]),
-  );
 
   it('accounts for every root and value, with authoring gaps kept explicit', () => {
     expect(corpus.version).toBe(1);
@@ -327,40 +333,50 @@ describe.each(['Zod', 'Valibot', 'ArkType'])('%s native type/value corpus', (ven
     expect(Object.values(unsupported).every((reason) => reason.length > 0)).toBe(true);
   });
 
-  it.each(Object.keys(authored))(
-    '%s emits the independent schema, including WIT encoding',
-    (name) => {
-      const graph = declarations.get(name)!.graph;
-      const expected: SchemaGraph = {
-        defs: new Map(corpus.defs.map((def: any) => [def.id, { body: expectedType(def.body) }])),
-        root: expectedType(corpus.types[name]),
-      };
-      expect.soft(schemaGraphsEquivalent(graph, expected)).toBe(true);
-      expect
-        .soft(schemaGraphsEquivalent(schemaGraphFromWit(schemaGraphToWit(graph)), expected))
-        .toBe(true);
-    },
-  );
+  describe.each(['schema', 'config'])('%s consumer', (consumer) => {
+    const declarations = new Map(
+      Object.entries(authored).map(([name, schema]) => {
+        if (consumer === 'config') return [name, compileConfig({ setting: schema })[0]];
+        const codec = compileSchema(schema);
+        return [name, { graph: codec.graph, codec }];
+      }),
+    );
 
-  it.each(supportedValues)(
-    '$id encodes and decodes the independently authored native value',
-    (row: any) => {
-      const { graph, codec } = declarations.get(row.type)!;
-      const ref = new SchemaRef(graph);
-      const native = nativeValues[row.id];
-      const encoded = codec.toValue(native);
-      expect.soft(structural(encoded)).toEqual(row.wire);
-      expect(ref.unpackJson(encoded)).toEqual(row.json);
-      expect(codec.fromValue(ref.packJson(row.json as JsonValue))).toEqual(native);
-      expect(codec.fromValue(schemaValueFromWit(schemaValueToWit(encoded)))).toEqual(native);
-    },
-  );
+    it.each(Object.keys(authored))(
+      '%s emits the independent schema, including WIT encoding',
+      (name) => {
+        const graph = declarations.get(name)!.graph;
+        const expected: SchemaGraph = {
+          defs: new Map(corpus.defs.map((def: any) => [def.id, { body: expectedType(def.body) }])),
+          root: expectedType(corpus.types[name]),
+        };
+        expect.soft(schemaGraphsEquivalent(graph, expected)).toBe(true);
+        expect
+          .soft(schemaGraphsEquivalent(schemaGraphFromWit(schemaGraphToWit(graph)), expected))
+          .toBe(true);
+      },
+    );
 
-  it.each(corpus.errors.filter((row: any) => Object.hasOwn(authored, row.type)))(
-    '$id rejects the noncanonical input',
-    (row: any) => {
-      const { graph } = declarations.get(row.type)!;
-      expect(() => new SchemaRef(graph).packJson(row.json)).toThrow();
-    },
-  );
+    it.each(supportedValues)(
+      '$id encodes and decodes the independently authored native value',
+      (row: any) => {
+        const { graph, codec } = declarations.get(row.type)!;
+        const ref = new SchemaRef(graph);
+        const native = nativeValues[row.id];
+        const encoded = codec.toValue(native);
+        expect.soft(structural(encoded)).toEqual(row.wire);
+        expect(ref.unpackJson(encoded)).toEqual(row.json);
+        expect(codec.fromValue(ref.packJson(row.json as JsonValue))).toEqual(native);
+        expect(codec.fromValue(schemaValueFromWit(schemaValueToWit(encoded)))).toEqual(native);
+      },
+    );
+
+    it.each(corpus.errors.filter((row: any) => Object.hasOwn(authored, row.type)))(
+      '$id rejects the noncanonical input',
+      (row: any) => {
+        const { graph } = declarations.get(row.type)!;
+        expect(() => new SchemaRef(graph).packJson(row.json)).toThrow();
+      },
+    );
+  });
 });
