@@ -35,7 +35,6 @@ import {
   type VariantCaseType,
 } from "./internal/schema-model/model.js"
 import { validateSchemaGraph } from "./internal/schema-model/validation.js"
-import { PrincipalRef } from "./InvocationContext.js"
 import {
   GuestQuotaTokenHandle,
   isGuestQuotaTokenHandle,
@@ -696,13 +695,14 @@ const principalRefNode = (
   return {
     type: t.ref(PRINCIPAL_REF_TYPE_ID),
     pair: {
-      toValue: (value: PrincipalRef) => v.record([v.string(value.issuer), v.string(value.subject)]),
+      toValue: (value: { issuer: string; subject: string }) =>
+        v.record([v.string(value.issuer), v.string(value.subject)]),
       fromValue: (sv) => {
         const fields = (sv as { tag: "record"; fields: ReadonlyArray<SchemaValue> }).fields
-        return new PrincipalRef(
-          (fields[0] as { tag: "string"; value: string }).value,
-          (fields[1] as { tag: "string"; value: string }).value,
-        )
+        return {
+          issuer: (fields[0] as { tag: "string"; value: string }).value,
+          subject: (fields[1] as { tag: "string"; value: string }).value,
+        }
       },
     },
   }
@@ -956,6 +956,10 @@ const walk = (
       a: SchemaAST.AST,
     ): Effect.Effect<{ type: SchemaType; pair: ValuePair }, UnsupportedSchemaError> =>
       Effect.gen(function* () {
+        // The encoded record of `PrincipalRefSchema` is the named `principal-ref` record.
+        if (isPrincipalRefAST(a)) {
+          return principalRefNode(defs)
+        }
         const native = annotationOf<WitSchemaNode>(a, witSchemaNodeAnnotationKey)
         if (native !== undefined) {
           switch (native.tag) {
@@ -1336,11 +1340,6 @@ const walk = (
             // node rather than treating it as an unknown declared type.
             if (isQuotaTokenAST(a)) {
               return quotaTokenNode(quotaTokenResourceNameOf(a))
-            }
-            // A `PrincipalRef` carried as data (annotated via `PrincipalRefSchema`):
-            // emit the named `principal-ref` record rather than an unknown declared type.
-            if (isPrincipalRefAST(a)) {
-              return principalRefNode(defs)
             }
             // Typed-array hints (Uint8ArraySchema, …) take precedence — emit a
             // dedicated `list<primN>` shape rather than an unknown declared type.
