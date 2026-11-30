@@ -254,16 +254,22 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         };
         let request_index = entry.request_index.map(|index| index.as_u64());
         if claims.is_shown()
-            && (request.expected_request_index.is_none()
-                || request.expected_request_index != request_index)
+            && (!request.include_caller || request.expected_request_index.is_none())
         {
             return Err(WorkerExecutorError::invalid_request(
-                "the invocation request entry differs from the authorized entry",
+                "a shown-claims read must include the caller of an authorized request entry",
             ));
         }
-        let caller =
+        // A pending invocation's request entry changes when it starts, so a shown-claims read
+        // can name an older entry; it then gets no caller and the current entry.
+        let caller = if request.include_caller
+            && (!claims.is_shown() || request.expected_request_index == request_index)
+        {
             Self::not_found_if_deleting(&worker, worker.invocation_caller(&entry, claims).await)
-                .await?;
+                .await?
+        } else {
+            None
+        };
         Ok(GetInvocationSuccess {
             invocation: Some(summary(entry)),
             caller: caller.map(Into::into),

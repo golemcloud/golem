@@ -23,6 +23,7 @@ use crate::api::invocation::{
     InvocationMethodResult, InvocationOutcome, InvocationPage, InvocationState, InvocationSummary,
     InvocationToolResult,
 };
+use crate::service::worker::InvocationCallerRead;
 use golem_api_grpc::proto::golem::worker::{Cursor, InvocationStart};
 use golem_api_grpc::proto::golem::workerexecutor::v1 as executor;
 use golem_common::SafeDisplay;
@@ -43,6 +44,10 @@ use jiff::Timestamp;
 use std::time::SystemTime;
 use tracing::warn;
 
+/// The most request entries that one shown-claims read authorizes. The request entry of an
+/// invocation changes once, when a pending invocation starts.
+const MAX_CLAIMS_READS: usize = 3;
+
 /// The filters and page of an invocation listing.
 #[derive(Debug, Clone, Default)]
 pub struct InvocationListQuery {
@@ -61,6 +66,18 @@ impl WorkerService {
         environment_id: EnvironmentId,
         invocation_id: &OwnedInvocationId,
         claims: ClaimVisibility,
+        auth_ctx: AuthCtx,
+    ) -> WorkerResult<Invocation> {
+        self.read_invocation(environment_id, invocation_id, Some(claims), auth_ctx)
+            .await
+    }
+
+    /// The invocation, with its caller unless `caller_claims` is `None`.
+    async fn read_invocation(
+        &self,
+        environment_id: EnvironmentId,
+        invocation_id: &OwnedInvocationId,
+        caller_claims: Option<ClaimVisibility>,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<Invocation> {
         let agent_id = self
@@ -84,18 +101,25 @@ impl WorkerService {
                 &agent_id,
                 &invocation_id.id(),
                 environment_id,
-                ClaimVisibility::Hidden,
-                None,
+                match caller_claims {
+                    Some(_) => InvocationCallerRead::Hidden,
+                    None => InvocationCallerRead::Skip,
+                },
                 auth_ctx.clone(),
             )
             .await?;
-        let proto_summary = details
-            .invocation
-            .take()
-            .ok_or_else(|| WorkerServiceError::InvocationNotFound(invocation_id.to_string()))?;
-        if claims.is_shown()
+        // A pending invocation's request entry changes when it starts. A shown-claims read of a
+        // changed entry gets no caller, so the new entry is authorized and read again.
+        let mut authorized = Vec::new();
+        while caller_claims.is_some_and(|claims| claims.is_shown())
             && let Some(index) = details.request_index
+            && !authorized.contains(&index)
         {
+            if authorized.len() == MAX_CLAIMS_READS {
+                return Err(WorkerServiceError::Internal(format!(
+                    "the request entry of invocation {invocation_id} kept changing"
+                )));
+            }
             self.managed_agent(
                 &agent.agent_id,
                 Some(agent.metadata.fingerprint),
@@ -110,23 +134,23 @@ impl WorkerService {
                 ),
             )
             .await?;
+            authorized.push(index);
             details = self
                 .worker_client
                 .get_invocation(
                     &agent_id,
                     &invocation_id.id(),
                     environment_id,
-                    claims,
-                    Some(index),
+                    InvocationCallerRead::Shown {
+                        request_index: index,
+                    },
                     auth_ctx.clone(),
                 )
                 .await?;
-            if details.invocation.is_none() {
-                return Err(WorkerServiceError::InvocationNotFound(
-                    invocation_id.to_string(),
-                ));
-            }
         }
+        let proto_summary = details
+            .invocation
+            .ok_or_else(|| WorkerServiceError::InvocationNotFound(invocation_id.to_string()))?;
         let caller = details
             .caller
             .map(PublicCaller::try_from)
@@ -370,12 +394,7 @@ impl WorkerService {
                     let id =
                         OwnedInvocationId::new(InvocationOwner::Tool(tool_name.clone()), unique);
                     match self
-                        .get_invocation(
-                            environment_id,
-                            &id,
-                            ClaimVisibility::Hidden,
-                            auth_ctx.clone(),
-                        )
+                        .read_invocation(environment_id, &id, None, auth_ctx.clone())
                         .await
                     {
                         Ok(found) => matches.push(found.summary),
@@ -574,8 +593,7 @@ impl WorkerService {
                 agent_id,
                 &invocation_id.id(),
                 environment_id,
-                ClaimVisibility::Hidden,
-                None,
+                InvocationCallerRead::Skip,
                 auth_ctx,
             )
             .await?

@@ -692,8 +692,11 @@ message GetInvocationRequest {
   golem.auth.AuthCtx auth_ctx = 3;
   golem.common.UUID invocation_id = 4;
   ClaimVisibility claims = 5;
-  // A shown-claims read must name the request entry authorized by the worker service.
+  // A shown-claims read must name the request entry authorized by the worker service. When the
+  // invocation's request entry is another one, the answer holds no caller and names that entry.
   optional uint64 expected_request_index = 6;
+  // Whether to read the caller from the request entry. A shown-claims read must include it.
+  bool include_caller = 7;
 }
 
 // No `invocation` when the agent has no invocation with this ID.

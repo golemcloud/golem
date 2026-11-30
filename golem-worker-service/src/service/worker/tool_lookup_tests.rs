@@ -182,6 +182,12 @@ mod tool_lookup_tests {
             .unwrap();
         assert_eq!(direct.summary.invocation_id, id.to_string());
         harness
+            .worker_client
+            .invocation_caller_reads
+            .lock()
+            .unwrap()
+            .clear();
+        harness
             .worker_service
             .cancel_invocation_by_id(harness.environment_id, &id, auth.clone())
             .await
@@ -208,6 +214,20 @@ mod tool_lookup_tests {
             .await
             .unwrap();
         assert_eq!(found[0].invocation_id, id.to_string());
+        // A cancel and a lookup use only the summary, so they read no request entry.
+        let caller_reads = harness
+            .worker_client
+            .invocation_caller_reads
+            .lock()
+            .unwrap()
+            .clone();
+        assert!(!caller_reads.is_empty());
+        assert!(
+            caller_reads
+                .iter()
+                .all(|read| *read == InvocationCallerRead::Skip),
+            "{caller_reads:?}"
+        );
         let hosted = harness
             .worker_service
             .lookup_invocations(

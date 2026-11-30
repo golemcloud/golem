@@ -2800,7 +2800,7 @@ read from the oplog, since it has no persisted index. The executor RPCs `GetInvo
 `ListInvocations` and `LookupInvocations` (`grpc/invocations.rs`) expose them; the list cursor is
 bound to the agent and its fingerprint.
 
-Full invocation reads use the accepted request index to retrieve the recorded caller, including payloads stored in blob storage. List and lookup responses remain summaries. Unknown request entries produce no caller field. Claims stay hidden unless the reader requests them and can read that request entry. The claims-bearing read must use the authorized request index. These reads do not start the agent or change its oplog.
+Full invocation reads use the accepted request index to retrieve the recorded caller, including payloads stored in blob storage. List and lookup responses remain summaries. Unknown request entries produce no caller field. Claims stay hidden unless the reader requests them and can read that request entry. The claims-bearing read names the authorized request index; when the request entry changed in between, it returns no caller and the current index, which the worker service authorizes before it reads again. Summary reads for cancel and lookup skip the request entry. These reads do not start the agent or change its oplog.
 
 The agent lookup mode of an invocation session returns the stored output of a completed
 invocation (the method value or the tool result, with the component revision that produced it),

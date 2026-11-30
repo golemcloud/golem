@@ -210,6 +210,7 @@ impl TestWorkerExecutor {
                 invocation_id: Some(invocation_id.into()),
                 claims: golem_common::model::caller::ClaimVisibility::Hidden.to_protobuf(),
                 expected_request_index: None,
+                include_caller: false,
             })
             .await?
             .into_inner();

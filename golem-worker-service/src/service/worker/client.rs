@@ -591,6 +591,34 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::AgentMetadata> for ExistingAg
     }
 }
 
+/// What an invocation read takes from the request entry of the invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvocationCallerRead {
+    /// No caller; the request entry is not read.
+    Skip,
+    /// The caller without claims.
+    Hidden,
+    /// The caller with claims, only when the request entry is still the one at `request_index`,
+    /// which the worker service authorized.
+    Shown { request_index: u64 },
+}
+
+impl InvocationCallerRead {
+    fn claims(self) -> ClaimVisibility {
+        match self {
+            Self::Shown { .. } => ClaimVisibility::Shown,
+            Self::Skip | Self::Hidden => ClaimVisibility::Hidden,
+        }
+    }
+
+    fn expected_request_index(self) -> Option<u64> {
+        match self {
+            Self::Shown { request_index } => Some(request_index),
+            Self::Skip | Self::Hidden => None,
+        }
+    }
+}
+
 #[async_trait]
 pub trait WorkerClient: Send + Sync {
     async fn prepare(
@@ -836,8 +864,7 @@ pub trait WorkerClient: Send + Sync {
         agent_id: &AgentId,
         invocation_id: &golem_common::model::InvocationId,
         environment_id: EnvironmentId,
-        claims: ClaimVisibility,
-        expected_request_index: Option<u64>,
+        caller: InvocationCallerRead,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<workerexecutor::v1::GetInvocationSuccess>;
 
@@ -2339,8 +2366,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         agent_id: &AgentId,
         invocation_id: &golem_common::model::InvocationId,
         environment_id: EnvironmentId,
-        claims: ClaimVisibility,
-        expected_request_index: Option<u64>,
+        caller: InvocationCallerRead,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<workerexecutor::v1::GetInvocationSuccess> {
         let agent_id = *agent_id;
@@ -2355,8 +2381,9 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                         environment_id: Some(environment_id.into()),
                         auth_ctx: Some(auth_ctx.clone().into()),
                         invocation_id: Some(invocation_id.0.into()),
-                        claims: claims.to_protobuf(),
-                        expected_request_index,
+                        claims: caller.claims().to_protobuf(),
+                        expected_request_index: caller.expected_request_index(),
+                        include_caller: caller != InvocationCallerRead::Skip,
                     },
                 ))
             },

@@ -5276,7 +5276,8 @@ mod tests {
     use crate::service::limit::{LimitService, LimitServiceError};
     use crate::service::worker::FoundAgents;
     use crate::service::worker::{
-        ExistingAgent, RoutedTarget, WorkerClient, WorkerResult, WorkerServiceError, WorkerStream,
+        ExistingAgent, InvocationCallerRead, RoutedTarget, WorkerClient, WorkerResult,
+        WorkerServiceError, WorkerStream,
     };
     use async_trait::async_trait;
     use futures::{StreamExt, stream};
@@ -5908,6 +5909,8 @@ mod tests {
         invocation_summary:
             Mutex<Option<golem_api_grpc::proto::golem::workerexecutor::v1::InvocationSummary>>,
         invocation_caller: Mutex<Option<Caller>>,
+        invocation_request_indexes: Mutex<std::collections::VecDeque<u64>>,
+        invocation_caller_reads: Mutex<Vec<InvocationCallerRead>>,
         invocation_reads: Mutex<Vec<(AgentId, golem_common::model::InvocationId)>>,
         revert_resolution_error: Mutex<Option<String>>,
     }
@@ -5950,6 +5953,8 @@ mod tests {
                 oplog_entry_reads: Mutex::new(Vec::new()),
                 invocation_summary: Mutex::new(None),
                 invocation_caller: Mutex::new(None),
+                invocation_request_indexes: Mutex::new([6].into()),
+                invocation_caller_reads: Mutex::new(Vec::new()),
                 invocation_reads: Mutex::new(Vec::new()),
                 revert_resolution_error: Mutex::new(None),
             }
@@ -6471,8 +6476,7 @@ mod tests {
             agent_id: &AgentId,
             invocation_id: &golem_common::model::InvocationId,
             _: EnvironmentId,
-            claims: ClaimVisibility,
-            expected_request_index: Option<u64>,
+            caller_read: InvocationCallerRead,
             _: AuthCtx,
         ) -> WorkerResult<golem_api_grpc::proto::golem::workerexecutor::v1::GetInvocationSuccess>
         {
@@ -6480,6 +6484,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((*agent_id, *invocation_id));
+            self.invocation_caller_reads
+                .lock()
+                .unwrap()
+                .push(caller_read);
             let invocation = self
                 .invocation_summary
                 .lock()
@@ -6487,16 +6495,29 @@ mod tests {
                 .clone()
                 .filter(|summary| summary.invocation_id == Some(invocation_id.0.into()));
             let caller = self.invocation_caller.lock().unwrap();
-            if claims.is_shown() {
-                assert_eq!(expected_request_index, Some(6));
+            // Each read takes the next request index; the last one stays, as a started
+            // invocation keeps its request entry.
+            let mut indexes = self.invocation_request_indexes.lock().unwrap();
+            let request_index = if indexes.len() > 1 {
+                indexes.pop_front()
+            } else {
+                indexes.front().copied()
             }
+            .filter(|_| caller.is_some());
+            let claims = match caller_read {
+                InvocationCallerRead::Skip => None,
+                InvocationCallerRead::Hidden => Some(ClaimVisibility::Hidden),
+                InvocationCallerRead::Shown {
+                    request_index: authorized,
+                } => (Some(authorized) == request_index).then_some(ClaimVisibility::Shown),
+            };
             Ok(
                 golem_api_grpc::proto::golem::workerexecutor::v1::GetInvocationSuccess {
                     invocation,
-                    caller: caller.as_ref().map(|caller| {
+                    caller: caller.as_ref().zip(claims).map(|(caller, claims)| {
                         golem_common::model::caller::PublicCaller::new(caller, claims).into()
                     }),
-                    request_index: caller.as_ref().map(|_| 6),
+                    request_index,
                 },
             )
         }
@@ -11802,6 +11823,63 @@ mod tests {
                 assert_eq!(
                     shown.unwrap().caller,
                     Some(PublicCaller::new(&caller, ClaimVisibility::Shown))
+                );
+            } else {
+                assert!(
+                    matches!(shown, Err(WorkerServiceError::AgentAccessDenied(_))),
+                    "{shown:?}"
+                );
+            }
+        }
+        // The invocation starts between the reads: its request entry moves from 6 to 9.
+        for (permitted, allowed) in [(vec![6, 9], true), (vec![6], false)] {
+            *harness
+                .worker_client
+                .invocation_request_indexes
+                .lock()
+                .unwrap() = [6, 9].into();
+            harness
+                .worker_client
+                .invocation_caller_reads
+                .lock()
+                .unwrap()
+                .clear();
+            let mut permissions = vec![agent_target(
+                &agent_id,
+                AgentVerb::View,
+                AgentResourcePattern::Any,
+            )];
+            permissions.extend(permitted.into_iter().map(|index| {
+                oplog_target(
+                    &agent_id,
+                    OplogResourcePattern::range(Some(index), Some(index)),
+                )
+            }));
+            let shown = harness
+                .worker_service
+                .get_invocation(
+                    harness.environment_id,
+                    &id,
+                    ClaimVisibility::Shown,
+                    auth_ctx_with_permissions(permissions),
+                )
+                .await;
+            if allowed {
+                assert_eq!(
+                    shown.unwrap().caller,
+                    Some(PublicCaller::new(&caller, ClaimVisibility::Shown))
+                );
+                assert_eq!(
+                    *harness
+                        .worker_client
+                        .invocation_caller_reads
+                        .lock()
+                        .unwrap(),
+                    vec![
+                        InvocationCallerRead::Hidden,
+                        InvocationCallerRead::Shown { request_index: 6 },
+                        InvocationCallerRead::Shown { request_index: 9 },
+                    ]
                 );
             } else {
                 assert!(

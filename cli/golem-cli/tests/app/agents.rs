@@ -7093,13 +7093,19 @@ async fn test_agent_oplog_shows_claims_on_request_on_every_output() {
     let text = ctx.cli([cmd::AGENT, "oplog", agent, "--show-claims"]).await;
     assert!(text.success_or_dump());
     let text = text.stdout_text();
-    assert!(text.contains("original caller:   user ("), "{text}");
+    assert!(
+        text.contains("original caller:   user bob (http://test-idp.com)"),
+        "{text}"
+    );
     assert!(text.contains("claims:"), "{text}");
     assert!(text.contains(r#""sub":"bob""#), "{text}");
     let text = ctx.cli([cmd::AGENT, "oplog", agent]).await;
     assert!(text.success_or_dump());
     let text = text.stdout_text();
-    assert!(text.contains("original caller:   user ("), "{text}");
+    assert!(
+        text.contains("original caller:   user bob (http://test-idp.com)"),
+        "{text}"
+    );
     assert!(!text.contains("claims:"), "{text}");
 
     // JSON output: the stream of entries.
