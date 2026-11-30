@@ -25,10 +25,38 @@
 
 use golem_common::base_model::api::error_code;
 use golem_common::model::authority::{Denial, DesignatedKind, GrantText};
+use golem_common::model::card::PermissionTarget;
 use golem_common::model::security_scheme::SecuritySchemeId;
 
 /// The text of every `403`. It names no target, account or claim.
 pub const FORBIDDEN_MESSAGE: &str = "Access denied";
+
+/// The text of a denied 1.6 permission. For a host resource it is [`FORBIDDEN_MESSAGE`] with the
+/// class and the verb, for example "Access denied: network connect": the agent sent both in its
+/// own call, so they tell its author which grant is missing. Every other target gets the plain
+/// [`FORBIDDEN_MESSAGE`]: an agent or an oplog target names an agent by ID, and that denial must
+/// look like an unknown ID (5.3 Rule 21). The text never holds the owner, an account or the
+/// resource.
+pub fn denied_permission_message(target: &PermissionTarget) -> String {
+    let host_resource = matches!(
+        target,
+        PermissionTarget::Filesystem(_)
+            | PermissionTarget::Network(_)
+            | PermissionTarget::Env(_)
+            | PermissionTarget::Config(_)
+            | PermissionTarget::Secret(_)
+            | PermissionTarget::Tool(_)
+            | PermissionTarget::Kv(_)
+            | PermissionTarget::Blob(_)
+            | PermissionTarget::Rdbms(_)
+    );
+    match target.verb_name() {
+        Some(verb) if host_resource => {
+            format!("{FORBIDDEN_MESSAGE}: {} {verb}", target.class_name())
+        }
+        _ => FORBIDDEN_MESSAGE.to_string(),
+    }
+}
 
 /// The ID of a designated target, in the text form in which the surface shows that ID in its
 /// "not found" answer.
@@ -135,9 +163,13 @@ mod tests {
     use golem_common::SafeDisplay;
     use golem_common::model::account::AccountEmail;
     use golem_common::model::authority::CatalogOperation;
-    use golem_common::model::card::owner::AgentOwnerPattern;
+    use golem_common::model::card::owner::{
+        AgentOwnerPattern, EmptyOwnerPattern, EnvironmentOwnerPattern, ToolOwnerPattern,
+    };
     use golem_common::model::card::{
-        AgentResourcePattern, AgentVerb, CardAlgebraError, ClassPermissionTarget, PermissionTarget,
+        AgentResourcePattern, AgentVerb, CardAlgebraError, ClassPermissionTarget,
+        KvResourcePattern, KvVerb, NetworkResourcePattern, NetworkVerb, OplogResourcePattern,
+        OplogVerb, PermissionTarget, PortPattern, ToolResourcePattern, ToolVerb,
     };
     use std::collections::BTreeSet;
     use test_r::test;
@@ -314,12 +346,42 @@ mod tests {
         }))
     }
 
+    fn oplog_target_of_another_account() -> Box<PermissionTarget> {
+        Box::new(PermissionTarget::Oplog(ClassPermissionTarget {
+            owner: AgentOwnerPattern::AccountAgents {
+                account: AccountEmail::new("owner@example.com"),
+            },
+            verb: Some(OplogVerb::Read),
+            resource: OplogResourcePattern::Any,
+        }))
+    }
+
+    fn kv_target_of_another_account() -> Box<PermissionTarget> {
+        Box::new(PermissionTarget::Kv(ClassPermissionTarget {
+            owner: EnvironmentOwnerPattern::AccountEnvironments {
+                account: AccountEmail::new("owner@example.com"),
+            },
+            verb: Some(KvVerb::Write),
+            resource: KvResourcePattern::StoreKey {
+                store: "orders".to_string(),
+                key_pattern: "**".to_string(),
+            },
+        }))
+    }
+
+    /// An agent or an oplog target names an agent by ID, so its denial shows the plain text. A
+    /// failed evaluation shows the plain text for every class, because a grant does not repair it.
     #[test]
     fn a_denied_permission_shows_no_target_and_no_account() {
         for error in [
             AuthorizationError::PermissionNotAllowed(target_of_another_account()),
+            AuthorizationError::PermissionNotAllowed(oplog_target_of_another_account()),
             AuthorizationError::PermissionEvaluationFailed {
                 target: target_of_another_account(),
+                error: CardAlgebraError::InvalidOwnerPath("owner@example.com/app".to_string()),
+            },
+            AuthorizationError::PermissionEvaluationFailed {
+                target: kv_target_of_another_account(),
                 error: CardAlgebraError::InvalidOwnerPath("owner@example.com/app".to_string()),
             },
         ] {
@@ -329,6 +391,36 @@ mod tests {
                 format!("{error:?}").contains("owner@example.com"),
                 "the debug form keeps the target for logs: {error:?}"
             );
+        }
+    }
+
+    /// A denied host permission names its class and its verb, which the agent sent in its own
+    /// call, and nothing of the target's owner, account or resource.
+    #[test]
+    fn a_denied_host_permission_names_only_its_class_and_verb() {
+        let network = Box::new(PermissionTarget::Network(ClassPermissionTarget {
+            owner: EmptyOwnerPattern,
+            verb: Some(NetworkVerb::Connect),
+            resource: NetworkResourcePattern::HostPort {
+                host: "denied.example.com".to_string(),
+                ports: PortPattern::Single(443),
+            },
+        }));
+        let tool = Box::new(PermissionTarget::Tool(ClassPermissionTarget {
+            owner: ToolOwnerPattern::AccountTools {
+                account: AccountEmail::new("owner@example.com"),
+            },
+            verb: Some(ToolVerb::Invoke),
+            resource: ToolResourcePattern::AnyInvocation,
+        }));
+        for (target, expected) in [
+            (network, "Access denied: network connect"),
+            (tool, "Access denied: tool invoke"),
+            (kv_target_of_another_account(), "Access denied: kv write"),
+        ] {
+            let error = AuthorizationError::PermissionNotAllowed(target);
+            assert_eq!(error.to_string(), expected, "{error:?}");
+            assert_eq!(error.to_safe_string(), expected, "{error:?}");
         }
     }
 }

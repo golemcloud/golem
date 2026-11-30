@@ -109,6 +109,20 @@ macro_rules! define_class_name_match {
 
 card_permission_classes!(define_class_name_match);
 
+macro_rules! define_verb_name_match {
+    ($($variant:ident: $class:ty,)+) => {
+        macro_rules! verb_name_match {
+            ($self:expr) => {
+                match $self {
+                    $(Self::$variant(target) => target.verb.map(|verb| verb.as_str()),)+
+                }
+            };
+        }
+    };
+}
+
+card_permission_classes!(define_verb_name_match);
+
 macro_rules! define_same_variant_subsumes_match {
     ($($variant:ident: $class:ty,)+) => {
         macro_rules! same_variant_subsumes_match {
@@ -278,6 +292,12 @@ impl PolymorphicManifestPermissionPattern {
 impl PermissionTarget {
     pub fn class_name(&self) -> &'static str {
         class_name_match!(self)
+    }
+
+    /// The name of the target's verb in the card syntax, for example `connect`, or `None` for a
+    /// target without a verb.
+    pub fn verb_name(&self) -> Option<&'static str> {
+        verb_name_match!(self)
     }
 
     pub fn subsumes(&self, other: &Self) -> bool {

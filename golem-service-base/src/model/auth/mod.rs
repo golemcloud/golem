@@ -184,12 +184,14 @@ impl<'a> poem::FromRequest<'a> for WrappedGolemSecuritySchema {
 pub enum AuthorizationError {
     #[error("The system-only action {0} is not allowed")]
     SystemOnlyActionNotAllowed(String),
-    /// The message names no permission target: a 1.6 target holds the account and the names of
-    /// the owner (5.3 Rule 21). `Debug` keeps the target, and the check logs it.
-    #[error("{}", denial::FORBIDDEN_MESSAGE)]
+    /// The message names no owner, account or resource of the target: a 1.6 target holds the
+    /// account and the names of the owner (5.3 Rule 21). For a host resource it names the class
+    /// and the verb, which the agent sent in its own call (`denial::denied_permission_message`).
+    /// `Debug` keeps the target, and the services' check logs it at `info`.
+    #[error("{}", denial::denied_permission_message(.0))]
     PermissionNotAllowed(Box<PermissionTarget>),
     /// The message names neither the target nor the evaluation error, whose text can hold an
-    /// account. `Debug` keeps both, and the check logs them.
+    /// account. `Debug` keeps both, and the services' check logs them at `warn`.
     #[error("{}", denial::FORBIDDEN_MESSAGE)]
     PermissionEvaluationFailed {
         target: Box<PermissionTarget>,
@@ -199,7 +201,8 @@ pub enum AuthorizationError {
     AuthContextHasNoCards(String),
 }
 
-/// No message names a permission target (5.3 Rule 21), so the safe text is the message.
+/// No message names the owner, an account or the resource of a permission target (5.3 Rule 21),
+/// so the safe text is the message.
 impl SafeDisplay for AuthorizationError {
     fn to_safe_string(&self) -> String {
         self.to_string()
@@ -459,7 +462,7 @@ fn authorize_effective_surface_permission(
     })? {
         Ok(())
     } else {
-        tracing::debug!(permission = ?target, "Permission denied");
+        tracing::info!(permission = ?target, "Permission denied");
         Err(AuthorizationError::PermissionNotAllowed(Box::new(
             target.clone(),
         )))
@@ -515,6 +518,71 @@ mod invocation_scope_tests {
                 admin: account,
                 target
             })
+        );
+    }
+}
+
+#[cfg(test)]
+mod denial_log_tests {
+    use super::*;
+    use golem_common::model::card::owner::EmptyOwnerPattern;
+    use golem_common::model::card::{
+        ClassPermissionTarget, NetworkResourcePattern, NetworkVerb, PortPattern,
+    };
+    use std::sync::{Arc, Mutex};
+    use test_r::test;
+
+    #[derive(Clone, Default)]
+    struct LogText(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogText {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A service log at the `info` level, as the deployments set it, keeps the line of a denial
+    /// with its target. The subscriber needs no process-wide default: creating it rebuilds the
+    /// interest of each callsite, also of a callsite that fired before on a thread without one.
+    #[test]
+    fn a_denial_is_logged_at_info_with_its_target() {
+        let log = LogText::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || writer.clone())
+            .finish();
+        let surface = EffectiveSurface {
+            source_card_ids: Vec::new(),
+            lower: Vec::new(),
+            upper: Vec::new(),
+        };
+        let target = PermissionTarget::Network(ClassPermissionTarget {
+            owner: EmptyOwnerPattern,
+            verb: Some(NetworkVerb::Connect),
+            resource: NetworkResourcePattern::HostPort {
+                host: "denied.example.com".to_string(),
+                ports: PortPattern::Single(443),
+            },
+        });
+
+        let result = tracing::subscriber::with_default(subscriber, || {
+            authorize_effective_surface_permission(&surface, &target)
+        });
+
+        assert!(
+            matches!(result, Err(AuthorizationError::PermissionNotAllowed(_))),
+            "{result:?}"
+        );
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            text.contains("Permission denied") && text.contains("denied.example.com"),
+            "{text:?}"
         );
     }
 }
