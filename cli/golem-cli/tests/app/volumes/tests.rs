@@ -63,9 +63,13 @@ async fn volume_catalog_cli_round_trip(_tracing: &Tracing) -> anyhow::Result<()>
         let user = create_registry_user(&admin, &base, "volume-user").await?;
         let (app, environment) = create_app_and_environment(&user, "volume-catalog").await?;
         let client = registry_client(&base, user.token.secret());
-        stream::iter(["corpus-reader", "archive-reader"].map(Ok))
-            .try_for_each(|path| async {
-                client
+        let paths = [
+            ("corpus-reader", "corpusReader"),
+            ("archive-r-a", "archiveRA"),
+        ];
+        stream::iter(paths.map(Ok))
+            .try_for_each(|(path, stored_segment)| async {
+                let created = client
                     .create_agent_secret(
                         &environment.id.0,
                         &AgentSecretCreation {
@@ -92,6 +96,7 @@ async fn volume_catalog_cli_round_trip(_tracing: &Tracing) -> anyhow::Result<()>
                         },
                     )
                     .await?;
+                assert_eq!(created.path.0, ["aws", stored_segment]);
                 Ok::<_, anyhow::Error>(())
             })
             .await?;
@@ -211,14 +216,14 @@ async fn exercise_catalog(
             "--prefix",
             "corpus/raw/",
             "--auth",
-            "aws.corpus-reader",
+            "aws.corpusReader",
         ])
         .await,
     );
     assert_eq!(created["$type"], "volume.entry");
     assert_eq!(
         created["config"],
-        json!({"kind":"s3","bucket":"first-bucket","auth":["aws","corpus-reader"],"endpoint":"https://first.s3.example.test:9443","prefix":"corpus/raw/","region":"us-east-1"})
+        json!({"kind":"s3","bucket":"first-bucket","auth":["aws","corpusReader"],"endpoint":"https://first.s3.example.test:9443","prefix":"corpus/raw/","region":"us-east-1"})
     );
     assert_eq!(created["revision"], 0);
 
@@ -323,19 +328,19 @@ async fn exercise_catalog(
             "--region",
             "ap-southeast-2",
             "--auth",
-            "aws.corpus-reader",
+            "aws.corpusReader",
         ])
         .await,
     );
-    let expected_config = json!({"kind":"s3","bucket":"final-bucket","auth":["aws","corpus-reader"],"endpoint":null,"prefix":"","region":"ap-southeast-2"});
+    let expected_config = json!({"kind":"s3","bucket":"final-bucket","auth":["aws","corpusReader"],"endpoint":null,"prefix":"","region":"ap-southeast-2"});
     assert_eq!(updated["id"], created["id"]);
     assert_eq!(updated["revision"], 2);
     assert_eq!(updated["config"], expected_config);
 
     let text_list = ctx.cli(["-E", env, "volume", "list"]).await;
     assert!(text_list.success_or_dump());
-    assert!(text_list.stdout_contains_row_with_cells(&["corpus", "2", "final-bucket"]));
     assert_value_free(&text_list);
+    assert!(text_list.stdout_contains_row_with_cells(&["corpus", "2", "final-bucket"]));
 
     let listed = single_json(
         ctx.cli(["-E", env, "--format", "json", "volume", "list"])
@@ -371,11 +376,11 @@ async fn exercise_catalog(
             "--region",
             "eu-west-2",
             "--auth",
-            "aws.archive-reader",
+            "aws.archiveRA",
         ])
         .await;
     assert!(text.success_or_dump());
-    assert!(text.stdout_contains("aws.archive-reader"));
+    assert!(text.stdout_contains("aws.archiveRA"));
     assert_value_free(&text);
     Ok(())
 }

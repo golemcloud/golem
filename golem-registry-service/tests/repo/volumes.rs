@@ -138,7 +138,7 @@ pub(super) async fn volume_catalog_rest(db: DbConfig, history_db: TestDb) {
         )
         .await
         .unwrap();
-    services
+    let typed_secret = services
         .agent_secret_service
         .create(
             env.id,
@@ -165,6 +165,7 @@ pub(super) async fn volume_catalog_rest(db: DbConfig, history_db: TestDb) {
         )
         .await
         .unwrap();
+    assert_eq!(typed_secret.path.0, ["aws", "readerAB"]);
     services
         .agent_secret_service
         .create(
@@ -365,14 +366,6 @@ pub(super) async fn volume_catalog_rest(db: DbConfig, history_db: TestDb) {
         assert_invalid_request(&endpoint, Method::POST, &catalog, token, data)
     }))
     .await;
-    assert_eq!(
-        value_free_body(
-            request(&endpoint, Method::GET, &catalog, token, Value::Null).await,
-            StatusCode::OK
-        )
-        .await,
-        json!([created])
-    );
 
     let mut invalid = update.clone();
     invalid["config"]["bucket"] = json!("different-bucket");
@@ -466,12 +459,22 @@ pub(super) async fn volume_catalog_rest(db: DbConfig, history_db: TestDb) {
     let sibling_uri = format!("{catalog}/sibling");
     let mut sibling = json!({"name": "sibling", "config": config});
     sibling["config"]["prefix"] = json!("");
+    sibling["config"]["auth"] = json!(typed_secret.path.0);
     let sibling = value_free_body(
         request(&endpoint, Method::POST, &catalog, token, sibling).await,
         StatusCode::OK,
     )
     .await;
     assert_eq!(sibling["config"]["prefix"], "");
+    assert_eq!(sibling["config"]["auth"], json!(typed_secret.path.0));
+    assert_eq!(
+        value_free_body(
+            request(&endpoint, Method::GET, &catalog, token, Value::Null).await,
+            StatusCode::OK
+        )
+        .await,
+        json!([created, sibling])
+    );
     let sibling_id = format!("{volume}?id={}", sibling["id"].as_str().unwrap());
     let card = |verb, name| format!("environment.volume({owner_path}) @ * : {verb} : {name}");
     let update_grant = grant("volume-update", vec![card("update", "corpus")])
@@ -609,14 +612,14 @@ pub(super) async fn volume_catalog_rest(db: DbConfig, history_db: TestDb) {
         .await
         .unwrap();
     let mut free = free;
-    free["config"]["auth"] = json!(["missing"]);
+    free["config"]["auth"] = json!(["missing_reader2"]);
     let missing = value_free_body(
         request(&endpoint, Method::POST, &catalog, outsider, free).await,
         StatusCode::OK,
     )
     .await;
     assert_eq!(missing["revision"], 0);
-    assert_eq!(missing["config"]["auth"], json!(["missing"]));
+    assert_eq!(missing["config"]["auth"], json!(["missing_reader2"]));
     let scalar = value_free_body(
         request(
             &endpoint,
