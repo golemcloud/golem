@@ -2045,7 +2045,8 @@ export const decodeFromWire = <A, RD, RE>(
 export const makeWireDecoder = <A, RD, RE>(codec: Schema.Codec<A, SchemaValue, RD, RE>) => {
   const decode = Schema.decodeEffect(codec)
   const direct = wireCodecs.get(codec) as
-    Schema.Codec<A, CoreTypes.SchemaValueTree, RD, RE> | undefined
+    | Schema.Codec<A, CoreTypes.SchemaValueTree, RD, RE>
+    | undefined
   const decodeDirect = direct && Schema.decodeEffect(direct)
   return (value: CoreTypes.SchemaValueTree): Effect.Effect<A, Schema.SchemaError, RD> =>
     withCapabilityTransaction((transaction) =>
@@ -2098,7 +2099,8 @@ export const makeWireEncoder = <A, RD, RE>(
   const async = <T>(run: (signal: AbortSignal) => Promise<T>) =>
     typedWireErrors ? Effect.tryPromise({ try: run, catch: wireSchemaError }) : Effect.promise(run)
   const direct = wireCodecs.get(codec) as
-    Schema.Codec<A, CoreTypes.SchemaValueTree, RD, RE> | undefined
+    | Schema.Codec<A, CoreTypes.SchemaValueTree, RD, RE>
+    | undefined
   if (direct) {
     const encode = Schema.encodeEffect(direct)
     const validate = (tree: CoreTypes.SchemaValueTree) => {
