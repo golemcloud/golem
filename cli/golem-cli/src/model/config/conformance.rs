@@ -14,17 +14,14 @@
 
 use super::resolver::{ConfigLayer, ConfigSchemaResolution, ConfigSourcePlan};
 use crate::model::app_raw::Application;
-use anyhow::Context;
 use golem_common::model::agent::extraction::extract_agent_type_schemas;
 use golem_common::schema::agent::AgentConfigDeclarationSchema;
 use golem_common::schema::config::{
     ConfigCatalogSources, ConfigFieldKind, ConfigFieldSchema, ConfigOrigin, ConfigSchema,
 };
-use golem_common::schema::external::ExternalSchemaValue;
 use golem_common::schema::render::to_json_value;
-use golem_common::schema::validation::{is_equivalent_cross_graph, validate_graph, validate_value};
+use golem_common::schema::validation::is_equivalent_cross_graph;
 use golem_common::schema::{SchemaGraph, SchemaType, SchemaTypeDef};
-use golem_schema::schema::render::{from_untrusted_json_value, to_json_schema};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -237,22 +234,31 @@ struct TypeCorpus {
     version: u32,
     defs: Vec<SchemaTypeDef>,
     types: BTreeMap<String, SchemaType>,
-    values: Vec<TypeValueCase>,
-    errors: Vec<TypeErrorCase>,
+    values: Vec<TypeCase>,
+    errors: Vec<TypeCase>,
+}
+
+impl TypeCorpus {
+    fn config_schema(&self, type_name: &str) -> ConfigSchema {
+        let value_type = self.types[type_name].clone();
+        ConfigSchema {
+            graph: SchemaGraph {
+                defs: self.defs.clone(),
+                root: value_type.clone(),
+            },
+            descriptors: BTreeMap::new(),
+            fields: vec![ConfigFieldSchema {
+                path: vec!["setting".into()],
+                kind: ConfigFieldKind::Static,
+                value_type,
+                default: None,
+            }],
+        }
+    }
 }
 
 #[derive(Deserialize)]
-struct TypeValueCase {
-    id: String,
-    #[serde(rename = "type")]
-    type_name: String,
-    json: Value,
-    yaml: String,
-    wire: ExternalSchemaValue,
-}
-
-#[derive(Deserialize)]
-struct TypeErrorCase {
+struct TypeCase {
     id: String,
     #[serde(rename = "type")]
     type_name: String,
@@ -273,50 +279,17 @@ fn manifest_type_value(yaml: &str) -> anyhow::Result<Value> {
 }
 
 #[test]
-fn type_corpus_preserves_json_yaml_and_structural_values() -> anyhow::Result<()> {
+fn schema_type_corpus_resolves_manifest_config() -> anyhow::Result<()> {
     let corpus: TypeCorpus = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../test-data/config-conformance/types.json"
+        "/../../test-data/schema-conformance/types-v1.json"
     )))?;
     assert_eq!(corpus.version, 1);
-    let mut ids = HashSet::new();
-    let mut exercised_types = HashSet::new();
     for case in &corpus.values {
-        assert!(ids.insert(&case.id), "duplicate case {}", case.id);
-        exercised_types.insert(case.type_name.as_str());
-        let graph = SchemaGraph {
-            defs: corpus.defs.clone(),
-            root: corpus.types[&case.type_name].clone(),
-        };
-        validate_graph(&graph).unwrap_or_else(|error| panic!("{}: {error:?}", case.id));
-        validate_value(&graph, &graph.root, case.wire.as_inner())
-            .unwrap_or_else(|error| panic!("{}: {error:?}", case.id));
-        let json_schema = to_json_schema(&graph, &graph.root);
-        let validator = jsonschema::validator_for(&json_schema)
-            .with_context(|| format!("{}: JSON Schema", case.id))?;
-        assert!(validator.is_valid(&case.json), "{}: JSON Schema", case.id);
+        let schema = corpus.config_schema(&case.type_name);
         let yaml = manifest_type_value(&case.yaml)?;
         assert_eq!(yaml, case.json, "{}: manifest YAML", case.id);
         for input in [&case.json, &yaml] {
-            let value = from_untrusted_json_value(&graph, &graph.root, input)
-                .with_context(|| format!("{}: canonical input", case.id))?;
-            assert_eq!(&value, case.wire.as_inner(), "{}: decoded value", case.id);
-            assert_eq!(
-                to_json_value(&graph, &graph.root, &value)?,
-                case.json,
-                "{}: canonical JSON",
-                case.id
-            );
-            let schema = ConfigSchema {
-                graph: graph.clone(),
-                descriptors: BTreeMap::new(),
-                fields: vec![ConfigFieldSchema {
-                    path: vec!["setting".into()],
-                    kind: ConfigFieldKind::Static,
-                    value_type: graph.root.clone(),
-                    default: None,
-                }],
-            };
             let inputs = Inputs {
                 catalog: json!({}),
                 layers: vec![json!({ "setting": input })],
@@ -324,39 +297,30 @@ fn type_corpus_preserves_json_yaml_and_structural_values() -> anyhow::Result<()>
                 error: None,
             };
             assert_eq!(
-                resolve(&schema, &inputs).unwrap()["setting"],
+                resolve(&schema, &inputs)
+                    .unwrap_or_else(|error| panic!("{}: config resolution: {error}", case.id))["setting"],
                 case.json,
                 "{}: config resolution",
                 case.id
             );
         }
     }
-    assert_eq!(
-        exercised_types,
-        corpus.types.keys().map(String::as_str).collect(),
-        "every declared type needs a value case"
-    );
     for case in &corpus.errors {
-        assert!(ids.insert(&case.id), "duplicate case {}", case.id);
-        let graph = SchemaGraph {
-            defs: corpus.defs.clone(),
-            root: corpus.types[&case.type_name].clone(),
-        };
-        validate_graph(&graph).unwrap_or_else(|error| panic!("{}: {error:?}", case.id));
-        let json_schema = to_json_schema(&graph, &graph.root);
-        let validator = jsonschema::validator_for(&json_schema)
-            .with_context(|| format!("{}: JSON Schema", case.id))?;
-        assert!(!validator.is_valid(&case.json), "{}: JSON Schema", case.id);
+        let schema = corpus.config_schema(&case.type_name);
         let yaml = manifest_type_value(&case.yaml)?;
         assert_eq!(yaml, case.json, "{}: rejected manifest YAML", case.id);
         for input in [&case.json, &yaml] {
-            if let Ok(value) = from_untrusted_json_value(&graph, &graph.root, input) {
-                assert!(
-                    validate_value(&graph, &graph.root, &value).is_err(),
-                    "{}: accepted invalid value {input}",
-                    case.id
-                );
-            }
+            let inputs = Inputs {
+                catalog: json!({}),
+                layers: vec![json!({ "setting": input })],
+                expected: None,
+                error: None,
+            };
+            assert!(
+                resolve(&schema, &inputs).is_err(),
+                "{}: accepted invalid config value {input}",
+                case.id
+            );
         }
     }
     Ok(())

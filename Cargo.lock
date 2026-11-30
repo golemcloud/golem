@@ -4533,6 +4533,7 @@ dependencies = [
  "golem-schema-derive",
  "http",
  "jiff 1.0.3",
+ "jsonschema",
  "mac_address",
  "miette",
  "nonempty-collections",
