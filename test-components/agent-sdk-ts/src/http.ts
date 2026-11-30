@@ -403,6 +403,19 @@ export const PrincipalAgent = defineAgent({
       readOnly: true,
       http: http.get("/authed-readonly-principal", { auth: true }),
     }),
+
+    // Writes that count their runs, so a retry with the same `Idempotency-Key` shows
+    // whether the call ran again: for a signed-in caller, and for an anonymous one.
+    authedIncrement: method({
+      input: {},
+      returns: z.number(),
+      http: http.post("/authed-increment", { auth: true }),
+    }),
+    increment: method({
+      input: {},
+      returns: z.number(),
+      http: http.post("/increment"),
+    }),
   },
 });
 
@@ -412,7 +425,7 @@ const callerReport = (ctx: InvocationContext) => ({
 });
 
 export const PrincipalAgentImpl = PrincipalAgent.implement({
-  init: ({ id }) => ({ agentName: id.agentName }),
+  init: ({ id }) => ({ agentName: id.agentName, count: 0 }),
   methods: {
     echoPrincipal(_input, ctx) {
       return { value: callerReport(ctx) };
@@ -431,6 +444,14 @@ export const PrincipalAgentImpl = PrincipalAgent.implement({
     },
     authedReadonlyPrincipal(_input, ctx) {
       return { value: callerReport(ctx) };
+    },
+    authedIncrement() {
+      this.count += 1;
+      return this.count;
+    },
+    increment() {
+      this.count += 1;
+      return this.count;
     },
   },
 });
