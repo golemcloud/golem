@@ -20,7 +20,8 @@ use crate::model::environment::EnvironmentResolveMode;
 use crate::model::volume::{VolumeDeleteView, VolumeEntryView, VolumeListView};
 use golem_client::api::EnvironmentClient;
 use golem_common::base_model::volume::{
-    INVALID_VOLUME_AUTH, VolumeConfigInput, VolumeCreation, VolumeKind, VolumeUpdate,
+    INVALID_VOLUME_AUTH, VolumeAuthPath, VolumeConfigInput, VolumeCreation, VolumeKind,
+    VolumeUpdate,
 };
 use std::sync::Arc;
 
@@ -90,8 +91,9 @@ impl TryFrom<VolumeTargetArgs> for VolumeConfigInput {
             bucket: value.bucket,
             prefix: value.prefix,
             region: value.region,
-            auth: parse_secret_path(&value.auth)
-                .map_err(|_| anyhow::anyhow!(INVALID_VOLUME_AUTH))?,
+            auth: VolumeAuthPath(
+                parse_secret_path(&value.auth).map_err(|_| anyhow::anyhow!(INVALID_VOLUME_AUTH))?,
+            ),
         })
     }
 }

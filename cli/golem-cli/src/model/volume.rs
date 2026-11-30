@@ -14,6 +14,7 @@
 use crate::model::cli_output::StructuredOutput;
 use crate::model::masking::Masked;
 use crate::model::text_format::*;
+use golem_common::base_model::render_config_path;
 use golem_common::base_model::volume::Volume;
 use serde_derive::{Deserialize, Serialize};
 
@@ -37,7 +38,10 @@ impl MessageWithFields for VolumeEntryView {
             ("Revision".to_owned(), entry.revision.to_string()),
             ("Bucket".to_owned(), entry.config.bucket.clone()),
             ("Prefix".to_owned(), entry.config.prefix.clone()),
-            ("Auth reference".to_owned(), entry.config.auth.to_string()),
+            (
+                "Auth reference".to_owned(),
+                render_config_path(entry.config.auth.segments()),
+            ),
         ]
     }
 }

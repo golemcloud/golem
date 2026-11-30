@@ -11,7 +11,7 @@
 // limitations under the License.
 
 use super::{Deps, SqliteDb};
-use crate::repo::{common, volumes};
+use crate::repo::{TestDb, common, volumes};
 use golem_common::config::{DbConfig, DbSqliteConfig};
 use test_r::{inherit_test_dep, test};
 
@@ -25,10 +25,13 @@ async fn volume_catalog_revisions(deps: &Deps) {
 
 #[test]
 async fn volume_catalog_rest(db: &SqliteDb) {
-    volumes::volume_catalog_rest(DbConfig::Sqlite(DbSqliteConfig {
-        database: db.db_path.clone(),
-        max_connections: 3,
-        foreign_keys: true,
-    }))
+    volumes::volume_catalog_rest(
+        DbConfig::Sqlite(DbSqliteConfig {
+            database: db.db_path.clone(),
+            max_connections: 3,
+            foreign_keys: true,
+        }),
+        TestDb::Sqlite(db.pool.clone()),
+    )
     .await;
 }

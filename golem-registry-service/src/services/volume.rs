@@ -213,8 +213,9 @@ fn validate_config(config: VolumeConfigInput) -> Result<VolumeConfig, VolumeErro
     {
         return Err(VolumeError::InvalidPrefix);
     }
-    if config.auth.0.is_empty()
-        || !config.auth.0.iter().all(|segment| {
+    let segments = config.auth.segments();
+    if segments.is_empty()
+        || !segments.iter().all(|segment| {
             let mut bytes = segment.bytes();
             bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
                 && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
@@ -248,6 +249,6 @@ fn validate_config(config: VolumeConfigInput) -> Result<VolumeConfig, VolumeErro
         bucket: config.bucket,
         prefix: config.prefix,
         region: config.region,
-        auth: config.auth.into(),
+        auth: config.auth,
     })
 }

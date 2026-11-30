@@ -9147,9 +9147,9 @@ fn arb_retry_policy_list_result() -> OutputDocumentStrategy {
 }
 
 fn arb_volume() -> impl Strategy<Value = golem_common::base_model::volume::Volume> {
-    use golem_common::base_model::agent_secret::CanonicalAgentSecretPath;
+    use golem_common::base_model::agent_secret::AgentSecretPath;
     use golem_common::base_model::volume::{
-        Volume, VolumeConfig, VolumeId, VolumeKind, VolumeRevision,
+        Volume, VolumeAuthPath, VolumeConfig, VolumeId, VolumeKind, VolumeRevision,
     };
     (arb_uuid(), arb_uuid(), arb_small_u64(), any::<bool>()).prop_map(
         |(id, environment_id, revision, custom)| Volume {
@@ -9163,7 +9163,7 @@ fn arb_volume() -> impl Strategy<Value = golem_common::base_model::volume::Volum
                 bucket: "customer-corpus".to_owned(),
                 prefix: "reports/".to_owned(),
                 region: "us-west-2".to_owned(),
-                auth: CanonicalAgentSecretPath(vec!["aws".into(), "corpusReader".into()]),
+                auth: VolumeAuthPath(AgentSecretPath(vec!["aws".into(), "corpus-reader".into()])),
             },
         },
     )

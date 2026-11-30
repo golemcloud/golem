@@ -11,7 +11,7 @@
 // limitations under the License.
 
 use super::{Deps, PostgresDb, PostgresTlsDb, test_r_get_dep_tags_postgres_variant};
-use crate::repo::{common, volumes};
+use crate::repo::{TestDb, common, volumes};
 use golem_common::config::DbConfig;
 use test_r::{inherit_test_dep, test};
 
@@ -25,10 +25,18 @@ async fn volume_catalog_revisions(#[dimension(postgres_variant)] deps: &Deps) {
 
 #[test]
 async fn volume_catalog_rest(db: &PostgresDb) {
-    volumes::volume_catalog_rest(DbConfig::Postgres(db.config.clone())).await;
+    volumes::volume_catalog_rest(
+        DbConfig::Postgres(db.config.clone()),
+        TestDb::Postgres(db.pool.clone()),
+    )
+    .await;
 }
 
 #[test]
 async fn volume_catalog_rest_tls(db: &PostgresTlsDb) {
-    volumes::volume_catalog_rest(DbConfig::Postgres(db.config.clone())).await;
+    volumes::volume_catalog_rest(
+        DbConfig::Postgres(db.config.clone()),
+        TestDb::Postgres(db.pool.clone()),
+    )
+    .await;
 }

@@ -23,7 +23,7 @@ use golem_common::base_model::agent::{
     HttpEndpointDetails, HttpMethod, HttpMountDetails, PathSegment, Snapshotting,
 };
 use golem_common::base_model::component_metadata::KnownExports;
-use golem_common::base_model::volume::{VolumeConfig, VolumeKind, VolumeRevision};
+use golem_common::base_model::volume::{VolumeAuthPath, VolumeConfig, VolumeKind, VolumeRevision};
 use golem_common::model::account::{AccountEmail, AccountId, AccountRevision, AccountSetPlan};
 use golem_common::model::account_usage::{
     AccountUsagePeriod, AdminResourceGrantChangeValue, AdminResourceGrantDimension,
@@ -34,7 +34,7 @@ use golem_common::model::account_usage::{
 };
 use golem_common::model::agent_config::CanonicalAgentConfigPath;
 use golem_common::model::agent_secret::{
-    AgentSecretId, AgentSecretOwner, AgentSecretReadMode, AgentSecretRevision,
+    AgentSecretId, AgentSecretOwner, AgentSecretPath, AgentSecretReadMode, AgentSecretRevision,
     AgentSecretRevisionSelector, CanonicalAgentSecretPath,
 };
 use golem_common::model::application::{ApplicationId, ApplicationName};
@@ -3101,7 +3101,7 @@ pub async fn volume_catalog_revisions(deps: &Deps) {
         bucket: "first-bucket".to_string(),
         prefix: "corpus/".to_string(),
         region: "us-east-1".to_string(),
-        auth: CanonicalAgentSecretPath(vec!["awsKeys".into()]),
+        auth: VolumeAuthPath(AgentSecretPath(vec!["awsKeys".into()])),
     };
     let original = repo.create(first, "corpus", &config, actor).await.unwrap();
     config.bucket = "second-bucket".to_string();
@@ -3184,10 +3184,10 @@ pub async fn volume_catalog_revisions(deps: &Deps) {
     }
 
     config.bucket = "replacement-bucket".to_string();
-    config.auth = CanonicalAgentSecretPath(vec!["rotatedAwsKeys".into()]);
+    config.auth = VolumeAuthPath(AgentSecretPath(vec!["rotatedAwsKeys".into()]));
     let competing = VolumeConfig {
         bucket: "competing-bucket".into(),
-        auth: CanonicalAgentSecretPath(vec!["competingAwsKeys".into()]),
+        auth: VolumeAuthPath(AgentSecretPath(vec!["competingAwsKeys".into()])),
         ..config.clone()
     };
     let create_first = repo.create(first, "contested", &config, actor);

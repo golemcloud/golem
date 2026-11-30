@@ -18,7 +18,7 @@ use crate::services::{
     volume::{VolumeError, VolumeService},
 };
 use golem_common::base_model::volume::{
-    Volume, VolumeConfig, VolumeCreation, VolumeId, VolumeRevision, VolumeUpdate,
+    Volume, VolumeCreation, VolumeId, VolumeRevision, VolumeUpdate,
 };
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::poem::NoContentResponse;
@@ -112,13 +112,10 @@ struct UpdatedVolume(Volume);
 
 impl Example for UpdatedVolume {
     fn example() -> Self {
-        Self(Volume {
-            id: VolumeId(uuid::Uuid::from_u128(1)),
-            environment_id: EnvironmentId(uuid::Uuid::from_u128(2)),
-            name: "corpus".into(),
-            revision: VolumeRevision::new(1).unwrap(),
-            config: VolumeConfig::example(),
-        })
+        let mut volume = Volume::example();
+        volume.revision = VolumeRevision::new(1).unwrap();
+        volume.config.bucket = VolumeUpdate::example().config.bucket;
+        Self(volume)
     }
 }
 

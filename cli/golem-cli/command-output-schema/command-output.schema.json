@@ -10942,8 +10942,8 @@
           "type": "array",
           "minItems": 1,
           "items": { "type": "string" },
-          "description": "Canonical environment secret path, not its value.",
-          "examples": [["aws", "corpusReader"]]
+          "description": "Exact environment secret path as submitted, not its value.",
+          "examples": [["aws", "corpus-reader"]]
         }
       },
       "additionalProperties": false

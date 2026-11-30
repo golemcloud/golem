@@ -11210,8 +11210,8 @@ paths:
                     config:
                       auth:
                       - aws
-                      - corpusReader
-                      bucket: example-bucket
+                      - corpus-reader
+                      bucket: archive-bucket
                       endpoint: null
                       kind: s3
                       prefix: corpus/
@@ -11224,8 +11224,8 @@ paths:
                   config:
                     auth:
                     - aws
-                    - corpusReader
-                    bucket: example-bucket
+                    - corpus-reader
+                    bucket: archive-bucket
                     endpoint: null
                     kind: s3
                     prefix: corpus/
@@ -23083,10 +23083,24 @@ components:
           format: uint64
         config:
           $ref: '#/components/schemas/VolumeConfig'
+      example:
+        config:
+          auth:
+          - aws
+          - corpus-reader
+          bucket: example-bucket
+          endpoint: null
+          kind: s3
+          prefix: corpus/
+          region: us-east-1
+        environmentId: 00000000-0000-0000-0000-000000000002
+        id: 00000000-0000-0000-0000-000000000001
+        name: corpus
+        revision: 0
     VolumeConfig:
       type: object
       title: VolumeConfig
-      description: The storage target and canonical credential reference for one volume revision.
+      description: The storage target and exact credential reference for one volume revision.
       required:
       - kind
       - bucket
@@ -23108,14 +23122,14 @@ components:
           type: string
         auth:
           type: array
-          title: Canonical representation of an agent secret path (segments are each camelCase)
-          description: The path of the environment secret, as an array of segments. This is not the secret value.
+          title: Exact environment secret path.
+          description: The exact path of the environment secret, as an array of segments. This is not the secret value.
           items:
             type: string
       example:
         auth:
         - aws
-        - corpusReader
+        - corpus-reader
         bucket: example-bucket
         endpoint: null
         kind: s3
@@ -23127,6 +23141,7 @@ components:
       description: |-
         A storage target and credential reference to save. The path needs at least one segment.
         Each segment starts with an ASCII letter and contains only ASCII letters, digits, hyphens, and underscores.
+        The catalog stores and returns the submitted segments without normalization.
       required:
       - kind
       - bucket
@@ -23148,10 +23163,8 @@ components:
           type: string
         auth:
           type: array
-          title: |-
-            Agent secret path in any casing. All agent secret paths
-            are converted to the same casing internally to allow easier cross-language use.
-          description: The path of the environment secret, as an array of segments. This is not the secret value.
+          title: Exact environment secret path.
+          description: The exact path of the environment secret, as an array of segments. This is not the secret value.
           items:
             type: string
       example:
@@ -23174,6 +23187,17 @@ components:
           type: string
         config:
           $ref: '#/components/schemas/VolumeConfigInput'
+      example:
+        config:
+          auth:
+          - aws
+          - corpus-reader
+          bucket: example-bucket
+          endpoint: null
+          kind: s3
+          prefix: corpus/
+          region: us-east-1
+        name: corpus
     VolumeKind:
       type: string
       enum:
@@ -23191,6 +23215,17 @@ components:
           description: The current revision, in the inclusive range 0..=9223372036854775807.
         config:
           $ref: '#/components/schemas/VolumeConfigInput'
+      example:
+        config:
+          auth:
+          - aws
+          - corpus-reader
+          bucket: archive-bucket
+          endpoint: null
+          kind: s3
+          prefix: corpus/
+          region: us-east-1
+        currentRevision: 0
   securitySchemes:
     Cookie:
       type: apiKey
