@@ -3573,20 +3573,49 @@ fn idle_failure_waits_for_input_credits_without_stopping_output() {
 }
 
 /// Only a first executor end that finished the session finishes the cleanup authority. A refused
-/// read that ends the authority first stays the end, also after a later finish.
+/// read that ends the authority first stays the end, also after a later finish. A Resume refused
+/// on an unreadable oplog suspends the right; an acceptance reopens only a suspended right, never
+/// an ended one.
 #[test]
 fn the_first_executor_end_decides_whether_the_session_finished() {
-    use super::progress::ExecutorEnd;
+    use super::progress::{CleanupPhase, CleanupSignal, ExecutorEnd};
 
     let open = CleanupAuthority::default();
     assert!(!open.finished());
+    assert!(open.grants_cleanup());
 
     let finished = CleanupAuthority::default();
-    finished.observe(ExecutorEnd::Finished);
+    finished.signal(CleanupSignal::End(ExecutorEnd::Finished));
     assert!(finished.finished());
 
     let refused = CleanupAuthority::default();
-    refused.observe(ExecutorEnd::ReadRefused);
-    refused.observe(ExecutorEnd::Finished);
+    refused.signal(CleanupSignal::End(ExecutorEnd::ReadRefused));
+    refused.signal(CleanupSignal::End(ExecutorEnd::Finished));
     assert!(!refused.finished());
+
+    let suspended = CleanupAuthority::default();
+    suspended.signal(CleanupSignal::ReadRefusal);
+    assert!(!suspended.grants_cleanup());
+    suspended.signal(CleanupSignal::Accepted);
+    assert!(suspended.grants_cleanup());
+
+    let ended_while_suspended = CleanupAuthority::default();
+    ended_while_suspended.signal(CleanupSignal::ReadRefusal);
+    ended_while_suspended.signal(CleanupSignal::End(ExecutorEnd::Finished));
+    assert!(ended_while_suspended.finished());
+
+    for end in [ExecutorEnd::Finished, ExecutorEnd::ReadRefused] {
+        for signal in [
+            CleanupSignal::Accepted,
+            CleanupSignal::ReadRefusal,
+            CleanupSignal::End(ExecutorEnd::Finished),
+            CleanupSignal::End(ExecutorEnd::ReadRefused),
+        ] {
+            assert_eq!(
+                CleanupPhase::Ended(end).next(signal),
+                CleanupPhase::Ended(end),
+                "{end:?} after {signal:?}"
+            );
+        }
+    }
 }

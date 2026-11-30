@@ -33,8 +33,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use super::progress::{
-    AcceptedIdentity, CleanupAuthority, Command, ExecutorEnd, InputProgress, OutputProgress,
-    RecoveryProgress,
+    AcceptedIdentity, CleanupAuthority, CleanupSignal, Command, ExecutorEnd, InputProgress,
+    OutputProgress, RecoveryProgress,
 };
 use super::transport::SessionTransport;
 use super::{
@@ -229,7 +229,7 @@ pub(super) async fn run_session(
                     error = %rejected.error,
                     "HTTP session Resume refused on an unreadable oplog, reattaching"
                 );
-                cleanup.suspend();
+                cleanup.signal(CleanupSignal::ReadRefusal);
                 continue;
             }
             invocation_response::Response::Rejected(rejected) => {
@@ -240,7 +240,7 @@ pub(super) async fn run_session(
                     "HTTP invocation session was rejected"
                 );
                 if let Some(end) = ExecutorEnd::of_rejection(&rejected) {
-                    cleanup.observe(end);
+                    cleanup.signal(CleanupSignal::End(end));
                 }
                 let error = if rejected.reason() == InvocationRejectionReason::IdempotencyConflict {
                     HttpSessionError::InvocationIdentityConflict(rejected.error)
@@ -346,7 +346,7 @@ pub(super) async fn run_session(
         }
         if recovery.deadline.take().is_some() {
             recovery.pending = None;
-            cleanup.restore();
+            cleanup.signal(CleanupSignal::Accepted);
             crate::metrics::record_http_session_reattach_outcome(
                 "accepted",
                 recovery
@@ -558,7 +558,7 @@ pub(super) async fn run_session(
                             permit.send(HttpSessionEvent::Result(Box::new(result)));
                         }
                         invocation_response::Response::Finished(finished) => {
-                            cleanup.observe(ExecutorEnd::Finished);
+                            cleanup.signal(CleanupSignal::End(ExecutorEnd::Finished));
                             if let Some(golem_api_grpc::proto::golem::worker::invocation_session_completion::Outcome::Failure(failure)) = &finished.outcome {
                                 tracing::warn!(
                                     kind = failure.kind,
@@ -689,7 +689,7 @@ async fn cancel_and_drain(
                 }
             }
             Some(invocation_response::Response::Finished(_)) => {
-                cleanup.observe(ExecutorEnd::Finished);
+                cleanup.signal(CleanupSignal::End(ExecutorEnd::Finished));
                 return;
             }
             _ => {}

@@ -19,8 +19,6 @@ use golem_common::model::durable_stream::{StreamError, StreamTerminal};
 use golem_schema::proto::golem::schema::{ListValue, SchemaValue, schema_value};
 use prost::Message;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::Instant;
 
@@ -318,34 +316,64 @@ impl ExecutorEnd {
     }
 }
 
-/// The right of the worker service to cancel the invocation and interrupt the agent when the
-/// session ends. The right is open until the first executor end, which closes it. Later ends
-/// do not change it. A Resume that the executor refuses because it cannot read the history for
-/// a time suspends the right until the executor accepts a later Resume.
-#[derive(Default)]
-pub(super) struct CleanupAuthority {
-    end: OnceLock<ExecutorEnd>,
-    suspended: AtomicBool,
+/// A change that the session reports to its cleanup authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CleanupSignal {
+    /// The executor ended the session.
+    End(ExecutorEnd),
+    /// The executor refused a Resume because it cannot read the history for a time.
+    ReadRefusal,
+    /// The executor accepted a Resume.
+    Accepted,
 }
 
+/// The phase of the right of the worker service to cancel the invocation and interrupt the agent
+/// when the session ends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum CleanupPhase {
+    /// The session may clean up.
+    #[default]
+    Open,
+    /// A Resume refused on an unreadable oplog holds the right until a later Resume is accepted.
+    Suspended,
+    /// The first executor end closed the right for good.
+    Ended(ExecutorEnd),
+}
+
+impl CleanupPhase {
+    /// The only transition of the phase. The first executor end closes the right, also while it
+    /// is suspended, and nothing reopens it. A read refusal suspends an open right, and an
+    /// acceptance reopens only a suspended right.
+    pub(super) fn next(self, signal: CleanupSignal) -> Self {
+        match (self, signal) {
+            (Self::Ended(end), _) => Self::Ended(end),
+            (_, CleanupSignal::End(end)) => Self::Ended(end),
+            (Self::Open | Self::Suspended, CleanupSignal::ReadRefusal) => Self::Suspended,
+            (Self::Open | Self::Suspended, CleanupSignal::Accepted) => Self::Open,
+        }
+    }
+}
+
+/// The right of the worker service to cancel the invocation and interrupt the agent when the
+/// session ends, shared by the session driver and the task that cleans up.
+#[derive(Default)]
+pub(super) struct CleanupAuthority(std::sync::Mutex<CleanupPhase>);
+
 impl CleanupAuthority {
-    pub(super) fn observe(&self, end: ExecutorEnd) {
-        let _ = self.end.set(end);
+    pub(super) fn signal(&self, signal: CleanupSignal) {
+        let mut phase = self.0.lock().unwrap();
+        *phase = phase.next(signal);
     }
 
-    pub(super) fn suspend(&self) {
-        self.suspended.store(true, Ordering::Release);
-    }
-
-    pub(super) fn restore(&self) {
-        self.suspended.store(false, Ordering::Release);
+    fn phase(&self) -> CleanupPhase {
+        *self.0.lock().unwrap()
     }
 
     pub(super) fn grants_cleanup(&self) -> bool {
-        self.end.get().is_none() && !self.suspended.load(Ordering::Acquire)
+        self.phase() == CleanupPhase::Open
     }
 
     pub(super) fn finished(&self) -> bool {
-        self.end.get() == Some(&ExecutorEnd::Finished)
+        self.phase() == CleanupPhase::Ended(ExecutorEnd::Finished)
     }
 }
