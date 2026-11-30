@@ -974,6 +974,43 @@ async fn create_dispatch_rejects_overrides_before_creating_an_agent() {
     }
 }
 
+/// A create route reads `Idempotency-Key` with the same parser as a call route: an empty or a
+/// non-ASCII key is refused with 400 before any agent is created, so it never deduplicates.
+#[test]
+async fn create_dispatch_rejects_an_empty_or_non_ascii_idempotency_key() {
+    for kind in ["create-path", "create-query"] {
+        for authenticated in [false, true] {
+            for value in [&b""[..], &b"caf\xc3\xa9"[..]] {
+                let harness = invocation_harness();
+                let endpoint = create_endpoint(&harness, kind, authenticated);
+                harness
+                    .creates
+                    .responses
+                    .lock()
+                    .unwrap()
+                    .push_back(Box::pin(async {
+                        Ok(golem_common::model::AgentFingerprint::new())
+                    }));
+                let mut request = create_request(authenticated);
+                request.headers_mut().insert(
+                    "idempotency-key",
+                    http::HeaderValue::from_bytes(value).unwrap(),
+                );
+                let response = endpoint.execute(request).await;
+                assert_eq!(
+                    response.status(),
+                    StatusCode::BAD_REQUEST,
+                    "{kind}: {authenticated}: {value:?}"
+                );
+                assert!(!response.headers().contains_key(http::header::LOCATION));
+                let error: serde_json::Value = response.into_body().into_json().await.unwrap();
+                assert!(error.to_string().contains("Idempotency-Key"), "{error}");
+                assert!(harness.creates.calls.lock().unwrap().is_empty());
+            }
+        }
+    }
+}
+
 #[test]
 async fn create_dispatch_returns_reference_and_selector_location_and_scopes_the_key_by_the_session_user()
  {
