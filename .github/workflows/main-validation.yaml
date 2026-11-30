@@ -167,6 +167,11 @@ jobs:
           rm -rf "$HOME/.ivy2"
           ln -s "$PWD/.validation-cache/ivy" "$HOME/.ivy2"
       - uses: ./.validation-control/.github/actions/setup-main-validation
+      - name: Test dashboard browser behavior
+        timeout-minutes: 10
+        run: |
+          npm exec --prefix .validation-control/.github/main-validation -- playwright install --with-deps --no-shell chromium
+          xvfb-run -a npm run test:browser --prefix .validation-control/.github/main-validation
       - name: Record restored cache identities
         env:
           MAIN_VALIDATION_SOURCE: ${{ needs.select.outputs.source }}

@@ -112,13 +112,22 @@ interface oplog {
         instance-id: uuid,
         /// Whether the agent is a never-live sandbox. A marked agent reports the
         /// `sandboxed` status.
-        never-live: bool
+        never-live: bool,
+        standalone-tool: option<standalone-tool-invocation>,
+    }
+
+    record standalone-tool-invocation {
+        tool-name: string,
+        command-path: list<string>,
+        invocation-id: uuid,
+        caller: public-caller,
     }
 
     enum owner-kind {
         component-agent,
         ephemeral-external-tool,
         oplog-processor,
+        standalone-tool,
     }
 
     /// Identifies a durable call by its place in a call order.
@@ -286,6 +295,14 @@ interface oplog {
         timestamp: datetime,
         invocation: agent-invocation,
         wallet-pin: public-invocation-wallet-pin,
+    }
+
+    record agent-invocation-returned-parameters {
+        timestamp: datetime,
+        invocation-id: uuid,
+        %result: typed-schema-value,
+        method-name: option<string>,
+        component-revision: u64,
     }
 
     record agent-invocation-finished-parameters {
@@ -965,7 +982,15 @@ interface oplog {
         instance-id: uuid,
         /// Whether the agent is a never-live sandbox. A marked agent reports the
         /// `sandboxed` status.
-        never-live: bool
+        never-live: bool,
+        standalone-tool: option<raw-standalone-tool-invocation>,
+    }
+
+    record raw-standalone-tool-invocation {
+        tool-name: string,
+        command-path: list<string>,
+        invocation-id: uuid,
+        caller: list<u8>,
     }
 
     record raw-start-parameters {
@@ -1107,10 +1132,23 @@ interface oplog {
         wallet-pin: raw-invocation-wallet-pin,
     }
 
-    record raw-agent-invocation-finished-parameters {
+    variant finished-result {
+        payload(oplog-payload),
+        returned(oplog-index),
+    }
+
+    record raw-agent-invocation-returned-parameters {
         timestamp: datetime,
         invocation-id: uuid,
         %result: oplog-payload,
+        method-name: option<string>,
+        component-revision: u64,
+    }
+
+    record raw-agent-invocation-finished-parameters {
+        timestamp: datetime,
+        invocation-id: uuid,
+        %result: finished-result,
         method-name: option<string>,
         consumed-fuel: s64,
         component-revision: u64,
@@ -1272,6 +1310,7 @@ interface oplog {
         agent-invocation-started(raw-agent-invocation-started-parameters),
         /// The agent has completed an invocation
         agent-invocation-finished(raw-agent-invocation-finished-parameters),
+        agent-invocation-returned(raw-agent-invocation-returned-parameters),
         agent-invocation-failed(raw-agent-invocation-failed-parameters),
         /// The background work of an agent invocation ended after its result was recorded
         agent-invocation-settled(raw-agent-invocation-settled-parameters),
@@ -1388,6 +1427,7 @@ interface oplog {
         agent-invocation-started(agent-invocation-started-parameters),
         /// The agent has completed an invocation
         agent-invocation-finished(agent-invocation-finished-parameters),
+        agent-invocation-returned(agent-invocation-returned-parameters),
         agent-invocation-failed(agent-invocation-failed-parameters),
         /// The background work of an agent invocation ended after its result was recorded
         agent-invocation-settled(agent-invocation-settled-parameters),

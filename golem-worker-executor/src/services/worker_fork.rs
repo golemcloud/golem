@@ -541,27 +541,7 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
         target_agent_id: &AgentId,
         oplog_index_cut_off: OplogIndex,
     ) -> Result<(OwnedAgentId, OwnedAgentId), WorkerExecutorError> {
-        let second_index = OplogIndex::INITIAL.next();
-
-        if oplog_index_cut_off < second_index {
-            return Err(WorkerExecutorError::invalid_request(
-                "oplog_index_cut_off must be at least 2",
-            ));
-        }
-
         let owned_target_agent_id = OwnedAgentId::new(environment_id, target_agent_id);
-
-        if source_agent_id == target_agent_id {
-            return Err(WorkerExecutorError::worker_already_exists(*target_agent_id));
-        }
-        OwnerKind::ComponentAgent
-            .validate_agent_id(target_agent_id)
-            .map_err(WorkerExecutorError::invalid_request)?;
-        if source_agent_id.type_id() != target_agent_id.type_id() {
-            return Err(WorkerExecutorError::invalid_request(
-                "Source and target must have the same agent type",
-            ));
-        }
 
         // ADMISSION: this is the only ownership check on the
         // fork path and it rejects rather than routing, so a fork started after
@@ -576,8 +556,33 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
             .await?
             .ok_or(WorkerExecutorError::worker_not_found(*source_agent_id))?;
         if source_metadata.initial_worker_metadata.owner_kind != OwnerKind::ComponentAgent {
+            if matches!(
+                source_metadata.initial_worker_metadata.owner_kind,
+                OwnerKind::StandaloneTool | OwnerKind::EphemeralExternalTool
+            ) {
+                return Err(WorkerExecutorError::NotAnAgent {
+                    agent_id: *source_agent_id,
+                });
+            }
             return Err(WorkerExecutorError::invalid_request(
                 "Only component-agent owners can be forked",
+            ));
+        }
+
+        if oplog_index_cut_off < OplogIndex::INITIAL.next() {
+            return Err(WorkerExecutorError::invalid_request(
+                "oplog_index_cut_off must be at least 2",
+            ));
+        }
+        if source_agent_id == target_agent_id {
+            return Err(WorkerExecutorError::worker_already_exists(*target_agent_id));
+        }
+        OwnerKind::ComponentAgent
+            .validate_agent_id(target_agent_id)
+            .map_err(WorkerExecutorError::invalid_request)?;
+        if source_agent_id.type_id() != target_agent_id.type_id() {
+            return Err(WorkerExecutorError::invalid_request(
+                "Source and target must have the same agent type",
             ));
         }
 
@@ -690,6 +695,7 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
             fingerprint: AgentFingerprint(instance_id),
             agent_mode,
             create_request: fork_request.clone(),
+            standalone_tool: None,
         };
 
         let source_oplog = self
@@ -831,8 +837,9 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
         let external_payload_bytes = Arc::new(AtomicU64::new(0));
 
         for oplog_index in oplog_range {
+            let source_entry = read_source(oplog_index).await?;
             let mut entry = rewrite_forked_oplog_entry(
-                read_source(oplog_index).await?,
+                source_entry,
                 &owned_source_agent_id,
                 &owned_target_agent_id,
             );
@@ -841,19 +848,28 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
                     .map_err(WorkerExecutorError::runtime)?
                     .len() as u64,
             );
-            payload::copy_entry_payloads(&mut entry, |payload_id, md5_hash| {
-                let new_oplog = &new_oplog;
-                let source = &owned_source_agent_id;
-                let external_payload_bytes = external_payload_bytes.clone();
-                async move {
-                    let bytes = self
-                        .oplog_service
-                        .download_raw_payload(source, agent_mode, payload_id, md5_hash)
-                        .await?;
-                    external_payload_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                    new_oplog.upload_raw_payload(bytes).await
-                }
-            })
+            payload::copy_entry_payloads(
+                &mut entry,
+                oplog_index,
+                &(
+                    self.oplog_service.as_ref(),
+                    &owned_source_agent_id,
+                    agent_mode,
+                ),
+                |payload_id, md5_hash| {
+                    let new_oplog = &new_oplog;
+                    let source = &owned_source_agent_id;
+                    let external_payload_bytes = external_payload_bytes.clone();
+                    async move {
+                        let bytes = self
+                            .oplog_service
+                            .download_raw_payload(source, agent_mode, payload_id, md5_hash)
+                            .await?;
+                        external_payload_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                        new_oplog.upload_raw_payload(bytes).await
+                    }
+                },
+            )
             .await
             .map_err(|error| {
                 WorkerExecutorError::runtime(format!(
@@ -1622,6 +1638,7 @@ mod tests {
             &InvocationContextStack::fresh_rounded(),
         );
         let entry = OplogEntry::create(Box::new(CreateParameters {
+            standalone_tool: None,
             agent_id: source,
             component_id: ComponentId(Uuid::from_u128(2)),
             agent_type_name: None,

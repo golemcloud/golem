@@ -1,0 +1,912 @@
+// Copyright 2024-2026 Golem Cloud
+//
+// Licensed under the Golem Source License v1.1 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://license.golem.cloud/LICENSE
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::error::ShardManagerError;
+use super::rebalancing::Rebalance;
+use desert_rust::BinaryCodec;
+use golem_api_grpc::proto::golem;
+use golem_common::model::{Pod, ShardId};
+use jiff::Timestamp;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fmt;
+use std::fmt::{Debug, Display, Formatter};
+use std::net::IpAddr;
+use std::sync::LazyLock;
+use std::time::Duration;
+use tracing::warn;
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, BinaryCodec)]
+#[desert(transparent)]
+pub struct ShardEpoch(pub u64);
+
+impl ShardEpoch {
+    pub fn initial() -> Self {
+        Self(0)
+    }
+
+    pub fn next(self) -> Self {
+        Self(self.0.checked_add(1).expect("ShardEpoch overflow"))
+    }
+}
+
+impl Display for ShardEpoch {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, BinaryCodec)]
+#[desert(transparent)]
+pub struct ExecutorId(pub Uuid);
+
+impl ExecutorId {
+    pub fn generate() -> Self {
+        Self(Uuid::now_v7())
+    }
+}
+
+impl Display for ExecutorId {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, BinaryCodec)]
+#[desert(evolution())]
+pub struct ExecutorAddr {
+    pub ip: IpAddr,
+    pub port: u16,
+}
+
+impl From<Pod> for ExecutorAddr {
+    fn from(pod: Pod) -> Self {
+        Self {
+            ip: pod.ip,
+            port: pod.port,
+        }
+    }
+}
+
+impl From<ExecutorAddr> for Pod {
+    fn from(addr: ExecutorAddr) -> Self {
+        Pod {
+            ip: addr.ip,
+            port: addr.port,
+        }
+    }
+}
+
+impl Display for ExecutorAddr {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", std::net::SocketAddr::new(self.ip, self.port))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, BinaryCodec)]
+#[desert(transparent)]
+pub struct ShardLeaseRevision(pub u64);
+
+impl ShardLeaseRevision {
+    pub const INITIAL: Self = Self(0);
+
+    pub fn next(self) -> Result<Self, ShardManagerError> {
+        self.0
+            .checked_add(1)
+            .map(Self)
+            .ok_or_else(|| ShardManagerError::Internal("ShardLeaseRevision overflow".to_string()))
+    }
+}
+
+impl Display for ShardLeaseRevision {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Names this shard manager process on every shard set it delivers, beside the revision.
+///
+/// A revision orders the deliveries of one store's history, and an executor keeps the last one
+/// it applied. A process that starts on a wiped or restored store counts from below that, so its
+/// sets would be dropped as stale. Minted per process and never stored, so a failover, a wipe
+/// and a restore all present a new one: the executor follows the process that answered its
+/// latest request, starts its revisions over when that changes, and ignores a push from any
+/// other process.
+pub fn incarnation_id() -> String {
+    static INCARNATION_ID: LazyLock<Uuid> = LazyLock::new(Uuid::new_v4);
+    INCARNATION_ID.to_string()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BinaryCodec)]
+#[desert(evolution())]
+pub struct ShardAssignmentEntry {
+    pub executor_id: ExecutorId,
+    pub epoch: ShardEpoch,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
+#[desert(evolution())]
+pub struct ExecutorLease {
+    pub addr: ExecutorAddr,
+    pub granted_at: Timestamp,
+    pub expires_at: Timestamp,
+    pub pod_name: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
+#[desert(evolution())]
+pub struct ShardLeaseState {
+    pub number_of_shards: usize,
+    pub revision: ShardLeaseRevision,
+    pub shard_assignments: BTreeMap<ShardId, ShardAssignmentEntry>,
+    pub shard_epochs: BTreeMap<ShardId, ShardEpoch>,
+    pub executor_leases: BTreeMap<ExecutorId, ExecutorLease>,
+    pub pending_rebalance: BTreeSet<ShardId>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExecutorShards {
+    pub executor_id: ExecutorId,
+    pub shard_ids: BTreeSet<ShardId>,
+}
+
+/// A grant read off a shard state, before the revision it will name is known.
+///
+/// Fields are private and there is no constructor but [`ShardLeaseState::lease_grant_for`], so
+/// the only route from a state to a [`ShardLeaseGrant`] is through [`PendingGrant::stamp`]. A
+/// grant therefore cannot reach an executor naming a revision no state was ever stored at - the
+/// failure that would otherwise follow from a writer reading a grant off its clone and forgetting
+/// to re-stamp it, which is invisible at the call site and silent on the wire.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingGrant {
+    shard_epochs: BTreeMap<ShardId, ShardEpoch>,
+    expires_at: Timestamp,
+    executor_count: usize,
+}
+
+impl PendingGrant {
+    /// Completes the grant with the revision the state carrying this set was stored under.
+    pub fn stamp(self, revision: ShardLeaseRevision) -> ShardLeaseGrant {
+        ShardLeaseGrant {
+            shard_epochs: self.shard_epochs,
+            expires_at: self.expires_at,
+            executor_count: self.executor_count,
+            revision,
+        }
+    }
+}
+
+/// What the manager hands an executor when it grants or renews a shard lease: the complete set of
+/// shards that executor owns with the ownership epoch of each, and the absolute time the lease
+/// lapses if it is not renewed.
+///
+/// `BTreeMap` rather than `HashMap` so the encoded `repeated ShardEpochEntry` is deterministic and
+/// a recorded push can be asserted on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShardLeaseGrant {
+    pub shard_epochs: BTreeMap<ShardId, ShardEpoch>,
+    pub expires_at: Timestamp,
+    /// The number of executors with a lease in the state at `revision`.
+    pub executor_count: usize,
+    /// The revision of the persisted state `shard_epochs` was read from. Every delivery of a
+    /// shard set carries it, and the executor applies a delivery only if its revision is at least
+    /// the last one it applied, so a renewal response and a push that cross on the network cannot
+    /// leave the older set in place.
+    pub revision: ShardLeaseRevision,
+}
+
+/// The acknowledgement of a registration: the granted lease plus the cluster shard count, which
+/// the renewal response does not carry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegisterAck {
+    pub number_of_shards: usize,
+    pub grant: ShardLeaseGrant,
+}
+
+/// The complete shard set the manager wants one executor to hold, the ownership epoch of each
+/// shard, and the cluster shard count. No lease: a push has no request of the executor's to anchor
+/// a lease to, so it cannot carry one - only the answer to a registration or a renewal does.
+///
+/// This is the whole of `AssignShardsRequest`: the push is a full replace, so the executor holds
+/// exactly `shard_epochs` afterwards and drops everything else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShardAssignmentPush {
+    pub shard_epochs: BTreeMap<ShardId, ShardEpoch>,
+    pub number_of_shards: usize,
+    /// The number of executors with a lease in the state at `revision`.
+    pub executor_count: usize,
+    /// See [`ShardLeaseGrant::revision`].
+    pub revision: ShardLeaseRevision,
+}
+
+pub type ExecutorAddrs = BTreeMap<ExecutorId, ExecutorAddr>;
+
+impl ShardLeaseState {
+    pub fn new(number_of_shards: usize) -> Self {
+        Self {
+            number_of_shards,
+            revision: ShardLeaseRevision::INITIAL,
+            shard_assignments: BTreeMap::new(),
+            shard_epochs: BTreeMap::new(),
+            executor_leases: BTreeMap::new(),
+            pending_rebalance: BTreeSet::new(),
+        }
+    }
+
+    pub fn get_executors(&self) -> impl Iterator<Item = &ExecutorId> {
+        self.executor_leases.keys()
+    }
+
+    pub fn has_executor(&self, executor_id: ExecutorId) -> bool {
+        self.executor_leases.contains_key(&executor_id)
+    }
+
+    /// Counts stored executor leases, including executors with no shards.
+    /// Elapsed leases remain counted until housekeeping removes them.
+    pub fn executor_count(&self) -> usize {
+        self.executor_leases.len()
+    }
+
+    pub fn get_executors_with_addrs(&self) -> Vec<(ExecutorId, ExecutorAddr, Option<String>)> {
+        self.executor_leases
+            .iter()
+            .map(|(id, lease)| (*id, lease.addr, lease.pod_name.clone()))
+            .collect()
+    }
+
+    pub fn addr_for(&self, executor_id: ExecutorId) -> Option<ExecutorAddr> {
+        self.executor_leases
+            .get(&executor_id)
+            .map(|lease| lease.addr)
+    }
+
+    pub fn executor_addrs(&self) -> ExecutorAddrs {
+        self.executor_leases
+            .iter()
+            .map(|(id, lease)| (*id, lease.addr))
+            .collect()
+    }
+
+    pub fn executor_for_addr(&self, addr: ExecutorAddr) -> Option<ExecutorId> {
+        self.executor_leases
+            .iter()
+            .find(|(_, lease)| lease.addr == addr)
+            .map(|(id, _)| *id)
+    }
+
+    pub fn shards_for_executor(&self, executor_id: ExecutorId) -> Option<BTreeSet<ShardId>> {
+        if !self.has_executor(executor_id) {
+            return None;
+        }
+        Some(
+            self.shard_assignments
+                .iter()
+                .filter(|(_, entry)| entry.executor_id == executor_id)
+                .map(|(shard_id, _)| *shard_id)
+                .collect(),
+        )
+    }
+
+    /// The lease `executor_id` currently holds, or `None` if it holds none.
+    ///
+    /// Unstamped, because a read cannot know the answer: the revision a grant carries must name
+    /// the state its set was *stored* under, and a writer reading off a clone it is about to
+    /// persist does not learn that number until the write lands. The caller completes it with
+    /// [`PendingGrant::stamp`] - with the write's revision on the request paths, with this
+    /// state's own on a read of state already stored.
+    pub fn lease_grant_for(&self, executor_id: ExecutorId) -> Option<PendingGrant> {
+        let lease = self.executor_leases.get(&executor_id)?;
+        Some(PendingGrant {
+            shard_epochs: self.owned_epochs(executor_id),
+            expires_at: lease.expires_at,
+            executor_count: self.executor_count(),
+        })
+    }
+
+    /// The shards `executor_id` owns, with the epoch each was granted at.
+    fn owned_epochs(&self, executor_id: ExecutorId) -> BTreeMap<ShardId, ShardEpoch> {
+        self.shard_assignments
+            .iter()
+            .filter(|(_, entry)| entry.executor_id == executor_id)
+            .map(|(shard_id, entry)| (*shard_id, entry.epoch))
+            .collect()
+    }
+
+    /// The full-replace payload for `executor_id`, or `None` if it holds no lease.
+    ///
+    /// An executor that holds a lease but no shards still gets a payload: an empty `shard_epochs`
+    /// is how the manager tells it to drop everything it thinks it owns.
+    pub fn assignment_push_for(&self, executor_id: ExecutorId) -> Option<ShardAssignmentPush> {
+        if !self.has_executor(executor_id) {
+            return None;
+        }
+        Some(ShardAssignmentPush {
+            shard_epochs: self.owned_epochs(executor_id),
+            number_of_shards: self.number_of_shards,
+            executor_count: self.executor_count(),
+            // Read off a state that is already stored, so this state's own revision is the one
+            // its set was stored under. The loop persists a rebalance before it pushes anything,
+            // so the revision here is a real one and never a prediction.
+            revision: self.revision,
+        })
+    }
+
+    pub fn executor_shard_sets(&self) -> Vec<ExecutorShards> {
+        let mut by_executor: BTreeMap<ExecutorId, BTreeSet<ShardId>> = self
+            .executor_leases
+            .keys()
+            .map(|id| (*id, BTreeSet::new()))
+            .collect();
+        for (shard_id, entry) in &self.shard_assignments {
+            if let Some(shard_ids) = by_executor.get_mut(&entry.executor_id) {
+                shard_ids.insert(*shard_id);
+            }
+        }
+        by_executor
+            .into_iter()
+            .map(|(executor_id, shard_ids)| ExecutorShards {
+                executor_id,
+                shard_ids,
+            })
+            .collect()
+    }
+
+    // If new added; returns None, if replaced; returns the replaced ExecutorId.
+    pub fn add_executor(
+        &mut self,
+        executor_id: ExecutorId,
+        addr: ExecutorAddr,
+        pod_name: Option<String>,
+        now: Timestamp,
+        lease_ttl: Duration,
+    ) -> Option<ExecutorId> {
+        let replaced = match self.executor_for_addr(addr) {
+            Some(previous) if previous != executor_id => {
+                self.executor_leases.remove(&previous);
+                Some(previous)
+            }
+            _ => None,
+        };
+
+        // A retried registration of the same id reaches here with a lease already stored, and the
+        // rule of `renew_lease` applies to it too: the deadline never moves earlier.
+        let expires_at = self
+            .executor_leases
+            .get(&executor_id)
+            .map_or(now + lease_ttl, |lease| {
+                lease.expires_at.max(now + lease_ttl)
+            });
+        self.executor_leases.insert(
+            executor_id,
+            ExecutorLease {
+                addr,
+                granted_at: now,
+                expires_at,
+                pod_name,
+            },
+        );
+
+        if let Some(previous) = replaced {
+            // The predecessor's shards change owner, so each of them advances its epoch.
+            let transferred: Vec<ShardId> = self
+                .shard_assignments
+                .iter()
+                .filter(|(_, entry)| entry.executor_id == previous)
+                .map(|(shard_id, _)| *shard_id)
+                .collect();
+            for shard_id in transferred {
+                self.assign_shard(executor_id, shard_id);
+            }
+        }
+
+        debug_assert!(self.check_invariants().is_ok());
+        replaced
+    }
+
+    pub fn remove_executor(&mut self, executor_id: ExecutorId) -> BTreeSet<ShardId> {
+        if self.executor_leases.remove(&executor_id).is_none() {
+            return BTreeSet::new();
+        }
+        let orphaned: BTreeSet<ShardId> = self
+            .shard_assignments
+            .iter()
+            .filter(|(_, entry)| entry.executor_id == executor_id)
+            .map(|(shard_id, _)| *shard_id)
+            .collect();
+        for shard_id in &orphaned {
+            self.shard_assignments.remove(shard_id);
+        }
+        self.pending_rebalance.extend(orphaned.iter().copied());
+
+        debug_assert!(self.check_invariants().is_ok());
+        orphaned
+    }
+
+    /// Restarts the lease clock of `executor_id`. `false` if it holds no lease.
+    ///
+    /// Only the clock moves: a renewal never touches a shard assignment and never advances an
+    /// epoch, which is what lets an executor assert the set it holds without the assertion racing
+    /// the manager.
+    ///
+    /// The clock never moves backwards. An executor holds, on its own clock, some deadline this
+    /// manager granted it earlier, and nothing guarantees it receives the reply to this renewal -
+    /// so a reply that would shorten the lease, under a `shard_lease_duration` reduced across a
+    /// restart, may never arrive, and the executor would go on admitting to the old deadline while
+    /// the manager reaped and re-homed its shards from the new one. The deadline an executor may
+    /// still be holding is therefore kept, and the configured length takes over once
+    /// `now + length` passes it. The executor's own copy is the other way round, it adopts every
+    /// grant as is, which is safe precisely because this side never hands out an earlier deadline
+    /// than it did before.
+    ///
+    /// Across a leader failover the deadline kept is one the previous leader stamped on its own
+    /// clock, so this also assumes the leaders' clocks agree to within the residual the executor's
+    /// decoder documents.
+    pub fn renew_lease(
+        &mut self,
+        executor_id: ExecutorId,
+        now: Timestamp,
+        lease_ttl: Duration,
+    ) -> bool {
+        match self.executor_leases.get_mut(&executor_id) {
+            Some(lease) => {
+                lease.granted_at = now;
+                lease.expires_at = lease.expires_at.max(now + lease_ttl);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Restarts the lease clock of every listed executor that still holds one, and reports how
+    /// many were re-granted.
+    ///
+    /// Persisted expiries are absolute, so after any outage longer than the lease every one of them
+    /// is in the past and the first housekeeping would evict a cluster that is perfectly healthy.
+    /// A shard manager coming up re-grants to exactly the executors its startup health check just
+    /// found alive. Like any renewal it never shortens a deadline an executor may still hold; see
+    /// [`Self::renew_lease`].
+    pub fn regrant_leases(
+        &mut self,
+        executors: &HashSet<ExecutorId>,
+        now: Timestamp,
+        lease_ttl: Duration,
+    ) -> usize {
+        executors
+            .iter()
+            .filter(|executor_id| self.renew_lease(**executor_id, now, lease_ttl))
+            .count()
+    }
+
+    pub fn contains_shard(&self, shard_id: ShardId) -> bool {
+        shard_id.value() >= 0 && (shard_id.value() as usize) < self.number_of_shards
+    }
+
+    pub fn get_unassigned_shards(&self) -> BTreeSet<ShardId> {
+        (0..self.number_of_shards)
+            .map(|shard_id| ShardId::new(shard_id as i64))
+            .filter(|shard_id| !self.shard_assignments.contains_key(shard_id))
+            .collect()
+    }
+
+    /// The ownership epoch `shard_id` takes when it is assigned to `executor_id`: unchanged while
+    /// the owner stays the same, one past the highest epoch ever recorded for that shard when the
+    /// owner changes.
+    ///
+    /// Pure, and the single definition of the rule; [`Self::assign_shard`] mints with it.
+    pub fn next_epoch_for(&self, executor_id: ExecutorId, shard_id: ShardId) -> ShardEpoch {
+        match self.shard_assignments.get(&shard_id) {
+            Some(entry) if entry.executor_id == executor_id => entry.epoch,
+            _ => match self.shard_epochs.get(&shard_id) {
+                Some(last) => last.next(),
+                None => ShardEpoch::initial(),
+            },
+        }
+    }
+
+    pub fn assign_shard(&mut self, executor_id: ExecutorId, shard_id: ShardId) -> ShardEpoch {
+        let epoch = self.next_epoch_for(executor_id, shard_id);
+        self.assign_shard_with_epoch(executor_id, shard_id, epoch);
+        epoch
+    }
+
+    /// Records `epoch` for `shard_id`. [`Self::assign_shard`] is the only caller, and mints the
+    /// epoch with [`Self::next_epoch_for`] immediately before.
+    fn assign_shard_with_epoch(
+        &mut self,
+        executor_id: ExecutorId,
+        shard_id: ShardId,
+        epoch: ShardEpoch,
+    ) {
+        debug_assert!(
+            self.has_executor(executor_id),
+            "assigning shard {shard_id} to executor {executor_id} without a lease"
+        );
+        debug_assert!(
+            self.contains_shard(shard_id),
+            "assigning shard {shard_id} outside 0..{}",
+            self.number_of_shards
+        );
+        self.shard_assignments
+            .insert(shard_id, ShardAssignmentEntry { executor_id, epoch });
+        self.shard_epochs.insert(shard_id, epoch);
+        self.pending_rebalance.remove(&shard_id);
+    }
+
+    pub fn unassign_shard(&mut self, owner: ExecutorId, shard_id: ShardId) -> bool {
+        match self.shard_assignments.get(&shard_id) {
+            Some(entry) if entry.executor_id == owner => {
+                self.shard_assignments.remove(&shard_id);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn epoch_for_shard(&self, shard_id: ShardId) -> Option<ShardEpoch> {
+        self.shard_assignments
+            .get(&shard_id)
+            .map(|entry| entry.epoch)
+    }
+
+    /// Applies `rebalance` to this state.
+    ///
+    /// Every assigned shard's epoch is minted here, against the state as it is at the apply:
+    /// strictly above the highest epoch ever recorded for that shard, including one that a
+    /// `Register` - which writes outside the loop and transfers a restarted instance's shards
+    /// inline - raised between the plan and this apply. Two live executors on the same
+    /// `(shard, epoch)` would make the epoch worthless as an ownership token, and minting only at
+    /// the point of storage is what rules it out: the pushes go out from the state this writes, so
+    /// no executor is ever told an epoch the store does not hold.
+    pub fn apply_rebalance(&mut self, rebalance: &Rebalance) {
+        for (executor_id, shard_ids) in &rebalance.get_assignments().assignments {
+            if !self.has_executor(*executor_id) {
+                warn!(
+                    executor_id = %executor_id,
+                    shards = shard_ids.len(),
+                    "Skipping planned shard assignments: executor no longer holds a lease"
+                );
+                continue;
+            }
+            for shard_id in shard_ids {
+                self.assign_shard(*executor_id, *shard_id);
+            }
+        }
+        for (executor_id, shard_ids) in &rebalance.get_unassignments().unassignments {
+            for shard_id in shard_ids {
+                self.unassign_shard(*executor_id, *shard_id);
+            }
+        }
+        debug_assert!(self.check_invariants().is_ok());
+    }
+
+    pub fn take_pending_rebalance(&mut self) -> BTreeSet<ShardId> {
+        std::mem::take(&mut self.pending_rebalance)
+    }
+
+    /// Whether any stored lease has expired at `now`, by the same rule as [`Self::housekeep`].
+    pub fn has_expired_lease(&self, now: Timestamp) -> bool {
+        self.executor_leases
+            .values()
+            .any(|lease| now >= lease.expires_at)
+    }
+
+    pub fn housekeep(&mut self, now: Timestamp) -> Vec<(ExecutorId, BTreeSet<ShardId>)> {
+        let expired: Vec<ExecutorId> = self
+            .executor_leases
+            .iter()
+            .filter(|(_, lease)| now >= lease.expires_at)
+            .map(|(id, _)| *id)
+            .collect();
+        expired
+            .into_iter()
+            .map(|executor_id| (executor_id, self.remove_executor(executor_id)))
+            .collect()
+    }
+
+    pub fn bump_revision(&mut self) -> Result<ShardLeaseRevision, ShardManagerError> {
+        self.revision = self.revision.next()?;
+        Ok(self.revision)
+    }
+
+    pub fn check_invariants(&self) -> Result<(), String> {
+        let mut addrs = BTreeSet::new();
+        for (executor_id, lease) in &self.executor_leases {
+            if !addrs.insert(lease.addr) {
+                return Err(format!(
+                    "address {} is leased by more than one executor (including {executor_id})",
+                    lease.addr
+                ));
+            }
+        }
+        for (shard_id, entry) in &self.shard_assignments {
+            if !self.has_executor(entry.executor_id) {
+                return Err(format!(
+                    "shard {shard_id} is assigned to executor {} which holds no lease",
+                    entry.executor_id
+                ));
+            }
+            if !self.contains_shard(*shard_id) {
+                return Err(format!(
+                    "shard {shard_id} is outside 0..{}",
+                    self.number_of_shards
+                ));
+            }
+            if self.pending_rebalance.contains(shard_id) {
+                return Err(format!(
+                    "shard {shard_id} is both assigned and pending rebalance"
+                ));
+            }
+            match self.shard_epochs.get(shard_id) {
+                Some(last) if *last == entry.epoch => {}
+                Some(last) => {
+                    return Err(format!(
+                        "shard {shard_id} is assigned with epoch {} but its recorded highest epoch is {last}",
+                        entry.epoch
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "shard {shard_id} is assigned with epoch {} but has no recorded epoch",
+                        entry.epoch
+                    ));
+                }
+            }
+        }
+        for shard_id in self.shard_epochs.keys() {
+            if !self.contains_shard(*shard_id) {
+                return Err(format!(
+                    "shard {shard_id} with a recorded epoch is outside 0..{}",
+                    self.number_of_shards
+                ));
+            }
+        }
+        for shard_id in &self.pending_rebalance {
+            if !self.contains_shard(*shard_id) {
+                return Err(format!(
+                    "pending shard {shard_id} is outside 0..{}",
+                    self.number_of_shards
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl From<ShardLeaseState> for golem::shardmanager::RoutingTable {
+    fn from(shard_state: ShardLeaseState) -> golem::shardmanager::RoutingTable {
+        golem::shardmanager::RoutingTable {
+            number_of_shards: shard_state.number_of_shards as u32,
+            shard_assignments: shard_state
+                .shard_assignments
+                .iter()
+                .filter_map(|(shard_id, entry)| {
+                    shard_state
+                        .executor_leases
+                        .get(&entry.executor_id)
+                        .map(|lease| (*shard_id, lease.addr))
+                })
+                .map(|(shard_id, addr)| golem::shardmanager::RoutingTableEntry {
+                    pod: Some(Pod::from(addr).into()),
+                    shard_id: Some(shard_id.into()),
+                })
+                .collect(),
+        }
+    }
+}
+
+impl Display for ShardLeaseState {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        let by_executor = self.executor_shard_sets();
+        let executors: Vec<String> = by_executor
+            .iter()
+            .map(|entry| {
+                let lease = &self.executor_leases[&entry.executor_id];
+                shard_assignments_to_string(
+                    &format!("{} {}", entry.executor_id, lease.addr),
+                    lease.pod_name.as_deref(),
+                    entry.shard_ids.iter(),
+                )
+            })
+            .collect();
+        let pending: Vec<String> = shard_ids_to_ranges(self.pending_rebalance.iter())
+            .iter()
+            .map(|rng| rng.to_string())
+            .collect();
+        write!(
+            f,
+            "{{ number_of_shards: {}, revision: {}, executors: [{}], pending_rebalance: [{}] }}",
+            self.number_of_shards,
+            self.revision,
+            executors.join(", "),
+            pending.join(", ")
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Assignments {
+    pub assignments: BTreeMap<ExecutorId, BTreeSet<ShardId>>,
+}
+
+impl Assignments {
+    pub fn assign(&mut self, executor_id: ExecutorId, shard_id: ShardId) {
+        self.assignments
+            .entry(executor_id)
+            .or_default()
+            .insert(shard_id);
+    }
+
+    pub fn unassign(&mut self, executor_id: ExecutorId, shard_id: ShardId) {
+        if let Some(shard_ids) = self.assignments.get_mut(&executor_id) {
+            shard_ids.remove(&shard_id);
+            if shard_ids.is_empty() {
+                self.assignments.remove(&executor_id);
+            }
+        }
+    }
+
+    pub fn new() -> Self {
+        Self {
+            assignments: BTreeMap::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.assignments.is_empty()
+    }
+}
+
+impl Default for Assignments {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Display for Assignments {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        write!(
+            f,
+            "[{}]",
+            executor_shard_ids_map_to_string(&self.assignments)
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Unassignments {
+    pub unassignments: BTreeMap<ExecutorId, BTreeSet<ShardId>>,
+}
+
+impl Unassignments {
+    pub fn unassign(&mut self, executor_id: ExecutorId, shard_id: ShardId) {
+        self.unassignments
+            .entry(executor_id)
+            .or_default()
+            .insert(shard_id);
+    }
+
+    pub fn new() -> Self {
+        Self {
+            unassignments: BTreeMap::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.unassignments.is_empty()
+    }
+}
+
+impl Default for Unassignments {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Display for Unassignments {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        write!(
+            f,
+            "[{}]",
+            executor_shard_ids_map_to_string(&self.unassignments)
+        )
+    }
+}
+
+fn executor_shard_ids_map_to_string(
+    shards_by_executor: &BTreeMap<ExecutorId, BTreeSet<ShardId>>,
+) -> String {
+    let elements: Vec<String> = shards_by_executor
+        .iter()
+        .map(|(executor_id, shard_ids)| {
+            shard_assignments_to_string(executor_id, None, shard_ids.iter())
+        })
+        .collect();
+    elements.join(", ")
+}
+
+pub fn shard_assignments_to_string<'a, T: Iterator<Item = &'a ShardId>>(
+    label: &dyn Display,
+    pod_name: Option<&str>,
+    shard_ids: T,
+) -> String {
+    let ranges: Vec<ShardIdRange> = shard_ids_to_ranges(shard_ids);
+    let strings: Vec<String> = ranges
+        .iter()
+        .map(|rng| format!("{rng}").to_string())
+        .collect();
+    format!(
+        "{label} {}: [{}]",
+        pod_name.unwrap_or_default(),
+        strings.join(", ")
+    )
+}
+
+enum ShardIdRange {
+    Range { min: ShardId, max: ShardId },
+    Single(ShardId),
+}
+
+impl Display for ShardIdRange {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            ShardIdRange::Range { min, max } => write!(f, "{min}..{max}"),
+            ShardIdRange::Single(shard_id) => Display::fmt(shard_id, f),
+        }
+    }
+}
+
+fn shard_ids_to_ranges<'a, T: Iterator<Item = &'a ShardId>>(ids: T) -> Vec<ShardIdRange> {
+    let mut sorted: Vec<&ShardId> = ids.collect();
+    sorted.sort();
+
+    let mut result: Vec<ShardIdRange> = vec![];
+    let mut current: Option<ShardIdRange> = None;
+
+    for shard_id in sorted {
+        match current {
+            Some(ShardIdRange::Single(prev)) if prev.is_left_neighbor(shard_id) => {
+                current = Some(ShardIdRange::Range {
+                    min: prev,
+                    max: *shard_id,
+                })
+            }
+            Some(rng @ ShardIdRange::Single(_)) => {
+                result.push(rng);
+                current = Some(ShardIdRange::Single(*shard_id));
+            }
+            Some(ShardIdRange::Range { min, max }) if max.is_left_neighbor(shard_id) => {
+                current = Some(ShardIdRange::Range {
+                    min,
+                    max: *shard_id,
+                })
+            }
+            Some(rng @ ShardIdRange::Range { .. }) => {
+                result.push(rng);
+                current = Some(ShardIdRange::Single(*shard_id));
+            }
+            None => {
+                current = Some(ShardIdRange::Single(*shard_id));
+            }
+        }
+    }
+
+    if let Some(last) = current {
+        result.push(last);
+    }
+
+    result
+}
+
+#[cfg(test)]
+mod tests;

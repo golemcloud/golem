@@ -34,6 +34,9 @@ before (value) {}
                 oplog::OwnerKind::OplogProcessor => {
                     golem_common::model::agent::OwnerKind::OplogProcessor
                 }
+                oplog::OwnerKind::StandaloneTool => {
+                    golem_common::model::agent::OwnerKind::StandaloneTool
+                }
             },
             agent_mode: match params.agent_mode {
                 oplog::AgentMode::Durable => golem_common::model::agent::AgentMode::Durable,
@@ -76,6 +79,14 @@ before (value) {}
                 params.instance_id.low_bits,
             ),
             never_live: params.never_live,
+            standalone_tool: params.standalone_tool.map(|tool| {
+                Ok::<_, String>(golem_common::model::oplog::PublicStandaloneToolInvocation {
+                    tool_name: tool.tool_name.try_into()?,
+                    command_path: tool.command_path,
+                    invocation_id: golem_common::model::InvocationId(tool.invocation_id.into()),
+                    caller: PublicCaller::new(&requester_from_wit(&tool.caller)?, golem_common::model::caller::ClaimVisibility::Hidden),
+                })
+            }).transpose()?,
         }),
     }) }
     Start { record (params) {
@@ -130,10 +141,20 @@ before (value) {}
                         wallet_pin: Box::new(invocation_wallet_pin_from_wit(params.wallet_pin)?),
                     })
                 } }
-    AgentInvocationFinished { record (params) {
+    AgentInvocationReturned { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
         invocation_id: uuid::Uuid::from(params.invocation_id).into(),
         result: oplog_payload_from_wit(params.result),
+        method_name: params.method_name,
+        component_revision: params.component_revision.try_into()?,
+    } }
+    AgentInvocationFinished { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        invocation_id: uuid::Uuid::from(params.invocation_id).into(),
+        result: match params.result {
+            oplog::FinishedResult::Payload(payload) => golem_common::model::oplog::FinishedResult::Payload(oplog_payload_from_wit(payload)),
+            oplog::FinishedResult::Returned(index) => golem_common::model::oplog::FinishedResult::Returned(golem_common::model::OplogIndex::from_u64(index)),
+        },
         method_name: params.method_name,
         consumed_fuel: params.consumed_fuel,
         component_revision: params
@@ -565,6 +586,7 @@ before (value) {}
                         local_agent_config,
                         instance_id,
                         create_request: _,
+                        standalone_tool,
                         never_live,
                     } = *parameters;
                     Ok(Self::Create(oplog::RawCreateParameters {
@@ -580,6 +602,9 @@ before (value) {}
                             }
                             golem_common::model::agent::OwnerKind::OplogProcessor => {
                                 oplog::OwnerKind::OplogProcessor
+                            }
+                            golem_common::model::agent::OwnerKind::StandaloneTool => {
+                                oplog::OwnerKind::StandaloneTool
                             }
                         },
                         agent_mode: match agent_mode {
@@ -612,6 +637,14 @@ before (value) {}
                             .collect::<Result<_, String>>()?,
                         instance_id: instance_id.into(),
                         never_live,
+                        standalone_tool: standalone_tool.map(|tool| {
+                            Ok::<_, String>(oplog::RawStandaloneToolInvocation {
+                                tool_name: tool.tool_name.to_string(),
+                                command_path: tool.command_path,
+                                invocation_id: tool.invocation_id.0.into(),
+                                caller: requester_to_wit(&tool.caller)?,
+                            })
+                        }).transpose()?,
                     }))
                 } }
     Start { record () => RawStartParameters {
@@ -650,10 +683,20 @@ before (value) {}
         invocation_context: invocation_context.into_iter().map(|s| s.into()).collect(),
         wallet_pin: invocation_wallet_pin_to_wit(*wallet_pin),
     } }
-    AgentInvocationFinished { record (awaits_settlement) => RawAgentInvocationFinishedParameters {
+    AgentInvocationReturned { record () => RawAgentInvocationReturnedParameters {
         timestamp: timestamp.into(),
         invocation_id: invocation_id.0.into(),
         result: oplog_payload_to_wit(result)?,
+        method_name: method_name,
+        component_revision: component_revision.get(),
+    } }
+    AgentInvocationFinished { record (awaits_settlement) => RawAgentInvocationFinishedParameters {
+        timestamp: timestamp.into(),
+        invocation_id: invocation_id.0.into(),
+        result: match result {
+            golem_common::model::oplog::FinishedResult::Payload(payload) => oplog::FinishedResult::Payload(oplog_payload_to_wit(payload)?),
+            golem_common::model::oplog::FinishedResult::Returned(index) => oplog::FinishedResult::Returned(index.into()),
+        },
         method_name: method_name,
         consumed_fuel: consumed_fuel,
         component_revision: component_revision.get(),
