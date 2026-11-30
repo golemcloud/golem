@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::SchemaValue;
-use crate::agentic::{
-    MultimodalSchema, Schema, StructuredSchema, UnstructuredBinary, UnstructuredText,
-};
-use crate::schema::SchemaGraph;
-use crate::schema::VariantValuePayload;
+use crate::agentic::{MultimodalSchema, Schema, UnstructuredBinary, UnstructuredText};
+use crate::schema::conversion::default_type_id_from;
 pub use crate::schema::multimodal::{BinaryPartContent, PartAnnotations, StandardPart, TaskUpdate};
 use crate::schema::wit::{direct, wire};
+use crate::schema::{
+    FromSchema, FromSchemaError, IntoSchema, SchemaBuilder, SchemaGraph, SchemaType, SchemaValue,
+    TypeId, VariantValuePayload,
+};
 
 #[doc(hidden)]
 pub trait MultimodalWire {
@@ -117,7 +117,7 @@ impl<T: MultimodalWire> direct::WireSchema for MultimodalAdvanced<T> {
     }
 }
 
-impl<T: MultimodalSchema> MultimodalAdvanced<T> {
+impl<T> MultimodalAdvanced<T> {
     /// Create a Multimodal input data for agent functions.
     /// Note that you cannot mix a multimodal input with other input types
     ///
@@ -157,18 +157,18 @@ impl<T: MultimodalSchema> MultimodalAdvanced<T> {
             items: items.into_iter().collect(),
         }
     }
+}
 
+impl<T: MultimodalSchema> MultimodalAdvanced<T> {
     pub fn get_schema() -> Vec<(String, SchemaGraph)> {
         T::get_multimodal_schema()
     }
 
     // With Multimodal schema we get name and schema value
     pub fn to_name_and_schema_values(self) -> Result<Vec<(String, SchemaValue)>, String> {
-        let items = self.items;
-
         let mut elements = Vec::new();
 
-        for item in items {
+        for item in &self.items {
             let serialized = <T as MultimodalSchema>::to_schema_value(item)?;
             elements.push(serialized);
         }
@@ -182,18 +182,18 @@ impl<T: MultimodalSchema> MultimodalAdvanced<T> {
         let mut items = Vec::new();
 
         for (name, value) in elems {
-            let item = <T as MultimodalSchema>::from_schema_value(name, value)?;
+            let item = <T as MultimodalSchema>::from_schema_value(&name, &value)?;
             items.push(item);
         }
 
         Ok(MultimodalAdvanced { items })
     }
 
-    pub fn convert_to_schema_value(self) -> Result<SchemaValue, String> {
+    pub fn convert_to_schema_value(&self) -> Result<SchemaValue, String> {
         let schemas = T::get_multimodal_schema();
         let mut elements = Vec::new();
-        for item in self.items {
-            let name = <T as MultimodalSchema>::get_name(&item);
+        for item in &self.items {
+            let name = <T as MultimodalSchema>::get_name(item);
             let (value_name, element) = <T as MultimodalSchema>::to_schema_value(item)?;
             if value_name != name {
                 return Err(format!(
@@ -216,7 +216,7 @@ impl<T: MultimodalSchema> MultimodalAdvanced<T> {
     }
 
     pub fn convert_from_schema_value(
-        value: SchemaValue,
+        value: &SchemaValue,
         case_names: Vec<String>,
     ) -> Result<Self, String> {
         match value {
@@ -227,11 +227,12 @@ impl<T: MultimodalSchema> MultimodalAdvanced<T> {
                         return Err(format!("Expected multimodal variant item, got {value:?}"));
                     };
                     let name = case_names
-                        .get(case as usize)
+                        .get(*case as usize)
                         .ok_or_else(|| format!("Unknown multimodal case index: {case}"))?;
                     let payload = payload
+                        .as_deref()
                         .ok_or_else(|| format!("Missing payload for multimodal item '{name}'"))?;
-                    let item = <T as MultimodalSchema>::from_schema_value(name.clone(), *payload)?;
+                    let item = <T as MultimodalSchema>::from_schema_value(name, payload)?;
                     items.push(item);
                 }
                 Ok(MultimodalAdvanced { items })
@@ -241,43 +242,36 @@ impl<T: MultimodalSchema> MultimodalAdvanced<T> {
     }
 }
 
-impl<T: MultimodalSchema> Schema for MultimodalAdvanced<T> {
-    fn get_type() -> StructuredSchema {
-        StructuredSchema::Default(crate::agentic::multimodal_schema_graph(
-            &T::get_multimodal_schema(),
-        ))
+impl<T: MultimodalSchema> IntoSchema for MultimodalAdvanced<T> {
+    fn type_id() -> TypeId {
+        default_type_id_from(std::any::type_name::<Self>())
     }
 
-    fn to_schema_value(self) -> Result<SchemaValue, String> {
+    fn register_in(builder: &mut SchemaBuilder) -> SchemaType {
+        let SchemaGraph { defs, root } =
+            crate::agentic::multimodal_schema_graph(&T::get_multimodal_schema());
+        for def in defs {
+            if !builder.is_registered(&def.id) {
+                builder.commit(def.id, def.name, def.body.metadata().clone(), def.body);
+            }
+        }
+        root
+    }
+
+    fn to_value(&self) -> SchemaValue {
         self.convert_to_schema_value()
-    }
-
-    fn from_schema_value(value: SchemaValue, schema: StructuredSchema) -> Result<Self, String>
-    where
-        Self: Sized,
-    {
-        let StructuredSchema::Default(schema) = schema;
-        Self::convert_from_schema_value(
-            value,
-            multimodal_case_names_from_schema_graph(&schema)
-                .ok_or_else(|| "Expected Multimodal schema".to_string())?,
-        )
+            .expect("failed to encode multimodal value")
     }
 }
 
-fn multimodal_case_names_from_schema_graph(schema: &SchemaGraph) -> Option<Vec<String>> {
-    if schema.root.metadata().role.as_ref() != Some(&crate::schema::Role::Multimodal) {
-        return None;
+impl<T: MultimodalSchema> FromSchema for MultimodalAdvanced<T> {
+    fn from_value(value: &SchemaValue) -> Result<Self, FromSchemaError> {
+        let case_names = T::get_multimodal_schema()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        Self::convert_from_schema_value(value, case_names).map_err(FromSchemaError::custom)
     }
-
-    let crate::schema::SchemaType::List { element, .. } = &schema.root else {
-        return None;
-    };
-    let crate::schema::SchemaType::Variant { cases, .. } = element.as_ref() else {
-        return None;
-    };
-
-    Some(cases.iter().map(|case| case.name.clone()).collect())
 }
 
 /// The standard multimodal value: a list of text, binary and data parts.
@@ -359,26 +353,25 @@ impl direct::WireSchema for Multimodal {
     }
 }
 
-impl Schema for Multimodal {
-    fn get_type() -> StructuredSchema {
-        StructuredSchema::Default(SchemaGraph {
-            defs: vec![],
-            root: crate::schema::multimodal::standard_multimodal_schema_type(),
-        })
+impl IntoSchema for Multimodal {
+    fn type_id() -> TypeId {
+        default_type_id_from(std::any::type_name::<Self>())
     }
 
-    fn to_schema_value(self) -> Result<SchemaValue, String> {
-        Ok(crate::schema::multimodal::standard_multimodal_value(
-            &self.parts,
-        ))
+    fn register_in(_: &mut SchemaBuilder) -> SchemaType {
+        crate::schema::multimodal::standard_multimodal_schema_type()
     }
 
-    fn from_schema_value(value: SchemaValue, _schema: StructuredSchema) -> Result<Self, String>
-    where
-        Self: Sized,
-    {
+    fn to_value(&self) -> SchemaValue {
+        crate::schema::multimodal::standard_multimodal_value(&self.parts)
+    }
+}
+
+impl FromSchema for Multimodal {
+    fn from_value(value: &SchemaValue) -> Result<Self, FromSchemaError> {
         Ok(Multimodal {
-            parts: crate::schema::multimodal::standard_multimodal_from_value(&value)?,
+            parts: crate::schema::multimodal::standard_multimodal_from_value(value)
+                .map_err(FromSchemaError::custom)?,
         })
     }
 }
@@ -486,33 +479,28 @@ impl MultimodalSchema for UnstructuredModality {
         }
     }
 
-    fn to_schema_value(self) -> Result<(String, SchemaValue), String>
+    fn to_schema_value(&self) -> Result<(String, SchemaValue), String>
     where
         Self: Sized,
     {
         match self {
-            UnstructuredModality::Text(text) => Ok(("Text".to_string(), text.to_schema_value()?)),
-            UnstructuredModality::Binary(binary) => {
-                Ok(("Binary".to_string(), binary.to_schema_value()?))
-            }
+            UnstructuredModality::Text(text) => Ok(("Text".to_string(), text.to_value())),
+            UnstructuredModality::Binary(binary) => Ok(("Binary".to_string(), binary.to_value())),
         }
     }
 
-    fn from_schema_value(name: String, value: SchemaValue) -> Result<Self, String>
+    fn from_schema_value(name: &str, value: &SchemaValue) -> Result<Self, String>
     where
         Self: Sized,
     {
-        match name.as_str() {
+        match name {
             "Text" => {
-                let text =
-                    UnstructuredText::from_schema_value(value, <UnstructuredText>::get_type())?;
+                let text = UnstructuredText::from_value(value).map_err(|err| err.to_string())?;
                 Ok(UnstructuredModality::Text(text))
             }
             "Binary" => {
-                let binary = UnstructuredBinary::<String>::from_schema_value(
-                    value,
-                    <UnstructuredBinary<String>>::get_type(),
-                )?;
+                let binary = UnstructuredBinary::<String>::from_value(value)
+                    .map_err(|err| err.to_string())?;
                 Ok(UnstructuredModality::Binary(binary))
             }
             _ => Err(format!("Unknown modality name: {}", name)),
@@ -568,22 +556,25 @@ impl<T: Schema> MultimodalCustom<T> {
     }
 }
 
-impl<T: Schema> Schema for MultimodalCustom<T> {
-    fn get_type() -> StructuredSchema {
-        MultimodalAdvanced::<CustomModality<T>>::get_type()
+impl<T: IntoSchema + FromSchema> IntoSchema for MultimodalCustom<T> {
+    fn type_id() -> TypeId {
+        default_type_id_from(std::any::type_name::<Self>())
     }
 
-    fn to_schema_value(self) -> Result<SchemaValue, String> {
-        self.value.to_schema_value()
+    fn register_in(builder: &mut SchemaBuilder) -> SchemaType {
+        MultimodalAdvanced::<CustomModality<T>>::register_in(builder)
     }
 
-    fn from_schema_value(value: SchemaValue, schema: StructuredSchema) -> Result<Self, String>
-    where
-        Self: Sized,
-    {
-        let advanced = MultimodalAdvanced::<CustomModality<T>>::from_schema_value(value, schema)?;
+    fn to_value(&self) -> SchemaValue {
+        self.value.to_value()
+    }
+}
 
-        Ok(MultimodalCustom { value: advanced })
+impl<T: IntoSchema + FromSchema> FromSchema for MultimodalCustom<T> {
+    fn from_value(value: &SchemaValue) -> Result<Self, FromSchemaError> {
+        Ok(Self {
+            value: MultimodalAdvanced::from_value(value)?,
+        })
     }
 }
 
@@ -682,7 +673,7 @@ impl<T: Schema> CustomModality<T> {
     }
 }
 
-impl<T: Schema> MultimodalSchema for CustomModality<T> {
+impl<T: IntoSchema + FromSchema> MultimodalSchema for CustomModality<T> {
     fn get_multimodal_schema() -> Vec<(String, SchemaGraph)> {
         let mut schema = UnstructuredModality::get_multimodal_schema();
 
@@ -702,27 +693,27 @@ impl<T: Schema> MultimodalSchema for CustomModality<T> {
         }
     }
 
-    fn to_schema_value(self) -> Result<(String, SchemaValue), String>
+    fn to_schema_value(&self) -> Result<(String, SchemaValue), String>
     where
         Self: Sized,
     {
         match self {
             CustomModality::Basic(basic) => basic.to_schema_value(),
-            CustomModality::Custom(custom) => Ok(("Custom".to_string(), custom.to_schema_value()?)),
+            CustomModality::Custom(custom) => Ok(("Custom".to_string(), custom.to_value())),
         }
     }
 
-    fn from_schema_value(name: String, value: SchemaValue) -> Result<Self, String>
+    fn from_schema_value(name: &str, value: &SchemaValue) -> Result<Self, String>
     where
         Self: Sized,
     {
-        match name.as_str() {
+        match name {
             "Text" | "Binary" => {
                 let basic = UnstructuredModality::from_schema_value(name, value)?;
                 Ok(CustomModality::Basic(basic))
             }
             "Custom" => {
-                let custom = T::from_schema_value(value, T::get_type())?;
+                let custom = T::from_value(value).map_err(|err| err.to_string())?;
                 Ok(CustomModality::Custom(custom))
             }
             _ => Err(format!("Unknown modality name: {}", name)),
