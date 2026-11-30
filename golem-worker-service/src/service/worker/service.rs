@@ -7851,6 +7851,7 @@ mod tests {
                 false,
                 None,
                 caller,
+                Surface::Rest,
             )
             .await
             .unwrap()
@@ -7903,6 +7904,7 @@ mod tests {
                     false,
                     page_scan,
                     AuthCtx::system(),
+                    Surface::Rest,
                 )
                 .await
                 .expect_err("the listed agent has no component")
@@ -7937,6 +7939,7 @@ mod tests {
                 false,
                 Some(PageScanRequest::FIRST),
                 auth_ctx_with_permissions(vec![]),
+                Surface::Rest,
             )
             .await
             .expect_err("the caller may not view the type");
@@ -12819,6 +12822,7 @@ mod tests {
                     ScanCursor::default(),
                     10,
                     false,
+                    None,
                     scoped_invocation_auth(),
                     Surface::Rest,
                 )
