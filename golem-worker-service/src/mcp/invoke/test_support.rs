@@ -848,9 +848,10 @@ impl WorkerClient for RecordingWorkerClient {
         _: &AgentId,
         _: &golem_common::model::InvocationId,
         _: EnvironmentId,
+        _: golem_common::model::caller::ClaimVisibility,
+        _: Option<u64>,
         _: AuthCtx,
-    ) -> WorkerResult<Option<golem_api_grpc::proto::golem::workerexecutor::v1::InvocationSummary>>
-    {
+    ) -> WorkerResult<golem_api_grpc::proto::golem::workerexecutor::v1::GetInvocationSuccess> {
         unimplemented!()
     }
 

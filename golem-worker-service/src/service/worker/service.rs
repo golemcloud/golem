@@ -5339,6 +5339,7 @@ mod tests {
         oplog_entry_reads: Mutex<Vec<(OplogIndex, Option<ComponentRevision>, ClaimVisibility)>>,
         invocation_summary:
             Mutex<Option<golem_api_grpc::proto::golem::workerexecutor::v1::InvocationSummary>>,
+        invocation_caller: Mutex<Option<Caller>>,
         invocation_reads: Mutex<Vec<(AgentId, golem_common::model::InvocationId)>>,
         revert_resolution_error: Mutex<Option<String>>,
     }
@@ -5380,6 +5381,7 @@ mod tests {
                 fingerprint: AgentFingerprint::new(),
                 oplog_entry_reads: Mutex::new(Vec::new()),
                 invocation_summary: Mutex::new(None),
+                invocation_caller: Mutex::new(None),
                 invocation_reads: Mutex::new(Vec::new()),
                 revert_resolution_error: Mutex::new(None),
             }
@@ -5901,19 +5903,34 @@ mod tests {
             agent_id: &AgentId,
             invocation_id: &golem_common::model::InvocationId,
             _: EnvironmentId,
+            claims: ClaimVisibility,
+            expected_request_index: Option<u64>,
             _: AuthCtx,
-        ) -> WorkerResult<Option<golem_api_grpc::proto::golem::workerexecutor::v1::InvocationSummary>>
+        ) -> WorkerResult<golem_api_grpc::proto::golem::workerexecutor::v1::GetInvocationSuccess>
         {
             self.invocation_reads
                 .lock()
                 .unwrap()
                 .push((*agent_id, *invocation_id));
-            Ok(self
+            let invocation = self
                 .invocation_summary
                 .lock()
                 .unwrap()
                 .clone()
-                .filter(|summary| summary.invocation_id == Some(invocation_id.0.into())))
+                .filter(|summary| summary.invocation_id == Some(invocation_id.0.into()));
+            let caller = self.invocation_caller.lock().unwrap();
+            if claims.is_shown() {
+                assert_eq!(expected_request_index, Some(6));
+            }
+            Ok(
+                golem_api_grpc::proto::golem::workerexecutor::v1::GetInvocationSuccess {
+                    invocation,
+                    caller: caller.as_ref().map(|caller| {
+                        golem_common::model::caller::PublicCaller::new(caller, claims).into()
+                    }),
+                    request_index: caller.as_ref().map(|_| 6),
+                },
+            )
         }
 
         async fn list_invocations(
@@ -10925,7 +10942,12 @@ mod tests {
             errors.push(
                 harness
                     .worker_service
-                    .get_invocation(harness.environment_id, &id, denied.clone())
+                    .get_invocation(
+                        harness.environment_id,
+                        &id,
+                        ClaimVisibility::Hidden,
+                        denied.clone(),
+                    )
                     .await
                     .unwrap_err()
                     .to_string(),
@@ -11068,6 +11090,110 @@ mod tests {
     }
 
     #[test]
+    async fn invocation_get_claims_require_permission_for_the_request_entry() {
+        use golem_api_grpc::proto::golem::workerexecutor::v1::{
+            InvocationKind, InvocationLifecycleState,
+        };
+        use golem_common::model::caller::{
+            Claims, Pair, PrincipalRef, PublicCaller, TokenProvenance, UserPrincipal,
+        };
+        let harness = RestHarness::new(AgentMode::Durable);
+        harness
+            .worker_client
+            .set_metadata_component_revision(harness.component_revision);
+        let agent_id = harness.keyed_agent_id();
+        let id = golem_common::model::OwnedInvocationId::new(
+            agent_id,
+            golem_common::model::InvocationId(Uuid::from_u128(83)),
+        );
+        *harness.worker_client.invocation_summary.lock().unwrap() = Some(invocation_summary_proto(
+            id.id(),
+            InvocationLifecycleState::Pending,
+            InvocationKind::Method,
+            Some("m".into()),
+        ));
+        let caller = Caller {
+            original: Principal::User(UserPrincipal {
+                pair: Pair::new("https://idp.example", "user-17"),
+                claims: Claims::from_json(
+                    r#"{"email":"private@example.com","groups":["support"]}"#.into(),
+                )
+                .unwrap(),
+                authenticated_at: Timestamp::from(1000),
+            }),
+            immediate: Principal::Anonymous,
+            tokens: vec![TokenProvenance {
+                id: Uuid::from_u128(37),
+                maker: Some(PrincipalRef::new(Pair::new(
+                    "https://idp.example",
+                    "maker-9",
+                ))),
+            }],
+        };
+        *harness.worker_client.invocation_caller.lock().unwrap() = Some(caller.clone());
+        for oplog_index in [None, Some(5), Some(6), Some(7)] {
+            let mut permissions = vec![agent_target(
+                &agent_id,
+                AgentVerb::View,
+                AgentResourcePattern::Any,
+            )];
+            if let Some(index) = oplog_index {
+                permissions.push(oplog_target(
+                    &agent_id,
+                    OplogResourcePattern::range(Some(index), Some(index)),
+                ));
+            }
+            let auth = auth_ctx_with_permissions(permissions);
+            let hidden = harness
+                .worker_service
+                .get_invocation(
+                    harness.environment_id,
+                    &id,
+                    ClaimVisibility::Hidden,
+                    auth.clone(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                hidden.caller,
+                Some(PublicCaller::new(&caller, ClaimVisibility::Hidden))
+            );
+            let shown = harness
+                .worker_service
+                .get_invocation(harness.environment_id, &id, ClaimVisibility::Shown, auth)
+                .await;
+            if oplog_index == Some(6) {
+                assert_eq!(
+                    shown.unwrap().caller,
+                    Some(PublicCaller::new(&caller, ClaimVisibility::Shown))
+                );
+            } else {
+                assert!(
+                    matches!(shown, Err(WorkerServiceError::AgentAccessDenied(_))),
+                    "{shown:?}"
+                );
+            }
+        }
+        *harness.worker_client.invocation_caller.lock().unwrap() = None;
+        let unknown = harness
+            .worker_service
+            .get_invocation(
+                harness.environment_id,
+                &id,
+                ClaimVisibility::Shown,
+                AuthCtx::system(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            serde_json::to_value(unknown)
+                .unwrap()
+                .get("caller")
+                .is_none()
+        );
+    }
+
+    #[test]
     async fn invocation_get_preserves_final_virtual_owner_and_key() {
         let harness = RestHarness::new(AgentMode::Durable);
         harness
@@ -11091,7 +11217,12 @@ mod tests {
         ));
         harness
             .worker_service
-            .get_invocation(harness.environment_id, &id, AuthCtx::System)
+            .get_invocation(
+                harness.environment_id,
+                &id,
+                ClaimVisibility::Hidden,
+                AuthCtx::System,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -11274,7 +11405,12 @@ mod tests {
         ));
         let got = harness
             .worker_service
-            .get_invocation(harness.environment_id, &id, AuthCtx::system())
+            .get_invocation(
+                harness.environment_id,
+                &id,
+                ClaimVisibility::Hidden,
+                AuthCtx::system(),
+            )
             .await
             .unwrap();
         assert_eq!(got.summary.invocation_id, id.to_string());
@@ -11348,7 +11484,12 @@ mod tests {
 
         let got = harness
             .worker_service
-            .get_invocation(harness.environment_id, &owned, AuthCtx::system())
+            .get_invocation(
+                harness.environment_id,
+                &owned,
+                ClaimVisibility::Hidden,
+                AuthCtx::system(),
+            )
             .await;
         let got = got.unwrap_or_else(|error| {
             panic!("get of a completed invocation with unknown operation failed: {error}")
@@ -11453,7 +11594,12 @@ mod tests {
                 ));
                 let got = harness
                     .worker_service
-                    .get_invocation(harness.environment_id, &id, AuthCtx::system())
+                    .get_invocation(
+                        harness.environment_id,
+                        &id,
+                        ClaimVisibility::Hidden,
+                        AuthCtx::system(),
+                    )
                     .await
                     .unwrap();
                 assert_eq!(got.summary.invocation_id, response.invocation_id);

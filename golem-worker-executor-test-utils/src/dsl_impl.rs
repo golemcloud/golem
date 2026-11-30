@@ -208,6 +208,8 @@ impl TestWorkerExecutor {
                 environment_id: Some(environment_id.into()),
                 auth_ctx: Some(self.auth_ctx().into()),
                 invocation_id: Some(invocation_id.into()),
+                claims: golem_common::model::caller::ClaimVisibility::Hidden.to_protobuf(),
+                expected_request_index: None,
             })
             .await?
             .into_inner();

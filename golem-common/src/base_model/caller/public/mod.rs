@@ -162,13 +162,33 @@ impl PublicPrincipal {
     }
 }
 
-/// `<kind> <pair text>`, for example `user ("https://idp.example","bob")`, or `anonymous`. The text
-/// never holds claims.
+/// A human-readable identity from recorded fields, without claims or name lookups.
 impl Display for PublicPrincipal {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        match self.pair() {
-            Some(pair) => write!(f, "{} {pair}", self.kind()),
-            None => write!(f, "{}", self.kind()),
+        match self {
+            Self::User(user) => write!(
+                f,
+                "user {} ({})",
+                user.pair.subject.escape_debug(),
+                user.pair.issuer.escape_debug()
+            ),
+            Self::Account(account) => {
+                let authentication = match account.authentication {
+                    AccountAuthentication::ApiToken => "api token",
+                    AccountAuthentication::BootstrapToken => "bootstrap token",
+                    AccountAuthentication::SignIn => "sign-in",
+                };
+                write!(f, "account {} ({authentication})", account.account_id)
+            }
+            Self::Agent(agent) => write!(
+                f,
+                "agent {} {} (env {})",
+                agent.agent_type.escape_debug(),
+                agent.agent_id,
+                agent.environment_id
+            ),
+            Self::Tool(tool) => write!(f, "tool {} (env {})", tool.tool_name, tool.environment_id),
+            Self::Anonymous(_) => write!(f, "anonymous"),
         }
     }
 }

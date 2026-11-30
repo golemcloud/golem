@@ -611,6 +611,7 @@ fn generate(yaml_path: PathBuf, out_dir: OsString) {
                 "golem_common::model::tool::SerializableToolError",
             ),
             // oplog
+            ("PublicCaller", "golem_common::model::caller::PublicCaller"),
             ("OplogCursor", "golem_common::model::oplog::OplogCursor"),
             ("OplogInclude", "golem_common::model::oplog::OplogInclude"),
             ("OplogScan", "golem_common::model::oplog::OplogScan"),

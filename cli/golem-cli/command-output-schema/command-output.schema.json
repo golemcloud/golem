@@ -1863,6 +1863,7 @@
       "properties": {
         "$type": { "const": "invocation.get" },
         "summary": { "$ref": "#/definitions/InvocationSummary" },
+        "caller": { "$ref": "#/definitions/PublicCaller" },
         "result": { "oneOf": [{ "$ref": "#/definitions/InvocationOutcome" }, { "type": "null" }] }
       },
       "additionalProperties": false
@@ -1882,6 +1883,7 @@
             "required": ["summary", "result"],
             "properties": {
               "summary": { "$ref": "#/definitions/InvocationSummary" },
+              "caller": { "$ref": "#/definitions/PublicCaller" },
               "result": { "oneOf": [{ "$ref": "#/definitions/InvocationOutcome" }, { "type": "null" }] }
             },
             "additionalProperties": false

@@ -80,7 +80,12 @@ mod tool_lookup_tests {
 
         let got = harness
             .worker_service
-            .get_invocation(harness.environment_id, &id, auth.clone())
+            .get_invocation(
+                harness.environment_id,
+                &id,
+                ClaimVisibility::Hidden,
+                auth.clone(),
+            )
             .await
             .unwrap();
         assert_eq!(got.summary.invocation_id, id.to_string());
@@ -167,7 +172,12 @@ mod tool_lookup_tests {
         ));
         let direct = harness
             .worker_service
-            .get_invocation(harness.environment_id, &id, auth.clone())
+            .get_invocation(
+                harness.environment_id,
+                &id,
+                ClaimVisibility::Hidden,
+                auth.clone(),
+            )
             .await
             .unwrap();
         assert_eq!(direct.summary.invocation_id, id.to_string());
@@ -249,7 +259,12 @@ mod tool_lookup_tests {
         );
         harness
             .worker_service
-            .get_invocation(harness.environment_id, &renamed, auth.clone())
+            .get_invocation(
+                harness.environment_id,
+                &renamed,
+                ClaimVisibility::Hidden,
+                auth.clone(),
+            )
             .await
             .unwrap();
         assert_ne!(
@@ -272,7 +287,12 @@ mod tool_lookup_tests {
         assert!(matches!(
             harness
                 .worker_service
-                .get_invocation(harness.environment_id, &never, auth)
+                .get_invocation(
+                    harness.environment_id,
+                    &never,
+                    ClaimVisibility::Hidden,
+                    auth
+                )
                 .await,
             Err(WorkerServiceError::InvocationNotFound(_))
         ));
@@ -402,7 +422,12 @@ mod tool_lookup_tests {
             .set_metadata_component_revision(harness.component_revision);
         let direct = harness
             .worker_service
-            .get_invocation(harness.environment_id, &id, auth.clone())
+            .get_invocation(
+                harness.environment_id,
+                &id,
+                ClaimVisibility::Hidden,
+                auth.clone(),
+            )
             .await
             .expect("the invocation exists and is readable");
         assert_eq!(direct.summary.invocation_id, id.to_string());

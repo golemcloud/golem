@@ -830,14 +830,16 @@ pub trait WorkerClient: Send + Sync {
         expected_fingerprint: Option<AgentFingerprint>,
     ) -> WorkerResult<bool>;
 
-    /// `None` when the agent has no invocation with this ID.
+    /// No summary when the agent has no invocation with this ID.
     async fn get_invocation(
         &self,
         agent_id: &AgentId,
         invocation_id: &golem_common::model::InvocationId,
         environment_id: EnvironmentId,
+        claims: ClaimVisibility,
+        expected_request_index: Option<u64>,
         auth_ctx: AuthCtx,
-    ) -> WorkerResult<Option<workerexecutor::v1::InvocationSummary>>;
+    ) -> WorkerResult<workerexecutor::v1::GetInvocationSuccess>;
 
     /// Lists one page. The agent, environment and caller of `request` are filled in here.
     async fn list_invocations(
@@ -2337,8 +2339,10 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         agent_id: &AgentId,
         invocation_id: &golem_common::model::InvocationId,
         environment_id: EnvironmentId,
+        claims: ClaimVisibility,
+        expected_request_index: Option<u64>,
         auth_ctx: AuthCtx,
-    ) -> WorkerResult<Option<workerexecutor::v1::InvocationSummary>> {
+    ) -> WorkerResult<workerexecutor::v1::GetInvocationSuccess> {
         let agent_id = *agent_id;
         let invocation_id = *invocation_id;
         self.call_worker_executor(
@@ -2351,12 +2355,14 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                         environment_id: Some(environment_id.into()),
                         auth_ctx: Some(auth_ctx.clone().into()),
                         invocation_id: Some(invocation_id.0.into()),
+                        claims: claims.to_protobuf(),
+                        expected_request_index,
                     },
                 ))
             },
             |response| match response.into_inner().result {
                 Some(workerexecutor::v1::get_invocation_response::Result::Success(success)) => {
-                    Ok(success.invocation)
+                    Ok(success)
                 }
                 Some(workerexecutor::v1::get_invocation_response::Result::Failure(err)) => {
                     Err(err.into())

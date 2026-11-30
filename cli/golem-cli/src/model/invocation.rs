@@ -19,10 +19,24 @@ use crate::model::text_format::*;
 use golem_client::model::{
     Invocation, InvocationOutcome, InvocationPage, InvocationState, InvocationSummary,
 };
+use serde::ser::{SerializeStruct, Serializer};
 use serde_derive::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct InvocationGetView(pub Invocation);
+
+impl serde::Serialize for InvocationGetView {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut value = serializer
+            .serialize_struct("Invocation", if self.0.caller.is_some() { 3 } else { 2 })?;
+        value.serialize_field("summary", &self.0.summary)?;
+        value.serialize_field("result", &self.0.result)?;
+        if let Some(caller) = &self.0.caller {
+            value.serialize_field("caller", caller)?;
+        }
+        value.end()
+    }
+}
 
 impl Masked for InvocationGetView {}
 
@@ -37,6 +51,12 @@ impl MessageWithFields for InvocationGetView {
 
     fn fields(&self) -> Vec<(String, String)> {
         let mut fields = summary_fields(&self.0.summary);
+        if let Some(caller) = &self.0.caller {
+            fields.push((
+                "Caller".to_string(),
+                crate::model::agent::oplog::render_caller_lines("", caller).join("\n"),
+            ));
+        }
         match &self.0.result {
             Some(InvocationOutcome::Method(method)) => fields.push((
                 "Result".to_string(),
@@ -78,7 +98,7 @@ impl StructuredOutput for InvocationGetView {
 /// used for several operations of an agent gives several invocations.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InvocationGetMatchesView {
-    pub invocations: Vec<Invocation>,
+    pub invocations: Vec<InvocationGetView>,
 }
 
 impl Masked for InvocationGetMatchesView {}
@@ -93,7 +113,7 @@ impl TextOutput for InvocationGetMatchesView {
             if index > 0 {
                 logln("");
             }
-            InvocationGetView(invocation.clone()).log();
+            invocation.log();
         }
     }
 }

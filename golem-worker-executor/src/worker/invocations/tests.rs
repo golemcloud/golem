@@ -397,6 +397,7 @@ fn listed(
 ) -> InvocationListEntry {
     InvocationListEntry {
         key: key(key_value),
+        request_index: None,
         operation,
         state,
         accepted_at: Some(Timestamp::from(1)),
