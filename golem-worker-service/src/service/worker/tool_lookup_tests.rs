@@ -29,6 +29,7 @@ mod tool_lookup_tests {
         );
         harness.worker_service.agent_types = agent_type_resolver(Arc::new(TestRegistryService {
             removed: false,
+            older: Vec::new(),
             provisional_tool_state: Some(state),
             resolved: ResolvedAgentType {
                 registered_agent_type: RegisteredAgentType {
@@ -125,6 +126,7 @@ mod tool_lookup_tests {
             .unwrap();
         harness.worker_service.agent_types = agent_type_resolver(Arc::new(TestRegistryService {
             removed: true,
+            older: Vec::new(),
             provisional_tool_state: None,
             resolved: ResolvedAgentType {
                 registered_agent_type: RegisteredAgentType {
@@ -357,6 +359,7 @@ mod tool_lookup_tests {
         });
         harness.worker_service.agent_types = agent_type_resolver(Arc::new(TestRegistryService {
             removed: false,
+            older: Vec::new(),
             provisional_tool_state: Some(state),
             resolved: ResolvedAgentType {
                 registered_agent_type: RegisteredAgentType {

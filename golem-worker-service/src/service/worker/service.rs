@@ -12805,6 +12805,7 @@ mod tests {
                 agent_type_resolver(Arc::new(TestRegistryService {
                     removed: false,
                     older: vec![registered(&older, older_type_id())],
+                    provisional_tool_state: None,
                     resolved: ResolvedAgentType {
                         registered_agent_type: registered(&current, harness.type_id),
                         environment_id: harness.environment_id,
