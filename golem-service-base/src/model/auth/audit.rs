@@ -30,6 +30,9 @@
 //! - calls on an agent that has no type (the owner agent of a standalone tool call, an oplog
 //!   processor), and the lookup of a standalone tool, which `authorize_typeless_owner_with_1_6_check`
 //!   and the new owner agent's check answer with the 1.6 card model;
+//! - the lookup of a standalone tool's invocations by tool name, and the read or cancel of a
+//!   standalone tool invocation by its ID, which run the environment check
+//!   (`authorize_environment`) and then the 1.6 check on the standalone owner's address;
 //! - the session-resume and Durable Streams attachment paths behind `AgentAccess::unclassified`,
 //!   which keep today's check until their operations are named;
 //! - the description of a component's baseline tool (`authorize_component_agents`), which names no
