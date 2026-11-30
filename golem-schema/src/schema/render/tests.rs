@@ -808,7 +808,7 @@ fn assert_semantic_conformance(fixture: &str, expected: &Value, id: &str) {
 
 fn conformance_corpus() -> Value {
     serde_json::from_str(include_str!(
-        "../../../../test-data/reflection-conformance/v1.json"
+        "../../../../test-data/schema-conformance/model-v1.json"
     ))
     .expect("valid reflection conformance corpus")
 }
@@ -924,4 +924,87 @@ fn reflection_conformance_json_schema_cases() {
 #[test]
 fn reflection_conformance_semantic_cases() {
     run_conformance_cases("semantic");
+}
+
+fn structural_type_corpus_value(mut wire: Value) -> SchemaValue {
+    // The corpus uses REST's quoted wide integers, not SchemaValue's internal serde form.
+    fn restore_integers(value: &mut Value) {
+        match value {
+            Value::Object(fields) => {
+                if matches!(
+                    fields.get("kind").and_then(Value::as_str),
+                    Some("s64" | "u64")
+                ) {
+                    fields.insert(
+                        "value".into(),
+                        serde_json::from_str(fields["value"].as_str().unwrap()).unwrap(),
+                    );
+                }
+                fields.values_mut().for_each(restore_integers);
+            }
+            Value::Array(values) => values.iter_mut().for_each(restore_integers),
+            _ => {}
+        }
+    }
+    restore_integers(&mut wire);
+    serde_json::from_value(wire).unwrap()
+}
+
+#[test]
+fn schema_type_corpus_preserves_json_and_structural_values() {
+    let corpus: Value = serde_json::from_str(include_str!(
+        "../../../../test-data/schema-conformance/types-v1.json"
+    ))
+    .unwrap();
+    assert_eq!(corpus["version"], 1);
+    let defs: Vec<SchemaTypeDef> = serde_json::from_value(corpus["defs"].clone()).unwrap();
+    let types = corpus["types"].as_object().unwrap();
+    let mut ids = HashSet::new();
+    let mut exercised_types = HashSet::new();
+    for (collection, valid) in [("values", true), ("errors", false)] {
+        for case in corpus[collection].as_array().unwrap() {
+            let id = case["id"].as_str().unwrap();
+            assert!(ids.insert(id), "duplicate case {id}");
+            let type_name = case["type"].as_str().unwrap();
+            let graph = SchemaGraph {
+                defs: defs.clone(),
+                root: serde_json::from_value(types[type_name].clone()).unwrap(),
+            };
+            validate_graph(&graph).unwrap_or_else(|error| panic!("{id}: {error:?}"));
+            let json_schema = to_json_schema(&graph, &graph.root);
+            let validator = jsonschema::validator_for(&json_schema)
+                .unwrap_or_else(|error| panic!("{id}: JSON Schema: {error}"));
+            assert_eq!(
+                validator.is_valid(&case["json"]),
+                valid,
+                "{id}: JSON Schema"
+            );
+            let decoded = super::from_untrusted_json_value(&graph, &graph.root, &case["json"]);
+            if valid {
+                exercised_types.insert(type_name);
+                let expected = structural_type_corpus_value(case["wire"].clone());
+                validate_value(&graph, &graph.root, &expected)
+                    .unwrap_or_else(|error| panic!("{id}: {error:?}"));
+                let value =
+                    decoded.unwrap_or_else(|error| panic!("{id}: canonical input: {error}"));
+                assert_eq!(value, expected, "{id}: decoded value");
+                assert_eq!(
+                    to_json_value(&graph, &graph.root, &value).unwrap(),
+                    case["json"],
+                    "{id}: canonical JSON"
+                );
+            } else if let Ok(value) = decoded {
+                assert!(
+                    validate_value(&graph, &graph.root, &value).is_err(),
+                    "{id}: accepted invalid value {}",
+                    case["json"]
+                );
+            }
+        }
+    }
+    assert_eq!(
+        exercised_types,
+        types.keys().map(String::as_str).collect(),
+        "every declared type needs a value case"
+    );
 }
