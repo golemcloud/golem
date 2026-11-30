@@ -12,11 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod compatibility;
+#[cfg(test)]
+mod compatibility_tests;
 #[cfg(test)]
 mod tests;
 
 pub mod denial;
 pub mod surface;
+
+pub use compatibility::{CompatibilityAuthorizer, decide_with_todays_checks};
 
 use async_trait::async_trait;
 use axum::http::header;
