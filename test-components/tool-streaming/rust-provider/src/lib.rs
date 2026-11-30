@@ -2318,7 +2318,14 @@ impl Streaming for StreamingImpl {
             let report = CallerReportClient::upsert(name.to_string()).report().await;
             return write_text(stdout, report).await;
         }
-        if let Some(name) = mode.strip_prefix("call-agent-bump:") {
+        let after_denied_fork = mode.strip_prefix("call-agent-bump-after-denied-fork:");
+        if let Some(name) = after_denied_fork.or_else(|| mode.strip_prefix("call-agent-bump:")) {
+            if after_denied_fork.is_some() {
+                assert!(matches!(
+                    golem_rust::fork(),
+                    Err(golem_rust::AgentOperationError::PermissionDenied)
+                ));
+            }
             let report = CallerReportClient::upsert(name.to_string())
                 .report_and_bump()
                 .await;
