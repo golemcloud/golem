@@ -1,0 +1,1035 @@
+// Copyright 2024-2026 Golem Cloud
+//
+// Licensed under the Golem Source License v1.1 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://license.golem.cloud/LICENSE
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use axum::Router;
+use axum::routing::post;
+use golem_common::agent_key;
+use golem_common::model::account::{AccountEmail, AccountId};
+use golem_common::model::agent::AgentTypeName;
+use golem_common::model::component::{ComponentName, ComponentRevision};
+use golem_common::model::deployment::DeploymentRevision;
+use golem_common::model::invocation_context::InvocationContextStack;
+use golem_common::model::json::NormalizedJsonValue;
+use golem_common::model::oplog::{OplogIndex, PublicOplogEntry, PublicOplogEntryWithIndex};
+use golem_common::model::tool::{
+    CompiledToolBinding, HostToolId, RegisteredTool, SecretKeyScope, ToolBindingOwner,
+    ToolDeploymentState, ToolFilesystemAccess, ToolName, ToolProvisionConfig, ToolSource,
+};
+use golem_common::model::tool_middleware::{
+    CompiledToolMiddlewareChain, CompiledToolMiddlewareOccurrence, RegisteredToolMiddleware,
+    ToolMiddlewareName, ToolMiddlewareSource,
+};
+use golem_common::schema::tool::{ToolMiddleware, ToolMiddlewareScope};
+use golem_common::schema::{FromSchema, SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue};
+use golem_common::{
+    data_value,
+    model::{AgentInvocationResult, IdempotencyKey, OwnedAgentId},
+};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_test_framework::dsl::TestDsl;
+use golem_worker_executor::services::environment_state::{
+    EnvironmentStateService, ToolDiscoveryError,
+};
+use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
+use golem_worker_executor_test_utils::{
+    PromiseCheckpoint, TestContext, TestExecutorOverrides, TestWorkerExecutor, ToolDeployment,
+    WorkerExecutorTestDependencies, start_with_overrides,
+};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// Starts an executor with agent sockets enabled. The Rust tool streaming fixtures park at crash
+/// checkpoints and count trap attempts over raw TCP connections to the test.
+pub(super) async fn start_with_agent_sockets(
+    deps: &WorkerExecutorTestDependencies,
+    context: &TestContext,
+    overrides: TestExecutorOverrides,
+) -> anyhow::Result<TestWorkerExecutor> {
+    start_with_overrides(deps, context, overrides.with_agent_sockets()).await
+}
+
+pub(super) static ATTACHMENT_PRESSURE_TEST_PERMIT: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(1);
+
+/// One-line structural description of a public oplog entry for test diagnostics.
+pub(super) fn describe_public_entry(entry: &PublicOplogEntry) -> String {
+    match entry {
+        PublicOplogEntry::Start(params) => format!(
+            "Start {} parent={:?} owner={:?} type={:?}",
+            params.function_name,
+            params.parent_start_index,
+            params.observational_owner,
+            params.durable_function_type
+        ),
+        PublicOplogEntry::End(params) => format!(
+            "End start={} response={}",
+            params.start_index,
+            if params.response.is_some() {
+                "some"
+            } else {
+                "none"
+            }
+        ),
+        PublicOplogEntry::Cancelled(params) => format!("Cancelled start={}", params.start_index),
+        other => {
+            let debug = format!("{other:?}");
+            debug
+                .split_once(['(', '{'])
+                .map(|(name, _)| name.trim().to_string())
+                .unwrap_or(debug)
+        }
+    }
+}
+
+/// Indices of the recorded `Start` entries before `boundary` whose terminal was recorded at or
+/// after `boundary` (or not at all).
+pub(super) fn incomplete_starts_before(
+    recorded: &[PublicOplogEntryWithIndex],
+    boundary: OplogIndex,
+) -> Vec<OplogIndex> {
+    let mut open = BTreeMap::new();
+    for entry in recorded.iter().filter(|entry| entry.oplog_index < boundary) {
+        match &entry.entry {
+            PublicOplogEntry::Start(_) => {
+                open.insert(entry.oplog_index, ());
+            }
+            PublicOplogEntry::End(params) => {
+                open.remove(&params.start_index);
+            }
+            PublicOplogEntry::Cancelled(params) => {
+                open.remove(&params.start_index);
+            }
+            _ => {}
+        }
+    }
+    open.into_keys().collect()
+}
+
+#[derive(Debug, FromSchema)]
+pub(super) struct StreamEvidence {
+    pub(super) output: Vec<u8>,
+    pub(super) chunks_read: u32,
+    pub(super) bytes_read: u64,
+    pub(super) output_closed: bool,
+    pub(super) completion: String,
+}
+
+#[derive(Debug, FromSchema)]
+pub(super) struct RedactionEvidence {
+    pub(super) output: Vec<u8>,
+    pub(super) stdout_terminal: String,
+    pub(super) stderr: Vec<u8>,
+    pub(super) stderr_terminal: String,
+    pub(super) outcome: String,
+}
+
+#[derive(Debug, FromSchema)]
+pub(super) struct CliToolEvidence {
+    pub(super) exit_code: i32,
+    pub(super) stdout: Vec<u8>,
+    pub(super) stderr: Vec<u8>,
+}
+
+#[derive(Debug, FromSchema)]
+pub(super) struct MoonBitDualOutputEvidence {
+    pub(super) stdout: Vec<u8>,
+    pub(super) stderr: Vec<u8>,
+    pub(super) result: String,
+}
+
+#[derive(Debug, PartialEq, Eq, FromSchema)]
+pub(super) struct SecretPolicyObservation {
+    pub(super) label: String,
+    pub(super) config_resolved: bool,
+    pub(super) configured_secret_revealed: bool,
+    pub(super) input_secret_revealed: bool,
+}
+
+#[derive(Debug, PartialEq, Eq, FromSchema)]
+pub(super) struct SecretPolicyEvidence {
+    pub(super) middleware: Vec<SecretPolicyObservation>,
+    pub(super) leaf_revealed: bool,
+}
+
+/// A deployment of the Rust provider's tools. The Rust provider defines `capable-streaming`,
+/// whose binding gets filesystem access.
+pub(crate) fn rust_provider_deployment(
+    account_id: AccountId,
+    provider: &golem_common::model::component::ComponentDto,
+    tools: Vec<golem_common::schema::tool::Tool>,
+) -> ToolDeployment {
+    ToolDeployment::new(account_id, provider)
+        .tools(tools)
+        .filesystem_access("capable-streaming", ToolFilesystemAccess::Allowed)
+}
+
+pub(super) fn filesystem_tool_input(
+    fields: Vec<(&str, SchemaType, SchemaValue)>,
+) -> TypedSchemaValue {
+    TypedSchemaValue::new(
+        SchemaGraph::anonymous(SchemaType::record(
+            fields
+                .iter()
+                .map(|(name, body, _)| golem_common::schema::NamedFieldType {
+                    name: (*name).to_string(),
+                    body: body.clone(),
+                    metadata: Default::default(),
+                })
+                .collect(),
+        )),
+        SchemaValue::Record {
+            fields: fields.into_iter().map(|(_, _, value)| value).collect(),
+        },
+    )
+}
+
+pub(super) fn filesystem_optional_line(line: Option<u64>) -> (SchemaType, SchemaValue) {
+    (
+        SchemaType::option(SchemaType::u64()),
+        SchemaValue::Option {
+            inner: line.map(|line| Box::new(SchemaValue::U64(line))),
+        },
+    )
+}
+
+pub(super) fn filesystem_cursor_none() -> (SchemaType, SchemaValue) {
+    (
+        SchemaType::option(SchemaType::record(vec![
+            golem_common::schema::NamedFieldType {
+                name: "byte-offset".to_string(),
+                body: SchemaType::u64(),
+                metadata: Default::default(),
+            },
+            golem_common::schema::NamedFieldType {
+                name: "line".to_string(),
+                body: SchemaType::u64(),
+                metadata: Default::default(),
+            },
+        ])),
+        SchemaValue::Option { inner: None },
+    )
+}
+
+pub(super) async fn invoke_filesystem_tool(
+    executor: &TestWorkerExecutor,
+    worker_id: &golem_common::model::AgentId,
+    fingerprint: golem_common::model::AgentFingerprint,
+    caller: golem_common::model::caller::Caller,
+    definitions: &BTreeMap<ToolName, golem_common::schema::tool::Tool>,
+    tool_name: &str,
+    input: TypedSchemaValue,
+) -> anyhow::Result<
+    Result<
+        Option<SchemaValue>,
+        golem_common::model::oplog::payload::types::SerializableToolRpcError,
+    >,
+> {
+    let tool_name = ToolName::try_from(tool_name).unwrap();
+    let definition = &definitions[&tool_name];
+    let command_index = definition
+        .command_index_by_path(&[])
+        .expect("filesystem tool command exists");
+    let input_schema = definition.canonical_input_record_schema(command_index)?;
+    let (provided_schema, provided_value) = input.into_parts();
+    let SchemaType::Record {
+        fields: provided_fields,
+        ..
+    } = provided_schema.root
+    else {
+        anyhow::bail!("test tool input schema must be a record");
+    };
+    let SchemaValue::Record {
+        fields: provided_values,
+    } = provided_value
+    else {
+        anyhow::bail!("test tool input value must be a record");
+    };
+    anyhow::ensure!(
+        provided_fields.len() == provided_values.len(),
+        "test tool input schema/value field counts differ"
+    );
+    let mut values_by_name = BTreeMap::new();
+    for (field, value) in provided_fields.into_iter().zip(provided_values) {
+        anyhow::ensure!(
+            values_by_name.insert(field.name.clone(), value).is_none(),
+            "duplicate test tool input field '{}'",
+            field.name
+        );
+    }
+    let SchemaType::Record {
+        fields: canonical_fields,
+        ..
+    } = &input_schema.root
+    else {
+        anyhow::bail!("canonical tool input schema must be a record");
+    };
+    let mut canonical_values = Vec::with_capacity(canonical_fields.len());
+    for field in canonical_fields {
+        canonical_values.push(
+            values_by_name
+                .remove(&field.name)
+                .ok_or_else(|| anyhow::anyhow!("missing test tool input field '{}'", field.name))?,
+        );
+    }
+    anyhow::ensure!(
+        values_by_name.is_empty(),
+        "unexpected test tool input fields: {}",
+        values_by_name
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let input_value = SchemaValue::Record {
+        fields: canonical_values,
+    };
+    let output = executor
+        .invoke_external_tool(
+            worker_id,
+            fingerprint,
+            IdempotencyKey::fresh(),
+            tool_name,
+            Vec::new(),
+            TypedSchemaValue::new(input_schema, input_value),
+            InvocationContextStack::fresh(),
+            caller,
+            None,
+        )
+        .await?;
+    let AgentInvocationResult::ExternalTool { result } = output.result else {
+        anyhow::bail!("expected external tool result, got {output:?}");
+    };
+    Ok(result.map(|result| result.result.map(|value| value.into_parts().1)))
+}
+
+pub(super) async fn invoke_filesystem_tool_success(
+    executor: &TestWorkerExecutor,
+    worker_id: &golem_common::model::AgentId,
+    fingerprint: golem_common::model::AgentFingerprint,
+    caller: golem_common::model::caller::Caller,
+    definitions: &BTreeMap<ToolName, golem_common::schema::tool::Tool>,
+    tool_name: &str,
+    input: TypedSchemaValue,
+) -> anyhow::Result<SchemaValue> {
+    match invoke_filesystem_tool(
+        executor,
+        worker_id,
+        fingerprint,
+        caller,
+        definitions,
+        tool_name,
+        input,
+    )
+    .await?
+    {
+        Ok(Some(value)) => Ok(value),
+        Ok(None) => anyhow::bail!("filesystem tool '{tool_name}' returned no value"),
+        Err(error) => anyhow::bail!("filesystem tool '{tool_name}' failed: {error:?}"),
+    }
+}
+
+pub(super) async fn invoke_cli_tool(
+    executor: &TestWorkerExecutor,
+    caller_component: &golem_common::model::component::ComponentDto,
+    agent_name: &str,
+    tool_name: &str,
+    cwd: &str,
+    args: Vec<&str>,
+) -> anyhow::Result<CliToolEvidence> {
+    executor
+        .invoke_and_await_agent(
+            caller_component,
+            &agent_key!("ToolStreamingCaller", agent_name),
+            "builtin_cli",
+            data_value!(tool_name, cwd, args),
+        )
+        .await?
+        .into_typed()
+}
+
+pub(super) fn install_middleware_chain(
+    deployment: &mut ToolDeploymentState,
+    agent_type: &AgentTypeName,
+    tool_name: &ToolName,
+    middleware_component_id: golem_common::model::component::ComponentId,
+    middleware_component_revision: ComponentRevision,
+    middleware_component_name: &str,
+    middleware_definitions: &[ToolMiddleware],
+    occurrences: Vec<(&str, TypedSchemaValue)>,
+) {
+    let mut effective_definition = deployment.registered_tools[tool_name]
+        .registration
+        .definition
+        .clone();
+    let owner_account_id = deployment.registered_tools[tool_name]
+        .registration
+        .owner_account_id;
+    let account_email = AccountEmail::new("middleware@golem");
+    let registrations = middleware_definitions
+        .iter()
+        .map(|definition| {
+            let name = ToolMiddlewareName::try_from(definition.name.as_str()).unwrap();
+            let registration = RegisteredToolMiddleware {
+                deployment_revision: deployment.deployment_revision,
+                release_id: None,
+                definition: definition.clone(),
+                provision: ToolProvisionConfig::default(),
+                source: ToolMiddlewareSource::Component {
+                    component_id: middleware_component_id,
+                    component_revision: middleware_component_revision,
+                    component_name: ComponentName(middleware_component_name.to_string()),
+                },
+                owner_account_id,
+                owner_account_email: account_email.clone(),
+                metadata_version: "0.1.0".to_string(),
+                metadata_digest: Default::default(),
+            };
+            (name, registration)
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut compiled_occurrences = occurrences
+        .into_iter()
+        .rev()
+        .map(|(name, parameters)| {
+            let name = ToolMiddlewareName::try_from(name).unwrap();
+            let middleware = registrations[&name].clone();
+            let (expected_definition, presented_definition) = match &middleware.definition.scope {
+                ToolMiddlewareScope::Universal => (None, None),
+                ToolMiddlewareScope::Monomorphic(scope) => {
+                    (scope.expected.clone(), Some(scope.presented.clone()))
+                }
+            };
+            let next_effective_definition = effective_definition.clone();
+            let compatibility = expected_definition.as_ref().map(|expected| {
+                golem_common::schema::tool::compatibility::compile_tool_compatibility(
+                    expected,
+                    &next_effective_definition,
+                    golem_common::schema::tool::compatibility::ToolCompatibilityMode::StructuralSubtype,
+                )
+                .expect("fixture contracts must be compatible")
+            });
+            if let Some(presented) = &presented_definition {
+                effective_definition = presented.clone();
+            }
+            CompiledToolMiddlewareOccurrence {
+                middleware,
+                parameters,
+                provision: ToolProvisionConfig::default(),
+                config_keys_readable: Default::default(),
+                secret_keys_readable: SecretKeyScope::All,
+                secret_keys_revealable: SecretKeyScope::All,
+                filesystem_access: ToolFilesystemAccess::Unset,
+                expected_definition,
+                presented_definition,
+                next_effective_definition,
+                compatibility,
+            }
+        })
+        .collect::<Vec<_>>();
+    compiled_occurrences.reverse();
+    deployment.registered_tool_middlewares.extend(registrations);
+    deployment
+        .tool_middleware_chains
+        .entry(ToolBindingOwner::AgentType {
+            agent_type_name: agent_type.clone(),
+        })
+        .or_default()
+        .insert(
+            tool_name.clone(),
+            CompiledToolMiddlewareChain {
+                deployment_revision: deployment.deployment_revision,
+                owner: ToolBindingOwner::AgentType {
+                    agent_type_name: agent_type.clone(),
+                },
+                tool_name: tool_name.clone(),
+                effective_definition,
+                occurrences: compiled_occurrences,
+            },
+        );
+}
+
+pub(super) fn empty_middleware_parameters(definition: &ToolMiddleware) -> TypedSchemaValue {
+    TypedSchemaValue::new(
+        definition.parameter_schema.clone(),
+        SchemaValue::Record { fields: vec![] },
+    )
+}
+
+pub(super) fn parameterized_middleware_parameters(definition: &ToolMiddleware) -> TypedSchemaValue {
+    TypedSchemaValue::new(
+        definition.parameter_schema.clone(),
+        SchemaValue::Record {
+            fields: vec![
+                SchemaValue::String("typed-prefix".to_string()),
+                SchemaValue::List {
+                    elements: vec![
+                        SchemaValue::Record {
+                            fields: vec![
+                                SchemaValue::String("first".to_string()),
+                                SchemaValue::Bool(true),
+                            ],
+                        },
+                        SchemaValue::Record {
+                            fields: vec![
+                                SchemaValue::String("ignored".to_string()),
+                                SchemaValue::Bool(false),
+                            ],
+                        },
+                        SchemaValue::Record {
+                            fields: vec![
+                                SchemaValue::String("second".to_string()),
+                                SchemaValue::Bool(true),
+                            ],
+                        },
+                    ],
+                },
+            ],
+        },
+    )
+}
+
+pub(super) fn secret_policy_middleware_parameters(
+    definition: &ToolMiddleware,
+    label: &str,
+) -> TypedSchemaValue {
+    TypedSchemaValue::new(
+        definition.parameter_schema.clone(),
+        SchemaValue::Record {
+            fields: vec![SchemaValue::String(label.to_string())],
+        },
+    )
+}
+
+pub(super) fn audit_middleware_parameters(
+    definition: &ToolMiddleware,
+    label: &str,
+    sink_url: &str,
+) -> TypedSchemaValue {
+    TypedSchemaValue::new(
+        definition.parameter_schema.clone(),
+        SchemaValue::Record {
+            fields: vec![
+                SchemaValue::String(label.to_string()),
+                SchemaValue::String(sink_url.to_string()),
+            ],
+        },
+    )
+}
+
+pub(super) fn output_redaction_parameters(
+    definition: &ToolMiddleware,
+    structured: Vec<(&str, &str, &str)>,
+    stdout: Vec<(&str, &str)>,
+) -> TypedSchemaValue {
+    TypedSchemaValue::new(
+        definition.parameter_schema.clone(),
+        SchemaValue::Record {
+            fields: vec![
+                SchemaValue::List {
+                    elements: structured
+                        .into_iter()
+                        .map(|(selector, pattern, replacement)| SchemaValue::Record {
+                            fields: vec![
+                                SchemaValue::String(selector.to_string()),
+                                SchemaValue::String(pattern.to_string()),
+                                SchemaValue::String(replacement.to_string()),
+                            ],
+                        })
+                        .collect(),
+                },
+                SchemaValue::List {
+                    elements: stdout
+                        .into_iter()
+                        .map(|(pattern, replacement)| SchemaValue::Record {
+                            fields: vec![
+                                SchemaValue::String(pattern.to_string()),
+                                SchemaValue::String(replacement.to_string()),
+                            ],
+                        })
+                        .collect(),
+                },
+            ],
+        },
+    )
+}
+
+pub(super) fn human_approval_middleware_parameters(
+    definition: &ToolMiddleware,
+    request_url: &str,
+    policy: &str,
+) -> TypedSchemaValue {
+    TypedSchemaValue::new(
+        definition.parameter_schema.clone(),
+        SchemaValue::Record {
+            fields: vec![
+                SchemaValue::String(request_url.to_string()),
+                SchemaValue::String(policy.to_string()),
+            ],
+        },
+    )
+}
+
+pub(super) fn native_deployment_state(
+    owner_account_id: AccountId,
+    caller_agent_type: &str,
+    mut definition: golem_common::schema::tool::Tool,
+    helper_definition: golem_common::schema::tool::Tool,
+) -> ToolDeploymentState {
+    definition.commands.nodes[0].name = "native-streaming".to_string();
+    let definition_digest =
+        golem_common::model::tool_release::tool_metadata_digest("0.1.0", &definition).unwrap();
+    let helper_digest =
+        golem_common::model::tool_release::tool_metadata_digest("0.1.0", &helper_definition)
+            .unwrap();
+    let deployment_revision = DeploymentRevision::try_from(1_u64).unwrap();
+    let account_email = AccountEmail::new("test@golem");
+    let tool_name = ToolName::try_from("native-streaming").unwrap();
+    let source = ToolSource::Host {
+        host_tool_id: HostToolId::try_from("executor-native-test".to_string()).unwrap(),
+        implementation_version: "1.0.0".to_string(),
+    };
+    let registered = RegisteredTool {
+        type_id: golem_common::model::type_id::TypeId::try_from(1_u32).unwrap(),
+        registration: golem_common::model::tool::ToolRegistration {
+            deployment_revision,
+            release_id: None,
+            definition,
+            provision: ToolProvisionConfig::default(),
+            source: source.clone(),
+            owner_account_id,
+            owner_account_email: account_email.clone(),
+            metadata_version: "0.1.0".to_string(),
+            metadata_digest: definition_digest,
+            component_bindings: BTreeMap::new(),
+        },
+    };
+    let agent_type = AgentTypeName(caller_agent_type.to_string());
+    let owner = ToolBindingOwner::AgentType {
+        agent_type_name: agent_type.clone(),
+    };
+    let binding = CompiledToolBinding {
+        deployment_revision,
+        release_id: None,
+        owner: owner.clone(),
+        tool_name: tool_name.clone(),
+        version: registered.registration.definition.version.clone(),
+        metadata_version: registered.registration.metadata_version.clone(),
+        metadata_digest: registered.registration.metadata_digest,
+        account_id: owner_account_id,
+        account_email,
+        parameters: NormalizedJsonValue::new(serde_json::json!({})),
+        config_keys_readable: Default::default(),
+        secret_keys_readable: SecretKeyScope::All,
+        secret_keys_revealable: SecretKeyScope::All,
+        filesystem_access: ToolFilesystemAccess::Unset,
+        source,
+        shell: false,
+    };
+    let mut state = ToolDeploymentState {
+        deployment_revision,
+        registered_tools: BTreeMap::from([(tool_name.clone(), registered)]),
+        tool_bindings: BTreeMap::from([(owner.clone(), BTreeMap::from([(tool_name, binding)]))]),
+        mcp_imports: Vec::new(),
+        tool_middleware_configuration: Default::default(),
+        registered_tool_middlewares: BTreeMap::new(),
+        tool_middleware_chains: BTreeMap::new(),
+    };
+    let helper_name = ToolName::try_from("native-durable-helper").unwrap();
+    let helper_source = ToolSource::Host {
+        host_tool_id: HostToolId::try_from("executor-native-helper".to_string()).unwrap(),
+        implementation_version: "1.0.0".to_string(),
+    };
+    state.registered_tools.insert(
+        helper_name.clone(),
+        RegisteredTool {
+            type_id: golem_common::model::type_id::TypeId::try_from(2_u32).unwrap(),
+            registration: golem_common::model::tool::ToolRegistration {
+                deployment_revision,
+                release_id: None,
+                definition: helper_definition,
+                provision: ToolProvisionConfig::default(),
+                source: helper_source.clone(),
+                owner_account_id,
+                owner_account_email: AccountEmail::new("test@golem"),
+                metadata_version: "0.1.0".to_string(),
+                metadata_digest: helper_digest,
+                component_bindings: BTreeMap::new(),
+            },
+        },
+    );
+    state.tool_bindings.get_mut(&owner).unwrap().insert(
+        helper_name.clone(),
+        CompiledToolBinding {
+            deployment_revision,
+            release_id: None,
+            owner,
+            tool_name: helper_name,
+            version: "1.0.0".to_string(),
+            metadata_version: "0.1.0".to_string(),
+            metadata_digest: helper_digest,
+            account_id: owner_account_id,
+            account_email: AccountEmail::new("test@golem"),
+            parameters: NormalizedJsonValue::new(serde_json::json!({})),
+            config_keys_readable: Default::default(),
+            secret_keys_readable: SecretKeyScope::All,
+            secret_keys_revealable: SecretKeyScope::All,
+            filesystem_access: ToolFilesystemAccess::Unset,
+            source: helper_source,
+            shell: false,
+        },
+    );
+    state
+}
+
+pub(super) struct ReorderedToolActivationService {
+    pub(super) inner: TestEnvironmentStateService,
+    pub(super) first_deployment: std::sync::RwLock<Option<Arc<ToolDeploymentState>>>,
+    pub(super) activation_calls: AtomicUsize,
+    pub(super) unavailable: AtomicBool,
+    pub(super) first_call_blocked: tokio::sync::Notify,
+    pub(super) release_first_call: tokio::sync::Notify,
+}
+
+impl Default for ReorderedToolActivationService {
+    fn default() -> Self {
+        Self {
+            inner: TestEnvironmentStateService::default(),
+            first_deployment: std::sync::RwLock::new(None),
+            activation_calls: AtomicUsize::new(0),
+            unavailable: AtomicBool::new(false),
+            first_call_blocked: tokio::sync::Notify::new(),
+            release_first_call: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+impl ReorderedToolActivationService {
+    pub(super) fn set_tool_deployment(
+        &self,
+        environment_id: golem_common::model::environment::EnvironmentId,
+        component_id: golem_common::model::component::ComponentId,
+        component_revision: ComponentRevision,
+        deployment: Option<ToolDeploymentState>,
+    ) {
+        *self.first_deployment.write().unwrap() = deployment.as_ref().map(|deployment| {
+            let mut deployment = deployment.clone();
+            deployment.tool_bindings.clear();
+            Arc::new(deployment)
+        });
+        self.inner.set_tool_deployment(
+            environment_id,
+            component_id,
+            component_revision,
+            deployment,
+        );
+    }
+
+    pub(super) fn activation_calls(&self) -> usize {
+        self.activation_calls.load(Ordering::SeqCst)
+    }
+
+    pub(super) async fn wait_for_first_call_to_block(&self) {
+        self.first_call_blocked.notified().await;
+    }
+
+    pub(super) fn release_first_call(&self) {
+        self.release_first_call.notify_one();
+    }
+}
+
+#[async_trait::async_trait]
+impl EnvironmentStateService for ReorderedToolActivationService {
+    async fn get_agent_deployment(
+        &self,
+        environment_id: golem_common::model::environment::EnvironmentId,
+        agent_type: &AgentTypeName,
+    ) -> Result<
+        Option<golem_service_base::model::AgentDeploymentDetails>,
+        golem_service_base::error::worker_executor::WorkerExecutorError,
+    > {
+        self.inner
+            .get_agent_deployment(environment_id, agent_type)
+            .await
+    }
+
+    async fn get_agent_secrets(
+        &self,
+        environment_id: golem_common::model::environment::EnvironmentId,
+    ) -> Result<
+        HashMap<
+            golem_common::model::agent_secret::CanonicalAgentSecretPath,
+            golem_service_base::model::agent_secret::AgentSecret,
+        >,
+        golem_service_base::error::worker_executor::WorkerExecutorError,
+    > {
+        self.inner.get_agent_secrets(environment_id).await
+    }
+
+    async fn get_agent_secret_revision(
+        &self,
+        environment_id: golem_common::model::environment::EnvironmentId,
+        owner: golem_common::model::agent_secret::AgentSecretOwner,
+        agent_secret_id: golem_common::model::agent_secret::AgentSecretId,
+        path: golem_common::model::agent_secret::CanonicalAgentSecretPath,
+        selector: golem_common::model::agent_secret::AgentSecretRevisionSelector,
+        mode: golem_common::model::agent_secret::AgentSecretReadMode,
+    ) -> Result<
+        Option<golem_service_base::model::agent_secret::AgentSecret>,
+        golem_service_base::error::worker_executor::WorkerExecutorError,
+    > {
+        self.inner
+            .get_agent_secret_revision(environment_id, owner, agent_secret_id, path, selector, mode)
+            .await
+    }
+
+    async fn get_retry_policies(
+        &self,
+        environment_id: golem_common::model::environment::EnvironmentId,
+    ) -> Result<
+        Vec<golem_common::model::retry_policy::NamedRetryPolicy>,
+        golem_service_base::error::worker_executor::WorkerExecutorError,
+    > {
+        self.inner.get_retry_policies(environment_id).await
+    }
+
+    async fn get_live_tool_deployment_state(
+        &self,
+        environment_id: golem_common::model::environment::EnvironmentId,
+        component_id: golem_common::model::component::ComponentId,
+        component_revision: ComponentRevision,
+    ) -> Result<Option<Arc<ToolDeploymentState>>, ToolDiscoveryError> {
+        if self.unavailable.load(Ordering::SeqCst) {
+            self.activation_calls.fetch_add(1, Ordering::SeqCst);
+            return Err(ToolDiscoveryError::Retrieval(WorkerExecutorError::runtime(
+                "discovery unavailable",
+            )));
+        }
+        match self.activation_calls.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                self.first_call_blocked.notify_one();
+                self.release_first_call.notified().await;
+                Ok(self.first_deployment.read().unwrap().clone())
+            }
+            1 => {
+                self.inner
+                    .get_live_tool_deployment_state(
+                        environment_id,
+                        component_id,
+                        component_revision,
+                    )
+                    .await
+            }
+            ordinal => panic!(
+                "replay unexpectedly performed tool activation lookup number {}",
+                ordinal + 1
+            ),
+        }
+    }
+}
+
+pub(super) fn assert_evidence(
+    evidence: &StreamEvidence,
+    output: &[u8],
+    chunks_read: u32,
+    bytes_read: u64,
+) {
+    assert_eq!(evidence.output, output);
+    assert_eq!(evidence.chunks_read, chunks_read);
+    assert_eq!(evidence.bytes_read, bytes_read);
+    assert!(!evidence.output_closed);
+    assert_eq!(evidence.completion, "ok");
+}
+
+#[derive(Default)]
+pub(super) struct NativeOrderEffectGate {
+    pub(super) hold_next: std::sync::atomic::AtomicBool,
+    pub(super) attempts: AtomicUsize,
+    pub(super) arrived: tokio::sync::Notify,
+    pub(super) release: tokio::sync::Notify,
+    pub(super) keys: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+pub(super) struct NativeOrderHttpServer {
+    pub(super) port: u16,
+    pub(super) server: tokio::task::JoinHandle<()>,
+    pub(super) effects: Arc<AtomicUsize>,
+}
+
+pub(super) async fn start_native_order_http_server(
+    gate: Option<Arc<NativeOrderEffectGate>>,
+) -> NativeOrderHttpServer {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind native-order HTTP server");
+    let port = listener
+        .local_addr()
+        .expect("native-order HTTP address")
+        .port();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let route_requests = requests.clone();
+    let app = Router::new().route(
+        "/",
+        post(move |headers: axum::http::HeaderMap| {
+            let requests = route_requests.clone();
+            let gate = gate.clone();
+            async move {
+                if let Some(gate) = gate {
+                    gate.attempts.fetch_add(1, Ordering::SeqCst);
+                    let key = headers
+                        .get("idempotency-key")
+                        .expect("durable HTTP effect has a key")
+                        .to_str()
+                        .unwrap()
+                        .to_string();
+                    if gate.keys.lock().unwrap().insert(key) {
+                        requests.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if gate.hold_next.swap(false, Ordering::SeqCst) {
+                        gate.arrived.notify_one();
+                        gate.release.notified().await;
+                    }
+                } else {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                }
+                axum::http::StatusCode::NO_CONTENT
+            }
+        }),
+    );
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("serve native-order HTTP requests");
+    });
+    NativeOrderHttpServer {
+        port,
+        server: task,
+        effects: requests,
+    }
+}
+
+pub(super) async fn wait_for_promise_checkpoint_to_await(
+    executor: &TestWorkerExecutor,
+    worker_id: &golem_common::model::AgentId,
+    checkpoint: &PromiseCheckpoint,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            // A resident owner can park with a buffered Start; oplog reads only see commits.
+            executor.commit_oplog(worker_id).await?;
+            let oplog = executor
+                .get_oplog(
+                    &OwnedAgentId::new(executor.context.default_environment_id, worker_id),
+                    OplogIndex::INITIAL,
+                )
+                .await?;
+            let checkpoint_parent = oplog.iter().find_map(|entry| {
+                (entry.oplog_index == checkpoint.oplog_index).then(|| match &entry.entry {
+                    PublicOplogEntry::Start(parameters)
+                        if parameters.function_name == "golem::api::create_promise" =>
+                    {
+                        Ok(parameters.parent_start_index)
+                    }
+                    other => Err(anyhow::anyhow!(
+                        "promise checkpoint `{}` announced index {} for {}",
+                        checkpoint.name,
+                        checkpoint.oplog_index,
+                        describe_public_entry(other)
+                    )),
+                })
+            });
+            if let Some(checkpoint_parent) = checkpoint_parent {
+                let checkpoint_parent = checkpoint_parent?;
+                if oplog.iter().any(|entry| {
+                    entry.oplog_index > checkpoint.oplog_index
+                        && matches!(
+                            &entry.entry,
+                            PublicOplogEntry::Start(parameters)
+                                if parameters.function_name == "golem::api::get_promise_result"
+                                    && parameters.parent_start_index == checkpoint_parent
+                        )
+                }) {
+                    return Ok::<_, anyhow::Error>(());
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "timed out waiting for `{}` promise checkpoint to enter its durable wait",
+            checkpoint.name
+        )
+    })??;
+    Ok(())
+}
+
+pub(super) async fn wait_for_active_tool_operations(
+    executor: &TestWorkerExecutor,
+    agent_id: &OwnedAgentId,
+    expected: usize,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            if executor
+                .active_entity_metadata(agent_id)
+                .await
+                .is_some_and(|active| active.tool_operations.operations.len() == expected)
+            {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out waiting for {expected} active tool operations"))?;
+    Ok(())
+}
+
+pub(super) async fn wait_for_completed_entity_terminal(
+    executor: &TestWorkerExecutor,
+    worker_id: &golem_common::model::AgentId,
+) -> anyhow::Result<OplogIndex> {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let oplog = executor
+                .get_oplog(
+                    &OwnedAgentId::new(executor.context.default_environment_id, worker_id),
+                    OplogIndex::INITIAL,
+                )
+                .await?;
+            if let Some(start_index) = oplog.iter().find_map(|entry| match &entry.entry {
+                PublicOplogEntry::Start(params)
+                    if params.function_name == "golem::entity::invoke"
+                        && oplog.iter().any(|candidate| {
+                            matches!(
+                                &candidate.entry,
+                                PublicOplogEntry::End(params)
+                                    if params.start_index == entry.oplog_index
+                            )
+                        }) =>
+                {
+                    Some(entry.oplog_index)
+                }
+                _ => None,
+            }) {
+                return Ok::<_, anyhow::Error>(start_index);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out waiting for completed entity terminal"))?
+}

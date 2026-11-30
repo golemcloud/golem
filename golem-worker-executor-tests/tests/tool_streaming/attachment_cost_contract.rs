@@ -4,6 +4,7 @@
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at http://license.golem.cloud/LICENSE
 
+use super::support::{StreamEvidence, rust_provider_deployment};
 use super::*;
 use golem_common::model::oplog::attachment::{ToolAttachmentReadObservation, ToolAttachmentSlot};
 use test_r::test;

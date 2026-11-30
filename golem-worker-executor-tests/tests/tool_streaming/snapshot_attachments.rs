@@ -1,3 +1,4 @@
+use super::support::rust_provider_deployment;
 use super::*;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use test_r::test;

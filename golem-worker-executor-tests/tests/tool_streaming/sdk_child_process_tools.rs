@@ -6,6 +6,7 @@
 //
 //     http://license.golem.cloud/LICENSE
 
+use super::support::rust_provider_deployment;
 use super::*;
 use golem_common::model::agent_secret::{
     AgentSecretId, AgentSecretRevision, CanonicalAgentSecretPath,

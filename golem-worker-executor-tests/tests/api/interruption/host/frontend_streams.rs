@@ -89,7 +89,7 @@ async fn durable_native_stdin_memory_quota_preserves_accepted_session(
         caller_component.id,
         caller_component.revision,
         Some(
-            crate::tool_streaming::rust_provider_deployment(
+            crate::tool_streaming::support::rust_provider_deployment(
                 context.account_id,
                 &provider_component,
                 metadata.tools,

@@ -15,6 +15,9 @@
 //! A tool result is an async guest event. The guest receives it only at a blocked wait, and the
 //! oplog records that boundary, so a rebuild releases the result at the same point.
 
+use super::support::{
+    RedactionEvidence, StreamEvidence, assert_evidence, rust_provider_deployment,
+};
 use super::*;
 use golem_common::model::durable_stream::{StreamItemsPayload, StreamItemsRecord};
 use golem_worker_executor::services::resource_limits::AtomicResourceEntry;

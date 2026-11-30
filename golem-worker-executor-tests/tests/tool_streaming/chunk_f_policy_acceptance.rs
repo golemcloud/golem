@@ -1,3 +1,4 @@
+use super::support::native_deployment_state;
 use super::*;
 use golem_common::model::agent::AgentConfigEntryDto;
 use golem_common::model::agent_config::CanonicalAgentConfigPath;

@@ -6,6 +6,7 @@
 //
 //     http://license.golem.cloud/LICENSE
 
+use super::support::MoonBitDualOutputEvidence;
 use super::*;
 use golem_worker_executor_test_utils::callers;
 use test_r::{test, timeout};

@@ -15,6 +15,7 @@
 //! Tool bodies that drop a pending wait. Whatever the oplog holds of the dropped wait, the
 //! agent's next rebuild replays the body.
 
+use super::support::rust_provider_deployment;
 use super::*;
 use golem_worker_executor_test_utils::callers;
 use test_r::test;

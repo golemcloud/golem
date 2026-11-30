@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::support::rust_provider_deployment;
 use super::*;
 use anyhow::{Context as _, ensure};
 use golem_common::model::card::{

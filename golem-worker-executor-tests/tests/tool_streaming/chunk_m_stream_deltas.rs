@@ -6,6 +6,7 @@
 //
 //     http://license.golem.cloud/LICENSE
 
+use super::support::{empty_middleware_parameters, install_middleware_chain};
 use super::*;
 use test_r::{test, timeout};
 

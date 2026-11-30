@@ -25,6 +25,7 @@
 //!
 //! `HELD_HTTP_CRASH_REPETITIONS` repeats every case on fresh owners in one executor.
 
+use super::support::rust_provider_deployment;
 use super::*;
 use anyhow::Context;
 use golem_common::model::agent::ParsedAgentKey;

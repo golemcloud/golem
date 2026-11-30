@@ -4,6 +4,9 @@
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at http://license.golem.cloud/LICENSE
 
+use super::support::{
+    CliToolEvidence, describe_public_entry, invoke_cli_tool, native_deployment_state,
+};
 use super::*;
 use test_r::test;
 

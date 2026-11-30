@@ -6,6 +6,13 @@
 //
 //     http://license.golem.cloud/LICENSE
 
+use super::support::{
+    RedactionEvidence, SecretPolicyEvidence, SecretPolicyObservation, StreamEvidence,
+    assert_evidence, audit_middleware_parameters, empty_middleware_parameters,
+    human_approval_middleware_parameters, install_middleware_chain, native_deployment_state,
+    output_redaction_parameters, rust_provider_deployment, secret_policy_middleware_parameters,
+    wait_for_completed_entity_terminal,
+};
 use super::*;
 use golem_common::model::oplog::PublicOplogEntryWithIndex;
 use golem_human_approval::{

@@ -1,3 +1,4 @@
+use super::support::invoke_cli_tool;
 use super::*;
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::id_target;

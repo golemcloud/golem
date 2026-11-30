@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::support::{
+    NativeOrderEffectGate, NativeOrderHttpServer, rust_provider_deployment,
+    start_native_order_http_server,
+};
 use super::*;
 use golem_common::model::component::{ComponentDto, ComponentId};
 use golem_common::schema::{IntoSchema, IntoTypedSchemaValue};

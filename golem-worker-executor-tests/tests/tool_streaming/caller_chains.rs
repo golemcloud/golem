@@ -16,6 +16,7 @@
 //! stays, and the calling agent or tool is the immediate caller. The built-in shell never
 //! appears as a caller.
 
+use super::support::StreamEvidence;
 use super::*;
 use async_trait::async_trait;
 use golem_common::model::caller::Principal;
