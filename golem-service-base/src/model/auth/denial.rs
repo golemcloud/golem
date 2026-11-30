@@ -99,9 +99,10 @@ pub trait DenialRenderer {
     fn sign_in_required(&self, scheme: Option<&SecuritySchemeId>) -> Self::Response;
 
     /// Renders `denial`. `designated` holds the IDs that the request names, at most one per
-    /// kind; `LooksUnknown` takes the one of its kind. Without it, a debug build stops on an
-    /// assertion, and a release build still answers with the status and code of an unknown ID,
-    /// so even a caller's mistake reveals no target.
+    /// kind; `LooksUnknown` takes the one of its kind, and a call site must pass it. Without it,
+    /// a debug build stops on an assertion. A release build logs an error and answers with the
+    /// status and code of an unknown ID and an empty ID. That answer names no target, but its
+    /// text differs from a real unknown answer, which always ends with the ID.
     fn render(&self, denial: &Denial, designated: &[UnknownId]) -> Self::Response {
         match denial {
             Denial::LooksUnknown { kind } => {
