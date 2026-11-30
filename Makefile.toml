@@ -1826,7 +1826,7 @@ echo "Shared version stamping is idempotent, preserves version boundaries, and s
 '''
 
 [tasks.set-version]
-description = "Sets the version in all Cargo.toml files to the value of the VERSION environment variable"
+description = "Sets the version in all Cargo.toml files and the Python SDK's pyproject.toml to the value of the VERSION environment variable"
 condition = { env_set = ["VERSION"] }
 script_runner = "@duckscript"
 script = '''
@@ -1843,6 +1843,15 @@ for path in ${paths}
             trigger_error "Failed to set the Golem version in ${path}"
         end
     end
+end
+# The wheel build writes this version in its PEP 440 form, which
+# `golem_python_assembler::sdk_version` derives from the assembler's version.
+pyproject = set sdks/python/pyproject.toml
+text = readfile ${pyproject}
+text = replace ${text} "version = \"0.0.0\"" "version = \"${version}\""
+written = writefile ${pyproject} ${text}
+if not ${written}
+    trigger_error "Failed to set the Golem version in ${pyproject}"
 end
 '''
 

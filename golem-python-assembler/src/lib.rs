@@ -36,7 +36,7 @@ test_r::enable!();
 
 mod wheel;
 
-pub use wheel::{COMPONENTIZE_PY_REVISION, DISTRIBUTION, SDK_VERSION, Sdk, read_sdk_wheel};
+pub use wheel::{COMPONENTIZE_PY_REVISION, DISTRIBUTION, Sdk, read_sdk_wheel, sdk_version};
 
 /// The SDK module that pre-initialization imports.
 pub const BOOTSTRAP_MODULE: &str = "golem._bootstrap";
