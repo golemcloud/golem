@@ -18,6 +18,9 @@ use futures::StreamExt;
 use golem_common::agent_key;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::AgentTypeName;
+use golem_common::model::agent::extraction::{
+    ExtractedComponentMetadata, extract_component_metadata,
+};
 use golem_common::model::component::{ComponentDto, ComponentName, ComponentRevision};
 use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::invocation_context::InvocationContextStack;
@@ -41,13 +44,15 @@ use golem_common::{
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, spin_until, within};
 use golem_test_framework::local_http::LocalHttpServer;
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::environment_state::{
     EnvironmentStateService, ToolDiscoveryError,
 };
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::{
-    PromiseCheckpoint, TestContext, TestExecutorOverrides, TestWorkerExecutor, ToolDeployment,
-    WorkerExecutorTestDependencies, start_with_overrides,
+    LastUniqueId, PrecompiledComponent, PromiseCheckpoint, TestContext, TestExecutorOverrides,
+    TestWorkerExecutor, ToolDeployment, WorkerExecutorTestDependencies,
+    native_streaming_tool_metadata, start_with_overrides,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -1085,13 +1090,17 @@ pub(super) async fn wait_for_completed_entity_terminal(
     .await?
 }
 
+/// The peer of [`start_held_websocket_peer`]. Dropping `task` stops the peer.
+pub(super) struct HeldWebSocketPeer {
+    pub(super) port: u16,
+    /// The number of accepted connections per request path.
+    pub(super) connections: Arc<std::sync::Mutex<BTreeMap<String, usize>>>,
+    pub(super) task: tokio_util::task::AbortOnDropHandle<()>,
+}
+
 /// A WebSocket peer that counts the connections it accepts per request path, sends nothing, and
 /// holds every connection open until the peer stops.
-pub(super) async fn start_held_websocket_peer() -> (
-    u16,
-    Arc<std::sync::Mutex<BTreeMap<String, usize>>>,
-    tokio_util::task::AbortOnDropHandle<()>,
-) {
+pub(super) async fn start_held_websocket_peer() -> HeldWebSocketPeer {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind held WebSocket peer");
@@ -1125,7 +1134,11 @@ pub(super) async fn start_held_websocket_peer() -> (
             });
         }
     }));
-    (port, connections, peer)
+    HeldWebSocketPeer {
+        port,
+        connections,
+        task: peer,
+    }
 }
 
 /// The nearest entity body of the `Start` at `index`, through its `parent_start_index` and
@@ -1159,38 +1172,32 @@ pub(super) fn assert_cancelled_open_call_history(
     body: OplogIndex,
     open_call: OplogIndex,
 ) {
-    let terminals = |start: OplogIndex| {
-        oplog
-            .iter()
-            .filter(|entry| match &entry.entry {
-                PublicOplogEntry::End(end) => end.start_index == start,
-                PublicOplogEntry::Cancelled(cancelled) => cancelled.start_index == start,
-                _ => false,
-            })
-            .collect::<Vec<_>>()
-    };
-    let body_terminals = terminals(body);
+    let body_call = oplog.call(body);
     assert!(
-        matches!(
-            body_terminals.as_slice(),
-            [terminal] if matches!(terminal.entry, PublicOplogEntry::Cancelled(_))
-        ),
-        "the cancelled body at {body} has one terminal, a Cancelled: {body_terminals:?}"
+        body_call.ends.is_empty() && body_call.cancellations.len() == 1,
+        "the cancelled body at {body} has one terminal, a Cancelled: {body_call:?}"
     );
-    assert!(
-        terminals(open_call).is_empty(),
+    assert_eq!(
+        oplog.call(open_call).terminal_count(),
+        0,
         "the call in flight at the cancellation keeps no terminal"
     );
     for entry in oplog {
         if let PublicOplogEntry::Start(start) = &entry.entry {
             assert!(
-                entry.oplog_index == open_call || !terminals(entry.oplog_index).is_empty(),
+                entry.oplog_index == open_call
+                    || oplog.call(entry.oplog_index).terminal_count() > 0,
                 "the Start of {} at {} has no terminal",
                 start.function_name,
                 entry.oplog_index
             );
         }
     }
+    assert_each_invocation_finished_once(oplog);
+}
+
+/// Checks that no invocation of `oplog` has more than one `AgentInvocationFinished`.
+pub(super) fn assert_each_invocation_finished_once(oplog: &[PublicOplogEntryWithIndex]) {
     let mut finished = BTreeMap::new();
     for entry in oplog {
         if let PublicOplogEntry::AgentInvocationFinished(params) = &entry.entry {
@@ -1201,4 +1208,187 @@ pub(super) fn assert_cancelled_open_call_history(
         finished.values().all(|count| *count == 1),
         "every invocation finishes once: {finished:?}"
     );
+}
+
+/// The native streaming tool's metadata, with its root command named `native-streaming`.
+pub(super) fn native_streaming_definition() -> golem_common::schema::tool::Tool {
+    let mut streaming = native_streaming_tool_metadata();
+    streaming.commands.nodes[0].name = "native-streaming".to_string();
+    streaming
+}
+
+/// The agent type of the Rust caller fixture.
+pub(super) const CALLER_AGENT_TYPE: &str = "ToolStreamingCaller";
+/// The WASM file name of the Rust middleware fixture.
+pub(super) const RUST_MIDDLEWARE_WASM: &str = "golem_it_tool_streaming_rust_middleware_release";
+/// The component name that registrations of the Rust middleware record. Several tests store the
+/// component under a unique name and keep this recorded name on purpose.
+pub(super) const RUST_MIDDLEWARE_RECORDED_NAME: &str = "golem-it:tool-streaming-rust-middleware";
+
+/// The metadata that `extract_component_metadata` reads from `{wasm_name}.wasm` in the test
+/// component directory.
+pub(super) async fn extracted_metadata(
+    deps: &WorkerExecutorTestDependencies,
+    wasm_name: &str,
+) -> anyhow::Result<ExtractedComponentMetadata> {
+    extract_component_metadata(
+        &deps.component_directory.join(format!("{wasm_name}.wasm")),
+        false,
+        true,
+    )
+    .await
+}
+
+/// An executor over a fresh [`TestEnvironmentStateService`], the stored Rust provider and caller,
+/// and the provider's extracted metadata. It deploys nothing.
+pub(super) struct RustProviderFixture {
+    pub(super) context: TestContext,
+    pub(super) environment_state: Arc<TestEnvironmentStateService>,
+    pub(super) executor: TestWorkerExecutor,
+    pub(super) provider: ComponentDto,
+    pub(super) caller: ComponentDto,
+    pub(super) provider_metadata: ExtractedComponentMetadata,
+}
+
+impl RustProviderFixture {
+    /// Starts the executor with `overrides` and the fixture's environment state service, then
+    /// stores the provider and the caller, in this order.
+    pub(super) async fn start(
+        deps: &WorkerExecutorTestDependencies,
+        last_unique_id: &LastUniqueId,
+        provider: &PrecompiledComponent,
+        caller: &PrecompiledComponent,
+        overrides: TestExecutorOverrides,
+    ) -> anyhow::Result<Self> {
+        let context = TestContext::new(last_unique_id);
+        let environment_state = Arc::new(TestEnvironmentStateService::default());
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            overrides.with_environment_state(&environment_state),
+        )
+        .await?;
+        let provider_component = executor
+            .component_dep(&context.default_environment_id, provider)
+            .store()
+            .await?;
+        let caller_component = executor
+            .component_dep(&context.default_environment_id, caller)
+            .store()
+            .await?;
+        let provider_metadata = extracted_metadata(deps, &provider.wasm_name).await?;
+        Ok(Self {
+            context,
+            environment_state,
+            executor,
+            provider: provider_component,
+            caller: caller_component,
+            provider_metadata,
+        })
+    }
+
+    /// The provider's tools, bound to [`CALLER_AGENT_TYPE`].
+    pub(super) fn provider_deployment(&self) -> ToolDeploymentState {
+        rust_provider_deployment(
+            self.context.account_id,
+            &self.provider,
+            self.provider_metadata.tools.clone(),
+        )
+        .bound_to(CALLER_AGENT_TYPE)
+        .build()
+    }
+
+    /// Makes `deployment` the tool deployment of the caller component.
+    pub(super) fn deploy(&self, deployment: ToolDeploymentState) {
+        self.environment_state.set_tool_deployment(
+            self.context.default_environment_id,
+            self.caller.id,
+            self.caller.revision,
+            Some(deployment),
+        );
+    }
+
+    /// Removes the tool deployment of the caller component.
+    pub(super) fn undeploy(&self) {
+        self.environment_state.set_tool_deployment(
+            self.context.default_environment_id,
+            self.caller.id,
+            self.caller.revision,
+            None,
+        );
+    }
+
+    /// Stores the Rust middleware component as `stored_name` and extracts its metadata.
+    pub(super) async fn store_middleware(
+        &self,
+        deps: &WorkerExecutorTestDependencies,
+        stored_name: &str,
+    ) -> anyhow::Result<RustMiddleware> {
+        let component = self
+            .executor
+            .component(&self.context.default_environment_id, RUST_MIDDLEWARE_WASM)
+            .name(stored_name)
+            .store()
+            .await?;
+        let metadata = extracted_metadata(deps, RUST_MIDDLEWARE_WASM).await?;
+        Ok(RustMiddleware {
+            component,
+            metadata,
+        })
+    }
+}
+
+/// The stored Rust middleware component and its extracted metadata.
+pub(super) struct RustMiddleware {
+    pub(super) component: ComponentDto,
+    pub(super) metadata: ExtractedComponentMetadata,
+}
+
+impl RustMiddleware {
+    /// The exported middleware `name`. Panics when the component does not export it.
+    pub(super) fn definition(&self, name: &str) -> &ToolMiddleware {
+        self.metadata
+            .tool_middlewares
+            .iter()
+            .find(|definition| definition.name == name)
+            .unwrap_or_else(|| panic!("the Rust middleware exports `{name}`"))
+    }
+
+    /// Installs on `deployment` a chain of `tool_name` for [`CALLER_AGENT_TYPE`] of the
+    /// middlewares `names`, outermost first, each with empty parameters, recording
+    /// [`RUST_MIDDLEWARE_RECORDED_NAME`] as the source component name.
+    pub(super) fn install(
+        &self,
+        deployment: &mut ToolDeploymentState,
+        tool_name: &str,
+        names: &[&str],
+    ) {
+        self.install_with(
+            deployment,
+            tool_name,
+            names
+                .iter()
+                .map(|name| (*name, empty_middleware_parameters(self.definition(name))))
+                .collect(),
+        );
+    }
+
+    /// As [`RustMiddleware::install`], with the parameters of each occurrence.
+    pub(super) fn install_with(
+        &self,
+        deployment: &mut ToolDeploymentState,
+        tool_name: &str,
+        occurrences: Vec<(&str, TypedSchemaValue)>,
+    ) {
+        install_middleware_chain_from_source(
+            deployment,
+            &AgentTypeName(CALLER_AGENT_TYPE.to_string()),
+            &ToolName::try_from(tool_name).unwrap(),
+            self.component.id,
+            self.component.revision,
+            RUST_MIDDLEWARE_RECORDED_NAME,
+            &self.metadata.tool_middlewares,
+            occurrences,
+        );
+    }
 }

@@ -16,8 +16,9 @@
 //! result while the call is still in flight.
 
 use super::support::{
-    assert_cancelled_open_call_history, nearest_entity_body, rust_provider_deployment,
-    start_held_websocket_peer, start_with_agent_sockets, wait_for_promise_checkpoint_to_await,
+    HeldWebSocketPeer, assert_cancelled_open_call_history, nearest_entity_body,
+    rust_provider_deployment, start_held_websocket_peer, start_with_agent_sockets,
+    wait_for_promise_checkpoint_to_await,
 };
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -143,7 +144,11 @@ async fn open_body_with_open_call(
     mode: &str,
     open_function: &str,
 ) -> anyhow::Result<OpenBody> {
-    let (peer_port, _peer_connections, websocket_peer) = start_held_websocket_peer().await;
+    let HeldWebSocketPeer {
+        port: peer_port,
+        connections: _peer_connections,
+        task: websocket_peer,
+    } = start_held_websocket_peer().await;
     let (http_port, http_connections, http_peer) = start_held_http_peer().await;
     let context = TestContext::new(last_unique_id);
     let environment_state = Arc::new(TestEnvironmentStateService::default());

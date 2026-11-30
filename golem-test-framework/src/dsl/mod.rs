@@ -883,6 +883,18 @@ pub trait TestDsl {
         })
     }
 
+    /// Completes, with no data, the promise that the agent's current incarnation created at
+    /// `oplog_idx`: the promise of [`TestDsl::promise_id`], in the agent's environment.
+    async fn complete_promise_at(
+        &self,
+        agent_id: &OwnedAgentId,
+        oplog_idx: OplogIndex,
+    ) -> anyhow::Result<()> {
+        let promise_id = self.promise_id(agent_id, oplog_idx).await?;
+        self.complete_promise(&agent_id.environment_id, &promise_id, Vec::new())
+            .await
+    }
+
     async fn make_worker_log_event_stream(
         &self,
         agent_id: &OwnedAgentId,
@@ -1727,9 +1739,18 @@ pub const PENDING_WINDOW: Duration = Duration::from_millis(100);
 /// Asserts that `future` does not finish within [`PENDING_WINDOW`]. Panics with `what` when it
 /// does. The future stays usable afterwards.
 pub async fn assert_pending<F: Future + Unpin>(future: &mut F, what: impl Display) {
+    assert_pending_for(future, PENDING_WINDOW, what).await;
+}
+
+/// As [`assert_pending`], over `window`.
+pub async fn assert_pending_for<F: Future + Unpin>(
+    future: &mut F,
+    window: Duration,
+    what: impl Display,
+) {
     assert!(
-        tokio::time::timeout(PENDING_WINDOW, future).await.is_err(),
-        "{what}: finished within {PENDING_WINDOW:?}"
+        tokio::time::timeout(window, future).await.is_err(),
+        "{what}: finished within {window:?}"
     );
 }
 
