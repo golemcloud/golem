@@ -2482,6 +2482,8 @@ entitled to nothing it did not record. Kind and owner are validated before consu
   other classes (or of none) do not suppress the charge. The charging sites name their class
   (HTTP for P3 HTTP, MCP dispatch and external durable streams; RPC for `golem:rpc` invokes).
 
+Resource quotas are separate from these per-call quotas. `services/quota/mod.rs` checks the local monotonic deadline on each reservation grant, including waiters already queued. The bounded and unlimited replies carry a duration measured from the successful RPC attempt's send time. Expiry does not change settlement of a reservation already granted.
+
 Tests: `replay_state/tests.rs` (`positional_reader_waits_for_a_retained_entity_start_to_be_claimed`,
 `interleaved_positional_markers_are_consumed_only_by_the_recording_store`,
 `request_matching_claim_adopts_retained_start_behind_its_own_delivery_marker`,

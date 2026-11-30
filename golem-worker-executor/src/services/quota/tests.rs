@@ -71,7 +71,7 @@ fn bounded_lease_with_total(
         // Use an expiry just within the 2×renewal_interval threshold
         // (test services use 100ms interval → 200ms threshold) so that
         // tests calling renew_all() always trigger a renewal.
-        expires_at: jiff::Timestamp::now() + jiff::SignedDuration::from_millis(150),
+        expires_at: (Instant::now() + Duration::from_millis(150)).into_std(),
         resource_limit: ResourceLimit::Rate(ResourceRateLimit {
             value: 1000,
             period: TimePeriod::Second,
@@ -95,7 +95,7 @@ fn bounded_lease_with_distant_expiry(
         pod: test_pod(),
         epoch: LeaseEpoch(epoch),
         allocation: amount,
-        expires_at: jiff::Timestamp::now() + jiff::SignedDuration::from_secs(60),
+        expires_at: (Instant::now() + Duration::from_secs(60)).into_std(),
         resource_limit: ResourceLimit::Rate(ResourceRateLimit {
             value: 1000,
             period: TimePeriod::Second,
@@ -119,7 +119,7 @@ fn slow_rate_lease_with_total(
         pod: test_pod(),
         epoch: LeaseEpoch(epoch),
         allocation: amount,
-        expires_at: jiff::Timestamp::now() + jiff::SignedDuration::from_millis(150),
+        expires_at: (Instant::now() + Duration::from_millis(150)).into_std(),
         resource_limit: ResourceLimit::Rate(ResourceRateLimit {
             value: 1,
             period: TimePeriod::Hour,
@@ -143,7 +143,7 @@ fn capacity_lease_with_total(
         pod: test_pod(),
         epoch: LeaseEpoch(epoch),
         allocation: amount,
-        expires_at: jiff::Timestamp::now() + jiff::SignedDuration::from_millis(150),
+        expires_at: (Instant::now() + Duration::from_millis(150)).into_std(),
         resource_limit: ResourceLimit::Capacity(ResourceCapacityLimit { value: 100 }),
         enforcement_action: EnforcementAction::Throttle,
         total_available_amount,
@@ -153,7 +153,7 @@ fn capacity_lease_with_total(
 fn unlimited_lease() -> QuotaLease {
     QuotaLease::Unlimited {
         pod: test_pod(),
-        expires_at: jiff::Timestamp::now() + jiff::SignedDuration::from_mins(5),
+        expires_at: (Instant::now() + Duration::from_secs(300)).into_std(),
     }
 }
 
@@ -172,6 +172,7 @@ struct MockShardManager {
     acquire_response: StdMutex<Option<Result<QuotaLease, QuotaError>>>,
     acquire_calls: std::sync::atomic::AtomicUsize,
     acquire_gate: Option<Arc<tokio::sync::Semaphore>>,
+    batch_error: Option<ShardManagerError>,
     renew_fn: StdMutex<Option<RenewFn>>,
     renewed: StdMutex<Vec<RenewCall>>,
     released: StdMutex<Vec<(ResourceDefinitionId, u64, u64)>>,
@@ -185,6 +186,7 @@ impl MockShardManager {
             acquire_response: StdMutex::new(None),
             acquire_calls: std::sync::atomic::AtomicUsize::new(0),
             acquire_gate: None,
+            batch_error: None,
             renew_fn: StdMutex::new(None),
             renewed: StdMutex::new(Vec::new()),
             released: StdMutex::new(Vec::new()),
@@ -297,6 +299,9 @@ impl ShardManager for MockShardManager {
         endpoint: ExecutorEndpoint,
         renewals: Vec<BatchRenewalEntry>,
     ) -> Result<Vec<Result<QuotaLease, QuotaError>>, ShardManagerError> {
+        if let Some(error) = &self.batch_error {
+            return Err(error.clone());
+        }
         let mut results = Vec::with_capacity(renewals.len());
         for entry in renewals {
             results.push(
@@ -349,6 +354,79 @@ async fn renew_all_records_one_closed_span_per_pass(tracing: &Tracing) {
 
     recorder.assert_closed_span("quota_renewal");
     recorder.assert_all_closed();
+}
+
+#[test]
+fn expired_bounded_grant_cannot_serve_new_or_queued_reservations() {
+    runtime_with_paused_time().block_on(async {
+        let rid = test_resource_definition_id();
+        let mut mock = MockShardManager::new().with_acquire(Ok(bounded_lease(rid, 1, 10)));
+        mock.batch_error = Some(ShardManagerError::ConversionError("batch failed".into()));
+        let svc = make_service(mock);
+        let env = test_env_id();
+        let name = test_resource_name();
+        let mut holder = svc.acquire(env, name.clone(), 10, 0, None).await;
+        let mut waiter = svc.acquire(env, name.clone(), 10, 0, None).await;
+        let mut next = svc.acquire(env, name, 10, 0, None).await;
+
+        tokio::time::advance(Duration::from_millis(149)).await;
+        let ReserveResult::Ok(held) = svc.try_reserve(&mut holder, 8).await else {
+            panic!("grant should still be valid before its deadline");
+        };
+        let mut queued = Box::pin(svc.try_reserve(&mut waiter, 3));
+        assert!(futures::poll!(&mut queued).is_pending());
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        svc.renew_all().await;
+        svc.commit(&mut holder, held, 0).await;
+        assert!(futures::poll!(&mut queued).is_pending());
+        let mut fresh = Box::pin(svc.try_reserve(&mut next, 3));
+        assert!(futures::poll!(&mut fresh).is_pending());
+    });
+}
+
+#[test]
+fn expired_unlimited_grant_waits_for_a_live_replacement() {
+    runtime_with_paused_time().block_on(async {
+        let mock = Arc::new(MockShardManager::new().with_acquire(Ok(unlimited_lease())));
+        let svc = GrpcQuotaService::new_inner(
+            mock.clone(),
+            ExecutorEndpoint::without_advertised_ip(9093),
+            Duration::from_millis(200),
+            Duration::from_secs(60),
+        );
+        let mut interest = svc
+            .acquire(test_env_id(), test_resource_name(), 10, 0, None)
+            .await;
+        tokio::time::advance(Duration::from_millis(299_999)).await;
+        assert_matches!(
+            svc.try_reserve(&mut interest, 3).await,
+            ReserveResult::Ok(Reservation::Unlimited)
+        );
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let mut reservation = Box::pin(svc.try_reserve(&mut interest, 3));
+        assert!(futures::poll!(&mut reservation).is_pending());
+        // The reply arrives after all of its TTL has elapsed.
+        svc.renew_all().await;
+        assert!(futures::poll!(&mut reservation).is_pending());
+
+        *mock.acquire_response.lock().unwrap() =
+            Some(Ok(bounded_lease(test_resource_definition_id(), 1, 5)));
+        svc.renew_all().await;
+        assert_matches!(
+            futures::poll!(&mut reservation),
+            std::task::Poll::Ready(ReserveResult::Ok(Reservation::Bounded { reserved: 3, .. }))
+        );
+    });
+}
+
+fn runtime_with_paused_time() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
 }
 
 #[test]
@@ -1550,7 +1628,7 @@ async fn commit_on_lost_lease_is_noop() {
                         resource_definition_id: test_resource_definition_id(),
                         epoch: LeaseEpoch(1),
                         remaining: 100,
-                        expires_at: jiff::Timestamp::now() + jiff::SignedDuration::from_millis(150),
+                        expires_at: Instant::now() + Duration::from_millis(150),
                         resource_limit: ResourceLimit::Rate(ResourceRateLimit {
                             value: 1000,
                             period: TimePeriod::Minute,

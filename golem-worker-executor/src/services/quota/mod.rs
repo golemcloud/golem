@@ -29,6 +29,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 use tokio::sync::{Mutex, RwLock, oneshot};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 use tracing::{Instrument, info, info_span};
@@ -416,7 +417,7 @@ struct BoundedLease {
     resource_definition_id: ResourceDefinitionId,
     epoch: LeaseEpoch,
     remaining: u64,
-    expires_at: jiff::Timestamp,
+    expires_at: Instant,
     resource_limit: ResourceLimit,
     enforcement_action: EnforcementAction,
     total_available_amount: u64,
@@ -425,7 +426,7 @@ struct BoundedLease {
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 struct UnlimitedLease {
-    expires_at: jiff::Timestamp,
+    expires_at: Instant,
 }
 
 pub struct GrpcQuotaService {
@@ -514,13 +515,13 @@ impl GrpcQuotaService {
                 resource_definition_id: *resource_definition_id,
                 epoch: *epoch,
                 remaining: *allocation,
-                expires_at: *expires_at,
+                expires_at: Instant::from_std(*expires_at),
                 resource_limit: resource_limit.clone(),
                 enforcement_action: *enforcement_action,
                 total_available_amount: *total_available_amount,
             }),
             QuotaLease::Unlimited { expires_at, .. } => TrackedLease::Unlimited(UnlimitedLease {
-                expires_at: *expires_at,
+                expires_at: Instant::from_std(*expires_at),
             }),
         }
     }
@@ -582,11 +583,12 @@ impl GrpcQuotaService {
         info!("processing quota waiters");
         let lease = match &mut slot.lease {
             TrackedLease::Bounded(b) => b,
-            TrackedLease::Unlimited(_) => {
-                // drain waiters — unlimited means everyone succeeds.
-                for w in slot.waiters.drain(..) {
-                    let _ = w.tx.send(WaiterOutcome::Granted(Reservation::Unlimited));
-                }
+            TrackedLease::Unlimited(lease) => {
+                slot.waiters
+                    .extract_if(.., |_| Instant::now() < lease.expires_at)
+                    .for_each(|w| {
+                        let _ = w.tx.send(WaiterOutcome::Granted(Reservation::Unlimited));
+                    });
                 return;
             }
             TrackedLease::Lost => {
@@ -611,6 +613,10 @@ impl GrpcQuotaService {
         let mut remaining_waiters: Vec<Waiter> = Vec::with_capacity(waiters.len());
 
         for waiter in waiters {
+            if Instant::now() >= lease.expires_at {
+                remaining_waiters.push(waiter);
+                continue;
+            }
             if let Some(reservation) =
                 Self::try_grant(lease, key, waiter.amount, resource_definition_id)
             {
@@ -653,7 +659,7 @@ impl GrpcQuotaService {
         let (environment_id, resource_name) = key;
         match &slot.lease {
             TrackedLease::Unlimited(_) => {
-                // Unlimited leases always succeed — no demand notification needed.
+                // The renewal loop reacquires unlimited leases by name.
             }
             TrackedLease::Lost => {
                 // Re-acquire immediately so waiters can be served sooner.
@@ -804,8 +810,7 @@ impl GrpcQuotaService {
                 let slot = slot_mutex.inner.lock().await;
                 match &slot.lease {
                     TrackedLease::Bounded(b) => {
-                        if Duration::try_from(b.expires_at - jiff::Timestamp::now())
-                            .unwrap_or_default()
+                        if b.expires_at.saturating_duration_since(Instant::now())
                             >= self.renewal_threshold
                         {
                             continue; // Plenty of time left — skip until closer to expiry.
@@ -813,8 +818,7 @@ impl GrpcQuotaService {
                         bounded_to_renew.push((key.clone(), slot_mutex.clone()));
                     }
                     TrackedLease::Unlimited(u) => {
-                        if Duration::try_from(u.expires_at - jiff::Timestamp::now())
-                            .unwrap_or_default()
+                        if u.expires_at.saturating_duration_since(Instant::now())
                             >= self.renewal_threshold
                         {
                             continue;
@@ -902,7 +906,7 @@ impl GrpcQuotaService {
                                         error = %err,
                                         "Failed to renew bounded quota lease in batch"
                                     );
-                                    if jiff::Timestamp::now() >= expires_at {
+                                    if Instant::now() >= expires_at {
                                         slot.lease = TrackedLease::Lost;
                                     }
                                 }
@@ -932,7 +936,7 @@ impl GrpcQuotaService {
                         }
                         Err(err) => {
                             tracing::error!(error = %err, "Failed to renew unlimited quota lease");
-                            if jiff::Timestamp::now() >= expires_at {
+                            if Instant::now() >= expires_at {
                                 slot.lease = TrackedLease::Lost;
                             }
                         }

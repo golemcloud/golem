@@ -14,6 +14,7 @@
 
 use crate::Tracing;
 use anyhow::anyhow;
+use futures::TryStreamExt;
 use golem_client::api::RegistryServiceClient;
 use golem_common::model::AgentStatus;
 use golem_common::model::quota::{
@@ -158,6 +159,55 @@ async fn reserve_and_commit_succeeds(
         }
     );
     Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn metered_agent_keeps_capacity_across_bounded_batch_renewals(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let user = deps.user().await?;
+    let (_, env) = user.app_and_env().await?;
+    let client = deps.registry_service().client(&user.token).await;
+    provision_capacity_resource(&client, &env.id.0, "tokens", 100, EnforcementAction::Reject)
+        .await?;
+    let component = user
+        .component(&env.id, "golem_it_host_api_tests_release")
+        .name("golem-it:host-api-tests")
+        .store()
+        .await?;
+    let agent_id = agent_key!("QuotaApi", "bounded-batch-renewal");
+    user.start_agent(&component.id, agent_id.clone()).await?;
+
+    // The manager grants a baseline of 50. After spending 40, the executor must
+    // renew to reserve 35; that demand earns 52, of which 17 remain after commit.
+    // The final reservation of 22 also needs a renewal. Reacquisition alone
+    // cannot recover unused capacity from a prior grant.
+    futures::stream::iter([Ok(40u64), Ok(35), Ok(22)])
+        .try_for_each(|amount| {
+            let (user, component, agent_id) = (&user, &component, &agent_id);
+            async move {
+                let result = user
+                    .invoke_and_await_agent(
+                        component,
+                        agent_id,
+                        "reserve_and_commit",
+                        data_value!("tokens".to_string(), 100u64, amount, amount),
+                    )
+                    .await?
+                    .into_return_value()
+                    .ok_or_else(|| anyhow!("expected return value"))?;
+                assert_eq!(
+                    &result,
+                    data_value!(amount, amount).value(),
+                    "the metered agent must reserve and commit {amount} units"
+                );
+                Ok(())
+            }
+        })
+        .await
 }
 
 /// Reserve `amount` and commit less than reserved.  The unused capacity should
