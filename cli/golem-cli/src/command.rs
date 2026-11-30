@@ -2851,7 +2851,7 @@ pub struct VolumeTargetArgs {
     /// S3 bucket name
     #[clap(long)]
     pub bucket: String,
-    /// Object key prefix
+    /// Empty for the bucket root, or a relative directory path ending in '/' (at most 1024 bytes)
     #[clap(long, default_value = "")]
     pub prefix: String,
     /// AWS signing region

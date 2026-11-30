@@ -76,7 +76,7 @@ impl<P: Pool> DbVolumeRepo<P> {
 enum VolumePhase {
     Absent,
     Active(VolumeRevision),
-    Retired,
+    Retired(VolumeRevision),
 }
 
 enum VolumeChange {
@@ -85,14 +85,16 @@ enum VolumeChange {
     Retire(VolumeRevision),
 }
 
-fn transition(phase: VolumePhase, change: VolumeChange) -> Result<VolumeRevision, VolumeRepoError> {
+fn transition(phase: VolumePhase, change: VolumeChange) -> Result<VolumePhase, VolumeRepoError> {
     match (phase, change) {
-        (VolumePhase::Absent, VolumeChange::Create) => Ok(VolumeRevision::INITIAL),
+        (VolumePhase::Absent, VolumeChange::Create) => {
+            Ok(VolumePhase::Active(VolumeRevision::INITIAL))
+        }
         (VolumePhase::Active(current), VolumeChange::Advance(expected)) if current == expected => {
-            Ok(current.next()?)
+            Ok(VolumePhase::Active(current.next()?))
         }
         (VolumePhase::Active(current), VolumeChange::Retire(expected)) if current == expected => {
-            Ok(current)
+            Ok(VolumePhase::Retired(current))
         }
         _ => Err(VolumeRepoError::RevisionConflict),
     }
@@ -112,7 +114,7 @@ impl DbVolumeRepo<PostgresPool> {
             .await?;
         Ok(match row {
             None => VolumePhase::Absent,
-            Some((_, true)) => VolumePhase::Retired,
+            Some((revision, true)) => VolumePhase::Retired(revision.try_into()?),
             Some((revision, false)) => VolumePhase::Active(revision.try_into()?),
         })
     }
@@ -153,7 +155,10 @@ impl VolumeRepo for DbVolumeRepo<PostgresPool> {
         actor: AccountId,
     ) -> Result<Volume, VolumeRepoError> {
         let id = VolumeId::new();
-        let revision = transition(VolumePhase::Absent, VolumeChange::Create)?;
+        let VolumePhase::Active(revision) = transition(VolumePhase::Absent, VolumeChange::Create)?
+        else {
+            unreachable!("create transitions to active");
+        };
         let config_json = serde_json::to_string(config).map_err(anyhow::Error::from)?;
         let name = name.to_owned();
         let name = self.0.with_tx_err("volume", "create", |tx| async move {
@@ -184,7 +189,9 @@ impl VolumeRepo for DbVolumeRepo<PostgresPool> {
         let config_json = serde_json::to_string(config).map_err(anyhow::Error::from)?;
         let (name, revision) = self.0.with_tx_err("volume", "update", |tx| async move {
             let phase = Self::phase(tx, env, id).await?;
-            let revision = transition(phase, VolumeChange::Advance(expected))?;
+            let VolumePhase::Active(revision) = transition(phase, VolumeChange::Advance(expected))? else {
+                unreachable!("advance transitions to active");
+            };
             let (name,): (String,) = tx.fetch_optional_as(sqlx::query_as("UPDATE volumes SET current_revision_id = $1, modified_by = $2 WHERE volume_id = $3 AND environment_id = $4 AND current_revision_id = $5 AND deleted_at IS NULL RETURNING name")
                 .bind(i64::from(revision)).bind(actor.0).bind(id.0).bind(env.0).bind(i64::from(expected)))
                 .await?.ok_or(VolumeRepoError::RevisionConflict)?;
@@ -210,7 +217,9 @@ impl VolumeRepo for DbVolumeRepo<PostgresPool> {
     ) -> Result<(), VolumeRepoError> {
         self.0.with_tx_err("volume", "delete", |tx| async move {
             let phase = Self::phase(tx, env, id).await?;
-            let revision = transition(phase, VolumeChange::Retire(expected))?;
+            let VolumePhase::Retired(revision) = transition(phase, VolumeChange::Retire(expected))? else {
+                unreachable!("retire transitions to retired");
+            };
             tx.fetch_optional_as::<(Uuid,), _>(sqlx::query_as("UPDATE volumes SET deleted_at = $1, modified_by = $2 WHERE volume_id = $3 AND environment_id = $4 AND current_revision_id = $5 AND deleted_at IS NULL RETURNING volume_id")
                 .bind(SqlDateTime::now()).bind(actor.0).bind(id.0).bind(env.0).bind(i64::from(revision)))
                 .await?.ok_or(VolumeRepoError::RevisionConflict)?;

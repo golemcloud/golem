@@ -29,17 +29,32 @@ pub enum VolumeKind {
 /// The storage target and credential reference for one volume revision.
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "full", derive(poem_openapi::Object))]
-#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
+#[cfg_attr(feature = "full", oai(rename_all = "camelCase", example))]
 #[serde(rename_all = "camelCase")]
 pub struct VolumeConfig {
     pub kind: VolumeKind,
     #[cfg_attr(feature = "full", oai(nullable))]
     pub endpoint: Option<String>,
     pub bucket: String,
+    /// An empty root prefix or a relative directory path ending in '/', at most 1024 bytes.
     pub prefix: String,
     pub region: String,
     /// The path of the secret that holds the static AWS keys.
     pub auth: String,
+}
+
+#[cfg(feature = "full")]
+impl poem_openapi::types::Example for VolumeConfig {
+    fn example() -> Self {
+        Self {
+            kind: VolumeKind::S3,
+            endpoint: None,
+            bucket: "example-bucket".into(),
+            prefix: "corpus/".into(),
+            region: "us-east-1".into(),
+            auth: "corpus-reader".into(),
+        }
+    }
 }
 
 impl std::fmt::Debug for VolumeConfig {
@@ -68,6 +83,7 @@ declare_structs! {
     }
 
     pub struct VolumeUpdate {
+        /// The current revision, in the inclusive range 0..=9223372036854775807.
         pub current_revision: VolumeRevision,
         pub config: VolumeConfig,
     }

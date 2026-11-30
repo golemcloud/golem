@@ -11310,6 +11310,7 @@ paths:
           type: integer
           format: uint64
         in: query
+        description: The current revision, in the inclusive range 0..=9223372036854775807.
         required: true
         deprecated: false
         explode: true
@@ -23098,11 +23099,19 @@ components:
           type: string
         prefix:
           type: string
+          description: An empty root prefix or a relative directory path ending in '/', at most 1024 bytes.
         region:
           type: string
         auth:
           type: string
           description: The path of the secret that holds the static AWS keys.
+      example:
+        auth: corpus-reader
+        bucket: example-bucket
+        endpoint: null
+        kind: s3
+        prefix: corpus/
+        region: us-east-1
     VolumeCreation:
       type: object
       title: VolumeCreation
@@ -23128,6 +23137,7 @@ components:
         currentRevision:
           type: integer
           format: uint64
+          description: The current revision, in the inclusive range 0..=9223372036854775807.
         config:
           $ref: '#/components/schemas/VolumeConfig'
   securitySchemes:

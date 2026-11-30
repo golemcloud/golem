@@ -10,12 +10,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{Deps, PostgresDb, test_r_get_dep_tags_postgres_variant};
+use super::{Deps, PostgresDb, PostgresTlsDb, test_r_get_dep_tags_postgres_variant};
 use crate::repo::{common, volumes};
 use golem_common::config::DbConfig;
 use test_r::{inherit_test_dep, test};
 
 inherit_test_dep!(PostgresDb);
+inherit_test_dep!(PostgresTlsDb);
 
 #[test]
 async fn volume_catalog_revisions(#[dimension(postgres_variant)] deps: &Deps) {
@@ -24,5 +25,10 @@ async fn volume_catalog_revisions(#[dimension(postgres_variant)] deps: &Deps) {
 
 #[test]
 async fn volume_catalog_rest(db: &PostgresDb) {
+    volumes::volume_catalog_rest(DbConfig::Postgres(db.config.clone())).await;
+}
+
+#[test]
+async fn volume_catalog_rest_tls(db: &PostgresTlsDb) {
     volumes::volume_catalog_rest(DbConfig::Postgres(db.config.clone())).await;
 }

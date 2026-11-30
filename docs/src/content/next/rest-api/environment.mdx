@@ -7420,12 +7420,12 @@ Path|Method|Protected
     "name": "string",
     "revision": 0,
     "config": {
+      "auth": "corpus-reader",
+      "bucket": "example-bucket",
+      "endpoint": null,
       "kind": "s3",
-      "endpoint": "string",
-      "bucket": "string",
-      "prefix": "string",
-      "region": "string",
-      "auth": "string"
+      "prefix": "corpus/",
+      "region": "us-east-1"
     }
   }
 ]
@@ -7442,12 +7442,12 @@ Path|Method|Protected
 {
   "name": "string",
   "config": {
+    "auth": "corpus-reader",
+    "bucket": "example-bucket",
+    "endpoint": null,
     "kind": "s3",
-    "endpoint": "string",
-    "bucket": "string",
-    "prefix": "string",
-    "region": "string",
-    "auth": "string"
+    "prefix": "corpus/",
+    "region": "us-east-1"
   }
 }
 ```
@@ -7461,12 +7461,12 @@ Path|Method|Protected
   "name": "string",
   "revision": 0,
   "config": {
+    "auth": "corpus-reader",
+    "bucket": "example-bucket",
+    "endpoint": null,
     "kind": "s3",
-    "endpoint": "string",
-    "bucket": "string",
-    "prefix": "string",
-    "region": "string",
-    "auth": "string"
+    "prefix": "corpus/",
+    "region": "us-east-1"
   }
 }
 ```
@@ -7486,12 +7486,12 @@ Path|Method|Protected
   "name": "string",
   "revision": 0,
   "config": {
+    "auth": "corpus-reader",
+    "bucket": "example-bucket",
+    "endpoint": null,
     "kind": "s3",
-    "endpoint": "string",
-    "bucket": "string",
-    "prefix": "string",
-    "region": "string",
-    "auth": "string"
+    "prefix": "corpus/",
+    "region": "us-east-1"
   }
 }
 ```
@@ -7513,12 +7513,12 @@ id|string|Yes|-
 {
   "currentRevision": 0,
   "config": {
+    "auth": "corpus-reader",
+    "bucket": "example-bucket",
+    "endpoint": null,
     "kind": "s3",
-    "endpoint": "string",
-    "bucket": "string",
-    "prefix": "string",
-    "region": "string",
-    "auth": "string"
+    "prefix": "corpus/",
+    "region": "us-east-1"
   }
 }
 ```
@@ -7553,7 +7553,7 @@ Path|Method|Protected
 Name|Type|Required|Description
 ---|---|---|---
 id|string|Yes|-
-revision|integer|Yes|-
+revision|integer|Yes|The current revision, in the inclusive range 0..=9223372036854775807.
 ## Environment API Errors
 Status Code|Description|Body
 ---|---|---

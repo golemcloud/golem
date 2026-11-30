@@ -13,6 +13,7 @@
 use super::remote_releases::{create_app_and_environment, create_registry_user, registry_client};
 use super::{Output, TestContext};
 use crate::Tracing;
+use futures_util::{TryStreamExt, stream};
 use golem_cli::command::VolumeTargetArgs;
 use golem_cli::fs;
 use golem_cli::versions::sdk::MANIFEST;
@@ -21,11 +22,13 @@ use golem_client::model::AgentSecretCreation;
 use golem_common::model::agent_secret::AgentSecretPath;
 use golem_common::schema::{NamedFieldType, SchemaGraph, SchemaType, SchemaValue};
 use serde_json::{Value, json};
-use std::time::Duration;
-use test_r::{inherit_test_dep, test};
+use test_r::inherit_test_dep;
 use url::Url;
 
 inherit_test_dep!(Tracing);
+
+#[cfg(test)]
+mod tests;
 
 const KEYS: [(&str, &str); 3] = [
     ("accessKeyId", "fixture-volume-access-key"),
@@ -48,59 +51,84 @@ fn single_json(output: Output) -> Value {
     documents.remove(0)
 }
 
-#[test]
-async fn volume_catalog_cli_round_trip(_tracing: &Tracing) -> anyhow::Result<()> {
-    let mut ctx = TestContext::new();
-    ctx.start_server().await;
-    tokio::time::timeout(Duration::from_secs(120), exercise_catalog(ctx)).await?
-}
-
 async fn exercise_catalog(ctx: TestContext) -> anyhow::Result<()> {
     let base = Url::parse(&format!("http://localhost:{}", ctx.router_port()))?;
     let admin = registry_client(&base, golem_client::LOCAL_WELL_KNOWN_TOKEN);
     let user = create_registry_user(&admin, &base, "volume-user").await?;
     let (app, environment) = create_app_and_environment(&user, "volume-catalog").await?;
-    fs::write_str(
-        ctx.cwd_path_join("golem.yaml"),
-        format!(
-            "manifestVersion: {MANIFEST}\napp: {}\nenvironments:\n  {}:\n    server:\n      url: {base}\n      workerUrl: {base}\n      allowInsecure: true\n      auth:\n        staticToken: {}\n",
-            app.name.0,
-            environment.name.0,
-            user.token.secret(),
-        ),
-    )?;
+    let write_manifest = |app_name: &str, env_name: &str| {
+        fs::write_str(
+            ctx.cwd_path_join("golem.yaml"),
+            format!(
+                "manifestVersion: {MANIFEST}\napp: {}\nenvironments:\n  {}:\n    server:\n      url: {base}\n      workerUrl: {base}\n      allowInsecure: true\n      auth:\n        staticToken: {}\n",
+                app_name,
+                env_name,
+                user.token.secret(),
+            ),
+        )
+    };
     let env = environment.name.0.as_str();
 
     let client = registry_client(&base, user.token.secret());
-    for path in ["corpus-reader", "archive-reader"] {
-        client
-            .create_agent_secret(
-                &environment.id.0,
-                &AgentSecretCreation {
-                    path: AgentSecretPath(vec![path.to_string()]),
-                    secret_type: SchemaGraph::anonymous(SchemaType::record(
-                        KEYS.iter()
-                            .map(|(name, _)| NamedFieldType {
-                                name: (*name).into(),
-                                body: SchemaType::string(),
-                                metadata: Default::default(),
-                            })
-                            .collect(),
-                    )),
-                    secret_value: Some(
-                        SchemaValue::Record {
-                            fields: KEYS
-                                .iter()
-                                .map(|(_, value)| SchemaValue::String((*value).into()))
+    let missing_app = "missing-volume-app";
+    write_manifest(missing_app, env)?;
+    let failure = ctx.cli(["volume", "list"]).await;
+    assert!(!failure.success());
+    assert!(failure.stdout_contains(format!("Application {missing_app} not found")));
+    let applications = client.list_account_applications(&app.account_id.0).await?;
+    assert!(
+        applications
+            .values
+            .iter()
+            .all(|app| app.name.0 != missing_app)
+    );
+
+    let missing_env = "missing-volume-env";
+    write_manifest(&app.name.0, missing_env)?;
+    let failure = ctx.cli(["-E", missing_env, "volume", "list"]).await;
+    assert!(!failure.success());
+    assert!(failure.stdout_contains(format!("Environment {missing_env} not found")));
+    let environments = client.list_application_environments(&app.id.0).await?;
+    assert!(
+        environments
+            .values
+            .iter()
+            .all(|env| env.name.0 != missing_env)
+    );
+    write_manifest(&app.name.0, env)?;
+
+    stream::iter(["corpus-reader", "archive-reader"].map(Ok))
+        .try_for_each(|path| async {
+            client
+                .create_agent_secret(
+                    &environment.id.0,
+                    &AgentSecretCreation {
+                        path: AgentSecretPath(vec![path.to_string()]),
+                        secret_type: SchemaGraph::anonymous(SchemaType::record(
+                            KEYS.iter()
+                                .map(|(name, _)| NamedFieldType {
+                                    name: (*name).into(),
+                                    body: SchemaType::string(),
+                                    metadata: Default::default(),
+                                })
                                 .collect(),
-                        }
-                        .try_into()
-                        .unwrap(),
-                    ),
-                },
-            )
-            .await?;
-    }
+                        )),
+                        secret_value: Some(
+                            SchemaValue::Record {
+                                fields: KEYS
+                                    .iter()
+                                    .map(|(_, value)| SchemaValue::String((*value).into()))
+                                    .collect(),
+                            }
+                            .try_into()
+                            .unwrap(),
+                        ),
+                    },
+                )
+                .await?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?;
     let created = single_json(
         ctx.cli([
             "-E",
@@ -190,13 +218,42 @@ async fn exercise_catalog(ctx: TestContext) -> anyhow::Result<()> {
     assert!(!failure.success());
     assert_value_free(&failure);
 
+    let updated = single_json(
+        ctx.cli([
+            "-E",
+            env,
+            "--format",
+            "json",
+            "volume",
+            "update",
+            "corpus",
+            "--bucket",
+            "final-bucket",
+            "--region",
+            "ap-southeast-2",
+            "--auth",
+            "corpus-reader",
+        ])
+        .await,
+    );
+    let expected_config = json!({"kind":"s3","bucket":"final-bucket","auth":"corpus-reader","endpoint":null,"prefix":"","region":"ap-southeast-2"});
+    assert_eq!(updated["id"], created["id"]);
+    assert_eq!(updated["revision"], 2);
+    assert_eq!(updated["config"], expected_config);
+
+    let text_list = ctx.cli(["-E", env, "volume", "list"]).await;
+    assert!(text_list.success_or_dump());
+    assert!(text_list.stdout_contains_row_with_cells(&["corpus", "2", "final-bucket"]));
+    assert_value_free(&text_list);
+
     let listed = single_json(
         ctx.cli(["-E", env, "--format", "json", "volume", "list"])
             .await,
     );
     assert_eq!(listed["volumes"].as_array().unwrap().len(), 1);
     assert_eq!(listed["volumes"][0]["config"], expected_config);
-    assert_eq!(listed["volumes"][0]["revision"], 1);
+    assert_eq!(listed["volumes"][0]["revision"], 2);
+    assert_eq!(listed["volumes"][0]["id"], created["id"]);
     let deleted = single_json(
         ctx.cli(["-E", env, "--format", "json", "volume", "delete", "corpus"])
             .await,

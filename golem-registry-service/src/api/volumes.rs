@@ -18,15 +18,18 @@ use crate::services::{
     volume::{VolumeError, VolumeService},
 };
 use golem_common::base_model::volume::{
-    Volume, VolumeConfig, VolumeCreation, VolumeId, VolumeKind, VolumeRevision, VolumeUpdate,
+    Volume, VolumeConfig, VolumeCreation, VolumeId, VolumeRevision, VolumeUpdate,
 };
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::poem::NoContentResponse;
-use golem_service_base::{api_tags::ApiTags, model::auth::GolemSecurityScheme};
+use golem_service_base::{
+    api_tags::ApiTags,
+    model::auth::{AuthorizationError, GolemSecurityScheme},
+};
 use poem::{Endpoint, EndpointExt, IntoEndpoint, IntoResponse, Response};
 use poem_openapi::{
     OpenApi,
-    error::ParseRequestPayloadError,
+    error::{ParseParamError, ParseRequestPayloadError},
     param::{Path, Query},
     payload::Json,
     types::Example,
@@ -56,6 +59,18 @@ fn checked_revision(revision: VolumeRevision) -> ApiResult<VolumeRevision> {
     })
 }
 
+fn with_safe_volume_delete_query(endpoint: impl IntoEndpoint) -> impl Endpoint<Output = Response> {
+    endpoint
+        .into_endpoint()
+        .catch_error(|_: ParseParamError| async {
+            ApiError::bad_request(
+                "INVALID_VOLUME",
+                "Invalid volume delete parameters".to_string(),
+            )
+            .into_response()
+        })
+}
+
 #[derive(poem_openapi::NewType)]
 #[oai(
     example,
@@ -72,14 +87,7 @@ impl Example for UpdatedVolume {
             environment_id: EnvironmentId(uuid::Uuid::from_u128(2)),
             name: "corpus".into(),
             revision: VolumeRevision::new(1).unwrap(),
-            config: VolumeConfig {
-                kind: VolumeKind::S3,
-                endpoint: None,
-                bucket: "example-bucket".into(),
-                prefix: "corpus/".into(),
-                region: "us-east-1".into(),
-                auth: "corpus-reader".into(),
-            },
+            config: VolumeConfig::example(),
         })
     }
 }
@@ -167,6 +175,7 @@ impl VolumesApi {
     #[oai(
         path = "/envs/:environment_id/volumes/:name",
         method = "delete",
+        transform = "with_safe_volume_delete_query",
         operation_id = "delete_volume"
     )]
     async fn delete_volume(
@@ -174,6 +183,7 @@ impl VolumesApi {
         environment_id: Path<EnvironmentId>,
         name: Path<String>,
         id: Query<VolumeId>,
+        /// The current revision, in the inclusive range 0..=9223372036854775807.
         revision: Query<VolumeRevision>,
         token: GolemSecurityScheme,
     ) -> ApiResult<NoContentResponse> {
@@ -197,10 +207,17 @@ impl From<VolumeError> for ApiError {
         match error {
             VolumeError::InvalidName
             | VolumeError::InvalidConfig
+            | VolumeError::InvalidPrefix
             | VolumeError::InvalidAuth
             | VolumeError::InvalidEndpoint => Self::bad_request("INVALID_VOLUME", message),
             VolumeError::NotFound => Self::not_found("VOLUME_NOT_FOUND", message),
             VolumeError::Environment(error) => error.into(),
+            VolumeError::Unauthorized(AuthorizationError::PermissionNotAllowed(_)) => {
+                Self::forbidden(
+                    golem_common::base_model::api::error_code::AUTH_FORBIDDEN,
+                    "Volume permission denied".to_string(),
+                )
+            }
             VolumeError::Unauthorized(error) => error.into(),
             VolumeError::Repository(VolumeRepoError::NameConflict) => {
                 Self::conflict("VOLUME_ALREADY_EXISTS", message)

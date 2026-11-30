@@ -24,7 +24,10 @@ use std::sync::Arc;
 pub async fn handle_command(ctx: &Arc<Context>, command: VolumeSubcommand) -> anyhow::Result<()> {
     let environment = ctx
         .environment_handler()
-        .resolve_environment(EnvironmentResolveMode::Any)
+        .resolve_environment_with_manifest_creation(
+            EnvironmentResolveMode::Any,
+            !matches!(command, VolumeSubcommand::List),
+        )
         .await?;
     let env = &environment.environment_id.0;
     let client = &ctx.golem_clients().await?.environment;

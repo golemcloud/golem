@@ -14664,6 +14664,7 @@ paths:
         style: form
       - in: query
         name: revision
+        description: The current revision, in the inclusive range 0..=9223372036854775807.
         required: true
         deprecated: false
         schema:
@@ -32106,6 +32107,13 @@ components:
       - revision
       - config
     VolumeConfig:
+      example:
+        auth: corpus-reader
+        bucket: example-bucket
+        endpoint: null
+        kind: s3
+        prefix: corpus/
+        region: us-east-1
       title: VolumeConfig
       description: The storage target and credential reference for one volume revision.
       type: object
@@ -32118,6 +32126,7 @@ components:
         bucket:
           type: string
         prefix:
+          description: An empty root prefix or a relative directory path ending in '/', at most 1024 bytes.
           type: string
         region:
           type: string
@@ -32150,6 +32159,7 @@ components:
       type: object
       properties:
         currentRevision:
+          description: The current revision, in the inclusive range 0..=9223372036854775807.
           type: integer
           format: uint64
         config:
