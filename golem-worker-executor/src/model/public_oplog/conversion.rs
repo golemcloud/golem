@@ -13,7 +13,9 @@
 // limitations under the License.
 
 use super::*;
-use crate::services::oplog::{OplogPayloadDownloadError, UnreadableOplog};
+use crate::services::oplog::{
+    OplogPayloadDownloadError, OplogReadError, OplogReadSource, UnreadableOplog,
+};
 use golem_common::model::durable_stream::StreamSessionRecord;
 use golem_common::model::oplog::payload::types::{
     PublicRpcResponse, PublicToolOperationTerminal, RecordedRpcResult, RecordedToolResult,
@@ -107,6 +109,9 @@ impl From<PublicEntryError> for WorkerExecutorError {
     }
 }
 
+/// The value of the remote result that `reference` names, for the terminal at `terminal`. A read
+/// of the referenced entry or of its payload keeps its class. Any other failure is corrupt history
+/// at the terminal; its text shows no stored value.
 async fn public_remote_result(
     reference: &RemoteResultReference,
     terminal: OplogIndex,
@@ -114,47 +119,70 @@ async fn public_remote_result(
     oplog_service: &Arc<dyn OplogService>,
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
-) -> Result<SchemaValue, String> {
-    if reference.index >= terminal {
-        return Err("remote result reference must precede its terminal".into());
+) -> Result<SchemaValue, PublicEntryError> {
+    let corrupt = |detail: String| {
+        PublicEntryError::Unreadable(UnreadableOplog::new(
+            &owned_agent_id.agent_id,
+            OplogReadError::corruption(
+                OplogReadSource::Other("public remote result"),
+                format!("invalid remote result at oplog index {terminal}: {detail}"),
+            ),
+        ))
+    };
+    let index = reference.index;
+    if index >= terminal {
+        return Err(corrupt(format!(
+            "reference {index} does not precede its terminal"
+        )));
     }
     let entry = oplog_service
-        .read_exact(owned_agent_id, agent_mode, reference.index, 1)
-        .await
-        .map_err(|error| error.to_string())?
-        .remove(&reference.index)
-        .ok_or_else(|| format!("missing remote result {}", reference.index))?;
+        .read_exact(owned_agent_id, agent_mode, index, 1)
+        .await?
+        .remove(&index)
+        .ok_or_else(|| corrupt(format!("referenced entry {index} is missing")))?;
     let OplogEntry::StreamSession {
         record,
         entity_parent_start_index,
         ..
     } = entry
     else {
-        return Err("remote result reference is not a session record".into());
+        return Err(corrupt(format!(
+            "reference {index} is not a session record"
+        )));
     };
     if entity_parent_start_index != parent {
-        return Err("remote result reference names another entity".into());
+        return Err(corrupt(format!("reference {index} names another entity")));
     }
     let record: StreamSessionRecord = oplog_service
         .download_payload(owned_agent_id, agent_mode, record)
-        .await?;
+        .await
+        .map_err(|error| PublicEntryError::unreadable(owned_agent_id, index, error))?;
     if !record.has_supported_format() {
-        return Err("unsupported remote result format".into());
+        return Err(corrupt(format!(
+            "reference {index} has an unsupported format"
+        )));
     }
     let StreamSessionRecord::RemoteResult(record) = record else {
-        return Err("remote result reference is not RemoteResult".into());
+        return Err(corrupt(format!("reference {index} is not RemoteResult")));
     };
     if record.session_key != reference.session_key {
-        return Err("remote result reference names another session".into());
+        return Err(corrupt(format!("reference {index} names another session")));
     }
+    let undecodable = || corrupt(format!("the value at {index} does not decode"));
     let value = golem_schema::proto::golem::schema::SchemaValue::decode(record.result.as_slice())
-        .map_err(|error| error.to_string())?;
+        .map_err(|_| undecodable())?;
+    let mut unknown_binding = None;
     let value =
         golem_common::schema::streaming::decode_recursive_stream_value(value, |handle, _| {
             if handle as u128 >= record.stream_mappings.len() as u128 {
-                return Err(format!("unknown remote result stream binding {handle}"));
+                unknown_binding = Some(handle);
+                return Err(String::new());
             }
             Ok(golem_common::schema::stream::SchemaValueStream::from_host_endpoint(()))
+        })
+        .map_err(|_| match unknown_binding {
+            Some(handle) => corrupt(format!("unknown stream binding {handle} at {index}")),
+            None => undecodable(),
         })?;
     Ok(crate::durable_host::durable_session::strip_streams(value))
 }
@@ -166,20 +194,21 @@ async fn public_host_response(
     oplog_service: &Arc<dyn OplogService>,
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
-) -> Result<TypedSchemaValue, String> {
+) -> Result<TypedSchemaValue, PublicEntryError> {
     match &mut response {
         HostResponse::GolemRpcInvokeAndAwait(response) => {
             if let RecordedRpcResult::Remote(reference) = &response.result {
                 let entry = oplog_service
                     .read_exact(owned_agent_id, agent_mode, start, 1)
-                    .await
-                    .map_err(|error| error.to_string())?
+                    .await?
                     .remove(&start);
                 let Some(OplogEntry::Start {
                     parent_start_index, ..
                 }) = entry
                 else {
-                    return Err("remote result response has no Start".into());
+                    return Err(PublicEntryError::Other(
+                        "remote result response has no Start".into(),
+                    ));
                 };
                 response.result = RecordedRpcResult::Inline(Ok(public_remote_result(
                     reference,
@@ -231,7 +260,7 @@ async fn public_host_response(
         }
         _ => {}
     }
-    host_response_to_public_value(response)
+    Ok(host_response_to_public_value(response)?)
 }
 
 #[async_trait]

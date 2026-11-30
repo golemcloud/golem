@@ -1005,10 +1005,18 @@ impl DurableStreamStore {
                         result,
                         ..
                     } => {
-                        let result = oplog
-                            .download_payload(result)
-                            .await
-                            .map_err(StreamStoreError::Oplog)?;
+                        let result =
+                            oplog
+                                .download_payload_classified(result)
+                                .await
+                                .map_err(|error| {
+                                    UnreadableOplog::of_payload(
+                                        producer,
+                                        "invocation result",
+                                        oplog_index,
+                                        error,
+                                    )
+                                })?;
                         let session = StreamRegistrationInvocation::Local(invocation_id).qualify(
                             environment_id,
                             producer,

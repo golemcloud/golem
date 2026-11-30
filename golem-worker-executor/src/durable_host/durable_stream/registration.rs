@@ -746,11 +746,7 @@ impl DurableStreamStore {
                     result,
                     ..
                 } => {
-                    let value = self
-                        .oplog
-                        .download_payload(result)
-                        .await
-                        .map_err(StreamStoreError::Oplog)?;
+                    let value = self.download_result_payload(oplog_index, result).await?;
                     index
                         .invocation_results
                         .insert(result_session_key.clone(), oplog_index);
@@ -856,11 +852,8 @@ impl DurableStreamStore {
             let OplogEntry::StreamSession { record, .. } = self.oplog.read(index).await? else {
                 return Err(StreamStoreError::RegistrationDivergence);
             };
-            let StreamSessionRecord::RemoteResult(record) = self
-                .oplog
-                .download_payload(record)
-                .await
-                .map_err(StreamStoreError::Oplog)?
+            let StreamSessionRecord::RemoteResult(record) =
+                self.download_result_payload(index, record).await?
             else {
                 return Err(StreamStoreError::RegistrationDivergence);
             };
@@ -891,11 +884,7 @@ impl DurableStreamStore {
         {
             return Err(StreamStoreError::RegistrationDivergence);
         }
-        let recorded = self
-            .oplog
-            .download_payload(result)
-            .await
-            .map_err(StreamStoreError::Oplog)?;
+        let recorded = self.download_result_payload(index, result).await?;
         if &recorded != expected {
             return Err(StreamStoreError::RegistrationDivergence);
         }
@@ -987,7 +976,7 @@ impl DurableStreamStore {
 
     /// Downloads the payload of the invocation result entry at `index`. A failed download keeps
     /// whether a later read can pass.
-    async fn download_result_payload<
+    pub(super) async fn download_result_payload<
         T: desert_rust::BinaryCodec + std::fmt::Debug + Clone + PartialEq + Send + Sync + 'static,
     >(
         &self,

@@ -140,20 +140,25 @@ pub async fn resolve_finished_result(
         FinishedResult::Returned(index) => {
             let result = read_invocation_returned(reader, terminal, invocation_id, index).await?;
             let result = reader.download(result).await?;
+            // The decoder text can hold a stored value, so the error names only the entry.
+            let undecodable = || anyhow::anyhow!("the returned value at {index} does not decode");
             let value =
                 golem_schema::proto::golem::schema::SchemaValue::decode(result.value.as_slice())
-                    .map_err(|error| {
-                        anyhow::anyhow!("invalid returned value at {index}: {error}")
-                    })?;
+                    .map_err(|_| undecodable())?;
+            let mut unknown_binding = None;
             let value = decode_recursive_stream_value(value, |handle, _| {
                 if handle as u128 >= result.stream_bindings.len() as u128 {
-                    return Err(format!(
-                        "unknown returned stream binding {handle} at {index}"
-                    ));
+                    unknown_binding = Some(handle);
+                    return Err(String::new());
                 }
                 Ok(SchemaValueStream::from_host_endpoint(()))
             })
-            .map_err(anyhow::Error::msg)?;
+            .map_err(|_| match unknown_binding {
+                Some(handle) => {
+                    anyhow::anyhow!("unknown returned stream binding {handle} at {index}")
+                }
+                None => undecodable(),
+            })?;
             Ok(AgentInvocationResult::AgentMethod {
                 output: strip_streams(value),
             })
@@ -431,5 +436,46 @@ mod tests {
         );
         assert!(detail.contains("another invocation"), "{detail}");
         assert!(!detail.contains("987654321"), "{detail}");
+    }
+
+    #[test]
+    async fn a_malformed_returned_scalar_is_corrupt_without_its_value() {
+        use golem_schema::proto::golem::schema::{SchemaValue as ProtoSchemaValue, schema_value};
+
+        let mut entry = returned(42, SchemaValue::Tuple { elements: vec![] }, 0);
+        let OplogEntry::AgentInvocationReturned { result, .. } = &mut entry else {
+            unreachable!()
+        };
+        // 55296 is a surrogate, not a char; the decoder names it in its error text.
+        *result = OplogPayload::Inline(Box::new(ReturnedValue {
+            value: ProtoSchemaValue {
+                value: Some(schema_value::Value::CharValue(55_296)),
+            }
+            .encode_to_vec(),
+            stream_bindings: vec![],
+        }));
+        let error = resolve_finished_result(
+            &Reader(entry),
+            OplogIndex::from_u64(20),
+            Uuid::from_u128(42).into(),
+            FinishedResult::Returned(OplogIndex::from_u64(10)),
+        )
+        .await
+        .unwrap_err();
+        let unreadable = unreadable_invocation_result(
+            &AgentId::from_parts(7, 1628),
+            OplogIndex::from_u64(20),
+            OplogIndex::from_u64(10),
+            error,
+        );
+        let OplogReadError::Corruption { detail, .. } = &unreadable.error else {
+            panic!("a malformed value is corrupt history, got {unreadable:?}");
+        };
+        assert_eq!(unreadable.agent_id, AgentId::from_parts(7, 1628));
+        assert_eq!(
+            detail,
+            "invalid invocation result at oplog index 20: the returned value at 10 does not decode"
+        );
+        assert!(!unreadable.to_string().contains("55296"), "{unreadable}");
     }
 }
