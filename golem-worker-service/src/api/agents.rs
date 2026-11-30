@@ -6,7 +6,6 @@ use crate::metrics::{ActiveHttpApiStream, HttpApiStreamKind};
 use crate::model::WorkersMetadataResponse;
 use crate::service::auth::AuthService;
 use crate::service::worker::WorkerService;
-use chrono::{DateTime, Utc};
 use golem_common::base_model::api;
 use golem_common::model::agent::AgentConfigEntryDto;
 use golem_common::model::agent::AgentTypeName;
@@ -17,6 +16,7 @@ use golem_common::model::invocation_session_public::{
     INVOCATION_SESSION_SUBPROTOCOL, PublicErrorCode,
 };
 use golem_common::model::oplog::OplogIndex;
+use golem_common::model::poem::datetime::OpenApiTimestamp;
 use golem_common::model::tool::SerializableToolRpcError;
 use golem_common::model::{
     AgentFilter, AgentFingerprint, AgentId, IdempotencyKey, InvocationId, OwnedInvocationId,
@@ -423,7 +423,7 @@ impl AgentsApi {
         })
     }
 
-    /// Invoke a tool on an existing agent or a fresh ephemeral component owner
+    /// Invoke a tool on an existing agent or a fresh component baseline owner
     ///
     /// Uses normal invocation permissions, queueing and idempotency. Byte stdin, stdout and stderr
     /// require an attached invocation session rather than this scalar endpoint.
@@ -446,7 +446,6 @@ impl AgentsApi {
             tool_name = %request.tool_name,
             idempotency_key = idempotency_key.0.as_ref().map(|key| key.value.clone())
         );
-        let accepting = !matches!(request.mode, NativeToolInvocationMode::Lookup);
         let response = self
             .worker_service
             .invoke_tool_rest(
@@ -460,17 +459,10 @@ impl AgentsApi {
             .await
             .map_err(Into::into);
         record.result(response).map(|result| {
-            let (invocation_id, environment_id) = if accepting {
-                (
-                    Some(invocation_id_header(
-                        &result.agent_id,
-                        result.idempotency_key,
-                    )),
-                    Some(environment_id.0.to_string()),
-                )
-            } else {
-                (None, None)
-            };
+            let (invocation_id, environment_id) = (
+                Some(result.invocation_id.clone()),
+                Some(environment_id.0.to_string()),
+            );
             InvokeToolResponse::Ok(Json(result), invocation_id, environment_id)
         })
     }
@@ -641,7 +633,7 @@ pub struct AgentInvocationRequest {
     pub method: String,
     pub method_parameters: ExternalSchemaValue,
     pub mode: AgentInvocationMode,
-    pub schedule_at: Option<DateTime<Utc>>,
+    pub schedule_at: Option<OpenApiTimestamp>,
     pub expected_fingerprint: Option<AgentFingerprint>,
 }
 
@@ -660,8 +652,8 @@ pub struct AgentInvocationResult {
 }
 
 /// Select exactly one target: `agentId` for an existing real owner, or `componentId`
-/// for a fresh ephemeral owner using that deployed component's baseline without constructing an agent.
-/// Input is required for await and schedule, and forbidden for lookup.
+/// for a fresh owner using that deployed component's baseline without constructing an agent.
+/// Component tools use durable owners; host tools use ephemeral owners. Input is required.
 #[derive(Debug, Clone, Serialize, Deserialize, Object)]
 #[oai(rename_all = "camelCase")]
 #[serde(rename_all = "camelCase")]
@@ -672,7 +664,7 @@ pub struct NativeToolInvocationRequest {
     pub command_path: Vec<String>,
     pub input: Option<ExternalTypedSchemaValue>,
     pub mode: NativeToolInvocationMode,
-    pub schedule_at: Option<DateTime<Utc>>,
+    pub schedule_at: Option<OpenApiTimestamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Object)]
@@ -699,7 +691,6 @@ pub struct NativeToolDefinition {
 pub enum NativeToolInvocationMode {
     Await,
     Schedule,
-    Lookup,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Object)]
@@ -726,6 +717,7 @@ pub enum NativeToolResult {
 #[oai(rename_all = "camelCase")]
 #[serde(rename_all = "camelCase")]
 pub struct NativeToolInvocationResponse {
+    pub invocation_id: String,
     pub agent_id: AgentId,
     pub idempotency_key: InvocationId,
     pub result: Option<NativeToolResult>,
@@ -774,8 +766,8 @@ mod websocket_limit_tests;
 #[cfg(test)]
 mod tests {
     use super::{AgentInvocationRequest, CreateAgentRequest};
-    use chrono::{TimeZone, Utc};
     use golem_common::schema::{SchemaValue, SecretValuePayload};
+    use jiff::Timestamp;
     use poem_openapi::types::{ParseFromJSON, ToJSON};
     use serde_json::{Value, json};
     use test_r::test;
@@ -857,7 +849,7 @@ mod tests {
             secret_id: Uuid::nil(),
             config_key: None,
             version: 1,
-            resolved_at: Utc.timestamp_opt(0, 0).unwrap(),
+            resolved_at: Timestamp::new(0, 0).unwrap(),
             category: None,
         }))
         .unwrap();

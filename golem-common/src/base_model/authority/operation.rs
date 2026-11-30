@@ -15,10 +15,10 @@
 use super::{
     AccountDomainRegistrationVerb, AccountUsageVerb, AccountVerb, AgentTarget, AgentVerb,
     ApplicationVerb, ArtifactVerb, BlobVerb, CardVerb, Class, DomainVerb,
-    EnvironmentDomainRegistrationVerb, EnvironmentVerb, FilesystemVerb, InvocationVerb, KvVerb,
-    NetworkVerb, OplogVerb, OwnerKind, PackageVerb, PrincipalSecretVerb, PromiseVerb, ProtocolVerb,
-    QuotaVerb, RdbmsVerb, Resource, ResourceKind, SecretVerb, Target, TargetKind, ToolTarget,
-    ToolVerb, Verb, WebhookVerb,
+    EnvironmentDomainRegistrationVerb, EnvironmentVerb, FilesystemVerb, InvocationOwner,
+    InvocationTarget, InvocationVerb, KvVerb, NetworkVerb, OplogVerb, OwnerKind, PackageVerb,
+    PrincipalSecretVerb, PromiseVerb, ProtocolVerb, QuotaVerb, RdbmsVerb, Resource, ResourceKind,
+    SecretVerb, Target, TargetKind, ToolTarget, ToolVerb, Verb, WebhookVerb,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
@@ -34,11 +34,88 @@ pub struct PartShape {
     pub owners: &'static [OwnerKind],
 }
 
+/// What two parts of one operation must have in common. The numbers are part positions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartLink {
+    /// The invocation of the first part is owned by the agent or the tool of the second part.
+    OwnedBy(usize, usize),
+    /// The agent of the first part and the tool of the second part are in one environment.
+    SameEnvironment(usize, usize),
+    /// Both parts name one target.
+    SameTarget(usize, usize),
+}
+
+impl PartLink {
+    /// Whether `parts` have what this link asks for. A part that is missing, or whose target has
+    /// another kind than the link compares, does not have it.
+    pub fn holds(self, parts: &[OperationPart]) -> bool {
+        let target = |index: usize| parts.get(index).map(|part| &part.target);
+        match self {
+            PartLink::OwnedBy(invocation, owner) => match (target(invocation), target(owner)) {
+                (
+                    Some(Target::Invocation(InvocationTarget {
+                        owner: InvocationOwner::Agent(owner),
+                        ..
+                    })),
+                    Some(Target::Agent(agent)),
+                ) => owner == agent,
+                (
+                    Some(Target::Invocation(InvocationTarget {
+                        owner: InvocationOwner::Tool(owner),
+                        ..
+                    })),
+                    Some(Target::Tool(tool)),
+                ) => owner == tool,
+                _ => false,
+            },
+            PartLink::SameEnvironment(agent, tool) => match (target(agent), target(tool)) {
+                (Some(Target::Agent(agent)), Some(Target::Tool(tool))) => {
+                    agent.environment_id == tool.environment_id
+                }
+                _ => false,
+            },
+            PartLink::SameTarget(first, second) => match (target(first), target(second)) {
+                (Some(first), Some(second)) => first == second,
+                _ => false,
+            },
+        }
+    }
+}
+
+impl Display for PartLink {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PartLink::OwnedBy(invocation, owner) => write!(
+                f,
+                "the invocation of part {invocation} to be owned by the target of part {owner}"
+            ),
+            PartLink::SameEnvironment(agent, tool) => write!(
+                f,
+                "the agent of part {agent} and the tool of part {tool} to be in one environment"
+            ),
+            PartLink::SameTarget(first, second) => {
+                write!(f, "parts {first} and {second} to name one target")
+            }
+        }
+    }
+}
+
 /// Defines [`CatalogOperation`] and the parts of each operation.
 ///
 /// The binary encoding of an operation is its position in this list. Add new operations at the
-/// end of the list, never in the middle. The catalog's golden file test fails on any other change.
+/// end of the list, never in the middle, and then at the end of the operations in
+/// `encoding.order.txt`. A test fails when a recorded operation moves, goes or changes its name,
+/// and the catalog's golden file shows every change in review.
+///
+/// `linked by` names what the parts of one operation must have in common (see [`PartLink`]).
+/// `rows` names the operation that decides each row of a listing (see [`Operation::row`]).
 macro_rules! catalog {
+    (@row) => {
+        None
+    };
+    (@row $row:ident) => {
+        Some(CatalogOperation::$row)
+    };
     ($(
         $(#[$doc:meta])*
         $op:ident ($name:literal) => [
@@ -49,6 +126,8 @@ macro_rules! catalog {
                 $(owned by [$($owner:ident),+])?
             )),* $(,)?
         ]
+        $(linked by [$($link:ident($first:literal, $second:literal)),+])?
+        $(rows $row:ident)?
     ),+ $(,)?) => {
         /// An operation of the catalog. Each operation has one or more parts, in the order in which
         /// `decide` checks them: parts whose targets are designated kinds first.
@@ -83,6 +162,20 @@ macro_rules! catalog {
                     }),*],)+
                 }
             }
+
+            /// What the parts of the operation must have in common.
+            pub fn links(self) -> &'static [PartLink] {
+                match self {
+                    $(CatalogOperation::$op => &[$($(PartLink::$link($first, $second)),+)?],)+
+                }
+            }
+
+            /// For a listing, the operation that decides each row. Other operations have none.
+            pub fn row_operation(self) -> Option<CatalogOperation> {
+                match self {
+                    $(CatalogOperation::$op => catalog!(@row $($row)?),)+
+                }
+            }
         }
     };
 }
@@ -96,20 +189,25 @@ catalog! {
     InvokeAgent("invoke-agent") => [(Verb::Agent(AgentVerb::Invoke), Method, [Agent])],
     /// A standalone tool invocation.
     InvokeTool("invoke-tool") => [(Verb::Tool(ToolVerb::Invoke), Command, [Tool])],
-    /// Hosted-exec admission: `agent : exec` on the hosting agent, then tool admission.
+    /// Hosted-exec admission: `agent : exec` on the hosting agent, then tool admission on a tool of
+    /// the agent's environment.
     HostedExec("hosted-exec") => [
         (Verb::Agent(AgentVerb::Exec), None, [Agent]),
         (Verb::Tool(ToolVerb::Invoke), Command, [Tool]),
-    ],
-    /// Retry: invocation `read` on the original, then request authority for the new request.
+    ] linked by [SameEnvironment(0, 1)],
+    /// Retry: invocation `read` on the original, then request authority for the new request, on the
+    /// agent that owns the original. The deciding service takes the method from the original's
+    /// recorded request, which no target holds.
     RetryAgentInvocation("retry-agent-invocation") => [
         (Verb::Invocation(InvocationVerb::Read), None, [Invocation] owned by [Agent]),
         (Verb::Agent(AgentVerb::Invoke), Method, [Agent]),
-    ],
+    ] linked by [OwnedBy(0, 1)],
+    /// Retry of a standalone tool invocation, on the tool that owns the original. The deciding
+    /// service takes the command from the original's recorded request, which no target holds.
     RetryToolInvocation("retry-tool-invocation") => [
         (Verb::Invocation(InvocationVerb::Read), None, [Invocation] owned by [Tool]),
         (Verb::Tool(ToolVerb::Invoke), Command, [Tool]),
-    ],
+    ] linked by [OwnedBy(0, 1)],
     /// Invocation status, result and attach.
     ReadInvocation("read-invocation") => [
         (Verb::Invocation(InvocationVerb::Read), None, [Invocation]),
@@ -122,15 +220,18 @@ catalog! {
     SendInvocationInput("send-invocation-input") => [
         (Verb::Invocation(InvocationVerb::Send), None, [Invocation]),
     ],
-    /// Invocation listing: `scope`, then `filter` on each invocation of the owner.
+    /// Invocation listing: `scope`, then `filter`, which decides each invocation of the owner as
+    /// `read-invocation`.
     ListInvocations("list-invocations") => [
         (Verb::Invocation(InvocationVerb::Read), None, [Agent, Tool, Environment]),
-    ],
+    ] rows ReadInvocation,
     /// A2A task access and cancellation, on invocation grants.
     ReadTask("read-task") => [(Verb::Invocation(InvocationVerb::Read), None, [Task])],
     CancelTask("cancel-task") => [(Verb::Invocation(InvocationVerb::Cancel), None, [Task])],
     /// Input that continues an A2A task: invocation `read` on the task, then `send` on the task's
-    /// pending input promise. No invocation grant implies the promise `send`.
+    /// pending input promise. No invocation grant implies the promise `send`. No target holds the
+    /// task's pending input promise, so the deciding service takes the promise from the task's
+    /// state.
     SendTaskInput("send-task-input") => [
         (Verb::Invocation(InvocationVerb::Read), None, [Task]),
         (Verb::Promise(PromiseVerb::Send), None, [Promise]),
@@ -152,8 +253,9 @@ catalog! {
     ReadToolInvocationOplog("read-tool-invocation-oplog") => [
         (Verb::Oplog(OplogVerb::Read), None, [Invocation] owned by [Tool]),
     ],
-    /// Agent listing: `scope`, then `filter` on each agent in this part's place.
-    ListAgents("list-agents") => [(Verb::Agent(AgentVerb::View), None, [Environment])],
+    /// Agent listing: `scope`, then `filter`, which decides each agent as `view-agent`.
+    ListAgents("list-agents") => [(Verb::Agent(AgentVerb::View), None, [Environment])]
+        rows ViewAgent,
     DeleteAgent("delete-agent") => [(Verb::Agent(AgentVerb::Delete), None, [Agent])],
     InterruptAgent("interrupt-agent") => [(Verb::Agent(AgentVerb::Interrupt), None, [Agent])],
     ResumeAgent("resume-agent") => [(Verb::Agent(AgentVerb::Resume), None, [Agent])],
@@ -298,11 +400,12 @@ catalog! {
     RevokeApiToken("revoke-api-token") => [
         (Verb::Account(AccountVerb::RevokeApiTokens), ApiToken, [Account]),
     ],
-    /// Setting or changing a resource override's expiry.
+    /// Setting or changing a resource override's expiry. Both parts name the account of the
+    /// override.
     SetOverrideExpiry("set-override-expiry") => [
         (Verb::Account(AccountVerb::SetOverrideExpiry), None, [Account]),
         (Verb::AccountUsage(AccountUsageVerb::Update), None, [Account]),
-    ],
+    ] linked by [SameTarget(0, 1)],
     /// Switching an account's spend mode; the resource is the mode.
     SetSpendMode("set-spend-mode") => [(Verb::Account(AccountVerb::SetSpendMode), Name, [Account])],
     /// `golem server status`.
@@ -400,19 +503,22 @@ catalog! {
     UpsertAgent("upsert-agent") => [(Verb::Agent(AgentVerb::Invoke), AnyOneMethod, [Agent])],
     /// Input to a standalone tool invocation, on the starting connection and every later one:
     /// invocation `send` on the invocation, then tool admission again, against the input
-    /// sender's current authority.
+    /// sender's current authority, on the tool that owns the invocation. The deciding service
+    /// takes the command from the invocation's recorded request, which no target holds.
     SendToolInput("send-tool-input") => [
         (Verb::Invocation(InvocationVerb::Send), None, [Invocation] owned by [Tool]),
         (Verb::Tool(ToolVerb::Invoke), Command, [Tool]),
-    ],
+    ] linked by [OwnedBy(0, 1)],
     /// Input to a hosted tool invocation, on the starting connection and every later one:
     /// invocation `send` on the invocation, then hosted-exec admission again, against the input
-    /// sender's current authority: `agent : exec` on the hosting agent, then `tool : invoke`.
+    /// sender's current authority: `agent : exec` on the agent that owns the invocation, then
+    /// `tool : invoke` on a tool of its environment. The deciding service takes the tool and the
+    /// command from the invocation's recorded request, which no target holds.
     SendHostedExecInput("send-hosted-exec-input") => [
         (Verb::Invocation(InvocationVerb::Send), None, [Invocation] owned by [Agent]),
         (Verb::Agent(AgentVerb::Exec), None, [Agent]),
         (Verb::Tool(ToolVerb::Invoke), Command, [Tool]),
-    ],
+    ] linked by [OwnedBy(0, 1), SameEnvironment(1, 2)],
 
     // Management: inspection, appended (the binary encoding is the position).
 
@@ -459,8 +565,9 @@ impl OperationPart {
 }
 
 /// One operation of the catalog with its parts. Every constructor, and every decoder, checks the
-/// parts against the catalog, so an operation never misses a part, adds one, or names a target or
-/// a resource of another kind.
+/// parts against the catalog, so an operation never misses a part, adds one, names a target or a
+/// resource of another kind, or has parts that name different entities where the catalog links
+/// them.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "OperationRecord", into = "OperationRecord")]
 pub struct Operation {
@@ -502,10 +609,18 @@ pub enum OperationShapeError {
         index: usize,
         actual: Option<OwnerKind>,
     },
+    #[error("{operation} needs {link}")]
+    Link {
+        operation: &'static str,
+        link: PartLink,
+    },
+    #[error("{operation} is not a listing, so it has no rows")]
+    NoRows { operation: &'static str },
 }
 
 impl Operation {
-    /// An operation whose parts match the catalog, in the catalog's order.
+    /// An operation whose parts match the catalog, in the catalog's order, and have what the
+    /// catalog's links ask for.
     pub fn new(
         name: CatalogOperation,
         parts: Vec<OperationPart>,
@@ -553,6 +668,14 @@ impl Operation {
                 }
             }
         }
+        for link in name.links() {
+            if !link.holds(&parts) {
+                return Err(OperationShapeError::Link {
+                    operation: name.name(),
+                    link: *link,
+                });
+            }
+        }
         Ok(Self { name, parts })
     }
 
@@ -594,6 +717,23 @@ impl Operation {
         )
     }
 
+    /// The decision of one row of this listing: the listing's row operation on `target`, with the
+    /// listing's resource. A row of another kind than the row operation targets is refused, and so
+    /// is every row of an operation that is not a listing.
+    pub fn row(&self, target: Target) -> Result<Operation, OperationShapeError> {
+        let row = self
+            .name
+            .row_operation()
+            .ok_or(OperationShapeError::NoRows {
+                operation: self.name.name(),
+            })?;
+        let resource = self
+            .parts
+            .first()
+            .map_or(Resource::None, |part| part.resource.clone());
+        Self::single(row, resource, target)
+    }
+
     pub fn name(&self) -> CatalogOperation {
         self.name
     }
@@ -614,9 +754,9 @@ impl Display for CatalogOperation {
 #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
 #[cfg_attr(feature = "full", desert(evolution()))]
 #[serde(rename_all = "camelCase")]
-struct OperationRecord {
-    name: CatalogOperation,
-    parts: Vec<OperationPart>,
+pub(super) struct OperationRecord {
+    pub(super) name: CatalogOperation,
+    pub(super) parts: Vec<OperationPart>,
 }
 
 impl TryFrom<OperationRecord> for Operation {

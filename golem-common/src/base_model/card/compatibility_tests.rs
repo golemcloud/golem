@@ -24,7 +24,7 @@ use crate::model::agent::AgentTypeName;
 use crate::model::card::owner::{AgentOwnerLeafPattern, AgentOwnerPattern};
 use crate::model::card::recipient::RecipientPattern;
 use crate::model::environment::EnvironmentId;
-use chrono::Utc;
+use jiff::Timestamp as JiffTimestamp;
 use test_r::core::{DynamicTestRegistration, TestProperties};
 use test_r::{add_test, test, test_gen};
 use uuid::Uuid;
@@ -93,7 +93,7 @@ fn card_with(lower: &[&str]) -> Card {
         lower_negative: Vec::new(),
         upper_positive: Vec::new(),
         upper_negative: Vec::new(),
-        created_at: Utc::now(),
+        created_at: JiffTimestamp::now(),
         expires_at: None,
         system_card: false,
         managed_by: None,
