@@ -1,0 +1,1223 @@
+// Copyright 2024-2026 Golem Cloud
+//
+// Licensed under the Golem Source License v1.1 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://license.golem.cloud/LICENSE
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::containment_tests::{Agent, GOLEM, NOW, PERSON, SHOP_PROD, World, at, network, world};
+use super::*;
+use crate::base_model::account::AccountId;
+use crate::base_model::account_path::AccountPath;
+use crate::base_model::agent::AgentTypeName;
+use crate::base_model::authority::{CardTokenId, Class, SessionRef, Verb};
+use crate::base_model::caller::{GolemSubject, Pair};
+use crate::base_model::card::{
+    CanonicalToolFlag, CanonicalToolPattern, NetworkResourcePattern, ToolIdentifier,
+    ToolInvocation, ToolInvocationValue, ToolResourcePattern, ToolValueLiteral, ToolValuePattern,
+};
+use crate::base_model::environment::EnvironmentId;
+use crate::base_model::tool::ToolName;
+use crate::base_model::{AgentFingerprint, AgentId};
+use proptest::prelude::*;
+use std::cell::Cell;
+use std::net::IpAddr;
+use test_r::test;
+use uuid::Uuid;
+
+/// Lifetimes and tombstones as the loader observed them. Every agent of the world is live with
+/// its current fingerprint unless `lifetimes` says otherwise.
+#[derive(Default)]
+struct Facts {
+    revoked: Vec<CardId>,
+    lifetimes: Vec<(AgentId, Option<AgentFingerprint>)>,
+    agents: Vec<(AgentId, AgentFingerprint)>,
+    invalid_sessions: Vec<SessionRef>,
+    card_ancestors: Vec<(CardId, Vec<CardId>)>,
+    failing_cards: Vec<CardId>,
+    failing_agents: bool,
+    failing_sessions: bool,
+    failed: Cell<bool>,
+}
+
+impl Facts {
+    fn of(world: &World) -> Self {
+        Self {
+            agents: world
+                .agents
+                .iter()
+                .map(|agent| (agent.id, agent.fingerprint))
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    fn fail<T>(&self) -> Result<T, ObservationError> {
+        self.failed.set(true);
+        Err(ObservationError("unavailable".into()))
+    }
+}
+
+impl Observations for Facts {
+    fn revoked(&self, card: &CardId) -> Result<bool, ObservationError> {
+        if self.failing_cards.contains(card) {
+            return self.fail();
+        }
+        Ok(self.revoked.contains(card))
+    }
+
+    fn agent_fingerprint(
+        &self,
+        agent_id: &AgentId,
+    ) -> Result<Option<AgentFingerprint>, ObservationError> {
+        if self.failing_agents {
+            return self.fail();
+        }
+        if let Some((_, lifetime)) = self.lifetimes.iter().find(|(id, _)| id == agent_id) {
+            return Ok(*lifetime);
+        }
+        Ok(self
+            .agents
+            .iter()
+            .find(|(id, _)| id == agent_id)
+            .map(|(_, fingerprint)| *fingerprint))
+    }
+
+    fn invocation_live(&self, _: &InvocationRef) -> Result<bool, ObservationError> {
+        Ok(true)
+    }
+
+    fn session_valid(&self, session: &SessionRef) -> Result<bool, ObservationError> {
+        if self.failing_sessions {
+            return self.fail();
+        }
+        Ok(!self.invalid_sessions.contains(session))
+    }
+
+    fn ancestors(&self, card: &CardId) -> Result<Vec<CardId>, ObservationError> {
+        match self.card_ancestors.iter().find(|(id, _)| id == card) {
+            Some((_, ancestors)) => Ok(ancestors.clone()),
+            None => self.fail(),
+        }
+    }
+}
+
+fn verb(class: Class, name: &str) -> Verb {
+    class
+        .verbs()
+        .into_iter()
+        .find(|verb| verb.name() == name)
+        .unwrap()
+}
+
+fn resource(class: Class, text: &str) -> ResourcePattern {
+    ResourcePattern::parse(class, text).unwrap()
+}
+
+fn customer() -> AccountPath {
+    "/acme/customer-1".parse().unwrap()
+}
+
+impl World {
+    fn agent_target(&self, n: usize) -> PartTarget {
+        PartTarget::Agent {
+            agent_id: self.agents[n].id,
+            fingerprint: Some(self.agents[n].fingerprint),
+        }
+    }
+
+    fn place(&self, n: usize) -> EnvironmentPlace {
+        self.environment(&EnvironmentId(Uuid::from_u128(100 + n as u128)))
+            .unwrap()
+    }
+
+    fn tool_pair(&self, tool: &str) -> Pair {
+        Pair::new(
+            GOLEM,
+            GolemSubject::Tool {
+                environment_id: EnvironmentId(Uuid::from_u128(100 + SHOP_PROD as u128)),
+                tool_name: ToolName::try_from(tool).unwrap(),
+            }
+            .to_string(),
+        )
+    }
+
+    fn invoke(&self, n: usize) -> Part {
+        Part {
+            verb: verb(Class::Agent, "invoke"),
+            target: self.agent_target(n),
+            resource: resource(Class::Agent, "answer"),
+        }
+    }
+
+    fn files(&self, n: usize, name: &str, path: &str) -> Part {
+        Part {
+            verb: verb(Class::Filesystem, name),
+            target: self.agent_target(n),
+            resource: resource(Class::Filesystem, path),
+        }
+    }
+
+    /// Adds a Chat agent to shop/prod. Its ID carries the same type tag as every other agent.
+    fn add_chat_agent(&mut self) -> usize {
+        self.agents.push(Agent {
+            id: AgentId::from_parts(7, 9),
+            fingerprint: AgentFingerprint(Uuid::from_u128(209)),
+            environment: EnvironmentId(Uuid::from_u128(100 + SHOP_PROD as u128)),
+            agent_type: "Chat",
+        });
+        self.agents.len() - 1
+    }
+}
+
+fn connect(ip: &str, port: u16) -> Part {
+    Part {
+        verb: verb(Class::Network, "connect"),
+        target: PartTarget::Account(customer()),
+        resource: ResourcePattern::Network(NetworkResourcePattern::socket_address(
+            ip.parse().unwrap(),
+            port,
+            false,
+            vec![],
+        )),
+    }
+}
+
+fn wallet(card: &Card) -> Candidate<'_> {
+    Candidate {
+        card,
+        provenance: Provenance::Wallet,
+    }
+}
+
+fn token_for(card: &Card, n: u128) -> Token {
+    Token {
+        id: CardTokenId(Uuid::from_u128(0x70c0 + n)),
+        value_hash: [0; 32],
+        card: card.id.clone(),
+        maker: None,
+        expires_at: None,
+        source_networks: vec![],
+        session: None,
+        revoked_at: None,
+    }
+}
+
+fn request(source: Option<&str>) -> Mode {
+    Mode::Request {
+        source: source.map(|ip| ip.parse::<IpAddr>().unwrap()),
+    }
+}
+
+fn run<'a>(
+    world: &World,
+    facts: &Facts,
+    principal: Option<&'a Pair>,
+    candidates: &'a [Candidate<'a>],
+    limits: &'a [Limit],
+    parts: &'a [Part],
+    mode: Mode,
+) -> Evaluation<'a> {
+    evaluate(
+        &Check {
+            principal,
+            candidates,
+            limits,
+            parts,
+            mode,
+            now: at(NOW),
+        },
+        world,
+        facts,
+    )
+}
+
+fn allows(
+    world: &World,
+    principal: Option<&Pair>,
+    candidates: &[Candidate<'_>],
+    limits: &[Limit],
+    parts: &[Part],
+) -> bool {
+    let facts = Facts::of(world);
+    matches!(
+        run(
+            world,
+            &facts,
+            principal,
+            candidates,
+            limits,
+            parts,
+            request(None)
+        ),
+        Evaluation::Allow(_)
+    )
+}
+
+fn support_ids(evaluation: &Evaluation<'_>) -> Vec<(CardId, Option<CardTokenId>)> {
+    match evaluation {
+        Evaluation::Allow(supports) => supports
+            .iter()
+            .map(|support| (support.card.id.clone(), support.token))
+            .collect(),
+        Evaluation::Deny(refusal) => panic!("denied: {refusal:?}"),
+    }
+}
+
+#[test]
+fn a_type_limit_masks_an_installed_card_and_installing_never_removes_authority() {
+    let w = world();
+    let me = w.agent_pair(0);
+    let id = w.id(0);
+    let write = w.card(
+        1,
+        &[&format!("filesystem({id}) @ {id} : write : /data/**")],
+        &[],
+    );
+    let read_only = w.card(
+        2,
+        &[&format!("filesystem({id}) @ {id} : read : /data/**")],
+        &[&format!("filesystem({id}) @ {id} : write : /data/**")],
+    );
+    let parts = [w.files(0, "write", "/data/x")];
+    let facts = Facts::of(&w);
+
+    let installed = [wallet(&write), wallet(&read_only)];
+    let evaluation = run(
+        &w,
+        &facts,
+        Some(&me),
+        &installed,
+        &[],
+        &parts,
+        request(None),
+    );
+    assert_eq!(support_ids(&evaluation), vec![(write.id.clone(), None)]);
+
+    let support = LimitTarget::AgentType {
+        environment_id: EnvironmentId(Uuid::from_u128(100 + SHOP_PROD as u128)),
+        agent_type: AgentTypeName("Support".into()),
+    };
+    let reads = Limit::new(
+        support.clone(),
+        vec![w.grant("filesystem(?agent) @ * : read : /data/**")],
+        vec![],
+    )
+    .unwrap();
+    let unchanged = write.clone();
+    assert_eq!(
+        run(
+            &w,
+            &facts,
+            Some(&me),
+            &installed,
+            std::slice::from_ref(&reads),
+            &parts,
+            request(None)
+        ),
+        Evaluation::Deny(Refusal::NotCovered { part: 0 })
+    );
+    assert_eq!(write, unchanged);
+    assert!(allows(
+        &w,
+        Some(&me),
+        &installed,
+        &[reads],
+        &[w.files(0, "read", "/data/x")]
+    ));
+    let writes = Limit::new(
+        support,
+        vec![w.grant("filesystem(?agent) @ * : * : /data/**")],
+        vec![],
+    )
+    .unwrap();
+    assert!(allows(&w, Some(&me), &installed, &[writes], &parts));
+}
+
+#[test]
+fn except_subtracts_from_its_own_card_only() {
+    let w = world();
+    let me = w.agent_pair(0);
+    let id = w.id(0);
+    let data = w.card(
+        1,
+        &[&format!("filesystem({id}) @ {id} : read : /data/**")],
+        &[&format!(
+            "filesystem({id}) @ {id} : read : /data/secret.txt"
+        )],
+    );
+    let secret = w.card(
+        2,
+        &[&format!(
+            "filesystem({id}) @ {id} : read : /data/secret.txt"
+        )],
+        &[],
+    );
+    let public = [w.files(0, "read", "/data/public.txt")];
+    let hidden = [w.files(0, "read", "/data/secret.txt")];
+    assert!(allows(&w, Some(&me), &[wallet(&data)], &[], &public));
+    assert!(!allows(&w, Some(&me), &[wallet(&data)], &[], &hidden));
+    let facts = Facts::of(&w);
+    let both = [wallet(&data), wallet(&secret)];
+    let evaluation = run(&w, &facts, Some(&me), &both, &[], &hidden, request(None));
+    assert_eq!(support_ids(&evaluation), vec![(secret.id.clone(), None)]);
+
+    let shop = w.card(
+        3,
+        &["agent(/acme/customer-1/-/shop/prod) @ * : invoke : *"],
+        &["agent(/acme/customer-1/-/shop/prod/Worker(*)) @ * : invoke : *"],
+    );
+    assert!(allows(&w, Some(&me), &[wallet(&shop)], &[], &[w.invoke(0)]));
+    assert!(!allows(
+        &w,
+        Some(&me),
+        &[wallet(&shop)],
+        &[],
+        &[w.invoke(1)]
+    ));
+}
+
+#[test]
+fn a_limit_grant_whose_placeholder_has_no_value_allows_nothing() {
+    let w = world();
+    let account = w.account_pair(0);
+    let id = w.id(0);
+    let card = w.card(
+        1,
+        &[&format!(
+            "filesystem({id}) @ /acme/customer-1 : read : /data/**"
+        )],
+        &[],
+    );
+    let parts = [w.files(0, "read", "/data/x")];
+    let target = LimitTarget::Account(AccountId(Uuid::from_u128(1)));
+    let limit = |grants: &[&str]| {
+        Limit::new(
+            target.clone(),
+            grants.iter().map(|text| w.grant(text)).collect(),
+            vec![],
+        )
+        .unwrap()
+    };
+    let candidates = [wallet(&card)];
+    assert!(allows(&w, Some(&account), &candidates, &[], &parts));
+    assert!(!allows(
+        &w,
+        Some(&account),
+        &candidates,
+        &[limit(&["filesystem(?agent) @ * : read : /data/**"])],
+        &parts
+    ));
+    assert!(allows(
+        &w,
+        Some(&account),
+        &candidates,
+        &[limit(&[
+            "filesystem(/acme/customer-1/**) @ * : read : /data/**"
+        ])],
+        &parts
+    ));
+    assert!(!allows(
+        &w,
+        Some(&account),
+        &candidates,
+        &[limit(&[])],
+        &parts
+    ));
+}
+
+#[test]
+fn courtesy_cards_give_an_anonymous_caller_no_network_secret_or_identity_authority() {
+    let w = world();
+    let shop = w.place(SHOP_PROD);
+    let courtesy = w.card(
+        1,
+        &[
+            "agent(/acme/customer-1/-/shop/prod/Support(*)) @ * : invoke : *",
+            "network(/acme/customer-1) @ * : * : *",
+            "network(/acme/customer-1) @ * : prove-identity : *",
+            "secret(/acme/customer-1/-/shop/prod) @ * : reveal : *",
+            "principal-secret(/acme/customer-1/-/shop/prod) @ * : hold : *",
+            "application(/acme/customer-1) @ * : assert-identity : *",
+        ],
+        &[],
+    );
+    let parts = [
+        connect("93.184.216.34", 443),
+        Part {
+            verb: verb(Class::Network, "prove-identity"),
+            target: PartTarget::Account(customer()),
+            resource: resource(Class::Network, "api.example.com:443"),
+        },
+        Part {
+            verb: verb(Class::Secret, "reveal"),
+            target: PartTarget::Environment(shop.clone()),
+            resource: resource(Class::Secret, "api.key"),
+        },
+        Part {
+            verb: verb(Class::PrincipalSecret, "hold"),
+            target: PartTarget::Environment(shop.clone()),
+            resource: resource(Class::PrincipalSecret, "tokens.a"),
+        },
+        Part {
+            verb: verb(Class::Application, "assert-identity"),
+            target: PartTarget::Account(customer()),
+            resource: resource(Class::Application, "shop"),
+        },
+    ];
+    let as_courtesy = [Candidate {
+        card: &courtesy,
+        provenance: Provenance::Courtesy,
+    }];
+    assert!(allows(&w, None, &as_courtesy, &[], &[w.invoke(0)]));
+    let account = w.account_pair(0);
+    let token = token_for(&courtesy, 1);
+    let as_token = [Candidate {
+        card: &courtesy,
+        provenance: Provenance::Token(&token),
+    }];
+    for part in &parts {
+        let part = std::slice::from_ref(part);
+        assert!(!allows(&w, None, &as_courtesy, &[], part), "{part:?}");
+        assert!(
+            allows(&w, Some(&account), &as_courtesy, &[], part),
+            "{part:?}"
+        );
+        assert!(allows(&w, None, &as_token, &[], part), "{part:?}");
+    }
+}
+
+#[test]
+fn source_network_conditions_admit_only_the_range_and_give_no_execution_authority() {
+    let w = world();
+    let me = w.agent_pair(0);
+    let mut card = w.card(
+        1,
+        &["agent(/acme/customer-1/-/shop/prod/Worker(*)) @ * : invoke : *"],
+        &[],
+    );
+    card.conditions = vec![Condition::SourceNetworks(vec![network("10.1.0.0/16")])];
+    let plain = w.card(
+        2,
+        &["agent(/acme/customer-1/-/shop/prod/Worker(*)) @ * : invoke : *"],
+        &[],
+    );
+    let parts = [w.invoke(1)];
+    let facts = Facts::of(&w);
+    let decide = |card: &Card, mode| {
+        matches!(
+            run(&w, &facts, Some(&me), &[wallet(card)], &[], &parts, mode),
+            Evaluation::Allow(_)
+        )
+    };
+    assert!(decide(&card, request(Some("10.1.255.254"))));
+    assert!(decide(&card, request(Some("::ffff:10.1.0.1"))));
+    assert!(!decide(&card, request(Some("10.2.0.1"))));
+    assert!(!decide(&card, request(None)));
+    assert!(!decide(&card, Mode::Execution));
+    assert!(decide(&plain, Mode::Execution));
+
+    let mut token = token_for(&plain, 1);
+    token.source_networks = vec![network("192.0.2.0/24")];
+    let as_token = [Candidate {
+        card: &plain,
+        provenance: Provenance::Token(&token),
+    }];
+    let decide = |mode| {
+        matches!(
+            run(&w, &facts, None, &as_token, &[], &parts, mode),
+            Evaluation::Allow(_)
+        )
+    };
+    assert!(decide(request(Some("192.0.2.7"))));
+    assert!(!decide(request(Some("192.0.3.7"))));
+    assert!(!decide(Mode::Execution));
+}
+
+#[test]
+fn an_unauthenticated_presenter_carries_no_presenter_limits() {
+    let w = world();
+    let agent = w.agent_pair(0);
+    let mut card = w.card(
+        1,
+        &["agent(/acme/customer-1/-/shop/prod/Worker(*)) @ * : invoke : *"],
+        &[],
+    );
+    card.token_permission = true;
+    let mut token = token_for(&card, 1);
+    token.maker = Some(agent.clone());
+    let limit = Limit::new(
+        LimitTarget::Agent {
+            agent_id: w.agents[0].id,
+            fingerprint: w.agents[0].fingerprint,
+        },
+        vec![],
+        vec![],
+    )
+    .unwrap();
+    let presented = [Candidate {
+        card: &card,
+        provenance: Provenance::Token(&token),
+    }];
+    let parts = [w.invoke(1)];
+    let facts = Facts::of(&w);
+    assert_eq!(
+        support_ids(&run(
+            &w,
+            &facts,
+            None,
+            &presented,
+            &[],
+            &parts,
+            request(None)
+        )),
+        vec![(card.id.clone(), Some(token.id))]
+    );
+    assert!(!allows(
+        &w,
+        Some(&agent),
+        &presented,
+        std::slice::from_ref(&limit),
+        &parts
+    ));
+}
+
+#[test]
+fn installing_a_card_with_placeholders_gives_each_holder_its_own_child() {
+    let w = world();
+    let source = w.card(
+        1,
+        &["filesystem(?agent) @ /acme/customer-1/-/shop/*/Support(*) : read : /data/**"],
+        &[],
+    );
+    let unchanged = source.clone();
+    let first = source
+        .narrow_for(&w.agent_pair(0), CardId::Stored(Uuid::from_u128(10)), &w)
+        .unwrap();
+    let second = source
+        .narrow_for(&w.agent_pair(2), CardId::Stored(Uuid::from_u128(11)), &w)
+        .unwrap();
+    assert_eq!(source, unchanged);
+    assert_ne!(first.grants, second.grants);
+    assert_eq!(first.ancestors, vec![source.id.clone()]);
+    assert_eq!(
+        source
+            .narrow_for(&w.agent_pair(1), CardId::Stored(Uuid::from_u128(12)), &w)
+            .unwrap_err(),
+        ContainmentError::NotAdmitted
+    );
+
+    let (me, other) = (w.agent_pair(0), w.agent_pair(2));
+    let own = [w.files(0, "read", "/data/x")];
+    let theirs = [w.files(2, "read", "/data/x")];
+    assert!(allows(&w, Some(&me), &[wallet(&first)], &[], &own));
+    assert!(!allows(&w, Some(&me), &[wallet(&first)], &[], &theirs));
+    assert!(!allows(&w, Some(&other), &[wallet(&first)], &[], &theirs));
+    assert!(allows(&w, Some(&other), &[wallet(&second)], &[], &theirs));
+    assert!(allows(
+        &w,
+        Some(&me),
+        &[Candidate {
+            card: &source,
+            provenance: Provenance::Initial,
+        }],
+        &[],
+        &own
+    ));
+}
+
+#[test]
+fn a_recipient_narrows_to_the_exact_receiver_and_derivation_keeps_placeholders() {
+    let w = world();
+    let source = w.card(
+        1,
+        &["filesystem(?agent) @ /acme/customer-1/-/shop/*/Support(*) : read : /data/**"],
+        &[],
+    );
+    let child = source
+        .narrow_for(&w.agent_pair(0), CardId::Stored(Uuid::from_u128(10)), &w)
+        .unwrap();
+    let id = w.id(0);
+    assert_eq!(
+        child.grants[0].to_string(),
+        format!("filesystem({id}) @ {id} : read : /data/**")
+    );
+    assert!(child.grants[0].admits(&w.agent_pair(0), &w));
+    assert!(!child.grants[0].admits(&w.agent_pair(2), &w));
+
+    let derived = source
+        .derive(
+            Derivation {
+                grants: vec![w.grant(
+                    "filesystem(?agent) @ /acme/customer-1/-/shop/prod/Support(*) : read : /data/a/**",
+                )],
+                ..Derivation::default()
+            },
+            CardId::Stored(Uuid::from_u128(20)),
+            at(NOW),
+            &w,
+        )
+        .unwrap();
+    assert_eq!(derived.grants[0].owner(), &OwnerPattern::HolderAgent);
+}
+
+fn opaque_status() -> ResourcePattern {
+    ResourcePattern::Tool(ToolResourcePattern::Request(ToolInvocation {
+        command_path: vec![ToolIdentifier("status".into())],
+        flags: vec![CanonicalToolFlag {
+            name: ToolIdentifier("cwd".into()),
+            value: Some(ToolInvocationValue::Opaque),
+        }],
+        positionals: vec![],
+    }))
+}
+
+#[test]
+fn tools_and_agents_evaluate_the_same_way() {
+    let w = world();
+    let part = [Part {
+        verb: verb(Class::Tool, "invoke"),
+        target: PartTarget::Tool {
+            environment: w.place(SHOP_PROD),
+            tool_name: ToolName::try_from("git").unwrap(),
+        },
+        resource: opaque_status(),
+    }];
+    let outcome = |principal: &Pair, allow: &str, except: Option<&str>| {
+        let tool = "tool(/acme/customer-1/-/shop/prod/git) @ *";
+        let card = w.card(
+            1,
+            &[&format!("{tool} : invoke : {allow}")],
+            &except
+                .map(|except| format!("{tool} : invoke : {except}"))
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+        );
+        allows(&w, Some(principal), &[wallet(&card)], &[], &part)
+    };
+    for principal in [w.agent_pair(0), w.tool_pair("deploy")] {
+        assert!(outcome(&principal, "status", None));
+        assert!(!outcome(&principal, "status --cwd=/workspace/**", None));
+        assert!(!outcome(
+            &principal,
+            "status",
+            Some("status --cwd=/private/**")
+        ));
+        assert!(outcome(
+            &principal,
+            "status",
+            Some("commit --cwd=/private/**")
+        ));
+    }
+}
+
+#[test]
+fn a_recorded_fingerprint_reaches_only_its_own_lifetime() {
+    let w = world();
+    let me = w.agent_pair(1);
+    let exact = w.card(1, &[&format!("agent({}) @ * : invoke : *", w.id(0))], &[]);
+    let typed = w.card(
+        2,
+        &["agent(/acme/customer-1/-/shop/prod/Support(*)) @ * : invoke : *"],
+        &[],
+    );
+    let successor = AgentFingerprint(Uuid::from_u128(999));
+    let invoke = |fingerprint| {
+        [Part {
+            verb: verb(Class::Agent, "invoke"),
+            target: PartTarget::Agent {
+                agent_id: w.agents[0].id,
+                fingerprint,
+            },
+            resource: resource(Class::Agent, "answer"),
+        }]
+    };
+    let current = Some(w.agents[0].fingerprint);
+    assert!(allows(
+        &w,
+        Some(&me),
+        &[wallet(&exact)],
+        &[],
+        &invoke(current)
+    ));
+    let facts = Facts::of(&w);
+    assert_eq!(
+        run(
+            &w,
+            &facts,
+            Some(&me),
+            &[wallet(&exact)],
+            &[],
+            &invoke(Some(successor)),
+            request(None)
+        ),
+        Evaluation::Deny(Refusal::NotCovered { part: 0 })
+    );
+    assert!(!allows(
+        &w,
+        Some(&me),
+        &[wallet(&exact)],
+        &[],
+        &invoke(None)
+    ));
+    for fingerprint in [current, Some(successor), None] {
+        assert!(allows(
+            &w,
+            Some(&me),
+            &[wallet(&typed)],
+            &[],
+            &invoke(fingerprint)
+        ));
+    }
+
+    let mut bound = typed.clone();
+    bound.bounds = vec![Bound::Agent {
+        agent_id: w.agents[0].id,
+        fingerprint: w.agents[0].fingerprint,
+    }];
+    let decide = |lifetime| {
+        let facts = Facts {
+            lifetimes: vec![(w.agents[0].id, lifetime)],
+            ..Facts::of(&w)
+        };
+        matches!(
+            run(
+                &w,
+                &facts,
+                Some(&me),
+                &[wallet(&bound)],
+                &[],
+                &invoke(Some(successor)),
+                request(None)
+            ),
+            Evaluation::Allow(_)
+        )
+    };
+    assert!(decide(current));
+    assert!(!decide(None));
+    assert!(!decide(Some(successor)));
+}
+
+#[test]
+fn type_wide_owners_and_recipients_match_by_metadata() {
+    let mut w = world();
+    let chat = w.add_chat_agent();
+    assert_eq!(w.agents[chat].id.type_tag(), w.agents[0].id.type_tag());
+    let owner = w.card(
+        1,
+        &["agent(/acme/customer-1/-/shop/prod/Chat(*)) @ * : invoke : *"],
+        &[],
+    );
+    let me = w.agent_pair(1);
+    assert!(allows(
+        &w,
+        Some(&me),
+        &[wallet(&owner)],
+        &[],
+        &[w.invoke(chat)]
+    ));
+    assert!(!allows(
+        &w,
+        Some(&me),
+        &[wallet(&owner)],
+        &[],
+        &[w.invoke(0)]
+    ));
+
+    let recipient = w.card(
+        2,
+        &["agent(/acme/customer-1/-/shop/prod/Worker(*)) @ /acme/customer-1/-/shop/prod/Support(*) : invoke : *"],
+        &[],
+    );
+    let parts = [w.invoke(1)];
+    assert!(allows(
+        &w,
+        Some(&w.agent_pair(0)),
+        &[wallet(&recipient)],
+        &[],
+        &parts
+    ));
+    assert!(!allows(
+        &w,
+        Some(&w.agent_pair(chat)),
+        &[wallet(&recipient)],
+        &[],
+        &parts
+    ));
+}
+
+#[test]
+fn supports_carry_the_full_ancestry_and_the_presenting_token() {
+    let w = world();
+    let person: Pair = PERSON.parse().unwrap();
+    let mut own = w.card(
+        1,
+        &[&format!(
+            "agent(/acme/customer-1/-/shop/prod/Support(*)) @ {PERSON} : invoke : *"
+        )],
+        &[],
+    );
+    own.ancestors = (100..105)
+        .map(|n| CardId::Stored(Uuid::from_u128(n)))
+        .collect();
+    let mut shared = w.card(
+        2,
+        &["agent(/acme/customer-1/-/shop/prod/Worker(*)) @ * : invoke : *"],
+        &[],
+    );
+    shared.ancestors = vec![CardId::Stored(Uuid::from_u128(200))];
+    let token = token_for(&shared, 1);
+    let candidates = [
+        wallet(&own),
+        Candidate {
+            card: &shared,
+            provenance: Provenance::Token(&token),
+        },
+    ];
+    let parts = [w.invoke(1), w.invoke(0)];
+    let facts = Facts::of(&w);
+    let Evaluation::Allow(supports) = run(
+        &w,
+        &facts,
+        Some(&person),
+        &candidates,
+        &[],
+        &parts,
+        request(None),
+    ) else {
+        panic!("denied")
+    };
+    assert_eq!(
+        supports,
+        vec![
+            Support {
+                card: &shared,
+                token: Some(token.id),
+            },
+            Support {
+                card: &own,
+                token: None,
+            },
+        ]
+    );
+    assert_eq!(supports[1].card.ancestors.len(), 5);
+
+    let revoked = Facts {
+        revoked: vec![CardId::Stored(Uuid::from_u128(103))],
+        ..Facts::of(&w)
+    };
+    assert_eq!(
+        run(
+            &w,
+            &revoked,
+            Some(&person),
+            &candidates,
+            &[],
+            &parts,
+            request(None)
+        ),
+        Evaluation::Deny(Refusal::NotCovered { part: 1 })
+    );
+}
+
+#[test]
+fn wildcard_connects_reach_only_public_addresses() {
+    let w = world();
+    let me = w.agent_pair(0);
+    let reaches = |grant: &str, ip: &str, port| {
+        let card = w.card(
+            1,
+            &[&format!("network(/acme/customer-1) @ * : {grant}")],
+            &[],
+        );
+        allows(&w, Some(&me), &[wallet(&card)], &[], &[connect(ip, port)])
+    };
+    for grant in ["connect : *:443", "connect : *", "* : *"] {
+        assert!(reaches(grant, "93.184.216.34", 443), "{grant}");
+        assert!(reaches(grant, "2606:4700::1111", 443), "{grant}");
+        for internal in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "100.64.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "fe80::1",
+            "fd00::1",
+        ] {
+            assert!(!reaches(grant, internal, 443), "{grant} {internal}");
+        }
+    }
+    assert!(!reaches("connect : *:443", "93.184.216.34", 80));
+    assert!(reaches("connect : 10.0.0.1:443", "10.0.0.1", 443));
+    assert!(!reaches("connect : 10.0.0.1:443", "10.0.0.2", 443));
+    assert!(reaches("connect : [fd00::1]:443", "fd00::1", 443));
+    assert!(reaches("connect : 10.0.0.1:5432", "::ffff:10.0.0.1", 5432));
+    assert!(!reaches("connect : 10.0.0.1:5432", "::ffff:10.0.0.1", 5433));
+}
+
+#[test]
+fn ended_and_revoked_cards_and_tokens_give_nothing() {
+    let w = world();
+    let me = w.agent_pair(0);
+    let parts = [w.invoke(1)];
+    let grant = "agent(/acme/customer-1/-/shop/prod/Worker(*)) @ * : invoke : *";
+    let mut ending = w.card(1, &[grant], &[]);
+    ending.bounds = vec![Bound::Time(at(NOW + 1))];
+    assert!(allows(&w, Some(&me), &[wallet(&ending)], &[], &parts));
+    ending.bounds = vec![Bound::Time(at(NOW))];
+    assert!(!allows(&w, Some(&me), &[wallet(&ending)], &[], &parts));
+    let mut revoked = w.card(2, &[grant], &[]);
+    revoked.revoked_at = Some(at(NOW - 1));
+    assert!(!allows(&w, Some(&me), &[wallet(&revoked)], &[], &parts));
+
+    let card = w.card(3, &[grant], &[]);
+    let presented = |token: &Token, facts: &Facts| {
+        matches!(
+            run(
+                &w,
+                facts,
+                None,
+                &[Candidate {
+                    card: &card,
+                    provenance: Provenance::Token(token),
+                }],
+                &[],
+                &parts,
+                request(None)
+            ),
+            Evaluation::Allow(_)
+        )
+    };
+    let facts = Facts::of(&w);
+    let mut token = token_for(&card, 1);
+    token.expires_at = Some(at(NOW + 1));
+    assert!(presented(&token, &facts));
+    token.expires_at = Some(at(NOW));
+    assert!(!presented(&token, &facts));
+    let mut token = token_for(&card, 2);
+    token.revoked_at = Some(at(NOW - 1));
+    assert!(!presented(&token, &facts));
+    let mut token = token_for(&card, 3);
+    token.session = Some(SessionRef("s1".into()));
+    assert!(presented(&token, &facts));
+    let ended = Facts {
+        invalid_sessions: vec![SessionRef("s1".into())],
+        ..Facts::of(&w)
+    };
+    assert!(!presented(&token, &ended));
+    let other = w.card(4, &[grant], &[]);
+    let mismatched = token_for(&other, 4);
+    assert_eq!(
+        run(
+            &w,
+            &facts,
+            None,
+            &[Candidate {
+                card: &card,
+                provenance: Provenance::Token(&mismatched),
+            }],
+            &[],
+            &parts,
+            request(None)
+        ),
+        Evaluation::Deny(Refusal::Error(EvaluationError::TokenCard))
+    );
+}
+
+#[test]
+fn revoke_reaches_the_named_card_and_its_descendants() {
+    let w = world();
+    let me = w.account_pair(0);
+    let id = |n: u128| CardId::Stored(Uuid::from_u128(n));
+    let (named, child, grandchild, other) = (id(500), id(501), id(502), id(503));
+    let facts = Facts {
+        card_ancestors: vec![
+            (child.clone(), vec![named.clone()]),
+            (grandchild.clone(), vec![named.clone(), child.clone()]),
+            (other.clone(), vec![]),
+        ],
+        ..Facts::of(&w)
+    };
+    let decide = |grant: &str, name: &str, target: &CardId| {
+        let card = w.card(
+            1,
+            &[&format!("card(/acme/customer-1) @ * : {name} : {grant}")],
+            &[],
+        );
+        let parts = [Part {
+            verb: verb(Class::Card, name),
+            target: PartTarget::Account(customer()),
+            resource: ResourcePattern::Card(target.clone()),
+        }];
+        match run(
+            &w,
+            &facts,
+            Some(&me),
+            &[wallet(&card)],
+            &[],
+            &parts,
+            request(None),
+        ) {
+            Evaluation::Allow(_) => Ok(()),
+            Evaluation::Deny(refusal) => Err(refusal),
+        }
+    };
+    let allowed = |outcome: Result<(), Refusal>| outcome.is_ok();
+    let named_text = named.to_string();
+    for target in [&named, &child, &grandchild] {
+        assert!(allowed(decide(&named_text, "revoke", target)), "{target}");
+    }
+    assert!(!allowed(decide(&named_text, "revoke", &other)));
+    assert!(!allowed(decide(&child.to_string(), "revoke", &named)));
+    assert!(allowed(decide(&named_text, "inspect", &named)));
+    assert!(!allowed(decide(&named_text, "inspect", &child)));
+    assert!(matches!(
+        decide(&named_text, "revoke", &id(504)),
+        Err(Refusal::Error(EvaluationError::Observation(_)))
+    ));
+}
+
+#[test]
+fn agent_parts_are_checked_first() {
+    let w = world();
+    let me = w.agent_pair(0);
+    let parts = [w.files(0, "read", "/data/x"), w.invoke(1)];
+    let facts = Facts::of(&w);
+    assert_eq!(
+        run(&w, &facts, Some(&me), &[], &[], &parts, request(None)),
+        Evaluation::Deny(Refusal::NotCovered { part: 1 })
+    );
+}
+
+/// A tool grant and a tool request that the matcher refuses to compare.
+fn too_complex_tool() -> (String, ResourcePattern) {
+    let names: Vec<ToolIdentifier> = (0..129).map(|n| ToolIdentifier(format!("f{n}"))).collect();
+    let pattern = CanonicalToolPattern {
+        command_path: vec![ToolIdentifier("status".into())],
+        flags: names
+            .iter()
+            .map(|name| CanonicalToolFlag {
+                name: name.clone(),
+                value: Some(ToolValuePattern::Literal(ToolValueLiteral("x".into()))),
+            })
+            .collect(),
+        positionals: vec![],
+    };
+    let request = ToolInvocation {
+        command_path: vec![ToolIdentifier("status".into())],
+        flags: names
+            .iter()
+            .map(|name| CanonicalToolFlag {
+                name: name.clone(),
+                value: Some(ToolInvocationValue::Literal("x".into())),
+            })
+            .collect(),
+        positionals: vec![],
+    };
+    let grant = Grant::new(
+        Class::Tool,
+        "/acme/customer-1/-/shop/prod/git".parse().unwrap(),
+        Recipient::Any,
+        Some(verb(Class::Tool, "invoke")),
+        ResourcePattern::Tool(ToolResourcePattern::Invocation(pattern)),
+    )
+    .unwrap();
+    (
+        grant.to_string(),
+        ResourcePattern::Tool(ToolResourcePattern::Request(request)),
+    )
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn evaluation_never_allows_on_an_internal_error(
+        chosen in proptest::collection::vec(any::<bool>(), 4),
+        failing in proptest::collection::vec(any::<bool>(), 4),
+        failing_agents in any::<bool>(),
+        failing_sessions in any::<bool>(),
+        tool_error in any::<bool>(),
+        tool_first in any::<bool>(),
+    ) {
+        let w = world();
+        let me = w.agent_pair(0);
+        let (complex, request_resource) = too_complex_tool();
+        let tool_part = Part {
+            verb: verb(Class::Tool, "invoke"),
+            target: PartTarget::Tool {
+                environment: w.place(SHOP_PROD),
+                tool_name: ToolName::try_from("git").unwrap(),
+            },
+            resource: request_resource,
+        };
+        let covering = "tool(/acme/customer-1/-/shop/prod/git) @ * : invoke : *";
+        let cards: Vec<Card> = (0..4u128)
+            .map(|n| {
+                let mut card = w.card(n + 1, &["agent(/acme/customer-1/-/shop/prod/Worker(*)) @ * : invoke : *", covering], &[]);
+                card.ancestors = vec![CardId::Stored(Uuid::from_u128(100 + n))];
+                if n % 2 == 1 {
+                    card.bounds = vec![Bound::Agent {
+                        agent_id: w.agents[1].id,
+                        fingerprint: w.agents[1].fingerprint,
+                    }];
+                }
+                card
+            })
+            .collect();
+        let tokens: Vec<Token> = cards
+            .iter()
+            .enumerate()
+            .map(|(n, card)| {
+                let mut token = token_for(card, n as u128);
+                token.session = Some(SessionRef(format!("s{n}")));
+                token
+            })
+            .collect();
+        let complex_card = w.card(9, &[&complex], &[]);
+        let mut candidates: Vec<Candidate<'_>> = cards
+            .iter()
+            .zip(&tokens)
+            .enumerate()
+            .filter(|(n, _)| chosen[*n])
+            .map(|(n, (card, token))| Candidate {
+                card,
+                provenance: if n >= 2 { Provenance::Token(token) } else { Provenance::Wallet },
+            })
+            .collect();
+        if tool_error {
+            let at = if tool_first { 0 } else { candidates.len() };
+            candidates.insert(at, wallet(&complex_card));
+        }
+        let facts = Facts {
+            failing_cards: (0..4u128)
+                .filter(|n| failing[*n as usize])
+                .map(|n| CardId::Stored(Uuid::from_u128(100 + n)))
+                .collect(),
+            failing_agents,
+            failing_sessions,
+            ..Facts::of(&w)
+        };
+        let parts = [w.invoke(1), tool_part];
+        let evaluation = run(&w, &facts, Some(&me), &candidates, &[], &parts, request(None));
+        if facts.failed.get() || tool_error {
+            prop_assert!(!matches!(evaluation, Evaluation::Allow(_)), "{evaluation:?}");
+        } else {
+            prop_assert_eq!(
+                matches!(evaluation, Evaluation::Allow(_)),
+                chosen.iter().any(|chosen| *chosen)
+            );
+        }
+    }
+}

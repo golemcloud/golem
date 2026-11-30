@@ -177,6 +177,53 @@ impl Card {
         Ok(card)
     }
 
+    /// The child that installing this card gives the principal with `pair`: each grant whose
+    /// recipient admits the principal, with each owner placeholder replaced by the principal's
+    /// value and the principal's exact form as recipient. An exception that admits the principal
+    /// is narrowed the same way; every other exception stays as it is. This card does not change.
+    pub fn narrow_for(
+        &self,
+        pair: &Pair,
+        id: CardId,
+        directory: &dyn Directory,
+    ) -> Result<Card, ContainmentError> {
+        let holder = Holder::of_pair(pair, directory).ok_or(ContainmentError::NotAdmitted)?;
+        let grants = self
+            .grants
+            .iter()
+            .filter(|grant| recipient_admits(grant, &holder, directory))
+            .map(|grant| narrow_for_holder(grant, &holder))
+            .collect::<Result<Vec<_>, _>>()?;
+        if grants.is_empty() {
+            return Err(ContainmentError::NotAdmitted);
+        }
+        let except = self
+            .except
+            .iter()
+            .map(|except| {
+                recipient_admits(except, &holder, directory)
+                    .then(|| narrow_for_holder(except, &holder).ok())
+                    .flatten()
+                    .unwrap_or_else(|| except.clone())
+            })
+            .collect();
+        let mut ancestors = self.ancestors.clone();
+        ancestors.push(self.id.clone());
+        let card = Card {
+            id,
+            ancestors,
+            grants,
+            except,
+            conditions: self.conditions.clone(),
+            bounds: self.bounds.clone(),
+            token_permission: self.token_permission,
+            confinement: self.confinement.clone(),
+            revoked_at: None,
+        };
+        self.contains(&card, directory)?;
+        Ok(card)
+    }
+
     /// Whether `child` narrows this card: each child grant is inside one grant of this card
     /// after both cards' own `except` grants, the child keeps every condition, bound, ancestor
     /// and the confinement, and it carries the token permission only where this card does.
@@ -243,11 +290,35 @@ impl Grant {
     /// place, and also one principal's value where `child` admits only that principal and this
     /// grant admits it.
     pub fn contains(&self, child: &Grant, directory: &dyn Directory) -> bool {
+        resource_contains(self.resource(), child.resource()) && self.reaches(child, directory)
+    }
+
+    /// [`Grant::contains`] without the resources: the class, the verb, the recipients and the
+    /// owner.
+    pub(super) fn reaches(&self, child: &Grant, directory: &dyn Directory) -> bool {
         self.class() == child.class()
             && verb_contains(self, child)
-            && resource_contains(self.resource(), child.resource())
             && recipient_covers(self, child, directory)
             && owner_contains(self, child, directory)
+    }
+
+    /// Whether this grant, used as an exception, may remove an operation that `child` allows,
+    /// whatever the resources and recipients. Owner placeholders take the value of `child`'s
+    /// single principal. An owner that the patterns cannot settle may remove the operation.
+    pub(super) fn may_remove(&self, child: &Grant, directory: &dyn Directory) -> bool {
+        if self.class() != child.class() || !verb_contains(self, child) {
+            return false;
+        }
+        let holder = single_holder(child, directory);
+        let owner = holder
+            .as_ref()
+            .and_then(|holder| resolve_owner(self.owner(), holder))
+            .unwrap_or_else(|| self.owner().clone());
+        !owners_disjoint(
+            &scope(&owner, self.class(), &self.agent_fingerprints),
+            &scope(child.owner(), child.class(), &child.agent_fingerprints),
+            directory,
+        )
     }
 
     /// Whether this grant's recipient admits the principal with `pair`. A recipient that still
@@ -559,7 +630,7 @@ fn verb_contains(parent: &Grant, child: &Grant) -> bool {
     }
 }
 
-fn resource_contains(parent: &ResourcePattern, child: &ResourcePattern) -> bool {
+pub(super) fn resource_contains(parent: &ResourcePattern, child: &ResourcePattern) -> bool {
     use ResourcePattern as R;
     match (parent, child) {
         (R::Any, _) | (R::Empty, R::Empty) => true,
@@ -771,7 +842,7 @@ fn recipient_admits(grant: &Grant, holder: &Holder, directory: &dyn Directory) -
     }
 }
 
-fn exact_environment(place: &EnvironmentPlace) -> EnvironmentPattern {
+pub(super) fn exact_environment(place: &EnvironmentPlace) -> EnvironmentPattern {
     EnvironmentPattern::Path {
         account: AccountPattern::Exact(place.account.clone()),
         application: Some(place.application.clone()),
@@ -949,9 +1020,14 @@ fn owners_disjoint(a: &Scope, b: &Scope, directory: &dyn Directory) -> bool {
         (Scope::Tool(e1, n1), Scope::Tool(e2, n2)) => n1 != n2 || envs_disjoint(e1, e2),
         (Scope::Env(e1), Scope::Env(e2) | Scope::AgentType(e2, _) | Scope::Tool(e2, _))
         | (Scope::AgentType(e1, _) | Scope::Tool(e1, _), Scope::Env(e2)) => envs_disjoint(e1, e2),
-        (Scope::Agent(id, _), Scope::Env(e) | Scope::AgentType(e, _))
-        | (Scope::Env(e) | Scope::AgentType(e, _), Scope::Agent(id, _)) => {
+        (Scope::Agent(id, _), Scope::Env(e)) | (Scope::Env(e), Scope::Agent(id, _)) => {
             agent_env(id).is_some_and(|agent| envs_disjoint(&agent, e))
+        }
+        (Scope::Agent(id, _), Scope::AgentType(e, t))
+        | (Scope::AgentType(e, t), Scope::Agent(id, _)) => {
+            directory.agent(id).is_some_and(|place| {
+                place.agent_type != *t || envs_disjoint(&place_env(&place.environment), e)
+            })
         }
         (Scope::Entity(_, x), Scope::Entity(_, y)) => x != y,
         _ => false,

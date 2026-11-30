@@ -1,0 +1,438 @@
+// Copyright 2024-2026 Golem Cloud
+//
+// Licensed under the Golem Source License v1.1 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://license.golem.cloud/LICENSE
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Evaluation: whether loaded cards and limits allow an operation for one principal. The
+//! evaluator does no I/O and reads no clock. Every fact that the cards do not hold comes from a
+//! [`Directory`] or from [`Observations`], and every error denies.
+
+use super::containment::{exact_environment, resource_contains};
+use super::{
+    AccountPattern, Bound, Card, CardId, Condition, Directory, EnvironmentPlace, Grant,
+    InvocationRef, Limit, OwnerPattern, PairPart, PairPattern, ParseError, PrincipalPattern,
+    Recipient, ResourcePattern, SourceNetwork, Token,
+};
+use crate::base_model::account_path::AccountPath;
+use crate::base_model::authority::{
+    ApplicationVerb, CardTokenId, CardVerb, Class, EntityIdText, SessionRef, Verb,
+};
+use crate::base_model::caller::Pair;
+use crate::base_model::card::ResourcePattern as _;
+use crate::base_model::card::{NetworkResourcePattern, ToolPatternError, ToolResourcePattern};
+use crate::base_model::tool::ToolName;
+use crate::base_model::{AgentFingerprint, AgentId, Timestamp};
+use std::net::IpAddr;
+
+/// Loaded facts about lifetimes and tombstones that a card does not hold.
+pub trait Observations {
+    /// Whether the card has a tombstone.
+    fn revoked(&self, card: &CardId) -> Result<bool, ObservationError>;
+    /// The fingerprint of the agent's current lifetime, or `None` when no agent has the ID.
+    fn agent_fingerprint(
+        &self,
+        agent_id: &AgentId,
+    ) -> Result<Option<AgentFingerprint>, ObservationError>;
+    fn invocation_live(&self, invocation: &InvocationRef) -> Result<bool, ObservationError>;
+    fn session_valid(&self, session: &SessionRef) -> Result<bool, ObservationError>;
+    /// The full ancestor list of the card.
+    fn ancestors(&self, card: &CardId) -> Result<Vec<CardId>, ObservationError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("observation failed: {0}")]
+pub struct ObservationError(pub String);
+
+/// How a candidate card reached the evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Provenance<'a> {
+    /// The principal's own wallet.
+    Wallet,
+    /// The principal's initial card.
+    Initial,
+    /// A creation card that the principal holds for the target.
+    Creation,
+    /// The card of a token that the principal presented.
+    Token(&'a Token),
+    /// The courtesy card of the route or package.
+    Courtesy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Candidate<'a> {
+    pub card: &'a Card,
+    pub provenance: Provenance<'a>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// A request that enters the installation, with its trusted source address, if any.
+    Request { source: Option<IpAddr> },
+    /// An operation of running code. Tokens and courtesy cards give no authority, and a card
+    /// with a condition gives none either.
+    Execution,
+}
+
+/// The entity that an operation part acts on, from verified metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PartTarget {
+    Account(AccountPath),
+    Environment(EnvironmentPlace),
+    /// An agent, with the fingerprint of its current lifetime, or `None` when the operation
+    /// makes a new lifetime.
+    Agent {
+        agent_id: AgentId,
+        fingerprint: Option<AgentFingerprint>,
+    },
+    Tool {
+        environment: EnvironmentPlace,
+        tool_name: ToolName,
+    },
+    Entity(EntityIdText),
+}
+
+/// One (class, verb, target) of an operation. The resource is a request: a socket address or a
+/// tool invocation is matched as one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Part {
+    pub verb: Verb,
+    pub target: PartTarget,
+    pub resource: ResourcePattern,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Check<'a> {
+    /// The authenticated principal, or `None` for an anonymous presenter.
+    pub principal: Option<&'a Pair>,
+    pub candidates: &'a [Candidate<'a>],
+    /// Every limit that applies to the principal. An anonymous presenter has none.
+    pub limits: &'a [Limit],
+    pub parts: &'a [Part],
+    pub mode: Mode,
+    pub now: Timestamp,
+}
+
+/// A card that covered a part, with the token that presented it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Support<'a> {
+    /// The card, with its full ancestor list.
+    pub card: &'a Card,
+    pub token: Option<CardTokenId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Evaluation<'a> {
+    /// Every part is allowed; the supports are the union over the parts.
+    Allow(Vec<Support<'a>>),
+    Deny(Refusal),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// The first part, by index into [`Check::parts`], that no card covers or that a limit
+    /// removes. Parts of the `agent` class are checked before every other part.
+    NotCovered {
+        part: usize,
+    },
+    Error(EvaluationError),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum EvaluationError {
+    #[error(transparent)]
+    Observation(#[from] ObservationError),
+    #[error(transparent)]
+    ToolPattern(#[from] ToolPatternError),
+    #[error("invalid operation part: {0}")]
+    Part(#[from] ParseError),
+    #[error("the token does not present the card it came with")]
+    TokenCard,
+}
+
+/// Evaluates the check. The request authority is the union of the usable candidates, each
+/// after its own `except`, intersected with every limit. An error in any step denies.
+pub fn evaluate<'a>(
+    check: &Check<'a>,
+    directory: &dyn Directory,
+    observations: &dyn Observations,
+) -> Evaluation<'a> {
+    match try_evaluate(check, directory, observations) {
+        Ok(evaluation) => evaluation,
+        Err(error) => Evaluation::Deny(Refusal::Error(error)),
+    }
+}
+
+fn try_evaluate<'a>(
+    check: &Check<'a>,
+    directory: &dyn Directory,
+    observations: &dyn Observations,
+) -> Result<Evaluation<'a>, EvaluationError> {
+    let mut usable = Vec::new();
+    for candidate in check.candidates {
+        if is_usable(candidate, check, observations)? {
+            usable.push(candidate);
+        }
+    }
+    let recipient = match check.principal {
+        Some(pair) => Recipient::Set(vec![PrincipalPattern::Pair(PairPattern {
+            issuer: PairPart::Text(pair.issuer.clone()),
+            subject: PairPart::Text(pair.subject.clone()),
+        })]),
+        None => Recipient::Any,
+    };
+    let mut order: Vec<usize> = (0..check.parts.len()).collect();
+    order.sort_by_key(|index| check.parts[*index].verb.class() != Class::Agent);
+    let mut supports: Vec<Support<'a>> = Vec::new();
+    for index in order {
+        let part = &check.parts[index];
+        let request = request_grant(part, recipient.clone())?;
+        let withheld = check.principal.is_none() && withheld_from_anonymous(part.verb);
+        let mut covered = false;
+        for candidate in &usable {
+            if withheld && candidate.provenance == Provenance::Courtesy {
+                continue;
+            }
+            if allowed_by(
+                &candidate.card.grants,
+                &candidate.card.except,
+                &request,
+                part,
+                directory,
+                observations,
+            )? {
+                covered = true;
+                let support = Support {
+                    card: candidate.card,
+                    token: match candidate.provenance {
+                        Provenance::Token(token) => Some(token.id),
+                        _ => None,
+                    },
+                };
+                if !supports.contains(&support) {
+                    supports.push(support);
+                }
+            }
+        }
+        let mut capped = true;
+        for limit in check.limits {
+            capped &= allowed_by(
+                limit.grants(),
+                limit.except(),
+                &request,
+                part,
+                directory,
+                observations,
+            )?;
+        }
+        if !covered || !capped {
+            return Ok(Evaluation::Deny(Refusal::NotCovered { part: index }));
+        }
+    }
+    Ok(Evaluation::Allow(supports))
+}
+
+/// Whether the candidate can give authority at all: no tombstone on it or its ancestors, every
+/// bound live, every condition met by the trusted source address, and a valid token. A card
+/// confined to an invocation or bound to its holder gives nothing here, because this check
+/// names no invocation and no holder lifetime.
+fn is_usable(
+    candidate: &Candidate<'_>,
+    check: &Check<'_>,
+    observations: &dyn Observations,
+) -> Result<bool, EvaluationError> {
+    let card = candidate.card;
+    let source = match check.mode {
+        Mode::Request { source } => source.map(|ip| ip.to_canonical()),
+        Mode::Execution => None,
+    };
+    if card.revoked_at.is_some() || card.confinement.is_some() {
+        return Ok(false);
+    }
+    match (candidate.provenance, check.mode) {
+        (Provenance::Token(_) | Provenance::Courtesy, Mode::Execution) => return Ok(false),
+        (Provenance::Token(token), _) => {
+            if token.card != card.id {
+                return Err(EvaluationError::TokenCard);
+            }
+            let live = token.revoked_at.is_none()
+                && token.expires_at.is_none_or(|end| check.now < end)
+                && (token.source_networks.is_empty() || within(&token.source_networks, source))
+                && match &token.session {
+                    Some(session) => observations.session_valid(session)?,
+                    None => true,
+                };
+            if !live {
+                return Ok(false);
+            }
+        }
+        _ => {}
+    }
+    for condition in &card.conditions {
+        let Condition::SourceNetworks(networks) = condition;
+        if !within(networks, source) {
+            return Ok(false);
+        }
+    }
+    for bound in &card.bounds {
+        let live = match bound {
+            Bound::Time(end) => check.now < *end,
+            Bound::Agent {
+                agent_id,
+                fingerprint,
+            } => observations.agent_fingerprint(agent_id)? == Some(*fingerprint),
+            Bound::Invocation(invocation) => observations.invocation_live(invocation)?,
+            Bound::SelfBound => false,
+        };
+        if !live {
+            return Ok(false);
+        }
+    }
+    for ancestor in &card.ancestors {
+        if observations.revoked(ancestor)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn within(networks: &[SourceNetwork], source: Option<IpAddr>) -> bool {
+    source.is_some_and(|ip| networks.iter().any(|network| network.0.contains(&ip)))
+}
+
+/// The verbs that a courtesy card never gives an anonymous caller.
+fn withheld_from_anonymous(verb: Verb) -> bool {
+    matches!(
+        verb.class(),
+        Class::Network | Class::Secret | Class::PrincipalSecret
+    ) || verb == Verb::Application(ApplicationVerb::AssertIdentity)
+}
+
+/// The part as a grant for the principal alone, with its resource left out: the resource is a
+/// request, which only [`resource_allows`] and [`resource_may_match`] compare.
+fn request_grant(part: &Part, recipient: Recipient) -> Result<Grant, EvaluationError> {
+    let owner = match &part.target {
+        PartTarget::Account(path) => OwnerPattern::Account(AccountPattern::Exact(path.clone())),
+        PartTarget::Environment(place) => OwnerPattern::Environment(exact_environment(place)),
+        PartTarget::Agent { agent_id, .. } => OwnerPattern::Agent(*agent_id),
+        PartTarget::Tool {
+            environment,
+            tool_name,
+        } => OwnerPattern::Tool {
+            environment: exact_environment(environment),
+            tool_name: tool_name.clone(),
+        },
+        PartTarget::Entity(id) => OwnerPattern::Entity(id.clone()),
+    };
+    let mut grant = Grant::new(
+        part.verb.class(),
+        owner,
+        recipient,
+        Some(part.verb),
+        ResourcePattern::Any,
+    )?;
+    if let PartTarget::Agent {
+        agent_id,
+        fingerprint: Some(fingerprint),
+    } = &part.target
+    {
+        grant.agent_fingerprints.insert(*agent_id, *fingerprint);
+    }
+    Ok(grant)
+}
+
+/// Whether one of `grants` definitely allows the part and none of `except` may remove it.
+/// Every grant and exception is matched, so that an error in any of them denies.
+fn allowed_by(
+    grants: &[Grant],
+    except: &[Grant],
+    request: &Grant,
+    part: &Part,
+    directory: &dyn Directory,
+    observations: &dyn Observations,
+) -> Result<bool, EvaluationError> {
+    let mut allowed = false;
+    for grant in grants {
+        if grant.reaches(request, directory)
+            && resource_allows(grant.resource(), part, observations)?
+        {
+            allowed = true;
+        }
+    }
+    let mut removed = false;
+    for except in except {
+        if except.may_remove(request, directory)
+            && resource_may_match(except.resource(), part, observations)?
+        {
+            removed = true;
+        }
+    }
+    Ok(allowed && !removed)
+}
+
+/// Whether a grant's resource allows every value that the requested resource may take. A
+/// wildcard reaches a socket address only when the address is public.
+fn resource_allows(
+    grant: &ResourcePattern,
+    part: &Part,
+    observations: &dyn Observations,
+) -> Result<bool, EvaluationError> {
+    Ok(match (grant, &part.resource) {
+        (ResourcePattern::Any, ResourcePattern::Network(target)) => {
+            NetworkResourcePattern::Any.subsumes(target)
+        }
+        (ResourcePattern::Network(grant), ResourcePattern::Network(target)) => {
+            grant.subsumes(target)
+        }
+        (
+            ResourcePattern::Tool(ToolResourcePattern::Invocation(grant)),
+            ResourcePattern::Tool(ToolResourcePattern::Request(target)),
+        ) => grant.definitely_matches(target)?,
+        (ResourcePattern::Card(named), ResourcePattern::Card(target)) => {
+            revoke_reaches(named, target, part.verb, observations)?
+        }
+        (grant, target) => resource_contains(grant, target),
+    })
+}
+
+/// Whether an exception's resource matches some value that the requested resource may take.
+fn resource_may_match(
+    except: &ResourcePattern,
+    part: &Part,
+    observations: &dyn Observations,
+) -> Result<bool, EvaluationError> {
+    Ok(match (except, &part.resource) {
+        (ResourcePattern::Network(except), ResourcePattern::Network(target)) => {
+            except.denies(target)
+        }
+        (
+            ResourcePattern::Tool(ToolResourcePattern::Invocation(except)),
+            ResourcePattern::Tool(ToolResourcePattern::Request(target)),
+        ) => except.possibly_matches(target)?,
+        (ResourcePattern::Card(named), ResourcePattern::Card(target)) => {
+            revoke_reaches(named, target, part.verb, observations)?
+        }
+        (except, target) => resource_contains(except, target),
+    })
+}
+
+/// A card ID names that card. For `revoke` it also names every card whose ancestor list holds
+/// it, because revoking a card ends its descendants.
+fn revoke_reaches(
+    named: &CardId,
+    target: &CardId,
+    verb: Verb,
+    observations: &dyn Observations,
+) -> Result<bool, EvaluationError> {
+    Ok(named == target
+        || (verb == Verb::Card(CardVerb::Revoke)
+            && observations.ancestors(target)?.contains(named)))
+}
