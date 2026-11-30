@@ -19,7 +19,8 @@
 //! claims replays the same way. For now, a processor does not get them, and it does not get the
 //! delivery state that the executor keeps for each processor installation, because that state
 //! holds the installation's parameters. For the same reason, the batch request in a processor's
-//! own oplog loses its `config`, the parameters of that processor's installation.
+//! own oplog loses its `config`, the parameters of that processor's installation, and the
+//! processor installations that a standalone tool's activation pins lose their parameters.
 //!
 //! This is an interim rule. Today every processor passes every permission check, and installation
 //! parameters can hold plain access values. Once delivery needs the installation's permission to
@@ -32,14 +33,15 @@ mod tests;
 use crate::model::StoredAgentInvocationPayload;
 use crate::model::entity::EntityInvocationRequest;
 use crate::model::oplog::{HostRequest, OplogEntry, OplogPayload};
+use crate::model::tool::ToolActivationSnapshot;
 use crate::serialization::{decode, serialize};
 use desert_rust::BinaryCodec;
 use std::fmt::Debug;
 
 impl OplogEntry {
     /// The entry as an oplog processor receives it: every caller without a user's verified
-    /// claims, no delivery state of a processor installation, and no installation parameters in
-    /// the batch request of a processor. An entry without any of them keeps its bytes.
+    /// claims, no delivery state of a processor installation, and no installation parameters of a
+    /// processor. An entry without any of them keeps its bytes.
     pub fn for_oplog_processor(mut self) -> Result<Self, String> {
         hide_from_oplog_processor(&mut self)?;
         Ok(self)
@@ -54,11 +56,12 @@ fn hide_from_oplog_processor(entry: &mut OplogEntry) -> Result<bool, String> {
     match entry {
         OplogEntry::Create { parameters, .. } => {
             let creator = parameters.create_request.caller.remove_claims();
-            let tool_caller = parameters
-                .standalone_tool
-                .as_mut()
-                .is_some_and(|tool| tool.caller.remove_claims());
-            Ok(creator || tool_caller)
+            let tool = parameters.standalone_tool.as_mut().is_some_and(|tool| {
+                let caller = tool.caller.remove_claims();
+                let pinned = remove_pinned_installation_parameters(&mut tool.activation);
+                caller || pinned
+            });
+            Ok(creator || tool)
         }
         OplogEntry::Start { request, .. } => match request {
             Some(request) => update_inline(request, remove_claims_from_host_request),
@@ -155,6 +158,30 @@ where
             Ok(false)
         }
     }
+}
+
+/// Removes the parameters of each processor installation that a standalone tool's activation pins:
+/// those of the tool and those of each middleware occurrence. The tool's own configuration,
+/// environment and files stay. Returns whether the activation changed.
+fn remove_pinned_installation_parameters(activation: &mut ToolActivationSnapshot) -> bool {
+    let middleware = activation
+        .middleware_chain
+        .iter_mut()
+        .flat_map(|chain| chain.occurrences.iter_mut())
+        .map(|occurrence| &mut occurrence.provision.plugins);
+    let mut changed = false;
+    for plugins in
+        std::iter::once(&mut activation.registered_tool.provision.plugins).chain(middleware)
+    {
+        for plugin in plugins
+            .iter_mut()
+            .filter(|plugin| !plugin.parameters.is_empty())
+        {
+            plugin.parameters.clear();
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Removes a user's verified claims from every caller of a stored invocation request, and the

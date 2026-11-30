@@ -18,7 +18,7 @@ use crate::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
 use crate::base_model::tool::ToolName;
 use crate::model::agent::{AgentMode, OwnerKind};
 use crate::model::card::{InvocationWalletPin, WalletVersionToken};
-use crate::model::component::ComponentRevision;
+use crate::model::component::{ComponentRevision, InstalledPlugin, PluginPriority};
 use crate::model::deployment::DeploymentRevision;
 use crate::model::entity::{
     AgentEntity, EntityCallMode, EntityInvocationDescriptor, EntityInvocationPlanReference,
@@ -36,16 +36,21 @@ use crate::model::oplog::{
 };
 use crate::model::tool::{
     CompiledToolBinding, ToolActivationSnapshot, ToolBindingOwner, ToolFilesystemAccess,
-    ToolRegistration, ToolSource,
+    ToolProvisionConfig, ToolRegistration, ToolSource,
+};
+use crate::model::tool_middleware::{
+    CompiledToolMiddlewareChain, CompiledToolMiddlewareOccurrence, RegisteredToolMiddleware,
+    ToolMiddlewareSource,
 };
 use crate::model::{
     AccountId, AgentFingerprint, AgentId, AgentStatus, ComponentId, InvocationId,
     InvocationRequestOperation, OplogIndex, StoredAgentInvocationPayload, Timestamp,
 };
+use crate::schema::IntoTypedSchemaValue;
 use crate::schema::graph::{SchemaGraph, TypedSchemaValue};
 use crate::schema::schema_type::SchemaType;
 use crate::schema::schema_value::SchemaValue;
-use crate::schema::tool::{CommandTree, Tool};
+use crate::schema::tool::{CommandTree, Tool, ToolMiddleware, ToolMiddlewareScope};
 use prost::Message;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -636,6 +641,134 @@ fn the_caller_of_a_standalone_tool_reaches_a_processor_without_the_users_claims(
     assert_same_record(
         &parameters.create_request.caller,
         &sample_caller_without_claims(),
+    );
+}
+
+/// An oplog processor installation that a standalone tool pins, with `marker` in its parameters.
+fn pinned_processor(grant: u128, marker: &[u8]) -> InstalledPlugin {
+    InstalledPlugin {
+        environment_plugin_grant_id: Uuid::from_u128(grant).into(),
+        priority: PluginPriority(0),
+        parameters: BTreeMap::from([(
+            "target".to_string(),
+            String::from_utf8(marker.to_vec()).unwrap(),
+        )]),
+        plugin_registration_id: Uuid::from_u128(0x100).into(),
+        plugin_name: "processor".to_string(),
+        plugin_version: "1.0.0".to_string(),
+        oplog_processor_component_id: Some(Uuid::from_u128(0x101).into()),
+        oplog_processor_component_revision: Some(ComponentRevision::INITIAL),
+        installed_by: Uuid::from_u128(0x102).into(),
+    }
+}
+
+/// A tool activation that pins `tool` for the tool and `middleware` for its one middleware
+/// occurrence. The tool's own environment holds one variable.
+fn activation_with_pinned_processors(
+    tool: InstalledPlugin,
+    middleware: InstalledPlugin,
+) -> ToolActivationSnapshot {
+    let mut activation = tool_activation();
+    activation.registered_tool.provision = ToolProvisionConfig {
+        plugins: vec![tool],
+        env: BTreeMap::from([("LEVEL".to_string(), "debug".to_string())]),
+        ..Default::default()
+    };
+    let binding = activation.binding.clone();
+    let definition = activation.registered_tool.definition.clone();
+    activation.middleware_chain = Some(CompiledToolMiddlewareChain {
+        deployment_revision: binding.deployment_revision,
+        owner: binding.owner.clone(),
+        tool_name: binding.tool_name.clone(),
+        effective_definition: definition.clone(),
+        occurrences: vec![CompiledToolMiddlewareOccurrence {
+            middleware: RegisteredToolMiddleware {
+                deployment_revision: binding.deployment_revision,
+                release_id: None,
+                definition: ToolMiddleware {
+                    name: "audit".to_string(),
+                    version: "1.0.0".to_string(),
+                    aliases: vec![],
+                    doc: Default::default(),
+                    scope: ToolMiddlewareScope::Universal,
+                    parameter_schema: SchemaGraph::empty(),
+                },
+                provision: ToolProvisionConfig::default(),
+                source: ToolMiddlewareSource::Component {
+                    component_id: Uuid::from_u128(0x103).into(),
+                    component_revision: ComponentRevision::INITIAL,
+                    component_name: "test:audit".try_into().unwrap(),
+                },
+                owner_account_id: binding.account_id,
+                owner_account_email: binding.account_email.clone(),
+                metadata_version: String::new(),
+                metadata_digest: Default::default(),
+            },
+            parameters: 0u32.into_typed_schema_value().unwrap(),
+            provision: ToolProvisionConfig {
+                plugins: vec![middleware],
+                ..Default::default()
+            },
+            config_keys_readable: Default::default(),
+            secret_keys_readable: Default::default(),
+            secret_keys_revealable: Default::default(),
+            filesystem_access: ToolFilesystemAccess::Denied,
+            expected_definition: None,
+            presented_definition: None,
+            next_effective_definition: definition,
+            compatibility: None,
+        }],
+    });
+    activation
+}
+
+#[test]
+fn a_standalone_tool_reaches_a_processor_without_its_pinned_installation_parameters() {
+    const TOOL_MARKER: &[u8] = b"pinned-tool-parameter-3b9d";
+    const MIDDLEWARE_MARKER: &[u8] = b"pinned-middleware-parameter-5e1c";
+    let holds =
+        |bytes: &[u8], marker: &[u8]| bytes.windows(marker.len()).any(|window| window == marker);
+    // The stored encoding, which the processor's own oplog keeps, and the gRPC form.
+    let forms = |entry: &OplogEntry| {
+        let proto: golem_api_grpc::proto::golem::worker::RawOplogEntry =
+            entry.clone().try_into().unwrap();
+        [
+            crate::serialization::serialize(entry).unwrap(),
+            proto.encode_to_vec(),
+        ]
+    };
+    // An account caller has no claims, so only the pinned parameters change the entry.
+    let tool = StandaloneToolInvocation {
+        tool_name: ToolName::try_from("grep").unwrap(),
+        command_path: vec!["search".to_string()],
+        invocation_id: InvocationId(Uuid::from_u128(0x7)),
+        caller: Caller::entry(account_principal()),
+        activation: activation_with_pinned_processors(
+            pinned_processor(0x31, TOOL_MARKER),
+            pinned_processor(0x32, MIDDLEWARE_MARKER),
+        ),
+    };
+    let entry = create_entry(Caller::entry(account_principal()), Some(Box::new(tool)));
+    for bytes in forms(&entry) {
+        assert!(holds(&bytes, TOOL_MARKER) && holds(&bytes, MIDDLEWARE_MARKER));
+    }
+
+    let received = entry.for_oplog_processor().unwrap();
+
+    for bytes in forms(&received) {
+        assert!(!holds(&bytes, TOOL_MARKER), "{received:?}");
+        assert!(!holds(&bytes, MIDDLEWARE_MARKER), "{received:?}");
+    }
+    let OplogEntry::Create { parameters, .. } = &received else {
+        panic!("expected a create entry, got {received:?}")
+    };
+    let activation = &parameters.standalone_tool.as_ref().unwrap().activation;
+    let pinned = activation.processor_plugins().collect::<Vec<_>>();
+    assert_eq!(pinned.len(), 2);
+    assert!(pinned.iter().all(|plugin| plugin.parameters.is_empty()));
+    assert_eq!(
+        activation.registered_tool.provision.env,
+        BTreeMap::from([("LEVEL".to_string(), "debug".to_string())])
     );
 }
 
