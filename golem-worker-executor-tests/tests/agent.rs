@@ -1314,37 +1314,22 @@ async fn check_static_config_reconstruction(
 
 #[test]
 #[timeout("300s")]
-async fn rust_static_corpus_captures_survive_reconstruction(
+async fn rust_static_corpus_values_survive_reconstruction(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::agent::extraction::extract_agent_type_schemas;
-    use golem_common::schema::config::{
-        ConfigCatalogSources, ConfigLayer, ConfigOrigin, ConfigSchema, ConfigSourcePlan,
-    };
-    use golem_common::schema::render::to_json_value;
     use serde_json::{Value, json};
 
     let corpus: Value =
         serde_json::from_str(include_str!("../../test-data/config-conformance/v1.json"))?;
-    let agents = extract_agent_type_schemas(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", agent_sdk_rust.wasm_name)),
-        true,
-        false,
-    )
-    .await?;
-    let origin = |layer: &str| ConfigOrigin {
-        file: "<Rust config corpus>".into(),
-        path: vec!["config".into()],
-        layer: layer.into(),
-    };
     let mut executed = 0;
-    let mut rejected = 0;
     for case in corpus["staticCases"].as_array().unwrap() {
+        // The CLI corpus runner owns manifest and catalog rejection, before owner creation.
+        if case.get("error").is_some() {
+            continue;
+        }
         let agent_type = match case["schema"].as_str().unwrap() {
             "reference" => "StaticDefaultsAgent",
             "recordUnion" => "StaticDeliveryAgent",
@@ -1353,56 +1338,19 @@ async fn rust_static_corpus_captures_survive_reconstruction(
             "required" => "StaticRequiredAgent",
             "optionalDefault" => "StaticOptionalAgent",
             "emptyValues" => "StaticEmptyAgent",
-            // Invalid producer schemas cannot be exported with valid declarations.
-            "invalidDefault" | "reservedName" | "nestedSecret" => continue,
             other => anyhow::bail!("uncovered static schema {other}"),
         };
         let id = case["id"].as_str().unwrap();
-        let agent = agents
-            .iter()
-            .find(|agent| agent.type_name.0 == agent_type)
-            .unwrap();
-        let schema =
-            ConfigSchema::from_declarations(&agent.schema, &agent.config, &origin("code"))?;
-        let mut catalog = ConfigCatalogSources::default();
-        catalog.add(
-            &serde_json::from_value(case["catalog"].clone())?,
-            &origin("catalog"),
-        )?;
-        let layers = case["layers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .enumerate()
-            .map(|(index, value)| ConfigLayer {
-                origin: origin(&format!("layer{index}")),
-                value: value.clone(),
-            })
-            .collect::<Vec<_>>();
-        let plan = schema.resolve(&catalog, &layers, &origin("code"));
-        if let Some(error) = case["error"].as_str() {
-            let actual = plan
-                .expect_err("invalid fills must not reach owner creation")
-                .to_string();
-            assert!(actual.contains(error), "{id}: {actual}");
-            rejected += 1;
-            continue;
-        }
+        let layers = case["layers"].as_array().unwrap();
         let mut fills = Vec::new();
-        for (field, plan) in schema.fields.iter().zip(plan?) {
-            // Component preparation captures defaults before the guest is created.
-            if !layers
-                .iter()
-                .any(|layer| layer.value.get(&field.path[0]).is_some())
-            {
+        for (name, value) in case["expected"].as_object().unwrap() {
+            // Supply independently resolved values; leave absent fields to metadata defaults.
+            if !layers.iter().any(|layer| layer.get(name).is_some()) {
                 continue;
             }
-            let ConfigSourcePlan::Static(value) = plan.source else {
-                anyhow::bail!("{id}: unexpected managed binding");
-            };
             fills.push(AgentConfigEntryDto {
-                path: field.path.clone(),
-                value: to_json_value(&schema.graph, &field.value_type, &value)?.into(),
+                path: vec![name.clone()],
+                value: value.clone().into(),
             });
         }
         let mut expected = case["expected"].clone();
@@ -1494,7 +1442,6 @@ async fn rust_static_corpus_captures_survive_reconstruction(
         }
     }
     assert_eq!(executed, 22);
-    assert_eq!(rejected, 6);
     Ok(())
 }
 
