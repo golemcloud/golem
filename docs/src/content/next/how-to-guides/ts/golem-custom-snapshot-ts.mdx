@@ -218,6 +218,10 @@ expect(add(restored, 'ccc')).toBe(add(live, 'ccc'));
 
 Comparing `save(load(save(x)))` with `save(x)` is not enough: it does not find a value that `save` leaves out.
 
+## Tool Calls
+
+A snapshot save or load cannot call a tool. Each tool call from it fails with the `denied` tool RPC error before it reaches the tool. The code can handle that error: a save that handles it still writes its snapshot. Call tools in agent methods, and keep what you need from them in the agent state.
+
 ## Agent Files
 
 A snapshot holds only the agent's in-memory state: the typed `state` with the contents of in-memory databases, or the bytes that a custom `save` returns. It does not hold the files that the agent wrote.

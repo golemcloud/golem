@@ -3086,6 +3086,14 @@ Snapshot save/load runs guest code in a third mode: it neither appends nor consu
 oplog entries (`DurableCallSession` executes with `CallRecording::Unrecorded`; `durability_is_suppressed`
 is exactly `snapshotting_mode`).
 
+A snapshot save or load cannot call a tool. In snapshotting mode `dispatch_tool_call`
+(`durable_host/tool/call.rs`) returns `ToolCallDispatch::Rejected` with
+`SerializableToolRpcError::Denied` before it claims an attempt or reads the owner invocation, so no
+entity invocation starts. `await_tool_invoke_plans` (`durable_host/tool/execution.rs`) returns the
+known results of such calls without the owner-lane wait, because no owner invocation exists. The
+guest gets `denied` as a value, so a save that handles it still writes its snapshot
+(`tool_streaming::caller_chains::a_tool_call_in_a_snapshot_save_or_load_is_denied`).
+
 Which history the new instance replays is decided in `Worker` construction (`worker/mod.rs`,
 `create_instance`, through `Worker::decide_start`, which loads the persisted rejections and calls
 the pure `worker/snapshot_selection.rs::decide_start`). The status keeps two automatic snapshot

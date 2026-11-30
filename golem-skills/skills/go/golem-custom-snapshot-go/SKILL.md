@@ -120,6 +120,10 @@ agent.OnRestore(func(ic *golem.InitContext[session.ID, state, golem.NoConfig], s
 
 An error from the hook fails the restore, like an error from `Load`. The restored state must behave like the state it replaces: the calls recorded after the snapshot are replayed on it, and a different result is a divergence.
 
+## Tool Calls
+
+A snapshot save or load cannot call a tool. Each tool call from it fails with the `denied` tool RPC error before it reaches the tool. The code can handle that error: a save that handles it still writes its snapshot. Call tools in agent methods, and keep what you need from them in the agent state.
+
 ## Agent Files
 
 A snapshot holds only the agent's in-memory state: the JSON of the exported fields, or what `Save` or `SaveParts` returns. It does not hold the files that the agent wrote.

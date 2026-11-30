@@ -205,6 +205,10 @@ fn restored_state_behaves_like_live_state() {
 
 Comparing `save(load(save(x)))` with `save(x)` is not enough: it does not find a value that `save_snapshot` leaves out.
 
+## Tool Calls
+
+A snapshot save or load cannot call a tool. Each tool call from it fails with the `denied` tool RPC error before it reaches the tool. The code can handle that error: a save that handles it still writes its snapshot. Call tools in agent methods, and keep what you need from them in the agent state.
+
 ## Agent Files
 
 A snapshot holds only the agent's in-memory state: the serde form of the agent, or the bytes that `save_snapshot` returns. It does not hold the files that the agent wrote.

@@ -262,6 +262,9 @@ budget suspends the durable invocation without a remote request or an invented c
 (live) the entity invocation directly — there is no outer `Start { call-tool }` wrapping it. An
 accepted call becomes an `OwnerToolOperation` (`prepare_tool_call`) and is executed by
 `execute_accepted_tool_call` as a `ToolSidecarInvocation` driven by a `ToolExecutionTask`.
+In snapshotting mode (a snapshot save or load) `dispatch_tool_call` rejects the call with
+`denied` before it claims or creates anything, and `await_tool_invoke_plans` returns that known
+result without the owner-lane wait.
 
 Native external calls use `AgentInvocation::ExternalTool`, not a synthetic guest method.
 `Worker::invoke_external_tool` fences the owner fingerprint and resolves a coherent

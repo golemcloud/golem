@@ -852,3 +852,107 @@ async fn a_restart_inside_the_tool_chain_keeps_every_recorded_caller(
     assert_eq!(count, 1);
     Ok(())
 }
+
+/// A snapshot save and a snapshot load cannot call a tool: each call returns `denied` to the
+/// guest, which can handle it. The save still writes its snapshot, and the load still restores it.
+#[test]
+#[timeout("5m")]
+async fn a_tool_call_in_a_snapshot_save_or_load_is_denied(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] streaming: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    #[tagged_as("bash")] bash: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
+    use golem_worker_executor::services::golem_config::SnapshotPolicy;
+
+    // A snapshot after every invocation, so the save hook runs. With `SNAPSHOT_TOOL_CALLER`, the
+    // hook calls the provider's tool, and the snapshot holds the outcome of that call.
+    let harness = ChainHarness::start_with(
+        last_unique_id,
+        deps,
+        streaming,
+        caller,
+        bash,
+        TestExecutorOverrides {
+            configure: Some(Arc::new(|config| {
+                config.retry.max_attempts = 0;
+                config.oplog.default_snapshotting = SnapshotPolicy::EveryNInvocation { count: 1 };
+            })),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let key = agent_key!("ToolStreamingCaller", "snapshot-tool");
+    let agent = harness
+        .executor
+        .start_agent_with(
+            &harness.caller_component.id,
+            key.clone(),
+            HashMap::from([("SNAPSHOT_TOOL_CALLER".to_string(), "1".to_string())]),
+            Vec::new(),
+        )
+        .await?;
+    let account = callers::account(AccountId::new());
+    let _: String = harness
+        .executor
+        .invoke_and_await_agent_as_caller(
+            &harness.caller_component,
+            &key,
+            account.clone(),
+            "replay_probe",
+            data_value!(),
+        )
+        .await?
+        .into_typed()?;
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let entries = harness
+                .executor
+                .get_oplog(&agent, OplogIndex::INITIAL)
+                .await?;
+            if entries
+                .iter()
+                .any(|entry| matches!(entry.entry, PublicOplogEntry::Snapshot(_)))
+            {
+                break Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+
+    // Another executor rebuilds the agent from the snapshot, so the load hook runs. It calls the
+    // tool again and keeps both outcomes.
+    let harness = harness
+        .restart(
+            deps,
+            TestExecutorOverrides {
+                configure: Some(Arc::new(|config| {
+                    config.retry.max_attempts = 0;
+                    config.oplog.default_snapshotting = SnapshotPolicy::Disabled;
+                })),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let outcomes: Vec<String> = harness
+        .executor
+        .invoke_and_await_agent_as_caller(
+            &harness.caller_component,
+            &key,
+            account,
+            "snapshot_tool_outcomes",
+            data_value!(),
+        )
+        .await?
+        .into_typed()?;
+    assert_eq!(
+        outcomes,
+        ["denied", "denied"],
+        "the save's tool call, then the load's tool call, return denied to the guest"
+    );
+    Ok(())
+}

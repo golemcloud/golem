@@ -778,6 +778,8 @@ These examples save a revision counter and an in-memory binary index. The loader
 
 Snapshots are whole-buffer operations. Copies of state, part bytes, encoded payloads, and restored resources can amplify peak memory usage. The host's 64 KiB inline/blob-spill setting is a storage threshold, **not** a maximum snapshot size. Save and load hooks are unpersisted lifecycle operations and may be retried; async hooks do not make external effects exactly-once.
 
+A snapshot save or load cannot call a tool. Each tool call from it fails with the `denied` tool RPC error before it reaches the tool. The code can handle that error: a save that handles it still writes its snapshot. Call tools in agent methods, and keep what you need from them in the agent state.
+
 ## How snapshot restoration runs
 
 Snapshot loading is a specially supported SDK lifecycle operation, not an agent method. The SDKs keep it separate from normal initialization and install the returned state or instance only after restoration succeeds. Restore context exposes the agent ID, the agent's constructor parameters, and the restored principal, plus fresh configuration where applicable. Golem passes the constructor parameters to snapshot loading because the agent ID does not contain them.

@@ -393,6 +393,22 @@ where
     U: Send + 'static,
     Ctx: WorkerCtx,
 {
+    // A snapshot save or load has no owner invocation, and its tool calls are refused before
+    // they start, so its results are already known and need no wait in the owner lane.
+    if plans
+        .iter()
+        .all(|plan| !matches!(plan, FutureToolInvokeGet::Active(_)))
+        && accessor.with(|mut access| access.get().state.durability_is_suppressed())
+    {
+        return plans
+            .into_iter()
+            .map(|plan| match plan {
+                FutureToolInvokeGet::Ready(response) => Ok(*response),
+                FutureToolInvokeGet::Failed(error) => Err(anyhow!(error)),
+                FutureToolInvokeGet::Active(_) => unreachable!("no plan is active"),
+            })
+            .collect();
+    }
     let current_parent = accessor.with(|mut access| access.get().owner_invocation_id())?;
     let mut observed = Vec::new();
     let mut guards = Vec::new();

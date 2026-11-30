@@ -139,6 +139,10 @@ Snapshot loading runs in read-only mode and writes nothing to the oplog. Decodin
 
 If the factory returns `Err`, partial state is discarded. A manual update remains on the previous component version. During automatic recovery, Golem recreates the component without the failed automatic snapshot. It then tries the previous usable automatic snapshot. After that, it uses the authoritative baseline of the last successful update or a full replay. During an automatic update, the update fails, and the agent stays on its source revision: with `UPDATE_SNAPSHOT_INCOMPATIBLE` when the update selected an automatic snapshot, else with `UPDATE_REPLAY_FAILED`. Without a pending update, when the snapshot of the last successful update does not load, the start of the agent fails.
 
+## Tool Calls
+
+A snapshot save or load cannot call a tool. Each tool call from it fails with the `denied` tool RPC error before it reaches the tool. The code can handle that error: a save that handles it still writes its snapshot. Call tools in agent methods, and keep what you need from them in the agent state.
+
 ## Agent Files
 
 A snapshot holds only the agent's in-memory state: the JSON of the agent, or the bytes that `save_snapshot` returns. It does not hold the files that the agent wrote.

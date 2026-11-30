@@ -642,6 +642,9 @@ pub trait ToolStreamingCaller {
 
     fn record_native_order(&self, marker: String) -> String;
     fn replay_probe(&self) -> String;
+    /// With `SNAPSHOT_TOOL_CALLER`: the outcome of the tool call that the last snapshot save
+    /// made, and then of the one that the snapshot load made. Empty before a load.
+    fn snapshot_tool_outcomes(&self) -> Vec<String>;
     #[read_only]
     fn read_owner_file(&self, path: String) -> String;
     fn prepare_filesystem_limit_fixtures(&self);
@@ -803,6 +806,29 @@ pub trait ToolStreamingCaller {
 struct ToolStreamingCallerImpl {
     retained_output: std::cell::RefCell<Option<InputStream>>,
     retained_stdin_closed: std::cell::RefCell<Option<tool_host::ToolStdinClosed>>,
+    snapshot_tool_outcomes: std::cell::RefCell<Vec<String>>,
+}
+
+/// Calls the provider's `caller` tool and names the outcome: `ok`, `denied`, or the debug form
+/// of any other error.
+async fn caller_tool_outcome() -> String {
+    fn name<E: std::fmt::Debug>(error: ToolError<E>) -> String {
+        match error {
+            ToolError::Rpc(RpcError::Denied(_)) => "denied".to_string(),
+            other => format!("{other:?}"),
+        }
+    }
+    let invocation = match StreamingClient::default()
+        .run("caller".to_string(), input_stream(Vec::new()))
+        .await
+    {
+        Ok(invocation) => invocation,
+        Err(error) => return name(error),
+    };
+    match invocation.collect().await.result {
+        Ok(_) => "ok".to_string(),
+        Err(error) => name(error),
+    }
 }
 
 #[agent_definition]
@@ -1481,10 +1507,15 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         Self {
             retained_output: std::cell::RefCell::new(None),
             retained_stdin_closed: std::cell::RefCell::new(None),
+            snapshot_tool_outcomes: std::cell::RefCell::new(Vec::new()),
         }
     }
 
     async fn save_snapshot(&self) -> Result<Vec<u8>, String> {
+        if std::env::var_os("SNAPSHOT_TOOL_CALLER").is_some() {
+            // The snapshot holds the outcome of the tool call, so that the load can report it.
+            return Ok(caller_tool_outcome().await.into_bytes());
+        }
         match std::env::var("SNAPSHOT_ATTACHMENTS").as_deref() {
             Ok("stdin") => {
                 for _ in 0..2 {
@@ -1515,13 +1546,20 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
     }
 
     async fn load_snapshot(
-        _bytes: Vec<u8>,
+        bytes: Vec<u8>,
         _context: golem_rust::agentic::SnapshotRestoreContext,
     ) -> Result<Self, String> {
         let result = Self {
             retained_output: std::cell::RefCell::new(None),
             retained_stdin_closed: std::cell::RefCell::new(None),
+            snapshot_tool_outcomes: std::cell::RefCell::new(Vec::new()),
         };
+        if std::env::var_os("SNAPSHOT_TOOL_CALLER").is_some() {
+            let saved = String::from_utf8(bytes).map_err(|error| error.to_string())?;
+            let loaded = caller_tool_outcome().await;
+            *result.snapshot_tool_outcomes.borrow_mut() = vec![saved, loaded];
+            return Ok(result);
+        }
         if std::env::var("SNAPSHOT_ATTACHMENTS").as_deref() == Ok("retained") {
             let (writer, stdin, closed) = tool_host::create_stdin();
             writer.finish().await.unwrap();
@@ -1545,6 +1583,10 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
 
     fn replay_probe(&self) -> String {
         "replayed".to_string()
+    }
+
+    fn snapshot_tool_outcomes(&self) -> Vec<String> {
+        self.snapshot_tool_outcomes.borrow().clone()
     }
 
     fn read_owner_file(&self, path: String) -> String {

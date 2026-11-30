@@ -856,6 +856,17 @@ where
     U: Send + 'static,
     Ctx: WorkerCtx,
 {
+    // Snapshot save and load record no durable calls, so a tool call from them has no recorded
+    // invocation to be the parent of its entity invocation. The guest gets the refusal as a
+    // value, so the snapshot function can handle it.
+    if accessor.with(|mut access| access.get().state.durability_is_suppressed()) {
+        return Ok(ToolCallDispatch::Rejected {
+            response: Box::new(Err(SerializableToolRpcError::Denied(
+                "a snapshot save or load function cannot call a tool".to_string(),
+            ))),
+            stdin: stdin.map(ToolCallStdin::Attachment),
+        });
+    }
     // A tool that the code of this Store calls sees it as the immediate caller. A middleware's
     // call of its next layer keeps the middleware's own caller: no middleware changes the roles.
     let caller = accessor.with(|mut access| {
