@@ -22,6 +22,7 @@ import {
   AgentConstructor,
   AgentDependency,
   AgentError,
+  A2aDetails,
   AgentMethod,
   AgentType,
   InputSchema,
@@ -64,6 +65,7 @@ import { compileSchema } from './schema/adapter';
 import { SchemaCodec, SchemaValueWriter, invocationSchemaValueReader } from './schema/codec';
 import { StandardSchemaV1 } from './schema/standardSchema';
 import type {
+  A2aSpec,
   AgentImplementation,
   AgentMetadataSpec,
   IdRecord,
@@ -796,6 +798,7 @@ function assembleAgentType(
     }
   }
   validateHttpConsistency(name, httpMount, idCodecs, methodCodecs);
+  const a2a = metadata.a2a ? compileA2a(name, metadata.a2a, methodCodecs) : undefined;
 
   const methods: AgentMethod[] = [];
   for (const mc of methodCodecs.values()) {
@@ -844,6 +847,45 @@ function assembleAgentType(
       source: d.source,
       path: d.path,
       valueType: encoder.encodeType(d.graph.root),
+    })),
+    a2a,
+  };
+}
+
+/**
+ * Check what the SDK sees of an A2A handler: the method exists and takes one
+ * `s.multimodal()` input. The host checks the rest of the handler's shape when
+ * the component is deployed.
+ */
+function compileA2a(
+  name: string,
+  spec: A2aSpec,
+  methodCodecs: Map<string, MethodCodec>,
+): A2aDetails {
+  const method = methodCodecs.get(spec.handler);
+  if (method === undefined) {
+    throw new Error(
+      `Agent "${name}" declares A2A handler "${spec.handler}", but it has no method with that name`,
+    );
+  }
+  if (
+    method.inputCodecs.length !== 1 ||
+    method.inputCodecs[0].codec.graph.root.metadata.role?.tag !== 'standard-multimodal'
+  ) {
+    throw new Error(
+      `Agent "${name}" A2A handler "${spec.handler}" must take exactly one s.multimodal() input`,
+    );
+  }
+  return {
+    handler: spec.handler,
+    accepts: [...(spec.accepts ?? [])],
+    produces: [...(spec.produces ?? [])],
+    skills: (spec.skills ?? []).map((skill) => ({
+      id: skill.id,
+      name: skill.name,
+      description: skill.description,
+      tags: [...(skill.tags ?? [])],
+      examples: [...(skill.examples ?? [])],
     })),
   };
 }
