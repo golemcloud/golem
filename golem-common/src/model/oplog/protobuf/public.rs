@@ -76,6 +76,43 @@ use crate::model::regions::OplogRegion;
 use crate::resource_runtime::ResourceTypeId;
 use golem_schema::Empty;
 
+impl TryFrom<golem_api_grpc::proto::golem::worker::PublicStandaloneToolInvocation>
+    for crate::model::oplog::PublicStandaloneToolInvocation
+{
+    type Error = String;
+
+    fn try_from(
+        value: golem_api_grpc::proto::golem::worker::PublicStandaloneToolInvocation,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            tool_name: value.tool_name.try_into()?,
+            command_path: value.command_path,
+            invocation_id: crate::model::InvocationId::from(uuid::Uuid::from(
+                value
+                    .invocation_id
+                    .ok_or("Missing standalone invocation ID")?,
+            )),
+            caller: value
+                .caller
+                .ok_or("Missing standalone caller")?
+                .try_into()?,
+        })
+    }
+}
+
+impl From<crate::model::oplog::PublicStandaloneToolInvocation>
+    for golem_api_grpc::proto::golem::worker::PublicStandaloneToolInvocation
+{
+    fn from(value: crate::model::oplog::PublicStandaloneToolInvocation) -> Self {
+        Self {
+            tool_name: value.tool_name.to_string(),
+            command_path: value.command_path,
+            invocation_id: Some(value.invocation_id.0.into()),
+            caller: Some(value.caller.into()),
+        }
+    }
+}
+
 impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEntry {
     type Error = String;
 
@@ -129,6 +166,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                     .map(|id| id.into())
                     .ok_or("Missing instance_id in Create entry")?,
                 never_live: create.never_live,
+                standalone_tool: create.standalone_tool.map(TryInto::try_into).transpose()?,
             })),
             oplog_entry::Entry::Start(start) => Ok(PublicOplogEntry::Start(StartParams {
                 timestamp: start.timestamp.ok_or("Missing timestamp field")?.into(),
@@ -216,6 +254,17 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                     )?,
                 }),
             ),
+            oplog_entry::Entry::AgentInvocationReturned(p) => {
+                Ok(PublicOplogEntry::AgentInvocationReturned(
+                    crate::model::oplog::public_oplog_entry::AgentInvocationReturnedParams {
+                        timestamp: p.timestamp.ok_or("Missing timestamp")?.into(),
+                        invocation_id: p.invocation_id.ok_or("Missing invocation_id")?.into(),
+                        result: p.result.ok_or("Missing result")?.try_into()?,
+                        method_name: p.method_name,
+                        component_revision: p.component_revision.try_into()?,
+                    },
+                ))
+            }
             oplog_entry::Entry::AgentInvocationFinished(agent_invocation_finished) => Ok(
                 PublicOplogEntry::AgentInvocationFinished(AgentInvocationFinishedParams {
                     timestamp: agent_invocation_finished
@@ -850,6 +899,7 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                         agent_type_name: create.agent_type_name.map(|name| name.0),
                         instance_id: Some(create.instance_id.into()),
                         never_live: create.never_live,
+                        standalone_tool: create.standalone_tool.map(Into::into),
                     },
                 )),
             },
@@ -924,6 +974,19 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                             wallet_pin: Some(public_invocation_wallet_pin_to_proto(
                                 agent_invocation_started.wallet_pin,
                             )),
+                        },
+                    )),
+                }
+            }
+            PublicOplogEntry::AgentInvocationReturned(p) => {
+                golem_api_grpc::proto::golem::worker::OplogEntry {
+                    entry: Some(oplog_entry::Entry::AgentInvocationReturned(
+                        golem_api_grpc::proto::golem::worker::AgentInvocationReturnedParameters {
+                            timestamp: Some(p.timestamp.into()),
+                            invocation_id: Some(p.invocation_id.into()),
+                            result: Some(p.result.try_into()?),
+                            method_name: p.method_name,
+                            component_revision: p.component_revision.get(),
                         },
                     )),
                 }
@@ -1963,6 +2026,7 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
                         .collect(),
                     instance_id: create.instance_id,
                     never_live: create.never_live,
+                    standalone_tool: create.standalone_tool,
                 }),
             }),
             PublicOplogEntry::Start(start) => {
@@ -2043,12 +2107,22 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
             PublicOplogEntry::AgentInvocationStarted(_) => {
                 Err("Converting AgentInvocationStarted from public to raw oplog entry is not yet supported".to_string())
             }
+            PublicOplogEntry::AgentInvocationReturned(p) => {
+                use crate::schema::FromSchema;
+                Ok(OplogEntry::AgentInvocationReturned {
+                    timestamp: p.timestamp,
+                    invocation_id: p.invocation_id,
+                    result: OplogPayload::Inline(Box::new(crate::model::oplog::ReturnedValue::from_value(p.result.value()).map_err(|error| error.to_string())?)),
+                    method_name: p.method_name,
+                    component_revision: p.component_revision,
+                })
+            }
             PublicOplogEntry::AgentInvocationFinished(finished) => {
                 let raw_result = public_agent_invocation_result_to_raw(finished.result)?;
                 Ok(OplogEntry::AgentInvocationFinished {
                     timestamp: finished.timestamp,
                     invocation_id: finished.invocation_id,
-                    result: OplogPayload::Inline(Box::new(raw_result)),
+                    result: crate::model::oplog::FinishedResult::Payload(OplogPayload::Inline(Box::new(raw_result))),
                     method_name: finished.method_name,
                     consumed_fuel: finished.consumed_fuel,
                     component_revision: finished.component_revision,

@@ -81,6 +81,7 @@ mod outcome;
 pub mod owner_lane;
 pub(crate) mod owner_wallet;
 pub mod read_only_cache;
+mod retention;
 pub(crate) mod snapshot_selection;
 pub(crate) mod start_outcome;
 mod state_actor;
@@ -192,6 +193,7 @@ use golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId
 use golem_common::base_model::oplog::QueuedCardEvent;
 use golem_common::cache::PendingOrFinal;
 use golem_common::model::AgentStatus;
+use golem_common::model::InterruptKind;
 use golem_common::model::InvocationEnd;
 use golem_common::model::RetryConfig;
 use golem_common::model::agent::{AgentConfigEntryDto, TypedAgentConfigEntry};
@@ -229,7 +231,7 @@ use golem_common::related_span;
 use golem_common::retries::get_delay;
 use golem_common::schema::TypedSchemaValue;
 use golem_common::tracing::TraceOrigin;
-use golem_service_base::error::worker_executor::{InterruptKind, WorkerExecutorError};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::FileReadResponse;
 use golem_service_base::model::GetFileSystemNodeResult;
 use golem_service_base::model::auth::AuthCtx;
@@ -258,6 +260,7 @@ pub(crate) enum WorkerCreationMode {
     ComponentAgent,
     EphemeralExternalTool,
     OplogProcessor,
+    StandaloneTool,
 }
 
 /// The owner that a request creates when the owner it names does not exist yet.
@@ -270,6 +273,7 @@ pub struct NewOwner {
     pub constructor: Option<ParsedAgentKey>,
     /// Whether the agent owns the key of `constructor`. Its ID then derives from the key.
     pub keyed: bool,
+    pub standalone_tool: Option<Box<golem_common::model::oplog::StandaloneToolInvocation>>,
 }
 
 impl NewOwner {
@@ -278,6 +282,7 @@ impl NewOwner {
             component_id,
             constructor: Some(key),
             keyed: true,
+            standalone_tool: None,
         }
     }
 
@@ -286,6 +291,7 @@ impl NewOwner {
             component_id,
             constructor: Some(constructor),
             keyed: false,
+            standalone_tool: None,
         }
     }
 
@@ -295,6 +301,7 @@ impl NewOwner {
             component_id,
             constructor: None,
             keyed: false,
+            standalone_tool: None,
         }
     }
 
@@ -395,6 +402,7 @@ impl WorkerCreationMode {
             Self::ComponentAgent => OwnerKind::ComponentAgent,
             Self::EphemeralExternalTool => OwnerKind::EphemeralExternalTool,
             Self::OplogProcessor => OwnerKind::OplogProcessor,
+            Self::StandaloneTool => OwnerKind::StandaloneTool,
         }
     }
 }

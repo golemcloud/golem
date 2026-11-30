@@ -59,6 +59,7 @@ pub struct AgentMetadata {
     pub fingerprint: AgentFingerprint,
     pub agent_mode: AgentMode,
     pub create_request: oplog::CreateRequest,
+    pub standalone_tool: Option<Box<oplog::StandaloneToolInvocation>>,
 }
 
 impl AgentMetadata {
@@ -379,6 +380,7 @@ pub struct RunningInvocation {
     pub key: InvocationId,
     /// `index` is the `AgentInvocationStarted` entry.
     pub request: InvocationRequestRef,
+    pub returned: Option<OplogIndex>,
     /// The last entry that changed the invocation's state: its start, a retry, an interruption
     /// or a suspension.
     pub last_change: OplogIndex,
@@ -732,6 +734,11 @@ pub struct UsableAutomaticSnapshot {
 pub struct AgentStatusRecord {
     pub status: AgentStatus,
     pub last_error_kind: Option<crate::base_model::oplog::OplogErrorKind>,
+    /// The time of the entry that established the current failed or exited state, including
+    /// failures before an invocation starts. Cleared when execution leaves that state.
+    pub terminal_failure_at: Option<Timestamp>,
+    /// The oplog index of the entry identified by `terminal_failure_at`.
+    pub terminal_failure_index: Option<OplogIndex>,
     pub skipped_regions: DeletedRegions,
     pub overridden_retry_config: Option<RetryConfig>,
     pub pending_invocations: Vec<PendingInvocationRef>,
@@ -830,6 +837,8 @@ impl Default for AgentStatusRecord {
         AgentStatusRecord {
             status: AgentStatus::Idle,
             last_error_kind: None,
+            terminal_failure_at: None,
+            terminal_failure_index: None,
             skipped_regions: DeletedRegions::new(),
             overridden_retry_config: None,
             pending_invocations: Vec::new(),
@@ -1043,6 +1052,12 @@ impl DurableStreamSessionStatus {
         self.validated_initial_pending_invocation = Some(oplog_idx);
     }
 
+    pub fn apply_invocation_result(&mut self, index: OplogIndex, invocation_id: InvocationId) {
+        if self.session_key == Some(invocation_id) {
+            self.invocation_result.get_or_insert(index);
+        }
+    }
+
     pub fn apply_record(
         &mut self,
         oplog_idx: OplogIndex,
@@ -1078,7 +1093,7 @@ impl DurableStreamSessionStatus {
             _ => None,
         };
         let relative_record_key = match record {
-            StreamSessionRecord::InvocationResult(v) => Some(&v.session_key),
+            StreamSessionRecord::RemoteResult(v) => Some(&v.session_key),
             StreamSessionRecord::Finished(v) => Some(&v.session_key),
             StreamSessionRecord::Tombstoned(v) => Some(&v.session_key),
             StreamSessionRecord::CancelRequested(v) => Some(&v.session_key),
@@ -1213,7 +1228,7 @@ impl DurableStreamSessionStatus {
                     }
                 }
             }
-            StreamSessionRecord::InvocationResult(_) => self.invocation_result = Some(oplog_idx),
+            StreamSessionRecord::RemoteResult(_) => self.invocation_result = Some(oplog_idx),
             StreamSessionRecord::Finished(_) => {
                 self.finished.get_or_insert(oplog_idx);
             }
@@ -1343,6 +1358,15 @@ impl DurableStreamSessionIndex {
             if let Some(status) = self.get(invocation_id).cloned() {
                 let mut status = status;
                 status.apply_pending_invocation(index, invocation_id);
+                self.insert(*invocation_id, status);
+            }
+            return Ok(());
+        }
+        if let OplogEntry::AgentInvocationReturned { invocation_id, .. }
+        | OplogEntry::AgentInvocationFinished { invocation_id, .. } = entry
+        {
+            if let Some(mut status) = self.get(invocation_id).cloned() {
+                status.apply_invocation_result(index, *invocation_id);
                 self.insert(*invocation_id, status);
             }
             return Ok(());
