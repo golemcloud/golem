@@ -97,8 +97,8 @@ use crate::services::card::{CardService, CardServiceDefault};
 use crate::services::component::ComponentService;
 use crate::services::events::Events;
 use crate::services::golem_config::{
-    GolemConfig, HttpClientConfig, IndexedStorageConfig, KeyValueStorageConfig,
-    KeyValueStorageInnerConfig, SchedulerStorageConfig,
+    GolemConfig, HttpClientConfig, IndexedStorageConfig, KeyValueStorageCacheConfig,
+    KeyValueStorageConfig, KeyValueStorageInnerConfig, SchedulerStorageConfig,
 };
 use crate::services::key_value::{DefaultKeyValueService, KeyValueService};
 use crate::services::oplog::plugin::{
@@ -131,7 +131,6 @@ use crate::services::{
 use crate::storage::indexed::IndexedStorage;
 use crate::storage::indexed::multi_sqlite::MultiSqliteIndexedStorage;
 use crate::storage::indexed::postgres::PostgresIndexedStorage;
-use crate::storage::indexed::redis::RedisIndexedStorage;
 use crate::storage::indexed::sqlite::SqliteIndexedStorage;
 use crate::storage::keyvalue::KeyValueStorage;
 use crate::storage::keyvalue::memory::InMemoryKeyValueStorage;
@@ -158,7 +157,9 @@ use golem_service_base::config::BlobStorageConfig;
 use golem_service_base::db::sqlite::SqlitePool;
 use golem_service_base::service::initial_agent_files::InitialAgentFilesService;
 use golem_service_base::storage::blob::BlobStorage;
-use golem_service_base::storage::blob::s3::S3BlobStorage;
+use golem_service_base::storage::blob::s3::{
+    ConfiguredS3BlobStorageFactory, S3BlobStorageFactory, S3StartupNamespace,
+};
 use golem_service_base::storage::blob::sqlite::SqliteBlobStorage;
 use golem_service_base::tls::server::GrpcServerTls;
 use humansize::{BINARY, ISizeFormatter};
@@ -745,76 +746,68 @@ async fn create_worker_executor_impl<
     lazy_worker_activator: &Arc<LazyWorkerActivator<Ctx>>,
     shutdown: services::shutdown::Shutdown,
     join_set: &mut JoinSet<Result<(), anyhow::Error>>,
+    blob_storage_factory: impl S3BlobStorageFactory,
 ) -> Result<(All<Ctx>, EpochTicker, Arc<dyn RegistryService>), anyhow::Error> {
     let shutdown_token = shutdown.token();
-    let (redis, sqlite, key_value_storage): (
-        Option<RedisPool>,
-        Option<SqlitePool>,
-        Arc<dyn KeyValueStorage + Send + Sync>,
-    ) = match &golem_config.key_value_storage {
-        KeyValueStorageConfig::Redis(redis) => {
-            let pool = RedisPool::configured(redis)
-                .await
-                .map_err(|err| anyhow!(err))?;
-            let key_value_storage: Arc<dyn KeyValueStorage + Send + Sync> =
-                Arc::new(RedisKeyValueStorage::new(pool.clone()));
-            (Some(pool), None, key_value_storage)
-        }
-        KeyValueStorageConfig::Postgres(postgres) => {
-            let kv = PostgresKeyValueStorage::configured(postgres)
-                .await
-                .map_err(|err| anyhow!(err))?;
-            let kv_metrics = kv.clone();
-            join_set.spawn(async move { kv_metrics.run_metrics_loop("key_value_storage").await });
-            let key_value_storage: Arc<dyn KeyValueStorage + Send + Sync> = Arc::new(kv);
-            (None, None, key_value_storage)
-        }
-        KeyValueStorageConfig::NamespaceRouted(namespace_routed) => {
-            let (cache_redis, cache_sqlite, cache_storage) = build_inner_key_value_storage(
-                &namespace_routed.cache,
-                "key_value_storage_cache",
-                join_set,
-            )
-            .await?;
-            let (persistent_redis, persistent_sqlite, persistent_storage) =
-                build_inner_key_value_storage(
+    let (sqlite, key_value_storage): (Option<SqlitePool>, Arc<dyn KeyValueStorage + Send + Sync>) =
+        match &golem_config.key_value_storage {
+            KeyValueStorageConfig::Postgres(postgres) => {
+                let kv = PostgresKeyValueStorage::configured(postgres)
+                    .await
+                    .map_err(|err| anyhow!(err))?;
+                let kv_metrics = kv.clone();
+                join_set
+                    .spawn(async move { kv_metrics.run_metrics_loop("key_value_storage").await });
+                let key_value_storage: Arc<dyn KeyValueStorage + Send + Sync> = Arc::new(kv);
+                (None, key_value_storage)
+            }
+            KeyValueStorageConfig::NamespaceRouted(namespace_routed) => {
+                let (cache_sqlite, cache_storage) = match &namespace_routed.cache {
+                    KeyValueStorageCacheConfig::Redis(redis) => {
+                        let pool = RedisPool::configured(redis)
+                            .await
+                            .map_err(|err| anyhow!(err))?;
+                        let storage: Arc<dyn KeyValueStorage + Send + Sync> =
+                            Arc::new(RedisKeyValueStorage::new(pool));
+                        (None, storage)
+                    }
+                    KeyValueStorageCacheConfig::Storage(config) => {
+                        build_inner_key_value_storage(config, "key_value_storage_cache", join_set)
+                            .await?
+                    }
+                };
+                let (persistent_sqlite, persistent_storage) = build_inner_key_value_storage(
                     &namespace_routed.persistent,
                     "key_value_storage_persistent",
                     join_set,
                 )
                 .await?;
 
-            let key_value_storage: Arc<dyn KeyValueStorage + Send + Sync> = Arc::new(
-                NamespaceRoutedKeyValueStorage::new(cache_storage, persistent_storage),
-            );
+                let key_value_storage: Arc<dyn KeyValueStorage + Send + Sync> = Arc::new(
+                    NamespaceRoutedKeyValueStorage::new(cache_storage, persistent_storage),
+                );
 
-            (
-                cache_redis.or(persistent_redis),
-                cache_sqlite.or(persistent_sqlite),
-                key_value_storage,
-            )
-        }
-        KeyValueStorageConfig::InMemory(_) => {
-            (None, None, Arc::new(InMemoryKeyValueStorage::new()))
-        }
-        KeyValueStorageConfig::Sqlite(sqlite) => {
-            let storage = SqliteKeyValueStorage::configured(sqlite)
-                .await
-                .map_err(|err| anyhow!(err))?;
-            let pool = storage.pool();
-            let key_value_storage: Arc<dyn KeyValueStorage + Send + Sync> = Arc::new(storage);
-            (None, Some(pool), key_value_storage)
-        }
-        KeyValueStorageConfig::MultiSqlite(multi_sqlite) => {
-            let key_value_storage: Arc<dyn KeyValueStorage + Send + Sync> =
-                Arc::new(MultiSqliteKeyValueStorage::new(
-                    &multi_sqlite.root_dir,
-                    multi_sqlite.max_connections,
-                    multi_sqlite.foreign_keys,
-                ));
-            (None, None, key_value_storage)
-        }
-    };
+                (cache_sqlite.or(persistent_sqlite), key_value_storage)
+            }
+            KeyValueStorageConfig::InMemory(_) => (None, Arc::new(InMemoryKeyValueStorage::new())),
+            KeyValueStorageConfig::Sqlite(sqlite) => {
+                let storage = SqliteKeyValueStorage::configured(sqlite)
+                    .await
+                    .map_err(|err| anyhow!(err))?;
+                let pool = storage.pool();
+                let key_value_storage: Arc<dyn KeyValueStorage + Send + Sync> = Arc::new(storage);
+                (Some(pool), key_value_storage)
+            }
+            KeyValueStorageConfig::MultiSqlite(multi_sqlite) => {
+                let key_value_storage: Arc<dyn KeyValueStorage + Send + Sync> =
+                    Arc::new(MultiSqliteKeyValueStorage::new(
+                        &multi_sqlite.root_dir,
+                        multi_sqlite.max_connections,
+                        multi_sqlite.foreign_keys,
+                    ));
+                (None, key_value_storage)
+            }
+        };
 
     // Applied outermost, above the namespace router, so every backend - and every namespace - gets
     // the identical retry policy for transient failures.
@@ -829,15 +822,6 @@ async fn create_worker_executor_impl<
 
     let indexed_storage: Arc<dyn IndexedStorage + Send + Sync> = match &golem_config.indexed_storage
     {
-        IndexedStorageConfig::KVStoreRedis(_) => {
-            let redis = redis
-                .expect("Redis must be configured as key-value storage when using KVStoreRedis");
-            Arc::new(RedisIndexedStorage::new(redis.clone()))
-        }
-        IndexedStorageConfig::Redis(redis) => {
-            let pool = RedisPool::configured(redis).await?;
-            Arc::new(RedisIndexedStorage::new(pool.clone()))
-        }
         IndexedStorageConfig::Postgres(postgres) => {
             let is = PostgresIndexedStorage::configured(postgres)
                 .await
@@ -893,7 +877,27 @@ async fn create_worker_executor_impl<
     };
 
     let blob_storage: Arc<dyn BlobStorage> = match &golem_config.blob_storage {
-        BlobStorageConfig::S3(config) => Arc::new(S3BlobStorage::new(config.clone()).await),
+        BlobStorageConfig::S3(config) => {
+            let namespaces: Box<[_]> = [
+                S3StartupNamespace::OplogPayload,
+                S3StartupNamespace::CustomData,
+                S3StartupNamespace::InitialAgentFiles,
+            ]
+            .into_iter()
+            .chain(matches!(
+                golem_config.compiled_component_service,
+                golem_service_base::service::compiled_component::CompiledComponentServiceConfig::Enabled(_)
+            ).then_some(S3StartupNamespace::CompilationCache))
+            .chain((0..golem_config.oplog.blob_storage_layers).map(S3StartupNamespace::CompressedOplog))
+            .chain(matches!(
+                golem_config.filesystem_snapshots,
+                crate::services::golem_config::FilesystemSnapshotsConfig::Enabled(_)
+            ).then_some(S3StartupNamespace::FilesystemSnapshots))
+            .collect();
+            blob_storage_factory
+                .create(config.clone(), &namespaces)
+                .await?
+        }
         BlobStorageConfig::LocalFileSystem(config) => Arc::new(
             golem_service_base::storage::blob::fs::FileSystemBlobStorage::new(&config.root)
                 .await
@@ -1342,6 +1346,7 @@ pub async fn bootstrap_and_run_worker_executor<
         &lazy_worker_activator,
         shutdown.clone(),
         join_set,
+        ConfiguredS3BlobStorageFactory::default(),
     )
     .await;
     let (worker_executor_impl, epoch, registry_service) = match created {
@@ -1503,23 +1508,8 @@ async fn build_inner_key_value_storage(
     config: &KeyValueStorageInnerConfig,
     svc_name: &'static str,
     join_set: &mut JoinSet<Result<(), anyhow::Error>>,
-) -> Result<
-    (
-        Option<RedisPool>,
-        Option<SqlitePool>,
-        Arc<dyn KeyValueStorage + Send + Sync>,
-    ),
-    anyhow::Error,
-> {
+) -> Result<(Option<SqlitePool>, Arc<dyn KeyValueStorage + Send + Sync>), anyhow::Error> {
     match config {
-        KeyValueStorageInnerConfig::Redis(redis) => {
-            let pool = RedisPool::configured(redis)
-                .await
-                .map_err(|err| anyhow!(err))?;
-            let key_value_storage: Arc<dyn KeyValueStorage + Send + Sync> =
-                Arc::new(RedisKeyValueStorage::new(pool.clone()));
-            Ok((Some(pool), None, key_value_storage))
-        }
         KeyValueStorageInnerConfig::Postgres(postgres) => {
             let kv = PostgresKeyValueStorage::configured(postgres)
                 .await
@@ -1527,12 +1517,12 @@ async fn build_inner_key_value_storage(
             let kv_metrics = kv.clone();
             join_set.spawn(async move { kv_metrics.run_metrics_loop(svc_name).await });
             let key_value_storage: Arc<dyn KeyValueStorage + Send + Sync> = Arc::new(kv);
-            Ok((None, None, key_value_storage))
+            Ok((None, key_value_storage))
         }
         KeyValueStorageInnerConfig::InMemory(_) => {
             let key_value_storage: Arc<dyn KeyValueStorage + Send + Sync> =
                 Arc::new(InMemoryKeyValueStorage::new());
-            Ok((None, None, key_value_storage))
+            Ok((None, key_value_storage))
         }
         KeyValueStorageInnerConfig::Sqlite(sqlite) => {
             let storage = SqliteKeyValueStorage::configured(sqlite)
@@ -1540,7 +1530,7 @@ async fn build_inner_key_value_storage(
                 .map_err(|err| anyhow!(err))?;
             let pool = storage.pool();
             let key_value_storage: Arc<dyn KeyValueStorage + Send + Sync> = Arc::new(storage);
-            Ok((None, Some(pool), key_value_storage))
+            Ok((Some(pool), key_value_storage))
         }
         KeyValueStorageInnerConfig::MultiSqlite(multi_sqlite) => {
             let key_value_storage: Arc<dyn KeyValueStorage + Send + Sync> =
@@ -1549,289 +1539,10 @@ async fn build_inner_key_value_storage(
                     multi_sqlite.max_connections,
                     multi_sqlite.foreign_keys,
                 ));
-            Ok((None, None, key_value_storage))
+            Ok((None, key_value_storage))
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::services::golem_config::FilesystemStorageMode;
-    use crate::workerctx::default::Context;
-    use std::time::Duration;
-    use test_r::test;
-
-    #[test]
-    #[test_r::timeout("10s")]
-    async fn failed_bootstrap_cleanup_is_bounded_and_leaves_caller_tasks_running() {
-        let mut caller_tasks = JoinSet::<Result<(), anyhow::Error>>::new();
-        let (started, running) = tokio::sync::oneshot::channel();
-        let (release_caller, released_caller) = tokio::sync::oneshot::channel();
-        let caller_task = caller_tasks.spawn(async move {
-            started.send(()).unwrap();
-            released_caller.await.unwrap();
-            Ok(())
-        });
-        running.await.unwrap();
-
-        let shutdown = services::shutdown::Shutdown::new();
-        let (release_cleanup, released_cleanup) = tokio::sync::oneshot::channel();
-        let token = shutdown.token();
-        let cleanup = shutdown.spawn(async move {
-            token.cancelled().await;
-            released_cleanup.await.unwrap();
-        });
-        let completed = tokio::time::timeout(
-            Duration::from_secs(1),
-            shutdown.cancel_and_wait_for_tracked(Duration::from_millis(10)),
-        )
-        .await
-        .expect("failed-bootstrap cleanup must return after its grace");
-        assert!(!completed);
-        assert!(shutdown.token().is_cancelled());
-        assert!(
-            !cleanup.is_finished(),
-            "a timeout must not abandon owned cleanup"
-        );
-        assert!(
-            !caller_task.is_finished(),
-            "executor failure must not abort caller tasks"
-        );
-
-        release_cleanup.send(()).unwrap();
-        shutdown.join_tracked().await;
-        cleanup.await.unwrap();
-        release_caller.send(()).unwrap();
-        caller_tasks.join_next().await.unwrap().unwrap().unwrap();
-    }
-
-    #[cfg(target_os = "linux")]
-    mod linux {
-        use super::*;
-        use crate::services::NoAdditionalDeps;
-        use crate::services::agent_filesystem::file_creation_mask_for_test::{
-            thread_file_creation_mask, with_private_file_creation_mask,
-        };
-        use test_r::test;
-
-        /// Records the file mode creation mask of the thread when bootstrap starts the active agents,
-        /// and starts none.
-        #[derive(Default)]
-        struct MaskRecordingBootstrap {
-            mask: std::sync::Mutex<Option<libc::mode_t>>,
-        }
-
-        #[async_trait]
-        #[golem_async_trait::region_simple]
-        impl Bootstrap<Context> for MaskRecordingBootstrap {
-            fn create_additional_deps(
-                &self,
-                _registry_service: Arc<dyn RegistryService>,
-            ) -> NoAdditionalDeps {
-                NoAdditionalDeps {}
-            }
-
-            async fn create_active_agents(
-                &self,
-                _golem_config: &GolemConfig,
-                _initial_files_service: Arc<InitialAgentFilesService>,
-                _shutdown_token: tokio_util::sync::CancellationToken,
-            ) -> anyhow::Result<Arc<ActiveAgents<Context>>> {
-                *self.mask.lock().unwrap() = Some(thread_file_creation_mask());
-                Err(anyhow!("the test starts no active agents"))
-            }
-        }
-
-        /// Bootstrap runs on a thread with its own filesystem attributes and the mask 0o227. The mask
-        /// must be 0o027 when the active agents start, and stay 0o027 after.
-        #[test]
-        fn executor_bootstrap_clears_only_bit_0o200_before_the_agent_filesystems_start() {
-            let (started, recorded, after) = with_private_file_creation_mask(0o227, || {
-                let bootstrap = MaskRecordingBootstrap::default();
-                let started = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap()
-                    .block_on(start_active_agents(
-                        &bootstrap,
-                        &GolemConfig::default(),
-                        in_memory_initial_files_service(),
-                        tokio_util::sync::CancellationToken::new(),
-                    ))
-                    .is_ok();
-                let recorded = *bootstrap.mask.lock().unwrap();
-                (started, recorded, thread_file_creation_mask())
-            });
-
-            assert!(!started, "the recording bootstrap starts no active agents");
-            assert_eq!(
-                recorded,
-                Some(0o027),
-                "the mask 227 must be 27 when the agent filesystems start"
-            );
-            assert_eq!(after, 0o027, "the mask must stay 27, and it is {after:o}");
-        }
-    }
-
-    fn in_memory_initial_files_service() -> Arc<InitialAgentFilesService> {
-        Arc::new(InitialAgentFilesService::new(Arc::new(
-            golem_service_base::storage::blob::memory::InMemoryBlobStorage::new(),
-        )))
-    }
-
-    async fn directory_cleanup_services(
-        root: &std::path::Path,
-        shutdown: &services::shutdown::Shutdown,
-    ) -> (
-        Arc<services::agent_filesystem::AgentFilesystems>,
-        Arc<AgentFilesystemSnapshots>,
-    ) {
-        let settings = services::golem_config::FilesystemStorageConfig {
-            mode: FilesystemStorageMode::Directory { root: root.into() },
-            ..Default::default()
-        };
-        let filesystems = Arc::new(
-            services::agent_filesystem::AgentFilesystems::new(
-                &settings,
-                in_memory_initial_files_service(),
-            )
-            .await
-            .unwrap(),
-        );
-        let snapshots = AgentFilesystemSnapshots::bind(
-            &services::golem_config::FilesystemSnapshotsConfig::default(),
-            StoreSource::configured(
-                Arc::new(golem_service_base::storage::blob::memory::InMemoryBlobStorage::new()),
-                VolumeRoom::Pressure {
-                    volume: filesystems.volume().clone(),
-                    pressure: filesystems.pressure_policy().clone(),
-                },
-            ),
-            filesystems.volume().copies_on_write(),
-            shutdown,
-        )
-        .unwrap();
-        (filesystems, snapshots)
-    }
-
-    #[test]
-    #[test_r::timeout("30s")]
-    async fn executor_directory_cleanup_waits_for_invocation_drain_and_is_joined_by_shutdown() {
-        let root = tempfile::tempdir().unwrap();
-        let shutdown = services::shutdown::Shutdown::new();
-        let (filesystems, snapshots) = directory_cleanup_services(root.path(), &shutdown).await;
-        let loops = InvocationLoops::new(shutdown.token());
-        let (entered, started) = tokio::sync::oneshot::channel();
-        let (draining, drain_started) = tokio::sync::oneshot::channel();
-        let (release, released) = tokio::sync::oneshot::channel();
-        loops.spawn(
-            async move {
-                let _ = entered.send(());
-                std::future::pending::<()>().await;
-            },
-            move || {
-                Box::pin(async move {
-                    let _ = draining.send(());
-                    let _ = released.await;
-                })
-            },
-        );
-        started.await.unwrap();
-        filesystems.track_shutdown(&shutdown, loops, snapshots);
-        shutdown.cancel();
-        drain_started.await.unwrap();
-        let waiting = shutdown.wait_for_tracked(std::time::Duration::from_secs(10));
-        tokio::pin!(waiting);
-        assert!(futures::poll!(&mut waiting).is_pending());
-        assert!(root.path().join(".scratch").is_dir());
-        assert!(root.path().join(".initial-files").is_dir());
-        release.send(()).unwrap();
-        assert!(waiting.await);
-        assert!(!root.path().join(".scratch").exists());
-        assert!(!root.path().join(".initial-files").exists());
-    }
-
-    #[test]
-    #[test_r::timeout("10s")]
-    async fn failed_bootstrap_drops_run_details_and_releases_cleanup_owners() {
-        let root = tempfile::tempdir().unwrap();
-        let shutdown = services::shutdown::Shutdown::new();
-        let (filesystems, snapshots) = directory_cleanup_services(root.path(), &shutdown).await;
-        let released = Arc::downgrade(&filesystems);
-        let loops = InvocationLoops::new(shutdown.token());
-        let failed: anyhow::Result<RunDetails> = {
-            let _run_details = RunDetails {
-                http_port: 0,
-                grpc_port: 0,
-                _epoch: EpochTicker::start(std::time::Duration::from_secs(60), || {}),
-                shutdown: shutdown.clone(),
-                leak_detector: std::sync::Weak::new(),
-                invocation_loops: loops.clone(),
-            };
-            filesystems.track_shutdown(&shutdown, loops, snapshots);
-            drop(filesystems);
-            Err(anyhow!("server bind failed"))
-        };
-        assert!(failed.is_err());
-        assert!(shutdown.token().is_cancelled());
-        shutdown.join_tracked().await;
-        assert!(released.upgrade().is_none());
-        assert!(!root.path().join(".scratch").exists());
-        assert!(!root.path().join(".initial-files").exists());
-    }
-
-    /// The snapshot service gets the storage mode of the agent filesystems: on storage without
-    /// copy-on-write copies it refuses enabled snapshots.
-    #[test]
-    async fn the_snapshot_service_refuses_enabled_snapshots_on_storage_without_copy_on_write() {
-        let root = tempfile::tempdir().unwrap();
-        let key: Box<str> = "00".repeat(64).into_boxed_str();
-        let mut golem_config = GolemConfig::default();
-        golem_config.filesystem_storage.mode = FilesystemStorageMode::Directory {
-            root: root.path().into(),
-        };
-        golem_config.filesystem_snapshots =
-            services::golem_config::FilesystemSnapshotsConfig::Enabled(Box::new(
-                services::golem_config::FilesystemSnapshotStoreConfig::new(
-                    &key,
-                    std::time::Duration::from_secs(60),
-                    1,
-                    1,
-                )
-                .unwrap(),
-            ));
-        let shutdown = services::shutdown::Shutdown::new();
-        let active_agents = Arc::new(
-            ActiveAgents::<Context>::new(
-                &golem_config.active_agents,
-                &golem_config.memory,
-                &golem_config.filesystem_storage,
-                in_memory_initial_files_service(),
-                &golem_config.agent_status_flush,
-                shutdown.token(),
-            )
-            .await
-            .unwrap(),
-        );
-
-        let bound = bind_agent_filesystem_snapshots(
-            &golem_config,
-            None,
-            Arc::new(golem_service_base::storage::blob::memory::InMemoryBlobStorage::new()),
-            &active_agents,
-            &shutdown,
-        );
-
-        let error = bound
-            .err()
-            .expect("enabled snapshots on storage without copy-on-write must be refused");
-        assert!(
-            format!("{error:#}").contains(
-                "filesystem snapshots require storage with copy-on-write copies (XFS with reflink, or Apfs for local development)"
-            ),
-            "{error:#}"
-        );
-        shutdown.token().cancel();
-    }
-}
+mod tests;
