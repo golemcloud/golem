@@ -1755,6 +1755,29 @@ mod tests {
             response.result,
             Some(proto::golem::workerexecutor::v1::assign_shards_response::Result::Failure(_))
         ));
+        let response = client
+            .delete_worker(proto::golem::workerexecutor::v1::DeleteWorkerRequest {
+                agent_id: Some(proto::golem::worker::AgentId {
+                    value: Some(uuid::Uuid::from_u128(7).into()),
+                }),
+                environment_id: Some(proto::golem::common::EnvironmentId {
+                    value: Some(uuid::Uuid::from_u128(8).into()),
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let failure = match response.result {
+            Some(proto::golem::workerexecutor::v1::delete_worker_response::Result::Failure(
+                failure,
+            )) => failure,
+            other => panic!("an agent call after the mismatch must fail: {other:?}"),
+        };
+        assert!(matches!(
+            failure.error,
+            Some(proto::golem::worker::v1::worker_execution_error::Error::ShardingNotReady(_))
+        ));
         let failure = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 if let Err(error) = tasks.join_next().await.unwrap().unwrap() {

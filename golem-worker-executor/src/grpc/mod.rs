@@ -246,14 +246,15 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
     /// The single ownership check behind every inbound `WorkerExecutor` RPC
     /// that names an agent. Every one of those is an ADMISSION decision — there
     /// is no remote fallback, rejecting is the only outcome — so this is where
-    /// the self-fence goes.
+    /// the self-fence goes. After a registration returned another issuer, it refuses as
+    /// `ShardingNotReady`, like a lapsed lease, so the caller retries on another executor.
     fn ensure_worker_belongs_to_this_executor(
         &self,
         agent_id: impl AsRef<AgentId>,
     ) -> Result<(), WorkerExecutorError> {
         self.shard_manager_service()
             .check_registration()
-            .map_err(|error| WorkerExecutorError::invalid_request(error.to_string()))?;
+            .map_err(|_| WorkerExecutorError::ShardingNotReady)?;
         self.shard_service().check_admission(agent_id.as_ref())
     }
 

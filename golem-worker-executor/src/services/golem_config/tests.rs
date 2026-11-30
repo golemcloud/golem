@@ -818,7 +818,7 @@ fn the_golem_issuer_is_not_a_configuration_key_of_the_executor() {
 }
 
 #[test]
-fn set_golem_issuer_keeps_the_value_that_the_registry_gave() {
+fn set_golem_issuer_pins_the_issuer_that_the_embedder_supplies() {
     let issuer: golem_common::model::golem_issuer::GolemIssuer =
         "https://id.acme.example".parse().unwrap();
     let mut config = GolemConfig::default();
@@ -827,7 +827,7 @@ fn set_golem_issuer_keeps_the_value_that_the_registry_gave() {
 }
 
 #[test]
-fn registration_issuer_reaches_configuration_cloned_before_registration() {
+fn an_embedder_issuer_reaches_configuration_cloned_before_it_was_set() {
     let issuer = "https://issuer.golem-test.example".parse().unwrap();
     let mut config = GolemConfig::default();
     let services_config = config.clone();

@@ -425,6 +425,8 @@ async fn registration_compares_an_issuer_supplied_by_the_embedder() {
 async fn reregistration_compares_the_issuer_across_manager_incarnations() {
     for matches in [true, false] {
         let registrations = Arc::new(AtomicUsize::new(0));
+        let shard_service = Arc::new(ShardServiceDefault::new());
+        let delivered_during_reply = shard_service.clone();
         let mock = Arc::new(
             MockShardManager::new()
                 .with_register(move |_| {
@@ -437,6 +439,15 @@ async fn reregistration_compares_the_issuer_across_manager_incarnations() {
                         1,
                     );
                     if pass > 0 && !matches {
+                        // A set delivered while the reply is in flight, so the mismatch has a
+                        // live assignment to drop.
+                        delivered_during_reply.register(
+                            1,
+                            &grant.lease.shard_epochs.clone().into_iter().collect(),
+                            Some(grant.lease.expires_at),
+                            grant.lease.revision,
+                            grant.lease.executor_count,
+                        );
                         grant.golem_issuer = "https://issuer.golem-test.example/".parse().unwrap();
                     }
                     Ok(grant)
@@ -445,7 +456,6 @@ async fn reregistration_compares_the_issuer_across_manager_incarnations() {
         );
         let shutdown = Shutdown::new();
         let config = crate::services::golem_config::GolemConfig::default();
-        let shard_service = Arc::new(ShardServiceDefault::new());
         let service = GrpcShardManagerService::new(
             mock.clone(),
             shard_service.clone(),

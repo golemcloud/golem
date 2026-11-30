@@ -100,6 +100,7 @@ fn distributed_config(etcd: &DockerEtcd) -> ShardManagerConfig {
             ..GrpcApiConfig::default()
         },
         persistence: PersistenceConfig::Etcd(etcd_config(etcd)),
+        registry_service: crate::fake_registry::config(),
         ..ShardManagerConfig::default()
     }
 }

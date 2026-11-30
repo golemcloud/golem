@@ -61,9 +61,9 @@ services:
       GOLEM__HTTP_PORT: 8083
       GOLEM__GRPC__PORT: 9008
       # GOLEM_ISSUER is optional: the installation's https issuer. The registry keeps the issuer in
-      # its database, and the worker service and every executor ask the registry for it. Empty
-      # means the registry generates one at its first start and reuses it afterwards. A value that
-      # differs from the stored one stops the registry.
+      # its database. The worker service and shard manager ask the registry for it; executor
+      # registration supplies it. Empty means the registry generates one at its first start and
+      # reuses it afterwards. A value that differs from the stored one stops the registry.
       GOLEM__GOLEM_ISSUER: ${GOLEM_ISSUER:-}
 
       GOLEM__CORS_ORIGIN_REGEX: ${CORS_ORIGIN_REGEX}
