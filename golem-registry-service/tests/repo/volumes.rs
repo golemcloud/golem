@@ -509,7 +509,6 @@ pub(super) async fn volume_catalog_rest(db: DbConfig) {
     )
     .await;
     let wrong_id = format!("{volume}?id={}", other_entry["id"].as_str().unwrap());
-    let mut valid_update = valid_update;
     valid_update["currentRevision"] = json!(1);
     assert_code(
         request(
