@@ -811,8 +811,8 @@ fn the_golem_issuer_is_not_a_configuration_key_of_the_executor() {
             .default_figment()
             .merge(env_config_provider())
             .extract::<GolemConfig>()?;
-        // The registry service gives the issuer at start, whatever the environment says.
-        assert_eq!(config.golem_issuer, None);
+        // Registration supplies the issuer, whatever the environment says.
+        assert!(config.golem_issuer.get().is_none());
         Ok(())
     });
 }
@@ -824,4 +824,18 @@ fn set_golem_issuer_keeps_the_value_that_the_registry_gave() {
     let mut config = GolemConfig::default();
     config.set_golem_issuer(issuer.clone());
     assert_eq!(config.resolved_golem_issuer(), &issuer);
+}
+
+#[test]
+fn registration_issuer_reaches_configuration_cloned_before_registration() {
+    let issuer = "https://issuer.golem-test.example".parse().unwrap();
+    let mut config = GolemConfig::default();
+    let services_config = config.clone();
+
+    config.set_golem_issuer(issuer);
+
+    assert_eq!(
+        services_config.resolved_golem_issuer(),
+        config.resolved_golem_issuer()
+    );
 }

@@ -54,6 +54,7 @@ use golem_common::model::entity::{
     EntityInvocationScope, FilesystemCapability, InvocationExecutionMode, OwnerRuntime,
 };
 use golem_common::model::environment::EnvironmentId;
+use golem_common::model::golem_issuer::GolemIssuer;
 use golem_common::model::invocation_context::{InvocationContextStack, SpanId};
 use golem_common::model::oplog::{
     AgentError, HostResponse, HostResponseEntityInvocation,
@@ -3091,7 +3092,11 @@ impl TestExecutorOverrides {
 
 fn make_base_test_config(deps: &WorkerExecutorTestDependencies) -> GolemConfig {
     GolemConfig {
-        golem_issuer: Some("https://issuer.golem-test.example".parse().unwrap()),
+        golem_issuer: Arc::new(OnceLock::from(
+            "https://issuer.golem-test.example"
+                .parse::<GolemIssuer>()
+                .unwrap(),
+        )),
         blob_storage: BlobStorageConfig::LocalFileSystem(LocalFileSystemBlobStorageConfig {
             root: deps.data_dir.path().join("blobs"),
         }),
@@ -4798,6 +4803,7 @@ impl Bootstrap<TestWorkerCtx> for TestServerBootstrap {
         _shard_manager_client: Arc<dyn golem_service_base::clients::shard_manager::ShardManager>,
         _shard_service: Arc<dyn golem_worker_executor::services::shard::ShardService>,
         _shutdown: golem_worker_executor::services::shutdown::Shutdown,
+        _golem_issuer: Arc<OnceLock<GolemIssuer>>,
     ) -> Arc<dyn golem_worker_executor::services::shard_manager::ShardManagerService> {
         Arc::new(golem_worker_executor::services::shard_manager::ShardManagerServiceSingleShard)
     }
@@ -5171,6 +5177,7 @@ impl Bootstrap<golem_worker_executor::workerctx::default::Context>
         _shard_manager_client: Arc<dyn golem_service_base::clients::shard_manager::ShardManager>,
         _shard_service: Arc<dyn golem_worker_executor::services::shard::ShardService>,
         _shutdown: golem_worker_executor::services::shutdown::Shutdown,
+        _golem_issuer: Arc<OnceLock<GolemIssuer>>,
     ) -> Arc<dyn golem_worker_executor::services::shard_manager::ShardManagerService> {
         Arc::new(golem_worker_executor::services::shard_manager::ShardManagerServiceSingleShard)
     }

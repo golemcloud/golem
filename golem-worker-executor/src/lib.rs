@@ -142,12 +142,13 @@ use crate::storage::scheduler::memory::InMemorySchedulerStorage;
 use crate::storage::scheduler::postgres::PostgresSchedulerStorage;
 use crate::storage::scheduler::sqlite::SqliteSchedulerStorage;
 use crate::workerctx::WorkerCtx;
-use anyhow::{Context, anyhow};
+use anyhow::anyhow;
 use async_trait::async_trait;
 use futures::TryFutureExt;
 use golem_api_grpc::proto;
 use golem_api_grpc::proto::golem::workerexecutor::v1::worker_executor_server::WorkerExecutorServer;
 use golem_common::config::DbSqliteConfig;
+use golem_common::model::golem_issuer::GolemIssuer;
 use golem_common::redis::RedisPool;
 use golem_service_base::clients::registry::{GrpcRegistryService, RegistryService};
 use golem_service_base::clients::shard_manager::ExecutorEndpoint;
@@ -163,7 +164,7 @@ use log::debug;
 use nonempty_collections::NEVec;
 use prometheus::Registry;
 use services::file_loader::FileLoader;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use storage::keyvalue::sqlite::SqliteKeyValueStorage;
 use tokio::runtime::Handle;
 use tokio::task::JoinSet;
@@ -302,11 +303,13 @@ pub trait Bootstrap<Ctx: WorkerCtx> {
         shard_manager_client: Arc<dyn golem_service_base::clients::shard_manager::ShardManager>,
         shard_service: Arc<dyn ShardService>,
         shutdown: services::shutdown::Shutdown,
+        golem_issuer: Arc<OnceLock<GolemIssuer>>,
     ) -> Arc<dyn ShardManagerService> {
         crate::services::shard_manager::GrpcShardManagerService::new(
             shard_manager_client,
             shard_service,
             shutdown,
+            golem_issuer,
         )
     }
 
@@ -1055,7 +1058,23 @@ async fn create_worker_executor_impl<
         shard_manager_client.clone(),
         shard_service.clone(),
         shutdown.clone(),
+        golem_config.golem_issuer.clone(),
     );
+    join_set.spawn({
+        let service = shard_manager_service.clone();
+        let shutdown = shutdown.clone();
+        async move {
+            let token = shutdown.token();
+            tokio::select! {
+                biased;
+                error = service.registration_failure() => {
+                    shutdown.cancel_and_wait_for_tracked(SHUTDOWN_GRACE).await;
+                    Err(anyhow!(error))
+                }
+                _ = token.cancelled() => Ok(()),
+            }
+        }
+    });
 
     let quota_service = bootstrap.create_quota_service(
         shard_manager_client,
@@ -1091,7 +1110,7 @@ async fn create_worker_executor_impl<
         shard_service.clone(),
         lazy_worker_activator.clone(),
         worker_proxy.clone(),
-        golem_config.resolved_golem_issuer().clone(),
+        golem_config.golem_issuer.clone(),
     ));
 
     let resource_limits = bootstrap.create_resource_limits(
@@ -1293,18 +1312,6 @@ pub async fn bootstrap_and_run_worker_executor<
 ) -> anyhow::Result<RunDetails> {
     debug!("Initializing worker executor");
     golem_config.validate()?;
-    // The installation's Golem issuer lives in the registry database; every service of the
-    // installation asks the registry for it. No configuration sets the field, so it is already
-    // set only by code that embeds the executor and gives the issuer itself (the tests).
-    if golem_config.golem_issuer.is_none() {
-        let golem_issuer = GrpcRegistryService::new(&golem_config.registry_service)
-            .get_golem_issuer()
-            .await
-            .context(
-                "Failed to get the Golem issuer of the installation from the registry service",
-            )?;
-        golem_config.set_golem_issuer(golem_issuer);
-    }
     // The agent socket policy refuses connects to these ports. They are bound before any agent
     // runs, so the configuration carries the bound ports also when it asks for port 0.
     let grpc_listener = golem_service_base::net::bind_tcp_listener(golem_config.grpc_addr())?;
@@ -1554,10 +1561,254 @@ async fn build_inner_key_value_storage(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::golem_config::FilesystemStorageMode;
+    use crate::services::golem_config::{
+        FilesystemStorageMode, IndexedStorageInMemoryConfig, KeyValueStorageInMemoryConfig,
+        SchedulerStorageInMemoryConfig,
+    };
+    use crate::services::shard_manager::ShardManagerServiceSingleShard;
+    use crate::services::{HasShardManagerService, NoAdditionalDeps};
     use crate::workerctx::default::Context;
+    use golem_api_grpc::proto::golem::shardmanager::v1 as shard_proto;
+    use prost::Message;
+    use std::sync::Mutex;
     use std::time::Duration;
     use test_r::test;
+
+    #[derive(Default)]
+    struct RegistrationBootstrap {
+        single_shard: bool,
+        services: Mutex<Option<All<Context>>>,
+    }
+
+    #[async_trait]
+    impl Bootstrap<Context> for RegistrationBootstrap {
+        fn create_additional_deps(
+            &self,
+            _registry_service: Arc<dyn RegistryService>,
+        ) -> NoAdditionalDeps {
+            NoAdditionalDeps::new()
+        }
+
+        fn create_shard_manager_service(
+            &self,
+            client: Arc<dyn golem_service_base::clients::shard_manager::ShardManager>,
+            shards: Arc<dyn ShardService>,
+            shutdown: services::shutdown::Shutdown,
+            issuer: Arc<OnceLock<GolemIssuer>>,
+        ) -> Arc<dyn ShardManagerService> {
+            if self.single_shard {
+                Arc::new(ShardManagerServiceSingleShard)
+            } else {
+                services::shard_manager::GrpcShardManagerService::new(
+                    client, shards, shutdown, issuer,
+                )
+            }
+        }
+
+        fn capture_services(&self, services: &All<Context>) {
+            *self.services.lock().unwrap() = Some(services.clone());
+        }
+    }
+
+    fn registration_test_config() -> GolemConfig {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut config = GolemConfig {
+            key_value_storage: KeyValueStorageConfig::InMemory(KeyValueStorageInMemoryConfig {}),
+            indexed_storage: IndexedStorageConfig::InMemory(IndexedStorageInMemoryConfig {}),
+            scheduler_storage: SchedulerStorageConfig::InMemory(SchedulerStorageInMemoryConfig {}),
+            blob_storage: BlobStorageConfig::InMemory(
+                golem_service_base::config::InMemoryBlobStorageConfig {},
+            ),
+            http_port: 0,
+            ..GolemConfig::default()
+        };
+        config.grpc.port = 0;
+        config.memory.enable_measured_admission = false;
+        config.engine.enable_fs_cache = false;
+        config
+    }
+
+    fn unary_response(message: impl Message) -> http::Response<axum::body::Body> {
+        let encoded = message.encode_to_vec();
+        let mut body = vec![0];
+        body.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
+        body.extend_from_slice(&encoded);
+        http::Response::builder()
+            .header("content-type", "application/grpc")
+            .header("grpc-status", "0")
+            .body(axum::body::Body::from(body))
+            .unwrap()
+    }
+
+    #[test]
+    #[test_r::timeout("60s")]
+    async fn registration_supplies_the_issuer_and_a_mismatch_stops_the_executor() {
+        let issuer = Arc::new(Mutex::new("https://issuer.golem-test.example".to_string()));
+        let registry_calls = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new().fallback({
+            let issuer = issuer.clone();
+            let registry_calls = registry_calls.clone();
+            move |uri: http::Uri| {
+                let issuer = issuer.clone();
+                let registry_calls = registry_calls.clone();
+                async move {
+                    match uri.path().rsplit('/').next().unwrap() {
+                        "Register" => unary_response(shard_proto::RegisterResponse {
+                            result: Some(shard_proto::register_response::Result::Success(
+                                shard_proto::RegisterSuccess {
+                                    number_of_shards: 8,
+                                    lease_ttl: Some(prost_types::Duration {
+                                        seconds: 300,
+                                        nanos: 0,
+                                    }),
+                                    executor_count: 1,
+                                    incarnation_id: uuid::Uuid::from_u128(42).to_string(),
+                                    golem_issuer: issuer.lock().unwrap().clone(),
+                                    ..Default::default()
+                                },
+                            )),
+                        }),
+                        "RenewShardLease" => unary_response(shard_proto::RenewShardLeaseResponse {
+                            result: Some(shard_proto::renew_shard_lease_response::Result::Failure(
+                                shard_proto::ShardLeaseError {
+                                    error: Some(
+                                        shard_proto::shard_lease_error::Error::LeaseNotFound(
+                                            proto::golem::common::ErrorBody {
+                                                error: "lost".to_string(),
+                                                ..Default::default()
+                                            },
+                                        ),
+                                    ),
+                                },
+                            )),
+                        }),
+                        "Deregister" => unary_response(shard_proto::DeregisterResponse {
+                            result: Some(shard_proto::deregister_response::Result::Success(
+                                golem_schema::proto::golem::common::Empty {},
+                            )),
+                        }),
+                        _ => {
+                            registry_calls.lock().unwrap().push(uri.path().to_string());
+                            http::Response::builder()
+                                .header("content-type", "application/grpc")
+                                .header("grpc-status", "12")
+                                .body(axum::body::Body::empty())
+                                .unwrap()
+                        }
+                    }
+                }
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut config = registration_test_config();
+        config.shard_manager.host = "127.0.0.1".to_string();
+        config.shard_manager.port = port;
+        config.registry_service.host = "127.0.0.1".to_string();
+        config.registry_service.port = port;
+        let bootstrap = RegistrationBootstrap::default();
+        let mut tasks = JoinSet::new();
+
+        let running = bootstrap_and_run_worker_executor(
+            &bootstrap,
+            config.clone(),
+            Registry::new(),
+            Handle::current(),
+            &mut tasks,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            config.resolved_golem_issuer().as_str(),
+            "https://issuer.golem-test.example"
+        );
+        assert!(registry_calls.lock().unwrap().is_empty());
+        let services = bootstrap.services.lock().unwrap().take().unwrap();
+        *issuer.lock().unwrap() = "https://issuer.golem-test.example/".to_string();
+        services.shard_manager_service().renew_shard_lease().await;
+
+        assert_eq!(
+            config.resolved_golem_issuer().as_str(),
+            "https://issuer.golem-test.example"
+        );
+        assert!(running.shutdown.token().is_cancelled());
+        let mut client = proto::golem::workerexecutor::v1::worker_executor_client::WorkerExecutorClient::connect(
+            format!("http://127.0.0.1:{}", running.grpc_port),
+        )
+        .await
+        .unwrap();
+        let response = client
+            .assign_shards(proto::golem::workerexecutor::v1::AssignShardsRequest {
+                number_of_shards: 8,
+                revision: 1,
+                incarnation_id: uuid::Uuid::from_u128(42).to_string(),
+                executor_count: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(matches!(
+            response.result,
+            Some(proto::golem::workerexecutor::v1::assign_shards_response::Result::Failure(_))
+        ));
+        let failure = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let Err(error) = tasks.join_next().await.unwrap().unwrap() {
+                    break error;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(failure.to_string().contains("Golem issuer"));
+        tasks.shutdown().await;
+        server.abort();
+    }
+
+    #[test]
+    #[test_r::timeout("60s")]
+    async fn single_shard_startup_requires_an_issuer_from_the_embedder() {
+        for supplied in [false, true] {
+            let bootstrap = RegistrationBootstrap {
+                single_shard: true,
+                ..Default::default()
+            };
+            let mut config = registration_test_config();
+            if supplied {
+                config.set_golem_issuer("https://issuer.golem-test.example".parse().unwrap());
+            }
+            let mut tasks = JoinSet::new();
+
+            let result = bootstrap_and_run_worker_executor(
+                &bootstrap,
+                config,
+                Registry::new(),
+                Handle::current(),
+                &mut tasks,
+                false,
+            )
+            .await;
+
+            match result {
+                Ok(running) => {
+                    assert!(supplied);
+                    running
+                        .shutdown
+                        .cancel_and_wait_for_tracked(SHUTDOWN_GRACE)
+                        .await;
+                }
+                Err(error) => {
+                    assert!(!supplied);
+                    assert!(error.to_string().contains("requires an issuer"));
+                }
+            }
+            tasks.shutdown().await;
+        }
+    }
 
     #[test]
     #[test_r::timeout("10s")]

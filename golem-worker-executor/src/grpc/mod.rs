@@ -202,6 +202,12 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .register(endpoint, pod_name)
             .await?;
 
+        if worker_executor.config().golem_issuer.get().is_none() {
+            return Err(Error::msg(
+                "The executor requires an issuer from registration or its embedder before starting agents",
+            ));
+        }
+
         info!(assignment = %shard_assignment, "Received initial shard assignment");
 
         match shard_assignment.revision {
@@ -245,6 +251,9 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         &self,
         agent_id: impl AsRef<AgentId>,
     ) -> Result<(), WorkerExecutorError> {
+        self.shard_manager_service()
+            .check_registration()
+            .map_err(|error| WorkerExecutorError::invalid_request(error.to_string()))?;
         self.shard_service().check_admission(agent_id.as_ref())
     }
 

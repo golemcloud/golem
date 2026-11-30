@@ -15,6 +15,7 @@
 use super::*;
 use crate::golem_started::{GolemStartedWork, agent_principal};
 use golem_common::model::golem_issuer::GolemIssuer;
+use std::sync::OnceLock;
 
 /// An implementation of the `OplogProcessorPlugin` trait that runs a single instance of each
 /// used plugin on each worker executor node.
@@ -24,7 +25,7 @@ pub struct PerExecutorOplogProcessorPlugin<Ctx: WorkerCtx> {
     shard_service: Arc<dyn ShardService>,
     worker_activator: Arc<dyn WorkerActivator<Ctx>>,
     worker_proxy: Arc<dyn WorkerProxy>,
-    golem_issuer: GolemIssuer,
+    golem_issuer: Arc<OnceLock<GolemIssuer>>,
 }
 
 // TODO: Once cross-environment RPC is enabled via host.wit, the cache key should
@@ -46,7 +47,7 @@ impl<Ctx: WorkerCtx> PerExecutorOplogProcessorPlugin<Ctx> {
         shard_service: Arc<dyn ShardService>,
         worker_activator: Arc<dyn WorkerActivator<Ctx>>,
         worker_proxy: Arc<dyn WorkerProxy>,
-        golem_issuer: GolemIssuer,
+        golem_issuer: Arc<OnceLock<GolemIssuer>>,
     ) -> Self {
         Self {
             workers: Arc::new(RwLock::new(HashMap::new())),
@@ -166,11 +167,15 @@ impl<Ctx: WorkerCtx> OplogProcessorPlugin for PerExecutorOplogProcessorPlugin<Ct
             batch_last_index,
         );
 
+        let golem_issuer = self
+            .golem_issuer
+            .get()
+            .expect("the Golem issuer must be pinned before processing an oplog batch");
         let caller = GolemStartedWork::OplogProcessorBatch {
-            issuer: self.golem_issuer.clone(),
+            issuer: golem_issuer.clone(),
             installed_by: plugin.installed_by,
             processed_agent: agent_principal(
-                &self.golem_issuer,
+                golem_issuer,
                 &worker_metadata.owned_agent_id(),
                 &worker_metadata,
             ),

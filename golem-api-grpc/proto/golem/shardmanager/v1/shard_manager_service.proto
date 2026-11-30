@@ -101,6 +101,8 @@ message RegisterSuccess {
   string incarnation_id = 5;
   // Number of executors with a lease in the state at revision.
   uint32 executor_count = 6;
+  // The installation issuer stored by the registry, independent of this manager's incarnation.
+  string golem_issuer = 7;
 }
 
 // An executor's shard lease: the complete set of shards it owns with the epoch
