@@ -992,6 +992,28 @@ impl DurableStreamStore {
                     })
                 }
             },
+            // The outer native-tool client session has a `Local` key, but its result is the
+            // `RemoteResult` it writes after the native entity terminal.
+            OplogEntry::StreamSession {
+                entity_parent_start_index: None,
+                record,
+                ..
+            } => match self
+                .oplog
+                .download_payload(record)
+                .await
+                .map_err(StreamStoreError::Oplog)?
+            {
+                StreamSessionRecord::RemoteResult(record)
+                    if record.session_key == StreamRegistrationInvocation::Local(invocation_id) =>
+                {
+                    Ok(ReturnedValue {
+                        value: record.result,
+                        stream_bindings: record.stream_mappings,
+                    })
+                }
+                _ => Err(StreamStoreError::RegistrationDivergence),
+            },
             _ => Err(StreamStoreError::RegistrationDivergence),
         }
     }
