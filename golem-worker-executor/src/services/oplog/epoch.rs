@@ -90,7 +90,7 @@ pub(crate) async fn record_owning_epoch(
                     namespace,
                     key,
                     shard_epoch,
-                    &[],
+                    crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
                     false,
                 )
                 .await

@@ -556,6 +556,49 @@ impl IndexedStorage for PostgresIndexedStorage {
         }).await.map_err(|err| err.into_indexed_storage_error(Self::classify_repo_error_general))
     }
 
+    async fn delete_agent(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        state: &AgentIndexedState,
+        expected_epoch: Option<ShardEpoch>,
+        retain_epoch: bool,
+    ) -> Result<(), IndexedStorageError> {
+        let _permit = self.acquire_permit().await;
+        if retain_epoch && expected_epoch.is_none() {
+            return Err(IndexedStorageError::Other(
+                "retaining an epoch requires an asserted epoch".into(),
+            ));
+        }
+        if let Some(epoch) = expected_epoch {
+            Self::to_i64(epoch.0, "epoch")?;
+        }
+        let key = state.owned_agent_id.storage_key();
+        let mut fence = Self::namespace(state.fence_namespace());
+        let (env, agent) = Self::key(&mut fence, &key)?;
+        self.pool.with_tx_err::<(), FencedTxError, _>(svc_name, api_name, |tx| {
+            async move {
+                Self::lock_agent(tx, env, agent).await?;
+                let epochs = Self::locked_agent_epochs(tx, env, agent).await?;
+                if let Some(expected) = expected_epoch {
+                    Self::check_agent_epochs(&epochs, &key, expected)?;
+                    FencedTxError::check_record(&key, expected,
+                        epochs.iter().find(|(namespace, _)| namespace == &fence).map(|(_, epoch)| *epoch),
+                        Self::negative_epoch_message)?;
+                }
+                tx.execute(sqlx::query(Self::DELETE_AGENT_ROWS_QUERY).bind(env).bind(agent)).await?;
+                if retain_epoch {
+                    tx.execute(sqlx::query("DELETE FROM indexed_key_epoch WHERE env = $1 AND agent = $2 AND namespace <> $3;")
+                        .bind(env).bind(agent).bind(fence)).await?;
+                } else {
+                    tx.execute(sqlx::query("DELETE FROM indexed_key_epoch WHERE env = $1 AND agent = $2;")
+                        .bind(env).bind(agent)).await?;
+                }
+                Ok(())
+            }.boxed()
+        }).await.map_err(|err| err.into_indexed_storage_error(Self::classify_repo_error_general))
+    }
+
     async fn unseal_agent(
         &self,
         svc_name: &'static str,
@@ -986,7 +1029,7 @@ impl IndexedStorage for PostgresIndexedStorage {
         namespace: IndexedStorageNamespace,
         key: &str,
         new_epoch: ShardEpoch,
-        presence_namespaces: &[IndexedStorageNamespace],
+        scope: super::KeyEpochScope<'_>,
         remove_if_absent: bool,
     ) -> Result<KeyEpochClaim, IndexedStorageError> {
         let _permit = self.acquire_permit().await;
@@ -994,15 +1037,24 @@ impl IndexedStorage for PostgresIndexedStorage {
         let (env, agent) = Self::key(&mut namespace, key)?;
         let epoch = Self::to_i64(new_epoch.0, "epoch")?;
         let mut presence = vec![namespace.clone(), format!("{namespace}-present")];
+        let presence_namespaces = match scope {
+            super::KeyEpochScope::Namespaces(namespaces) => namespaces,
+            super::KeyEpochScope::Agent => &[],
+        };
         for candidate in presence_namespaces {
             let candidate = Self::namespace(candidate.clone());
             presence.push(format!("{candidate}-present"));
             presence.push(candidate);
         }
+        let agent_scope = matches!(scope, super::KeyEpochScope::Agent);
         let key = key.to_string();
         self.pool.with_tx_err::<KeyEpochClaim, FencedTxError, _>(svc_name, api_name, |tx| {
             async move {
                 Self::lock_agent(tx, env, agent).await?;
+                if agent_scope {
+                    let epochs = Self::locked_agent_epochs(tx, env, agent).await?;
+                    Self::check_agent_epochs(&epochs, &key, new_epoch)?;
+                }
                 let stored = Self::stored_epoch(tx, &namespace, env, agent).await?;
                 let change = match stored {
                     None => KeyEpochChange::Inserted,
@@ -1018,12 +1070,20 @@ impl IndexedStorage for PostgresIndexedStorage {
                 }
                 // Stabilize fenced writes in every explicitly observed namespace before taking
                 // the presence snapshot; unfenced writes and new claims hold the advisory lock.
-                tx.fetch_all_as::<(String,), _>(sqlx::query_as(
+                let present = if agent_scope {
+                    let (present,): (bool,) = tx.fetch_one_as(sqlx::query_as(
+                        "SELECT EXISTS(SELECT 1 FROM index_storage WHERE env = $1 AND agent = $2);",
+                    ).bind(env).bind(agent)).await?;
+                    present
+                } else {
+                    tx.fetch_all_as::<(String,), _>(sqlx::query_as(
                     "SELECT namespace FROM indexed_key_epoch WHERE env = $1 AND agent = $2 AND namespace = ANY($3) ORDER BY namespace FOR UPDATE;",
                 ).bind(env).bind(agent).bind(&presence)).await?;
                 let (present,): (bool,) = tx.fetch_one_as(sqlx::query_as(
                     "SELECT EXISTS(SELECT 1 FROM index_storage WHERE env = $1 AND agent = $2 AND namespace = ANY($3));",
                 ).bind(env).bind(agent).bind(&presence)).await?;
+                    present
+                };
                 if !present && remove_if_absent && change == KeyEpochChange::Inserted {
                     tx.execute(sqlx::query(
                         "DELETE FROM indexed_key_epoch WHERE namespace = $1 AND env = $2 AND agent = $3 AND epoch = $4;",

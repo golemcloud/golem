@@ -27,7 +27,8 @@ use crate::storage::indexed::memory::InMemoryIndexedStorage;
 use crate::storage::indexed::sqlite::SqliteIndexedStorage;
 use crate::storage::indexed::{
     AgentIndexedState, IndexedStorage, IndexedStorageError, IndexedStorageLabelledApi,
-    IndexedStorageMetaNamespace, IndexedStorageNamespace, ReleaseAgentResult, UnsealAgentResult,
+    IndexedStorageMetaNamespace, IndexedStorageNamespace, KeyEpochScope, ReleaseAgentResult,
+    UnsealAgentResult,
 };
 use assert2::check;
 use bytes::Bytes;
@@ -835,7 +836,9 @@ pub(crate) struct ReadCountingIndexedStorage {
     inner: InMemoryIndexedStorage,
     reads: AtomicUsize,
     pub(crate) lifecycle_calls: StdMutex<Vec<&'static str>>,
+    epoch_claims: StdMutex<Vec<&'static str>>,
     paused_read: StdMutex<Option<PausedIndexedRead>>,
+    paused_delete_agent: PausedBlobOperation<bool>,
     discard_compressed_appends: bool,
     read_error: RwLock<Option<IndexedStorageError>>,
     read_failures: StdMutex<VecDeque<IndexedStorageError>>,
@@ -865,6 +868,16 @@ pub(crate) struct ReadCountingIndexedStorage {
 impl ReadCountingIndexedStorage {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn pause_next_delete_agent(
+        &self,
+        after_commit: bool,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (started, waiting) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        *self.paused_delete_agent.lock().unwrap() = Some((after_commit, started, resume));
+        (waiting, release)
     }
 
     pub(crate) fn pause_next_read(
@@ -1118,10 +1131,11 @@ impl IndexedStorage for ReadCountingIndexedStorage {
         namespace: IndexedStorageNamespace,
         key: &str,
         shard_epoch: ShardEpoch,
-        presence_namespaces: &[IndexedStorageNamespace],
+        scope: KeyEpochScope<'_>,
         remove_if_absent: bool,
     ) -> Result<crate::storage::indexed::KeyEpochClaim, IndexedStorageError> {
         self.lifecycle_calls.lock().unwrap().push("set_key_epoch");
+        self.epoch_claims.lock().unwrap().push(api_name);
         if let (
             Some(error),
             IndexedStorageNamespace::CompressedOpLog { .. }
@@ -1137,10 +1151,43 @@ impl IndexedStorage for ReadCountingIndexedStorage {
                 namespace,
                 key,
                 shard_epoch,
-                presence_namespaces,
+                scope,
                 remove_if_absent,
             )
             .await
+    }
+
+    async fn delete_agent(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        state: &AgentIndexedState,
+        expected_epoch: Option<ShardEpoch>,
+        retain_epoch: bool,
+    ) -> Result<(), IndexedStorageError> {
+        self.lifecycle_calls.lock().unwrap().push("delete_agent");
+        let mut pause = self.paused_delete_agent.lock().unwrap().take();
+        if pause
+            .as_ref()
+            .is_some_and(|(after_commit, _, _)| !after_commit)
+        {
+            let (_, started, resume) = pause.take().unwrap();
+            let _ = started.send(());
+            let _ = resume.await;
+        }
+        if self.fail_delete_once.swap(false, Ordering::Relaxed) {
+            return Err(IndexedStorageError::Other(
+                "injected indexed delete failure".into(),
+            ));
+        }
+        self.inner
+            .delete_agent(svc_name, api_name, state, expected_epoch, retain_epoch)
+            .await?;
+        if let Some((_, started, resume)) = pause {
+            let _ = started.send(());
+            let _ = resume.await;
+        }
+        Ok(())
     }
 
     async fn delete_with_epoch(
@@ -1288,7 +1335,7 @@ impl IndexedStorage for ReadCountingIndexedStorage {
                         namespace.clone(),
                         key,
                         ShardEpoch(epoch.0 + 1),
-                        &[],
+                        KeyEpochScope::Namespaces(&[]),
                         false,
                     )
                     .await?;
@@ -1667,6 +1714,8 @@ pub(crate) struct ReadCountingBlobStorage<B = InMemoryBlobStorage> {
     fail_delete_after: AtomicUsize,
     fail_delete_after_commit: AtomicUsize,
     fail_delete_dir_once: AtomicBool,
+    pause_conditional_put: PausedBlobOperation<bool>,
+    fail_conditional_put_after_commit: AtomicBool,
     pause_put: std::sync::Mutex<
         Option<(
             tokio::sync::oneshot::Sender<()>,
@@ -1704,13 +1753,15 @@ impl<B> ReadCountingBlobStorage<B> {
             fail_delete_after: AtomicUsize::new(0),
             fail_delete_after_commit: AtomicUsize::new(0),
             fail_delete_dir_once: AtomicBool::new(false),
+            pause_conditional_put: StdMutex::new(None),
+            fail_conditional_put_after_commit: AtomicBool::new(false),
             pause_put: std::sync::Mutex::new(None),
             pause_seal_list: std::sync::Mutex::new(None),
             pause_read: std::sync::Mutex::new(None),
         }
     }
 
-    fn pause_next_put(
+    pub(crate) fn pause_next_put(
         &self,
     ) -> (
         tokio::sync::oneshot::Receiver<()>,
@@ -1720,6 +1771,21 @@ impl<B> ReadCountingBlobStorage<B> {
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         *self.pause_put.lock().unwrap() = Some((started_tx, release_rx));
         (started_rx, release_tx)
+    }
+
+    pub(crate) fn pause_next_conditional_put(
+        &self,
+        after_commit: bool,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (started, waiting) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        *self.pause_conditional_put.lock().unwrap() = Some((after_commit, started, resume));
+        (waiting, release)
+    }
+
+    pub(crate) fn fail_conditional_put_after_commit(&self) {
+        self.fail_conditional_put_after_commit
+            .store(true, Ordering::Relaxed);
     }
 
     pub(crate) fn pause_seal_list_after(
@@ -1776,6 +1842,10 @@ impl<B> ReadCountingBlobStorage<B> {
 
     pub(crate) fn seal_lists(&self) -> Vec<(AgentMode, &'static str, &'static str)> {
         self.seal_lists.lock().unwrap().clone()
+    }
+
+    pub(crate) fn put_attempts(&self) -> usize {
+        self.puts.load(Ordering::Relaxed)
     }
 
     pub(crate) fn reset(&self) {
@@ -1846,9 +1916,37 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCountingBlobStorage<B> {
         timeout: std::time::Duration,
     ) -> anyhow::Result<PutIfAbsent> {
         self.other_calls.fetch_add(1, Ordering::Relaxed);
-        self.inner
+        self.puts.fetch_add(1, Ordering::Relaxed);
+        let pause = self.pause_put.lock().unwrap().take();
+        if let Some((started, release)) = pause {
+            let _ = started.send(());
+            let _ = release.await;
+        }
+        let pause = self.pause_conditional_put.lock().unwrap().take();
+        let after_commit = match pause {
+            Some((false, started, release)) => {
+                let _ = started.send(());
+                let _ = release.await;
+                None
+            }
+            Some((true, started, release)) => Some((started, release)),
+            None => None,
+        };
+        let outcome = self
+            .inner
             .put_raw_if_absent_once_at(target_label, op_label, namespace, path, data, timeout)
-            .await
+            .await?;
+        if let Some((started, release)) = after_commit {
+            let _ = started.send(());
+            let _ = release.await;
+        }
+        if self
+            .fail_conditional_put_after_commit
+            .swap(false, Ordering::Relaxed)
+        {
+            return Err(anyhow::anyhow!("injected lost conditional PUT reply"));
+        }
+        Ok(outcome)
     }
 
     async fn copy_between_at(
@@ -2305,13 +2403,14 @@ async fn fresh_ephemeral_create_does_not_probe_lower_storage(_tracing: &Tracing)
 /// even if the archive-service wrapper reports no reads, a future change that
 /// adds an eager read to the fresh constructor must fail this test.
 #[test]
+#[test_r::timeout("30s")]
 async fn fresh_ephemeral_create_with_compressed_layers_does_not_read_storage(_tracing: &Tracing) {
     let indexed_storage = Arc::new(ReadCountingIndexedStorage::new());
     let blob_storage = Arc::new(InMemoryBlobStorage::new());
     let primary = Arc::new(
         PrimaryOplogService::new(
             indexed_storage.clone(),
-            blob_storage,
+            blob_storage.clone(),
             1,
             1,
             100,
@@ -2331,6 +2430,8 @@ async fn fresh_ephemeral_create_with_compressed_layers_does_not_read_storage(_tr
         RetryConfig::default(),
     ));
     let service = MultiLayerOplogService::new(primary.clone(), nev![lower1, lower2], 10, 10);
+    let (seal, _scheduler) = seal_service_for_tests(indexed_storage.clone(), blob_storage);
+    service.set_seal_service(seal);
     let account_id = AccountId::new();
     let environment_id = EnvironmentId::new();
     let agent_id = AgentId::from_parts(7, 3);
@@ -2357,12 +2458,21 @@ async fn fresh_ephemeral_create_with_compressed_layers_does_not_read_storage(_tr
             metadata,
             default_last_known_status(),
             default_execution_status(AgentMode::Ephemeral),
-            None,
+            Some(ShardEpoch(6)),
         )
         .await
         .unwrap();
 
     assert_eq!(indexed_storage.reads(), 0);
+    assert_eq!(oplog.shard_epoch(), Some(ShardEpoch(6)));
+    // As on main, opening two lower layers claims each layer once, never for deletion.
+    assert_eq!(
+        indexed_storage.epoch_claims.lock().unwrap().as_slice(),
+        ["set_key_epoch", "set_key_epoch"]
+    );
+    oplog.add(OplogEntry::suspend()).await.unwrap();
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    assert_eq!(indexed_storage.epoch_claims.lock().unwrap().len(), 2);
 
     let entries = service
         .read_exact(
@@ -2376,7 +2486,30 @@ async fn fresh_ephemeral_create_with_compressed_layers_does_not_read_storage(_tr
     assert_eq!(entries.get(&OplogIndex::INITIAL), Some(&create_entry));
     assert!(indexed_storage.reads() > 0);
 
+    indexed_storage.epoch_claims.lock().unwrap().clear();
+    indexed_storage.lifecycle_calls.lock().unwrap().clear();
+    assert_eq!(
+        EphemeralOplog::try_archive_blocking(&oplog).await.unwrap(),
+        Some(false)
+    );
+    assert_eq!(
+        indexed_storage.lifecycle_calls.lock().unwrap().as_slice(),
+        ["drop_prefix", "delete_empty_with_epoch"]
+    );
+    // Retirement trims the source, not the agent: main and this path make zero epoch claims.
+    assert!(indexed_storage.epoch_claims.lock().unwrap().is_empty());
+    oplog.stop_and_wait().await.unwrap();
+    let closed = oplog.closed();
     drop(oplog);
+    closed.await.unwrap();
+    assert!(indexed_storage.epoch_claims.lock().unwrap().is_empty());
+    assert!(
+        !indexed_storage
+            .lifecycle_calls
+            .lock()
+            .unwrap()
+            .contains(&"delete_agent")
+    );
 }
 
 #[test]
@@ -4379,7 +4512,7 @@ async fn a_delete_that_outlived_the_shard_leaves_the_oplog_to_its_new_owner(_tra
             },
             &owned_agent_id.storage_key(),
             ShardEpoch(6),
-            &[],
+            KeyEpochScope::Namespaces(&[]),
             false,
         )
         .await
@@ -16205,7 +16338,9 @@ async fn ephemeral_delete_without_a_handle_claims_the_current_lower_epoch(_traci
     use crate::services::scheduler::SchedulerService;
     use crate::services::shard::{ShardService, ShardServiceDefault};
     use crate::storage::keyvalue::memory::InMemoryKeyValueStorage;
-    use golem_common::model::{ScheduleId, ScheduledAction, ShardId};
+    use golem_common::model::{
+        ScheduleId, ScheduledAction, ShardId, ShardLeaseClock, ShardLeaseRevision,
+    };
     use std::collections::HashMap;
 
     struct Scheduler;
@@ -16267,7 +16402,20 @@ async fn ephemeral_delete_without_a_handle_claims_the_current_lower_epoch(_traci
                     "ephemeral-lower-claim-{blob_first}-{recorded_epoch:?}"
                 ));
                 let shard = Arc::new(ShardServiceDefault::new());
-                shard.install_unexpiring(1, &HashMap::from([(ShardId::new(0), ShardEpoch(5))]));
+                shard.register(
+                    1,
+                    &HashMap::from([(ShardId::new(0), ShardEpoch(5))]),
+                    Some(ShardLeaseClock {
+                        sent_at: Instant::now(),
+                        wall_anchor: std::time::SystemTime::now(),
+                        ttl: Duration::from_secs(60),
+                    }),
+                    ShardLeaseRevision {
+                        incarnation: Uuid::new_v4(),
+                        number: 1,
+                    },
+                    std::num::NonZeroUsize::MIN,
+                );
                 let scheduler: Arc<dyn SchedulerService> = Arc::new(Scheduler);
                 service.set_seal_service(Arc::new(super::seal::SealService::new(
                     storage.clone(),

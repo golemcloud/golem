@@ -429,7 +429,7 @@ impl WorkerService for DefaultWorkerService {
         // what the new owner rebuilds from it.
         if delete_current_oplog && let Some(epoch) = expected_epoch {
             if let Some(seal) = self.oplog_service.seal_service() {
-                seal.prepare_deletion(lifecycle, owned_agent_id, agent_mode, epoch)
+                seal.check_deletion_epoch(owned_agent_id, agent_mode, epoch)
                     .await?;
             }
             self.oplog_service

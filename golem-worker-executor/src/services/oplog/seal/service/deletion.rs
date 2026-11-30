@@ -17,6 +17,7 @@ use crate::services::oplog::primary::read_persisted_oplog_entries;
 use crate::services::oplog::{
     BlobOplogArchiveService, CompressedOplogArchiveService, OplogArchiveService,
 };
+use crate::storage::indexed::KeyEpochScope;
 use golem_common::model::oplog::OplogEntry;
 use golem_service_base::storage::blob::BlobStorageNamespace;
 use std::time::Duration;
@@ -88,25 +89,44 @@ impl SealService {
         mode: AgentMode,
         epoch: ShardEpoch,
     ) -> Result<(), OplogError> {
-        self.deletion_records(id, mode, epoch).await?;
+        if self.enabled() && self.deletion_presence(id, mode).await?.1 {
+            self.deletion_records(id, mode, epoch).await?;
+        }
         Ok(())
     }
 
-    /// Runs before deletion's early ownership assertion, which can itself write an epoch row.
-    pub(crate) async fn prepare_deletion(
+    /// Ordinary indexed-only agents do not need blob authority or collection work.
+    async fn deletion_presence(
         &self,
-        lifecycle: &mut OplogLifecycleGuard,
         id: &OwnedAgentId,
         mode: AgentMode,
-        epoch: ShardEpoch,
-    ) -> Result<(), OplogError> {
-        lifecycle.assert_agent(&id.agent_id);
-        if self.enabled() {
-            self.deletion_records(id, mode, epoch).await?;
-            self.schedule_collection(id, mode, SystemTime::now() + self.gc_delay())
-                .await?;
+    ) -> Result<(bool, bool), OplogError> {
+        let observation = self.observe(id).await.map_err(maintenance)?;
+        if !observation.has_data {
+            return Ok((false, true));
         }
-        Ok(())
+        if observation.durable_marker.is_some() || observation.ephemeral_marker.is_some() {
+            return Ok((true, true));
+        }
+        let state = self
+            .indexed_state(id, mode, &SealManifest::new())
+            .map_err(maintenance)?;
+        for level in 0..self.config.blob_storage_layers {
+            if self
+                .indexed
+                .exists(
+                    "oplog_seal",
+                    "deletion_presence",
+                    state.manifest_namespace(level),
+                    &id.storage_key(),
+                )
+                .await
+                .map_err(maintenance)?
+            {
+                return Ok((true, true));
+            }
+        }
+        Ok((true, false))
     }
 
     /// Returns whether deletion finished and the epoch for any ordinary indexed-only deletion.
@@ -119,47 +139,85 @@ impl SealService {
         expected_epoch: Option<ShardEpoch>,
     ) -> Result<(bool, Option<ShardEpoch>), OplogError> {
         lifecycle.assert_agent(&id.agent_id);
-        if !self.enabled() {
+        if !self.indexed.supports_release() {
             return Ok((false, expected_epoch));
+        }
+        let state = self
+            .indexed_state(id, mode, &SealManifest::new())
+            .map_err(maintenance)?;
+        let (present, needs_tombstone) = if self.enabled() {
+            self.deletion_presence(id, mode).await?
+        } else {
+            (true, false)
+        };
+        if !needs_tombstone {
+            let expected_epoch = if mode == AgentMode::Ephemeral && expected_epoch.is_none() {
+                let epoch = self.target_epoch(id).map_err(maintenance)?;
+                self.indexed
+                    .set_key_epoch(
+                        "oplog_seal",
+                        "delete_claim",
+                        state.fence_namespace(),
+                        &id.storage_key(),
+                        epoch,
+                        KeyEpochScope::Agent,
+                        false,
+                    )
+                    .await
+                    .map_err(|error| match error {
+                        error @ IndexedStorageError::Fenced { .. } => {
+                            OplogError::Fenced(OplogFence::refused(id.agent_id, error))
+                        }
+                        error => maintenance(error),
+                    })?;
+                Some(epoch)
+            } else {
+                expected_epoch
+            };
+            self.indexed
+                .delete_agent("oplog_seal", "delete_agent", &state, expected_epoch, false)
+                .await
+                .map_err(|error| match error {
+                    error @ IndexedStorageError::Fenced { .. } => {
+                        OplogError::Fenced(OplogFence::refused(id.agent_id, error))
+                    }
+                    error => maintenance(error),
+                })?;
+            self.delete_incarnation_chunks(id, mode, fingerprint)
+                .await?;
+            return Ok((true, expected_epoch));
         }
         let epoch = match expected_epoch {
             Some(epoch) => epoch,
             None => self.target_epoch(id).map_err(maintenance)?,
         };
         let mut records = self.deletion_records(id, mode, epoch).await?;
-        let state = self
-            .indexed_state(id, mode, &SealManifest::new())
-            .map_err(maintenance)?;
         let key = id.storage_key();
-        let present = self.observe(id).await.map_err(maintenance)?.has_data;
         if !present
             && !records.is_empty()
             && valid_record(&records).is_none_or(|head| head.key.fingerprint != fingerprint)
         {
             return Ok((true, expected_epoch));
         }
-        let mut needs_tombstone = !present || !records.is_empty();
-        if !needs_tombstone {
-            for namespace in std::iter::once(state.marker_namespace()).chain(
-                (0..self.config.blob_storage_layers).map(|level| state.manifest_namespace(level)),
-            ) {
-                if self
-                    .indexed
-                    .exists("oplog_seal", "deletion_presence", namespace, &key)
-                    .await
-                    .map_err(maintenance)?
-                {
-                    needs_tombstone = true;
-                    break;
-                }
-            }
-        }
-        // Schedule before the first fence mutation. A lost PUT reply or process crash must
-        // never leave a tombstone whose collection cannot be rediscovered after a restart.
-        if needs_tombstone {
-            self.schedule_collection(id, mode, SystemTime::now() + self.gc_delay())
-                .await?;
-        }
+        let deadline = self
+            .deadline(id, epoch)
+            .ok_or_else(|| OplogError::Unavailable("Deletion lease expired".into()))?;
+        let valid_until_ms = u64::try_from(
+            deadline
+                .duration_since(UNIX_EPOCH)
+                .map_err(maintenance)?
+                .as_millis(),
+        )
+        .map_err(maintenance)?;
+        self.schedule_collection(
+            id,
+            mode,
+            UNIX_EPOCH
+                + Duration::from_millis(valid_until_ms)
+                + self.config.server_commit_bound
+                + self.config.skew_margin * 2,
+        )
+        .await?;
         if !present || expected_epoch.is_none() {
             self.indexed
                 .set_key_epoch(
@@ -168,7 +226,7 @@ impl SealService {
                     state.fence_namespace(),
                     &key,
                     epoch,
-                    &self.presence_namespaces(id),
+                    KeyEpochScope::Agent,
                     false,
                 )
                 .await
@@ -179,15 +237,17 @@ impl SealService {
                     error => maintenance(error),
                 })?;
         }
-        if !needs_tombstone {
-            return Ok((false, Some(epoch)));
-        }
         let body = DeletionRecord {
             writer_nonce: Uuid::new_v4(),
             writer_epoch: epoch,
             fingerprint,
         };
         let tombstone = loop {
+            if SystemTime::now() >= deadline {
+                return Err(OplogError::Unavailable(
+                    "Deletion lease expired before tombstone publication".into(),
+                ));
+            }
             let seq = records
                 .iter()
                 .map(|record| record.key.seq)
@@ -202,45 +262,60 @@ impl SealService {
                 agent_id: id.agent_id,
                 epoch,
                 seq,
-                kind: SealRecordKind::Deleted,
+                kind: SealRecordKind::Deleted { valid_until_ms },
                 fingerprint,
             };
             let bytes = serialize(&body).map_err(maintenance)?;
             let outcome = self
                 .blobs
-                .put_raw_if_absent(
-                    "oplog_seal",
-                    "write_tombstone",
+                .with("oplog_seal", "write_tombstone")
+                .put_raw_if_absent_once(
                     seal_namespace(id, mode),
                     &tombstone.path(),
                     &bytes,
+                    self.config.seal_put_timeout,
                 )
                 .await
-                .map_err(maintenance)?;
+                .map_err(|error| {
+                    OplogError::Unavailable(format!("Tombstone PUT outcome unavailable: {error}"))
+                })?;
             records = self.deletion_records(id, mode, epoch).await?;
             let listed = records
                 .iter()
                 .find(|record| record.key == tombstone)
-                .ok_or_else(|| maintenance("Written tombstone is not listed"))?;
+                .ok_or_else(|| OplogError::Unavailable("Written tombstone is not listed".into()))?;
+            if !listed.admissible() {
+                self.blobs
+                    .with("oplog_seal", "invalid_tombstone")
+                    .delete(seal_namespace(id, mode), &listed.entry.path)
+                    .await
+                    .map_err(|error| {
+                        OplogError::Unavailable(format!(
+                            "Tombstone committed after its lease deadline; cleanup failed: {error}"
+                        ))
+                    })?;
+                return Err(OplogError::Unavailable(
+                    "Tombstone committed after its lease deadline".into(),
+                ));
+            }
             if outcome == PutIfAbsent::Written
                 || matches!(
                     read_record(self.blobs.as_ref(), id, mode, listed).await.map_err(maintenance)?,
                     SealRecordBody::Deleted(ref stored) if stored.writer_nonce == body.writer_nonce
                 )
             {
+                let timestamp: prost_types::Timestamp = listed.entry.last_modified_at.into();
+                let modified = UNIX_EPOCH
+                    + Duration::from_secs(u64::try_from(timestamp.seconds).map_err(maintenance)?)
+                    + Duration::from_nanos(u64::try_from(timestamp.nanos).map_err(maintenance)?);
+                self.schedule_collection(id, mode, modified + self.gc_delay())
+                    .await?;
                 break tombstone;
             }
         };
 
         self.indexed
-            .delete_with_epoch(
-                "oplog_seal",
-                "delete_fenced",
-                state.fence_namespace(),
-                &key,
-                Some(epoch),
-                true,
-            )
+            .delete_agent("oplog_seal", "delete_fenced", &state, Some(epoch), true)
             .await
             .map_err(|error| match error {
                 error @ IndexedStorageError::Fenced { .. } => {
@@ -248,21 +323,6 @@ impl SealService {
                 }
                 error => maintenance(error),
             })?;
-        for namespace in state
-            .epoch_namespaces()
-            .into_iter()
-            .chain(
-                (0..self.config.blob_storage_layers).map(|level| state.manifest_namespace(level)),
-            )
-            .chain(std::iter::once(state.marker_namespace()))
-        {
-            if namespace != state.fence_namespace() {
-                self.indexed
-                    .delete_with_epoch("oplog_seal", "delete_layer", namespace, &key, None, false)
-                    .await
-                    .map_err(maintenance)?;
-            }
-        }
         self.delete_incarnation_chunks(id, mode, fingerprint)
             .await?;
         for record in records.iter().filter(|record| {
@@ -376,7 +436,9 @@ impl SealService {
         let mut tombstones = list_records(self.blobs.as_ref(), id, mode, "gc_tombstones")
             .await
             .map_err(maintenance)?;
-        tombstones.retain(|record| record.key.kind == SealRecordKind::Deleted);
+        tombstones.retain(|record| {
+            matches!(record.key.kind, SealRecordKind::Deleted { .. }) && record.admissible()
+        });
         tombstones.sort_by_key(|record| record.key);
         let mut previous = None;
         for tombstone in tombstones {
@@ -388,8 +450,33 @@ impl SealService {
             if SystemTime::now() < deadline {
                 return self.schedule_collection(id, mode, deadline).await;
             }
-            // Identity must precede the fresh listing: if release races this read, its
-            // replacement admissible record must already be visible in that listing.
+            let epoch = self.target_epoch(id).map_err(maintenance)?;
+            let state = self
+                .indexed_state(id, mode, &SealManifest::new())
+                .map_err(maintenance)?;
+            let claim = match self
+                .indexed
+                .set_key_epoch(
+                    "oplog_seal",
+                    "gc_claim",
+                    state.fence_namespace(),
+                    &id.storage_key(),
+                    epoch,
+                    KeyEpochScope::Agent,
+                    false,
+                )
+                .await
+            {
+                Ok(claim) => claim,
+                Err(IndexedStorageError::Fenced { .. }) => {
+                    return self
+                        .schedule_collection(id, mode, SystemTime::now() + self.gc_delay())
+                        .await;
+                }
+                Err(error) => return Err(maintenance(error)),
+            };
+            // The claim fences paused deletions before their publication anchor is removed.
+            // Identity must precede the fresh listing so a racing release publishes first.
             let identity = self.indexed_identity(id).await?;
             let observation = self.observe(id).await.map_err(maintenance)?;
             let pinned = Self::pinned_fingerprint(identity, &observation).map_err(maintenance)?;
@@ -397,18 +484,44 @@ impl SealService {
                 .await
                 .map_err(maintenance)?;
             if !records.iter().any(|record| record.key == tombstone.key) {
+                self.indexed
+                    .remove_key_epoch_if_empty(
+                        "oplog_seal",
+                        "gc_missing_fence",
+                        state.fence_namespace(),
+                        &id.storage_key(),
+                        epoch,
+                    )
+                    .await
+                    .map_err(maintenance)?;
                 previous = Some(tombstone.key.position());
                 continue;
             }
+            if records
+                .iter()
+                .any(|record| record.key == tombstone.key && !record.admissible())
+            {
+                self.indexed
+                    .remove_key_epoch_if_empty(
+                        "oplog_seal",
+                        "gc_invalid_fence",
+                        state.fence_namespace(),
+                        &id.storage_key(),
+                        epoch,
+                    )
+                    .await
+                    .map_err(maintenance)?;
+                continue;
+            }
             let fingerprint = tombstone.key.fingerprint;
-            let unidentified = observation.has_data && pinned.is_none();
+            let unidentified = claim.has_data && pinned.is_none();
             if unidentified {
                 crate::metrics::oplog::record_archive_maintenance_failure(
                     "gc_identity_unavailable",
                 );
             }
             let lost = unidentified
-                || pinned == Some(fingerprint)
+                || (claim.has_data && pinned == Some(fingerprint))
                 || records.iter().any(|record| {
                     matches!(record.key.kind, SealRecordKind::Sealed { .. })
                         && record.key.fingerprint == fingerprint
@@ -429,21 +542,19 @@ impl SealService {
                 }
                 self.delete_incarnation_chunks(id, mode, fingerprint)
                     .await?;
-                // A crash here must leave the tombstone as the exact-epoch recovery anchor.
-                let state = self
-                    .indexed_state(id, mode, &SealManifest::new())
-                    .map_err(maintenance)?;
-                self.indexed
-                    .remove_key_epoch_if_empty(
-                        "oplog_seal",
-                        "gc_fence",
-                        state.fence_namespace(),
-                        &id.storage_key(),
-                        tombstone.key.epoch,
-                    )
-                    .await
-                    .map_err(maintenance)?;
             }
+            // Collection raised or inserted this fence. Remove only that exact epoch and
+            // only while the whole agent is empty; a live replacement keeps its fence.
+            self.indexed
+                .remove_key_epoch_if_empty(
+                    "oplog_seal",
+                    "gc_fence",
+                    state.fence_namespace(),
+                    &id.storage_key(),
+                    epoch,
+                )
+                .await
+                .map_err(maintenance)?;
             self.blobs
                 .with("oplog_seal", "gc_tombstone")
                 .delete(seal_namespace(id, mode), &tombstone.entry.path)

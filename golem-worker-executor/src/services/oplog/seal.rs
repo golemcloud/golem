@@ -197,7 +197,7 @@ pub(crate) enum SealRecordBody {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum SealRecordKind {
     Sealed { valid_until_ms: u64 },
-    Deleted,
+    Deleted { valid_until_ms: u64 },
 }
 
 /// Within an agent, order by epoch, sequence, kind/deadline, then fingerprint.
@@ -214,12 +214,12 @@ impl SealRecordKey {
     pub fn path(&self) -> PathBuf {
         let name = match self.kind {
             SealRecordKind::Sealed { valid_until_ms } => format!(
-                "{:020}-{:020}-{:020}-{}.sealed",
+                "{:020}-{:020}-0-{:020}-{}.sealed",
                 self.epoch.0, self.seq, valid_until_ms, self.fingerprint.0
             ),
-            SealRecordKind::Deleted => format!(
-                "{:020}-{:020}-{}.deleted",
-                self.epoch.0, self.seq, self.fingerprint.0
+            SealRecordKind::Deleted { valid_until_ms } => format!(
+                "{:020}-{:020}-1-{:020}-{}.deleted",
+                self.epoch.0, self.seq, valid_until_ms, self.fingerprint.0
             ),
         };
         seal_prefix(&self.agent_id).join(name)
@@ -244,15 +244,15 @@ impl SealRecordKey {
         } else {
             (name.strip_suffix(".deleted")?, false)
         };
-        let mut numbers = numbers.splitn(if sealed { 4 } else { 3 }, '-');
+        let mut numbers = numbers.splitn(5, '-');
         let epoch = ShardEpoch(parse_number(numbers.next()?)?);
         let seq = parse_number(numbers.next()?)?;
-        let kind = if sealed {
-            SealRecordKind::Sealed {
-                valid_until_ms: parse_number(numbers.next()?)?,
-            }
-        } else {
-            SealRecordKind::Deleted
+        let tag = numbers.next()?;
+        let valid_until_ms = parse_number(numbers.next()?)?;
+        let kind = match (sealed, tag) {
+            (true, "0") => SealRecordKind::Sealed { valid_until_ms },
+            (false, "1") => SealRecordKind::Deleted { valid_until_ms },
+            _ => return None,
         };
         let fingerprint = numbers.next()?;
         let uuid = Uuid::parse_str(fingerprint).ok()?;
@@ -268,7 +268,8 @@ impl SealRecordKey {
         })
     }
 
-    /// GC boundaries and sequence allocation include inadmissible keys and ignore kind and fingerprint.
+    /// Sequence allocation includes raw keys; only admissible tombstones delimit GC regions.
+    /// Both compare epoch and sequence independently of kind, deadline and fingerprint.
     pub fn position(&self) -> (ShardEpoch, u64) {
         (self.epoch, self.seq)
     }
@@ -303,8 +304,9 @@ pub(crate) struct ListedSealRecord {
 
 impl ListedSealRecord {
     pub fn admissible(&self) -> bool {
-        let SealRecordKind::Sealed { valid_until_ms } = self.key.kind else {
-            return true;
+        let valid_until_ms = match self.key.kind {
+            SealRecordKind::Sealed { valid_until_ms }
+            | SealRecordKind::Deleted { valid_until_ms } => valid_until_ms,
         };
         let timestamp: prost_types::Timestamp = self.entry.last_modified_at.into();
         let Ok(seconds) = u128::try_from(timestamp.seconds) else {
@@ -414,7 +416,7 @@ pub(crate) async fn read_record(
         })?
         .ok_or_else(|| corrupt("listed object is missing".into()))?;
     match listed.key.kind {
-        SealRecordKind::Deleted => {
+        SealRecordKind::Deleted { .. } => {
             let body: DeletionRecord =
                 decode(&bytes).map_err(|error| corrupt(error.to_string()))?;
             if body.writer_epoch != listed.key.epoch || body.fingerprint != listed.key.fingerprint {

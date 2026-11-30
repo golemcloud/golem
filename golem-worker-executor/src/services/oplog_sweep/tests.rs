@@ -575,6 +575,19 @@ impl IndexedStorage for FixedPages {
             .await
     }
 
+    async fn delete_agent(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        state: &AgentIndexedState,
+        expected_epoch: Option<ShardEpoch>,
+        retain_epoch: bool,
+    ) -> Result<(), IndexedStorageError> {
+        self.inner
+            .delete_agent(svc_name, api_name, state, expected_epoch, retain_epoch)
+            .await
+    }
+
     async fn unseal_agent(
         &self,
         svc_name: &'static str,
@@ -762,7 +775,7 @@ impl IndexedStorage for FixedPages {
         namespace: IndexedStorageNamespace,
         key: &str,
         epoch: golem_common::model::ShardEpoch,
-        presence_namespaces: &[IndexedStorageNamespace],
+        scope: crate::storage::indexed::KeyEpochScope<'_>,
         remove_if_absent: bool,
     ) -> Result<crate::storage::indexed::KeyEpochClaim, IndexedStorageError> {
         self.inner
@@ -772,7 +785,7 @@ impl IndexedStorage for FixedPages {
                 namespace,
                 key,
                 epoch,
-                presence_namespaces,
+                scope,
                 remove_if_absent,
             )
             .await

@@ -656,6 +656,8 @@ pub enum OplogError {
     Fenced(OplogFence),
     Payload(String),
     Maintenance(String),
+    /// A temporary refusal before indexed deletion took effect; the caller may retry.
+    Unavailable(String),
     ArchiveWrite(ArchiveWriteFailure),
     Unreadable(UnreadableOplog),
 }
@@ -700,7 +702,9 @@ impl OplogError {
         match self {
             Self::ArchiveWrite(failure) => Some(failure.clone().into()),
             Self::Unreadable(unreadable) => Some(unreadable.clone().into()),
-            Self::Fenced(_) | Self::Payload(_) | Self::Maintenance(_) => None,
+            Self::Fenced(_) | Self::Payload(_) | Self::Maintenance(_) | Self::Unavailable(_) => {
+                None
+            }
         }
     }
 }
@@ -721,6 +725,7 @@ impl From<OplogError> for WorkerExecutorError {
             ),
             OplogError::Payload(details) => WorkerExecutorError::runtime(details),
             OplogError::Maintenance(details) => WorkerExecutorError::runtime(details),
+            OplogError::Unavailable(_) => WorkerExecutorError::ShardingNotReady,
             OplogError::ArchiveWrite(failure) => WorkerExecutorError::from(failure),
             OplogError::Unreadable(unreadable) => WorkerExecutorError::from(unreadable),
         }
@@ -742,6 +747,9 @@ impl Display for OplogError {
             ),
             OplogError::Payload(details) => write!(f, "oplog payload error: {details}"),
             OplogError::Maintenance(details) => write!(f, "oplog maintenance error: {details}"),
+            OplogError::Unavailable(details) => {
+                write!(f, "oplog temporarily unavailable: {details}")
+            }
             OplogError::ArchiveWrite(failure) => write!(f, "{failure}"),
             OplogError::Unreadable(unreadable) => write!(f, "{unreadable}"),
         }
@@ -784,7 +792,7 @@ impl OplogError {
             Self::Fenced(fence) => Ok(OplogRefusal::Fenced(fence)),
             Self::ArchiveWrite(failure) => Ok(OplogRefusal::ArchiveWrite(failure)),
             Self::Unreadable(unreadable) => Ok(OplogRefusal::Unreadable(unreadable)),
-            error @ (Self::Payload(_) | Self::Maintenance(_)) => Err(error),
+            error @ (Self::Payload(_) | Self::Maintenance(_) | Self::Unavailable(_)) => Err(error),
         }
     }
 }

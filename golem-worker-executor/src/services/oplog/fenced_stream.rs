@@ -168,7 +168,7 @@ impl FencedIndexedStream {
                         namespace,
                         &key,
                         shard_epoch,
-                        &[],
+                        crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
                         false,
                     )
                     .await
@@ -457,7 +457,7 @@ impl FencedIndexedStream {
                 self.namespace.clone(),
                 &self.key,
                 expected_epoch,
-                &[],
+                crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
                 false,
             )
         })

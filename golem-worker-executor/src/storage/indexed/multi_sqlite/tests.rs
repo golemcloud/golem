@@ -258,7 +258,7 @@ async fn retirement_wait_includes_earlier_evicted_generation() {
                 ns.clone(),
                 "key",
                 ShardEpoch(11),
-                &[],
+                crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
                 false,
             )
             .await
@@ -299,7 +299,7 @@ async fn retirement_wait_includes_earlier_evicted_generation() {
                         requested_ns,
                         "key",
                         ShardEpoch(19),
-                        &[],
+                        crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
                         false,
                     )
                     .await
@@ -674,7 +674,7 @@ async fn staging_publication_and_fencing_survive_reclamation() {
             visible.clone(),
             "key",
             ShardEpoch(7),
-            &[],
+            crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
             false,
         )
         .await
@@ -807,7 +807,15 @@ async fn reclamation_churn_does_not_retain_empty_epoch_snapshots() {
         let epoch = (agent % 3 == 1).then_some(ShardEpoch(17));
         if let Some(epoch) = epoch {
             storage
-                .set_key_epoch("test", "epoch", ns.clone(), "key", epoch, &[], false)
+                .set_key_epoch(
+                    "test",
+                    "epoch",
+                    ns.clone(),
+                    "key",
+                    epoch,
+                    crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
+                    false,
+                )
                 .await
                 .unwrap();
         }
@@ -1033,7 +1041,7 @@ async fn reclamation_drains_pools_and_preserves_all_epochs_for_recreation() {
             ns.clone(),
             "visible",
             ShardEpoch(31),
-            &[],
+            crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
             false,
         )
         .await
@@ -1045,7 +1053,7 @@ async fn reclamation_drains_pools_and_preserves_all_epochs_for_recreation() {
             stage.clone(),
             "unrelated",
             ShardEpoch(73),
-            &[],
+            crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
             false,
         )
         .await
@@ -1143,7 +1151,7 @@ async fn reclamation_drains_pools_and_preserves_all_epochs_for_recreation() {
                 ns.clone(),
                 "visible",
                 ShardEpoch(30),
-                &[],
+                crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
                 false
             )
             .await,
@@ -1159,7 +1167,7 @@ async fn reclamation_drains_pools_and_preserves_all_epochs_for_recreation() {
             ns.clone(),
             "visible",
             ShardEpoch(41),
-            &[],
+            crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
             false,
         )
         .await
@@ -1323,7 +1331,7 @@ async fn compressed_prefix_reclaims_and_retains_writer_epoch() {
             ns.clone(),
             "key",
             ShardEpoch(17),
-            &[],
+            crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
             false,
         )
         .await
@@ -1495,7 +1503,7 @@ async fn poisoned_successful_delete_leaves_empty_file_and_failed_mutation_never_
             ns.clone(),
             "key",
             ShardEpoch(29),
-            &[],
+            crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
             false,
         )
         .await
@@ -1680,7 +1688,7 @@ async fn absent_destructive_access_never_materializes_and_validates_snapshot_epo
                 ns,
                 "overflow",
                 ShardEpoch(u64::MAX),
-                &[],
+                crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
                 false
             )
             .await

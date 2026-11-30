@@ -166,7 +166,9 @@ use golem_worker_executor::services::{
     HasActiveAgents, HasAll, HasWorkerService, NoAdditionalDeps, rdbms,
 };
 use golem_worker_executor::storage::indexed::sqlite::SqliteIndexedStorage;
-use golem_worker_executor::storage::indexed::{IndexedStorage, IndexedStorageNamespace};
+use golem_worker_executor::storage::indexed::{
+    IndexedStorage, IndexedStorageNamespace, KeyEpochScope,
+};
 use golem_worker_executor::storage::keyvalue::KeyValueStorage;
 use golem_worker_executor::storage::scheduler::SchedulerStorage;
 use golem_worker_executor::worker::target::ResolvedTarget;
@@ -3325,7 +3327,7 @@ pub async fn take_agent_oplog_over_at_epoch(
             },
             &owned_agent_id.storage_key(),
             ShardEpoch(epoch),
-            &[],
+            KeyEpochScope::Namespaces(&[]),
             false,
         )
         .await?;

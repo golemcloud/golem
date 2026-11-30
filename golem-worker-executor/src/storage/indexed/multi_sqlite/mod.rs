@@ -851,6 +851,19 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
         ))
     }
 
+    async fn delete_agent(
+        &self,
+        _svc_name: &'static str,
+        _api_name: &'static str,
+        _state: &AgentIndexedState,
+        _expected_epoch: Option<ShardEpoch>,
+        _retain_epoch: bool,
+    ) -> Result<(), IndexedStorageError> {
+        Err(IndexedStorageError::Other(
+            "multi-SQLite whole-agent deletion is unsupported".into(),
+        ))
+    }
+
     async fn unseal_agent(
         &self,
         _svc_name: &'static str,
@@ -886,7 +899,7 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
         namespace: IndexedStorageNamespace,
         key: &str,
         new_epoch: ShardEpoch,
-        _presence_namespaces: &[IndexedStorageNamespace],
+        _scope: super::KeyEpochScope<'_>,
         _remove_if_absent: bool,
     ) -> Result<KeyEpochClaim, IndexedStorageError> {
         let db = Self::namespace_to_db(&namespace);
@@ -907,7 +920,7 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
                 namespace.clone(),
                 &key,
                 new_epoch,
-                std::slice::from_ref(&namespace),
+                super::KeyEpochScope::Namespaces(std::slice::from_ref(&namespace)),
                 false,
             )
             .await

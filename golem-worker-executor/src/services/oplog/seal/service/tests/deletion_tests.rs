@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::storage::indexed::KeyEpochScope;
 use crate::storage::scheduler::SchedulerStorage;
 use crate::storage::scheduler::memory::InMemorySchedulerStorage;
 use test_r::test;
@@ -87,7 +88,9 @@ async fn put_tombstone(
         fingerprint,
         epoch: ShardEpoch(epoch),
         seq,
-        kind: SealRecordKind::Deleted,
+        kind: SealRecordKind::Deleted {
+            valid_until_ms: u64::MAX,
+        },
     };
     put_record(
         f,
@@ -132,7 +135,7 @@ fn chunk_sentinel(f: &Fixture, fingerprint: AgentFingerprint) -> (BlobStorageNam
         BlobStorageNamespace::CompressedOplog {
             environment_id: f.id().environment_id(),
             type_tag: f.id().agent_id.type_tag(),
-            agent_mode: AgentMode::Durable,
+            agent_mode: f.metadata.agent_mode,
             level: 0,
         },
         Path::new("chunks")
@@ -184,7 +187,7 @@ async fn write_primary_entry(
             state.primary_namespace(),
             &f.id().storage_key(),
             epoch,
-            &[],
+            KeyEpochScope::Namespaces(&[]),
             false,
         )
         .await
@@ -235,7 +238,7 @@ async fn refused_create_and_publication_preserve_equal_epoch_deletion_fence_befo
                 .unwrap();
             assert_eq!(records.len(), 1);
             let tombstone = records[0].key;
-            assert_eq!(tombstone.kind, SealRecordKind::Deleted);
+            assert!(matches!(tombstone.kind, SealRecordKind::Deleted { .. }));
             assert_fence(&f, pending.state.fence_namespace(), Some(ShardEpoch(7))).await;
 
             let stage_id = Uuid::new_v4();
@@ -320,7 +323,9 @@ async fn stale_deletion_refuses_every_newer_listed_key_before_claim_or_tombstone
     let root = tempfile::TempDir::new().unwrap();
     for indexed in storages(&root).await {
         for kind in [
-            SealRecordKind::Deleted,
+            SealRecordKind::Deleted {
+                valid_until_ms: u64::MAX,
+            },
             SealRecordKind::Sealed { valid_until_ms: 0 },
         ] {
             let f = Fixture::new(indexed.clone()).await;
@@ -341,13 +346,8 @@ async fn stale_deletion_refuses_every_newer_listed_key_before_claim_or_tombstone
             let seal = f.service();
             let mut lifecycle = oplog.lock_lifecycle(&f.id().agent_id).await;
             for result in [
-                seal.prepare_deletion(
-                    &mut lifecycle,
-                    &f.id(),
-                    f.metadata.agent_mode,
-                    ShardEpoch(7),
-                )
-                .await,
+                seal.check_deletion_epoch(&f.id(), f.metadata.agent_mode, ShardEpoch(7))
+                    .await,
                 oplog
                     .delete(
                         &mut lifecycle,
@@ -407,7 +407,7 @@ async fn sealed_deletion_retains_only_the_owning_fence_and_isolates_chunk_paths(
                     other_state.fence_namespace(),
                     &f.id().storage_key(),
                     ShardEpoch(6),
-                    &[],
+                    KeyEpochScope::Namespaces(&[]),
                     false,
                 )
                 .await
@@ -465,7 +465,7 @@ async fn sealed_deletion_retains_only_the_owning_fence_and_isolates_chunk_paths(
                 )
                 .await
                 .unwrap();
-            assert_fence(&f, other_state.fence_namespace(), Some(ShardEpoch(6))).await;
+            assert_fence(&f, other_state.fence_namespace(), None).await;
             assert_eq!(
                 f.blobs
                     .with("test", "other_mode_after_delete")
@@ -491,7 +491,10 @@ async fn sealed_deletion_retains_only_the_owning_fence_and_isolates_chunk_paths(
                 .await
                 .unwrap();
             assert_eq!(records.len(), 1);
-            assert_eq!(records[0].key.kind, SealRecordKind::Deleted);
+            assert!(matches!(
+                records[0].key.kind,
+                SealRecordKind::Deleted { .. }
+            ));
             assert!(matches!(
                 read_record(f.blobs.as_ref(), &f.id(), f.metadata.agent_mode, &records[0]).await.unwrap(),
                 SealRecordBody::Deleted(body)
@@ -528,7 +531,7 @@ async fn collection_without_tombstone_preserves_seal_chunks_and_preexisting_fenc
                 pending.state.fence_namespace(),
                 &f.id().storage_key(),
                 ShardEpoch(6),
-                &[],
+                KeyEpochScope::Namespaces(&[]),
                 false,
             )
             .await
@@ -611,7 +614,7 @@ async fn collection_stops_at_the_first_immature_tombstone_without_mutation() {
             .unwrap();
         let tombstones: Vec<_> = records
             .iter()
-            .filter(|record| record.key.kind == SealRecordKind::Deleted)
+            .filter(|record| matches!(record.key.kind, SealRecordKind::Deleted { .. }))
             .collect();
         assert_eq!(tombstones.len(), 2);
         let earliest = tombstones.iter().min_by_key(|record| record.key).unwrap();
@@ -701,11 +704,12 @@ async fn matured_collection_removes_only_its_region_and_preserves_all_newer_keys
                 pending.state.fence_namespace(),
                 &f.id().storage_key(),
                 ShardEpoch(8),
-                &[],
+                KeyEpochScope::Namespaces(&[]),
                 false,
             )
             .await
             .unwrap();
+        f.register(8, true);
         let before = record_bytes(&f, &admitted.path()).await.unwrap();
         oplog
             .collect_tombstone(&f.id(), f.metadata.agent_mode)
@@ -730,7 +734,7 @@ async fn matured_collection_removes_only_its_region_and_preserves_all_newer_keys
             record_bytes(&f, &malformed).await.unwrap(),
             &b"malformed sentinel"[..]
         );
-        assert_fence(&f, pending.state.fence_namespace(), Some(ShardEpoch(8))).await;
+        assert_fence(&f, pending.state.fence_namespace(), None).await;
         assert!(
             matches!(f.service().state(&f.id()).await.unwrap(), AgentSealState::Sealed(record)
             if record.fingerprint == newer.fingerprint)
@@ -740,7 +744,7 @@ async fn matured_collection_removes_only_its_region_and_preserves_all_newer_keys
             .collect_tombstone(&f.id(), f.metadata.agent_mode)
             .await
             .unwrap();
-        assert_fence(&f, pending.state.fence_namespace(), Some(ShardEpoch(8))).await;
+        assert_fence(&f, pending.state.fence_namespace(), None).await;
     }
 }
 
@@ -779,7 +783,7 @@ async fn collection_of_late_equal_position_seals_does_not_resurrect_deleted_agen
         assert_eq!(records.len(), 1);
         let tombstone = records[0].key;
         assert_eq!(tombstone.position(), pending.key.position());
-        assert_eq!(tombstone.kind, SealRecordKind::Deleted);
+        assert!(matches!(tombstone.kind, SealRecordKind::Deleted { .. }));
         let mut late_keys = Vec::new();
         for valid_until_ms in [0, u64::MAX] {
             let key = SealRecordKey {
@@ -889,6 +893,7 @@ async fn lost_deletion_with_primary_create_preserves_same_incarnation_and_fence(
         let tombstone = put_tombstone(&f, f.metadata.fingerprint, 7, 0).await;
         let entry = create_entry(&f, f.metadata.fingerprint);
         write_primary_entry(&f, &pending.state, &entry, ShardEpoch(7)).await;
+        f.register(7, true);
         put_chunk_sentinel(&f, f.metadata.fingerprint).await;
         let before = record_bytes(&f, &pending.key.path()).await.unwrap();
         mature_collections(&mut f);
@@ -914,7 +919,7 @@ async fn lost_deletion_with_primary_create_preserves_same_incarnation_and_fence(
 
 #[test]
 #[test_r::timeout("30s")]
-async fn lost_deletion_with_newer_admissible_seal_preserves_all_seals_chunks_and_fence() {
+async fn lost_deletion_with_newer_admissible_seal_preserves_seals_and_chunks() {
     let root = tempfile::TempDir::new().unwrap();
     for indexed in storages(&root).await {
         let mut f = Fixture::new(indexed).await;
@@ -927,11 +932,12 @@ async fn lost_deletion_with_newer_admissible_seal_preserves_all_seals_chunks_and
                 pending.state.fence_namespace(),
                 &f.id().storage_key(),
                 ShardEpoch(7),
-                &[],
+                KeyEpochScope::Namespaces(&[]),
                 false,
             )
             .await
             .unwrap();
+        f.register(7, true);
         put_chunk_sentinel(&f, f.metadata.fingerprint).await;
         mature_collections(&mut f);
         let oplog = Arc::new(f.oplog_service().await);
@@ -960,7 +966,7 @@ async fn lost_deletion_with_newer_admissible_seal_preserves_all_seals_chunks_and
         }
         assert_chunk_sentinel(&f, f.metadata.fingerprint, true).await;
         f.assert_history(&pending.record).await;
-        assert_fence(&f, pending.state.fence_namespace(), Some(ShardEpoch(7))).await;
+        assert_fence(&f, pending.state.fence_namespace(), None).await;
         assert!(oplog.exists(&f.id(), AgentMode::Durable).await.unwrap());
     }
 }
@@ -1060,6 +1066,7 @@ async fn unidentified_never_sealed_primary_gc_removes_only_the_tombstone() {
             timestamp: Timestamp::now_utc().rounded(),
         };
         write_primary_entry(&f, &state, &entry, ShardEpoch(7)).await;
+        f.register(7, true);
         put_chunk_sentinel(&f, f.metadata.fingerprint).await;
         let manifests = [
             f.archive(0)
@@ -1240,7 +1247,7 @@ async fn a_and_b_tombstones_survive_reseal_and_deletion_until_gc_collects_both_c
         assert!(
             records
                 .iter()
-                .all(|record| record.key.kind == SealRecordKind::Deleted)
+                .all(|record| matches!(record.key.kind, SealRecordKind::Deleted { .. }))
         );
         assert_eq!(
             records
@@ -1483,7 +1490,7 @@ async fn lost_deletion_does_not_hide_or_erase_moved_data_from_present_or_reseale
 }
 
 #[test]
-async fn memory_scheduler_storage_disables_sealing_without_lifecycle_writes() {
+async fn memory_scheduler_storage_disables_sealing_but_keeps_atomic_deletion() {
     let root = tempfile::TempDir::new().unwrap();
     for indexed in storages(&root).await {
         let f = Fixture::new(indexed).await;
@@ -1502,19 +1509,27 @@ async fn memory_scheduler_storage_disables_sealing_without_lifecycle_writes() {
                 .is_none()
         );
         let oplog = f.oplog_service().await;
-        assert!(
-            !seal
-                .delete_with_tombstone(
-                    &mut oplog.lock_lifecycle(&f.id().agent_id).await,
-                    &f.id(),
-                    AgentMode::Durable,
-                    f.metadata.fingerprint,
-                    Some(ShardEpoch(6)),
-                )
+        assert_eq!(
+            oplog
+                .read_source(&f.id(), AgentMode::Durable, OplogIndex::INITIAL, 9)
                 .await
-                .unwrap()
-                .0
+                .unwrap(),
+            f.original
         );
+        f.blobs.reset();
+        assert!(
+            seal.delete_with_tombstone(
+                &mut oplog.lock_lifecycle(&f.id().agent_id).await,
+                &f.id(),
+                AgentMode::Durable,
+                f.metadata.fingerprint,
+                Some(ShardEpoch(6)),
+            )
+            .await
+            .unwrap()
+            .0
+        );
+        assert!(f.blobs.seal_lists().is_empty());
         assert!(
             list_records(f.blobs.as_ref(), &f.id(), f.metadata.agent_mode, "test")
                 .await
@@ -1522,12 +1537,12 @@ async fn memory_scheduler_storage_disables_sealing_without_lifecycle_writes() {
                 .is_empty()
         );
         assert!(memory.times.lock().unwrap().is_empty());
-        assert_eq!(
+        assert!(
             oplog
                 .read_source(&f.id(), AgentMode::Durable, OplogIndex::INITIAL, 9)
                 .await
-                .unwrap(),
-            f.original
+                .unwrap()
+                .is_empty()
         );
     }
 }
@@ -1594,7 +1609,7 @@ async fn collection_is_mode_addressed_even_for_identical_keys_fingerprints_and_e
                     other_state.fence_namespace(),
                     &f.id().storage_key(),
                     ShardEpoch(6),
-                    &[],
+                    KeyEpochScope::Namespaces(&[]),
                     false,
                 )
                 .await
@@ -1679,3 +1694,6 @@ async fn collection_is_mode_addressed_even_for_identical_keys_fingerprints_and_e
 
 #[path = "gc_retry.rs"]
 mod gc_retry;
+
+#[path = "tombstone_deadline_tests.rs"]
+mod tombstone_deadline_tests;

@@ -552,6 +552,7 @@ pub(crate) async fn periodic_snapshot<Host: PeriodicSnapshotHost>(
                 PeriodicFailure::Write(
                     error @ (OplogError::Payload(_)
                     | OplogError::Maintenance(_)
+                    | OplogError::Unavailable(_)
                     | OplogError::ArchiveWrite(_)
                     | OplogError::Unreadable(_)),
                 ) => {

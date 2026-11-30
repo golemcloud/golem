@@ -44,6 +44,16 @@ fn sealed(epoch: u64, seq: u64, deadline: u64) -> SealRecordKey {
     )
 }
 
+fn deleted(epoch: u64, seq: u64, deadline: u64) -> SealRecordKey {
+    key(
+        epoch,
+        seq,
+        SealRecordKind::Deleted {
+            valid_until_ms: deadline,
+        },
+    )
+}
+
 fn listed(key: SealRecordKey, millis: u64, resolution: Duration) -> ListedSealRecord {
     ListedSealRecord {
         key,
@@ -59,7 +69,7 @@ fn listed(key: SealRecordKey, millis: u64, resolution: Duration) -> ListedSealRe
 fn seal_keys_have_explicit_order_and_reject_malformed_paths() {
     let low = sealed(9, 10, 2000);
     let high = sealed(9, 10, 3000);
-    let deleted = key(9, 10, SealRecordKind::Deleted);
+    let deleted = deleted(9, 10, 1);
     for key in [low, high, deleted, sealed(u64::MAX, u64::MAX, u64::MAX)] {
         assert_eq!(SealRecordKey::parse(&key.path()), Some(key));
     }
@@ -67,13 +77,13 @@ fn seal_keys_have_explicit_order_and_reject_malformed_paths() {
     assert_eq!(
         low.path(),
         seal_prefix(&low.agent_id).join(
-            "00000000000000000009-00000000000000000010-00000000000000002000-00000000-0000-0000-0000-000000000001.sealed"
+            "00000000000000000009-00000000000000000010-0-00000000000000002000-00000000-0000-0000-0000-000000000001.sealed"
         )
     );
     assert_eq!(
         deleted.path(),
         seal_prefix(&low.agent_id).join(
-            "00000000000000000009-00000000000000000010-00000000-0000-0000-0000-000000000001.deleted"
+            "00000000000000000009-00000000000000000010-1-00000000000000000001-00000000-0000-0000-0000-000000000001.deleted"
         )
     );
     let higher_fingerprint = SealRecordKey {
@@ -105,6 +115,8 @@ fn seal_keys_have_explicit_order_and_reject_malformed_paths() {
         "00000000000000000009-00000000000000000010-2000-00000000-0000-0000-0000-000000000001.sealed",
         "00000000000000000009-00000000000000000010-00000000-0000-0000-0000-000000000001.deleted/extra",
         "garbage",
+        "00000000000000000009-00000000000000000010-00000000000000002000-00000000-0000-0000-0000-000000000001.sealed",
+        "00000000000000000009-00000000000000000010-00000000-0000-0000-0000-000000000001.deleted",
     ] {
         assert_eq!(SealRecordKey::parse(&prefix.join(name)), None, "{name}");
     }
@@ -120,11 +132,85 @@ fn seal_keys_have_explicit_order_and_reject_malformed_paths() {
         for name in [
             format!("00000000000000000009-00000000000000000010-{fingerprint}.deleted"),
             format!(
-                "00000000000000000009-00000000000000000010-00000000000000002000-{fingerprint}.sealed"
+                "00000000000000000009-00000000000000000010-0-00000000000000002000-{fingerprint}.sealed"
+            ),
+            format!(
+                "00000000000000000009-00000000000000000010-1-00000000000000002000-{fingerprint}.deleted"
             ),
         ] {
             assert_eq!(SealRecordKey::parse(&prefix.join(&name)), None, "{name}");
         }
+    }
+}
+
+#[test]
+fn canonical_paths_and_derived_keys_have_the_same_total_order() {
+    let mut expected = Vec::new();
+    for epoch in [0, 9, 10, u64::MAX] {
+        for seq in [0, 9, 10, u64::MAX] {
+            for is_deleted in [false, true] {
+                for deadline in [0, 9, 10, u64::MAX] {
+                    for fingerprint in [0, 9, 10, u128::MAX] {
+                        let key = if is_deleted {
+                            deleted(epoch, seq, deadline)
+                        } else {
+                            sealed(epoch, seq, deadline)
+                        };
+                        expected.push(SealRecordKey {
+                            fingerprint: AgentFingerprint(Uuid::from_u128(fingerprint)),
+                            ..key
+                        });
+                    }
+                }
+            }
+        }
+    }
+    for pair in expected.windows(2) {
+        assert!(pair[0] < pair[1], "derived order: {pair:?}");
+        assert!(pair[0].path() < pair[1].path(), "path order: {pair:?}");
+    }
+    let mut paths: Vec<_> = expected.iter().rev().map(SealRecordKey::path).collect();
+    paths.sort();
+    let parsed: Vec<_> = paths
+        .iter()
+        .map(|path| SealRecordKey::parse(path).unwrap())
+        .collect();
+    assert_eq!(parsed, expected);
+}
+
+#[test]
+fn canonical_parser_rejects_noncanonical_fields_and_kind_suffix_mismatches() {
+    let prefix = seal_prefix(&sealed(0, 0, 0).agent_id);
+    let fingerprint = "00000000-0000-0000-0000-000000000001";
+    for (tag, suffix) in [("0", "sealed"), ("1", "deleted")] {
+        for bad in ["", "1", "+0000000000000000001", "18446744073709551616"] {
+            for fields in [
+                format!("{bad}-00000000000000000010-{tag}-00000000000000002000"),
+                format!("00000000000000000009-{bad}-{tag}-00000000000000002000"),
+                format!("00000000000000000009-00000000000000000010-{tag}-{bad}"),
+            ] {
+                let name = format!("{fields}-{fingerprint}.{suffix}");
+                assert_eq!(SealRecordKey::parse(&prefix.join(&name)), None, "{name}");
+            }
+        }
+        for bad_tag in ["", "2", "00", "01", "+0", "+1"] {
+            let name = format!(
+                "00000000000000000009-00000000000000000010-{bad_tag}-00000000000000002000-{fingerprint}.{suffix}"
+            );
+            assert_eq!(SealRecordKey::parse(&prefix.join(&name)), None, "{name}");
+        }
+    }
+    for (tag, suffix) in [("0", "deleted"), ("1", "sealed"), ("0", "SEALED")] {
+        let name = format!(
+            "00000000000000000009-00000000000000000010-{tag}-00000000000000002000-{fingerprint}.{suffix}"
+        );
+        assert_eq!(SealRecordKey::parse(&prefix.join(&name)), None, "{name}");
+    }
+    for key in [sealed(9, 10, 2000), deleted(9, 10, 2000)] {
+        let nested = key.path().join("extra");
+        assert_eq!(SealRecordKey::parse(&nested), None);
+        let absolute = Path::new("/").join(key.path());
+        assert_eq!(SealRecordKey::parse(&absolute), None);
     }
 }
 
@@ -139,35 +225,46 @@ fn admissibility_uses_the_bucket_end_and_selects_from_listing_only() {
         (1000, 2000, 1000, true),
         (1000, 1000, 1000, false),
         (2000, 2001, 1000, false),
+        (1000, 2001, 1000, true),
+        (1000, u64::MAX, 0, false),
+        (0, 0, 1, false),
+        (0, 1, 1, true),
     ] {
-        assert_eq!(
-            listed(
-                sealed(1, 0, deadline),
-                millis,
-                Duration::from_millis(resolution)
-            )
-            .admissible(),
-            expected
-        );
+        for key in [sealed(1, 0, deadline), deleted(1, 0, deadline)] {
+            assert_eq!(
+                listed(key, millis, Duration::from_millis(resolution)).admissible(),
+                expected,
+                "{key:?}, millis={millis}, resolution={resolution}"
+            );
+        }
     }
-    let mut submillis = listed(sealed(1, 0, 1000), 1000, Duration::from_nanos(1));
-    submillis.entry.last_modified_at = prost_types::Timestamp {
-        seconds: 1,
-        nanos: 1,
+    for (nanos, resolution, deadline, expected) in [
+        (1, 1, 1000, false),
+        (1, 1, 1001, true),
+        (999_999, 1, 1001, true),
+        (999_999, 2, 1001, false),
+        (0, 999_999, 1001, true),
+        (0, 1_000_000, 1001, true),
+        (0, 1_000_001, 1001, false),
+        (0, 0, u64::MAX, false),
+    ] {
+        for key in [sealed(1, 0, deadline), deleted(1, 0, deadline)] {
+            let mut record = listed(key, 1000, Duration::from_nanos(resolution));
+            record.entry.last_modified_at = prost_types::Timestamp { seconds: 1, nanos }.into();
+            assert_eq!(
+                record.admissible(),
+                expected,
+                "{key:?}, nanos={nanos}, resolution={resolution}"
+            );
+        }
     }
-    .into();
-    assert!(!submillis.admissible());
-    submillis.key.kind = SealRecordKind::Sealed {
-        valid_until_ms: 1001,
-    };
-    assert!(submillis.admissible());
     let mut records = vec![
         listed(sealed(1, 0, 2000), 1000, Duration::from_secs(1)),
         listed(sealed(2, 0, 999), 1000, Duration::from_secs(1)),
         listed(sealed(1, 0, 3000), 1000, Duration::from_secs(1)),
     ];
     assert_eq!(valid_record(&records).unwrap().key, sealed(1, 0, 3000));
-    let deleted = key(1, 0, SealRecordKind::Deleted);
+    let deleted = deleted(1, 0, 11000);
     records.push(listed(deleted, 9999, Duration::from_secs(1)));
     assert_eq!(valid_record(&records).unwrap().key, deleted);
     // Sequence allocation must still see the inadmissible higher epoch.
@@ -175,6 +272,30 @@ fn admissibility_uses_the_bucket_end_and_selects_from_listing_only() {
         records.iter().map(|r| r.key.position()).max(),
         Some((ShardEpoch(2), 0))
     );
+}
+
+#[test]
+fn selection_filters_tombstones_before_comparing_mixed_kind_deadlines() {
+    for (seal_deadline, deletion_deadline, expected) in [
+        (3000, 2000, deleted(1, 0, 2000)),
+        (2000, 3000, deleted(1, 0, 3000)),
+        (3000, 1999, sealed(1, 0, 3000)),
+        (1999, 2000, deleted(1, 0, 2000)),
+    ] {
+        let mut records = vec![
+            listed(sealed(1, 0, seal_deadline), 1000, Duration::from_secs(1)),
+            listed(
+                deleted(1, 0, deletion_deadline),
+                1000,
+                Duration::from_secs(1),
+            ),
+        ];
+        assert_eq!(valid_record(&records).unwrap().key, expected);
+        records.reverse();
+        assert_eq!(valid_record(&records).unwrap().key, expected);
+        records.push(listed(deleted(2, 0, 1999), 1000, Duration::from_secs(1)));
+        assert_eq!(valid_record(&records).unwrap().key, expected);
+    }
 }
 
 fn record(owned: &OwnedAgentId) -> SealRecord {
@@ -205,10 +326,7 @@ fn record(owned: &OwnedAgentId) -> SealRecord {
 #[test]
 async fn record_listing_ignores_malformed_keys_and_decodes_the_selected_body() {
     let storage = InMemoryBlobStorage::new();
-    let owned = OwnedAgentId::new(
-        EnvironmentId::new(),
-        &key(0, 0, SealRecordKind::Deleted).agent_id,
-    );
+    let owned = OwnedAgentId::new(EnvironmentId::new(), &deleted(0, 0, u64::MAX).agent_id);
     let body = record(&owned);
     let ns = seal_namespace(&owned, AgentMode::Durable);
     let old = SealRecordKey {
@@ -262,7 +380,9 @@ async fn record_listing_ignores_malformed_keys_and_decodes_the_selected_body() {
         Err(OplogArchiveError::Corruption(_))
     ));
     let deleted = SealRecordKey {
-        kind: SealRecordKind::Deleted,
+        kind: SealRecordKind::Deleted {
+            valid_until_ms: u64::MAX,
+        },
         ..newer
     };
     let tombstone = DeletionRecord {
@@ -302,10 +422,7 @@ async fn record_listing_ignores_malformed_keys_and_decodes_the_selected_body() {
 #[test]
 async fn record_body_identity_and_snapshot_must_match_the_key() {
     let storage = InMemoryBlobStorage::new();
-    let owned = OwnedAgentId::new(
-        EnvironmentId::new(),
-        &key(0, 0, SealRecordKind::Deleted).agent_id,
-    );
+    let owned = OwnedAgentId::new(EnvironmentId::new(), &deleted(0, 0, u64::MAX).agent_id);
     let original = record(&owned);
     let key = SealRecordKey {
         fingerprint: original.fingerprint,
@@ -360,7 +477,7 @@ async fn record_body_identity_and_snapshot_must_match_the_key() {
 #[test]
 async fn deletion_body_identity_must_match_the_key() {
     let storage = InMemoryBlobStorage::new();
-    let key = key(6, 0, SealRecordKind::Deleted);
+    let key = deleted(6, 0, u64::MAX);
     let owned = OwnedAgentId::new(EnvironmentId::new(), &key.agent_id);
     for (epoch, fingerprint) in [
         (ShardEpoch(5), key.fingerprint),
@@ -511,10 +628,7 @@ async fn ephemeral_record_restores_status_mode_and_pending_promises() {
 #[test]
 async fn frozen_manifest_reads_exact_ranges_across_chunks_and_levels() {
     let storage = InMemoryBlobStorage::new();
-    let owned = OwnedAgentId::new(
-        EnvironmentId::new(),
-        &key(0, 0, SealRecordKind::Deleted).agent_id,
-    );
+    let owned = OwnedAgentId::new(EnvironmentId::new(), &deleted(0, 0, u64::MAX).agent_id);
     let mut body = record(&owned);
     let mut expected = BTreeMap::new();
     for (level, first, last) in [(1, 7, 8), (1, 9, 9), (3, 1, 3), (3, 4, 6)] {

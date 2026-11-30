@@ -202,7 +202,9 @@ async fn sealed_scan_selects_complete_heads_across_pages() {
         // inadmissible record above an admissible seal.
         for seq in 1..=6 {
             let kind = match (n, seq) {
-                (10, 5) | (20, 6) => SealRecordKind::Deleted,
+                (10, 5) | (20, 6) => SealRecordKind::Deleted {
+                    valid_until_ms: u64::MAX - 1,
+                },
                 (30, 6) => SealRecordKind::Sealed { valid_until_ms: 0 },
                 _ => key.kind,
             };
@@ -300,6 +302,75 @@ async fn sealed_scan_isolates_environment_local_type_ids() {
 }
 
 #[test]
+async fn sealed_scan_filters_invalid_tombstones_across_pages() {
+    let blobs = Arc::new(ReadCountingBlobStorage::new());
+    let (oplog, _scheduler) = service(blobs.clone()).await;
+    let env = EnvironmentId::new();
+    let id = |n| OwnedAgentId::new(env, &AgentId::from_parts(7, n));
+    for mode in [AgentMode::Durable, AgentMode::Ephemeral] {
+        for n in [10, 20, 30, 40, 50] {
+            let agent = id(n + if mode == AgentMode::Ephemeral { 100 } else { 0 });
+            let seal = seed(blobs.as_ref(), &agent, mode).await;
+            let tombstone = SealRecordKey {
+                epoch: if n == 30 { ShardEpoch(7) } else { seal.epoch },
+                seq: if n == 20 { 1 } else { seal.seq },
+                kind: SealRecordKind::Deleted {
+                    valid_until_ms: if n <= 30 { 0 } else { u64::MAX - 1 },
+                },
+                ..seal
+            };
+            // At the same position deletion sorts last even with a lower deadline.
+            // Higher-sequence and higher-epoch late tombstones must also be ignored.
+            assert!(seal < tombstone);
+            assert!(seal.path() < tombstone.path());
+            blobs
+                .with("test", "seed_scan_tombstone")
+                .put_raw(
+                    seal_namespace(&agent, mode),
+                    &tombstone.path(),
+                    b"LIST does not decode tombstone bodies",
+                )
+                .await
+                .unwrap();
+            if n == 50 {
+                // The invalid later seal must not undo an admissible deletion.
+                blobs
+                    .with("test", "seed_scan_late_seal")
+                    .put_raw(
+                        seal_namespace(&agent, mode),
+                        &SealRecordKey {
+                            seq: 1,
+                            kind: SealRecordKind::Sealed { valid_until_ms: 0 },
+                            ..seal
+                        }
+                        .path(),
+                        b"inadmissible",
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+    let writes = blobs.puts.load(Ordering::Relaxed);
+    // A budget of one separates every seal from its tombstone, including each
+    // same-position pair; larger budgets exercise both sides of that boundary.
+    for count in [1, 2, 3, 1000] {
+        for mode in [Some(AgentMode::Durable), Some(AgentMode::Ephemeral), None] {
+            blobs.reset();
+            let actual = drain(&oplog, env, TypeId::try_from(7u32).unwrap(), mode, count).await;
+            let expected = match mode {
+                Some(AgentMode::Durable) => vec![id(10), id(20), id(30)],
+                Some(AgentMode::Ephemeral) => vec![id(110), id(120), id(130)],
+                None => vec![id(10), id(20), id(30), id(110), id(120), id(130)],
+            };
+            assert_eq!(actual, expected, "count={count}, mode={mode:?}");
+            assert_listing_only(&blobs, mode);
+            assert_eq!(blobs.puts.load(Ordering::Relaxed), writes);
+        }
+    }
+}
+
+#[test]
 async fn sealed_scan_caps_listing_budget_for_one_large_agent() {
     let blobs = Arc::new(ReadCountingBlobStorage::new());
     let (oplog, _scheduler) = service(blobs.clone()).await;
@@ -348,7 +419,9 @@ async fn sealed_scan_variable_budgets_preserve_complete_heads() {
             let kind = if seq == last_seq + 1 {
                 SealRecordKind::Sealed { valid_until_ms: 0 }
             } else if seq == last_seq && n % 3 == 0 {
-                SealRecordKind::Deleted
+                SealRecordKind::Deleted {
+                    valid_until_ms: u64::MAX,
+                }
             } else {
                 key.kind
             };

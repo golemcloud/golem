@@ -3236,7 +3236,7 @@ async fn fenced_cold_ephemeral_archive_does_not_publish_a_seal_record(
                 },
                 &owned.storage_key(),
                 newer_epoch,
-                &[],
+                golem_worker_executor::storage::indexed::KeyEpochScope::Namespaces(&[]),
                 false,
             )
             .await?;

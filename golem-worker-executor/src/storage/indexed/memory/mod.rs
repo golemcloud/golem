@@ -339,6 +339,35 @@ impl IndexedStorage for InMemoryIndexedStorage {
         Ok(ReleaseAgentResult::Released)
     }
 
+    async fn delete_agent(
+        &self,
+        _svc_name: &'static str,
+        _api_name: &'static str,
+        agent: &AgentIndexedState,
+        expected_epoch: Option<ShardEpoch>,
+        retain_epoch: bool,
+    ) -> Result<(), IndexedStorageError> {
+        if retain_epoch && expected_epoch.is_none() {
+            return Err(IndexedStorageError::Other(
+                "retaining an epoch requires an asserted epoch".into(),
+            ));
+        }
+        let mut state = self.state.lock().await;
+        let key = agent.owned_agent_id.storage_key();
+        let fence = Self::composite_key(agent.fence_namespace(), &key);
+        if let Some(epoch) = expected_epoch {
+            Self::check_agent_epochs(&state, &key, epoch)?;
+            Self::check_epoch(&state, &fence, &key, Some(epoch))?;
+        }
+        state
+            .data
+            .retain(|stored_key, _| !Self::belongs_to_agent(stored_key, &key));
+        state.key_epochs.retain(|stored_key, _| {
+            !Self::belongs_to_agent(stored_key, &key) || (retain_epoch && stored_key == &fence)
+        });
+        Ok(())
+    }
+
     async fn unseal_agent(
         &self,
         _svc_name: &'static str,
@@ -573,11 +602,14 @@ impl IndexedStorage for InMemoryIndexedStorage {
         namespace: IndexedStorageNamespace,
         key: &str,
         epoch: ShardEpoch,
-        presence_namespaces: &[IndexedStorageNamespace],
+        scope: super::KeyEpochScope<'_>,
         remove_if_absent: bool,
     ) -> Result<KeyEpochClaim, IndexedStorageError> {
         let mut state = self.state.lock().await;
         let composite_key = Self::composite_key(namespace.clone(), key);
+        if matches!(scope, super::KeyEpochScope::Agent) {
+            Self::check_agent_epochs(&state, key, epoch)?;
+        }
         let stored = state.key_epochs.get(&composite_key).copied();
         if stored.is_some_and(|stored| stored > epoch) {
             return Err(IndexedStorageError::Fenced {
@@ -586,13 +618,19 @@ impl IndexedStorage for InMemoryIndexedStorage {
                 actual: stored,
             });
         }
-        let present = std::iter::once(&namespace)
-            .chain(presence_namespaces)
-            .any(|namespace| {
-                state
-                    .data
-                    .contains_key(&Self::composite_key(namespace.clone(), key))
-            });
+        let present = match scope {
+            super::KeyEpochScope::Agent => state
+                .data
+                .keys()
+                .any(|stored_key| Self::belongs_to_agent(stored_key, key)),
+            super::KeyEpochScope::Namespaces(namespaces) => std::iter::once(&namespace)
+                .chain(namespaces)
+                .any(|namespace| {
+                    state
+                        .data
+                        .contains_key(&Self::composite_key(namespace.clone(), key))
+                }),
+        };
         let change = match stored {
             None => KeyEpochChange::Inserted,
             Some(stored) if stored < epoch => KeyEpochChange::Raised,

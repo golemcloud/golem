@@ -612,7 +612,7 @@ impl SealService {
                 state.fence_namespace(),
                 &key,
                 epoch,
-                &namespaces,
+                crate::storage::indexed::KeyEpochScope::Namespaces(&namespaces),
                 true,
             )
         })
@@ -640,7 +640,7 @@ impl SealService {
                 },
                 &key,
                 epoch,
-                &namespaces,
+                crate::storage::indexed::KeyEpochScope::Namespaces(&namespaces),
                 false,
             )
         })

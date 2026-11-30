@@ -1986,7 +1986,7 @@ async fn publication_refuses_newer_target_epoch_and_preserves_stage() {
                 },
                 &target.storage_key(),
                 ShardEpoch(7),
-                &[],
+                crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
                 false,
             )
             .await
@@ -2027,7 +2027,7 @@ async fn publication_refuses_newer_target_epoch_and_preserves_stage() {
                 },
                 &target.storage_key(),
                 ShardEpoch(6),
-                &[],
+                crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
                 false,
             )
             .await;

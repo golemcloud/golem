@@ -16,8 +16,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use golem_common::config::DbPostgresConfig;
-use golem_common::model::ShardEpoch;
 use golem_common::model::agent::AgentMode;
+use golem_common::model::{OwnedAgentId, ShardEpoch};
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
 use golem_worker_executor::services::golem_config::IndexedStoragePostgresConfig;
 use golem_worker_executor::storage::indexed::memory::InMemoryIndexedStorage;
@@ -25,8 +25,9 @@ use golem_worker_executor::storage::indexed::multi_sqlite::MultiSqliteIndexedSto
 use golem_worker_executor::storage::indexed::postgres::PostgresIndexedStorage;
 use golem_worker_executor::storage::indexed::sqlite::SqliteIndexedStorage;
 use golem_worker_executor::storage::indexed::{
-    IndexedStorage, IndexedStorageError, IndexedStorageLabelledApi, IndexedStorageMetaNamespace,
-    IndexedStorageNamespace, KeyEpochChange, KeyEpochClaim, MAX_INDEXED_ID, ScanResume,
+    AgentIndexedState, IndexedStorage, IndexedStorageError, IndexedStorageLabelledApi,
+    IndexedStorageMetaNamespace, IndexedStorageNamespace, KeyEpochChange, KeyEpochClaim,
+    KeyEpochScope, MAX_INDEXED_ID, ScanResume,
 };
 use golem_worker_executor_test_utils::WorkerExecutorTestDependencies;
 use pretty_assertions::assert_eq;
@@ -64,7 +65,7 @@ async fn epoch_claim_reports_insert_raise_and_unchanged(
                     ns.clone(),
                     &key,
                     ShardEpoch(epoch),
-                    &[],
+                    KeyEpochScope::Namespaces(&[]),
                     false
                 )
                 .await
@@ -97,7 +98,7 @@ async fn epoch_claim_reports_insert_raise_and_unchanged(
                     ns.clone(),
                     &key,
                     ShardEpoch(epoch),
-                    &[],
+                    KeyEpochScope::Namespaces(&[]),
                     false
                 )
                 .await
@@ -129,7 +130,7 @@ async fn epoch_claim_reports_insert_raise_and_unchanged(
                     ns.clone(),
                     &key,
                     ShardEpoch(epoch),
-                    &[],
+                    KeyEpochScope::Namespaces(&[]),
                     false
                 )
                 .await
@@ -148,7 +149,7 @@ async fn epoch_claim_reports_insert_raise_and_unchanged(
                 state.marker_namespace(),
                 &key,
                 ShardEpoch(7),
-                &[],
+                KeyEpochScope::Namespaces(&[]),
                 true
             )
             .await
@@ -175,7 +176,15 @@ async fn absent_lifecycle_claim_preserves_existing_deletion_fence(
         let key = state.owned_agent_id.storage_key();
         let ns = state.primary_namespace();
         storage
-            .set_key_epoch("test", "owner", ns.clone(), &key, ShardEpoch(8), &[], false)
+            .set_key_epoch(
+                "test",
+                "owner",
+                ns.clone(),
+                &key,
+                ShardEpoch(8),
+                KeyEpochScope::Namespaces(&[]),
+                false,
+            )
             .await
             .unwrap();
         storage
@@ -215,7 +224,7 @@ async fn absent_lifecycle_claim_preserves_existing_deletion_fence(
                         ns.clone(),
                         &key,
                         ShardEpoch(epoch),
-                        &[],
+                        KeyEpochScope::Namespaces(&[]),
                         true
                     )
                     .await
@@ -291,7 +300,7 @@ async fn absent_lifecycle_claim_removes_epoch(
                 ns.clone(),
                 &key,
                 ShardEpoch(8),
-                &[],
+                KeyEpochScope::Namespaces(&[]),
                 true
             )
             .await
@@ -352,7 +361,7 @@ async fn lifecycle_claim_reports_explicit_namespace_presence(
             state.primary_namespace(),
             &key,
             ShardEpoch(8),
-            &[extra],
+            KeyEpochScope::Namespaces(&[extra]),
             true,
         )
         .await
@@ -789,7 +798,7 @@ async fn staged_publication_refuses_any_target_namespace(
                     primary.clone(),
                     &key,
                     ShardEpoch(8),
-                    &[],
+                    KeyEpochScope::Namespaces(&[]),
                     false,
                 )
                 .await
@@ -922,7 +931,15 @@ async fn staged_publication_requires_exact_existing_epoch(
             .unwrap();
         if let Some(epoch) = actual {
             storage
-                .set_key_epoch("test", "claim", primary.clone(), &key, epoch, &[], false)
+                .set_key_epoch(
+                    "test",
+                    "claim",
+                    primary.clone(),
+                    &key,
+                    epoch,
+                    KeyEpochScope::Namespaces(&[]),
+                    false,
+                )
                 .await
                 .unwrap();
         }
@@ -1011,7 +1028,7 @@ async fn fenced_staged_publication_requires_exact_source_sequence(
                 primary.clone(),
                 &key,
                 ShardEpoch(8),
-                &[],
+                KeyEpochScope::Namespaces(&[]),
                 false,
             )
             .await
@@ -1282,7 +1299,7 @@ async fn committed_oplog_records_survive_cold_reopen(
             visible.clone(),
             &target_key,
             ShardEpoch(7),
-            &[],
+            KeyEpochScope::Namespaces(&[]),
             false,
         )
         .await
@@ -1294,7 +1311,7 @@ async fn committed_oplog_records_survive_cold_reopen(
             visible.clone(),
             &target_key,
             ShardEpoch(8),
-            &[],
+            KeyEpochScope::Namespaces(&[]),
             false,
         )
         .await
@@ -1706,7 +1723,15 @@ async fn postgres_singleton_append_many_preserves_storage_contract(
         for ns in [primary, compressed] {
             if let Some(epoch) = shard_epoch {
                 storage
-                    .set_key_epoch("svc", "api", ns.ns.clone(), key, epoch, &[], false)
+                    .set_key_epoch(
+                        "svc",
+                        "api",
+                        ns.ns.clone(),
+                        key,
+                        epoch,
+                        KeyEpochScope::Namespaces(&[]),
+                        false,
+                    )
                     .await
                     .unwrap();
             }
@@ -1823,7 +1848,15 @@ async fn postgres_append_many_rolls_back_across_statement_chunks(
             let key = crate::fresh_owned_agent_id().storage_key();
             if let Some(epoch) = epoch {
                 storage
-                    .set_key_epoch("svc", "api", ns.ns.clone(), &key, epoch, &[], false)
+                    .set_key_epoch(
+                        "svc",
+                        "api",
+                        ns.ns.clone(),
+                        &key,
+                        epoch,
+                        KeyEpochScope::Namespaces(&[]),
+                        false,
+                    )
                     .await
                     .unwrap();
             }
@@ -1879,7 +1912,15 @@ async fn postgres_fenced_append_observes_locked_epoch_and_commit_errors(
 
     for (key, actual) in [(KEY1, Some(8i64)), (KEY2, None), (KEY3, Some(-1))] {
         storage
-            .set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(7), &[], false)
+            .set_key_epoch(
+                "svc",
+                "api",
+                ns.ns.clone(),
+                key,
+                ShardEpoch(7),
+                KeyEpochScope::Namespaces(&[]),
+                false,
+            )
             .await
             .unwrap();
         assert_fenced(
@@ -1972,7 +2013,7 @@ async fn postgres_fenced_append_observes_locked_epoch_and_commit_errors(
             ns.ns.clone(),
             &commit_error_key,
             ShardEpoch(7),
-            &[],
+            KeyEpochScope::Namespaces(&[]),
             false,
         )
         .await
@@ -3249,7 +3290,7 @@ async fn postgres_rejects_noncanonical_keys_and_isolates_staged_epochs(
             staged.clone(),
             &first,
             ShardEpoch(7),
-            &[],
+            KeyEpochScope::Namespaces(&[]),
             false,
         )
         .await
@@ -3261,7 +3302,7 @@ async fn postgres_rejects_noncanonical_keys_and_isolates_staged_epochs(
             staged.clone(),
             &second,
             ShardEpoch(11),
-            &[],
+            KeyEpochScope::Namespaces(&[]),
             false,
         )
         .await
@@ -3962,9 +4003,17 @@ async fn append_with_the_recorded_epoch_is_accepted(
     let is = is.get_indexed_storage().await;
     let key = KEY1;
 
-    is.set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(7), &[], false)
-        .await
-        .unwrap();
+    is.set_key_epoch(
+        "svc",
+        "api",
+        ns.ns.clone(),
+        key,
+        ShardEpoch(7),
+        KeyEpochScope::Namespaces(&[]),
+        false,
+    )
+    .await
+    .unwrap();
     is.append_many(
         "svc",
         "api",
@@ -3997,9 +4046,17 @@ async fn a_stale_epoch_append_is_refused_and_writes_nothing(
     let is = is.get_indexed_storage().await;
     let key = KEY1;
 
-    is.set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(8), &[], false)
-        .await
-        .unwrap();
+    is.set_key_epoch(
+        "svc",
+        "api",
+        ns.ns.clone(),
+        key,
+        ShardEpoch(8),
+        KeyEpochScope::Namespaces(&[]),
+        false,
+    )
+    .await
+    .unwrap();
     let result = is
         .append_many(
             "svc",
@@ -4034,12 +4091,28 @@ async fn an_owner_re_opens_at_the_epoch_it_holds(
     let is = is.get_indexed_storage().await;
     let key = KEY1;
 
-    is.set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(4), &[], false)
-        .await
-        .unwrap();
-    is.set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(4), &[], false)
-        .await
-        .unwrap();
+    is.set_key_epoch(
+        "svc",
+        "api",
+        ns.ns.clone(),
+        key,
+        ShardEpoch(4),
+        KeyEpochScope::Namespaces(&[]),
+        false,
+    )
+    .await
+    .unwrap();
+    is.set_key_epoch(
+        "svc",
+        "api",
+        ns.ns.clone(),
+        key,
+        ShardEpoch(4),
+        KeyEpochScope::Namespaces(&[]),
+        false,
+    )
+    .await
+    .unwrap();
     is.append_many(
         "svc",
         "api",
@@ -4066,11 +4139,27 @@ async fn a_higher_epoch_takes_the_oplog_over(
     let key = KEY1;
 
     owner
-        .set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(4), &[], false)
+        .set_key_epoch(
+            "svc",
+            "api",
+            ns.ns.clone(),
+            key,
+            ShardEpoch(4),
+            KeyEpochScope::Namespaces(&[]),
+            false,
+        )
         .await
         .unwrap();
     newcomer
-        .set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(5), &[], false)
+        .set_key_epoch(
+            "svc",
+            "api",
+            ns.ns.clone(),
+            key,
+            ShardEpoch(5),
+            KeyEpochScope::Namespaces(&[]),
+            false,
+        )
         .await
         .unwrap();
     newcomer
@@ -4115,9 +4204,17 @@ async fn an_append_ahead_of_the_recorded_epoch_is_refused(
     let is = is.get_indexed_storage().await;
     let key = KEY1;
 
-    is.set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(5), &[], false)
-        .await
-        .unwrap();
+    is.set_key_epoch(
+        "svc",
+        "api",
+        ns.ns.clone(),
+        key,
+        ShardEpoch(5),
+        KeyEpochScope::Namespaces(&[]),
+        false,
+    )
+    .await
+    .unwrap();
 
     // The check is equality, not "at least": a record behind the asserted epoch means the open
     // that should have raised it never ran, so the write is not ours to make. Both call shapes, so
@@ -4201,9 +4298,17 @@ async fn an_unfenced_append_ignores_the_recorded_epoch(
     let is = is.get_indexed_storage().await;
     let key = KEY1;
 
-    is.set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(9), &[], false)
-        .await
-        .unwrap();
+    is.set_key_epoch(
+        "svc",
+        "api",
+        ns.ns.clone(),
+        key,
+        ShardEpoch(9),
+        KeyEpochScope::Namespaces(&[]),
+        false,
+    )
+    .await
+    .unwrap();
     // `None` asserts nothing: it is what the archive layers and generic callers pass.
     is.append(
         "svc",
@@ -4235,20 +4340,52 @@ async fn the_recorded_epoch_only_ever_climbs(
     let key = KEY1;
 
     // Rising and repeated epochs are accepted ...
-    is.set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(5), &[], false)
-        .await
-        .unwrap();
-    is.set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(5), &[], false)
-        .await
-        .unwrap();
-    is.set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(9), &[], false)
-        .await
-        .unwrap();
+    is.set_key_epoch(
+        "svc",
+        "api",
+        ns.ns.clone(),
+        key,
+        ShardEpoch(5),
+        KeyEpochScope::Namespaces(&[]),
+        false,
+    )
+    .await
+    .unwrap();
+    is.set_key_epoch(
+        "svc",
+        "api",
+        ns.ns.clone(),
+        key,
+        ShardEpoch(5),
+        KeyEpochScope::Namespaces(&[]),
+        false,
+    )
+    .await
+    .unwrap();
+    is.set_key_epoch(
+        "svc",
+        "api",
+        ns.ns.clone(),
+        key,
+        ShardEpoch(9),
+        KeyEpochScope::Namespaces(&[]),
+        false,
+    )
+    .await
+    .unwrap();
 
     // ... a falling one is not, or a zombie could re-open at its stale epoch and un-fence itself
     // against the current owner.
     let result = is
-        .set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(8), &[], false)
+        .set_key_epoch(
+            "svc",
+            "api",
+            ns.ns.clone(),
+            key,
+            ShardEpoch(8),
+            KeyEpochScope::Namespaces(&[]),
+            false,
+        )
         .await;
 
     assert_fenced(result.map(|_| ()), 8, Some(9));
@@ -4292,9 +4429,17 @@ async fn deleting_the_recorded_epoch_fences_later_writes(
     let is = is.get_indexed_storage().await;
     let key = KEY1;
 
-    is.set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(3), &[], false)
-        .await
-        .unwrap();
+    is.set_key_epoch(
+        "svc",
+        "api",
+        ns.ns.clone(),
+        key,
+        ShardEpoch(3),
+        KeyEpochScope::Namespaces(&[]),
+        false,
+    )
+    .await
+    .unwrap();
     is.delete_with_epoch("svc", "api", ns.ns.clone(), key, None, false)
         .await
         .unwrap();
@@ -4329,9 +4474,17 @@ async fn a_deleted_record_does_not_remember_its_epoch(
     let is = is.get_indexed_storage().await;
     let key = KEY1;
 
-    is.set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(9), &[], false)
-        .await
-        .unwrap();
+    is.set_key_epoch(
+        "svc",
+        "api",
+        ns.ns.clone(),
+        key,
+        ShardEpoch(9),
+        KeyEpochScope::Namespaces(&[]),
+        false,
+    )
+    .await
+    .unwrap();
     is.delete_with_epoch("svc", "api", ns.ns.clone(), key, None, false)
         .await
         .unwrap();
@@ -4339,9 +4492,17 @@ async fn a_deleted_record_does_not_remember_its_epoch(
     // The documented limit of the fence: the forward-only rule lives on the record, so once the
     // record is gone a lower epoch than the one it held is recorded and written through. Closing
     // this needs the delete to keep the epoch, which changes this test on purpose.
-    is.set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(8), &[], false)
-        .await
-        .unwrap();
+    is.set_key_epoch(
+        "svc",
+        "api",
+        ns.ns.clone(),
+        key,
+        ShardEpoch(8),
+        KeyEpochScope::Namespaces(&[]),
+        false,
+    )
+    .await
+    .unwrap();
     is.append(
         "svc",
         "api",
@@ -4386,9 +4547,17 @@ async fn the_recorded_writer_deletes_the_key_and_its_record(
     let is = is.get_indexed_storage().await;
     let key = KEY1;
 
-    is.set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(5), &[], false)
-        .await
-        .unwrap();
+    is.set_key_epoch(
+        "svc",
+        "api",
+        ns.ns.clone(),
+        key,
+        ShardEpoch(5),
+        KeyEpochScope::Namespaces(&[]),
+        false,
+    )
+    .await
+    .unwrap();
     append_fenced(&is, &ns.ns, key, &[1, 2], Some(ShardEpoch(5)))
         .await
         .unwrap();
@@ -4422,14 +4591,30 @@ async fn a_delete_by_a_writer_that_lost_the_key_deletes_nothing(
     let key = KEY1;
 
     stale
-        .set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(5), &[], false)
+        .set_key_epoch(
+            "svc",
+            "api",
+            ns.ns.clone(),
+            key,
+            ShardEpoch(5),
+            KeyEpochScope::Namespaces(&[]),
+            false,
+        )
         .await
         .unwrap();
     append_fenced(&stale, &ns.ns, key, &[1], Some(ShardEpoch(5)))
         .await
         .unwrap();
     owner
-        .set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(6), &[], false)
+        .set_key_epoch(
+            "svc",
+            "api",
+            ns.ns.clone(),
+            key,
+            ShardEpoch(6),
+            KeyEpochScope::Namespaces(&[]),
+            false,
+        )
         .await
         .unwrap();
     append_fenced(&owner, &ns.ns, key, &[2], Some(ShardEpoch(6)))
@@ -4493,9 +4678,17 @@ async fn a_delete_asserting_an_epoch_on_a_key_that_is_already_gone_is_accepted(
     let is = is.get_indexed_storage().await;
     let key = KEY1;
 
-    is.set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(3), &[], false)
-        .await
-        .unwrap();
+    is.set_key_epoch(
+        "svc",
+        "api",
+        ns.ns.clone(),
+        key,
+        ShardEpoch(3),
+        KeyEpochScope::Namespaces(&[]),
+        false,
+    )
+    .await
+    .unwrap();
     append_fenced(&is, &ns.ns, key, &[1, 2], Some(ShardEpoch(3)))
         .await
         .unwrap();
@@ -4536,7 +4729,15 @@ async fn an_unfenced_delete_removes_the_key_and_its_record(
     let key = KEY1;
 
     first
-        .set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(7), &[], false)
+        .set_key_epoch(
+            "svc",
+            "api",
+            ns.ns.clone(),
+            key,
+            ShardEpoch(7),
+            KeyEpochScope::Namespaces(&[]),
+            false,
+        )
         .await
         .unwrap();
     append_fenced(&first, &ns.ns, key, &[1, 2], Some(ShardEpoch(7)))
@@ -4574,9 +4775,17 @@ async fn an_empty_batch_is_accepted_whatever_epoch_it_asserts(
     let is = is.get_indexed_storage().await;
     let key = KEY1;
 
-    is.set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(5), &[], false)
-        .await
-        .unwrap();
+    is.set_key_epoch(
+        "svc",
+        "api",
+        ns.ns.clone(),
+        key,
+        ShardEpoch(5),
+        KeyEpochScope::Namespaces(&[]),
+        false,
+    )
+    .await
+    .unwrap();
 
     append_fenced(&is, &ns.ns, key, &[], Some(ShardEpoch(4)))
         .await
@@ -4657,7 +4866,7 @@ async fn a_held_index_in_the_blob_manifest_is_a_conflict(
         manifest.clone(),
         &key,
         ShardEpoch(6),
-        &[],
+        KeyEpochScope::Namespaces(&[]),
         false,
     )
     .await
@@ -4709,9 +4918,17 @@ async fn a_failed_batch_leaves_no_partial_write(
     let is = is.get_indexed_storage().await;
     let key = KEY1;
 
-    is.set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(1), &[], false)
-        .await
-        .unwrap();
+    is.set_key_epoch(
+        "svc",
+        "api",
+        ns.ns.clone(),
+        key,
+        ShardEpoch(1),
+        KeyEpochScope::Namespaces(&[]),
+        false,
+    )
+    .await
+    .unwrap();
     is.append_many(
         "svc",
         "api",
@@ -4782,9 +4999,17 @@ async fn a_trim_with_the_recorded_epoch_removes_the_prefix(
     let is = is.get_indexed_storage().await;
     let key = KEY1;
 
-    is.set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(7), &[], false)
-        .await
-        .unwrap();
+    is.set_key_epoch(
+        "svc",
+        "api",
+        ns.ns.clone(),
+        key,
+        ShardEpoch(7),
+        KeyEpochScope::Namespaces(&[]),
+        false,
+    )
+    .await
+    .unwrap();
     append_three_fenced(&is, ns, key, 7).await;
 
     is.drop_prefix("svc", "api", ns.ns.clone(), key, 1, Some(ShardEpoch(7)))
@@ -4811,14 +5036,30 @@ async fn a_stale_epoch_trim_is_refused_and_removes_nothing(
     let is = is.get_indexed_storage().await;
     let key = KEY1;
 
-    is.set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(7), &[], false)
-        .await
-        .unwrap();
+    is.set_key_epoch(
+        "svc",
+        "api",
+        ns.ns.clone(),
+        key,
+        ShardEpoch(7),
+        KeyEpochScope::Namespaces(&[]),
+        false,
+    )
+    .await
+    .unwrap();
     append_three_fenced(&is, ns, key, 7).await;
     // Another writer takes the key over.
-    is.set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(8), &[], false)
-        .await
-        .unwrap();
+    is.set_key_epoch(
+        "svc",
+        "api",
+        ns.ns.clone(),
+        key,
+        ShardEpoch(8),
+        KeyEpochScope::Namespaces(&[]),
+        false,
+    )
+    .await
+    .unwrap();
 
     let result = is
         .drop_prefix("svc", "api", ns.ns.clone(), key, 3, Some(ShardEpoch(7)))
@@ -4878,9 +5119,17 @@ async fn an_unfenced_trim_ignores_the_recorded_epoch(
     let is = is.get_indexed_storage().await;
     let key = KEY1;
 
-    is.set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(8), &[], false)
-        .await
-        .unwrap();
+    is.set_key_epoch(
+        "svc",
+        "api",
+        ns.ns.clone(),
+        key,
+        ShardEpoch(8),
+        KeyEpochScope::Namespaces(&[]),
+        false,
+    )
+    .await
+    .unwrap();
     append_three_fenced(&is, ns, key, 8).await;
 
     is.drop_prefix("svc", "api", ns.ns.clone(), key, 1, None)
@@ -4903,9 +5152,17 @@ async fn deleting_an_emptied_key_keeps_its_recorded_epoch(
     let is = is.get_indexed_storage().await;
     let key = KEY1;
 
-    is.set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(7), &[], false)
-        .await
-        .unwrap();
+    is.set_key_epoch(
+        "svc",
+        "api",
+        ns.ns.clone(),
+        key,
+        ShardEpoch(7),
+        KeyEpochScope::Namespaces(&[]),
+        false,
+    )
+    .await
+    .unwrap();
     append_three_fenced(&is, ns, key, 7).await;
     is.drop_prefix("svc", "api", ns.ns.clone(), key, 3, Some(ShardEpoch(7)))
         .await
@@ -4956,9 +5213,17 @@ async fn a_key_that_still_holds_entries_is_not_deleted(
     let is = is.get_indexed_storage().await;
     let key = KEY1;
 
-    is.set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(7), &[], false)
-        .await
-        .unwrap();
+    is.set_key_epoch(
+        "svc",
+        "api",
+        ns.ns.clone(),
+        key,
+        ShardEpoch(7),
+        KeyEpochScope::Namespaces(&[]),
+        false,
+    )
+    .await
+    .unwrap();
     append_three_fenced(&is, ns, key, 7).await;
 
     let deleted = is
@@ -4983,16 +5248,32 @@ async fn a_stale_epoch_delete_of_an_emptied_key_deletes_nothing(
     let is = is.get_indexed_storage().await;
     let key = KEY1;
 
-    is.set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(7), &[], false)
-        .await
-        .unwrap();
+    is.set_key_epoch(
+        "svc",
+        "api",
+        ns.ns.clone(),
+        key,
+        ShardEpoch(7),
+        KeyEpochScope::Namespaces(&[]),
+        false,
+    )
+    .await
+    .unwrap();
     append_three_fenced(&is, ns, key, 7).await;
     is.drop_prefix("svc", "api", ns.ns.clone(), key, 3, Some(ShardEpoch(7)))
         .await
         .unwrap();
-    is.set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(8), &[], false)
-        .await
-        .unwrap();
+    is.set_key_epoch(
+        "svc",
+        "api",
+        ns.ns.clone(),
+        key,
+        ShardEpoch(8),
+        KeyEpochScope::Namespaces(&[]),
+        false,
+    )
+    .await
+    .unwrap();
 
     let result = is
         .delete_empty_with_epoch("svc", "api", ns.ns.clone(), key, Some(ShardEpoch(7)))
@@ -5057,7 +5338,7 @@ async fn the_blob_manifest_is_fenced_apart_from_the_compressed_level(
         compressed.clone(),
         &key,
         ShardEpoch(9),
-        &[],
+        KeyEpochScope::Namespaces(&[]),
         false,
     )
     .await
@@ -5074,7 +5355,7 @@ async fn the_blob_manifest_is_fenced_apart_from_the_compressed_level(
         manifest.clone(),
         &key,
         ShardEpoch(6),
-        &[],
+        KeyEpochScope::Namespaces(&[]),
         false,
     )
     .await
@@ -5143,14 +5424,789 @@ async fn the_blob_manifest_is_fenced_apart_from_the_compressed_level(
     );
 }
 
+fn whole_agent_namespaces(owned: &OwnedAgentId) -> Vec<IndexedStorageNamespace> {
+    [AgentMode::Durable, AgentMode::Ephemeral]
+        .into_iter()
+        .flat_map(|agent_mode| {
+            [
+                IndexedStorageNamespace::OpLog {
+                    owned_agent_id: owned.clone(),
+                    agent_mode,
+                },
+                IndexedStorageNamespace::CompressedOpLog {
+                    owned_agent_id: owned.clone(),
+                    agent_mode,
+                    level: 73,
+                },
+                IndexedStorageNamespace::BlobOplogManifest {
+                    owned_agent_id: owned.clone(),
+                    agent_mode,
+                    level: 91,
+                },
+                IndexedStorageNamespace::SealedPresent {
+                    owned_agent_id: owned.clone(),
+                    agent_mode,
+                },
+                IndexedStorageNamespace::StagedOpLog {
+                    owned_agent_id: owned.clone(),
+                    agent_mode,
+                },
+            ]
+        })
+        .collect()
+}
+
+#[test]
+#[test_r::timeout("120s")]
+async fn indexed_delete_agent_removes_all_namespaces_and_preserves_other_keys(
+    _deps: &WorkerExecutorTestDependencies,
+    #[dimension(is)] is: &Arc<dyn GetIndexedStorage + Send + Sync>,
+) {
+    let storage = is.get_indexed_storage().await;
+    if !storage.supports_release() {
+        return;
+    }
+    for mode in [AgentMode::Durable, AgentMode::Ephemeral] {
+        for retain in [false, true] {
+            let state = sealed_index_state(mode);
+            let key = state.owned_agent_id.storage_key();
+            let mut namespaces = whole_agent_namespaces(&state.owned_agent_id);
+            if !namespaces.contains(&state.fence_namespace()) {
+                namespaces.push(state.fence_namespace());
+            }
+            for namespace in &namespaces {
+                storage
+                    .set_key_epoch(
+                        "test",
+                        "seed",
+                        namespace.clone(),
+                        &key,
+                        ShardEpoch(7),
+                        KeyEpochScope::Namespaces(&[]),
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                append_record(
+                    storage.as_ref(),
+                    namespace,
+                    &key,
+                    1,
+                    &[42],
+                    Some(ShardEpoch(7)),
+                )
+                .await
+                .unwrap();
+            }
+            let mut other_agent = state.clone();
+            other_agent.owned_agent_id.agent_id = crate::fresh_owned_agent_id().agent_id;
+            let mut other_environment = state.clone();
+            other_environment.owned_agent_id.environment_id =
+                crate::fresh_owned_agent_id().environment_id;
+            let stage_key = format!("{}/{}", state.owned_agent_id.environment_id, Uuid::new_v4());
+            let stage_namespace = IndexedStorageNamespace::StagedOpLog {
+                owned_agent_id: state.owned_agent_id.clone(),
+                agent_mode: mode,
+            };
+            let isolated = [
+                (
+                    other_agent.primary_namespace(),
+                    other_agent.owned_agent_id.storage_key(),
+                ),
+                (
+                    other_environment.primary_namespace(),
+                    other_environment.owned_agent_id.storage_key(),
+                ),
+                (stage_namespace, stage_key),
+            ];
+            for (namespace, key) in &isolated {
+                storage
+                    .set_key_epoch(
+                        "test",
+                        "isolate",
+                        namespace.clone(),
+                        key,
+                        ShardEpoch(19),
+                        KeyEpochScope::Namespaces(&[]),
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                append_record(
+                    storage.as_ref(),
+                    namespace,
+                    key,
+                    1,
+                    &[77],
+                    Some(ShardEpoch(19)),
+                )
+                .await
+                .unwrap();
+            }
+
+            storage
+                .delete_agent("test", "delete", &state, Some(ShardEpoch(7)), retain)
+                .await
+                .unwrap();
+
+            for namespace in &namespaces {
+                assert!(
+                    !storage
+                        .exists("test", "absent", namespace.clone(), &key)
+                        .await
+                        .unwrap()
+                );
+            }
+            for namespace in namespaces {
+                let claim = storage
+                    .set_key_epoch(
+                        "test",
+                        "check_epoch",
+                        namespace.clone(),
+                        &key,
+                        ShardEpoch(6),
+                        KeyEpochScope::Namespaces(&[]),
+                        false,
+                    )
+                    .await;
+                if retain && namespace == state.fence_namespace() {
+                    assert_fenced(claim.map(|_| ()), 6, Some(7));
+                } else {
+                    assert_eq!(claim.unwrap().change, KeyEpochChange::Inserted);
+                }
+            }
+            for (namespace, key) in isolated {
+                assert_eq!(
+                    storage
+                        .read(
+                            "test",
+                            "isolated",
+                            "entry",
+                            namespace.clone(),
+                            &key,
+                            0,
+                            MAX_INDEXED_ID
+                        )
+                        .await
+                        .unwrap(),
+                    vec![(1, vec![77])]
+                );
+                assert_fenced(
+                    storage
+                        .set_key_epoch(
+                            "test",
+                            "isolated_epoch",
+                            namespace,
+                            &key,
+                            ShardEpoch(18),
+                            KeyEpochScope::Namespaces(&[]),
+                            false,
+                        )
+                        .await
+                        .map(|_| ()),
+                    18,
+                    Some(19),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[test_r::timeout("120s")]
+async fn indexed_delete_agent_refuses_higher_epochs_in_any_mode_or_namespace(
+    _deps: &WorkerExecutorTestDependencies,
+    #[dimension(is)] is: &Arc<dyn GetIndexedStorage + Send + Sync>,
+) {
+    let storage = is.get_indexed_storage().await;
+    if !storage.supports_release() {
+        return;
+    }
+    for mode in [AgentMode::Durable, AgentMode::Ephemeral] {
+        for family in 0..10 {
+            let state = sealed_index_state(mode);
+            let key = state.owned_agent_id.storage_key();
+            let namespace = whole_agent_namespaces(&state.owned_agent_id)[family].clone();
+            for retain in [false, true] {
+                storage
+                    .set_key_epoch(
+                        "test",
+                        "owner",
+                        state.fence_namespace(),
+                        &key,
+                        ShardEpoch(7),
+                        KeyEpochScope::Namespaces(&[]),
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                append_record(
+                    storage.as_ref(),
+                    &state.fence_namespace(),
+                    &key,
+                    1,
+                    &[41],
+                    Some(ShardEpoch(7)),
+                )
+                .await
+                .unwrap();
+                storage
+                    .set_key_epoch(
+                        "test",
+                        "higher",
+                        namespace.clone(),
+                        &key,
+                        ShardEpoch(8),
+                        KeyEpochScope::Namespaces(&[]),
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                append_record(
+                    storage.as_ref(),
+                    &namespace,
+                    &key,
+                    2,
+                    &[42],
+                    Some(ShardEpoch(8)),
+                )
+                .await
+                .unwrap();
+
+                assert_fenced(
+                    storage
+                        .delete_agent("test", "refuse", &state, Some(ShardEpoch(7)), retain)
+                        .await,
+                    7,
+                    Some(8),
+                );
+
+                assert_eq!(
+                    storage
+                        .read(
+                            "test",
+                            "owner_unchanged",
+                            "entry",
+                            state.fence_namespace(),
+                            &key,
+                            1,
+                            1
+                        )
+                        .await
+                        .unwrap(),
+                    vec![(1, vec![41])]
+                );
+                assert_eq!(
+                    storage
+                        .read(
+                            "test",
+                            "higher_unchanged",
+                            "entry",
+                            namespace.clone(),
+                            &key,
+                            2,
+                            2
+                        )
+                        .await
+                        .unwrap(),
+                    vec![(2, vec![42])]
+                );
+                // Unconditional deletion ignores the higher generation and removes its fence too.
+                storage
+                    .delete_agent("test", "unconditional", &state, None, false)
+                    .await
+                    .unwrap();
+                assert!(
+                    !storage
+                        .exists("test", "gone", namespace.clone(), &key)
+                        .await
+                        .unwrap()
+                );
+                assert_fenced(
+                    append_record(
+                        storage.as_ref(),
+                        &namespace,
+                        &key,
+                        3,
+                        &[43],
+                        Some(ShardEpoch(8)),
+                    )
+                    .await,
+                    8,
+                    None,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[test_r::timeout("120s")]
+async fn indexed_delete_agent_requires_exact_fence_even_on_empty_retries(
+    _deps: &WorkerExecutorTestDependencies,
+    #[dimension(is)] is: &Arc<dyn GetIndexedStorage + Send + Sync>,
+) {
+    let storage = is.get_indexed_storage().await;
+    if !storage.supports_release() {
+        return;
+    }
+    for mode in [AgentMode::Durable, AgentMode::Ephemeral] {
+        let state = sealed_index_state(mode);
+        let key = state.owned_agent_id.storage_key();
+        storage
+            .set_key_epoch(
+                "test",
+                "owner",
+                state.fence_namespace(),
+                &key,
+                ShardEpoch(7),
+                KeyEpochScope::Namespaces(&[]),
+                false,
+            )
+            .await
+            .unwrap();
+        for retain in [false, true] {
+            for expected in [6, 8] {
+                assert_fenced(
+                    storage
+                        .delete_agent(
+                            "test",
+                            "wrong_fence",
+                            &state,
+                            Some(ShardEpoch(expected)),
+                            retain,
+                        )
+                        .await,
+                    expected,
+                    Some(7),
+                );
+            }
+        }
+        for _ in 0..2 {
+            storage
+                .delete_agent("test", "retain_retry", &state, Some(ShardEpoch(7)), true)
+                .await
+                .unwrap();
+        }
+        assert!(
+            storage
+                .remove_key_epoch_if_empty(
+                    "test",
+                    "collect",
+                    state.fence_namespace(),
+                    &key,
+                    ShardEpoch(7)
+                )
+                .await
+                .unwrap()
+        );
+
+        for retain in [false, true] {
+            assert_fenced(
+                storage
+                    .delete_agent("test", "missing_retry", &state, Some(ShardEpoch(7)), retain)
+                    .await,
+                7,
+                None,
+            );
+            assert_fenced(
+                append_record(
+                    storage.as_ref(),
+                    &state.fence_namespace(),
+                    &key,
+                    1,
+                    &[1],
+                    Some(ShardEpoch(7)),
+                )
+                .await,
+                7,
+                None,
+            );
+        }
+        assert!(matches!(
+            storage
+                .delete_agent("test", "no_assertion", &state, None, true)
+                .await,
+            Err(IndexedStorageError::Other(_))
+        ));
+        storage
+            .delete_agent("test", "empty_unconditional", &state, None, false)
+            .await
+            .unwrap();
+        storage
+            .set_key_epoch(
+                "test",
+                "owner",
+                state.fence_namespace(),
+                &key,
+                ShardEpoch(9),
+                KeyEpochScope::Namespaces(&[]),
+                false,
+            )
+            .await
+            .unwrap();
+        storage
+            .delete_agent("test", "remove_fence", &state, Some(ShardEpoch(9)), false)
+            .await
+            .unwrap();
+        assert_fenced(
+            storage
+                .delete_agent("test", "removed_retry", &state, Some(ShardEpoch(9)), false)
+                .await,
+            9,
+            None,
+        );
+    }
+}
+
+#[test]
+#[test_r::timeout("120s")]
+async fn indexed_agent_epoch_claim_observes_data_in_every_namespace_and_mode(
+    _deps: &WorkerExecutorTestDependencies,
+    #[dimension(is)] is: &Arc<dyn GetIndexedStorage + Send + Sync>,
+) {
+    let storage = is.get_indexed_storage().await;
+    if !storage.supports_release() {
+        return;
+    }
+    for mode in [AgentMode::Durable, AgentMode::Ephemeral] {
+        for family in 0..10 {
+            let state = sealed_index_state(mode);
+            let key = state.owned_agent_id.storage_key();
+            let namespace = whole_agent_namespaces(&state.owned_agent_id)[family].clone();
+            append_record(storage.as_ref(), &namespace, &key, 1, &[42], None)
+                .await
+                .unwrap();
+
+            let claim = storage
+                .set_key_epoch(
+                    "test",
+                    "ordinary_api_label",
+                    state.fence_namespace(),
+                    &key,
+                    ShardEpoch(7),
+                    KeyEpochScope::Agent,
+                    true,
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(
+                claim,
+                KeyEpochClaim {
+                    has_data: true,
+                    change: KeyEpochChange::Inserted
+                }
+            );
+            assert_fenced(
+                storage
+                    .set_key_epoch(
+                        "test",
+                        "retained",
+                        state.fence_namespace(),
+                        &key,
+                        ShardEpoch(6),
+                        KeyEpochScope::Namespaces(&[]),
+                        false,
+                    )
+                    .await
+                    .map(|_| ()),
+                6,
+                Some(7),
+            );
+            assert_eq!(
+                storage
+                    .read(
+                        "test",
+                        "data_unchanged",
+                        "entry",
+                        namespace,
+                        &key,
+                        0,
+                        MAX_INDEXED_ID
+                    )
+                    .await
+                    .unwrap(),
+                vec![(1, vec![42])]
+            );
+        }
+    }
+}
+
+#[test]
+#[test_r::timeout("120s")]
+async fn indexed_agent_epoch_claim_refuses_higher_epochs_before_changing_own_fence(
+    _deps: &WorkerExecutorTestDependencies,
+    #[dimension(is)] is: &Arc<dyn GetIndexedStorage + Send + Sync>,
+) {
+    let storage = is.get_indexed_storage().await;
+    if !storage.supports_release() {
+        return;
+    }
+    for mode in [AgentMode::Durable, AgentMode::Ephemeral] {
+        for family in 0..10 {
+            for existing in [false, true] {
+                let state = sealed_index_state(mode);
+                let key = state.owned_agent_id.storage_key();
+                let namespace = whole_agent_namespaces(&state.owned_agent_id)[family].clone();
+                if namespace == state.fence_namespace() {
+                    continue;
+                }
+                if existing {
+                    storage
+                        .set_key_epoch(
+                            "test",
+                            "owner",
+                            state.fence_namespace(),
+                            &key,
+                            ShardEpoch(5),
+                            KeyEpochScope::Namespaces(&[]),
+                            false,
+                        )
+                        .await
+                        .unwrap();
+                }
+                storage
+                    .set_key_epoch(
+                        "test",
+                        "higher",
+                        namespace.clone(),
+                        &key,
+                        ShardEpoch(8),
+                        KeyEpochScope::Namespaces(&[]),
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                append_record(
+                    storage.as_ref(),
+                    &namespace,
+                    &key,
+                    1,
+                    &[42],
+                    Some(ShardEpoch(8)),
+                )
+                .await
+                .unwrap();
+
+                assert_fenced(
+                    storage
+                        .set_key_epoch(
+                            "test",
+                            "claim",
+                            state.fence_namespace(),
+                            &key,
+                            ShardEpoch(7),
+                            KeyEpochScope::Agent,
+                            true,
+                        )
+                        .await
+                        .map(|_| ()),
+                    7,
+                    Some(8),
+                );
+
+                let append = append_record(
+                    storage.as_ref(),
+                    &state.fence_namespace(),
+                    &key,
+                    2,
+                    &[41],
+                    Some(ShardEpoch(5)),
+                )
+                .await;
+                if existing {
+                    append.unwrap();
+                } else {
+                    assert_fenced(append, 5, None);
+                }
+                assert_eq!(
+                    storage
+                        .read(
+                            "test",
+                            "higher_unchanged",
+                            "entry",
+                            namespace.clone(),
+                            &key,
+                            0,
+                            MAX_INDEXED_ID
+                        )
+                        .await
+                        .unwrap(),
+                    vec![(1, vec![42])]
+                );
+                assert_fenced(
+                    storage
+                        .set_key_epoch(
+                            "test",
+                            "higher_fence_unchanged",
+                            namespace,
+                            &key,
+                            ShardEpoch(7),
+                            KeyEpochScope::Namespaces(&[]),
+                            false,
+                        )
+                        .await
+                        .map(|_| ()),
+                    7,
+                    Some(8),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[test_r::timeout("120s")]
+async fn indexed_agent_epoch_claim_ignores_other_keys_and_bare_epochs(
+    _deps: &WorkerExecutorTestDependencies,
+    #[dimension(is)] is: &Arc<dyn GetIndexedStorage + Send + Sync>,
+) {
+    let storage = is.get_indexed_storage().await;
+    if !storage.supports_release() {
+        return;
+    }
+    for mode in [AgentMode::Durable, AgentMode::Ephemeral] {
+        let state = sealed_index_state(mode);
+        let key = state.owned_agent_id.storage_key();
+        let stage = IndexedStorageNamespace::StagedOpLog {
+            owned_agent_id: state.owned_agent_id.clone(),
+            agent_mode: mode,
+        };
+        let stage_key = format!("{}/{}", state.owned_agent_id.environment_id, Uuid::new_v4());
+        storage
+            .set_key_epoch(
+                "test",
+                "stage",
+                stage.clone(),
+                &stage_key,
+                ShardEpoch(19),
+                KeyEpochScope::Namespaces(&[]),
+                false,
+            )
+            .await
+            .unwrap();
+        append_record(
+            storage.as_ref(),
+            &stage,
+            &stage_key,
+            1,
+            &[42],
+            Some(ShardEpoch(19)),
+        )
+        .await
+        .unwrap();
+        storage
+            .set_key_epoch(
+                "test",
+                "bare",
+                state.marker_namespace(),
+                &key,
+                ShardEpoch(5),
+                KeyEpochScope::Namespaces(&[]),
+                false,
+            )
+            .await
+            .unwrap();
+
+        let claim = storage
+            .set_key_epoch(
+                "test",
+                "claim",
+                state.fence_namespace(),
+                &key,
+                ShardEpoch(7),
+                KeyEpochScope::Agent,
+                true,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            claim,
+            KeyEpochClaim {
+                has_data: false,
+                change: KeyEpochChange::Inserted
+            }
+        );
+        assert_fenced(
+            append_record(
+                storage.as_ref(),
+                &state.fence_namespace(),
+                &key,
+                1,
+                &[1],
+                Some(ShardEpoch(7)),
+            )
+            .await,
+            7,
+            None,
+        );
+        storage
+            .set_key_epoch(
+                "test",
+                "existing",
+                state.fence_namespace(),
+                &key,
+                ShardEpoch(5),
+                KeyEpochScope::Namespaces(&[]),
+                false,
+            )
+            .await
+            .unwrap();
+        let raised = storage
+            .set_key_epoch(
+                "test",
+                "raise_absent",
+                state.fence_namespace(),
+                &key,
+                ShardEpoch(7),
+                KeyEpochScope::Agent,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            raised,
+            KeyEpochClaim {
+                has_data: false,
+                change: KeyEpochChange::Raised
+            }
+        );
+        append_record(
+            storage.as_ref(),
+            &state.fence_namespace(),
+            &key,
+            1,
+            &[1],
+            Some(ShardEpoch(7)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            storage
+                .read(
+                    "test",
+                    "stage_unchanged",
+                    "entry",
+                    stage,
+                    &stage_key,
+                    0,
+                    MAX_INDEXED_ID
+                )
+                .await
+                .unwrap(),
+            vec![(1, vec![42])]
+        );
+    }
+}
+
 fn sealed_fingerprint() -> golem_common::model::AgentFingerprint {
     golem_common::model::AgentFingerprint(uuid::Uuid::from_u128(42))
 }
 
-fn sealed_index_state(
-    mode: AgentMode,
-) -> golem_worker_executor::storage::indexed::AgentIndexedState {
-    golem_worker_executor::storage::indexed::AgentIndexedState {
+fn sealed_index_state(mode: AgentMode) -> AgentIndexedState {
+    AgentIndexedState {
         owned_agent_id: crate::fresh_owned_agent_id(),
         agent_mode: mode,
         compressed_layers: 2,
@@ -5178,7 +6234,7 @@ async fn seed_sealed_index(
                 namespace,
                 &key,
                 ShardEpoch(epoch),
-                &[],
+                KeyEpochScope::Namespaces(&[]),
                 false,
             )
             .await
@@ -5379,7 +6435,7 @@ async fn indexed_agent_observation_tracks_read_generations(
                 state.fence_namespace(),
                 &key,
                 ShardEpoch(6),
-                &[],
+                KeyEpochScope::Namespaces(&[]),
                 false,
             )
             .await
@@ -5520,7 +6576,7 @@ async fn indexed_agent_observation_tracks_read_generations(
                 opposite.fence_namespace(),
                 &key,
                 ShardEpoch(7),
-                &[],
+                KeyEpochScope::Namespaces(&[]),
                 false,
             )
             .await
@@ -5563,7 +6619,7 @@ async fn indexed_agent_observation_tracks_read_generations(
                 state.fence_namespace(),
                 &key,
                 ShardEpoch(8),
-                &[],
+                KeyEpochScope::Namespaces(&[]),
                 false,
             )
             .await
@@ -5761,7 +6817,7 @@ async fn indexed_agent_transitions_round_trip_and_lost_reply_retries(
                     state.fence_namespace(),
                     &key,
                     ShardEpoch(7),
-                    &state.epoch_namespaces(),
+                    KeyEpochScope::Namespaces(&state.epoch_namespaces()),
                     false
                 )
                 .await
@@ -5806,7 +6862,7 @@ async fn indexed_agent_transitions_round_trip_and_lost_reply_retries(
                     state.fence_namespace(),
                     &key,
                     ShardEpoch(7),
-                    &state.epoch_namespaces(),
+                    KeyEpochScope::Namespaces(&state.epoch_namespaces()),
                     false
                 )
                 .await
@@ -5860,7 +6916,7 @@ async fn indexed_agent_transitions_round_trip_and_lost_reply_retries(
                     state.fence_namespace(),
                     &key,
                     ShardEpoch(8),
-                    &state.epoch_namespaces(),
+                    KeyEpochScope::Namespaces(&state.epoch_namespaces()),
                     true
                 )
                 .await
@@ -5946,7 +7002,7 @@ async fn indexed_agent_transitions_refuse_without_removing_history(
                 opposite.clone(),
                 &key,
                 ShardEpoch(9),
-                &[],
+                KeyEpochScope::Namespaces(&[]),
                 false,
             )
             .await
@@ -6134,7 +7190,7 @@ async fn indexed_unseal_restores_over_retained_bare_epochs(
                                     namespace,
                                     &key,
                                     ShardEpoch(7),
-                                    &[],
+                                    KeyEpochScope::Namespaces(&[]),
                                     false,
                                 )
                                 .await
@@ -6204,7 +7260,7 @@ async fn indexed_unseal_restores_over_retained_bare_epochs(
                                 namespace,
                                 &key,
                                 ShardEpoch(6),
-                                &[],
+                                KeyEpochScope::Namespaces(&[]),
                                 false,
                             )
                             .await
@@ -6336,7 +7392,7 @@ async fn indexed_agent_transitions_retained_deletion_and_conditional_collection(
             state.primary_namespace(),
             &key,
             ShardEpoch(12),
-            &[],
+            KeyEpochScope::Namespaces(&[]),
             false,
         )
         .await
@@ -6377,7 +7433,7 @@ async fn indexed_agent_transitions_retained_deletion_and_conditional_collection(
             other_epoch,
             &key,
             ShardEpoch(13),
-            &[],
+            KeyEpochScope::Namespaces(&[]),
             false,
         )
         .await
@@ -6884,7 +7940,7 @@ async fn postgres_agent_transitions_serialize_fenced_writes_without_blocking_oth
                 new_ns,
                 &claim_key,
                 ShardEpoch(7),
-                &claim_presence,
+                KeyEpochScope::Namespaces(&claim_presence),
                 false,
             )
             .await
@@ -6974,7 +8030,7 @@ async fn postgres_agent_transitions_serialize_fenced_writes_without_blocking_oth
             claim_namespace,
             &key,
             ShardEpoch(8),
-            &[],
+            KeyEpochScope::Namespaces(&[]),
             false,
         )
         .await;

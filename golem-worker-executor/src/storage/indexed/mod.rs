@@ -358,6 +358,13 @@ impl AgentDataObservation {
     }
 }
 
+/// The scope of epoch validation and data presence for an epoch claim.
+#[derive(Debug, Clone, Copy)]
+pub enum KeyEpochScope<'a> {
+    Namespaces(&'a [IndexedStorageNamespace]),
+    Agent,
+}
+
 /// The indexed part of a seal record, with the configured compressed levels needed on unseal.
 #[derive(Debug, Clone)]
 pub struct AgentIndexedState {
@@ -504,6 +511,19 @@ pub trait IndexedStorage: Debug + Sync {
         state: &AgentIndexedState,
         epoch: ShardEpoch,
     ) -> Result<ReleaseAgentResult, IndexedStorageError>;
+
+    /// Deletes all data and epochs for the exact agent key across modes and namespaces.
+    /// An asserted epoch requires an exact owning fence and no higher epoch anywhere.
+    /// Missing fences refuse even on empty retries. Retention keeps only the asserted fence.
+    /// Without an asserted epoch deletion is unconditional; retention then returns an error.
+    async fn delete_agent(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        state: &AgentIndexedState,
+        expected_epoch: Option<ShardEpoch>,
+        retain_epoch: bool,
+    ) -> Result<(), IndexedStorageError>;
 
     /// Restores manifests, the primary presence marker, seal marker and epochs atomically.
     /// Any data row is presence; epoch rows alone are fences and may be raised. A higher epoch
@@ -742,11 +762,13 @@ pub trait IndexedStorage: Debug + Sync {
     /// Records the writer generation for the given key. A monotonic compare-and-set - accepted when
     /// `epoch` is at least the stored one, and refused with [`IndexedStorageError::Fenced`]
     /// otherwise. Inserts the record if the key has none. On backends with [`Self::supports_release`],
-    /// returns data presence across the claimed namespace and `presence_namespaces`, checked
+    /// returns data presence across the claimed namespace and the scope's namespaces, checked
     /// atomically with the claim. Epoch rows do not
     /// count as presence. Reports whether the claim inserted, raised or left the epoch unchanged.
     /// When `remove_if_absent` is set, an absent claim removes only an epoch inserted by this
     /// call, in the same transaction. Existing fences survive, including those raised by this call.
+    /// Agent scope checks all agent epochs before mutation and observes data in all namespaces
+    /// and modes. Independent stage keys and epoch rows do not count as data.
     /// Backends without release support retain their namespace-local claim behavior, ignore
     /// these two lifecycle options, and must not be used to open a sealed agent.
     async fn set_key_epoch(
@@ -756,7 +778,7 @@ pub trait IndexedStorage: Debug + Sync {
         namespace: IndexedStorageNamespace,
         key: &str,
         epoch: ShardEpoch,
-        presence_namespaces: &[IndexedStorageNamespace],
+        scope: KeyEpochScope<'_>,
         remove_if_absent: bool,
     ) -> Result<KeyEpochClaim, IndexedStorageError>;
 

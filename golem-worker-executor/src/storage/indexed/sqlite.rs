@@ -542,6 +542,55 @@ impl IndexedStorage for SqliteIndexedStorage {
             .map_err(|err| err.into_indexed_storage_error(Self::classify_repo_error))
     }
 
+    async fn delete_agent(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        state: &AgentIndexedState,
+        expected_epoch: Option<ShardEpoch>,
+        retain_epoch: bool,
+    ) -> Result<(), IndexedStorageError> {
+        if retain_epoch && expected_epoch.is_none() {
+            return Err(IndexedStorageError::Other(
+                "retaining an epoch requires an asserted epoch".into(),
+            ));
+        }
+        if let Some(epoch) = expected_epoch {
+            Self::to_i64(epoch.0, "epoch")?;
+        }
+        let key = state.owned_agent_id.storage_key();
+        let fence = Self::namespace(state.fence_namespace());
+        self.pool
+            .with_tx_err::<(), FencedTxError, _>(svc_name, api_name, |tx| {
+                Box::pin(async move {
+                    if let Some(expected) = expected_epoch {
+                        Self::agent_epochs(tx, &key, expected).await?;
+                        Self::check_epoch(tx, &fence, &key, expected).await?;
+                    }
+                    tx.execute(sqlx::query(DELETE_AGENT_ROWS_QUERY).bind(&key))
+                        .await?;
+                    if retain_epoch {
+                        tx.execute(
+                            sqlx::query(
+                                "DELETE FROM indexed_key_epoch WHERE key = ? AND namespace <> ?;",
+                            )
+                            .bind(&key)
+                            .bind(fence),
+                        )
+                        .await?;
+                    } else {
+                        tx.execute(
+                            sqlx::query("DELETE FROM indexed_key_epoch WHERE key = ?;").bind(&key),
+                        )
+                        .await?;
+                    }
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(|err| err.into_indexed_storage_error(Self::classify_repo_error))
+    }
+
     async fn unseal_agent(
         &self,
         svc_name: &'static str,
@@ -890,7 +939,7 @@ impl IndexedStorage for SqliteIndexedStorage {
         namespace: IndexedStorageNamespace,
         key: &str,
         new_epoch: ShardEpoch,
-        presence_namespaces: &[IndexedStorageNamespace],
+        scope: super::KeyEpochScope<'_>,
         remove_if_absent: bool,
     ) -> Result<KeyEpochClaim, IndexedStorageError> {
         let namespace = Self::namespace(namespace);
@@ -899,15 +948,23 @@ impl IndexedStorage for SqliteIndexedStorage {
         // per operand, so this column stays integer-bound everywhere. Checked (see `to_i64`)
         // rather than `as i64`, which would silently wrap an out-of-range epoch to negative.
         let epoch = Self::to_i64(new_epoch.0, "epoch")?;
+        let presence_namespaces = match scope {
+            super::KeyEpochScope::Namespaces(namespaces) => namespaces,
+            super::KeyEpochScope::Agent => &[],
+        };
         let presence_namespaces: BTreeSet<_> = presence_namespaces
             .iter()
             .cloned()
             .map(Self::namespace)
             .chain(std::iter::once(namespace.clone()))
             .collect();
+        let agent_scope = matches!(scope, super::KeyEpochScope::Agent);
         let key = key.to_string();
         self.pool.with_tx_err::<KeyEpochClaim, FencedTxError, _>(svc_name, api_name, |tx| {
             Box::pin(async move {
+                if agent_scope {
+                    Self::agent_epochs(tx, &key, new_epoch).await?;
+                }
                 let stored: Option<(i64,)> = tx.fetch_optional_as(sqlx::query_as(
                     "SELECT epoch FROM indexed_key_epoch WHERE namespace = ? AND key = ?;"
                 ).bind(&namespace).bind(&key)).await?;
@@ -924,13 +981,19 @@ impl IndexedStorage for SqliteIndexedStorage {
                 if result.rows_affected() == 0 {
                     Self::check_epoch(tx, &namespace, &key, new_epoch).await?;
                 }
-                for presence_namespace in presence_namespaces {
+                if agent_scope {
+                    if Self::agent_has_data_in_tx(tx, &key).await? {
+                        return Ok(KeyEpochClaim { has_data: true, change });
+                    }
+                } else {
+                    for presence_namespace in presence_namespaces {
                     let (present,): (bool,) = tx.fetch_one_as(sqlx::query_as(
                         "SELECT EXISTS(SELECT 1 FROM index_storage WHERE namespace IN (?, ?) AND key = ?);",
                     ).bind(format!("{presence_namespace}-present")).bind(presence_namespace).bind(&key)).await?;
                     if present {
                         return Ok(KeyEpochClaim { has_data: true, change });
                     }
+                }
                 }
                 if remove_if_absent && change == KeyEpochChange::Inserted {
                     tx.execute(sqlx::query("DELETE FROM indexed_key_epoch WHERE namespace = ? AND key = ? AND epoch = ?;")
@@ -1623,7 +1686,15 @@ mod tests {
         let epoch = ShardEpoch(5);
         for namespace in state.epoch_namespaces() {
             storage
-                .set_key_epoch("test", "seed", namespace, &key, epoch, &[], false)
+                .set_key_epoch(
+                    "test",
+                    "seed",
+                    namespace,
+                    &key,
+                    epoch,
+                    crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
+                    false,
+                )
                 .await
                 .unwrap();
         }
@@ -1657,7 +1728,7 @@ mod tests {
                 extra.clone(),
                 &key,
                 ShardEpoch(6),
-                &[],
+                crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
                 false,
             )
             .await
@@ -1756,7 +1827,7 @@ mod tests {
                 stage.clone(),
                 &stage_key,
                 ShardEpoch(4),
-                &[],
+                crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
                 false,
             )
             .await
@@ -1831,7 +1902,7 @@ mod tests {
                 old_namespace.clone(),
                 &key,
                 ShardEpoch(2),
-                &[],
+                crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
                 false,
             )
             .await
@@ -2029,7 +2100,7 @@ mod tests {
                 state.fence_namespace(),
                 &key,
                 ShardEpoch(2),
-                &[],
+                crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
                 false,
             )
             .await
@@ -2271,7 +2342,7 @@ mod tests {
                     namespace.clone(),
                     key,
                     ShardEpoch(1),
-                    &[],
+                    crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
                     true
                 )
                 .await
@@ -2287,7 +2358,7 @@ mod tests {
                     namespace.clone(),
                     key,
                     ShardEpoch(2),
-                    &[],
+                    crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
                     false
                 )
                 .await
@@ -2323,7 +2394,7 @@ mod tests {
                     namespace.clone(),
                     key,
                     ShardEpoch(3),
-                    &[],
+                    crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
                     true
                 )
                 .await
@@ -2338,7 +2409,9 @@ mod tests {
                     namespace.clone(),
                     key,
                     ShardEpoch(4),
-                    std::slice::from_ref(&extra),
+                    crate::storage::indexed::KeyEpochScope::Namespaces(std::slice::from_ref(
+                        &extra
+                    )),
                     true
                 )
                 .await
@@ -2372,7 +2445,9 @@ mod tests {
                     namespace.clone(),
                     key,
                     ShardEpoch(5),
-                    std::slice::from_ref(&extra),
+                    crate::storage::indexed::KeyEpochScope::Namespaces(std::slice::from_ref(
+                        &extra
+                    )),
                     true
                 )
                 .await
@@ -2387,7 +2462,7 @@ mod tests {
                     namespace.clone(),
                     key,
                     ShardEpoch(4),
-                    &[],
+                    crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
                     true
                 )
                 .await,
@@ -2421,7 +2496,7 @@ mod tests {
                     namespace,
                     key,
                     ShardEpoch(6),
-                    &[extra],
+                    crate::storage::indexed::KeyEpochScope::Namespaces(&[extra]),
                     true
                 )
                 .await
@@ -2453,7 +2528,7 @@ mod tests {
                 namespace,
                 "oplog",
                 ShardEpoch(u64::MAX),
-                &[],
+                crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
                 false,
             )
             .await;
@@ -2486,7 +2561,7 @@ mod tests {
                 namespace,
                 "oplog",
                 ShardEpoch(i64::MAX as u64),
-                &[],
+                crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
                 false,
             )
             .await
@@ -2697,7 +2772,7 @@ mod tests {
                             namespace,
                             epoch_key,
                             ShardEpoch(5),
-                            &[],
+                            crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
                             false,
                         )
                         .await
@@ -2793,7 +2868,7 @@ mod tests {
                         target.clone(),
                         &key,
                         ShardEpoch(5),
-                        &[],
+                        crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
                         false,
                     )
                     .await
@@ -2829,7 +2904,7 @@ mod tests {
                         other.clone(),
                         &key,
                         ShardEpoch(6),
-                        &[],
+                        crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
                         false,
                     )
                     .await
@@ -2870,7 +2945,7 @@ mod tests {
                                 other,
                                 &key,
                                 ShardEpoch(5),
-                                &[],
+                                crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
                                 false
                             )
                             .await,
@@ -2950,7 +3025,7 @@ mod tests {
                         staged.clone(),
                         &staged_key,
                         ShardEpoch(5),
-                        &[],
+                        crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
                         false,
                     )
                     .await
@@ -3008,7 +3083,7 @@ mod tests {
                         state.fence_namespace(),
                         &key,
                         ShardEpoch(5),
-                        &[],
+                        crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
                         false,
                     )
                     .await
@@ -3031,7 +3106,7 @@ mod tests {
                         staged.clone(),
                         &staged_key,
                         ShardEpoch(5),
-                        &[],
+                        crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
                         false,
                     )
                     .await
