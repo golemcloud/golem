@@ -23,7 +23,7 @@ use golem_common::base_model::agent::{
     HttpEndpointDetails, HttpMethod, HttpMountDetails, PathSegment, Snapshotting,
 };
 use golem_common::base_model::component_metadata::KnownExports;
-use golem_common::base_model::volume::{Volume, VolumeConfig, VolumeKind, VolumeRevision};
+use golem_common::base_model::volume::{VolumeConfig, VolumeKind, VolumeRevision};
 use golem_common::model::account::{AccountEmail, AccountId, AccountRevision, AccountSetPlan};
 use golem_common::model::account_usage::{
     AccountUsagePeriod, AdminResourceGrantChangeValue, AdminResourceGrantDimension,
@@ -3194,6 +3194,7 @@ pub async fn volume_catalog_revisions(deps: &Deps) {
     let create_second = repo.create(first, "contested", &competing, actor);
     let update_first = repo.update(first, original.id, original.revision, &config, actor);
     let update_second = repo.update(first, original.id, original.revision, &competing, actor);
+    let history_sql = "SELECT revision_id, config FROM volume_revisions WHERE volume_id = $1 ORDER BY revision_id";
     let exercise_budget = Duration::from_secs(15);
     let (created, updated) = match &deps.test_db {
         TestDb::Postgres(pool) => {
@@ -3270,6 +3271,58 @@ pub async fn volume_catalog_revisions(deps: &Deps) {
                 .execute(sqlx::query("DROP FUNCTION pause_volume_revision()"))
                 .await
                 .unwrap();
+            let deletion = repo
+                .create(first, "retire-first", &original.config, actor)
+                .await
+                .unwrap();
+            trigger_sql.execute(sqlx::query("CREATE FUNCTION pause_volume_retirement() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(1619); RETURN NEW; END; $$")).await.unwrap();
+            trigger_sql.execute(sqlx::query("CREATE TRIGGER pause_volume_retirement AFTER UPDATE ON volumes FOR EACH ROW WHEN (NEW.name = 'retire-first' AND OLD.deleted_at IS NULL AND NEW.deleted_at IS NOT NULL) EXECUTE FUNCTION pause_volume_retirement()")).await.unwrap();
+            let mut gate = sql.begin().await.unwrap();
+            let (pid,): (i32,) = gate.fetch_one_as(sqlx::query_as(lock)).await.unwrap();
+            let finish_update = async {
+                let deleting = wait_for_lock(pid).await;
+                let observe = async {
+                    wait_for_lock(deleting).await;
+                    gate.commit().await.unwrap();
+                };
+                tokio::join!(
+                    repo.update(first, deletion.id, deletion.revision, &competing, actor),
+                    observe
+                )
+                .0
+            };
+            let retired_first = tokio::time::timeout(exercise_budget, async {
+                tokio::join!(
+                    repo.delete(first, deletion.id, deletion.revision, actor),
+                    finish_update
+                )
+            })
+            .await;
+            trigger_sql
+                .execute(sqlx::query(
+                    "DROP TRIGGER pause_volume_retirement ON volumes",
+                ))
+                .await
+                .unwrap();
+            trigger_sql
+                .execute(sqlx::query("DROP FUNCTION pause_volume_retirement()"))
+                .await
+                .unwrap();
+            let (retired, advanced) = retired_first.expect("delete/update ordering timed out");
+            retired.unwrap();
+            assert!(matches!(advanced, Err(VolumeRepoError::RevisionConflict)));
+            assert!(repo.get(first, "retire-first").await.unwrap().is_none());
+            let history: Vec<(i64, String)> = pool
+                .with_ro("volume-test", "retired-history")
+                .fetch_all_as(sqlx::query_as(history_sql).bind(deletion.id.0))
+                .await
+                .unwrap();
+            assert_eq!(history.len(), 1);
+            assert_eq!(history[0].0, 0);
+            assert_eq!(
+                serde_json::from_str::<VolumeConfig>(&history[0].1).unwrap(),
+                original.config
+            );
             let (advanced, retired) = retire_race.expect("update/delete ordering timed out");
             assert!(matches!(retired, Err(VolumeRepoError::RevisionConflict)));
             let advanced = advanced.unwrap();
@@ -3288,59 +3341,73 @@ pub async fn volume_catalog_revisions(deps: &Deps) {
             )
         }
         TestDb::Sqlite(pool) => {
-            let TestDb::Sqlite(other_pool) = &deps.routing_test_db else {
-                unreachable!()
-            };
-            let other_repo = DbVolumeRepo::new(other_pool.clone());
-            let mut busy = other_pool.with_rw("volume-test", "busy-timeout");
-            // Use SQLITE_BUSY as the signal that the other pool reached the file lock.
-            busy.execute(sqlx::query("PRAGMA busy_timeout = 0"))
-                .await
-                .unwrap();
-            let reserve = pool.with_rw("volume-test", "gate");
-            let gate = reserve.begin().await.unwrap();
-            let blocked = tokio::time::timeout(
-                exercise_budget,
-                other_repo.create(first, "contested", &competing, actor),
-            )
-            .await;
-            gate.commit().await.unwrap();
-            assert_sqlite_busy(blocked.expect("SQLite create did not reach the file lock"));
-            assert!(repo.get(first, "contested").await.unwrap().is_none());
-            let created = tokio::time::timeout(exercise_budget, async {
-                let winner = create_first.await;
-                let loser = other_repo
-                    .create(first, "contested", &competing, actor)
-                    .await;
-                (winner, loser)
-            })
-            .await
-            .expect("SQLite create ordering timed out");
+            use golem_service_base::db::sqlite::SqlitePool;
+            use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
-            let gate = reserve.begin().await.unwrap();
-            let blocked = tokio::time::timeout(
-                exercise_budget,
-                other_repo.update(first, original.id, original.revision, &competing, actor),
-            )
-            .await;
-            gate.commit().await.unwrap();
-            assert_sqlite_busy(blocked.expect("SQLite update did not reach the file lock"));
-            assert_eq!(
-                repo.get(first, "corpus").await.unwrap(),
-                Some(original.clone())
-            );
-            busy.execute(sqlx::query("PRAGMA busy_timeout = 5000"))
+            let (path,): (String,) = pool
+                .with_ro("volume-test", "file")
+                .fetch_one_as(sqlx::query_as(
+                    "SELECT file FROM pragma_database_list WHERE name = 'main'",
+                ))
                 .await
                 .unwrap();
-            let updated = tokio::time::timeout(exercise_budget, async {
-                let winner = update_first.await;
-                let loser = other_repo
-                    .update(first, original.id, original.revision, &competing, actor)
-                    .await;
-                (winner, loser)
-            })
-            .await
-            .expect("SQLite update ordering timed out");
+            let options = SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(false);
+            let open_writer = || {
+                SqlitePoolOptions::new()
+                    .max_connections(1)
+                    .idle_timeout(None)
+                    .max_lifetime(None)
+                    .connect_with(options.clone())
+            };
+            let first_writer = open_writer().await.unwrap();
+            let second_writer = open_writer().await.unwrap();
+            let winner =
+                DbVolumeRepo::new(SqlitePool::new(first_writer.clone(), first_writer.clone()));
+            let loser = DbVolumeRepo::new(SqlitePool::new(
+                second_writer.clone(),
+                second_writer.clone(),
+            ));
+            let created = sqlite_catalog_order(
+                &first_writer,
+                &second_writer,
+                exercise_budget,
+                winner.create(first, "contested", &config, actor),
+                loser.create(first, "contested", &competing, actor),
+            )
+            .await;
+            let updated = sqlite_catalog_order(
+                &first_writer,
+                &second_writer,
+                exercise_budget,
+                winner.update(first, original.id, original.revision, &config, actor),
+                loser.update(first, original.id, original.revision, &competing, actor),
+            )
+            .await;
+            let race = repo
+                .create(first, "retire-race", &original.config, actor)
+                .await
+                .unwrap();
+            let (advanced, retired) = sqlite_catalog_order(
+                &first_writer,
+                &second_writer,
+                exercise_budget,
+                winner.update(first, race.id, race.revision, &config, actor),
+                loser.delete(first, race.id, race.revision, actor),
+            )
+            .await;
+            let advanced = advanced.unwrap();
+            assert!(matches!(retired, Err(VolumeRepoError::RevisionConflict)));
+            assert_eq!(advanced.revision, race.revision.next().unwrap());
+            assert_eq!(advanced.config, config);
+            assert_eq!(
+                repo.get(first, "retire-race").await.unwrap(),
+                Some(advanced.clone())
+            );
+            repo.delete(first, advanced.id, advanced.revision, actor)
+                .await
+                .unwrap();
             (created, updated)
         }
     };
@@ -3403,16 +3470,15 @@ pub async fn volume_catalog_revisions(deps: &Deps) {
     assert_eq!(repo.list(first).await.unwrap(), vec![recreated]);
 
     // Check the stored history without adding a catalog history operation.
-    let statement = "SELECT revision_id, config FROM volume_revisions WHERE volume_id = $1 ORDER BY revision_id";
     let history: Vec<(i64, String)> = match &deps.test_db {
         TestDb::Postgres(pool) => pool
             .with_ro("volume-test", "history")
-            .fetch_all_as(sqlx::query_as(statement).bind(original.id.0))
+            .fetch_all_as(sqlx::query_as(history_sql).bind(original.id.0))
             .await
             .unwrap(),
         TestDb::Sqlite(pool) => pool
             .with_ro("volume-test", "history")
-            .fetch_all_as(sqlx::query_as(statement).bind(original.id.0))
+            .fetch_all_as(sqlx::query_as(history_sql).bind(original.id.0))
             .await
             .unwrap(),
     };
@@ -3425,18 +3491,104 @@ pub async fn volume_catalog_revisions(deps: &Deps) {
     );
 }
 
-fn assert_sqlite_busy(result: Result<Volume, VolumeRepoError>) {
-    use golem_service_base::repo::RepoError;
+async fn sqlite_catalog_order<W, L>(
+    first: &sqlx::SqlitePool,
+    second: &sqlx::SqlitePool,
+    budget: std::time::Duration,
+    winner: impl Future<Output = W>,
+    loser: impl Future<Output = L>,
+) -> (W, L) {
+    use std::ffi::{c_int, c_void};
+    use std::sync::mpsc;
+    use tokio::sync::oneshot;
 
-    let Err(VolumeRepoError::Internal(error)) = result else {
-        panic!("expected SQLite to report a busy file, got {result:?}");
-    };
-    assert!(
-        matches!(error.downcast_ref::<RepoError>(), Some(RepoError::InternalError(sql))
-            if matches!(sql.downcast_ref::<sqlx::Error>(), Some(sqlx::Error::Database(db))
-                if db.code().as_deref() == Some("5"))),
-        "expected SQLITE_BUSY, got {error:#}"
-    );
+    struct BusyGate {
+        waiting: mpsc::Sender<()>,
+        committed: mpsc::Receiver<()>,
+        budget: std::time::Duration,
+    }
+    unsafe extern "C" fn wait_for_commit(context: *mut c_void, attempts: c_int) -> c_int {
+        // SAFETY: The fixture keeps this context alive until it unregisters the callback.
+        let gate = unsafe { &*context.cast::<BusyGate>() };
+        c_int::from(
+            attempts == 0
+                && gate.waiting.send(()).is_ok()
+                && gate.committed.recv_timeout(gate.budget).is_ok(),
+        )
+    }
+
+    let (at_commit, reached_commit) = oneshot::channel();
+    let (waiting, reached_lock) = mpsc::channel();
+    let (finished, committed) = mpsc::channel();
+    let gate = Box::leak(Box::new(BusyGate {
+        waiting,
+        committed,
+        budget,
+    }));
+    let mut second_conn = second.acquire().await.unwrap();
+    {
+        let mut handle = second_conn.lock_handle().await.unwrap();
+        // SAFETY: SQLx locks the connection while the fixture sets its native busy handler.
+        let code = unsafe {
+            libsqlite3_sys::sqlite3_busy_handler(
+                handle.as_raw_handle().as_ptr(),
+                Some(wait_for_commit),
+                std::ptr::from_mut(gate).cast(),
+            )
+        };
+        assert_eq!(code, libsqlite3_sys::SQLITE_OK);
+    }
+    drop(second_conn);
+    let mut first_conn = first.acquire().await.unwrap();
+    let mut at_commit = Some(at_commit);
+    let mut first_handle = first_conn.lock_handle().await.unwrap();
+    first_handle.set_commit_hook(move || {
+        at_commit.take().is_some_and(|signal| {
+            signal.send(()).is_ok() && reached_lock.recv_timeout(budget).is_ok()
+        })
+    });
+    drop(first_handle);
+    drop(first_conn);
+
+    let ordered = tokio::time::timeout(budget, async {
+        tokio::join!(
+            async {
+                let result = winner.await;
+                let _ = finished.send(());
+                result
+            },
+            async {
+                match reached_commit.await {
+                    Ok(()) => Some(loser.await),
+                    Err(_) => None,
+                }
+            }
+        )
+    })
+    .await;
+    first
+        .acquire()
+        .await
+        .unwrap()
+        .lock_handle()
+        .await
+        .unwrap()
+        .remove_commit_hook();
+    let mut second_conn = second.acquire().await.unwrap();
+    let mut handle = second_conn.lock_handle().await.unwrap();
+    // SAFETY: Both operations have settled. Remove SQLite's reference before freeing the context.
+    unsafe {
+        assert_eq!(
+            libsqlite3_sys::sqlite3_busy_timeout(handle.as_raw_handle().as_ptr(), 5000),
+            libsqlite3_sys::SQLITE_OK
+        );
+        drop(Box::from_raw(std::ptr::from_mut(gate)));
+    }
+    let (winner, loser) = ordered.expect("SQLite catalog ordering timed out");
+    (
+        winner,
+        loser.expect("SQLite winner did not reach its commit hook"),
+    )
 }
 
 pub async fn test_retry_policy_and_agent_secret_natural_key_lookups(deps: &Deps) {

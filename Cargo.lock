@@ -4534,6 +4534,7 @@ dependencies = [
  "itertools 0.14.0",
  "jiff 1.0.3",
  "lazy_static",
+ "libsqlite3-sys",
  "mime",
  "oauth2",
  "openidconnect",
