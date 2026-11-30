@@ -712,6 +712,13 @@ impl EnvBasedTestDependencies {
                 .await,
             );
         }
+        // The shard manager stores only lease and quota state, which no other service reads. On
+        // the shared Postgres instance, executor and registry load can delay its state writes
+        // past the protocol's bounded write timeout, and the shard manager then stops.
+        let rdb: Arc<dyn Rdb> = match config.db_type {
+            DbType::Sqlite => rdb,
+            DbType::Postgres => Arc::new(SqliteRdb::new(&temp_dir.join("sqlite"))),
+        };
         Arc::new(
             SpawnedShardManager::new(
                 &config.service_binaries_dir().join("golem-shard-manager"),
