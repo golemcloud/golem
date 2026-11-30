@@ -86,6 +86,7 @@ pub(super) fn status_core(status: &AgentStatusRecord) -> AgentStatusRecord {
         pending_updates: status.pending_updates.clone(),
         failed_updates: Vec::new(),
         successful_updates: Vec::new(),
+        component_revision_switches: status.component_revision_switches.clone(),
         invocation_results: InvocationResultMembership::new(0, 1, 1),
         received_card_transfers: ReceivedCardTransferIndex::default(),
         source_card_transfers: SourceCardTransferIndex::default(),

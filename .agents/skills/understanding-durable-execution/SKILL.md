@@ -4890,9 +4890,12 @@ it returns the revision of `Create` and `SuccessfulUpdate`. Every public oplog r
 remote, walks the entries in order and switches the decoding revision at these entries: an entry in
 a dropped region decodes with the update before it, and the entries after the revert with the
 restored revision, also in a batch or page that continues after a later revert. Every read decodes
-the output of an `AgentInvocationFinished` with the revision that the entry recorded. The status
-leaves out the updates in dropped regions, so a guest batch that starts inside a dropped region
-after an update takes the revision of the retained history at its start.
+the output of an `AgentInvocationFinished` with the revision that the entry recorded. A guest
+batch takes the revision at its start from the status: `component_revision_switches` holds the index
+and the revision of every entry that switches the revision, also inside dropped regions, and
+`worker::status::decoding_revision_at` gives the revision of the last switch before the start. So a
+guest batch that starts inside a dropped region after an update decodes with the revision of that
+update, as a read from index 1 does.
 
 Card events are hints. When replay commits a recorded entry, `skip_forward` publishes every card
 event up to the next recorded entry, and the next authority boundary applies them. A decision that

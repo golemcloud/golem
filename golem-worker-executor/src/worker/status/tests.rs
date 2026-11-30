@@ -5993,6 +5993,7 @@ impl TestCaseBuilder {
         let status = AgentStatusRecord {
             component_revision,
             component_revision_for_replay: component_revision,
+            component_revision_switches: vec![(OplogIndex::INITIAL, component_revision)],
             component_size: 100,
             total_linear_memory_size: 200,
             oplog_idx: OplogIndex::INITIAL,
@@ -6059,6 +6060,12 @@ impl TestCaseBuilder {
         update: impl FnOnce(AgentStatusRecord) -> AgentStatusRecord,
     ) -> Self {
         self.previous_status_record.oplog_idx = self.previous_status_record.oplog_idx.next();
+        if let Some(revision) = entry.specifies_component_revision() {
+            let index = self.previous_status_record.oplog_idx;
+            self.previous_status_record
+                .component_revision_switches
+                .push((index, revision));
+        }
         if !matches!(entry, OplogEntry::AgentInvocationSettled { .. }) {
             self.previous_status_record.state_oplog_idx = self.previous_status_record.oplog_idx;
         }
@@ -12952,5 +12959,149 @@ async fn a_region_read_that_ends_before_the_horizon_is_missing_history() {
     assert!(
         matches!(&error, super::StatusError::Other(text) if text == "Missing fork source history"),
         "{error:?}"
+    );
+}
+
+/// A read of the oplog decodes an entry with the revision of the last revision switch before it,
+/// also a switch in a region that a revert deleted, because the read returns these entries too. A
+/// guest batch that starts after index 1 takes this revision from the status. The oplog holds an
+/// update to revision 2 that a revert drops, an update to revision 3, and a second revert that drops
+/// both updates and the first revert. Each fold gives the same switches, also the fold that starts
+/// again from the beginning because the second revert deletes the index of its baseline.
+#[test]
+fn the_status_gives_the_decoding_revision_at_each_index_also_inside_deleted_regions() {
+    let revision = |value: u64| ComponentRevision::new(value).unwrap();
+    let update = |target: u64| {
+        OplogEntry::pending_update(
+            UpdateDescription::Automatic {
+                target_revision: revision(target),
+            },
+            None,
+            Box::new(golem_common::model::caller::Caller::anonymous()),
+        )
+    };
+    let successful = |target: u64| {
+        OplogEntry::successful_update(revision(target), 100, None, HashSet::new(), None, None)
+    };
+    let create = TestCase::builder(1).build().entries[0].oplog_entry.clone();
+    let entries: BTreeMap<OplogIndex, OplogEntry> = [
+        (1, create),
+        (2, OplogEntry::resumed()),
+        (3, update(2)),
+        (4, successful(2)),
+        (5, OplogEntry::grow_memory(8)),
+        (
+            6,
+            OplogEntry::revert(OplogRegion::from_range(3..=5), revision(1)),
+        ),
+        (7, OplogEntry::grow_memory(8)),
+        (8, update(3)),
+        (9, successful(3)),
+        (10, OplogEntry::grow_memory(8)),
+        (
+            11,
+            OplogEntry::revert(OplogRegion::from_range(2..=10), revision(1)),
+        ),
+        (12, OplogEntry::grow_memory(8)),
+    ]
+    .into_iter()
+    .map(|(index, entry)| (OplogIndex::from_u64(index), entry))
+    .collect();
+
+    let at_once = crate::worker::status::update_status_with_new_entries(
+        AgentMode::Durable,
+        AgentStatusRecord::default(),
+        entries.clone(),
+        &RetryConfig::default(),
+    )
+    .unwrap()
+    .expect("a fold from the beginning");
+
+    // The cached status of each index is the baseline of the next entry. A baseline that a revert
+    // deletes makes the fold start again from the beginning, as the status reconstruction does.
+    let mut entry_by_entry = AgentStatusRecord::default();
+    let mut restarts = 0;
+    for index in entries.keys() {
+        let next = BTreeMap::from([(*index, entries[index].clone())]);
+        entry_by_entry = match crate::worker::status::update_status_with_new_entries(
+            AgentMode::Durable,
+            entry_by_entry,
+            next,
+            &RetryConfig::default(),
+        )
+        .unwrap()
+        {
+            Some(status) => status,
+            None => {
+                restarts += 1;
+                crate::worker::status::update_status_with_new_entries(
+                    AgentMode::Durable,
+                    AgentStatusRecord::default(),
+                    entries
+                        .range(..=*index)
+                        .map(|(k, v)| (*k, v.clone()))
+                        .collect(),
+                    &RetryConfig::default(),
+                )
+                .unwrap()
+                .expect("a fold from the beginning")
+            }
+        };
+    }
+    assert!(
+        restarts > 0,
+        "the second revert deletes the index of the baseline of its fold"
+    );
+
+    let cached: AgentStatusRecord = golem_common::serialization::deserialize(
+        &golem_common::serialization::serialize(&entry_by_entry).unwrap(),
+    )
+    .unwrap();
+
+    let expected_at = [
+        (2, 1),
+        (3, 1),
+        (4, 1),
+        (5, 2),
+        (6, 2),
+        (7, 1),
+        (8, 1),
+        (9, 1),
+        (10, 3),
+        (11, 3),
+        (12, 1),
+        (13, 1),
+    ];
+    for (name, status) in [
+        ("at once", &at_once),
+        ("entry by entry", &entry_by_entry),
+        ("cached", &cached),
+    ] {
+        let decoding = expected_at
+            .iter()
+            .map(|(index, _)| {
+                (
+                    *index,
+                    crate::worker::status::decoding_revision_at(
+                        status,
+                        OplogIndex::from_u64(*index),
+                    )
+                    .map(|revision| revision.get()),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            decoding,
+            expected_at
+                .iter()
+                .map(|(index, revision)| (*index, Some(*revision)))
+                .collect::<Vec<_>>(),
+            "the decoding revision at each index of the {name} status"
+        );
+    }
+    assert_eq!(
+        crate::worker::status::decoding_revision_at(&at_once, OplogIndex::INITIAL),
+        None,
+        "no switch comes before the Create entry"
     );
 }

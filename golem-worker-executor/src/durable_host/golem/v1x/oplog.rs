@@ -34,8 +34,8 @@ use crate::preview2::golem_api_1_x::oplog::OplogReadError;
 use crate::preview2::golem_api_1_x::oplog::SearchOplog;
 use crate::services::HasOplogService;
 use crate::services::worker::ResolvedAgentIdentity;
-use crate::worker::filesystem_snapshots::revision_before;
 use crate::worker::status::calculate_last_known_status_with_checkpoint;
+use crate::worker::status::decoding_revision_at;
 use crate::workerctx::WorkerCtx;
 use anyhow::anyhow;
 use golem_common::base_model::caller::ClaimVisibility;
@@ -406,11 +406,11 @@ fn without_installation_parameters(mut entry: PublicOplogEntry) -> PublicOplogEn
 }
 
 /// The lookup of the component revision at the start of a guest read without a previous batch:
-/// the target of the last successful update before the start in the latest status of the agent,
-/// or else the revision of its `Create` entry. A guest batch does not scan the entries before its
-/// start for the revision, because the grant check of the batch covers only the indexes that the
-/// batch reads. The status leaves out the updates in the regions that a revert deleted.
-/// The lookup reads the status only for a read without a previous batch (`continued` is `None`).
+/// the revision of the last revision switch before the start in the latest status of the agent,
+/// also a switch in a region that a revert deleted, or else the revision of its `Create` entry. A
+/// guest batch does not scan the entries before its start for the revision, because the grant
+/// check of the batch covers only the indexes that the batch reads. The lookup reads the status
+/// only for a read without a previous batch (`continued` is `None`).
 async fn status_revision_lookup<Ctx: WorkerCtx>(
     ctx: &DurableWorkerCtx<Ctx>,
     identity: &ResolvedAgentIdentity,
@@ -448,7 +448,7 @@ async fn status_revision_lookup<Ctx: WorkerCtx>(
     };
     Ok(move |start: OplogIndex| {
         std::future::ready(Ok(status
-            .and_then(|status| revision_before(&status.successful_updates, start))
+            .and_then(|status| decoding_revision_at(&status, start))
             .unwrap_or(create_revision)))
     })
 }
