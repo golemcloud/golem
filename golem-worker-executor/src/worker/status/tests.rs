@@ -8821,9 +8821,12 @@ fn received_card_transfer_index_is_sticky_across_skipped_and_deleted_regions() {
     let source_card_id = golem_common::model::card::CardId::new();
     let skipped_transfer_id = uuid::Uuid::new_v4();
     let deleted_transfer_id = uuid::Uuid::new_v4();
-    let entries = BTreeMap::from([
+    let skipped_index = OplogIndex::from_u64(2);
+    let deleted_index = OplogIndex::from_u64(10);
+    let mut entries = snapshot_based_update_with_outcome(successful_snapshot_based_update(None));
+    entries.extend([
         (
-            OplogIndex::from_u64(1),
+            skipped_index,
             OplogEntry::card_event_queued(
                 None,
                 Box::new(QueuedCardEvent::transfer_received(
@@ -8834,11 +8837,7 @@ fn received_card_transfer_index_is_sticky_across_skipped_and_deleted_regions() {
             ),
         ),
         (
-            OplogIndex::from_u64(2),
-            OplogEntry::revert(OplogRegion::from_range(1..=1)),
-        ),
-        (
-            OplogIndex::from_u64(3),
+            deleted_index,
             OplogEntry::card_event_queued(
                 None,
                 Box::new(QueuedCardEvent::transfer_received(
@@ -8849,11 +8848,8 @@ fn received_card_transfer_index_is_sticky_across_skipped_and_deleted_regions() {
             ),
         ),
         (
-            OplogIndex::from_u64(4),
-            OplogEntry::revert(OplogRegion {
-                start: OplogIndex::from_u64(3),
-                end: OplogIndex::from_u64(3),
-            }),
+            deleted_index.next(),
+            OplogEntry::revert(OplogRegion::from_range(10..=10)),
         ),
     ]);
 
@@ -8865,6 +8861,9 @@ fn received_card_transfer_index_is_sticky_across_skipped_and_deleted_regions() {
     )
     .unwrap();
 
+    assert!(status.skipped_regions.is_in_deleted_region(skipped_index));
+    assert!(!status.deleted_regions.is_in_deleted_region(skipped_index));
+    assert!(status.deleted_regions.is_in_deleted_region(deleted_index));
     for transfer_id in [skipped_transfer_id, deleted_transfer_id] {
         assert!(matches!(
             status.received_card_transfers.get(&transfer_id),
