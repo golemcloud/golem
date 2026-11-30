@@ -1,0 +1,82 @@
+# Schema conformance corpora
+
+These hand-authored corpora describe the shared schema contract, not config
+projection. A producer must match the expectations, not regenerate them to match
+its output. The [config corpus](../config-conformance/README.md) separately covers
+defaults, catalogs, cascades, bindings and reconstruction. The
+[REST wire corpus](../rest-wire-form/README.md) and rich-tool corpora have separate
+contracts; these checks do not replace them.
+
+## Model and reflection
+
+`model-v1.json` supplies canonical JSON, rejection categories, JSON Schema
+projections and graph semantics for model-level reflection runners. Each SDK
+builds its own named fixtures. Enumerating schema kinds here does not establish
+that the SDK can author each type through its native public API.
+
+## Native types and values
+
+Each `types-v1.json` `types` entry is a `SchemaType` root in the shared `defs`
+graph. Each value case supplies three independent expectations: canonical
+`json`, an authored `yaml` value, and the structural `wire` value in the REST
+wire form. The wire expectation fixes case indices, union tags, payloads and
+collection positions; a self-consistent but wrong encoder/decoder must not pass.
+
+The `golem-schema` runner validates the graphs and structural values, decodes
+canonical JSON, compares it with the independent structural expectation, and
+renders canonical JSON. Generated JSON Schema must accept the positive values
+and reject the negative values. Every declared type needs a positive value case.
+Error cases must fail decoding or schema validation. The CLI separately loads
+the same YAML vectors through manifest parsing and config resolution.
+
+The matrix covers primitives, named Variant and Enum, discriminator-selected
+Union, records, tuples, flags, maps, fixed lists, optional lists, optional list
+slots and finite recursion. Union cases cover prefix, suffix, contains, regex,
+field equality, field presence and field absence. A present null field selects
+the presence branch, not the absence branch. Mixed regex/suffix rules test both
+unique selections and rejection of an ambiguous value. `model-v1.json` retains
+the rich scalar and JSON Schema checks.
+
+Canonical JSON and YAML must describe the same value, not the same text. A
+payloadless Variant is `disabled`; a payload case is `{ mail: { address: ... } }`.
+A record Union is `{ kind: mail, address: ... }`, without a second case wrapper.
+Quote wide integer strings and boolean-looking strings in YAML. Native enums
+and tagged objects may differ, but their schemas and canonical values must
+match. Do not normalize branch names or change Union into Variant to pass.
+Definition IDs may differ across graphs. Maps use arrays of key/value pairs,
+not string-keyed objects.
+
+Each SDK consumer must declare native types through its supported public schema
+API, compare emitted schemas by cross-graph equivalence, and encode/decode native
+values against these expectations. Config compilation and name projection are
+separate assertions, not substitutes for ordinary schema compilation. TypeScript
+must check Zod, Valibot and ArkType independently. A hand-built graph or local
+roundtrip does not establish native authoring. Unsupported authoring forms remain
+explicit gaps, not passing or skipped rows. Python needs its actual SDK to qualify.
+
+The Rust `schema_reexport` runner uses the public `Schema` derive and independent
+native values. It checks schema equivalence, canonical JSON, native decoding and
+WIT schema/value encoding. Flags and fixed lists remain native conversion gaps.
+It does not build a WASM guest or execute a cross-language call.
+
+Run from the repository root:
+
+```sh
+cargo make generate-schema-conformance
+cargo make check-schema-conformance
+cargo test -p golem-schema --lib -- conformance schema_type_corpus --report-time
+cargo test --manifest-path sdks/rust/Cargo.toml -p golem-rust --test schema_reexport -- schema_type_corpus_matches_native_rust_values --report-time
+```
+
+The generation and drift tasks validate both corpora, embed the model corpus
+in Scala and MoonBit, and embed the native type corpus when its MoonBit test
+package is present. CI and the normal unit-check task run the drift check.
+
+Subsequent guest checks must exercise these values through manifest deployment,
+config reads, HTTP request/response bodies and cross-SDK calls. Passing local
+model, native or config runners does not establish those checks or SDK parity.
+Keep canonical HTTP bodies distinct from tagged REST invocation envelopes.
+Managed resources, capability transfer, futures and streams retain separate
+runtime acceptance. Nested options have distinct structural states, but ordinary
+canonical JSON maps both outer absence and present inner absence to null; this
+JSON form does not preserve those states.
