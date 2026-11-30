@@ -81,6 +81,10 @@ enum VolumePhase {
 
 enum VolumeChange {
     Create,
+    Advance {
+        expected: VolumeRevision,
+        changed: bool,
+    },
     Retire(VolumeRevision),
 }
 
@@ -88,6 +92,15 @@ fn transition(phase: VolumePhase, change: VolumeChange) -> Result<VolumePhase, V
     match (phase, change) {
         (VolumePhase::Absent, VolumeChange::Create) => {
             Ok(VolumePhase::Active(VolumeRevision::INITIAL))
+        }
+        (VolumePhase::Active(current), VolumeChange::Advance { expected, changed })
+            if current == expected =>
+        {
+            Ok(VolumePhase::Active(if changed {
+                current.next()?
+            } else {
+                current
+            }))
         }
         (VolumePhase::Active(current), VolumeChange::Retire(expected)) if current == expected => {
             Ok(VolumePhase::Retired(current))
@@ -187,13 +200,15 @@ impl VolumeRepo for DbVolumeRepo<PostgresPool> {
             let row: VolumeRow = tx.fetch_optional_as(sqlx::query_as("SELECT v.volume_id, v.environment_id, v.name, v.current_revision_id, r.config FROM volumes v JOIN volume_revisions r ON r.volume_id = v.volume_id AND r.revision_id = v.current_revision_id WHERE v.environment_id = $1 AND v.volume_id = $2 AND v.deleted_at IS NULL")
                 .bind(env.0).bind(id.0)).await?.ok_or(VolumeRepoError::RevisionConflict)?;
             let current = Volume::try_from(row)?;
-            if current.revision != expected {
-                return Err(VolumeRepoError::RevisionConflict);
-            }
-            if current.config == config {
+            let VolumePhase::Active(revision) = transition(
+                VolumePhase::Active(current.revision),
+                VolumeChange::Advance { expected, changed: current.config != config },
+            )? else {
+                unreachable!("advance keeps the volume active");
+            };
+            if revision == current.revision {
                 return Ok(current);
             }
-            let revision = current.revision.next()?;
             let config_json = serde_json::to_string(&config).map_err(anyhow::Error::from)?;
             let (name,): (String,) = tx.fetch_optional_as(sqlx::query_as("UPDATE volumes SET current_revision_id = $1, modified_by = $2 WHERE volume_id = $3 AND environment_id = $4 AND current_revision_id = $5 AND deleted_at IS NULL RETURNING name")
                 .bind(i64::from(revision)).bind(actor.0).bind(id.0).bind(env.0).bind(i64::from(expected)))
