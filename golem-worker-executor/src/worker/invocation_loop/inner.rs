@@ -8,6 +8,8 @@ impl SelectedWork {
         status: Arc<AgentStatusRecord>,
         constructor_key: Option<&InvocationId>,
         filesystem_turn_used: &mut bool,
+        policy: &AdmissionPolicy,
+        occupancy: Occupancy,
         now: Timestamp,
     ) -> Self {
         let next_pending = status
@@ -42,10 +44,10 @@ impl SelectedWork {
         if !status.pending_updates.is_empty() {
             return Self::ApplyPendingUpdate;
         }
-        if let Some(pending) = next_pending {
-            return Self::Durable(pending.clone());
+        match policy.next(&status.pending_invocations, occupancy, now) {
+            Admission::Start(pending) => Self::Durable(pending.clone()),
+            Admission::Wait(_) | Admission::NothingDue => Self::Idle(status),
         }
-        Self::Idle(status)
     }
 }
 
@@ -319,6 +321,18 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
     /// a status that is a fold of the oplog: the error of a rebuild that fails is returned instead.
     pub(super) async fn select_next_work(&mut self) -> Result<SelectedWork, WorkerExecutorError> {
         let status = self.parent.get_repaired_status().await?;
+        // The loop selects work only between invocations, so the running set of the status names
+        // no invocation that has not returned, and active background work is what the Store
+        // still runs.
+        let background_work_active = self
+            .store
+            .lock()
+            .await
+            .data()
+            .durable_ctx()
+            .tail_work_tracker()
+            .active_count()
+            != 0;
         let mut queue = self.active.write().await;
         queue.retain(|invocation| !invocation.is_abandoned());
         if let Err(error) = Worker::<Ctx>::ensure_not_failed(
@@ -338,11 +352,14 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
             self.parent.parsed_agent_id.as_ref().map(|_| {
                 InvocationId::constructor(self.parent.initial_worker_metadata.fingerprint)
             });
+        let occupancy = Occupancy::new(status.running.executing().count(), background_work_active);
         Ok(SelectedWork::next(
             &mut queue,
             status,
             constructor_key.as_ref(),
             &mut self.filesystem_turn_used,
+            &self.admission_policy,
+            occupancy,
             Timestamp::now_utc(),
         ))
     }

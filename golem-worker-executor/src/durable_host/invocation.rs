@@ -159,6 +159,23 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .result_recorded_at_return = true;
     }
 
+    /// Makes the open invocation `invocation` the one the invocation loop acts on: the loop
+    /// focuses an invocation in flight before it records its result, drains its background work
+    /// or ends its call.
+    pub fn focus_invocation(&mut self, invocation: attribution::InvocationKey) {
+        self.state.focus_invocation(invocation);
+    }
+
+    /// Marks whether the export call of the open invocation `invocation` is in flight. The
+    /// beginning of another invocation keeps the entry of an invocation in flight open.
+    pub fn set_invocation_in_flight(
+        &mut self,
+        invocation: attribution::InvocationKey,
+        in_flight: bool,
+    ) {
+        self.state.set_invocation_in_flight(invocation, in_flight);
+    }
+
     /// Whether the loop's invocation recorded its result at the export's return.
     pub(crate) fn result_recorded_at_return(&self) -> bool {
         self.state.loop_invocation_state().result_recorded_at_return
@@ -676,18 +693,18 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.state.invocation_state().strictness
     }
 
-    pub(crate) fn enter_operator_authorized_oplog_processor_invocation(
-        &mut self,
-    ) -> OperatorAuthorizedOplogProcessorInvocationGuard {
-        OperatorAuthorizedOplogProcessorInvocationGuard::enter(
-            &self.state.operator_authorized_oplog_processor_invocation,
-        )
+    /// Sets whether the operator authorizes the host calls of the invocation the loop runs, for
+    /// the duration of an oplog-processor batch.
+    pub(crate) fn authorize_loop_invocation_by_operator(&mut self, authorized: bool) {
+        self.state
+            .loop_invocation_state_mut()
+            .authorize_by_operator(authorized);
     }
 
+    /// Whether the operator authorizes the host calls of the invocation the calling code is
+    /// attributed to.
     pub(crate) fn operator_authorizes_current_invocation(&self) -> bool {
-        self.state
-            .operator_authorized_oplog_processor_invocation
-            .load(Ordering::Acquire)
+        self.state.invocation_state().operator_authorized()
     }
 
     /// Whether a completed invocation with `result` can change the state of the agent. Every
@@ -785,8 +802,9 @@ impl<Ctx: WorkerCtx> StatusManagement for DurableWorkerCtx<Ctx> {
         // unwind into the appropriate timeout failure.
         if self
             .state
-            .invocation_deadline_exceeded
+            .invocation_deadlines_exceeded
             .load(Ordering::Acquire)
+            != 0
             || self
                 .state
                 .tail_work_deadline_exceeded
@@ -1740,27 +1758,6 @@ impl<Ctx: WorkerCtx> InvocationContextManagement for DurableWorkerCtx<Ctx> {
             .invocation_context
             .clone_as_inherited_stack(current_span_id)
             .limit_depth(self.state.config.limits.max_invocation_context_stack_depth)
-    }
-}
-
-impl OperatorAuthorizedOplogProcessorInvocationGuard {
-    pub(in crate::durable_host) fn enter(active: &Arc<AtomicBool>) -> Self {
-        active
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .expect("operator-authorized oplog-processor invocation mode cannot be nested");
-        Self {
-            active: active.clone(),
-        }
-    }
-}
-
-impl Drop for OperatorAuthorizedOplogProcessorInvocationGuard {
-    fn drop(&mut self) {
-        let was_active = self.active.swap(false, Ordering::AcqRel);
-        debug_assert!(
-            was_active,
-            "operator-authorized oplog-processor invocation mode was not active"
-        );
     }
 }
 

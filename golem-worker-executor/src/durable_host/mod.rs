@@ -31,7 +31,7 @@ mod replay_to_live;
 mod resources;
 mod snapshots;
 mod wasi;
-pub(crate) use attribution::{InvocationAttribution, with_import_access};
+pub(crate) use attribution::{InvocationAttribution, InvocationKey, with_import_access};
 pub(crate) use authorization::context::{
     add_wallet_card, adopt_recorded_wallet_generation,
     agent_effective_surface_from_component_metadata, agent_initial_card_from_component_metadata,
@@ -517,16 +517,24 @@ const INSTALLED_CHILD_CARD_ID_CONTEXT: &str = "golem:permissions:installed-child
 const SCOPE_CARD_ID_CONTEXT: &str = "golem:permissions:scope-card-id:v1";
 const UUID_V7_MAX_TIMESTAMP: u64 = (1_u64 << 48) - 1;
 
-/// Guard for the per-invocation wall-clock deadline; see
-/// [`DurableWorkerCtx::arm_invocation_deadline`]. Holds the shared latch and the timer task;
-/// dropping it aborts the timer and clears the latch so the deadline never outlives its
-/// invocation.
+/// Guard for the per-invocation wall-clock deadline of one invocation; see
+/// [`DurableWorkerCtx::arm_invocation_deadline`]. Holds the deadline's state and the timer
+/// task; dropping it aborts the timer and withdraws a fired deadline from the Store's count of
+/// exceeded deadlines, so the deadline never outlives its invocation.
 pub struct InvocationDeadline {
-    latch: Arc<AtomicBool>,
-    /// Set by whichever comes first: the timer firing, or [`InvocationDeadline::disarm`].
-    claim: Arc<AtomicBool>,
+    state: Arc<std::sync::Mutex<InvocationDeadlineState>>,
+    exceeded: Arc<AtomicUsize>,
     duration: Option<Duration>,
     timer: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// The state of one invocation deadline. The timer moves `Armed` to `Fired`, and
+/// [`InvocationDeadline::disarm`] moves `Armed` to `Disarmed`; whichever comes first wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InvocationDeadlineState {
+    Armed,
+    Fired,
+    Disarmed,
 }
 
 /// Guard for the post-completion tail-work deadline. When the deadline fires it cooperatively
@@ -1015,10 +1023,6 @@ pub trait DurableWorkerCtxView<Ctx: WorkerCtx> {
     fn durable_ctx_mut(&mut self) -> &mut DurableWorkerCtx<Ctx>;
 }
 
-pub(crate) struct OperatorAuthorizedOplogProcessorInvocationGuard {
-    active: Arc<AtomicBool>,
-}
-
 /// Invocation scope an entity Store inherits from the Store that started its invocation. Tool and
 /// middleware code acts as if it were inlined in the owner agent, so the inherited scope follows
 /// the primary Store's rules: it applies as soon as it is installed, its roots are checked at the
@@ -1212,11 +1216,6 @@ struct PrivateDurableWorkerState {
     /// restart it still points at a change that no later automatic snapshot record holds.
     last_state_change: Option<OplogIndex>,
 
-    /// Oplog-processor plugin calls are admitted by the operator when the plugin is installed,
-    /// outside the per-agent permission-card model. This is set only while dispatching the
-    /// executor-created `ProcessOplogEntries` invocation and reset before invocation teardown.
-    operator_authorized_oplog_processor_invocation: Arc<AtomicBool>,
-
     component_metadata: Component,
     owner_component_metadata: Option<Arc<Component>>,
     owner_wallet: Arc<crate::worker::owner_wallet::OwnerWallet>,
@@ -1276,13 +1275,13 @@ struct PrivateDurableWorkerState {
     /// [`tail_work::TailWorkTracker`]) before `AgentInvocationFinished` is written.
     tail_work: tail_work::TailWorkTracker,
 
-    /// Latched when the current invocation's wall-clock deadline
-    /// (`limits.max_invocation_duration`) has been exceeded. Shared with the deadline timer task
-    /// (see [`DurableWorkerCtx::arm_invocation_deadline`]); read by `check_interrupt` (epoch
-    /// callback) and `create_interrupt_signal` so both executing wasm and newly created
-    /// cooperative parks observe the deadline. Cleared when the deadline is (re-)armed and when
-    /// its guard drops at the invocation boundary.
-    invocation_deadline_exceeded: Arc<AtomicBool>,
+    /// The number of invocation deadlines (`limits.max_invocation_duration`) that fired and
+    /// whose guards live. Each running invocation arms its own deadline (see
+    /// [`DurableWorkerCtx::arm_invocation_deadline`]); a fired one stops the agent like a trap.
+    /// Read by `check_interrupt` (epoch callback) and `create_interrupt_signal` so both executing
+    /// wasm and newly created cooperative parks observe a fired deadline. A guard that drops at
+    /// its invocation's boundary withdraws its deadline.
+    invocation_deadlines_exceeded: Arc<AtomicUsize>,
 
     /// Latched when post-completion tail work exceeds its settlement deadline. Cooperative park
     /// points and the epoch callback observe this just like the invocation deadline, but the
@@ -1727,10 +1726,35 @@ impl PrivateDurableWorkerState {
         invocation_key: golem_common::model::InvocationId,
     ) {
         let key = attribution::InvocationKey::Invocation(invocation_key);
-        self.attribution.retain_export_returned(key);
         self.invocations.begin(key);
+        self.retain_open_export_returns();
         self.invocations.loop_entry_mut().result_recorded_at_return = false;
         self.tail_work.end_invocation();
+    }
+
+    /// Makes the open invocation `invocation_key` the one the invocation loop acts on; see
+    /// [`execution_state::Invocations::focus`].
+    fn focus_invocation(&mut self, invocation_key: attribution::InvocationKey) {
+        self.invocations.focus(invocation_key);
+    }
+
+    /// Marks whether the export call of the open invocation `invocation_key` is in flight; see
+    /// [`execution_state::Invocations::begin`].
+    fn set_invocation_in_flight(
+        &mut self,
+        invocation_key: attribution::InvocationKey,
+        in_flight: bool,
+    ) {
+        self.invocations.set_in_flight(invocation_key, in_flight);
+    }
+
+    /// Forgets the export return signals of the invocations whose entries closed: their late work
+    /// reads the entry of the invocation the loop runs.
+    fn retain_open_export_returns(&self) {
+        let invocations = &self.invocations;
+        self.attribution.retain_export_returned(|key| {
+            key == invocations.loop_key() || invocations.is_open(key)
+        });
     }
 
     /// Sets the `AgentInvocationStarted` index of the invocation the loop runs. Store tasks of
@@ -1746,7 +1770,10 @@ impl PrivateDurableWorkerState {
     /// work of a parked store task then waits for the next invocation to drive it
     /// ([`tail_work::TailActivity::park_until_driven`]).
     pub(crate) fn close_loop_invocation(&mut self) {
-        self.tail_work.end_invocation();
+        let start_index = self.invocations.get(None).start_index;
+        if start_index.is_some() && self.tail_work.current_invocation() == start_index {
+            self.tail_work.end_invocation();
+        }
         self.invocations.close(self.invocations.loop_key());
     }
 
@@ -1771,10 +1798,9 @@ impl PrivateDurableWorkerState {
     /// Ends the loop's invocation without beginning another, as an entity Store does when its
     /// entity invocation scope is removed.
     pub fn clear_current_idempotency_key(&mut self) {
-        self.attribution
-            .retain_export_returned(attribution::InvocationKey::AgentLevel);
         self.invocations
             .begin(attribution::InvocationKey::AgentLevel);
+        self.retain_open_export_returns();
         self.invocations.loop_entry_mut().result_recorded_at_return = false;
         self.tail_work.end_invocation();
     }

@@ -445,6 +445,11 @@ pub struct InvocationExecutionState {
     /// The agent method invoked under read-only strictness, reported in
     /// `AgentError::ReadOnlyViolation`.
     pub read_only_method_name: Option<String>,
+    /// Whether the invocation is an oplog-processor batch. The operator admits oplog-processor
+    /// plugin calls when the plugin is installed, outside the per-agent permission-card model,
+    /// so the batch's host calls skip the agent's permission checks. Set only while the
+    /// executor-created `ProcessOplogEntries` call is dispatched.
+    operator_authorized: bool,
     /// The fallback retry point: the index attached to an `Error` entry for a trap that happens
     /// outside any in-flight durable call. `begin_function`, transaction begin and the explicit
     /// HTTP and RPC retry-point writes maintain it, so it normally tracks the last persisted side
@@ -480,6 +485,23 @@ pub struct InvocationExecutionState {
     pub replayed_terminal: Option<Result<(OplogIndex, OplogEntry), WorkerExecutorError>>,
     /// The ordinals of the invocation's guest import calls.
     pub import_ordinals: ImportOrdinals,
+    /// Whether the export call of the invocation runs: from the start of the call until the
+    /// invocation loop ends it. The beginning of another invocation does not close the entry of
+    /// an invocation in flight.
+    in_flight: bool,
+}
+
+impl InvocationExecutionState {
+    /// Whether the operator authorizes the host calls of the invocation.
+    pub fn operator_authorized(&self) -> bool {
+        self.operator_authorized
+    }
+
+    /// Sets whether the operator authorizes the host calls of the invocation, for the duration
+    /// of an oplog-processor batch.
+    pub fn authorize_by_operator(&mut self, authorized: bool) {
+        self.operator_authorized = authorized;
+    }
 }
 
 impl Default for InvocationExecutionState {
@@ -495,6 +517,7 @@ impl Default for InvocationExecutionState {
             current_span_id,
             strictness: InvocationStrictness::Normal,
             read_only_method_name: None,
+            operator_authorized: false,
             retry_point: OplogIndex::INITIAL,
             http_call_count: 0,
             rpc_call_count: 0,
@@ -507,6 +530,7 @@ impl Default for InvocationExecutionState {
             open_replay_anchor: None,
             replayed_terminal: None,
             import_ordinals: ImportOrdinals::default(),
+            in_flight: false,
         }
     }
 }
@@ -531,17 +555,28 @@ impl Invocations {
         self.loop_key
     }
 
-    /// Begins the entry of the invocation the loop runs next. The loop's previous invocation is
-    /// closed first if it is still open. The new entry starts from the agent-level entry, which
-    /// holds the state of the invocation that closed last, until the loop sets the new
-    /// invocation's own start index, context and caller. Beginning the loop's invocation again
-    /// after it closed reopens its entry unchanged.
+    /// Begins the entry of the invocation the loop runs next. Every other open entry whose
+    /// invocation is not in flight is closed first: such an invocation ended without a
+    /// settlement that closed it, for example by a failure. The new entry starts from the
+    /// agent-level entry, which holds the state of the invocation that closed last, until the
+    /// loop sets the new invocation's own start index, context and caller. Beginning the loop's
+    /// invocation again after it closed reopens its entry unchanged.
     pub fn begin(&mut self, key: InvocationKey) {
         if key == self.loop_key && self.entries.contains_key(&key) {
             return;
         }
         let reopening = key == self.loop_key;
-        self.close(self.loop_key);
+        let ended = self
+            .entries
+            .iter()
+            .filter(|(existing, entry)| {
+                **existing != InvocationKey::AgentLevel && **existing != key && !entry.in_flight
+            })
+            .map(|(existing, _)| *existing)
+            .collect::<Vec<_>>();
+        for existing in ended {
+            self.close(existing);
+        }
         self.loop_key = key;
         if key == InvocationKey::AgentLevel {
             return;
@@ -561,10 +596,12 @@ impl Invocations {
             import_ordinals: agent_level.import_ordinals.detached(),
             ..agent_level.clone()
         };
+        entry.in_flight = false;
         if reopening {
             entry.tail_work.reopen();
         } else {
             entry.tail_work = TailWorkTracker::default();
+            entry.operator_authorized = false;
             entry.trap_retry_scopes.clear();
             entry.authority.rebind_scope();
             entry.replayed_terminal = None;
@@ -581,9 +618,30 @@ impl Invocations {
         if key == InvocationKey::AgentLevel {
             return;
         }
-        if let Some(entry) = self.entries.remove(&key) {
+        if let Some(mut entry) = self.entries.remove(&key) {
             entry.tail_work.close();
+            entry.in_flight = false;
             self.entries.insert(InvocationKey::AgentLevel, entry);
+        }
+    }
+
+    /// Makes the open invocation `key` the one the loop acts on: the loop's own reads and writes
+    /// of the loop's entry, and unattributed work, use its entry from now on. The loop focuses an
+    /// invocation in flight before it records its result, drains its background work or ends its
+    /// call.
+    pub fn focus(&mut self, key: InvocationKey) {
+        if self.is_open(key) {
+            self.loop_key = key;
+        }
+    }
+
+    /// Marks whether the export call of the open invocation `key` is in flight.
+    pub fn set_in_flight(&mut self, key: InvocationKey, in_flight: bool) {
+        if key == InvocationKey::AgentLevel {
+            return;
+        }
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.in_flight = in_flight;
         }
     }
 
@@ -748,6 +806,47 @@ mod tests {
         assert!(!invocations.is_open(first));
         assert_eq!(invocations.key(Some(first)), second);
         assert!(invocations.own_mut(Some(first)).is_none());
+    }
+
+    #[test]
+    fn an_invocation_in_flight_stays_open_until_its_own_close() {
+        let mut invocations = Invocations::default();
+        let first = invocation();
+        let second = invocation();
+        let third = invocation();
+
+        invocations.begin(first);
+        invocations.loop_entry_mut().retry_point = OplogIndex::from_u64(3);
+        invocations.set_in_flight(first, true);
+        invocations.begin(second);
+        invocations.loop_entry_mut().retry_point = OplogIndex::from_u64(7);
+
+        // Work of the first invocation still reads and writes its own entry.
+        assert!(invocations.is_open(first));
+        assert_eq!(invocations.key(Some(first)), first);
+        assert_eq!(
+            invocations.get(Some(first)).retry_point,
+            OplogIndex::from_u64(3)
+        );
+        assert!(invocations.own_mut(Some(first)).is_some());
+
+        // The loop continues the first invocation through its own entry.
+        invocations.focus(first);
+        assert_eq!(invocations.get(None).retry_point, OplogIndex::from_u64(3));
+        invocations.close(first);
+        assert!(!invocations.is_open(first));
+        assert!(invocations.is_open(second));
+        assert_eq!(
+            invocations.get(Some(second)).retry_point,
+            OplogIndex::from_u64(7)
+        );
+
+        // An invocation that is not in flight and ended without a close closes at the next
+        // beginning.
+        invocations.focus(second);
+        invocations.begin(third);
+        assert!(!invocations.is_open(second));
+        assert_eq!(invocations.get(None).retry_point, OplogIndex::from_u64(7));
     }
 
     fn scope_card(root_card_ids: Vec<CardId>) -> ScopeCard {

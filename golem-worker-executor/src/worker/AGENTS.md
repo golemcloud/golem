@@ -32,11 +32,14 @@ rewinding a cursor.
   within the invocation and tail-work time limits, and takes its fatal path. Tool children that already run, or need no admission,
   settle before the result is recorded, and their failure fails the invocation. The invocation's
   background work (spawned guest tasks, active store tasks, retained durable calls) drains after
-  the result, without the invocation or tail-work time limits; capable tool children staged until
+  the result until the agent is idle (D8), without the invocation or tail-work time limits; a
+  guest task that waits only on in-guest state does not hold it; capable tool children staged until
   their parent ends are admitted at the end of the drain (`end_tool_parent`) and settle before
   `AgentInvocationSettled`, the hint the end of the drain appends
   (`invocation.rs::record_at_return_and_drain`). The next invocation starts only after
-  `Settled`. When a due queued invocation is the loop's next work, `Settled` is not committed on
+  `Settled`. Which pending invocation starts is the admission policy's decision
+  (`invocation_loop/admission.rs`: arrival order, the running bound, the serial gate, and a
+  manual update only while idle); do not pick pending work around it. When a due queued invocation is the loop's next work, `Settled` is not committed on
   its own: the next `AgentInvocationStarted` commit stores both (`defer_settlement_commit`), and
   the loop commits a deferred `Settled` itself before other work, before it waits for a command
   or a permit, and when it exits (`commit_deferred_settlement`). The start of the next

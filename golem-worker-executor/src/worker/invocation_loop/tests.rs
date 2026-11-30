@@ -1,3 +1,4 @@
+use super::admission::{AdmissionPolicy, Occupancy};
 use super::{
     CommandOutcome, ConcurrentAgentPermitState, InvocationLoop, MonthlyResourceAdmission,
     OwnerFailureWinner, PeriodicFailure, PeriodicSnapshotAction, PermitAcquisition,
@@ -12,6 +13,7 @@ use super::{
     spawn_module_owned_unload, successful_agent_invocation_outcome,
     unload_resident_agent_ownership, wait_for_resident_wakeup, with_end,
 };
+use crate::durable_host::replay_state::InvocationOverlap;
 use crate::durable_host::tool::operation::OwnerToolOperations;
 use crate::filesystem::errors::OperationContext;
 use crate::filesystem::sandbox::ScriptedSandboxFilesystem;
@@ -27,6 +29,13 @@ use crate::services::resource_limits::{
 };
 use golem_common::model::InvocationId;
 use uuid::Uuid;
+
+fn serial_policy() -> AdmissionPolicy {
+    AdmissionPolicy::new(
+        std::num::NonZeroUsize::new(32).unwrap(),
+        InvocationOverlap::Serial,
+    )
+}
 
 #[test]
 fn unavailable_monthly_policy_is_not_quota_suspension_or_ephemeral_resource_exhaustion() {
@@ -403,6 +412,8 @@ fn filesystem_turns_allow_pending_invocations_and_updates_to_progress() {
                 status.clone(),
                 None,
                 &mut turn_used,
+                &serial_policy(),
+                Occupancy::Idle,
                 Timestamp::now_utc(),
             );
             if turn % 2 == 0 {
@@ -451,6 +462,8 @@ fn filesystem_turns_preserve_initialization_and_control_priority() {
             status.clone(),
             Some(&constructor),
             &mut turn_used,
+            &serial_policy(),
+            Occupancy::Idle,
             Timestamp::now_utc()
         ),
         SelectedWork::Durable(_)
@@ -463,6 +476,8 @@ fn filesystem_turns_preserve_initialization_and_control_priority() {
             status.clone(),
             None,
             &mut turn_used,
+            &serial_policy(),
+            Occupancy::Idle,
             Timestamp::now_utc()
         ),
         SelectedWork::Resident(_)
@@ -475,6 +490,8 @@ fn filesystem_turns_preserve_initialization_and_control_priority() {
             status,
             None,
             &mut turn_used,
+            &serial_policy(),
+            Occupancy::Idle,
             Timestamp::now_utc()
         ),
         SelectedWork::Resident(QueuedWorkerInvocation::SaveSnapshot)
@@ -486,6 +503,8 @@ fn filesystem_turns_preserve_initialization_and_control_priority() {
             Arc::new(AgentStatusRecord::default()),
             None,
             &mut turn_used,
+            &serial_policy(),
+            Occupancy::Idle,
             Timestamp::now_utc()
         ),
         SelectedWork::Idle(_)
@@ -518,7 +537,7 @@ fn future_invocations_do_not_block_ready_work_or_idle() {
         ..Default::default()
     });
     assert!(matches!(
-        SelectedWork::next(&mut queue, status, None, &mut turn_used, Timestamp::from(1999)),
+        SelectedWork::next(&mut queue, status, None, &mut turn_used, &serial_policy(), Occupancy::Idle, Timestamp::from(1999)),
         SelectedWork::Durable(pending) if pending == ready
     ));
     let status = Arc::new(AgentStatusRecord {
@@ -531,12 +550,14 @@ fn future_invocations_do_not_block_ready_work_or_idle() {
             status.clone(),
             None,
             &mut turn_used,
+            &serial_policy(),
+            Occupancy::Idle,
             Timestamp::from(1999)
         ),
         SelectedWork::Idle(_)
     ));
     assert!(matches!(
-        SelectedWork::next(&mut queue, status, None, &mut turn_used, deadline),
+        SelectedWork::next(&mut queue, status, None, &mut turn_used, &serial_policy(), Occupancy::Idle, deadline),
         SelectedWork::Durable(pending) if pending == future
     ));
 }

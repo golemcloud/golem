@@ -662,9 +662,41 @@ mod context {
     }
 
     impl InvocationDeadline {
+        /// Arms a deadline that fires `duration` from now, unless it is disarmed or dropped
+        /// first. Firing counts it in `exceeded` and then calls `on_fire`.
+        pub(crate) fn arm(
+            exceeded: Arc<AtomicUsize>,
+            duration: Option<Duration>,
+            on_fire: impl FnOnce() + Send + 'static,
+        ) -> Self {
+            let state = Arc::new(std::sync::Mutex::new(InvocationDeadlineState::Armed));
+            let timer = duration.map(|duration| {
+                let exceeded = exceeded.clone();
+                let state = state.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(duration).await;
+                    {
+                        let mut state = state.lock().unwrap();
+                        if *state != InvocationDeadlineState::Armed {
+                            return;
+                        }
+                        *state = InvocationDeadlineState::Fired;
+                        exceeded.fetch_add(1, Ordering::AcqRel);
+                    }
+                    on_fire();
+                })
+            });
+            Self {
+                state,
+                exceeded,
+                duration,
+                timer,
+            }
+        }
+
         /// Whether the deadline fired during this invocation.
         pub fn exceeded(&self) -> bool {
-            self.latch.load(Ordering::Acquire)
+            *self.state.lock().unwrap() == InvocationDeadlineState::Fired
         }
 
         /// The configured maximum invocation duration, if any.
@@ -675,7 +707,14 @@ mod context {
         /// Disarms the deadline unless it fired first. `false` means that it fired: its
         /// interrupt is sent, or is about to be sent.
         pub fn disarm(self) -> bool {
-            !self.claim.swap(true, Ordering::AcqRel)
+            let mut state = self.state.lock().unwrap();
+            match *state {
+                InvocationDeadlineState::Armed => {
+                    *state = InvocationDeadlineState::Disarmed;
+                    true
+                }
+                InvocationDeadlineState::Fired | InvocationDeadlineState::Disarmed => false,
+            }
         }
     }
 
@@ -684,7 +723,11 @@ mod context {
             if let Some(timer) = self.timer.take() {
                 timer.abort();
             }
-            self.latch.store(false, Ordering::Release);
+            let mut state = self.state.lock().unwrap();
+            if *state == InvocationDeadlineState::Fired {
+                self.exceeded.fetch_sub(1, Ordering::AcqRel);
+            }
+            *state = InvocationDeadlineState::Disarmed;
         }
     }
 
@@ -746,34 +789,25 @@ mod context {
         /// Arms the optional per-invocation wall-clock deadline (`limits.max_invocation_duration`)
         /// and returns its guard. Called at the start of every guest invocation.
         ///
-        /// When configured, a timer task is spawned that, once the deadline elapses, latches the
-        /// shared `invocation_deadline_exceeded` flag and broadcasts a *synthetic* interrupt on the
-        /// running execution status's interrupt-signal channel — without changing the execution
-        /// status itself, so the worker is never externally observed as `Interrupted`. The broadcast
-        /// wakes every cooperative host park point already racing the interrupt signal; the latched
-        /// flag makes `check_interrupt` (epoch callback, CPU-bound wasm) and every *subsequently
-        /// created* interrupt signal observe the deadline too. The invocation boundary converts the
-        /// resulting synthetic interrupt unwind into a typed timeout failure (see
-        /// `apply_invocation_deadline` in `worker::invocation`).
+        /// When configured, a timer task is spawned that, once the deadline elapses, marks the
+        /// deadline fired, counts it in the Store's `invocation_deadlines_exceeded` and broadcasts
+        /// a *synthetic* interrupt on the running execution status's interrupt-signal channel —
+        /// without changing the execution status itself, so the worker is never externally
+        /// observed as `Interrupted`. The broadcast wakes every cooperative host park point already
+        /// racing the interrupt signal; the count makes `check_interrupt` (epoch callback,
+        /// CPU-bound wasm) and every *subsequently created* interrupt signal observe the deadline
+        /// too. The invocation boundary converts the resulting synthetic interrupt unwind into a
+        /// typed timeout failure (see `apply_invocation_deadline` in `worker::invocation`).
         ///
-        /// Dropping the guard (at the invocation boundary) aborts the timer and clears the latch;
-        /// arming also clears it first, so a stale latch from a lost abort race cannot leak into the
-        /// next invocation.
+        /// Each invocation arms its own deadline. Arming one neither clears nor resets the
+        /// deadline of another running invocation; dropping the guard (at the invocation
+        /// boundary) aborts its timer and withdraws only its own fired deadline from the count.
         pub fn arm_invocation_deadline(&self) -> InvocationDeadline {
-            let latch = self.state.invocation_deadline_exceeded.clone();
-            latch.store(false, Ordering::Release);
-            let duration = self.state.config.limits.max_invocation_duration;
-            let claim = Arc::new(AtomicBool::new(false));
-            let timer = duration.map(|duration| {
-                let latch = latch.clone();
-                let claim = claim.clone();
-                let execution_status = self.execution_status.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(duration).await;
-                    if claim.swap(true, Ordering::AcqRel) {
-                        return;
-                    }
-                    latch.store(true, Ordering::Release);
+            let execution_status = self.execution_status.clone();
+            InvocationDeadline::arm(
+                self.state.invocation_deadlines_exceeded.clone(),
+                self.state.config.limits.max_invocation_duration,
+                move || {
                     let interrupt_signal = {
                         let status = execution_status.read().unwrap();
                         match &*status {
@@ -787,14 +821,8 @@ mod context {
                         let _ =
                             interrupt_signal.send(InterruptKind::Interrupt(Timestamp::now_utc()));
                     }
-                })
-            });
-            InvocationDeadline {
-                latch,
-                claim,
-                duration,
-                timer,
-            }
+                },
+            )
         }
 
         /// Arms a deadline that starts when `drain_started` is notified after the guest export has
@@ -833,10 +861,57 @@ mod context {
             }
         }
 
+        /// Whether the deadline of a running invocation fired.
         pub(crate) fn invocation_deadline_exceeded(&self) -> bool {
             self.state
-                .invocation_deadline_exceeded
+                .invocation_deadlines_exceeded
                 .load(Ordering::Acquire)
+                != 0
+        }
+    }
+
+    #[cfg(test)]
+    mod deadline_tests {
+        use super::*;
+        use test_r::test;
+
+        async fn wait_until_fired(deadline: &InvocationDeadline) {
+            for _ in 0..200 {
+                if deadline.exceeded() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("the deadline did not fire");
+        }
+
+        #[test]
+        async fn each_running_invocation_keeps_its_own_deadline() {
+            let exceeded = Arc::new(AtomicUsize::new(0));
+            let first =
+                InvocationDeadline::arm(exceeded.clone(), Some(Duration::from_millis(10)), || {});
+            wait_until_fired(&first).await;
+            assert_eq!(exceeded.load(Ordering::Acquire), 1);
+
+            // Arming and dropping the deadline of another invocation keeps the fired one.
+            let second =
+                InvocationDeadline::arm(exceeded.clone(), Some(Duration::from_secs(3600)), || {});
+            assert!(first.exceeded());
+            assert!(!second.exceeded());
+            assert_eq!(exceeded.load(Ordering::Acquire), 1);
+            assert!(second.disarm());
+            assert_eq!(exceeded.load(Ordering::Acquire), 1);
+
+            let third =
+                InvocationDeadline::arm(exceeded.clone(), Some(Duration::from_millis(10)), || {});
+            wait_until_fired(&third).await;
+            assert_eq!(exceeded.load(Ordering::Acquire), 2);
+
+            // A fired deadline is not disarmed, and dropping it withdraws only itself.
+            assert!(!first.disarm());
+            assert_eq!(exceeded.load(Ordering::Acquire), 1);
+            drop(third);
+            assert_eq!(exceeded.load(Ordering::Acquire), 0);
         }
     }
 }

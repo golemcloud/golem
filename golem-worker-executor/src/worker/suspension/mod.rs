@@ -83,10 +83,14 @@ struct DriverState {
     /// The [`RootOutsideWait`]s held and not parked: the root waits for work outside the Store's
     /// runtime, so a blocked poll is not a deadlock.
     root_outside_waits: usize,
-    /// The waker of a run with deadlock detection whose last poll blocked with only its root
-    /// open, while work outside this Store's runtime was open. The end of that work wakes it,
-    /// so that the run checks again.
-    deadlock_recheck: Option<std::task::Waker>,
+    /// The waker of a run whose last poll blocked while work outside this Store's runtime was
+    /// open and the run waits for that work to end: a run with deadlock detection with only
+    /// its root open, or a run whose root waits in [`RuntimeStore::idle`] and that did not find
+    /// the owner idle. The end of that work wakes it, so that the run checks again.
+    outside_recheck: Option<std::task::Waker>,
+    /// The `blocked_seq` of the last blocked poll of the run that found the owner idle
+    /// ([`RuntimeStore::idle`]).
+    idle_seq: Option<u64>,
 }
 
 #[derive(Default)]
@@ -115,6 +119,32 @@ pub(crate) struct OwnerSuspension {
 }
 
 impl OwnerSuspension {
+    /// Whether the owner is idle at a blocked poll of the Store `store_id`; see
+    /// [`RuntimeStore::idle`].
+    fn is_idle(state: &State, store_id: u64) -> bool {
+        let Some(store) = state.stores.get(&store_id) else {
+            return false;
+        };
+        store.driver.root_outside_waits == 0
+            && store.delegated.is_empty()
+            && store
+                .activities
+                .values()
+                .all(|activity| match activity.kind {
+                    RuntimeActivityKind::Root => true,
+                    RuntimeActivityKind::Background => !activity.root,
+                    RuntimeActivityKind::Import
+                    | RuntimeActivityKind::Transfer
+                    | RuntimeActivityKind::StoreRetainingFiber
+                    | RuntimeActivityKind::GuestCall
+                    | RuntimeActivityKind::WorkerFunction => false,
+                })
+            && state.external_activities.is_empty()
+            && state.stores.iter().all(|(id, other)| {
+                *id == store_id || (other.activities.is_empty() && other.delegated.is_empty())
+            })
+    }
+
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(State::default()),
@@ -126,13 +156,14 @@ impl OwnerSuspension {
         state.revision = state.revision.wrapping_add(1);
     }
 
-    /// Takes the wakers of the runs that wait to check again for a deadlock. The caller wakes
-    /// them after it releases the state lock, when work outside their Store's runtime ended.
-    fn take_deadlock_rechecks(state: &mut State) -> Vec<std::task::Waker> {
+    /// Takes the wakers of the runs that wait to check again for a deadlock or for idle. The
+    /// caller wakes them after it releases the state lock, when work outside their Store's
+    /// runtime ended.
+    fn take_outside_rechecks(state: &mut State) -> Vec<std::task::Waker> {
         state
             .stores
             .values_mut()
-            .filter_map(|store| store.driver.deadlock_recheck.take())
+            .filter_map(|store| store.driver.outside_recheck.take())
             .collect()
     }
 
@@ -614,7 +645,7 @@ impl Drop for ExternalActivity {
             state.external_activities.remove(&self.activity);
             state.activities.remove(&self.activity);
             OwnerSuspension::invalidate(&mut state);
-            OwnerSuspension::take_deadlock_rechecks(&mut state)
+            OwnerSuspension::take_outside_rechecks(&mut state)
         };
         rechecks.into_iter().for_each(std::task::Waker::wake);
     }
@@ -633,7 +664,7 @@ impl Drop for EntityActivity {
                 store.delegated.remove(&self.activity);
             }
             OwnerSuspension::invalidate(&mut state);
-            OwnerSuspension::take_deadlock_rechecks(&mut state)
+            OwnerSuspension::take_outside_rechecks(&mut state)
         };
         rechecks.into_iter().for_each(std::task::Waker::wake);
     }
@@ -782,7 +813,7 @@ impl Drop for RpcActivity {
             state.external_activities.remove(&self.shared.activity);
             state.activities.remove(&self.shared.activity);
             OwnerSuspension::invalidate(&mut state);
-            OwnerSuspension::take_deadlock_rechecks(&mut state)
+            OwnerSuspension::take_outside_rechecks(&mut state)
         };
         rechecks.into_iter().for_each(std::task::Waker::wake);
     }
@@ -895,6 +926,10 @@ pub(crate) struct RuntimeStore {
     guest_imports: Arc<GuestImportNumbering>,
     attribution: InvocationAttribution,
     guest_blocked: tokio::sync::Notify,
+    /// The `quiet` check of the root that waits in [`Self::idle`].
+    idle_waiter: Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
+    /// Notified at a blocked poll that finds the owner idle.
+    idle_reached: tokio::sync::Notify,
 }
 
 impl RuntimeStore {
@@ -931,7 +966,46 @@ impl RuntimeStore {
             guest_imports,
             attribution,
             guest_blocked: tokio::sync::Notify::new(),
+            idle_waiter: Mutex::new(None),
+            idle_reached: tokio::sync::Notify::new(),
         })
+    }
+
+    /// Completes at the first blocked poll of this Store's run that finds the owner idle (D8)
+    /// and `quiet` true: no export of the Store runs; no import, host transfer, queued guest
+    /// call, worker function or Store-retaining fiber of the Store is active; and no other
+    /// Store, external activity or delegated activity of the owner is open. A guest task still
+    /// alive then waits only on in-guest state. Store tasks
+    /// ([`RuntimeActivityKind::Background`]) are not part of this check: `quiet` covers them,
+    /// such as the tail-work tracker's count of the active ones, while a parked one waits for
+    /// guest demand.
+    ///
+    /// The run checks `quiet` at every blocked poll while this future waits, and wakes it only
+    /// at an idle one, so the run stays blocked otherwise. Only a root that waits here lets the
+    /// owner be idle, so a run whose root waits here must not use deadlock detection, which
+    /// would take the idle owner for a deadlock.
+    pub async fn idle(&self, quiet: impl Fn() -> bool + Send + Sync + 'static) {
+        struct Waiting<'a>(&'a RuntimeStore);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                *self.0.idle_waiter.lock().unwrap() = None;
+            }
+        }
+        *self.idle_waiter.lock().unwrap() = Some(Arc::new(quiet));
+        let _waiting = Waiting(self);
+        loop {
+            let notified = self.idle_reached.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let state = self.owner.state.lock().unwrap();
+                let driver = &state.stores[&self.store_id].driver;
+                if driver.idle_seq == Some(driver.blocked_seq) {
+                    return;
+                }
+            }
+            notified.await;
+        }
     }
 
     /// Releases one async input per fresh driver block. Waking this future invalidates the
@@ -1178,7 +1252,7 @@ impl RuntimeStore {
                 let decreased = waits < store.driver.root_outside_waits;
                 store.driver.root_outside_waits = waits;
                 decreased
-                    .then(|| store.driver.deadlock_recheck.take())
+                    .then(|| store.driver.outside_recheck.take())
                     .flatten()
             })
         };
@@ -1190,9 +1264,11 @@ impl RuntimeStore {
     /// Drives `future`, the run of this Store's concurrent event loop, under the owner's
     /// suspension policy.
     ///
-    /// With `detect_deadlock`, a poll that blocks while the root is the only open activity of
-    /// this Store traps with [`wasmtime::Trap::AsyncDeadlock`]: the root of a plain
-    /// `run_concurrent` can then wait only for work that no longer exists. It is not a deadlock
+    /// With `detect_deadlock`, a poll that blocks while the roots of the run are the only open
+    /// activities of this Store traps with [`wasmtime::Trap::AsyncDeadlock`]: the root of a plain
+    /// `run_concurrent` can then wait only for work that no longer exists. A root is the driver's
+    /// future, or an activity certified as a root ([`Self::certify_root`]), such as the task of
+    /// an export that the run spawned. It is not a deadlock
     /// while the root waits outside the Store ([`Self::root_waits_outside`]), or while another
     /// Store or an external or delegated activity of the owner is open, because their work can
     /// still wake the root. When that work ends, the run is woken and checks again.
@@ -1207,67 +1283,109 @@ impl RuntimeStore {
         detect_deadlock: bool,
     ) -> wasmtime::Result<R> {
         let _delegated = entity.and_then(|entity| self.delegate(entity));
+        // The Store ran outside the event loop since the last run, so an idle block of that run
+        // says nothing about this one.
+        if let Some(store) = self
+            .owner
+            .state
+            .lock()
+            .unwrap()
+            .stores
+            .get_mut(&self.store_id)
+        {
+            store.driver.idle_seq = None;
+        }
         let mut future = std::pin::pin!(future);
         let driver = std::pin::pin!(std::future::poll_fn(|cx| {
-            {
-                let mut state = self.owner.state.lock().unwrap();
-                let Some(store) = state.stores.get_mut(&self.store_id) else {
-                    return std::task::Poll::Ready(Err(wasmtime::Error::msg(
-                        "runtime store was retired",
-                    )));
-                };
-                store.driver.active_poll = true;
-                store.driver.deadlock_recheck = None;
-                store.driver.generation = store.driver.generation.wrapping_add(1);
-                store.driver.blocked_generation = None;
-                OwnerSuspension::invalidate(&mut state);
-            }
-            let result = future.as_mut().poll(cx);
-            let mut blocked = false;
-            let mut deadlocked = false;
-            {
-                let mut state = self.owner.state.lock().unwrap();
-                let mut only_root = false;
-                if let Some(store) = state.stores.get_mut(&self.store_id) {
-                    store.driver.active_poll = false;
-                    if result.is_pending() && store.driver.runtime_candidate.is_some() {
-                        store.driver.blocked_generation = Some(store.driver.generation);
-                        store.driver.blocked_seq += 1;
-                        blocked = true;
-                        only_root = detect_deadlock
-                            && !store.activities.is_empty()
-                            && store
-                                .activities
-                                .values()
-                                .all(|activity| activity.kind == RuntimeActivityKind::Root);
-                        deadlocked = only_root
-                            && store.driver.root_outside_waits == 0
-                            && store.delegated.is_empty();
+            // A poll that finds the owner idle wakes the root that waits in `idle`. Polling once
+            // more at once lets the root end the run in this poll, without a round trip through
+            // the scheduler between the result of an invocation and its settlement.
+            let mut repolled = false;
+            loop {
+                {
+                    let mut state = self.owner.state.lock().unwrap();
+                    let Some(store) = state.stores.get_mut(&self.store_id) else {
+                        return std::task::Poll::Ready(Err(wasmtime::Error::msg(
+                            "runtime store was retired",
+                        )));
+                    };
+                    store.driver.active_poll = true;
+                    store.driver.outside_recheck = None;
+                    store.driver.generation = store.driver.generation.wrapping_add(1);
+                    store.driver.blocked_generation = None;
+                    OwnerSuspension::invalidate(&mut state);
+                }
+                let result = future.as_mut().poll(cx);
+                // Checked outside the owner state lock: `quiet` may take locks of its own.
+                let waiter = self.idle_waiter.lock().unwrap().clone();
+                let waits_for_idle = waiter.is_some();
+                let quiet = waiter.is_some_and(|quiet| quiet());
+                let mut blocked = false;
+                let mut deadlocked = false;
+                let mut reached_idle = false;
+                {
+                    let mut state = self.owner.state.lock().unwrap();
+                    let mut only_root = false;
+                    if let Some(store) = state.stores.get_mut(&self.store_id) {
+                        store.driver.active_poll = false;
+                        if result.is_pending() && store.driver.runtime_candidate.is_some() {
+                            store.driver.blocked_generation = Some(store.driver.generation);
+                            store.driver.blocked_seq += 1;
+                            blocked = true;
+                            only_root = detect_deadlock
+                                && !store.activities.is_empty()
+                                && store.activities.values().all(|activity| {
+                                    activity.kind == RuntimeActivityKind::Root || activity.root
+                                });
+                            deadlocked = only_root
+                                && store.driver.root_outside_waits == 0
+                                && store.delegated.is_empty();
+                        }
+                    }
+                    if blocked {
+                        let idle = quiet && OwnerSuspension::is_idle(&state, self.store_id);
+                        if let Some(store) = state.stores.get_mut(&self.store_id) {
+                            store.driver.idle_seq = idle.then_some(store.driver.blocked_seq);
+                            // The end of an outside wait, of an external activity, or of work in
+                            // another Store does not poll this run, so it wakes the run to check
+                            // for idle again.
+                            if waits_for_idle && !idle {
+                                store.driver.outside_recheck = Some(cx.waker().clone());
+                            }
+                        }
+                        reached_idle = idle;
+                    }
+                    deadlocked = deadlocked
+                        && state.external_activities.is_empty()
+                        && state.stores.iter().all(|(store_id, store)| {
+                            *store_id == self.store_id
+                                || (store.activities.is_empty() && store.delegated.is_empty())
+                        });
+                    // Only work outside this Store's runtime can still wake the root. Its end does
+                    // not wake the root, so it wakes this run to check again.
+                    if only_root
+                        && !deadlocked
+                        && let Some(store) = state.stores.get_mut(&self.store_id)
+                    {
+                        store.driver.outside_recheck = Some(cx.waker().clone());
                     }
                 }
-                deadlocked = deadlocked
-                    && state.external_activities.is_empty()
-                    && state.stores.iter().all(|(store_id, store)| {
-                        *store_id == self.store_id
-                            || (store.activities.is_empty() && store.delegated.is_empty())
-                    });
-                // Only work outside this Store's runtime can still wake the root. Its end does
-                // not wake the root, so it wakes this run to check again.
-                if only_root
-                    && !deadlocked
-                    && let Some(store) = state.stores.get_mut(&self.store_id)
-                {
-                    store.driver.deadlock_recheck = Some(cx.waker().clone());
+                if deadlocked {
+                    return std::task::Poll::Ready(Err(wasmtime::Trap::AsyncDeadlock.into()));
                 }
+                // A probe waker can re-enter the owner state lock.
+                if blocked {
+                    self.guest_blocked.notify_waiters();
+                }
+                if reached_idle {
+                    self.idle_reached.notify_waiters();
+                }
+                if reached_idle && result.is_pending() && !repolled {
+                    repolled = true;
+                    continue;
+                }
+                return result;
             }
-            if deadlocked {
-                return std::task::Poll::Ready(Err(wasmtime::Trap::AsyncDeadlock.into()));
-            }
-            // A probe waker can re-enter the owner state lock.
-            if blocked {
-                self.guest_blocked.notify_waiters();
-            }
-            result
         }));
 
         // Keep policy in the same task as the Wasmtime driver: dropping this future drops both.
@@ -1368,7 +1486,7 @@ impl Drop for DelegatedActivity {
                     .insert(self.activity.clone(), ActivityClass::Unknown);
             }
             OwnerSuspension::invalidate(&mut state);
-            OwnerSuspension::take_deadlock_rechecks(&mut state)
+            OwnerSuspension::take_outside_rechecks(&mut state)
         };
         rechecks.into_iter().for_each(std::task::Waker::wake);
     }
@@ -1384,7 +1502,7 @@ impl Drop for RuntimeStore {
                         state.activities.remove(&activity.activity);
                     }
                     OwnerSuspension::invalidate(&mut state);
-                    OwnerSuspension::take_deadlock_rechecks(&mut state)
+                    OwnerSuspension::take_outside_rechecks(&mut state)
                 }
                 None => Vec::new(),
             }
@@ -1502,7 +1620,7 @@ impl RuntimeObserver for RuntimeStore {
                 ) {
                     state.activities.remove(&old.activity);
                     OwnerSuspension::invalidate(&mut state);
-                    let rechecks = OwnerSuspension::take_deadlock_rechecks(&mut state);
+                    let rechecks = OwnerSuspension::take_outside_rechecks(&mut state);
                     drop(state);
                     rechecks.into_iter().for_each(std::task::Waker::wake);
                     return;
@@ -1517,7 +1635,7 @@ impl RuntimeObserver for RuntimeStore {
                 if let Some(activity) = removed {
                     state.activities.remove(&activity.activity);
                     OwnerSuspension::invalidate(&mut state);
-                    let rechecks = OwnerSuspension::take_deadlock_rechecks(&mut state);
+                    let rechecks = OwnerSuspension::take_outside_rechecks(&mut state);
                     drop(state);
                     rechecks.into_iter().for_each(std::task::Waker::wake);
                 }

@@ -1005,15 +1005,6 @@ pub(super) fn replay_usage_tracker() -> LinearMemoryTracker {
     )
 }
 
-#[test]
-fn operator_authorized_invocation_guard_clears_mode_when_dropped() {
-    let active = Arc::new(AtomicBool::new(false));
-    let guard = OperatorAuthorizedOplogProcessorInvocationGuard::enter(&active);
-    assert!(active.load(Ordering::Acquire));
-    drop(guard);
-    assert!(!active.load(Ordering::Acquire));
-}
-
 fn network_permission(host: &str) -> PermissionTarget {
     PermissionTarget::Network(ClassPermissionTarget {
         verb: Some(NetworkVerb::Connect),

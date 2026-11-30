@@ -466,98 +466,431 @@ async fn invoke_observed<Ctx: WorkerCtx>(
 ) -> Result<InvokeResult, WorkerExecutorError> {
     let mut store = store.as_context_mut();
 
-    let records_at_return = recorder.is_some() && lowered.records_result_at_return();
+    let records_at_return = lowered.records_result_at_return();
+    if let Some(recorder) = recorder.filter(|_| records_at_return) {
+        return match InFlightInvocation::start(lowered, &mut store, instance).await {
+            Started::InFlight(in_flight) => {
+                in_flight.continue_at_return(&mut store, recorder).await
+            }
+            Started::Ended(result) => result,
+        };
+    }
+
     let LoweredInvocation {
         display_name,
         read_only_method,
         call,
     } = lowered;
-    let operator_authorized_oplog_processor =
-        matches!(&call, LoweredCall::ProcessOplogEntries { .. });
-
-    // The invocation start records the authority that admits any secret handles
-    // carried by the input. Materialize those handles only after that admission.
-    let call = match materialize_call(&mut store, call) {
-        Ok(call) => call,
-        Err(error) => {
-            store.data_mut().on_agent_invocation_finished().await;
-            return Err(error);
+    let (invocation_call, call, invocation_identity) =
+        InvocationCall::begin(&mut store, display_name, read_only_method, call).await?;
+    let display_name = invocation_call.display_name.clone();
+    let call_future = async {
+        invocation_identity?;
+        let result = dispatch_call(&mut store, instance, call, &display_name).await;
+        if let Some(idempotency_key) = stream_session {
+            // Returning a stream handle does not end its producer's invocation. Keep its
+            // authority and lane registration until production and tail work settle.
+            materialize_streaming_result(&mut store, result, &display_name, idempotency_key).await
+        } else {
+            result
         }
     };
-    let initializes = matches!(&call, PreparedCall::Initialize { .. });
-    let defers_producer_settlement = matches!(
-        &call,
-        PreparedCall::Invoke { expected_output, .. } if expected_output.uses_streams()
-    );
+    let call_outcome = std::panic::AssertUnwindSafe(call_future)
+        .catch_unwind()
+        .await;
+    invocation_call.end(&mut store, call_outcome).await
+}
 
-    let mut primary_body = match store
-        .data()
-        .durable_ctx()
-        .enter_primary_invocation_body()
-        .await
-    {
-        Ok(primary_body) => primary_body,
-        Err(error) => {
-            store.data_mut().on_agent_invocation_finished().await;
-            return Err(error);
-        }
-    };
+/// What an invocation call installs in the Store before its export runs, and removes when the
+/// call ends: the primary body, the invocation deadline, the read-only strictness, the
+/// operator's authorization of an oplog-processor batch, and the caller and ID of the call.
+struct InvocationCall {
+    /// The invocation of the call, which the loop focuses whenever it acts on the call.
+    key: crate::durable_host::InvocationKey,
+    display_name: String,
+    read_only: bool,
+    operator_authorized: bool,
+    defers_producer_settlement: bool,
+    primary_body: Option<crate::durable_host::PrimaryInvocationBody>,
+    deadline: Option<crate::durable_host::InvocationDeadline>,
+}
 
-    let manages_owner_execution_status = primary_body.is_some();
-    if manages_owner_execution_status {
-        store.data_mut().set_running();
-        store
+impl InvocationCall {
+    /// Prepares the call of the invocation the loop runs, and gives back its prepared export
+    /// call and the result of installing its invocation ID, which the export call must check
+    /// before it runs. A call that fails to prepare ends the invocation's bookkeeping and
+    /// returns the failure.
+    async fn begin<Ctx: WorkerCtx>(
+        store: &mut StoreContextMut<'_, Ctx>,
+        display_name: String,
+        read_only_method: Option<String>,
+        call: LoweredCall,
+    ) -> Result<(Self, PreparedCall, Result<(), WorkerExecutorError>), WorkerExecutorError> {
+        let operator_authorized = matches!(&call, LoweredCall::ProcessOplogEntries { .. });
+
+        // The invocation start records the authority that admits any secret handles
+        // carried by the input. Materialize those handles only after that admission.
+        let call = match materialize_call(store, call) {
+            Ok(call) => call,
+            Err(error) => {
+                store.data_mut().on_agent_invocation_finished().await;
+                return Err(error);
+            }
+        };
+        let defers_producer_settlement = matches!(
+            &call,
+            PreparedCall::Invoke { expected_output, .. } if expected_output.uses_streams()
+        );
+
+        let primary_body = match store
             .data()
-            .get_public_state()
-            .worker()
-            .publish_interrupt_queued_before_running()
-            .await;
+            .durable_ctx()
+            .enter_primary_invocation_body()
+            .await
+        {
+            Ok(primary_body) => primary_body,
+            Err(error) => {
+                store.data_mut().on_agent_invocation_finished().await;
+                return Err(error);
+            }
+        };
+
+        let manages_owner_execution_status = primary_body.is_some();
+        if manages_owner_execution_status {
+            store.data_mut().set_running();
+            store
+                .data()
+                .get_public_state()
+                .worker()
+                .publish_interrupt_queued_before_running()
+                .await;
+        }
+
+        // Arm the optional per-invocation wall-clock deadline (`limits.max_invocation_duration`).
+        // When it fires, a synthetic interrupt wakes every cooperative host park point and traps
+        // executing wasm via the epoch callback; the resulting `InvokeResult::Interrupted` is
+        // converted at the end of the call into a typed timeout failure, so the timeout follows
+        // the normal `TrapType::Error` retry handling instead of leaving the worker externally
+        // `Interrupted`. An invocation that records its result at the export's return disarms
+        // it there.
+        let deadline = Some(store.data().durable_ctx().arm_invocation_deadline());
+
+        // If the invocation targets a read-only AgentMethod, enable the read-only invocation
+        // strictness for the duration of the call. The end of the call restores the mode on
+        // every exit path: normal `Ok` / `Err` returns from the wasmtime call site as well as
+        // panics that unwind through the call. This is the only place where strictness is
+        // enabled.
+        let read_only = read_only_method.is_some();
+        if let Some(method_name) = read_only_method {
+            store.data_mut().enter_read_only_mode(method_name);
+        }
+        if operator_authorized {
+            store
+                .data_mut()
+                .durable_ctx_mut()
+                .authorize_loop_invocation_by_operator(true);
+        }
+
+        let invocation_caller = call.caller();
+        let durable_ctx = store.data_mut().durable_ctx_mut();
+        durable_ctx.set_invocation_caller(Some(invocation_caller));
+        let invocation_identity = durable_ctx.set_invocation_id(call.has_invocation_id());
+        let key = durable_ctx.invocation_key();
+        Ok((
+            Self {
+                key,
+                display_name,
+                read_only,
+                operator_authorized,
+                defers_producer_settlement,
+                primary_body,
+                deadline,
+            },
+            call,
+            invocation_identity,
+        ))
     }
 
-    // Arm the optional per-invocation wall-clock deadline (`limits.max_invocation_duration`).
-    // When it fires, a synthetic interrupt wakes every cooperative host park point and traps
-    // executing wasm via the epoch callback; the resulting `InvokeResult::Interrupted` is
-    // converted below into a typed timeout failure, so the timeout follows the normal
-    // `TrapType::Error` retry handling instead of leaving the worker externally `Interrupted`.
-    // An invocation that records its result at the export's return disarms it there.
-    let mut deadline = Some(store.data().durable_ctx().arm_invocation_deadline());
+    /// Ends the call with `call_outcome`, the outcome of its export call: removes what
+    /// [`Self::begin`] installed, settles the schema producers and tool children of the call,
+    /// and turns a fired deadline into the timeout failure.
+    async fn end<Ctx: WorkerCtx>(
+        mut self,
+        store: &mut StoreContextMut<'_, Ctx>,
+        call_outcome: std::thread::Result<Result<InvokeResult, WorkerExecutorError>>,
+    ) -> Result<InvokeResult, WorkerExecutorError> {
+        let durable_ctx = store.data_mut().durable_ctx_mut();
+        durable_ctx.focus_invocation(self.key);
+        durable_ctx.set_invocation_caller(None);
+        let cleared_identity = durable_ctx.set_invocation_id(false);
+        durable_ctx.set_invocation_in_flight(self.key, false);
 
-    // If the invocation targets a read-only AgentMethod, enable the read-only invocation
-    // strictness for the duration of the call. We restore the mode on every exit path:
-    // normal `Ok` / `Err` returns from the wasmtime call site as well as panics that
-    // unwind through the call. This is the only place where strictness is enabled.
-    if let Some(method_name) = &read_only_method {
-        store.data_mut().enter_read_only_mode(method_name.clone());
+        if self.read_only {
+            store.data_mut().exit_read_only_mode();
+        }
+        if self.operator_authorized {
+            store
+                .data_mut()
+                .durable_ctx_mut()
+                .authorize_loop_invocation_by_operator(false);
+        }
+        cleared_identity?;
+
+        let mut call_result = match call_outcome {
+            Ok(result) => result,
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
+
+        if matches!(
+            &call_result,
+            Ok(InvokeResult::Interrupted {
+                interrupt_kind: InterruptKind::Jump,
+                ..
+            })
+        ) {
+            let ctx = store.data().durable_ctx();
+            ctx.begin_stream_runtime_teardown();
+            crate::durable_host::tool::fence_tool_operations_for_jump(store).await?;
+        }
+
+        let defers_producer_settlement = self.defers_producer_settlement;
+        // A result recorded at the export's return settled its producers at the end of its drain.
+        if !defers_producer_settlement
+            && !store.data().durable_ctx().result_recorded_at_return()
+            && matches!(&call_result, Ok(InvokeResult::Succeeded { .. }))
+            && store.data().check_interrupt().is_none()
+        {
+            store
+                .data_mut()
+                .durable_ctx_mut()
+                .settle_schema_producers(Ok(()));
+        }
+
+        let mut settled_schema_trap = false;
+        if let Ok(InvokeResult::Failed {
+            error: error @ (OplogAgentError::DeterministicTrap(_) | OplogAgentError::StackOverflow),
+            timed_out: false,
+            semantic_trap_retry_override: None,
+            ..
+        }) = &call_result
+            && store
+                .data()
+                .durable_ctx()
+                .selected_tool_owner_failure()
+                .is_none()
+            && store.data().check_interrupt().is_none()
+        {
+            store
+                .data_mut()
+                .durable_ctx_mut()
+                .settle_schema_producers(Err(error.to_string("")));
+            settled_schema_trap = true;
+        }
+
+        let output_watch = tokio_util::sync::CancellationToken::new();
+        let output_watch_guard = output_watch.clone().drop_guard();
+        let watch_schema_outputs = defers_producer_settlement
+            && !matches!(
+                &call_result,
+                Ok(InvokeResult::Interrupted {
+                    interrupt_kind: InterruptKind::Jump,
+                    ..
+                })
+            );
+        if watch_schema_outputs {
+            let outputs = store.data().durable_ctx().schema_output_drain_monitor()?;
+            let runtime = store.data().durable_ctx().runtime_suspension.clone();
+            crate::durable_host::stream_outcome::supervise_schema_outputs(
+                store,
+                outputs,
+                runtime,
+                output_watch,
+            )
+            .map_err(anyhow::Error::from)?;
+        }
+
+        if let Some(body) = self
+            .primary_body
+            .take_if(|body| body.invocation().is_some())
+        {
+            end_tool_parent(store, body, &mut call_result).await;
+        }
+
+        drop(output_watch_guard);
+        if watch_schema_outputs
+            && let Some(error) = store
+                .data()
+                .durable_ctx()
+                .schema_output_drain_monitor()?
+                .wait_for_failure()
+                .now_or_never()
+        {
+            apply_selected_owner_failure(
+                &mut call_result,
+                OwnerFailureWinner::Infrastructure(error),
+            );
+        }
+
+        if defers_producer_settlement
+            && let Ok(InvokeResult::Succeeded { consumed_fuel, .. }) = &call_result
+        {
+            let consumed_fuel = *consumed_fuel;
+            match run_guest_call_settled(store, async |accessor| {
+                crate::durable_host::stream_outcome::drain_schema_outputs(accessor).await
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error @ WorkerExecutorError::Interrupted { .. })) => {
+                    call_result =
+                        invoke_result_from_trap(store, consumed_fuel, wasmtime::Error::new(error))
+                            .await;
+                }
+                Ok(Err(error)) | Err(GuestCallSettlementError::Infrastructure(error)) => {
+                    call_result = Err(error);
+                }
+                Err(
+                    GuestCallSettlementError::Trap(error)
+                    | GuestCallSettlementError::Interrupted(error),
+                ) => {
+                    call_result = invoke_result_from_trap(store, consumed_fuel, error).await;
+                }
+            }
+        }
+
+        if settled_schema_trap
+            && matches!(
+                &call_result,
+                Ok(InvokeResult::Failed {
+                    error: OplogAgentError::DeterministicTrap(_) | OplogAgentError::StackOverflow,
+                    timed_out: false,
+                    semantic_trap_retry_override: None,
+                    ..
+                })
+            )
+            && store.data().check_interrupt().is_none()
+            && store
+                .data()
+                .durable_ctx()
+                .selected_tool_owner_failure()
+                .is_none()
+        {
+            // Settled schema lanes and trapped projections no longer require Store progress.
+            // Join before replay failure bookkeeping can finish their durable session.
+            let outputs = store.data().durable_ctx().schema_output_drain_monitor()?;
+            let interrupt = store.data().durable_ctx().create_interrupt_signal();
+            if let Err(error) = outputs.drain_interruptibly(interrupt).await {
+                call_result = Err(error);
+            }
+        }
+
+        store.data_mut().on_agent_invocation_finished().await;
+
+        apply_invocation_deadline(store, self.deadline, call_result).await
     }
-    let operator_authorization = operator_authorized_oplog_processor.then(|| {
+}
+
+/// How [`InFlightInvocation::start`] ended.
+enum Started {
+    /// The export runs as a task of the Store.
+    InFlight(InFlightInvocation),
+    /// The call failed before its export started, and ended with this result.
+    Ended(Result<InvokeResult, WorkerExecutorError>),
+}
+
+/// An invocation that records its result at the export's return (the constructor, or an agent
+/// method that uses no streams), from the start of its export until its continuation at the
+/// return.
+///
+/// The export runs as a task of the Store, so it progresses whenever the Store's event loop runs,
+/// also while the loop waits for the return of another invocation. The entry of the invocation
+/// stays open while it is in flight ([`crate::durable_host::execution_state::Invocations`]).
+struct InFlightInvocation {
+    call: InvocationCall,
+    export: InFlightExport,
+    /// The resource usage guard of the call. It covers the drain after the return too.
+    usage: Option<crate::services::linear_memory::GuestResourceUsageGuard>,
+}
+
+/// The export task of an invocation in flight, and the channel its result arrives on.
+enum InFlightExport {
+    Initialize(ExportReturn<Result<(), golem_agent::common::AgentError>>),
+    Invoke {
+        returned: ExportReturn<
+            Result<Option<core_wire::SchemaValueTree>, golem_agent::common::AgentError>,
+        >,
+        expected_output: Box<ExpectedInvokeOutput>,
+    },
+}
+
+type ExportReturn<T> = futures::channel::oneshot::Receiver<wasmtime::Result<T>>;
+
+impl InFlightInvocation {
+    /// Prepares the call of the invocation the loop runs and spawns its export as a task of the
+    /// Store. The export does not run until the Store's event loop runs.
+    async fn start<Ctx: WorkerCtx>(
+        lowered: LoweredInvocation,
+        store: &mut StoreContextMut<'_, Ctx>,
+        instance: &wasmtime::component::Instance,
+    ) -> Started {
+        let LoweredInvocation {
+            display_name,
+            read_only_method,
+            call,
+        } = lowered;
+        let (call, prepared, invocation_identity) =
+            match InvocationCall::begin(store, display_name, read_only_method, call).await {
+                Ok(begun) => begun,
+                Err(error) => return Started::Ended(Err(error)),
+            };
+        if let Err(error) = invocation_identity {
+            return Started::Ended(call.end(store, Ok(Err(error))).await);
+        }
         store
             .data_mut()
             .durable_ctx_mut()
-            .enter_operator_authorized_oplog_processor_invocation()
-    });
+            .set_invocation_in_flight(call.key, true);
+        match spawn_export(store, instance, call.key, prepared, &call.display_name).await {
+            Ok((export, usage)) => Started::InFlight(Self {
+                call,
+                export,
+                usage,
+            }),
+            Err(error) => Started::Ended(call.end(store, Ok(Err(error))).await),
+        }
+    }
 
-    let invocation_caller = call.caller();
-    let durable_ctx = store.data_mut().durable_ctx_mut();
-    durable_ctx.set_invocation_caller(Some(invocation_caller));
-    let invocation_identity = durable_ctx.set_invocation_id(call.has_invocation_id());
-    let call_future = async {
-        invocation_identity?;
-        let mut at_return_usage = None;
-        let mut result = dispatch_call(
-            &mut store,
-            instance,
-            call,
-            &display_name,
-            records_at_return.then_some(&mut at_return_usage),
-        )
-        .await;
-        if let Some(recorder) = recorder.filter(|_| records_at_return) {
+    /// Runs the Store's event loop until the export of the invocation returns, then records the
+    /// result through `recorder`, drains the invocation's background work, settles it and ends
+    /// its call ([`record_at_return_and_drain`]).
+    async fn continue_at_return<Ctx: WorkerCtx>(
+        self,
+        store: &mut StoreContextMut<'_, Ctx>,
+        recorder: &mut dyn ReturnRecorder<Ctx>,
+    ) -> Result<InvokeResult, WorkerExecutorError> {
+        let Self {
+            mut call,
+            export,
+            usage,
+        } = self;
+        store
+            .data_mut()
+            .durable_ctx_mut()
+            .focus_invocation(call.key);
+        let key = call.key;
+        let display_name = call.display_name.clone();
+        let initializes = matches!(export, InFlightExport::Initialize(_));
+        let deadline = &mut call.deadline;
+        let primary_body = &mut call.primary_body;
+        let call_future = async {
+            let _usage = usage;
+            let mut result = export.finish(store, key, &display_name).await;
             // The export returned, unless the constructor returned an error, whose background
             // work drained before the result.
             let returned = matches!(&result, Ok(InvokeResult::Succeeded { .. }))
                 || (!initializes && matches!(&result, Ok(InvokeResult::MethodFailed { .. })));
             if returned {
-                stash_replayed_invocation_terminal(&mut store, &mut result).await;
+                stash_replayed_invocation_terminal(store, &mut result).await;
                 // Live, and at the replay tail, the tool children that run settle before the
                 // result is recorded, so that their failures still fail the invocation. Replay
                 // that read the recorded terminal consumed their entries already: they lie
@@ -570,183 +903,24 @@ async fn invoke_observed<Ctx: WorkerCtx>(
                         .as_ref()
                         .and_then(|body| body.invocation().cloned())
                 {
-                    settle_tool_children_before_result(&mut store, parent, &mut result).await;
+                    settle_tool_children_before_result(store, parent, &mut result).await;
                 }
             }
             record_at_return_and_drain(
-                &mut store,
+                store,
                 &display_name,
                 result,
                 recorder,
-                &mut deadline,
-                &mut primary_body,
+                deadline,
+                primary_body,
             )
             .await
-        } else if let Some(idempotency_key) = stream_session {
-            // Returning a stream handle does not end its producer's invocation. Keep its
-            // authority and lane registration until production and tail work settle.
-            materialize_streaming_result(&mut store, result, &display_name, idempotency_key).await
-        } else {
-            result
-        }
-    };
-
-    let call_outcome = std::panic::AssertUnwindSafe(call_future)
-        .catch_unwind()
-        .await;
-    let durable_ctx = store.data_mut().durable_ctx_mut();
-    durable_ctx.set_invocation_caller(None);
-    durable_ctx.set_invocation_id(false)?;
-
-    if read_only_method.is_some() {
-        store.data_mut().exit_read_only_mode();
+        };
+        let call_outcome = std::panic::AssertUnwindSafe(call_future)
+            .catch_unwind()
+            .await;
+        call.end(store, call_outcome).await
     }
-    drop(operator_authorization);
-
-    let mut call_result = match call_outcome {
-        Ok(result) => result,
-        Err(payload) => std::panic::resume_unwind(payload),
-    };
-
-    if matches!(
-        &call_result,
-        Ok(InvokeResult::Interrupted {
-            interrupt_kind: InterruptKind::Jump,
-            ..
-        })
-    ) {
-        let ctx = store.data().durable_ctx();
-        ctx.begin_stream_runtime_teardown();
-        crate::durable_host::tool::fence_tool_operations_for_jump(&mut store).await?;
-    }
-
-    // A result recorded at the export's return settled its producers at the end of its drain.
-    if !defers_producer_settlement
-        && !store.data().durable_ctx().result_recorded_at_return()
-        && matches!(&call_result, Ok(InvokeResult::Succeeded { .. }))
-        && store.data().check_interrupt().is_none()
-    {
-        store
-            .data_mut()
-            .durable_ctx_mut()
-            .settle_schema_producers(Ok(()));
-    }
-
-    let mut settled_schema_trap = false;
-    if let Ok(InvokeResult::Failed {
-        error: error @ (OplogAgentError::DeterministicTrap(_) | OplogAgentError::StackOverflow),
-        timed_out: false,
-        semantic_trap_retry_override: None,
-        ..
-    }) = &call_result
-        && store
-            .data()
-            .durable_ctx()
-            .selected_tool_owner_failure()
-            .is_none()
-        && store.data().check_interrupt().is_none()
-    {
-        store
-            .data_mut()
-            .durable_ctx_mut()
-            .settle_schema_producers(Err(error.to_string("")));
-        settled_schema_trap = true;
-    }
-
-    let output_watch = tokio_util::sync::CancellationToken::new();
-    let output_watch_guard = output_watch.clone().drop_guard();
-    let watch_schema_outputs = defers_producer_settlement
-        && !matches!(
-            &call_result,
-            Ok(InvokeResult::Interrupted {
-                interrupt_kind: InterruptKind::Jump,
-                ..
-            })
-        );
-    if watch_schema_outputs {
-        let outputs = store.data().durable_ctx().schema_output_drain_monitor()?;
-        let runtime = store.data().durable_ctx().runtime_suspension.clone();
-        crate::durable_host::stream_outcome::supervise_schema_outputs(
-            &mut store,
-            outputs,
-            runtime,
-            output_watch,
-        )
-        .map_err(anyhow::Error::from)?;
-    }
-
-    if let Some(body) = primary_body.take_if(|body| body.invocation().is_some()) {
-        end_tool_parent(&mut store, body, &mut call_result).await;
-    }
-
-    drop(output_watch_guard);
-    if watch_schema_outputs
-        && let Some(error) = store
-            .data()
-            .durable_ctx()
-            .schema_output_drain_monitor()?
-            .wait_for_failure()
-            .now_or_never()
-    {
-        apply_selected_owner_failure(&mut call_result, OwnerFailureWinner::Infrastructure(error));
-    }
-
-    if defers_producer_settlement
-        && let Ok(InvokeResult::Succeeded { consumed_fuel, .. }) = &call_result
-    {
-        let consumed_fuel = *consumed_fuel;
-        match run_guest_call_settled(&mut store, async |accessor| {
-            crate::durable_host::stream_outcome::drain_schema_outputs(accessor).await
-        })
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(error @ WorkerExecutorError::Interrupted { .. })) => {
-                call_result =
-                    invoke_result_from_trap(&mut store, consumed_fuel, wasmtime::Error::new(error))
-                        .await;
-            }
-            Ok(Err(error)) | Err(GuestCallSettlementError::Infrastructure(error)) => {
-                call_result = Err(error);
-            }
-            Err(
-                GuestCallSettlementError::Trap(error)
-                | GuestCallSettlementError::Interrupted(error),
-            ) => {
-                call_result = invoke_result_from_trap(&mut store, consumed_fuel, error).await;
-            }
-        }
-    }
-
-    if settled_schema_trap
-        && matches!(
-            &call_result,
-            Ok(InvokeResult::Failed {
-                error: OplogAgentError::DeterministicTrap(_) | OplogAgentError::StackOverflow,
-                timed_out: false,
-                semantic_trap_retry_override: None,
-                ..
-            })
-        )
-        && store.data().check_interrupt().is_none()
-        && store
-            .data()
-            .durable_ctx()
-            .selected_tool_owner_failure()
-            .is_none()
-    {
-        // Settled schema lanes and trapped projections no longer require Store progress.
-        // Join before replay failure bookkeeping can finish their durable session.
-        let outputs = store.data().durable_ctx().schema_output_drain_monitor()?;
-        let interrupt = store.data().durable_ctx().create_interrupt_signal();
-        if let Err(error) = outputs.drain_interruptibly(interrupt).await {
-            call_result = Err(error);
-        }
-    }
-
-    store.data_mut().on_agent_invocation_finished().await;
-
-    apply_invocation_deadline(&mut store, deadline, call_result).await
 }
 
 /// Ends the primary body's tool parent: releases its deferred tool admissions, waits for its tool
@@ -1709,6 +1883,49 @@ async fn run_guest_call_until_return<Ctx: WorkerCtx, R>(
     store: &mut StoreContextMut<'_, Ctx>,
     fun: impl AsyncFnOnce(&Accessor<Ctx>) -> R,
 ) -> Result<R, GuestCallSettlementError> {
+    run_event_loop_until(store, fun, true).await
+}
+
+/// Runs the Store's event loop until the agent is idle (D8) and no tail work is active: the
+/// drain of an invocation whose result was recorded at the export's return. A guest task still
+/// alive then waits only on in-guest state, such as a waiter that nothing wakes, which is not
+/// background work. Agent-level work, and the work of an earlier invocation that this
+/// invocation resumed, also end before the invocation settles, so every entry they record lies
+/// before its `AgentInvocationSettled`. A Store without a runtime observer drains every guest
+/// task instead.
+async fn run_until_idle<Ctx: WorkerCtx>(
+    store: &mut StoreContextMut<'_, Ctx>,
+) -> Result<(), GuestCallSettlementError> {
+    let Some(runtime) = store.data().durable_ctx().runtime_suspension.clone() else {
+        return run_guest_call_settled_at(
+            store,
+            async |_accessor| (),
+            SettlementDeadline::AfterResult,
+        )
+        .await;
+    };
+    let tracker = store.data().durable_ctx().tail_work_tracker();
+    let finalization = store.data().durable_ctx().entity_body_finalization.clone();
+    run_event_loop_until(
+        store,
+        async move |_accessor: &Accessor<Ctx>| {
+            finalization.begin();
+            runtime.idle(move || tracker.counts().total() == 0).await
+        },
+        false,
+    )
+    .await
+}
+
+/// Runs the Store's event loop until the root future `fun` resolves, with the attribution of
+/// the invocation the loop runs, leaving every other task in the Store. With
+/// `detect_deadlock`, a poll that blocks while the root is the only open activity of the Store
+/// traps with [`wasmtime::Trap::AsyncDeadlock`].
+async fn run_event_loop_until<Ctx: WorkerCtx, R>(
+    store: &mut StoreContextMut<'_, Ctx>,
+    fun: impl AsyncFnOnce(&Accessor<Ctx>) -> R,
+    detect_deadlock: bool,
+) -> Result<R, GuestCallSettlementError> {
     let runtime = store.data().durable_ctx().runtime_suspension.clone();
     let entity_invocation = store
         .data()
@@ -1734,7 +1951,7 @@ async fn run_guest_call_until_return<Ctx: WorkerCtx, R>(
     let result = match runtime {
         Some(runtime) => {
             runtime
-                .drive(future, entity_invocation.as_ref(), policy, true)
+                .drive(future, entity_invocation.as_ref(), policy, detect_deadlock)
                 .await
         }
         None => future.await,
@@ -1748,6 +1965,196 @@ async fn run_guest_call_until_return<Ctx: WorkerCtx, R>(
         None,
         interrupted,
     )
+}
+
+/// Spawns the export of `call`, the constructor or an agent method that uses no streams, as a
+/// task of the Store, and returns the channel its result arrives on with the resource usage
+/// guard of the call. The export does not run until the Store's event loop runs.
+///
+/// The task arms the export call with `invocation_key` and marks the invocation's export return,
+/// so the guest work it starts is attributed to the invocation. It certifies its own runtime
+/// activity as a root of the event-loop run, so suspension and deadlock detection treat it as the
+/// root of a plain `run_concurrent` call. Its guest and host work stays in the Store after the
+/// export returns, so a later run continues it: this is how a busy period of the agent runs as a
+/// series of event-loop runs.
+async fn spawn_export<Ctx: WorkerCtx>(
+    store: &mut StoreContextMut<'_, Ctx>,
+    instance: &wasmtime::component::Instance,
+    invocation_key: crate::durable_host::InvocationKey,
+    call: PreparedCall,
+    display_name: &str,
+) -> Result<
+    (
+        InFlightExport,
+        Option<crate::services::linear_memory::GuestResourceUsageGuard>,
+    ),
+    WorkerExecutorError,
+> {
+    let guest = load_agent_guest(store, instance)?;
+    let usage = prepare_metered_guest_call(store, display_name, false).await?;
+    let attribution = store.data().durable_ctx().attribution.clone();
+    let runtime = store.data().durable_ctx().runtime_suspension.clone();
+    let returned = attribution.export_returned(invocation_key);
+    let spawn_failed = |error: wasmtime::Error| WorkerExecutorError::runtime(format!("{error:#}"));
+    let export = match call {
+        PreparedCall::Initialize {
+            agent_type, input, ..
+        } => {
+            let (sender, receiver) = futures::channel::oneshot::channel();
+            store
+                .as_context_mut()
+                .spawn(async move |accessor: &Accessor<Ctx>| {
+                    if let (Some(runtime), Some(activity)) = (&runtime, accessor.runtime_activity())
+                    {
+                        runtime.certify_root(activity);
+                    }
+                    let call = returned.observe(attribution.armed(
+                        invocation_key,
+                        guest.call_initialize(accessor, agent_type, input),
+                    ));
+                    let _ = sender.send(attribution.scoped(Some(invocation_key), call).await);
+                    Ok(())
+                })
+                .map_err(spawn_failed)?;
+            InFlightExport::Initialize(receiver)
+        }
+        PreparedCall::Invoke {
+            method_name,
+            input,
+            expected_output,
+            ..
+        } if !expected_output.uses_streams() => {
+            let (sender, receiver) = futures::channel::oneshot::channel();
+            store
+                .as_context_mut()
+                .spawn(async move |accessor: &Accessor<Ctx>| {
+                    if let (Some(runtime), Some(activity)) = (&runtime, accessor.runtime_activity())
+                    {
+                        runtime.certify_root(activity);
+                    }
+                    let call = returned.observe(attribution.armed(
+                        invocation_key,
+                        guest.call_invoke(accessor, method_name, input),
+                    ));
+                    let _ = sender.send(attribution.scoped(Some(invocation_key), call).await);
+                    Ok(())
+                })
+                .map_err(spawn_failed)?;
+            InFlightExport::Invoke {
+                returned: receiver,
+                expected_output,
+            }
+        }
+        _ => {
+            return Err(WorkerExecutorError::runtime(
+                "only the constructor and an agent method without streams record their result at the export's return",
+            ));
+        }
+    };
+    Ok((export, usage))
+}
+
+impl InFlightExport {
+    /// Runs the Store's event loop until the export returns, and maps its result into an
+    /// [`InvokeResult`]. The guest and host work the export started stays in the Store. A
+    /// constructor error is not recorded at the return, so its background work drains before
+    /// the failure is handled, as for every other unrecorded result.
+    async fn finish<Ctx: WorkerCtx>(
+        self,
+        store: &mut StoreContextMut<'_, Ctx>,
+        invocation_key: crate::durable_host::InvocationKey,
+        display_name: &str,
+    ) -> Result<InvokeResult, WorkerExecutorError> {
+        match self {
+            Self::Initialize(returned) => {
+                let result = run_until_export_returns(store, returned).await;
+                store
+                    .data_mut()
+                    .durable_ctx_mut()
+                    .apply_return_cut_off(invocation_key);
+                let result = match result {
+                    Ok(Ok(Err(wire_err))) => {
+                        match run_guest_call_settled(store, async |_accessor| ()).await {
+                            Ok(()) => Ok(Ok(Err(wire_err))),
+                            Err(error) => Err(error),
+                        }
+                    }
+                    other => other,
+                };
+                let consumed_fuel =
+                    finish_invocation_and_get_fuel_consumption(store, display_name).await?;
+                match result {
+                    Ok(Ok(Ok(()))) => Ok(InvokeResult::Succeeded {
+                        consumed_fuel,
+                        result: Box::new(AgentInvocationResult::AgentInitialization),
+                    }),
+                    Ok(Ok(Err(wire_err))) => invoke_result_from_agent_error(
+                        store,
+                        golem_common::model::agent::AgentInvocationKind::AgentInitialization,
+                        consumed_fuel,
+                        wire_err,
+                    ),
+                    Ok(Err(err))
+                    | Err(GuestCallSettlementError::Interrupted(err))
+                    | Err(GuestCallSettlementError::Trap(err)) => {
+                        invoke_result_from_trap::<Ctx>(store, consumed_fuel, err).await
+                    }
+                    Err(GuestCallSettlementError::Infrastructure(error)) => Err(error),
+                }
+            }
+            Self::Invoke {
+                returned,
+                expected_output,
+            } => {
+                let result = run_until_export_returns(store, returned).await;
+                store
+                    .data_mut()
+                    .durable_ctx_mut()
+                    .apply_return_cut_off(invocation_key);
+                let consumed_fuel =
+                    finish_invocation_and_get_fuel_consumption(store, display_name).await?;
+                match result {
+                    Ok(Ok(Ok(invoke_output))) => decode_invoke_output(store, invoke_output)
+                        .and_then(|output| {
+                            validate_invoke_output(display_name, &expected_output, &output)?;
+                            Ok(InvokeResult::Succeeded {
+                                consumed_fuel,
+                                result: Box::new(AgentInvocationResult::AgentMethod { output }),
+                            })
+                        }),
+                    Ok(Ok(Err(wire_err))) => invoke_result_from_agent_error(
+                        store,
+                        golem_common::model::agent::AgentInvocationKind::AgentMethod,
+                        consumed_fuel,
+                        wire_err,
+                    ),
+                    Ok(Err(err))
+                    | Err(GuestCallSettlementError::Interrupted(err))
+                    | Err(GuestCallSettlementError::Trap(err)) => {
+                        invoke_result_from_trap::<Ctx>(store, consumed_fuel, err).await
+                    }
+                    Err(GuestCallSettlementError::Infrastructure(error)) => Err(error),
+                }
+            }
+        }
+    }
+}
+
+/// Runs the Store's event loop until the export whose result arrives on `returned` returns. The
+/// run's root only waits for the result; the export's task, and every other task of the Store,
+/// progresses meanwhile and stays in the Store when the run returns.
+async fn run_until_export_returns<Ctx: WorkerCtx, T: Send + 'static>(
+    store: &mut StoreContextMut<'_, Ctx>,
+    returned: ExportReturn<T>,
+) -> Result<wasmtime::Result<T>, GuestCallSettlementError> {
+    run_guest_call_until_return(store, async |_accessor: &Accessor<Ctx>| {
+        returned.await.unwrap_or_else(|_| {
+            Err(wasmtime::Error::msg(
+                "the export task ended without the export's result",
+            ))
+        })
+    })
+    .await
 }
 
 /// In replay, after the export returned, waits with the event loop running for the recorded
@@ -1835,9 +2242,7 @@ async fn record_at_return_and_drain<Ctx: WorkerCtx>(
     if let Err(error) = store.data_mut().ensure_fuel(current_level) {
         return Err(resource_capacity_error(agent_mode, error));
     }
-    let drained =
-        run_guest_call_settled_at(store, async |_accessor| (), SettlementDeadline::AfterResult)
-            .await;
+    let drained = run_until_idle(store).await;
     let mut ended = Ok(result);
     if let Some(body) = primary_body.take_if(|body| body.invocation().is_some()) {
         end_tool_parent(store, body, &mut ended).await;
@@ -1947,122 +2352,18 @@ fn unrecorded_at_return<Ctx: WorkerCtx>(
 /// `golem:api/load-snapshot`, or `golem:api/oplog-processor`) and maps its
 /// typed result into an [`InvokeResult`].
 ///
-/// With `at_return_usage`, the constructor and an agent method with a non-streaming result run
-/// until the export returns and leave their background work in the Store; the caller records the
-/// result and drains it ([`record_at_return_and_drain`]). They leave the resource usage guard of
-/// the call in `at_return_usage`, so that it covers the drain. Every other call drains its
-/// background work before it returns its result.
+/// The call drains its background work before it returns its result. The constructor and an
+/// agent method that uses no streams, when their result is recorded at the export's return, run
+/// through [`InFlightInvocation`] instead.
 async fn dispatch_call<Ctx: WorkerCtx>(
     store: &mut StoreContextMut<'_, Ctx>,
     instance: &wasmtime::component::Instance,
     call: PreparedCall,
     display_name: &str,
-    at_return_usage: Option<&mut Option<crate::services::linear_memory::GuestResourceUsageGuard>>,
 ) -> Result<InvokeResult, WorkerExecutorError> {
     let attribution = store.data().durable_ctx().attribution.clone();
     let invocation_key = store.data().durable_ctx().invocation_key();
     match call {
-        PreparedCall::Initialize {
-            agent_type, input, ..
-        } if at_return_usage.is_some() => {
-            let guest = load_agent_guest(store, instance)?;
-            *at_return_usage.expect("the guard checked the usage slot") =
-                prepare_metered_guest_call(store, display_name, false).await?;
-            let returned = attribution.export_returned(invocation_key);
-            let result = run_guest_call_until_return(store, async |accessor| {
-                returned
-                    .observe(attribution.armed(
-                        invocation_key,
-                        guest.call_initialize(accessor, agent_type, input),
-                    ))
-                    .await
-            })
-            .await;
-            store
-                .data_mut()
-                .durable_ctx_mut()
-                .apply_return_cut_off(invocation_key);
-            // A constructor error is not recorded at the return, so its background work drains
-            // before the failure is handled, as for every other unrecorded result.
-            let result = match result {
-                Ok(Ok(Err(wire_err))) => {
-                    match run_guest_call_settled(store, async |_accessor| ()).await {
-                        Ok(()) => Ok(Ok(Err(wire_err))),
-                        Err(error) => Err(error),
-                    }
-                }
-                other => other,
-            };
-            let consumed_fuel =
-                finish_invocation_and_get_fuel_consumption(store, display_name).await?;
-            match result {
-                Ok(Ok(Ok(()))) => Ok(InvokeResult::Succeeded {
-                    consumed_fuel,
-                    result: Box::new(AgentInvocationResult::AgentInitialization),
-                }),
-                Ok(Ok(Err(wire_err))) => invoke_result_from_agent_error(
-                    store,
-                    golem_common::model::agent::AgentInvocationKind::AgentInitialization,
-                    consumed_fuel,
-                    wire_err,
-                ),
-                Ok(Err(err))
-                | Err(GuestCallSettlementError::Interrupted(err))
-                | Err(GuestCallSettlementError::Trap(err)) => {
-                    invoke_result_from_trap::<Ctx>(store, consumed_fuel, err).await
-                }
-                Err(GuestCallSettlementError::Infrastructure(error)) => Err(error),
-            }
-        }
-        PreparedCall::Invoke {
-            method_name,
-            input,
-            expected_output,
-            ..
-        } if !expected_output.uses_streams() && at_return_usage.is_some() => {
-            let guest = load_agent_guest(store, instance)?;
-            *at_return_usage.expect("the guard checked the usage slot") =
-                prepare_metered_guest_call(store, display_name, false).await?;
-            let returned = attribution.export_returned(invocation_key);
-            let result = run_guest_call_until_return(store, async |accessor| {
-                returned
-                    .observe(attribution.armed(
-                        invocation_key,
-                        guest.call_invoke(accessor, method_name, input),
-                    ))
-                    .await
-            })
-            .await;
-            store
-                .data_mut()
-                .durable_ctx_mut()
-                .apply_return_cut_off(invocation_key);
-            let consumed_fuel =
-                finish_invocation_and_get_fuel_consumption(store, display_name).await?;
-            match result {
-                Ok(Ok(Ok(invoke_output))) => {
-                    decode_invoke_output(store, invoke_output).and_then(|output| {
-                        validate_invoke_output(display_name, &expected_output, &output)?;
-                        Ok(InvokeResult::Succeeded {
-                            consumed_fuel,
-                            result: Box::new(AgentInvocationResult::AgentMethod { output }),
-                        })
-                    })
-                }
-                Ok(Ok(Err(wire_err))) => invoke_result_from_agent_error(
-                    store,
-                    golem_common::model::agent::AgentInvocationKind::AgentMethod,
-                    consumed_fuel,
-                    wire_err,
-                ),
-                Ok(Err(err))
-                | Err(GuestCallSettlementError::Interrupted(err))
-                | Err(GuestCallSettlementError::Trap(err)) => {
-                    invoke_result_from_trap::<Ctx>(store, consumed_fuel, err).await
-                }
-                Err(GuestCallSettlementError::Infrastructure(error)) => Err(error),
-            }
-        }
         PreparedCall::Initialize {
             agent_type, input, ..
         } => {

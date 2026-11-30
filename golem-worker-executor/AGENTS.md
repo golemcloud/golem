@@ -58,8 +58,10 @@ background work drains first, within both `max_invocation_duration` and
 `tail_work_settle_timeout`, and the error then takes the constructor's fatal path with no
 `awaits_settlement` terminal. Tool children that already run, or need no admission,
 settle before the result is recorded, and their failure fails the invocation. The background work
-of that invocation (spawned guest tasks, active store tasks, retained durable calls) then drains,
-bounded by neither `max_invocation_duration` nor `tail_work_settle_timeout`; capable tool children
+of that invocation (spawned guest tasks, active store tasks, retained durable calls) then drains
+until the agent is idle (D8, `RuntimeStore::idle`), bounded by neither
+`max_invocation_duration` nor `tail_work_settle_timeout`; a guest task that waits only on in-guest
+state does not hold the drain; capable tool children
 staged until their parent ends are admitted at the end of the drain (`end_tool_parent`) and settle
 before `AgentInvocationSettled`. The end of the drain records the hint
 `AgentInvocationSettled { invocation_id, consumed_fuel }`, and only then does the next invocation

@@ -88,12 +88,24 @@ fn drive_blocked(
     runtime: &Arc<RuntimeStore>,
     kinds: &[RuntimeActivityKind],
 ) -> Option<wasmtime::Result<()>> {
+    drive_blocked_certifying(runtime, kinds, &[])
+}
+
+/// As [`drive_blocked`], certifying as roots the activities at the indices in `roots`.
+fn drive_blocked_certifying(
+    runtime: &Arc<RuntimeStore>,
+    kinds: &[RuntimeActivityKind],
+    roots: &[usize],
+) -> Option<wasmtime::Result<()>> {
     let run = runtime_run_ids(1)[0];
-    for (activity, kind) in runtime_ids(kinds.len()).into_iter().zip(kinds) {
+    for (index, (activity, kind)) in runtime_ids(kinds.len()).into_iter().zip(kinds).enumerate() {
         runtime.observe(RuntimeObservation::ActivityStarted {
             activity,
             kind: *kind,
         });
+        if roots.contains(&index) {
+            runtime.certify_root(activity);
+        }
     }
     let block = std::future::poll_fn(|_| {
         let generation = {
@@ -111,6 +123,145 @@ fn drive_blocked(
     runtime.drive(block, None, None, true).now_or_never()
 }
 
+/// Waits in [`RuntimeStore::idle`] with a `quiet` check that returns `quiet`, starts `kinds`
+/// (certifying as roots the activities at the indices in `roots`), drives one poll that blocks,
+/// without deadlock detection, and says whether that poll woke the wait.
+fn idle_after_a_blocked_poll_with(
+    runtime: &Arc<RuntimeStore>,
+    kinds: &[RuntimeActivityKind],
+    roots: &[usize],
+    quiet: bool,
+) -> bool {
+    let mut idle = Box::pin(runtime.idle(move || quiet));
+    assert!(
+        idle.as_mut().now_or_never().is_none(),
+        "a run that has not blocked is not idle"
+    );
+    let run = runtime_run_ids(1)[0];
+    for (index, (activity, kind)) in runtime_ids(kinds.len()).into_iter().zip(kinds).enumerate() {
+        runtime.observe(RuntimeObservation::ActivityStarted {
+            activity,
+            kind: *kind,
+        });
+        if roots.contains(&index) {
+            runtime.certify_root(activity);
+        }
+    }
+    guest_block(runtime, run);
+    idle.as_mut().now_or_never().is_some()
+}
+
+fn idle_after_a_blocked_poll(
+    runtime: &Arc<RuntimeStore>,
+    kinds: &[RuntimeActivityKind],
+    roots: &[usize],
+) -> bool {
+    idle_after_a_blocked_poll_with(runtime, kinds, roots, true)
+}
+
+#[test]
+fn an_idle_owner_whose_quiet_check_fails_does_not_wake_the_wait() {
+    let runtime = RuntimeStore::new(OwnerSuspension::new());
+    assert!(
+        !idle_after_a_blocked_poll_with(&runtime, &[RuntimeActivityKind::Root], &[], false),
+        "an active store task that the quiet check counts keeps the drain open"
+    );
+}
+
+#[test]
+fn a_blocked_run_whose_only_other_activities_are_store_tasks_is_idle() {
+    let runtime = RuntimeStore::new(OwnerSuspension::new());
+    assert!(idle_after_a_blocked_poll(
+        &runtime,
+        &[
+            RuntimeActivityKind::Root,
+            RuntimeActivityKind::Background,
+            RuntimeActivityKind::Background,
+        ],
+        &[],
+    ));
+}
+
+#[test]
+fn an_active_import_transfer_or_guest_call_keeps_the_owner_busy() {
+    for kind in [
+        RuntimeActivityKind::Import,
+        RuntimeActivityKind::Transfer,
+        RuntimeActivityKind::GuestCall,
+        RuntimeActivityKind::WorkerFunction,
+        RuntimeActivityKind::StoreRetainingFiber,
+    ] {
+        let runtime = RuntimeStore::new(OwnerSuspension::new());
+        assert!(
+            !idle_after_a_blocked_poll(&runtime, &[RuntimeActivityKind::Root, kind], &[]),
+            "an open {kind:?} activity keeps the owner busy"
+        );
+    }
+}
+
+#[test]
+fn a_running_export_keeps_the_owner_busy() {
+    let runtime = RuntimeStore::new(OwnerSuspension::new());
+    assert!(
+        !idle_after_a_blocked_poll(
+            &runtime,
+            &[RuntimeActivityKind::Root, RuntimeActivityKind::Background],
+            &[1],
+        ),
+        "the task of an export that has not returned keeps the owner busy"
+    );
+}
+
+#[test]
+fn another_stores_activity_keeps_the_owner_busy() {
+    let owner = OwnerSuspension::new();
+    let runtime = RuntimeStore::new(owner.clone());
+    let other = RuntimeStore::new(owner);
+    other.observe(RuntimeObservation::ActivityStarted {
+        activity: runtime_ids(1)[0],
+        kind: RuntimeActivityKind::Background,
+    });
+    assert!(!idle_after_a_blocked_poll(
+        &runtime,
+        &[RuntimeActivityKind::Root],
+        &[]
+    ));
+}
+
+#[test]
+fn an_idle_block_of_an_earlier_run_does_not_make_a_new_run_idle() {
+    let runtime = RuntimeStore::new(OwnerSuspension::new());
+    assert!(idle_after_a_blocked_poll(
+        &runtime,
+        &[RuntimeActivityKind::Root],
+        &[]
+    ));
+    // The new run polls and does not block.
+    let run = runtime_run_ids(1)[0];
+    let polling = std::future::poll_fn(|_| {
+        let generation = {
+            let state = runtime.owner.state.lock().unwrap();
+            state.stores[&runtime.store_id].driver.generation as usize
+        };
+        runtime.observe(RuntimeObservation::DriverInvalidated {
+            run,
+            generation,
+            reason: RuntimeInvalidation::Poll,
+        });
+        Poll::<wasmtime::Result<()>>::Pending
+    });
+    assert!(
+        runtime
+            .drive(polling, None, None, false)
+            .now_or_never()
+            .is_none()
+    );
+    assert!(
+        runtime.idle(|| true).now_or_never().is_none(),
+        "a new run is idle only after a blocked poll of its own"
+    );
+}
+
 #[test]
 fn a_blocked_run_with_only_its_root_open_is_a_deadlock() {
     let result = drive_blocked_with(&[RuntimeActivityKind::Root])
@@ -119,6 +270,23 @@ fn a_blocked_run_with_only_its_root_open_is_a_deadlock() {
     assert_eq!(
         error.downcast_ref::<wasmtime::Trap>(),
         Some(&wasmtime::Trap::AsyncDeadlock)
+    );
+}
+
+#[test]
+fn a_blocked_run_with_only_its_root_and_a_certified_export_task_open_is_a_deadlock() {
+    let kinds = [RuntimeActivityKind::Root, RuntimeActivityKind::Background];
+    let runtime = RuntimeStore::new(OwnerSuspension::new());
+    let result = drive_blocked_certifying(&runtime, &kinds, &[1])
+        .expect("a blocked run whose open activities are all roots does not wait");
+    let error = result.expect_err("a blocked run whose open activities are all roots fails");
+    assert_eq!(
+        error.downcast_ref::<wasmtime::Trap>(),
+        Some(&wasmtime::Trap::AsyncDeadlock)
+    );
+    assert!(
+        drive_blocked_with(&kinds).is_none(),
+        "an uncertified store task can still wake the root"
     );
 }
 
@@ -191,6 +359,69 @@ fn the_end_of_another_stores_last_activity_wakes_a_root_only_run_into_a_deadlock
             .expect_err("the woken run fails")
             .downcast_ref::<wasmtime::Trap>(),
         Some(&wasmtime::Trap::AsyncDeadlock)
+    );
+}
+
+#[test]
+fn the_end_of_another_stores_last_activity_wakes_a_draining_run_into_idle() {
+    struct CountingWaker(std::sync::atomic::AtomicUsize);
+    impl std::task::Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    let owner = OwnerSuspension::new();
+    let runtime = RuntimeStore::new(owner.clone());
+    let other = RuntimeStore::new(owner);
+    let other_import = runtime_ids(1)[0];
+    other.observe(RuntimeObservation::ActivityStarted {
+        activity: other_import,
+        kind: RuntimeActivityKind::Import,
+    });
+
+    let mut idle = Box::pin(runtime.idle(|| true));
+    assert!(idle.as_mut().now_or_never().is_none());
+    let run = runtime_run_ids(1)[0];
+    runtime.observe(RuntimeObservation::ActivityStarted {
+        activity: runtime_ids(1)[0],
+        kind: RuntimeActivityKind::Root,
+    });
+    let block = std::future::poll_fn(|_| {
+        let generation = {
+            let state = runtime.owner.state.lock().unwrap();
+            state.stores[&runtime.store_id].driver.generation as usize
+        };
+        runtime.observe(RuntimeObservation::DriverInvalidated {
+            run,
+            generation,
+            reason: RuntimeInvalidation::Poll,
+        });
+        runtime.observe(RuntimeObservation::DriverBlocked { run, generation });
+        Poll::<wasmtime::Result<()>>::Pending
+    });
+    let mut driven = Box::pin(runtime.drive(block, None, None, false));
+    let wakes = Arc::new(CountingWaker(std::sync::atomic::AtomicUsize::new(0)));
+    let waker = std::task::Waker::from(wakes.clone());
+    let mut cx = std::task::Context::from_waker(&waker);
+
+    assert!(driven.as_mut().poll(&mut cx).is_pending());
+    assert!(
+        idle.as_mut().now_or_never().is_none(),
+        "the other Store's open import keeps the owner busy"
+    );
+    other.observe(RuntimeObservation::ActivityFinished {
+        activity: other_import,
+    });
+    assert_eq!(
+        wakes.0.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the end of the other Store's import wakes the draining run"
+    );
+    assert!(driven.as_mut().poll(&mut cx).is_pending());
+    assert!(
+        idle.as_mut().now_or_never().is_some(),
+        "the woken run finds the owner idle"
     );
 }
 

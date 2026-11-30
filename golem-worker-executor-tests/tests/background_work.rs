@@ -1769,6 +1769,121 @@ async fn a_method_that_deadlocks_before_its_return_fails(
     Ok(())
 }
 
+/// A method whose background work waits only on in-guest state settles when the agent is idle,
+/// instead of failing with the async deadlock of its drain, and the next invocation of the
+/// serial agent starts. A later invocation wakes the waiter, which then calls the host and runs
+/// to its end before the agent is idle again. A restart replays all of it.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn background_work_waiting_on_guest_state_settles_at_idle(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agents = Agents::new(&executor, component, &context, "guest-waiter").await?;
+    let invoke = async |executor: &TestWorkerExecutor, method: &str| {
+        tokio::time::timeout(
+            RESULT_WAIT,
+            executor.invoke_and_await_agent(
+                &agents.component,
+                &agents.worker,
+                method,
+                data_value!(),
+            ),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("{method} did not return within {RESULT_WAIT:?}"))?
+    };
+
+    assert_eq!(
+        invoke(&executor, "leave_waiter")
+            .await?
+            .into_typed::<String>()?,
+        "returned"
+    );
+    let oplog = agents.await_settled(&executor, "leave_waiter").await?;
+    let left = method_starts(&oplog, "leave_waiter")[0];
+    assert_eq!(
+        agents.completions(&executor).await?,
+        0,
+        "the next invocation starts while the waiter waits"
+    );
+
+    assert_eq!(
+        invoke(&executor, "wake_waiters")
+            .await?
+            .into_typed::<u64>()?,
+        1
+    );
+    assert_eq!(
+        agents.completions(&executor).await?,
+        1,
+        "the woken waiter ran to its end before the next invocation started"
+    );
+    let oplog = executor
+        .get_oplog(&agents.worker_id, OplogIndex::INITIAL)
+        .await?;
+    let woke = method_starts(&oplog, "wake_waiters")[0];
+    let woke_started = oplog
+        .iter()
+        .find(|entry| {
+            matches!(
+                &entry.entry,
+                PublicOplogEntry::AgentInvocationStarted(params) if matches!(
+                    &params.invocation,
+                    PublicAgentInvocation::AgentMethodInvocation(call) if call.invocation_id == woke
+                )
+            )
+        })
+        .map(|entry| entry.oplog_index)
+        .expect("wake_waiters is started");
+    assert!(
+        settled_of(&oplog, &left)[0] < woke_started,
+        "leave_waiter settles before the next invocation starts"
+    );
+    assert!(
+        open_starts(&oplog, "monotonic-clock").is_empty(),
+        "the timer of the woken waiter has its terminal"
+    );
+    let woke_settled = settled_of(&oplog, &woke)[0];
+    let timer_entries = oplog
+        .iter()
+        .filter(|entry| match &entry.entry {
+            PublicOplogEntry::Start(params) => params.function_name.contains("monotonic-clock"),
+            _ => false,
+        })
+        .map(|entry| entry.oplog_index)
+        .collect::<Vec<_>>();
+    assert!(
+        !timer_entries.is_empty()
+            && timer_entries
+                .iter()
+                .all(|index| *index > woke_started && *index < woke_settled),
+        "the woken waiter's calls lie inside wake_waiters, before its settlement at \
+         {woke_settled}: {timer_entries:?}"
+    );
+
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    assert_eq!(
+        agents.completions(&executor).await?,
+        1,
+        "the restarted agent replays the waiter and its timer"
+    );
+    assert_each_settled_once(&executor, &agents.worker_id).await?;
+
+    drop(executor);
+    Ok(())
+}
+
 /// Every cancelled `get_promise_result` `Start`, which is the wait that `drop_unfinished_wait`
 /// dropped, with the indexes of all of its `Cancelled` entries.
 fn cancelled_promise_waits(

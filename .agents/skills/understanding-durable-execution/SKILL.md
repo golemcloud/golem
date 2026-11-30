@@ -351,7 +351,7 @@ Rules that follow from it:
 | Attribution | `durable_host/attribution.rs` | `InvocationKey`, the task-group hook, Golem's scoped value, arming of export calls |
 | Per-invocation state | `durable_host/execution_state.rs` | `Invocations` entries keyed by `InvocationKey`, `InvocationAuthority`, the loop-key fallback |
 | Tail work | `durable_host/tail_work.rs` | Keeps store tasks running until no durable work is active before the invocation settles: before `AgentInvocationSettled` after a result recorded at the return, before `AgentInvocationFinished` on the settled path |
-| Settlement | `worker/invocation.rs` | `record_at_return_and_drain`, `ReturnRecorder`, `SettlementDeadline::AfterResult`: the result at the export's return, then the unbounded drain and `AgentInvocationSettled` |
+| Settlement | `worker/invocation.rs` | `record_at_return_and_drain`, `ReturnRecorder`, `run_until_idle`: the result at the export's return, then the unbounded drain until the agent is idle (D8) and `AgentInvocationSettled` |
 | RPC | `durable_host/rpc/mod.rs` | Key derivation, first dispatch vs `MayExist`, replay claims, ephemeral target identity |
 | Worker | `worker/{mod.rs,invocation_loop.rs,lifecycle.rs,instance/mod.rs,status.rs}` | Queue persistence, dedupe, interrupt/resume/update decisions, eviction, retry decisions |
 | Owner wallet | `worker/owner_wallet.rs`, `worker/instance/mod.rs` | Generation-bound live wallet, recorded replay baseline and shared cursor installation |
@@ -2651,18 +2651,24 @@ ends in its first poll, such as one Wasmtime refused to enter, ran no guest code
 
 Per-invocation state lives in `InvocationExecutionState` entries of `Invocations`
 (`durable_host/execution_state.rs`): start index, invocation ID, caller, invocation context and
-current span, read-only strictness, retry point, per-invocation call counters, a tail-work count,
-the guest-trap retry scopes, and the invocation's `InvocationAuthority`. The `AgentLevel` entry
+current span, read-only strictness, whether the operator authorizes an oplog-processor batch,
+retry point, per-invocation call counters, a tail-work count, the guest-trap retry scopes, and the
+invocation's `InvocationAuthority`. The `AgentLevel` entry
 always exists. An entry is open from `Invocations::begin` to `Invocations::close`, which runs at
 the invocation's `AgentInvocationSettled` or at a terminal that settles it
 (`close_loop_invocation`); closing folds the entry into the `AgentLevel` entry, which then holds
-the state of the invocation that closed last. The loop runs one invocation at a time.
-`set_current_idempotency_key` calls `Invocations::begin`, which closes the loop's previous entry if
-it is still open and starts the new key from the `AgentLevel` entry (it copies the entry, but moves
+the state of the invocation that closed last. An entry is *in flight* from the start of its export
+call until the call ends (`set_invocation_in_flight`, set by `InFlightInvocation::start` in
+`worker/invocation.rs`). `set_current_idempotency_key` calls `Invocations::begin`, which closes
+every other open entry that is not in flight (an invocation that ended without a settlement that
+closed it), keeps the entries in flight open, and starts the new key from the `AgentLevel` entry
+(it copies the entry, but moves
 its authority), clears its tail-work count and trap retry scopes, and resets a reached final
 outcome; other fields persist until the loop overwrites them. Beginning the loop's key again after
 it closed reopens its folded state unchanged. Removing an entity scope begins `AgentLevel` again
-(`clear_current_idempotency_key`), which moves the authority back.
+(`clear_current_idempotency_key`), which moves the authority back. The loop's key names the
+invocation the loop acts on now: before the loop continues an invocation in flight at its
+export's return, or ends its call, it focuses that invocation (`focus_invocation`).
 `get_current_idempotency_key` returns the key of the entry the running code reads.
 `Invocations::key` falls back to the loop's key for unattributed work, agent-level work and work of
 a closed invocation, which keeps the serial loop's behaviour. `own_mut` gives no entry to
@@ -2897,17 +2903,51 @@ offline-replay controls, and `tests/tool_streaming/mod.rs` Git partial-download 
 
 A successful constructor and agent methods whose declared result contains no stream record their result at the
 export's return (`worker/invocation.rs::record_at_return_and_drain`, `ReturnRecorder`).
-`run_guest_call_until_return` drives the export call until the guest calls `task.return`; the invocation deadline is disarmed,
-and `AgentInvocationFinished` (or `AgentInvocationFailed`) is appended with `awaits_settlement`,
+The call is split in two. `InFlightInvocation::start` prepares the call (`InvocationCall::begin`:
+the primary body, the invocation deadline, read-only strictness, the operator flag, the caller)
+and spawns the export as a task of the Store (`spawn_export`), which runs only when the event loop
+runs. `InFlightInvocation::continue_at_return` runs the event loop until the guest calls
+`task.return` (`run_until_export_returns`); the export's task and its work stay in the Store, so
+the drain, a later event-loop run, continues them, and `InvocationCall::end` removes what the
+start installed. A busy period of the agent is a series of such runs, with
+the result recording, the `Settled` commit and admission done between them. The export's task
+certifies its runtime activity as a root (`RuntimeStore::certify_root`), so suspension and the
+deadlock check treat it as the root of the run. Then the invocation deadline is disarmed. Each
+invocation arms its own deadline (`InvocationDeadline`, a small `Armed`/`Fired`/`Disarmed` state
+machine); the Store counts the fired deadlines whose guards live, so arming or dropping one
+invocation's deadline never clears another's, and a fired one stops the agent like a trap.
+`AgentInvocationFinished` (or `AgentInvocationFailed`) is appended with `awaits_settlement`,
 committed and published. Same-key callers get the result now. Then the invocation's background
-work drains: spawned guest tasks, active store tasks and retained durable calls
-(`SettlementDeadline::AfterResult`). Tool children that already run, or need no admission,
+work drains: spawned guest tasks, active store tasks and retained durable calls. The drain
+(`run_until_idle`) runs the event loop until the agent is idle (D8): a blocked poll of the run
+finds no running export and no active import, host transfer, queued guest call, worker function
+or Store-retaining fiber in the Store, no open activity in another Store of the owner, and no
+active tail work (`RuntimeStore::idle`). The run wakes the drain only at such an idle blocked
+poll, never at a busy one: a drain woken at every block polls again, which invalidates the
+blocked run, and then the suspension policy never suspends a draining agent that waits on a
+timer or an RPC. At an idle block the driver polls once more at once, so the drain ends in that
+poll, with no scheduler round trip between the result and `Settled`. The end of work outside the
+Store (an outside wait, an external or delegated activity, an activity in another Store) does not
+poll the run, so it wakes a draining run to check again, as it does for the deadlock check
+(`outside_recheck`). A guest task that is still alive then waits only
+on in-guest state, such as a waiter nothing wakes: it is not background work, so the invocation
+settles and the task stays parked in the Store. Before D8 such a drain trapped with
+`AsyncDeadlock`. Agent-level work, and work of an earlier invocation that this one wakes, also end
+before `Settled`, so their entries lie before it and replay drives them in place. Settling on the
+invocation's own work alone, with idle as a separate gate after `Settled`, needs a rule for the
+`driver` of entries recorded between `Settled` and the next `Started`; it comes with overlap. A
+Store without a runtime observer drains every guest task (`SettlementDeadline::AfterResult`). Tool children that already run, or need no admission,
 settle before the result is recorded (`settle_tool_children_before_result`), and their failure
 fails the invocation; capable children staged until their parent ends are admitted at the end of
 the drain (`end_tool_parent`) and settle before `AgentInvocationSettled`. Neither
 `max_invocation_duration` nor `tail_work_settle_timeout` bounds the drain. Its end appends the hint
 `AgentInvocationSettled { invocation_id, consumed_fuel }` (`on_agent_invocation_settled`), and
-only then does the loop start the next invocation. When a live invocation of a durable agent
+only then does the loop start the next invocation. The admission policy picks it
+(`invocation_loop/admission.rs`): the first due pending invocation in arrival order decides, and
+while it waits no later one starts. A non-serial agent starts it while fewer than
+`limits.max_running_invocations_per_agent` run; a serial agent, and a manual update on any agent,
+only while the agent is idle. The serial loop selects only between invocations, so it always
+finds the agent idle. Monthly caps are checked when the selected invocation starts. When a live invocation of a durable agent
 ends its drain and the loop's next work is a due queued invocation, the hint stays in the oplog
 buffer and the `AgentInvocationStarted` commit of that invocation stores both, with one status
 fold that covers both in order (`Worker::defer_settlement_commit`). Until then the status shows

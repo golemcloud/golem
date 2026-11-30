@@ -351,15 +351,15 @@ impl InvocationAttribution {
             .is_some_and(ExportReturned::is_marked)
     }
 
-    /// Forgets the return signals of every invocation other than `key`, when the loop begins
-    /// `key`: the loop runs one invocation at a time, and work of an earlier invocation reads the
-    /// running invocation's entry.
-    pub(crate) fn retain_export_returned(&self, key: InvocationKey) {
+    /// Forgets the return signals of every invocation that `keep` does not keep, when the loop
+    /// begins an invocation: work of an invocation whose entry closed reads the entry of the
+    /// invocation the loop runs.
+    pub(crate) fn retain_export_returned(&self, keep: impl Fn(InvocationKey) -> bool) {
         self.state
             .lock()
             .unwrap()
             .returned
-            .retain(|existing, _| *existing == key);
+            .retain(|existing, _| keep(*existing));
     }
 
     /// Called from the Store's call hook on `CallHook::CallingHost`: whether the guest import

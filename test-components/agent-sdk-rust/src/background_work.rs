@@ -3,7 +3,7 @@ use golem_rust::agentic::spawn_local;
 use golem_rust::{
     PromiseId, agent_definition, agent_implementation, await_promise, create_promise,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 /// Counts the amounts other agents add, so tests count effects instead of echoes.
@@ -103,12 +103,23 @@ pub trait BackgroundWork {
         background: Option<PromiseId>,
     ) -> String;
 
+    /// Spawns background work and returns at once. The background work waits on a local
+    /// channel that only `wake_waiters` completes, so until then it waits on in-guest state
+    /// alone. Once woken, it waits for a timer of one millisecond and counts one completed
+    /// background run.
+    async fn leave_waiter(&self) -> String;
+
+    /// Completes the channels of the background work that `leave_waiter` left, and returns how
+    /// many it completed.
+    fn wake_waiters(&self) -> u64;
+
     /// The number of background runs that completed.
     fn completions(&self) -> u64;
 }
 
 struct BackgroundWorkImpl {
     completions: Rc<Cell<u64>>,
+    waiters: RefCell<Vec<futures::channel::oneshot::Sender<()>>>,
 }
 
 #[agent_implementation]
@@ -116,6 +127,7 @@ impl BackgroundWork for BackgroundWorkImpl {
     fn new(_name: String) -> Self {
         Self {
             completions: Rc::default(),
+            waiters: RefCell::default(),
         }
     }
 
@@ -226,6 +238,27 @@ impl BackgroundWork for BackgroundWorkImpl {
             _ = released => "released".to_string(),
             _ = timer => "timed out".to_string(),
         }
+    }
+
+    async fn leave_waiter(&self) -> String {
+        let (wake, woken) = futures::channel::oneshot::channel::<()>();
+        self.waiters.borrow_mut().push(wake);
+        let completions = self.completions.clone();
+        spawn_local(async move {
+            let _ = woken.await;
+            golem_rust::wasip3::clocks::monotonic_clock::wait_for(1_000_000).await;
+            completions.set(completions.get() + 1);
+        });
+        "returned".to_string()
+    }
+
+    fn wake_waiters(&self) -> u64 {
+        let waiters = std::mem::take(&mut *self.waiters.borrow_mut());
+        let count = waiters.len() as u64;
+        for waiter in waiters {
+            let _ = waiter.send(());
+        }
+        count
     }
 
     fn completions(&self) -> u64 {

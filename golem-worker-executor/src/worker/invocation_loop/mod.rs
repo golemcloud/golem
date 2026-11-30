@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::durable_host::replay_state::InvocationOverlap;
 use crate::durable_host::tool::operation::{OwnerFailureWinner, OwnerToolOperations};
 use crate::filesystem::sandbox::{SandboxFilesystem, SandboxFilesystemAdapter};
 use crate::filesystem_snapshot::AgentSnapshots;
@@ -116,6 +117,7 @@ macro_rules! agent_phase_span {
     };
 }
 
+mod admission;
 mod commands;
 mod inner;
 mod invocation;
@@ -125,6 +127,7 @@ mod startup;
 pub use startup::{EphemeralStart, ephemeral_inspection_may_start, ephemeral_start_decision};
 mod unload;
 
+use admission::{Admission, AdmissionPolicy, Occupancy};
 use commands::apply_delayed_retry_commands_after_unload;
 use commands::coalesce_delayed_retry_prefix;
 use commands::coalesce_filesystem_limit_update;
@@ -659,6 +662,27 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                 let PreparedAgent::Resident(mut agent) = prepared else {
                     unreachable!("aborted preparation must retain its retry decision");
                 };
+                let overlap = match &self.parent.parsed_agent_id {
+                    None => InvocationOverlap::of_agent_type(None),
+                    Some(agent_id) => InvocationOverlap::of_agent_type(
+                        agent
+                            .runtime
+                            .store
+                            .lock()
+                            .await
+                            .data()
+                            .component_metadata()
+                            .metadata
+                            .find_agent_type_by_name_ref(&agent_id.agent_type),
+                    ),
+                };
+                let admission_policy = AdmissionPolicy::new(
+                    self.parent
+                        .config()
+                        .limits
+                        .max_running_invocations_per_agent,
+                    overlap,
+                );
                 'resident: loop {
                     if !self.active.read().await.is_empty() {
                         Self::defer_wakeup(&mut deferred_wakeups, WorkerCommand::WorkAvailable);
@@ -691,6 +715,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                         invocations_since_snapshot: 0,
                         idle_snapshot_task: None,
                         filesystem_turn_used: false,
+                        admission_policy,
                         permit_state: &mut self.permit_state,
                         idle_since_millis: self.idle_since_millis.clone(),
                         worker_trace: self.worker_trace.clone(),
@@ -1279,6 +1304,9 @@ struct InnerInvocationLoop<'a, Ctx: WorkerCtx> {
     invocations_since_snapshot: u64,
     idle_snapshot_task: Option<JoinHandle<()>>,
     filesystem_turn_used: bool,
+    /// Which pending invocation starts next, from the running bound and the agent type's
+    /// `serial` flag in the running component revision.
+    admission_policy: AdmissionPolicy,
     /// Mutable reference to the concurrent-agent permit held by the outer
     /// `InvocationLoop`. Set to `None` when entering idle (releasing the
     /// permit back to the semaphore pool) and re-acquired on wake.
