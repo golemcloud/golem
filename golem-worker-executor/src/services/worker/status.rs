@@ -38,6 +38,11 @@ pub(super) const STATUS_REGIONS_FIELD: &str = "regions";
 /// Hash field holding `(failed_updates, successful_updates, component_revision_switches)`. Written
 /// only when they change.
 pub(super) const STATUS_UPDATES_FIELD: &str = "updates";
+type StatusUpdates = (
+    Vec<FailedUpdateRecord>,
+    Vec<SuccessfulUpdateRecord>,
+    Vec<(OplogIndex, ComponentRevision)>,
+);
 /// Hash field holding the hostname links of the agent's address lookups. Written only when they
 /// change.
 pub(super) const STATUS_RESOLVED_NAMES_FIELD: &str = "resolved-names";
@@ -377,11 +382,7 @@ pub(super) fn reassemble_cached_status(
     let mut core: Option<AgentStatusRecord> = None;
     let mut invocation_results: Option<InvocationResultMembership> = None;
     let mut regions: Option<(DeletedRegions, DeletedRegions)> = None;
-    let mut updates: Option<(
-        Vec<FailedUpdateRecord>,
-        Vec<SuccessfulUpdateRecord>,
-        Vec<(OplogIndex, ComponentRevision)>,
-    )> = None;
+    let mut updates: Option<StatusUpdates> = None;
     let mut received_card_transfers = ReceivedCardTransferIndex::default();
     let mut source_card_transfers = SourceCardTransferIndex::default();
     let mut entity_replay_progress = EntityReplayProgress::default();
@@ -397,14 +398,7 @@ pub(super) fn reassemble_cached_status(
         } else if name == STATUS_REGIONS_FIELD {
             regions = Some(decode::<(DeletedRegions, DeletedRegions)>(&bytes).ok()?);
         } else if name == STATUS_UPDATES_FIELD {
-            updates = Some(
-                decode::<(
-                    Vec<FailedUpdateRecord>,
-                    Vec<SuccessfulUpdateRecord>,
-                    Vec<(OplogIndex, ComponentRevision)>,
-                )>(&bytes)
-                .ok()?,
-            );
+            updates = Some(decode::<StatusUpdates>(&bytes).ok()?);
         } else if name == STATUS_RESOLVED_NAMES_FIELD {
             resolved_name_links = Some(decode(&bytes).ok()?);
         } else if name == STATUS_FOLLOWED_LOOKUPS_FIELD {
