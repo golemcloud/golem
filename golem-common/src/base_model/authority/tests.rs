@@ -327,6 +327,253 @@ fn an_operation_whose_parts_do_not_match_the_catalog_does_not_decode() {
     assert!(serde_json::from_value::<Operation>(json).is_err());
 }
 
+/// `agent()` with another agent ID, in the same environment.
+fn other_agent() -> AgentTarget {
+    AgentTarget {
+        agent_id: AgentId::from_parts(7, 0xb2),
+        ..agent()
+    }
+}
+
+/// The tool `admin`, in the environment of `tool()`.
+fn other_tool() -> ToolTarget {
+    ToolTarget {
+        tool_name: ToolName::try_from("admin").unwrap(),
+        ..tool()
+    }
+}
+
+/// `tool()` in another environment than `agent()`.
+fn tool_of_another_environment() -> ToolTarget {
+    ToolTarget {
+        environment_id: EnvironmentId(Uuid::from_u128(0xbad)),
+        ..tool()
+    }
+}
+
+fn agent_invocation() -> InvocationTarget {
+    InvocationTarget {
+        invocation_id: InvocationId(Uuid::from_u128(0x2b)),
+        owner: InvocationOwner::Agent(agent()),
+    }
+}
+
+fn account_target(id: u128) -> Target {
+    Target::Account(AccountTarget {
+        account_id: AccountId(Uuid::from_u128(id)),
+    })
+}
+
+/// Each linked operation, with parts that have what its links ask for, and the same parts with
+/// one target changed, so that a link fails.
+fn linked_operations() -> Vec<(CatalogOperation, Vec<OperationPart>, Vec<OperationPart>)> {
+    let send = |invocation: InvocationTarget| {
+        OperationPart::new(
+            InvocationVerb::Send,
+            Resource::None,
+            Target::Invocation(invocation),
+        )
+    };
+    let read = |invocation: InvocationTarget| {
+        OperationPart::new(
+            InvocationVerb::Read,
+            Resource::None,
+            Target::Invocation(invocation),
+        )
+    };
+    let exec = |agent: AgentTarget| {
+        OperationPart::new(AgentVerb::Exec, Resource::None, Target::Agent(agent))
+    };
+    let invoke_tool = |tool: ToolTarget| {
+        OperationPart::new(
+            ToolVerb::Invoke,
+            Resource::Command("run".to_string()),
+            Target::Tool(tool),
+        )
+    };
+    let invoke_agent = |agent: AgentTarget| {
+        OperationPart::new(
+            AgentVerb::Invoke,
+            Resource::Method("m".to_string()),
+            Target::Agent(agent),
+        )
+    };
+    let set_expiry = |account: Target| {
+        OperationPart::new(AccountVerb::SetOverrideExpiry, Resource::None, account)
+    };
+    let update_usage =
+        |account: Target| OperationPart::new(AccountUsageVerb::Update, Resource::None, account);
+    vec![
+        // Input to an invocation of tool `report`, with the repeated admission on tool `admin`.
+        (
+            CatalogOperation::SendToolInput,
+            vec![send(tool_invocation()), invoke_tool(tool())],
+            vec![send(tool_invocation()), invoke_tool(other_tool())],
+        ),
+        // Input to a hosted invocation of agent A, with `exec` on agent B.
+        (
+            CatalogOperation::SendHostedExecInput,
+            vec![send(agent_invocation()), exec(agent()), invoke_tool(tool())],
+            vec![
+                send(agent_invocation()),
+                exec(other_agent()),
+                invoke_tool(tool()),
+            ],
+        ),
+        // The same input, with a tool of another environment.
+        (
+            CatalogOperation::SendHostedExecInput,
+            vec![send(agent_invocation()), exec(agent()), invoke_tool(tool())],
+            vec![
+                send(agent_invocation()),
+                exec(agent()),
+                invoke_tool(tool_of_another_environment()),
+            ],
+        ),
+        // A retry of an invocation of agent A, with `invoke` on agent B.
+        (
+            CatalogOperation::RetryAgentInvocation,
+            vec![read(agent_invocation()), invoke_agent(agent())],
+            vec![read(agent_invocation()), invoke_agent(other_agent())],
+        ),
+        // A retry of an invocation of tool `report`, with `invoke` on tool `admin`.
+        (
+            CatalogOperation::RetryToolInvocation,
+            vec![read(tool_invocation()), invoke_tool(tool())],
+            vec![read(tool_invocation()), invoke_tool(other_tool())],
+        ),
+        // Hosted exec with the agent and the tool in different environments.
+        (
+            CatalogOperation::HostedExec,
+            vec![exec(agent()), invoke_tool(tool())],
+            vec![exec(agent()), invoke_tool(tool_of_another_environment())],
+        ),
+        // An override expiry on one account, with the usage update on another.
+        (
+            CatalogOperation::SetOverrideExpiry,
+            vec![
+                set_expiry(account_target(0xa1)),
+                update_usage(account_target(0xa1)),
+            ],
+            vec![
+                set_expiry(account_target(0xa1)),
+                update_usage(account_target(0xa2)),
+            ],
+        ),
+    ]
+}
+
+#[test]
+fn the_parts_of_one_operation_name_one_entity() {
+    for (operation, matched, mismatched) in linked_operations() {
+        let built = Operation::new(operation, matched).unwrap_or_else(|error| {
+            panic!("{operation} refused parts that name one entity: {error}")
+        });
+        assert_eq!(round_trip_json(&built), built);
+        assert_eq!(round_trip_desert(&built), built);
+
+        assert!(
+            matches!(
+                Operation::new(operation, mismatched.clone()),
+                Err(OperationShapeError::Link { .. })
+            ),
+            "{operation} accepted parts that name different entities"
+        );
+
+        // The JSON decoder refuses the same parts.
+        let mut json = serde_json::to_value(&built).unwrap();
+        json["parts"] = serde_json::to_value(&mismatched).unwrap();
+        assert!(
+            serde_json::from_value::<Operation>(json).is_err(),
+            "the JSON decoder accepted {operation} with parts that name different entities"
+        );
+
+        // So does the desert decoder.
+        let bytes = desert_rust::serialize_to_byte_vec(&OperationRecord {
+            name: operation,
+            parts: mismatched,
+        })
+        .unwrap();
+        assert!(
+            desert_rust::deserialize::<Operation>(&bytes).is_err(),
+            "the desert decoder accepted {operation} with parts that name different entities"
+        );
+    }
+
+    // The hosted-exec constructor checks the same link.
+    assert!(matches!(
+        Operation::hosted_exec(agent(), tool_of_another_environment(), "run".to_string()),
+        Err(OperationShapeError::Link {
+            link: PartLink::SameEnvironment(0, 1),
+            ..
+        })
+    ));
+}
+
+fn linked_parts(link: PartLink) -> (usize, usize) {
+    match link {
+        PartLink::OwnedBy(first, second)
+        | PartLink::SameEnvironment(first, second)
+        | PartLink::SameTarget(first, second) => (first, second),
+    }
+}
+
+#[test]
+fn every_link_compares_two_parts_of_the_kinds_that_it_names() {
+    for operation in CatalogOperation::ALL {
+        let shapes = operation.parts();
+        for link in operation.links() {
+            let (first, second) = linked_parts(*link);
+            assert!(
+                first < shapes.len() && second < shapes.len() && first != second,
+                "{operation}: {link:?} names a missing part"
+            );
+            let (first, second) = (shapes[first], shapes[second]);
+            let fits = match link {
+                PartLink::OwnedBy(..) => {
+                    matches!(first.targets, [TargetKind::Invocation])
+                        && match first.owners {
+                            [OwnerKind::Agent] => matches!(second.targets, [TargetKind::Agent]),
+                            [OwnerKind::Tool] => matches!(second.targets, [TargetKind::Tool]),
+                            _ => false,
+                        }
+                }
+                PartLink::SameEnvironment(..) => {
+                    matches!(first.targets, [TargetKind::Agent])
+                        && matches!(second.targets, [TargetKind::Tool])
+                }
+                PartLink::SameTarget(..) => first.targets == second.targets,
+            };
+            assert!(fits, "{operation}: {link:?} compares parts of other kinds");
+        }
+    }
+}
+
+#[test]
+fn every_part_of_an_operation_with_several_parts_is_linked_except_for_task_input() {
+    for operation in CatalogOperation::ALL {
+        let parts = operation.parts().len();
+        if parts < 2 || *operation == CatalogOperation::SendTaskInput {
+            continue;
+        }
+        let linked: BTreeSet<usize> = operation
+            .links()
+            .iter()
+            .flat_map(|link| {
+                let (first, second) = linked_parts(*link);
+                [first, second]
+            })
+            .collect();
+        assert_eq!(
+            linked,
+            (0..parts).collect::<BTreeSet<_>>(),
+            "{operation} has a part that no link reaches"
+        );
+    }
+    // No target holds the task's pending input promise, so the deciding service checks it.
+    assert!(CatalogOperation::SendTaskInput.links().is_empty());
+}
+
 #[test]
 fn grantors_keep_every_ancestor_and_presenting_token_through_json_and_desert() {
     let long_chain: Vec<CardId> = (0..300).map(|n| CardId(Uuid::from_u128(n))).collect();
@@ -988,7 +1235,8 @@ fn render_catalog() -> String {
     }
     out.push_str(
         "\n# Operations, in encoding order. A part is `class : verb [resource] @ targets`, \
-         with the allowed owner kinds in parentheses.\n",
+         with the allowed owner kinds in parentheses. After the parts, `linked by` names what \
+         the parts must have in common.\n",
     );
     for operation in CatalogOperation::ALL {
         let parts: Vec<String> = operation
@@ -1018,7 +1266,17 @@ fn render_catalog() -> String {
                 )
             })
             .collect();
-        out.push_str(&format!("{operation}: {}\n", parts.join(" ; ")));
+        let links: Vec<String> = operation
+            .links()
+            .iter()
+            .map(|link| kebab(format!("{link:?}")))
+            .collect();
+        let links = if links.is_empty() {
+            String::new()
+        } else {
+            format!(" ; linked by {}", links.join(", "))
+        };
+        out.push_str(&format!("{operation}: {}{links}\n", parts.join(" ; ")));
     }
     out
 }
