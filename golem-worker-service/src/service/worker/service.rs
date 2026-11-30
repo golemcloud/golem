@@ -999,11 +999,10 @@ impl WorkerService {
         let Ok(listing) = list_agents(component) else {
             return false;
         };
-        let authorizer =
-            CompatibilityAuthorizer::new(auth.clone(), Vec::new()).with_type_checks([(
-                agent_type.clone(),
-                vec![agent_type_check(component, agent_type)],
-            )]);
+        let authorizer = CompatibilityAuthorizer::new(auth, Vec::new()).with_type_checks([(
+            agent_type.clone(),
+            vec![agent_type_check(component, agent_type)],
+        )]);
         let request = self.entry_request(auth, listing);
         authorizer
             .scope(&request)
@@ -1834,11 +1833,10 @@ impl WorkerService {
                 .map(|(target, ..)| target.clone())
                 .collect::<Vec<_>>()
         } else {
-            let authorizer = CompatibilityAuthorizer::new(auth_ctx.clone(), Vec::new())
-                .with_row_checks(
-                    rows.iter()
-                        .map(|(target, check, ..)| (target.clone(), vec![check.clone()])),
-                );
+            let authorizer = CompatibilityAuthorizer::new(&auth_ctx, Vec::new()).with_row_checks(
+                rows.iter()
+                    .map(|(target, check, ..)| (target.clone(), vec![check.clone()])),
+            );
             let request = self.entry_request(&auth_ctx, listing);
             authorizer
                 .filter(

@@ -28,9 +28,10 @@ use std::collections::HashMap;
 
 /// Answers `decide` from the card checks that the call site makes today, for one authenticated
 /// request, until the switch to the new card model replaces it. Build one for each request: the
-/// checks name today's owners and resources, which the decision request does not hold.
-pub struct CompatibilityAuthorizer {
-    auth: AuthCtx,
+/// checks name today's owners and resources, which the decision request does not hold. It borrows
+/// the request's `AuthCtx`.
+pub struct CompatibilityAuthorizer<'a> {
+    auth: &'a AuthCtx,
     /// Today's checks for each part of the request's operation, in the order of the parts.
     checks: Vec<PartChecks>,
     /// Today's check of each row that a listing may return.
@@ -39,8 +40,8 @@ pub struct CompatibilityAuthorizer {
     type_checks: Vec<(AgentTypeName, Vec<PermissionTarget>)>,
 }
 
-impl CompatibilityAuthorizer {
-    pub fn new(auth: AuthCtx, checks: Vec<PartChecks>) -> Self {
+impl<'a> CompatibilityAuthorizer<'a> {
+    pub fn new(auth: &'a AuthCtx, checks: Vec<PartChecks>) -> Self {
         Self {
             auth,
             checks,
@@ -91,7 +92,7 @@ impl CompatibilityAuthorizer {
 
     /// The caller's card surface, or `None` for the system context, which today's checks allow.
     fn surface(&self) -> Option<&EffectiveSurface> {
-        match &self.auth {
+        match self.auth {
             AuthCtx::System => None,
             AuthCtx::User(user) => Some(&user.effective_surface),
             AuthCtx::Agent(agent) => Some(&agent.effective_surface),
@@ -101,7 +102,7 @@ impl CompatibilityAuthorizer {
 }
 
 #[async_trait]
-impl Authorizer for CompatibilityAuthorizer {
+impl Authorizer for CompatibilityAuthorizer<'_> {
     async fn decide(&self, request: &AuthorizationRequest) -> Decision {
         match self.surface() {
             None => Decision::Allow(Grantors::default()),
@@ -160,7 +161,7 @@ pub async fn decide_with_todays_checks(
     if auth.is_system() {
         return Ok(Grantors::default());
     }
-    let authorizer = CompatibilityAuthorizer::new(auth.clone(), checks);
+    let authorizer = CompatibilityAuthorizer::new(auth, checks);
     match authorizer.decide(&request).await {
         Decision::Allow(grantors) => Ok(grantors),
         Decision::Deny(_) => Err(authorizer.todays_error(&request)),
