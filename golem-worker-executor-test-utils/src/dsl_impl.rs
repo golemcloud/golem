@@ -77,6 +77,18 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::Streaming;
 use uuid::Uuid;
 
+/// An error with `message`, which keeps the executor error that `error` carries, so that a test
+/// can match its variant with `downcast_ref::<WorkerExecutorError>()`.
+fn typed_worker_error(
+    error: &golem_api_grpc::proto::golem::worker::v1::WorkerExecutionError,
+    message: String,
+) -> anyhow::Error {
+    match WorkerExecutorError::try_from(error.clone()) {
+        Ok(typed) => anyhow::Error::new(typed).context(message),
+        Err(_) => anyhow!(message),
+    }
+}
+
 fn proto_agent_key(key: &ParsedAgentKey) -> anyhow::Result<ProtoAgentKey> {
     AgentKey::new(key.agent_type.clone(), key.parameters.clone())
         .map_err(|err| anyhow!("Invalid agent key {key}: {err}"))?
@@ -370,9 +382,12 @@ impl TestWorkerExecutor {
                         .map(|reason| reason.as_str_name())
                         .unwrap_or("UNKNOWN");
                     terminal = Some(Err(match &rejected.worker_error {
-                        Some(worker_error) => anyhow!(
-                            "Agent invocation rejected ({reason}): {} ({worker_error:?})",
-                            rejected.error
+                        Some(worker_error) => typed_worker_error(
+                            worker_error,
+                            format!(
+                                "Agent invocation rejected ({reason}): {} ({worker_error:?})",
+                                rejected.error
+                            ),
                         ),
                         None => anyhow!("Agent invocation rejected ({reason}): {}", rejected.error),
                     }));
@@ -1293,9 +1308,10 @@ impl TestDsl for TestWorkerExecutor {
 
         match response.result {
             Some(update_worker_response::Result::Success(index)) => Ok(OplogIndex::from_u64(index)),
-            Some(update_worker_response::Result::Failure(error)) => {
-                Err(anyhow!("Failed to update worker: {error:?}"))
-            }
+            Some(update_worker_response::Result::Failure(error)) => Err(typed_worker_error(
+                &error,
+                format!("Failed to update worker: {error:?}"),
+            )),
             _ => Err(anyhow!("Failed to update worker: unknown error")),
         }
     }

@@ -37,7 +37,7 @@ inherit_test_dep!(
 );
 inherit_test_dep!(Tracing);
 
-/// E3d: a never-live fork whose last update fails stops for good: one `FailedUpdate`, no pending
+/// A never-live fork whose last update fails stops for good: one `FailedUpdate`, no pending
 /// update, and no instance is created after the failure. The target revision adds a key-value read
 /// to the core initializer that the fork's history recorded, so its replay diverges, and the store
 /// counts no read. Of two updates queued together, where the first fails, the second runs once in

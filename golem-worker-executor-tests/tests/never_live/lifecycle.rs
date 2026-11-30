@@ -146,7 +146,7 @@ async fn push_shards(
     Ok(())
 }
 
-/// E3 and E3b: never-live forks whose folded status is `Idle`, `Running` (cut inside an
+/// Never-live forks whose folded status is `Idle`, `Running` (cut inside an
 /// invocation) and `Interrupted` each report `Sandboxed` over that status, and each applies a
 /// first and a second automatic update to its own revision: one `SuccessfulUpdate` per update and
 /// no live entry. After the shard of the forks is revoked and assigned again, each applies a third.
@@ -270,7 +270,7 @@ async fn every_folded_status_of_a_never_live_fork_applies_updates_also_after_sha
     Ok(())
 }
 
-/// E3, the crash cases: the executor stops just before the outcome of a never-live fork's update
+/// The crash cases: the executor stops just before the outcome of a never-live fork's update
 /// reaches the oplog, and, separately, just after the outcome commits. After a real restart the
 /// fork holds exactly one outcome: the restarted executor applies the update that has none, and
 /// applies no update a second time.
@@ -343,7 +343,7 @@ async fn admissions(
         .collect())
 }
 
-/// E3c and the stop handoff, when the admission commits first: an automatic update requested
+/// The stop handoff, when the admission commits first: an automatic update requested
 /// while a never-live generation has prepared its instance for the previous update and has not
 /// taken its stop. The generation is released only after the second request returned, so its
 /// admission and its activation both precede the stop, and only the stop can apply the second
@@ -439,7 +439,7 @@ async fn the_activation_of_an_applied_update_accepts_only_its_own_outcome(
     Ok(())
 }
 
-/// E11: the mark is part of a fork request's identity. A never-live fork and an unmarked fork of
+/// The mark is part of a fork request's identity. A never-live fork and an unmarked fork of
 /// the same source, cut and target conflict in both orders; two concurrent opposite requests have
 /// one winner, whose mark the target carries; and a retry of a never-live request, as after a
 /// lost response, gives the same target, still not resumed.

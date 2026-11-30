@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! E1c and E27: the settlers of a never-live fork, and the end of its generation.
+//! The settlers of a never-live fork, and the end of its generation.
 
 use super::peers::TcpPeer;
 use super::{settled_update_outcomes, tip};
@@ -115,7 +115,7 @@ async fn peer_invocations(
         .count())
 }
 
-/// E1c: a source has three calls that do not end at the cut: an RPC call, an HTTP request and a
+/// A source has three calls that do not end at the cut: an RPC call, an HTTP request and a
 /// tool entity body that waits on a clock. A never-live fork of that cut, updated to its own
 /// revision, settles all three at the end of its replay: it writes one `SuccessfulUpdate`, no
 /// `End` or `Cancelled` for any incomplete `Start`, and no entry of the entity body. The HTTP
@@ -278,7 +278,7 @@ fn non_update_entries(oplog: &[PublicOplogEntryWithIndex], cut: OplogIndex) -> V
         .collect()
 }
 
-/// E27: the first update of a never-live fork ends its generation while work of that generation
+/// The first update of a never-live fork ends its generation while work of that generation
 /// still waits, and a second update queued with it runs in the next generation.
 ///
 /// `CustomDurability::cancel_pending_result` races a custom durable call against an HTTP request

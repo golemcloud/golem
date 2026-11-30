@@ -99,7 +99,7 @@ impl Cancels {
     }
 }
 
-/// GOL-2143 P10, the cancellation token: a source schedules an invocation and cancels it through
+/// The cancellation token: a source schedules an invocation and cancels it through
 /// its cancellation token. A never-live fork cut after the `Start` of the cancel, so that the
 /// cancel is incomplete, and one cut after its `End`, each write one `SuccessfulUpdate` and send no
 /// remote cancel. The control is the unmarked twin of the incomplete cut: it repairs the cancel,
@@ -179,7 +179,7 @@ async fn the_cancellation_token_of_a_never_live_fork_sends_no_remote_cancel(
     Ok(())
 }
 
-/// GOL-2143 P10, the future invoke result: a source starts an RPC call and cancels its future, so
+/// The future invoke result: a source starts an RPC call and cancels its future, so
 /// the live cancel sends one remote invocation cancellation. A never-live fork of the whole
 /// history replays the cancel, writes one `SuccessfulUpdate`, and sends no further cancellation
 /// and no RPC call.

@@ -1729,6 +1729,12 @@ mod read_only_violation_trap_tests {
             },
             WorkerExecutorError::InvocationCancelled,
             WorkerExecutorError::CannotCancelRunningInvocation,
+            WorkerExecutorError::AgentNeverLive {
+                agent_id: golem_common::model::AgentId::from_parts(7, 4),
+            },
+            WorkerExecutorError::NeverLiveEffectRefused {
+                boundary: "golem::rpc::wasm-rpc::invoke-and-await".to_string(),
+            },
         ] {
             let status: Status = expected.clone().into();
             assert_eq!(status.code(), tonic::Code::FailedPrecondition);

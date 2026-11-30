@@ -23,6 +23,7 @@ use golem_common::model::oplog::public_oplog_entry::FailedUpdateParams;
 use golem_common::model::oplog::{PublicOplogEntry, PublicOplogEntryWithIndex, UpdateFailureClass};
 use golem_common::model::{AgentStatus, OplogIndex, OwnedAgentId};
 use golem_common::{agent_key, data_value};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor::storage::keyvalue::fault_injecting::{
@@ -59,6 +60,10 @@ inherit_test_dep!(
 );
 inherit_test_dep!(
     #[tagged_as("host_api_tests")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("agent_sdk_rust")]
     PrecompiledComponent
 );
 inherit_test_dep!(
@@ -229,7 +234,7 @@ pub(crate) async fn unmarked_update(
         .remove(0))
 }
 
-/// E3d: asserts that an agent stopped for good after its updates: it is unloaded, holds no
+/// Asserts that an agent stopped for good after its updates: it is unloaded, holds no
 /// pending update, and ran exactly `generations` instances. A never-live agent starts only for a
 /// pending update, so once it is unloaded without one, no later instance can make the count
 /// higher. A never-live fork is not resumed, so each of its instances is the generation of one
@@ -416,6 +421,16 @@ fn live_entries(oplog: &[PublicOplogEntryWithIndex], after: OplogIndex) -> Vec<S
         .collect()
 }
 
+fn assert_never_live_refusal(error: &anyhow::Error) {
+    assert!(
+        matches!(
+            error.downcast_ref::<WorkerExecutorError>(),
+            Some(WorkerExecutorError::AgentNeverLive { .. })
+        ),
+        "{error:?}"
+    );
+}
+
 /// A never-live fork refuses invocations, shows the `Sandboxed` status, refuses a manual update,
 /// and replays its history on an automatic update to its own revision: one `SuccessfulUpdate`,
 /// no live work, and no further start. A fork of it is never-live too. An ordinary agent still
@@ -455,18 +470,22 @@ async fn a_never_live_fork_replays_an_update_to_its_own_revision_and_never_goes_
     )
     .await
     .expect_err("a never-live fork refuses an invocation");
-    assert!(
-        format!("{refused:#}").contains("never-live sandbox fork"),
-        "unexpected error: {refused:#}"
-    );
+    assert_never_live_refusal(&refused);
     let metadata = executor.get_worker_metadata(&fork).await?;
     assert_eq!(metadata.status, AgentStatus::Sandboxed);
     assert!(metadata.underlying_status.is_some());
 
-    executor
+    let refused = executor
         .manual_update_worker(&fork, component.revision, false)
         .await
         .expect_err("a never-live fork refuses a manual update");
+    assert!(
+        matches!(
+            refused.downcast_ref::<WorkerExecutorError>(),
+            Some(WorkerExecutorError::InvalidRequest { .. })
+        ),
+        "{refused:?}"
+    );
 
     let before_update = tip(&executor, &fork).await?;
     executor
@@ -501,6 +520,52 @@ async fn a_never_live_fork_replays_an_update_to_its_own_revision_and_never_goes_
             .into_typed::<u32>()?,
         11
     );
+    Ok(())
+}
+
+/// A never-live fork of a failed agent refuses an invocation as never-live: the mark is checked
+/// before the failed status it copied from its source.
+#[test]
+#[timeout("4m")]
+async fn a_never_live_fork_of_a_failed_agent_refuses_an_invocation_as_never_live(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let Fixture {
+        executor,
+        component,
+        ..
+    } = Fixture::start(last_unique_id, deps, agent_sdk_rust, Default::default()).await?;
+    let source = agent_key!("RustMethodFailure", "never-live-failed-source");
+    let source_id = executor.start_agent(&component.id, source.clone()).await?;
+    executor
+        .invoke_and_await_agent(&component, &source, "panic", data_value!())
+        .await
+        .expect_err("the source fails");
+    executor
+        .wait_for_status(&source_id, AgentStatus::Failed, Duration::from_secs(10))
+        .await?;
+
+    let fork = executor
+        .fork_worker_never_live(&source_id, tip(&executor, &source_id).await?)
+        .await?;
+    let metadata = executor.get_worker_metadata(&fork).await?;
+    assert_eq!(metadata.status, AgentStatus::Sandboxed);
+    assert_eq!(metadata.underlying_status, Some(AgentStatus::Failed));
+
+    let refused = crate::agent::invoke_and_await_agent_by_id(
+        &executor,
+        &component,
+        &fork,
+        None,
+        "value",
+        data_value!(),
+    )
+    .await
+    .expect_err("a never-live fork refuses an invocation");
+    assert_never_live_refusal(&refused);
     Ok(())
 }
 
@@ -577,7 +642,7 @@ async fn a_key_value_read_in_the_load_hook_of_a_never_live_fork_is_refused_as_no
     Ok(())
 }
 
-/// GOL-2143 P2: a recorded result is admitted. A source reads a key of the bucket
+/// A recorded result is admitted. A source reads a key of the bucket
 /// `snapshot-load` and the oplog records the read. A never-live fork cut after it, updated to its
 /// own revision, replays the recorded value: the store counts no further read and the update
 /// succeeds. The same read executing now is refused (see the load-hook test above).

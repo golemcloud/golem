@@ -128,11 +128,11 @@ async fn assert_settled_with_update_entries_only(
     ))
 }
 
-/// E14, and the socket half of E19, as Simon decided: a source made a P2 TCP connection and
+/// A source made a P2 TCP connection and
 /// sent a P2 UDP datagram to counting peers. The P2 TCP connect is a durable call that records
 /// its result. A never-live fork, updated to its own revision, replays that history without
 /// connecting and without sending, and writes exactly one `SuccessfulUpdate` and no other entry.
-/// A replayed P2 TCP session is admitted, as a replayed UDP session is (E21); a connect that
+/// A replayed P2 TCP session is admitted, as a replayed UDP session is; a connect that
 /// executes now stays refused. The control is an executor restart of the source, whose ordinary
 /// replay of the recorded connect restores the local address of the connection and makes no
 /// connection either.
@@ -214,7 +214,7 @@ async fn a_never_live_fork_replays_its_p2_sockets_without_reaching_a_peer(
     Ok(())
 }
 
-/// E18, as Simon decided: a source binds a P3 TCP socket on a loopback port and asks it to
+/// A source binds a P3 TCP socket on a loopback port and asks it to
 /// listen, which the socket rule refuses for every agent. A never-live fork updated to its own
 /// revision replays the bind and the listen and publishes no endpoint: a client's connect to the
 /// recorded port is refused, during and after the update. The update writes one
@@ -279,7 +279,7 @@ async fn a_replayed_p3_listen_of_a_never_live_fork_publishes_no_endpoint(
     Ok(())
 }
 
-/// E21, as Simon decided: a source binds a P2 UDP socket and receives one datagram, with no send
+/// A source binds a P2 UDP socket and receives one datagram, with no send
 /// and no connect. Its never-live fork, updated to its own revision while a test peer keeps
 /// sending fresh datagrams to the recorded port, replays the recorded receive: no fresh datagram
 /// reaches the fork's oplog, the replay does not wait for one, and the update writes one

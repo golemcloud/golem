@@ -9857,7 +9857,7 @@ async fn template_transfer_repaired_after_its_derived_child_reuses_the_child(
     Ok(())
 }
 
-/// E26: a source revokes a card of its wallet through the registry. A never-live fork cut after
+/// A source revokes a card of its wallet through the registry. A never-live fork cut after
 /// the revoke, updated to its own revision, reproduces the recorded revoke result: the registry
 /// sees no further revoke and no card creation, and the update succeeds. Recording the revoked
 /// cards in the local card cache is allowed, since it reaches no peer.

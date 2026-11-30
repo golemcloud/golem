@@ -1731,9 +1731,10 @@ impl PrivateDurableWorkerState {
     }
 
     /// Refuses a native operation that would reach a peer, such as a TCP connect or a name
-    /// lookup, for a never-live owner. It runs before the Wasmtime call on every path, historical
-    /// replay included, since the native operation is not a durable call: only its recorded
-    /// permission check replays.
+    /// lookup, for a never-live owner. The caller decides when the operation executes: a TCP
+    /// connect, a name lookup and an HTTP send call this only when the operation executes now,
+    /// after their recorded result replays; the quota throttle calls it on every path, because
+    /// a recorded throttle also schedules a `Resume` and suspends.
     pub(crate) fn refuse_native_peer_effect(
         &self,
         boundary: &str,

@@ -125,6 +125,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         status: &AgentStatusRecord,
     ) -> Result<(), WorkerExecutorError> {
         match &status.status {
+            // A never-live fork copies the status of its source. It refuses work because of its
+            // mark, not because of the failure or exit of the source.
+            AgentStatus::Failed | AgentStatus::Exited if status.never_live => {
+                Err(WorkerExecutorError::AgentNeverLive {
+                    agent_id: owned_agent_id.agent_id,
+                })
+            }
             AgentStatus::Failed => {
                 let error_and_retry_count =
                     Ctx::get_last_error_and_retry_count(deps, owned_agent_id, agent_mode, status)

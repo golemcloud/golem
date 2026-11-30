@@ -81,7 +81,7 @@ fn is_cancel_applied(record: &StreamSessionRecord) -> bool {
     matches!(record, StreamSessionRecord::ConsumerCancelApplied(_))
 }
 
-/// E10 and E16: a stream consumer drops its stream before its next host call, which records a
+/// A stream consumer drops its stream before its next host call, which records a
 /// cancellation intent for the producer, and then waits on a promise. A never-live fork cut right
 /// after the intent holds it unresolved. Across the fork, an update in a cold acquisition, a real
 /// executor restart, a second update, and the deletion of the fork, the fork sends no stream

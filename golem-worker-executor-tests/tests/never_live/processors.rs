@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! E13: the oplog processors of a never-live fork.
+//! The oplog processors of a never-live fork.
 
 use super::{settled_update_outcomes, tip};
 use crate::Tracing;
@@ -226,7 +226,7 @@ async fn processed(
     .map_err(|_| anyhow::anyhow!("no batch of {name}: {:?}", batch_sources(batches)))
 }
 
-/// E13: a source agent has an active oplog processor plugin, which a never-live fork copies with
+/// A source agent has an active oplog processor plugin, which a never-live fork copies with
 /// its `Create`. The processor receives the oplog of the source and of an unmarked fork, but
 /// nothing of the never-live fork: not at the fork, not during an automatic update, and not
 /// during a second update after a cold restart of the executor.

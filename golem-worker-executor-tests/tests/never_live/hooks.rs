@@ -187,16 +187,15 @@ struct Effect {
     refused: Option<&'static str>,
 }
 
-/// E9(a), E9(b), E9(c), E9(d), E14, E21, E23 and E24: each `HookEffect` source takes a
-/// snapshot, and a never-live fork of it, cut after the snapshot record, is updated to a newer
-/// revision with the same code. The record is the baseline, so the load hook runs and makes its
-/// effect: an HTTP request, an RPC call, a promise creation or completion, a card derivation, a
-/// P3 TCP connect, a P3 UDP send or a P3 UDP receive. Each update is refused as not replayable,
-/// and no effect reaches its peer, the promise store or the card service. Two sources, one with
-/// an HTTP and one with an RPC hook, first apply a manual update, so their baseline is the
-/// promoted snapshot of that update. The controls: a fork whose hook makes no effect replays,
-/// and unmarked forks of the HTTP, RPC and promise cuts fail by the read-only rule and reach no
-/// peer and no promise either.
+/// Each `HookEffect` source takes a snapshot, and a never-live fork of it, cut after the snapshot
+/// record, is updated to a newer revision with the same code. The record is the baseline, so the
+/// load hook runs and makes its effect: an HTTP request, an RPC call, a promise creation or
+/// completion, a card derivation, a P3 TCP connect, a P3 UDP send or a P3 UDP receive. Each update
+/// is refused as not replayable, and no effect reaches its peer, the promise store or the card
+/// service. Two sources, one with an HTTP and one with an RPC hook, first apply a manual update,
+/// so their baseline is the promoted snapshot of that update. The controls: a fork whose hook
+/// makes no effect replays, and unmarked forks of the HTTP, RPC and promise cuts fail by the
+/// read-only rule and reach no peer and no promise either.
 #[test]
 #[timeout("6m")]
 async fn the_effects_of_a_load_hook_of_a_never_live_fork_are_refused(
@@ -325,7 +324,7 @@ async fn the_effects_of_a_load_hook_of_a_never_live_fork_are_refused(
             if !effect.starts_with("promoted") {
                 assert!(failed.snapshot_assisted_details.is_some(), "{failed:?}");
             }
-            // E3d, the hook-refusal leg.
+            // A refused update stops the fork for good.
             assert_stopped_for_good(executor, &fork, 1).await
         };
         if let Err(error) = std::panic::AssertUnwindSafe(checked)
@@ -408,7 +407,7 @@ impl CardService for CountingCardService {
     }
 }
 
-/// E1: an HTTP request left incomplete by a real executor restart. A never-live fork cut after
+/// An HTTP request left incomplete by a real executor restart. A never-live fork cut after
 /// its `Start`, updated to its own revision, sends nothing, appends no `End`, and writes one
 /// `SuccessfulUpdate`. The control, an unmarked fork of the same cut, sends the request again.
 #[test]
@@ -451,7 +450,7 @@ async fn an_incomplete_http_request_of_a_never_live_fork_is_never_sent_again(
     Ok(())
 }
 
-/// E1b: the same for an incomplete RPC call: the never-live fork writes one `SuccessfulUpdate` and
+/// The same for an incomplete RPC call: the never-live fork writes one `SuccessfulUpdate` and
 /// calls no peer.
 #[test]
 #[timeout("4m")]
@@ -679,7 +678,7 @@ fn postgres_port(postgres: &DockerPostgresRdb) -> anyhow::Result<u16> {
     Ok(port.parse()?)
 }
 
-/// E17(a): a load hook that opens a PostgreSQL connection and begins a transaction. On a
+/// A load hook that opens a PostgreSQL connection and begins a transaction. On a
 /// never-live fork the transaction scope is refused: the database service gets no call, and the
 /// update fails as `NotReplayable`. The control, an unmarked twin of the same cut, begins the transaction at
 /// the database.
@@ -850,7 +849,7 @@ impl HeldCommit {
     }
 }
 
-/// E17(b), E17(c) and N5: a source commits a PostgreSQL transaction.
+/// A source commits a PostgreSQL transaction.
 ///
 /// - A never-live fork cut at the `PreCommitRemoteTransaction` marker, which has no terminal,
 ///   updated to its own revision: the database service gets no call, the fork appends no
@@ -858,7 +857,7 @@ impl HeldCommit {
 /// - A never-live fork of the completed transaction replays it with no database call.
 /// - Control: an unmarked fork of the same marker cut resolves the incomplete terminal with one
 ///   status query and records the commit. The unmarked fork whose status query fails
-///   permanently is in the E20 test below.
+///   permanently is in the next test.
 #[test]
 #[timeout("6m")]
 async fn a_marked_fork_replays_a_postgres_commit_without_reaching_the_database(
@@ -935,12 +934,12 @@ async fn a_marked_fork_replays_a_postgres_commit_without_reaching_the_database(
     Ok(())
 }
 
-/// E20, the classified permanent host failure, and the N5 control: an unmarked fork cut at a
-/// `PreCommitRemoteTransaction` marker with no terminal, whose transaction status query fails
-/// permanently, updated to a newer revision. The update writes one `FailedUpdate` of class
+/// A classified permanent host failure, on the control of the previous test: an unmarked fork
+/// cut at a `PreCommitRemoteTransaction` marker with no terminal, whose transaction status query
+/// fails permanently, updated to a newer revision. The update writes one `FailedUpdate` of class
 /// `Operational`, in a full replay (`DbKvCompletion`) and in a snapshot-assisted replay whose
 /// transaction lies after the snapshot (`SnapshotDbCommit`). A never-live fork makes no status
-/// query (E17(b)), so this case is unmarked.
+/// query, so this case is unmarked.
 #[test]
 #[timeout("6m")]
 async fn a_permanently_failing_transaction_status_query_fails_an_update_as_operational(
