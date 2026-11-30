@@ -4200,6 +4200,7 @@ impl InvocationHooks for TestWorkerCtx {
         consumed_fuel: u64,
         output: &mut AgentInvocationOutput,
         recorded_at: ResultRecordedAt,
+        uses_streams: bool,
     ) -> Result<(), WorkerExecutorError> {
         if let Some(gate) = self
             .additional_test_deps
@@ -4223,7 +4224,13 @@ impl InvocationHooks for TestWorkerCtx {
             }
         }
         self.durable_ctx
-            .on_agent_invocation_success(full_function_name, consumed_fuel, output, recorded_at)
+            .on_agent_invocation_success(
+                full_function_name,
+                consumed_fuel,
+                output,
+                recorded_at,
+                uses_streams,
+            )
             .await
     }
 

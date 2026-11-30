@@ -534,13 +534,15 @@ pub trait InvocationHooks {
     /// after the success has been persisted to the oplog — for example
     /// `oplog_index` and `agent_fingerprint` derived from the committed
     /// `AgentInvocationFinished` entry. It must not change `output.result`: the invocation
-    /// returns that value.
+    /// returns that value. With `uses_streams`, the invocation uses streams or a durable streaming
+    /// session carries it, and the committed result wakes the waiters of its session.
     fn on_agent_invocation_success(
         &mut self,
         full_function_name: &str,
         consumed_fuel: u64,
         output: &mut AgentInvocationOutput,
         recorded_at: ResultRecordedAt,
+        uses_streams: bool,
     ) -> impl Future<Output = Result<(), WorkerExecutorError>> + Send;
 
     /// Gets the retry point that should be associated with a current error. Errors are grouped

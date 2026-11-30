@@ -1590,6 +1590,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
         consumed_fuel: u64,
         output: &mut AgentInvocationOutput,
         recorded_at: ResultRecordedAt,
+        uses_streams: bool,
     ) -> Result<(), WorkerExecutorError> {
         // An invocation that records its result at the export's return disposes its producers,
         // checks its custom durable scopes and releases its retained `Start`s when its background
@@ -1763,7 +1764,9 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                 .worker()
                 .commit_oplog_before_status_update(commit_level)
                 .await?;
-            self.public_state.worker().notify_stream_invocation_result();
+            if uses_streams {
+                self.public_state.worker().notify_stream_invocation_result();
+            }
             self.close_loop_invocation_at_settled_terminal(at_return);
             // Before the result is published, so a caller that caches it sees the miss ended.
             self.public_state

@@ -731,9 +731,16 @@ impl InvocationHooks for Context {
         consumed_fuel: u64,
         output: &mut AgentInvocationOutput,
         recorded_at: ResultRecordedAt,
+        uses_streams: bool,
     ) -> Result<(), WorkerExecutorError> {
         self.durable_ctx
-            .on_agent_invocation_success(full_function_name, consumed_fuel, output, recorded_at)
+            .on_agent_invocation_success(
+                full_function_name,
+                consumed_fuel,
+                output,
+                recorded_at,
+                uses_streams,
+            )
             .await
     }
 

@@ -2775,6 +2775,7 @@ pub(crate) async fn record_result_at_return<Ctx: WorkerCtx>(
                     consumed_fuel,
                     &mut output,
                     ResultRecordedAt::ExportReturn,
+                    uses_streams,
                 )
                 .await;
             (

@@ -754,6 +754,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                             consumed_fuel,
                             &mut output,
                             ResultRecordedAt::Settlement,
+                            uses_streams,
                         )
                         .await
                 {
