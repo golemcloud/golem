@@ -20,6 +20,7 @@ use crate::base_model::application::ApplicationName;
 use crate::base_model::authority::{Class, EntityIdText};
 use crate::base_model::caller::{GolemSubject, Pair};
 use crate::base_model::environment::{EnvironmentId, EnvironmentName};
+use crate::base_model::tool::ToolName;
 use crate::base_model::{AgentFingerprint, AgentId, Timestamp};
 use proptest::prelude::*;
 use std::time::Duration;
@@ -174,6 +175,17 @@ impl World {
             GOLEM,
             GolemSubject::Account {
                 account_id: self.accounts[n].0,
+            }
+            .to_string(),
+        )
+    }
+
+    fn tool_pair(&self, environment: usize, tool_name: &str) -> Pair {
+        Pair::new(
+            GOLEM,
+            GolemSubject::Tool {
+                environment_id: self.environments[environment].0,
+                tool_name: ToolName::try_from(tool_name).unwrap(),
             }
             .to_string(),
         )
@@ -354,12 +366,37 @@ fn environment_patterns_admit_later_environments_and_nothing_else() {
     assert!(!grant.admits(&w.agent_pair(4), &w));
     assert!(!grant.admits(&w.account_pair(0), &w));
     assert!(!grant.admits(&Pair::new("https://login.acme.example", "alice"), &w));
+    assert!(grant.admits(&w.tool_pair(SHOP_PROD, "pdf"), &w));
+    assert!(grant.admits(&w.tool_pair(SHOP_STAGING, "pdf"), &w));
+    assert!(!grant.admits(&w.tool_pair(BILLING_PROD, "pdf"), &w));
+    assert!(!grant.admits(&w.tool_pair(TEAM_SHOP_PROD, "pdf"), &w));
+
+    let applications = w.grant(
+        "agent(/acme/customer-1/-/shop/prod/Support(*)) @ /acme/customer-1/-/*/* : invoke : answer",
+    );
+    assert!(applications.admits(&w.agent_pair(3), &w));
+    assert!(applications.admits(&w.tool_pair(BILLING_PROD, "pdf"), &w));
+    assert!(!applications.admits(&w.agent_pair(4), &w));
+    assert!(!applications.admits(&w.tool_pair(TEAM_SHOP_PROD, "pdf"), &w));
+    assert!(!applications.admits(&w.account_pair(0), &w));
+    assert!(applications.contains(&grant, &w));
+    assert!(!grant.contains(&applications, &w));
+
+    let pdf = w.grant(
+        "agent(/acme/customer-1/-/shop/prod/Support(*)) @ /acme/customer-1/-/shop/prod/pdf : invoke : answer",
+    );
+    assert!(pdf.admits(&w.tool_pair(SHOP_PROD, "pdf"), &w));
+    assert!(!pdf.admits(&w.tool_pair(SHOP_PROD, "csv"), &w));
+    assert!(!pdf.admits(&w.tool_pair(SHOP_STAGING, "pdf"), &w));
+    assert!(grant.contains(&pdf, &w));
+
     let account = w.grant(
         "agent(/acme/customer-1/-/shop/prod/Support(*)) @ /acme/customer-1 : invoke : answer",
     );
     assert!(account.admits(&w.account_pair(0), &w));
     assert!(!account.admits(&w.agent_pair(0), &w));
     assert!(!grant.contains(&account, &w));
+    assert!(!applications.contains(&account, &w));
     let source = Card {
         grants: vec![grant],
         ..w.card(1, &[], &[])
