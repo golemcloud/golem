@@ -1232,7 +1232,7 @@ mod tests {
         };
         use golem_common::model::oplog::public_oplog_entry::StreamSessionParams;
         use golem_common::model::{AgentFingerprint, AgentId, Timestamp};
-        use golem_common::schema::IntoSchema;
+        use golem_common::schema::IntoTypedSchemaValue;
 
         let key = InvocationId::new();
         let attachment_id = AttachmentId(uuid::Uuid::new_v4());
@@ -1241,6 +1241,7 @@ mod tests {
         let fingerprint = AgentFingerprint::new();
         let entry = |index, record: StreamSessionRecord| PublicOplogEntryWithIndex {
             oplog_index: OplogIndex::from_u64(index),
+            attribution: golem_common::model::oplog::PublicOplogEntryAttribution::agent(),
             entry: PublicOplogEntry::StreamSession(StreamSessionParams {
                 timestamp: Timestamp::now_utc(),
                 record: record.into_typed_schema_value().unwrap(),
