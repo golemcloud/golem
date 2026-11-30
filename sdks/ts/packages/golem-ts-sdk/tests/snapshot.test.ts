@@ -343,6 +343,30 @@ describe('snapshot — typed state', () => {
     ).rejects.toThrow('restoration failed');
   });
 
+  it('refuses at save a state that holds a PrincipalRef and a field of the wrong type', async () => {
+    for (const [label, wrong] of [
+      ['number', 5],
+      ['missing', undefined],
+    ] as const) {
+      const name = `PrincipalSnapshotWrongField${label}`;
+      defineAgent({
+        name,
+        id: { name: z.string() },
+        snapshotting: { state: z.object({ creator: s.principalRef(), label: z.string() }) },
+        methods: { check: method({ input: {}, returns: z.void() }) },
+      }).implement({
+        init: () => ({
+          creator: new PrincipalRef('https://login.example/', 'Subject-1'),
+          label: wrong as unknown as string,
+        }),
+        methods: { check() {} },
+      });
+      await expect((await initiate(name)).saveSnapshot()).rejects.toContain(
+        'snapshot state does not match its declared schema',
+      );
+    }
+  });
+
   it.each(['config', 'getId'])(
     'rejects the reserved top-level state field %s during initialization and restoration',
     async (key) => {

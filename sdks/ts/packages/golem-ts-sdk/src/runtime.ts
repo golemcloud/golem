@@ -1016,7 +1016,9 @@ function assertNoNestedSnapshotResources(
 
 /**
  * Encode snapshot state through the codec of its schema, as canonical JSON. A
- * `PrincipalRef` field becomes the record `{ issuer, subject }`.
+ * `PrincipalRef` field becomes the record `{ issuer, subject }`. The codec does
+ * not check leaf types when it encodes, so the encoded JSON is decoded once, as
+ * restoration reads it: state that restoration would refuse is refused here.
  */
 function encodeCodecSnapshotState(codec: SchemaCodec, state: Record<string, unknown>): JsonValue {
   const declared = new Set((codec.fields ?? []).map((field) => field.name));
@@ -1025,7 +1027,9 @@ function encodeCodecSnapshotState(codec: SchemaCodec, state: Record<string, unkn
     throw `snapshot state contains undeclared fields: ${undeclared.join(', ')}`;
   }
   try {
-    return toCanonicalJson(codec.graph, codec.graph.root, codec.toValue(state));
+    const json = toCanonicalJson(codec.graph, codec.graph.root, codec.toValue(state));
+    fromCanonicalJson(codec.graph, codec.graph.root, JSON.parse(JSON.stringify(json)));
+    return json;
   } catch (e) {
     throw `snapshot state does not match its declared schema: ${errorMessage(e)}`;
   }
