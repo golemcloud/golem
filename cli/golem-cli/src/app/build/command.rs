@@ -184,7 +184,7 @@ fn python_sdk_wheel() -> anyhow::Result<Utf8PathBuf> {
             "the {} {} wheel is not published yet; build it with `cargo make python-sdk-wheel` \
              in a Golem checkout and set GOLEM_PYTHON_SDK_WHEEL to its path",
             golem_python_assembler::DISTRIBUTION,
-            golem_python_assembler::SDK_VERSION
+            golem_python_assembler::sdk_version()
         ),
     }
 }
@@ -241,7 +241,7 @@ fn check_python_dependencies(pyproject: &Utf8Path) -> anyhow::Result<()> {
     let sdk = format!(
         "{}=={}",
         golem_python_assembler::DISTRIBUTION,
-        golem_python_assembler::SDK_VERSION
+        golem_python_assembler::sdk_version()
     );
     let mut rejected = Vec::new();
     for dependency in dependencies {
@@ -265,7 +265,7 @@ fn check_python_dependencies(pyproject: &Utf8Path) -> anyhow::Result<()> {
         };
         if name != golem_python_assembler::DISTRIBUTION {
             rejected.push(format!("`{shown}`"));
-        } else if specifier != format!("=={}", golem_python_assembler::SDK_VERSION) {
+        } else if specifier != format!("=={}", golem_python_assembler::sdk_version()) {
             bail!(
                 "{pyproject} requires `{shown}`, but this Golem CLI builds with `{sdk}`; \
                  change the requirement to `{sdk}`"

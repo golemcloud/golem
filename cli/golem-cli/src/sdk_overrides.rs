@@ -59,7 +59,7 @@ pub const SDK_OVERRIDES_FILE_NAME: &str = ".golem-sdk-overrides";
 fn python_sdk_wheel_path() -> String {
     format!(
         "sdks/python/target/wheel/golem_py_sdk-{}-py3-none-any.whl",
-        golem_python_assembler::SDK_VERSION
+        golem_python_assembler::sdk_version()
     )
 }
 

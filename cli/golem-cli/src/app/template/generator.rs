@@ -505,7 +505,7 @@ fn transform(
             Transform::PythonSdk => {
                 replacements.insert(
                     "GOLEM_PYTHON_SDK_VERSION",
-                    golem_python_assembler::SDK_VERSION.to_string(),
+                    golem_python_assembler::sdk_version().to_string(),
                 );
             }
             Transform::GoSdk => {

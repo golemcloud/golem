@@ -16,7 +16,7 @@ use async_zip::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use golem_python_assembler::{
-    Application, COMPONENTIZE_PY_REVISION, SDK_VERSION, build, read_prepared, read_sdk_wheel,
+    Application, COMPONENTIZE_PY_REVISION, build, read_prepared, read_sdk_wheel, sdk_version,
 };
 use sha2::{Digest, Sha256};
 use test_r::test;
@@ -799,7 +799,8 @@ class Plain:
 /// The wheel that `cargo make python-sdk-wheel` builds.
 fn sdk_wheel() -> PathBuf {
     python_sdk().join(format!(
-        "target/wheel/golem_py_sdk-{SDK_VERSION}-py3-none-any.whl"
+        "target/wheel/golem_py_sdk-{}-py3-none-any.whl",
+        sdk_version()
     ))
 }
 
@@ -950,7 +951,7 @@ async fn rejects_mismatched_and_corrupt_wheels() -> Result<()> {
             |files| {
                 let metadata = file(files, ".dist-info/METADATA");
                 let text = String::from_utf8(metadata.clone()).unwrap().replacen(
-                    &format!("Version: {SDK_VERSION}"),
+                    &format!("Version: {}", sdk_version()),
                     "Version: 9.9.9",
                     1,
                 );
@@ -958,7 +959,8 @@ async fn rejects_mismatched_and_corrupt_wheels() -> Result<()> {
                 fix_record(files);
             },
             format!(
-                "the wheel is golem-py-sdk 9.9.9, but this Golem CLI builds with golem-py-sdk {SDK_VERSION}"
+                "the wheel is golem-py-sdk 9.9.9, but this Golem CLI builds with golem-py-sdk {}",
+                sdk_version()
             ),
         ),
         (
@@ -1006,7 +1008,7 @@ async fn rejects_mismatched_and_corrupt_wheels() -> Result<()> {
         edit(&mut files);
         let wheel = dir
             .path()
-            .join(format!("golem_py_sdk-{SDK_VERSION}-py3-none-any.whl"));
+            .join(format!("golem_py_sdk-{}-py3-none-any.whl", sdk_version()));
         write_wheel(&wheel, &files).await?;
         let message = match read_sdk_wheel(&wheel).await {
             Ok(_) => panic!("{case}: the wheel was accepted"),
@@ -1077,7 +1079,7 @@ async fn rejects_mismatched_and_corrupt_wheels() -> Result<()> {
 
         let wheel = dir
             .path()
-            .join(format!("golem_py_sdk-{SDK_VERSION}-py3-none-any.whl"));
+            .join(format!("golem_py_sdk-{}-py3-none-any.whl", sdk_version()));
         write_wheel(&wheel, &files).await?;
         let message = match read_sdk_wheel(&wheel).await {
             Ok(_) => panic!("{case}: the wheel was accepted"),

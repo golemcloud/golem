@@ -12,7 +12,9 @@
 use std::{
     collections::BTreeMap,
     fs,
+    iter::Peekable,
     path::{Component, Path, PathBuf},
+    sync::LazyLock,
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -25,8 +27,103 @@ use tempfile::TempDir;
 /// The distribution name of the SDK.
 pub const DISTRIBUTION: &str = "golem-py-sdk";
 
-/// The version of the SDK that this assembler builds with.
-pub const SDK_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The version of the SDK that this assembler builds with: the version of
+/// this crate in the normalized PEP 440 form that the wheel's metadata, file
+/// name and requirements use. `cargo make set-version` sets both versions.
+pub fn sdk_version() -> &'static str {
+    static VERSION: LazyLock<String> = LazyLock::new(|| python_version(env!("CARGO_PKG_VERSION")));
+    &VERSION
+}
+
+/// Converts a Golem version, such as `1.6.4-rc.2`, to the normalized PEP 440
+/// form that wheel builds write, such as `1.6.4rc2`. A version that PEP 440
+/// cannot express, such as `1.6.0-rc2.2`, is returned unchanged; building the
+/// wheel fails on it.
+fn python_version(version: &str) -> String {
+    let (version, local) = match version.split_once('+') {
+        Some((version, local)) => (version, Some(local)),
+        None => (version, None),
+    };
+    let (release, pre) = match version.split_once('-') {
+        Some((release, pre)) => (release, Some(pre)),
+        None => (version, None),
+    };
+    let unchanged = || {
+        let mut original = version.to_owned();
+        if let Some(local) = local {
+            original.push('+');
+            original.push_str(local);
+        }
+        original
+    };
+    if release.is_empty() || !release.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return unchanged();
+    }
+    let mut normalized = release.to_owned();
+    if let Some(pre) = pre {
+        // Runs of letters and of digits, without the `.`, `-` and `_` separators.
+        let mut tokens: Vec<String> = Vec::new();
+        let mut previous: Option<bool> = None;
+        for c in pre.chars() {
+            if matches!(c, '.' | '-' | '_') {
+                previous = None;
+                continue;
+            }
+            if !c.is_ascii_alphanumeric() {
+                return unchanged();
+            }
+            let digit = c.is_ascii_digit();
+            if previous == Some(digit) {
+                tokens
+                    .last_mut()
+                    .expect("a run is open")
+                    .push(c.to_ascii_lowercase());
+            } else {
+                tokens.push(c.to_ascii_lowercase().to_string());
+            }
+            previous = Some(digit);
+        }
+        let mut tokens = tokens.iter().map(String::as_str).peekable();
+        let label = match tokens.peek().copied() {
+            Some("a" | "alpha") => Some("a"),
+            Some("b" | "beta") => Some("b"),
+            Some("c" | "rc" | "pre" | "preview") => Some("rc"),
+            _ => None,
+        };
+        if let Some(label) = label {
+            tokens.next();
+            normalized.push_str(label);
+            normalized.push_str(&pre_release_number(&mut tokens));
+        }
+        if tokens.peek() == Some(&"dev") {
+            tokens.next();
+            normalized.push_str(".dev");
+            normalized.push_str(&pre_release_number(&mut tokens));
+        } else if label.is_none() {
+            return unchanged();
+        }
+        if tokens.next().is_some() {
+            return unchanged();
+        }
+    }
+    if let Some(local) = local {
+        normalized.push('+');
+        normalized.push_str(&local.to_ascii_lowercase().replace(['-', '_'], "."));
+    }
+    normalized
+}
+
+/// Takes the number after a pre-release label, without leading zeros; a label
+/// without a number counts as 0.
+fn pre_release_number<'a>(tokens: &mut Peekable<impl Iterator<Item = &'a str>>) -> String {
+    match tokens.next_if(|token| token.chars().all(|c| c.is_ascii_digit())) {
+        Some(digits) => match digits.trim_start_matches('0') {
+            "" => "0".to_owned(),
+            number => number.to_owned(),
+        },
+        None => "0".to_owned(),
+    }
+}
 
 /// The componentize-py revision that this assembler links. It must equal the
 /// revision of the workspace's `componentize-py` dependency.
@@ -73,10 +170,11 @@ async fn read(wheel: &Path) -> Result<Sdk> {
         "the wheel is `{name}`, not `{DISTRIBUTION}`"
     );
     let version = header(metadata, "Version")?;
+    let sdk_version = sdk_version();
     ensure!(
-        version == SDK_VERSION,
+        version == sdk_version,
         "the wheel is {DISTRIBUTION} {version}, but this Golem CLI builds with \
-         {DISTRIBUTION} {SDK_VERSION}; depend on `{DISTRIBUTION}=={SDK_VERSION}` and \
+         {DISTRIBUTION} {sdk_version}; depend on `{DISTRIBUTION}=={sdk_version}` and \
          update the lock file, or use the Golem CLI release that matches {version}"
     );
 
@@ -227,8 +325,31 @@ fn header<'a>(metadata: &'a str, name: &str) -> Result<&'a str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{COMPONENTIZE_PY_REVISION, is_safe};
+    use super::{COMPONENTIZE_PY_REVISION, is_safe, python_version};
     use test_r::test;
+
+    #[test]
+    fn python_versions_match_wheel_builds() {
+        // The expected values are the versions in the file names of wheels
+        // that hatchling 1.33.0 builds for these project versions.
+        for (version, expected) in [
+            ("0.0.0", "0.0.0"),
+            ("1.6.4", "1.6.4"),
+            ("1.6.4-rc3", "1.6.4rc3"),
+            ("1.6.4-rc.2", "1.6.4rc2"),
+            ("1.6.0-dev.1", "1.6.0.dev1"),
+            ("2.0.0-alpha.1", "2.0.0a1"),
+            ("2.0.0-beta", "2.0.0b0"),
+            ("2.0.0-RC.01", "2.0.0rc1"),
+            ("2.0.0-rc.1.dev.2", "2.0.0rc1.dev2"),
+            ("2.0.0-pre.3", "2.0.0rc3"),
+            ("2.0.0+build.1", "2.0.0+build.1"),
+            // Not a PEP 440 version: hatchling rejects it, so it stays as is.
+            ("1.6.0-rc2.2", "1.6.0-rc2.2"),
+        ] {
+            assert_eq!(python_version(version), expected, "{version}");
+        }
+    }
 
     #[test]
     fn revision_matches_the_workspace() {
