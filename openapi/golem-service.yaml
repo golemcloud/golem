@@ -26801,6 +26801,7 @@ components:
         layerDigest:
           type: string
         toolGuestNames:
+          default: {}
           type: object
           additionalProperties:
             type: string

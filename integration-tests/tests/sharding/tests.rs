@@ -110,11 +110,10 @@ fn batch_matches(expected: usize, metrics: &[String]) -> anyhow::Result<Option<(
 #[timeout("600s")]
 async fn a_third_executor_refreshes_both_existing_counts_within_one_lease(_tracing: &Tracing) {
     if golem_common::config::env_config_provider()
-        .iter()
-        .any(|(key, _)| key == "rebalance_threshold")
+        .contains("advanced.shard_manager.rebalance_threshold")
     {
         panic!(
-            "GOLEM__REBALANCE_THRESHOLD is not supported by this fixture; use the checked manager configuration"
+            "GOLEM_ADVANCED__SHARD_MANAGER__REBALANCE_THRESHOLD is not supported by this fixture; use the checked manager configuration"
         );
     }
     if let Some(variable) = ["REDIS_PORT", "REGISTRY_HTTP_PORT"]
@@ -928,46 +927,16 @@ impl DepsOps for EnvBasedTestDependencies {
     }
 
     async fn clean_shard_manager_state(&self) {
-        match self.rdb().info() {
-            DbInfo::Sqlite(_) => {
-                let sqlite_files = [
-                    "golem_shard_manager.db",
-                    "golem_shard_manager.db-shm",
-                    "golem_shard_manager.db-wal",
-                ];
+        // Test dependencies keep the shard manager's state in its own SQLite database, whatever
+        // database the other services use.
+        let sqlite_files = [
+            "shard_manager.db",
+            "shard_manager.db-shm",
+            "shard_manager.db-wal",
+        ];
 
-                for file in sqlite_files {
-                    let _ = tokio::fs::remove_file(self.temp_directory().join("sqlite").join(file))
-                        .await;
-                }
-            }
-            DbInfo::Postgres(pg) => {
-                let pool = sqlx::PgPool::connect(&pg.public_connection_string())
-                    .await
-                    .expect("Failed to connect to Postgres");
-                sqlx::query("DELETE FROM golem_shard_manager.shard_manager_state")
-                    .execute(&pool)
-                    .await
-                    .expect("Failed to clean shard_manager_state");
-                let _ = sqlx::query("DELETE FROM golem_shard_manager.quota_leases")
-                    .execute(&pool)
-                    .await;
-                let _ = sqlx::query("DELETE FROM golem_shard_manager.quota_resources")
-                    .execute(&pool)
-                    .await;
-                // The local-mode mirror of the shard state; assignments first, because of
-                // the foreign key.
-                let _ = sqlx::query("DELETE FROM golem_shard_manager.shard_assignments")
-                    .execute(&pool)
-                    .await;
-                let _ = sqlx::query("DELETE FROM golem_shard_manager.executor_leases")
-                    .execute(&pool)
-                    .await;
-                pool.close().await;
-            }
-            DbInfo::Mysql(_) => {
-                panic!("Mysql is not supported in sharding tests");
-            }
+        for file in sqlite_files {
+            let _ = tokio::fs::remove_file(self.temp_directory().join("sqlite").join(file)).await;
         }
     }
 }
