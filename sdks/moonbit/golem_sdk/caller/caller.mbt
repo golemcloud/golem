@@ -18,7 +18,7 @@
 pub(all) struct PrincipalRef {
   issuer : String
   subject : String
-} derive(Eq, Hash, Debug)
+} derive(Eq, Hash, Debug, ToJson, FromJson)
 
 ///|
 pub fn PrincipalRef::new(issuer : String, subject : String) -> PrincipalRef {
