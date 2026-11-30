@@ -1435,7 +1435,7 @@ impl HostHandle {
     ) -> std::io::Result<()> {
         let file = match self {
             Self::File(file) => file.as_ref().try_clone()?.into_std(),
-            Self::Directory(directory) => directory.open(Component::CurDir)?.into_std(),
+            Self::Directory(directory) => return native_io::flush_directory(directory, level),
         };
         let result = match level {
             SandboxFlushLevel::Data => file.sync_data(),
@@ -1447,7 +1447,7 @@ impl HostHandle {
 
 #[cfg(unix)]
 mod native_io {
-    use super::{HostHandle, SandboxAccessMode};
+    use super::{HostHandle, SandboxAccessMode, SandboxFlushLevel};
     use cap_std::fs::{File, FileExt as _, OpenOptions};
 
     pub(super) fn set_times_right(_options: &mut OpenOptions, _access: SandboxAccessMode) {}
@@ -1460,6 +1460,17 @@ mod native_io {
         file.write_at(bytes, offset)
     }
 
+    pub(super) fn flush_directory(
+        directory: &cap_std::fs::Dir,
+        level: SandboxFlushLevel,
+    ) -> std::io::Result<()> {
+        let directory = directory.try_clone()?.into_std_file();
+        match level {
+            SandboxFlushLevel::Data => directory.sync_data(),
+            SandboxFlushLevel::DataAndMetadata => directory.sync_all(),
+        }
+    }
+
     pub(super) fn flush_result(
         _handle: &HostHandle,
         result: std::io::Result<()>,
@@ -1470,7 +1481,7 @@ mod native_io {
 
 #[cfg(windows)]
 mod native_io {
-    use super::{HostHandle, SandboxAccessMode};
+    use super::{HostHandle, SandboxAccessMode, SandboxFlushLevel};
     use cap_std::fs::{File, FileExt as _, OpenOptions, OpenOptionsExt as _};
     use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_WRITE_ATTRIBUTES};
 
@@ -1488,6 +1499,14 @@ mod native_io {
 
     pub(super) fn write_at(file: &File, bytes: &[u8], offset: u64) -> std::io::Result<usize> {
         file.seek_write(bytes, offset)
+    }
+
+    pub(super) fn flush_directory(
+        _directory: &cap_std::fs::Dir,
+        _level: SandboxFlushLevel,
+    ) -> std::io::Result<()> {
+        // Windows does not support FlushFileBuffers on directories.
+        Ok(())
     }
 
     pub(super) fn flush_result(

@@ -130,6 +130,91 @@ async fn only_bounded_work_on_known_local_storage_can_run_in_place() {
     filesystem.delete_and_verify().await.unwrap();
 }
 
+#[test]
+#[test_r::timeout("30s")]
+async fn directory_backends_support_guest_io_capture_and_cleanup() {
+    let parent = tempfile::tempdir().unwrap();
+    for storage in [
+        FilesystemStorageMode::Temporary,
+        FilesystemStorageMode::Directory {
+            root: parent.path().join("sandboxes").into(),
+        },
+    ] {
+        let provisioning =
+            SandboxFilesystemProvisioning::new(&storage, RetryConfig::default()).unwrap();
+        let filesystem = provisioning.create_fresh(sandbox_name()).await.unwrap();
+        let root = filesystem.root().to_path_buf();
+        let file = filesystem
+            .open(
+                SandboxPath::at_root("note"),
+                file_open(
+                    SandboxAccessMode::ReadWrite,
+                    SandboxFileDisposition::CreateExclusive,
+                ),
+            )
+            .await
+            .unwrap();
+        let SandboxHandle::File(opened) = &file else {
+            panic!("note must be a file")
+        };
+        let written = filesystem
+            .write(
+                opened,
+                SandboxWritePlacement::At(0),
+                Bytes::from_static(b"contents"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(written.written, 8);
+        written.result.unwrap();
+        filesystem.close(file).await.unwrap();
+        let modified = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        fs_set_times::set_times(
+            &root,
+            None,
+            Some(fs_set_times::SystemTimeSpec::Absolute(modified)),
+        )
+        .unwrap();
+        let directory = filesystem
+            .open(
+                SandboxPath::at_root("."),
+                existing_open(SandboxObjectKind::Directory, SandboxAccessMode::Read),
+            )
+            .await
+            .unwrap();
+        for level in [SandboxFlushLevel::Data, SandboxFlushLevel::DataAndMetadata] {
+            filesystem.flush(&directory, level).await.unwrap();
+        }
+        let target = create_scratch_directory(parent.path()).await;
+        filesystem
+            .copy_contents(
+                SandboxPath::at_root("."),
+                Arc::new(TreeExclusions::new(std::iter::empty::<PathBuf>())),
+                target.path(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(target.path().as_path().join("note")).unwrap(),
+            b"contents"
+        );
+        assert_eq!(
+            target
+                .path()
+                .as_path()
+                .metadata()
+                .unwrap()
+                .modified()
+                .unwrap(),
+            modified
+        );
+        filesystem.close(directory).await.unwrap();
+        target.discard().await.unwrap();
+        filesystem.delete_and_verify().await.unwrap();
+        assert!(!root.exists());
+    }
+}
+
 async fn spawned<F: Future>(future: F) -> F::Output {
     let (result, modes) = crate::filesystem::blocking::record_tasks(future).await;
     assert!(!modes.is_empty(), "the operation must dispatch native work");

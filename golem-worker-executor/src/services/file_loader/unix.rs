@@ -19,3 +19,7 @@ pub(super) fn set_initial_file_read_only(file: &std::fs::File) -> std::io::Resul
     permissions.set_mode(0o444);
     file.set_permissions(permissions)
 }
+
+pub(super) fn remove_initial_file(path: &std::path::Path) -> std::io::Result<()> {
+    std::fs::remove_file(path)
+}

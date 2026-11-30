@@ -1209,7 +1209,7 @@ async fn restore_from<Adapter: SandboxFilesystemAdapter, Restore: RestoreTree>(
         .record_restore(RestoredTimes::of(saved_times, old == new));
     let states = observe(sandbox, &old, &new, &seeded)
         .await
-        .map_err(|source| classify_query_error(generation, source))?;
+        .map_err(|source| classify_startup_error(generation, source))?;
     let installed = install(generation, sandbox, sources, &old, &seeded, &new, &states).await?;
     Ok(InitialFileState {
         initial: Arc::new(initial),

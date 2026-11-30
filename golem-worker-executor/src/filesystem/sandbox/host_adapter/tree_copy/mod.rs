@@ -711,18 +711,6 @@ pub(in crate::filesystem::sandbox) fn set_copied_directory_attributes(
     )
 }
 
-/// Gives the host directory at `directory` the permissions `permissions` and, where it is given,
-/// the modification time `modified`.
-pub(in crate::filesystem::sandbox) fn set_host_directory_attributes(
-    directory: &Path,
-    permissions: &cap_std::fs::Permissions,
-    modified: Option<SystemTime>,
-) -> std::io::Result<()> {
-    let directory = File::open(directory)?;
-    directory.set_permissions(host_permissions(permissions, &directory)?)?;
-    modified.map_or(Ok(()), |modified| directory.set_modified(modified))
-}
-
 /// What a seed entry needs to make objects in one sandbox.
 #[derive(Clone, Copy)]
 pub(in crate::filesystem::sandbox) struct SeedContext {

@@ -417,7 +417,10 @@ async fn execute_create_directory<Adapter: SandboxFilesystemAdapter>(
         if evidence == EffectEvidence::DesiredPostconditionSatisfied {
             return Ok(());
         }
-        match decide_write_effect(&generation, &error, evidence, budget).await {
+        match decide_write_effect(&generation, &error, evidence, budget)
+            .await
+            .unwrap_or(EffectDecision::Invalidate)
+        {
             EffectDecision::RetryAfterProvenNoEffect if budget.consume() => continue,
             EffectDecision::ReclaimCapacityThenRetry if budget.consume() => continue,
             EffectDecision::ReturnFailure(cause) => return Err(classified_error(cause, error)),
@@ -464,7 +467,10 @@ async fn execute_create_symlink<Adapter: SandboxFilesystemAdapter>(
         if evidence == EffectEvidence::DesiredPostconditionSatisfied {
             return Ok(());
         }
-        match decide_write_effect(&generation, &error, evidence, budget).await {
+        match decide_write_effect(&generation, &error, evidence, budget)
+            .await
+            .unwrap_or(EffectDecision::Invalidate)
+        {
             EffectDecision::RetryAfterProvenNoEffect if budget.consume() => continue,
             EffectDecision::ReclaimCapacityThenRetry if budget.consume() => continue,
             EffectDecision::ReturnFailure(cause) => return Err(classified_error(cause, error)),
@@ -522,7 +528,10 @@ async fn execute_hard_link<Adapter: SandboxFilesystemAdapter>(
                 Err(_) => mutation_failure_evidence(&error),
             }
         };
-        match decide_write_effect(&generation, &error, evidence, budget).await {
+        match decide_write_effect(&generation, &error, evidence, budget)
+            .await
+            .unwrap_or(EffectDecision::Invalidate)
+        {
             EffectDecision::RetryAfterProvenNoEffect if budget.consume() => continue,
             EffectDecision::ReclaimCapacityThenRetry if budget.consume() => continue,
             EffectDecision::ReturnFailure(cause) => return Err(classified_error(cause, error)),
@@ -573,7 +582,10 @@ async fn execute_rename<Adapter: SandboxFilesystemAdapter>(
         if evidence == EffectEvidence::DesiredPostconditionSatisfied {
             return Ok(());
         }
-        match decide_write_effect(&generation, &error, evidence, budget).await {
+        match decide_write_effect(&generation, &error, evidence, budget)
+            .await
+            .unwrap_or(EffectDecision::Invalidate)
+        {
             EffectDecision::RetryAfterProvenNoEffect if budget.consume() => continue,
             EffectDecision::ReclaimCapacityThenRetry if budget.consume() => continue,
             EffectDecision::ReturnFailure(cause) => return Err(classified_error(cause, error)),
