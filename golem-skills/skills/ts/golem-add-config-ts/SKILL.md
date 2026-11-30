@@ -26,7 +26,7 @@ import { defineAgent, method } from '@golemcloud/golem-ts-sdk';
 export const MyAgent = defineAgent({
     name: 'MyAgent',
     id: { name: z.string() },
-    // One config record; nested objects are supported and recursed field-by-field.
+    // Static nested objects are configured as complete record values.
     config: {
         foo: z.number(),
         bar: z.string(),
@@ -78,7 +78,7 @@ agents:
 golem agent create --keyed 'MyAgent("agent-1")' \
   --config foo=42 \
   --config bar=hello \
-  --config nested.a=true
+  --config 'nested={"a":true,"b":[1,2,3]}'
 ```
 
 ## Config Cascade
@@ -94,8 +94,11 @@ Values set closer to the agent override those set at broader scopes.
 
 - `config` is a single record on `defineAgent(...)`; each field is a Standard Schema value (not a class or interface with methods)
 - Read config through `this.config.<field>` — each access reads the current value, so config changes between invocations are observed
-- Only object/record schemas are recursed into nested fields; unions, arrays, tuples, maps, and primitives are read whole
-- Optional fields use the schema's own optionality (e.g. `z.number().optional()`)
-- Config keys in `golem.yaml` use camelCase matching the field names
+- Static objects, unions, arrays, tuples, maps, and primitives are read whole. Only objects containing managed fields, such as `s.secret(...)`, form namespaces with separate leaf declarations
+- Optional fields use the schema's own optionality (e.g. `z.number().optional()`). An absent optional static record is `undefined`, even if all of its fields are optional; it is not an empty object
+- Config paths, record fields and Variant case names use the host's lowerCamelCase normalization. Native TypeScript names stay unchanged; empty projected names and collisions are rejected. Catalog selectors and discriminator literal values stay exact
+- Use `s.default(schema, canonicalJsonValue)` for code defaults on static values. The host applies these only when no deployment or creation value is present; the accessor has no local fallback
+- In config, Zod `discriminatedUnion`, Valibot `variant` and detected ArkType string-discriminated record unions export canonical Union. Plain Zod and Valibot `union` export positional Variant cases. Use `s.union([{ tag, schema, discriminator }, ...])` to select canonical Union explicitly across vendors
+- Nullable leaves and nested outer options below optional managed groups are rejected because canonical JSON cannot distinguish their absence and explicit-null states
 - Config values are provisioned per environment (via `golem.yaml` / CLI); a caller may ALSO set non-secret config values when it creates a remote agent via `await Def.client.create(id, { config: overrides })`, adding `keyed: true` to create the keyed agent (config-on-RPC — secret overrides are rejected; `upsert` takes no overrides)
 - If the config includes secret fields, mark them with `s.secret(...)` and see `golem-add-secret-ts` for secret-specific declaration and CLI guidance

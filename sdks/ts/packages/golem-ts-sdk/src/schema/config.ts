@@ -3,15 +3,54 @@ import { type SchemaGraph, type SchemaType, type SchemaTypeBody } from '../inter
 /** Config names are canonical; catalog selectors are values and never pass through this function. */
 export function canonicalConfigName(name: string): string {
   if (name.startsWith('$')) throw new TypeError("Config field names cannot have a leading '$'");
-  const words = name
-    .replace(/([A-Z])([A-Z][a-z])/g, '$1 $2')
-    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-    .split(/[^\p{L}\p{N}]+/u)
-    .filter(Boolean)
-    .map((word) => word.toLowerCase());
-  return words
-    .map((word, index) => (index === 0 ? word : word[0].toUpperCase() + word.slice(1)))
+  // Match heck 0.5's word boundaries: uncased characters retain the preceding case mode.
+  const words: string[][] = [];
+  for (const word of name.split(/[^\p{Alphabetic}\p{N}]+/u)) {
+    const chars = Array.from(word);
+    let start = 0;
+    let mode: 'boundary' | 'lower' | 'upper' = 'boundary';
+    for (let i = 0; i < chars.length; i++) {
+      const char = chars[i];
+      const next = chars[i + 1];
+      if (next === undefined) {
+        words.push(chars.slice(start));
+        break;
+      }
+      const upper = /\p{Uppercase}/u.test(char);
+      const nextMode: 'boundary' | 'lower' | 'upper' = /\p{Lowercase}/u.test(char)
+        ? 'lower'
+        : upper
+          ? 'upper'
+          : mode;
+      if (nextMode === 'lower' && /\p{Uppercase}/u.test(next)) {
+        words.push(chars.slice(start, i + 1));
+        start = i + 1;
+        mode = 'boundary';
+      } else if (mode === 'upper' && upper && /\p{Lowercase}/u.test(next)) {
+        words.push(chars.slice(start, i));
+        start = i;
+        mode = 'boundary';
+      } else {
+        mode = nextMode;
+      }
+    }
+  }
+  const canonical = words
+    .map((word, index) =>
+      word
+        .map((char, i) =>
+          index > 0 && i === 0
+            ? char.toUpperCase()
+            : char === 'Σ' && i === word.length - 1
+              ? 'ς'
+              : char.toLowerCase(),
+        )
+        .join(''),
+    )
     .join('');
+  if (canonical.length === 0)
+    throw new TypeError('Config names must contain an alphanumeric character');
+  return canonical;
 }
 
 /** Keep source codecs positional while projecting record, case and discriminator names. */

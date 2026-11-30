@@ -339,6 +339,51 @@ describe('static config', () => {
     );
   });
 
+  it.each([
+    ['api_2FA_code', 'api2faCode'],
+    ['2FA', '2fa'],
+    ['Use2FA', 'use2Fa'],
+    ['naïveÜber', 'naïveÜber'],
+    ['fooÄrger', 'fooÄrger'],
+    ['XΣXΣ baﬄe', 'xσxςBaﬄe'],
+    ['XMLHttpRequest', 'xmlHttpRequest'],
+    ['AB1Cd', 'ab1Cd'],
+    ['foo_Σ', 'fooΣ'],
+    ['foo_ß', 'fooSS'],
+    ['foo_ⅧBar', 'fooⅧBar'],
+    ['foo_a\u0345B', 'fooA\u0345B'],
+    ['foo_𐐀𐐨', 'foo𐐀𐐨'],
+  ])('matches heck 0.5 config names for %s', (native, canonical) => {
+    const [record] = compileConfig({ [native]: z.object({ [native]: z.string() }) });
+    expect(record.path).toEqual([canonical]);
+    expect(
+      new SchemaRef(record.graph).unpackJson(record.codec.toValue({ [native]: 'value' })),
+    ).toEqual({ [canonical]: 'value' });
+    const schema = EffectSchema.standardSchemaV1(
+      EffectSchema.Union(
+        EffectSchema.TaggedStruct(native, {}),
+        EffectSchema.TaggedStruct('Other', {}),
+      ),
+    );
+    const [variant] = compileConfig({ choice: s.default(schema, canonical) });
+    expect(new SchemaRef(variant.graph).unpackJson(variant.defaultValue!)).toEqual(canonical);
+    expect(variant.codec.fromValue(variant.defaultValue!)).toEqual({ _tag: native });
+  });
+
+  it.each(['_', '__', '---'])('rejects an empty projected config name: %s', (name) => {
+    expect(() => compileConfig({ [name]: z.string() })).toThrow(/empty|alphanumeric/);
+    expect(() => compileConfig({ value: z.object({ [name]: z.string() }) })).toThrow(
+      /empty|alphanumeric/,
+    );
+    const schema = EffectSchema.standardSchemaV1(
+      EffectSchema.Union(
+        EffectSchema.TaggedStruct(name, {}),
+        EffectSchema.TaggedStruct('Other', {}),
+      ),
+    );
+    expect(() => compileConfig({ choice: schema })).toThrow(/empty|alphanumeric/);
+  });
+
   it('validates selected union branches and container constraints with SDK markers', () => {
     const schemas = [
       z
@@ -399,13 +444,34 @@ describe('static config', () => {
   });
 
   it('rejects nullable leaves below optional managed groups instead of emitting nested options', () => {
-    for (const value of [z.string().nullable(), s.default(z.string().nullable(), null)]) {
+    for (const value of [
+      z.string().nullable(),
+      s.default(z.string().nullable(), null),
+      z.string().nullable().optional(),
+      s.option(z.string().nullable()),
+      s.option(s.option(z.string())),
+    ]) {
       expect(() =>
         compileConfig({
           service: z.object({ value, key: s.secret(z.string()) }).optional(),
         }),
-      ).toThrow(/Nullable static config.*service.value.*optional group/);
+      ).toThrow(/static config.*service.value.*optional group/i);
     }
+    expect(() =>
+      compileConfig({
+        service: valibot.optional(
+          valibot.object({
+            value: valibot.optional(valibot.nullable(valibot.string())),
+            key: s.secret(valibot.string()),
+          }),
+        ),
+      }),
+    ).toThrow(/static config.*service.value.*optional group/i);
+    expect(() =>
+      compileConfig({
+        service: z.object({ value: z.string().optional(), key: s.secret(z.string()) }).optional(),
+      }),
+    ).not.toThrow();
     const [entry] = compileConfig({ value: s.default(z.string().nullable(), null) });
     expect(entry.defaultValue).toEqual({ tag: 'option', value: undefined });
     expect(entry.codec.fromValue(entry.defaultValue!)).toBeNull();

@@ -27,6 +27,7 @@ import {
   SchemaValue,
   schemaGraphToWit,
   schemaValueFromWit,
+  resolveShapeType,
   t,
   v,
 } from './internal/schema-model';
@@ -175,15 +176,20 @@ function buildLeafDeclaration(
       required: true,
     };
   }
-  if (underOptional && codec.optionKind === 'nullable') {
-    throw new TypeError(
-      `Nullable static config at '${path.join('.')}' cannot be nested under an optional group`,
-    );
-  }
   const leafIsOptional = isOptionCodec(codec) && codec.optionKind !== 'nullable';
   // Lift a non-option leaf that sits under an optional group so an unset value
   // reads as `option none` (=> undefined) instead of trapping the guest.
   const declCodec = underOptional && !leafIsOptional ? liftCodecToOption(codec) : codec;
+  const declared = resolveShapeType(declCodec.graph, declCodec.graph.root);
+  if (
+    underOptional &&
+    declared?.tag === 'option' &&
+    resolveShapeType(declCodec.graph, declared.element)?.tag === 'option'
+  ) {
+    throw new TypeError(
+      `Static config at '${path.join('.')}' cannot have nested options below an optional group`,
+    );
+  }
   const graph = canonicalConfigGraph(declCodec.graph);
   let defaultValue: SchemaValue | undefined;
   if (codec.configDefault !== undefined) {

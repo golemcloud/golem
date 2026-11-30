@@ -58,12 +58,16 @@ The host applies code defaults only to absent static values, below deployment an
 creation values. The accessor reads the host result; it does not apply defaults.
 An explicit null differs from an omitted default. Optional tuple positions use
 null in canonical JSON and retain their positions.
-Nullable fields below optional managed groups are rejected because the host
-schema cannot represent nested options.
+Nullable fields and nested outer options below optional managed groups are
+rejected: canonical JSON cannot distinguish group absence from an explicit
+null in the nested option.
 
 Config field names use lowerCamelCase in metadata, including record fields and
-discriminator field names. TypeScript property names remain as declared. Catalog
-selectors are exact values: the SDK never recases them or resolves them locally.
+discriminator field names. Variant case names use the same projection. The
+projection follows the host's heck 0.5 rules, rejects empty names and collisions,
+and preserves TypeScript property and case names. Catalog selectors and
+discriminator literal values are exact data: the SDK never recases them or
+resolves catalog selectors locally.
 
 Valibot literal optional defaults and ArkType literal property defaults are
 exported when portable. Opaque native defaults, including Zod's accessor-backed
@@ -75,9 +79,13 @@ and catch/fallback schemas are not static defaults.
 Static config rejects Zod string transforms such as `trim`, `toLowerCase` and
 `toUpperCase`, and Zod overwrites, before executing their checks.
 
-Native string-discriminated record unions retain their discriminator and tags.
-Use `s.union([{ tag, schema, discriminator }, ...])` for explicit canonical named
-branches, such as string prefixes. Numeric widths use the existing `s.u32()`,
+In static config, `z.discriminatedUnion`, Valibot `variant`, and ArkType record
+unions with a detected string-literal discriminator retain their discriminator
+and tags as canonical Union. Plain Zod `union` and Valibot `union` use positional
+Variant cases instead; these two canonical kinds have different JSON forms.
+Use `s.union([{ tag, schema, discriminator }, ...])` to select canonical Union
+explicitly across vendors, including rules such as string prefixes.
+Numeric widths use the existing `s.u32()`,
 `s.s32()` and other numeric markers. Use `s.tuple([schema, ...])` to combine
 numeric markers or other Standard Schemas in fixed positional tuples.
 Defaults cannot contain capabilities or
