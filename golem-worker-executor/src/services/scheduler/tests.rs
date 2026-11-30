@@ -2026,9 +2026,11 @@ async fn retention_registration_rechecks_authority_after_recreation_and_repairs_
     use golem_common::model::caller::Caller;
     use golem_common::model::component::{ComponentId, ComponentRevision};
     use golem_common::model::invocation_context::InvocationContextStack;
+    use golem_common::model::json::NormalizedJsonValue;
     use golem_common::model::oplog::{
         CreateParameters, CreateRequest, CreateRequestKind, OplogEntry,
     };
+    use golem_common::model::tool::{ToolBindingOwner, ToolSource};
 
     for pause_before_read in [true, false] {
         let owner = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(42, 3));
@@ -2041,8 +2043,25 @@ async fn retention_registration_rechecks_authority_after_recreation_and_repairs_
         };
         let indexed = Arc::new(InMemoryIndexedStorage::new());
         let create = |fingerprint: AgentFingerprint| {
+            let component_id = ComponentId::new();
+            let account_id = AccountId::new();
+            let source = ToolSource::Component {
+                component_id,
+                component_revision: ComponentRevision::INITIAL,
+                component_name: "test:registration-race".try_into().unwrap(),
+            };
+            let mut activation = crate::test_tools::tool_activation(
+                "registration-race".try_into().unwrap(),
+                source,
+                ToolBindingOwner::ComponentBaseline { component_id },
+                account_id,
+            );
+            activation.registered_tool.metadata_version = "0.1.0".into();
+            activation.binding.metadata_version = "0.1.0".into();
+            activation.registered_tool.provision.config =
+                NormalizedJsonValue::new(serde_json::json!({"retention": "weekly"}));
             OplogEntry::create(Box::new(CreateParameters {
-                component_id: ComponentId::new(),
+                component_id,
                 agent_type_name: None,
                 canonical_key: None,
                 constructor_parameters: None,
@@ -2052,7 +2071,7 @@ async fn retention_registration_rechecks_authority_after_recreation_and_repairs_
                 component_revision: ComponentRevision::INITIAL,
                 env: vec![],
                 environment_id: owner.environment_id,
-                created_by: AccountId::new(),
+                created_by: account_id,
                 parent: None,
                 component_size: 0,
                 initial_total_linear_memory_size: 0,
@@ -2071,6 +2090,7 @@ async fn retention_registration_rechecks_authority_after_recreation_and_repairs_
                         command_path: vec![],
                         invocation_id: InvocationId::new(),
                         caller: Caller::anonymous(),
+                        activation,
                     },
                 )),
                 never_live: false,
