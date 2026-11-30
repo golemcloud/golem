@@ -819,6 +819,121 @@ pub(super) async fn volume_catalog_rest(db: DbConfig, history_db: TestDb) {
     .await;
 }
 
+pub(super) async fn volume_catalog_rest_config_boundaries(db: DbConfig) {
+    let config = RegistryServiceConfig {
+        db,
+        login: LoginConfig::Disabled(Empty {}),
+        blob_storage: BlobStorageConfig::default_in_memory(),
+        component_compilation: ComponentCompilationConfig::Disabled(Empty {}),
+        ..Default::default()
+    };
+    let mut tasks = JoinSet::new();
+    let services = Services::new_without_component_builtins(&config, &mut tasks)
+        .await
+        .unwrap();
+    let owner = &config.initial_accounts["root"];
+    let token = owner.token.as_ref().unwrap().secret();
+    let system = AuthCtx::system();
+    let app = services
+        .application_service
+        .create(
+            owner.id,
+            ApplicationCreation {
+                name: ApplicationName("volume-config-boundaries-app".to_string()),
+            },
+            &system,
+        )
+        .await
+        .unwrap();
+    let env = services
+        .environment_service
+        .create(
+            app.id,
+            EnvironmentCreation {
+                name: EnvironmentName("volume-config-boundaries-env".to_string()),
+                compatibility_check: true,
+                tool_compatibility_mode: Default::default(),
+                version_check: false,
+                security_overrides: false,
+            },
+            &system,
+        )
+        .await
+        .unwrap();
+    let endpoint = make_open_api_service(&services).into_endpoint();
+    let catalog = format!("/v1/envs/{}/volumes", env.id);
+    let config = json!({"kind": "s3", "bucket": "first-bucket", "prefix": "corpus/", "region": "us-east-1", "auth": ["aws", "missing-reader"]});
+    let create = async |name: &str| {
+        value_free_body(
+            request(
+                &endpoint,
+                Method::POST,
+                &catalog,
+                token,
+                json!({"name": name, "config": config}),
+            )
+            .await,
+            StatusCode::OK,
+        )
+        .await
+    };
+    let first = create("corpus").await;
+    let second = create("sibling").await;
+    let put = async |entry: &Value, field: &str, value: &str| {
+        let name = entry["name"].as_str().unwrap();
+        let id = entry["id"].as_str().unwrap();
+        let mut config = config.clone();
+        config[field] = json!(value);
+        request(
+            &endpoint,
+            Method::PUT,
+            &format!("{catalog}/{name}?id={id}"),
+            token,
+            json!({"currentRevision": entry["revision"], "config": config}),
+        )
+        .await
+    };
+
+    let blank_bucket = put(&first, "bucket", " \t ").await;
+    let blank_region = put(&second, "region", " \t ").await;
+    assert_eq!(
+        [blank_bucket.status(), blank_region.status()],
+        [StatusCode::BAD_REQUEST; 2]
+    );
+    for response in [blank_bucket, blank_region] {
+        assert_eq!(
+            value_free_body(response, StatusCode::BAD_REQUEST).await,
+            json!({"code": "INVALID_VOLUME", "errors": ["Bucket and region must not be empty"]})
+        );
+    }
+
+    let query_endpoint = "https://s3.example.test:9443/?probe=1";
+    let query_marker = "probe";
+    let response = put(&first, "endpoint", query_endpoint).await;
+    for (_, value) in response.headers() {
+        assert!(
+            !value
+                .as_bytes()
+                .windows(query_marker.len())
+                .any(|bytes| bytes == query_marker.as_bytes())
+        );
+    }
+    let body = value_free_bytes(response, StatusCode::BAD_REQUEST).await;
+    let body = std::str::from_utf8(&body).unwrap();
+    assert!(!body.contains(query_endpoint));
+    assert!(!body.contains(query_marker));
+    assert_eq!(
+        serde_json::from_str::<Value>(body).unwrap(),
+        json!({"code": "INVALID_VOLUME", "errors": ["Supply a valid HTTP or HTTPS endpoint without credentials, a query, or a fragment"]})
+    );
+
+    let prefix = format!("{}/", "x".repeat(1023));
+    let updated = value_free_body(put(&first, "prefix", &prefix).await, StatusCode::OK).await;
+    assert_eq!(updated["id"], first["id"]);
+    assert_eq!(updated["config"]["prefix"], prefix);
+    assert_eq!(updated["revision"], first["revision"].as_u64().unwrap() + 1);
+}
+
 async fn volume_history(db: &TestDb, id: Uuid) -> Vec<(i64, String, String, Uuid)> {
     let sql = "SELECT revision_id, config, CAST(created_at AS TEXT), created_by FROM volume_revisions WHERE volume_id = $1 ORDER BY revision_id";
     match db {
