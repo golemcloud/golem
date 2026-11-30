@@ -21,6 +21,14 @@ use async_trait::async_trait;
 use golem_common::model::caller::Principal;
 use golem_common::model::card::ScopeCard;
 use golem_common::model::component::ComponentDto;
+use golem_common::model::oplog::host_functions::{
+    FilesystemTypesDescriptorStatAt, GolemEntityInvoke, GolemRpcWasmRpcInvokeAndAwaitResult,
+};
+use golem_common::model::oplog::payload::types::FileSystemError;
+use golem_common::model::oplog::{
+    HostPayloadPair, HostRequestFileSystemPath, HostRequestGolemRpcInvoke,
+    HostResponseFileSystemStat,
+};
 use golem_common::model::{AgentFingerprint, AgentId};
 use golem_service_base::model::auth::AuthCtx;
 use golem_worker_executor::services::rpc::{Rpc, RpcDemand, RpcError};
@@ -28,6 +36,7 @@ use golem_worker_executor::worker::target::ResolvedTarget;
 use golem_worker_executor_test_utils::callers;
 use std::sync::Mutex;
 use test_r::{test, timeout};
+use wasmtime_wasi::p2::bindings::filesystem::types::ErrorCode;
 
 /// The `ToolStreamingCaller` agents of the caller component get the `streaming` provider tools
 /// and the built-in `bash` tool, with filesystem access.
@@ -410,7 +419,7 @@ impl Rpc for HoldReportAnswerRpc {
                 scope_card,
             )
             .await;
-        if hold {
+        if hold && result.is_ok() {
             self.answer_held.notify_one();
             std::future::pending::<()>().await;
         }
@@ -723,6 +732,35 @@ async fn a_restart_inside_the_tool_chain_keeps_every_recorded_caller(
     #[tagged_as("bash")] bash: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
+    recover_tool_rpc(last_unique_id, deps, streaming, caller, bash, false).await
+}
+
+#[test]
+#[timeout("5m")]
+async fn tool_rpc_repair_after_missing_file_reuses_key_and_applies_effect_once(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] streaming: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    #[tagged_as("bash")] bash: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    recover_tool_rpc(last_unique_id, deps, streaming, caller, bash, true).await
+}
+
+async fn recover_tool_rpc(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    streaming: &PrecompiledComponent,
+    caller: &PrecompiledComponent,
+    bash: &PrecompiledComponent,
+    missing_file: bool,
+) -> anyhow::Result<()> {
+    let mode = if missing_file {
+        "call-agent-bump-after-missing-file:chain-b"
+    } else {
+        "call-agent-bump:chain-b"
+    };
     let dispatches = Arc::new(Mutex::new(Vec::new()));
     let answer_held = Arc::new(tokio::sync::Notify::new());
     let overrides = TestExecutorOverrides {
@@ -752,7 +790,6 @@ async fn a_restart_inside_the_tool_chain_keeps_every_recorded_caller(
     let a = harness.agent("chain-a");
     let b = harness.report_agent("chain-b");
     let key = IdempotencyKey::fresh();
-    let mode = "call-agent-bump:chain-b";
     let invoke = |executor: TestWorkerExecutor, component: ComponentDto| {
         let user = user.clone();
         let key = key.clone();
@@ -769,11 +806,14 @@ async fn a_restart_inside_the_tool_chain_keeps_every_recorded_caller(
                 .await
         }
     };
-    let call = tokio::spawn(invoke(
+    let mut call = tokio::spawn(invoke(
         harness.executor.clone(),
         harness.caller_component.clone(),
     ));
-    tokio::time::timeout(Duration::from_secs(60), answer_held.notified()).await?;
+    tokio::select! {
+        held = tokio::time::timeout(Duration::from_secs(60), answer_held.notified()) => held?,
+        result = &mut call => anyhow::bail!("caller returned before a successful reply was held: {result:?}"),
+    }
 
     // B has run its effect and recorded its caller, and A has recorded the tool's caller in the
     // tool invocation's `Start`, before the answer is lost.
@@ -801,8 +841,95 @@ async fn a_restart_inside_the_tool_chain_keeps_every_recorded_caller(
         "{b_before:?}"
     );
 
+    let live_key = dispatches.lock().unwrap()[0]
+        .0
+        .clone()
+        .expect("original RPC has a key");
+    let request_key = InvocationRequestKey::Internal(live_key.clone());
+    let target_invocation_id = harness
+        .executor
+        .finalized_invocation_key(&b.agent_id, &request_key, "report_and_bump")
+        .await?;
+    let target_before = harness.executor.get_oplog(&b, OplogIndex::INITIAL).await?;
+    assert_eq!(target_before.iter().filter(|entry| matches!(&entry.entry,
+        PublicOplogEntry::AgentInvocationFinished(finished) if finished.invocation_id == target_invocation_id
+    )).count(), 1, "the callee must finish before shutdown");
+
+    let starts = |entries: &[PublicOplogEntryWithIndex]| {
+        let mut stat = Vec::new();
+        let mut rpc = Vec::new();
+        for entry in entries {
+            if let PublicOplogEntry::Start(start) = &entry.entry
+                && let Some(request) = &start.request
+            {
+                if start.function_name == FilesystemTypesDescriptorStatAt::FQFN
+                    && HostRequestFileSystemPath::from_value(request.value()).is_ok_and(|request| {
+                        std::path::Path::new(&request.path).ends_with("missing-before-rpc")
+                    })
+                {
+                    stat.push((entry.oplog_index, start.parent_start_index));
+                }
+                if start.function_name == GolemRpcWasmRpcInvokeAndAwaitResult::FQFN
+                    && let Ok(request) = HostRequestGolemRpcInvoke::from_value(request.value())
+                    && request.method_name == "report_and_bump"
+                {
+                    assert_eq!(request.remote_agent_id, b.agent_id, "recorded RPC target");
+                    assert_eq!(request.request_key, request_key, "recorded RPC key");
+                    rpc.push((entry.oplog_index, start.parent_start_index));
+                }
+            }
+        }
+        (stat, rpc)
+    };
+    let caller_before = harness.executor.get_oplog(&a, OplogIndex::INITIAL).await?;
+    let (stat_starts, rpc_starts) = starts(&caller_before);
+    let &[(rpc_start, tool_start)] = rpc_starts.as_slice() else {
+        panic!("expected one report_and_bump Start, got {rpc_starts:?}");
+    };
+    assert!(caller_before.iter().any(|entry| {
+        Some(entry.oplog_index) == tool_start
+            && matches!(&entry.entry, PublicOplogEntry::Start(start) if start.function_name == GolemEntityInvoke::FQFN)
+            && matches!(&entry.attribution, PublicOplogEntryAttribution::Entity(context)
+                if context.invocation.entity.kind == PublicAgentEntityKind::Tool
+                    && context.invocation.entity.name == "streaming")
+    }), "the RPC parent must be the streaming tool Start");
+    if missing_file {
+        let &[(stat_start, stat_parent)] = stat_starts.as_slice() else {
+            panic!("expected one missing-file Start, got {stat_starts:?}");
+        };
+        assert_eq!(stat_parent, tool_start);
+        let no_entry = FileSystemError::from_result(Ok(ErrorCode::NoEntry));
+        assert!(caller_before.iter().any(|entry| entry.oplog_index < rpc_start
+            && matches!(&entry.entry, PublicOplogEntry::End(end) if end.start_index == stat_start
+                && end.response.as_ref().is_some_and(|response| {
+                    HostResponseFileSystemStat::from_value(response.value())
+                        .is_ok_and(|response| response.result == Err(no_entry.clone()))
+                }))), "the missing-file lookup must finish with NoEntry before the RPC starts");
+    } else {
+        assert!(
+            stat_starts.is_empty(),
+            "the control must not look up the file"
+        );
+    }
+    let assert_rpc_incomplete = |entries: &[PublicOplogEntryWithIndex]| {
+        assert!(
+            !entries.iter().any(|entry| match &entry.entry {
+                PublicOplogEntry::End(end) => end.start_index == rpc_start,
+                PublicOplogEntry::Cancelled(cancelled) => cancelled.start_index == rpc_start,
+                _ => false,
+            }),
+            "the held RPC must not have a terminal"
+        );
+    };
+    assert_rpc_incomplete(&caller_before);
+
     call.abort();
     let _ = call.await;
+    harness
+        .executor
+        .shutdown_and_wait_for_invocation_loops()
+        .await?;
+    assert_rpc_incomplete(&harness.executor.get_oplog(&a, OplogIndex::INITIAL).await?);
     let harness = harness.restart(deps, overrides).await?;
 
     let result: StreamEvidence = tokio::time::timeout(
@@ -817,11 +944,24 @@ async fn a_restart_inside_the_tool_chain_keeps_every_recorded_caller(
     assert_eq!(tool_view, callers::caller_text(&tool_caller));
     assert_eq!(agent_view, callers::caller_text(&agent_caller));
 
+    let caller_oplog = harness.executor.get_oplog(&a, OplogIndex::INITIAL).await?;
+    assert_settled_oplog(&caller_oplog, &[], &[]);
+    assert_eq!(starts(&caller_oplog), (stat_starts, rpc_starts));
+    assert_eq!(
+        caller_oplog
+            .iter()
+            .filter(|entry| matches!(&entry.entry,
+                PublicOplogEntry::End(end) if end.start_index == rpc_start
+            ))
+            .count(),
+        1,
+        "recovery must finish the original RPC Start"
+    );
+
     // The lost call was sent again with its key and the caller it had.
     let dispatches = dispatches.lock().unwrap().clone();
     assert_eq!(dispatches.len(), 2, "{dispatches:?}");
-    assert!(dispatches[0].0.is_some());
-    assert_eq!(dispatches[1].0, dispatches[0].0);
+    assert_eq!(dispatches[1].0.as_ref(), Some(&live_key));
     for (_, callee_caller) in &dispatches {
         assert_eq!(
             callers::caller_text(callee_caller),
@@ -838,17 +978,39 @@ async fn a_restart_inside_the_tool_chain_keeps_every_recorded_caller(
         assert_eq!(*recorded, agent_caller, "{name}");
     }
 
-    // B applied the bump once.
+    // B started one invocation under the original key and applied the bump once.
+    let target_oplog = harness.executor.get_oplog(&b, OplogIndex::INITIAL).await?;
+    let bump_starts: Vec<_> = target_oplog
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::AgentInvocationStarted(started) => match &started.invocation {
+                PublicAgentInvocation::AgentMethodInvocation(method)
+                    if method.method_name == "report_and_bump" =>
+                {
+                    Some(method.invocation_id)
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bump_starts, vec![target_invocation_id]);
+    let target = agent_key!("CallerReport", "chain-b");
     let count: u32 = harness
         .executor
-        .invoke_and_await_agent(
-            &harness.provider_component,
-            &agent_key!("CallerReport", "chain-b"),
-            "count",
-            data_value!(),
-        )
+        .invoke_and_await_agent(&harness.provider_component, &target, "count", data_value!())
         .await?
         .into_typed()?;
     assert_eq!(count, 1);
+    harness
+        .executor
+        .invoke_and_await_agent(&harness.provider_component, &target, "bump", data_value!())
+        .await?;
+    let count: u32 = harness
+        .executor
+        .invoke_and_await_agent(&harness.provider_component, &target, "count", data_value!())
+        .await?
+        .into_typed()?;
+    assert_eq!(count, 2, "a fresh invocation must continue from one effect");
     Ok(())
 }
