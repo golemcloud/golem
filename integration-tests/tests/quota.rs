@@ -38,7 +38,7 @@ inherit_test_dep!(Tracing);
 inherit_test_dep!(EnvBasedTestDependencies);
 
 use golem_common::model::quota::ResourceDefinition;
-use golem_common::schema::SchemaValue;
+use golem_common::schema::{IntoTypedSchemaValue, SchemaValue};
 
 async fn provision_capacity_resource(
     client: &impl RegistryServiceClient,
@@ -227,8 +227,8 @@ async fn metered_agent_keeps_capacity_across_bounded_batch_renewals(
         .into_return_value()
         .ok_or_else(|| anyhow!("expected return value"))?;
     assert_eq!(
-        over_cap,
-        SchemaValue::Bool(false),
+        &over_cap,
+        false.into_typed_schema_value()?.value(),
         "after committing 97 units, the metered agent cannot reserve 4 more"
     );
     Ok(())

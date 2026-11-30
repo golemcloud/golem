@@ -14,37 +14,20 @@
 
 //! S19 — one executor's clock moved half a minute behind the cluster.
 //!
-//! [`crate::chaos::skew`] carries the argument: why a uniformly wrong clock is
-//! invisible from inside, why the quota lease is the only place two clocks are
-//! compared, why the offset is negative and why it is thirty seconds. This
-//! module is the choreography that produces the numbers that argument needs.
+//! [`crate::chaos::skew`] reports the measured offset and quota latency.
 //!
-//! ### What is expected to happen
+//! ### Historical quota rationale
 //!
-//! Read out of `quota_state.rs` and `services/quota.rs`, and it is worth stating
-//! ahead of the run because it decides what the phases have to be long enough to
-//! contain.
+//! The executor used to subtract its wall clock from a deadline set by the
+//! shard manager. A backward step could delay renewal past that deadline. If
+//! the other executor touched the same resource in that window, the manager
+//! could reclaim the lease before the late renewal. This is why the scenario
+//! splits quota agents across both executors and uses a negative offset.
 //!
-//! The shard-manager keeps one lease per pod per resource. The executor renews
-//! when it believes fewer than `RENEWAL_THRESHOLD` remain of a
-//! `LEASE_DURATION`-long lease, and it makes that judgement by subtracting its
-//! own clock from an `expires_at` the shard-manager minted. A pod running thirty
-//! seconds behind therefore believes it has thirty seconds more headroom than it
-//! has, and renews after its lease has already expired by the granting clock.
-//!
-//! What happens next depends on whether anyone else touched the resource in
-//! between, because expiry is lazy: `reclaim_expired` runs only inside
-//! `acquire_lease` and `renew_lease`. If the healthy executor renews the same
-//! resource inside that window, the skewed pod's lease is reclaimed and its own
-//! renewal comes back `LeaseNotFound`. The executor marks the lease `Lost`, and
-//! reservations queued against it park until the next loop re-acquires. That
-//! park is the observable: a latency spike on the skewed executor's quota agents
-//! and nothing at all on the other executor's.
-//!
-//! This is why the quota population spans **both** executors rather than being
-//! pinned to the skewed one, which is where the scenario departs from the
-//! ticket. A skewed pod alone renews late, rescues its own lease and nothing
-//! ever notices.
+//! The executor now measures grant validity and renewal with local elapsed
+//! time, so stepping its wall clock does not delay quota renewal. The shard
+//! manager still uses its own wall clock to reclaim expired records. The quota
+//! measurements remain report-only.
 //!
 //! ### The choreography
 //!
@@ -94,15 +77,10 @@ use tracing::{info, warn};
 
 /// Where in the fault window the clock probes are taken, as fractions of it.
 ///
-/// Three rather than one, because the reading is a median and one probe round
-/// that happened to catch a slow invocation would decide the run. Spread rather
-/// than bunched, because the renewal cycle this scenario disturbs is tens of
-/// seconds long and a burst of readings inside one cycle is one reading.
-///
-/// None of them is at the very start: Chaos Mesh reports `AllInjected` when the
-/// pod's clock has been stepped, but the executor only acts on it at its next
-/// renewal, and a probe before then would read the skew correctly while the
-/// quota cells around it described an undisturbed pod.
+/// The median of three spread-out readings limits the effect of one slow
+/// invocation. The original spacing sampled several quota renewal cycles.
+/// The wall-clock probe still measures the step; holder renewal no longer
+/// responds to it.
 const PROBE_FRACTIONS: [f64; 3] = [0.25, 0.5, 0.75];
 
 /// Where in the fault window the assignment is sampled, as a fraction of it.
@@ -240,11 +218,9 @@ pub async fn run(
 
     // ── Aim ─────────────────────────────────────────────────────────────────
     //
-    // On the quota agents, because they are the only population the fault can
-    // reach: a lease is the one thing here that one machine mints and another
-    // judges. The schedule targets are classified against whichever executor
-    // this picks rather than choosing it, since they are along to measure what
-    // the skew cost, not to decide where it lands.
+    // Keep the quota population as the basis for choosing the target. This
+    // placement originally exercised the holder's wall-clock comparison.
+    // Classify schedule targets against the executor selected here.
     let subject = split::quota_subject(&ctx);
     let split = match split::select(subject, deps, &quota_agents).await {
         Ok(split) => split,
@@ -265,11 +241,9 @@ pub async fn run(
     };
     selection = Some(split.clone());
 
-    // The healthy executor has to hold quota agents too, or the fault is inert
-    // by construction: the shard-manager only reclaims an expired lease when
-    // some *other* pod touches the same resource, so with every agent on one
-    // executor the skewed pod renews late, rescues its own lease and nothing
-    // disagrees. Refused before the window rather than reported after it.
+    // Require quota agents on the control executor. Its activity could trigger
+    // manager reclaim during the old late-renewal window. The guard still
+    // verifies the placement even though skew no longer delays holder renewal.
     if split.elsewhere.is_empty() {
         warn!("S19: every quota agent landed on one executor, so nothing can contend for a lease");
         let records = history.snapshot();
@@ -635,10 +609,8 @@ enum Stop {
 /// and reporting the numbers underneath it as a pass is the failure this
 /// scenario is most exposed to.
 ///
-/// [`SkewViolation::QuotaDidNotRecover`] is deliberately absent. Losing a lease
-/// under skew is a legitimate response, and how long getting it back may take
-/// is a judgement rather than a constant — so it is reported and left to the
-/// operator, the same way the relay account's recovery finding is.
+/// [`SkewViolation::QuotaDidNotRecover`] is deliberately absent. The quota
+/// recovery comparison remains report-only, as in the relay account.
 fn termination(
     exactly_once: &ExactlyOnceReport,
     fires: &ScheduleFireReport,

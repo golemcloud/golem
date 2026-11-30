@@ -93,9 +93,8 @@
 //!   as a pass is the failure S2 was built to avoid.
 //! * [`SkewViolation::QuotaDidNotRecover`] — the quota stream did not return to
 //!   its own baseline once the clock was fixed. Reported, not failed, the same
-//!   way `relay::RelayViolation::RelayDidNotRecover` is. Losing a lease under
-//!   skew is a legitimate response, and how long getting it back may take is a
-//!   judgement rather than a constant.
+//!   way `relay::RelayViolation::RelayDidNotRecover` is. The comparison remains
+//!   in the report after removal of the holder's wall-clock check.
 //!
 //! Duplicate execution and lost accepted work — the ticket's headline
 //! guarantees — are not checked here. They are checked by the exactly-once,
@@ -794,7 +793,7 @@ mod tests {
         );
     }
 
-    /// Losing a lease under skew is legitimate; never getting it back is not.
+    /// High quota latency after the fault produces a recovery finding.
     #[test]
     fn quota_latency_that_stays_high_after_the_heal_is_a_finding() {
         let records = vec![

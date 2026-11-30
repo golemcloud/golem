@@ -816,8 +816,9 @@ impl GrpcQuotaService {
                 let slot = slot_mutex.inner.lock().await;
                 match &slot.lease {
                     TrackedLease::Bounded(b) => {
-                        if b.expires_at.saturating_duration_since(Instant::now())
-                            >= self.renewal_threshold
+                        let now = Instant::now();
+                        if can_grant_reservation(now, b.expires_at)
+                            && b.expires_at.duration_since(now) >= self.renewal_threshold
                         {
                             continue; // Plenty of time left — skip until closer to expiry.
                         }

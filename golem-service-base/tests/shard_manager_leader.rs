@@ -15,7 +15,9 @@
 //! The shard manager client against fake replicas: it follows a standby's answer to the leader,
 //! keeps the leader, and asks its configured address again when the leader goes away.
 
-use golem_api_grpc::proto::golem::common::{QuotaLease as WireQuotaLease, quota_lease};
+use golem_api_grpc::proto::golem::common::{
+    EnforcementAction, QuotaLease as WireQuotaLease, quota_lease,
+};
 use golem_api_grpc::proto::golem::shardmanager::RoutingTable as GrpcRoutingTable;
 use golem_api_grpc::proto::golem::shardmanager::v1::shard_manager_service_server::{
     ShardManagerService, ShardManagerServiceServer,
@@ -32,7 +34,9 @@ use golem_api_grpc::proto::golem::shardmanager::v1::{
 };
 use golem_common::model::base64::Base64;
 use golem_common::model::environment::EnvironmentId;
-use golem_common::model::quota::{ResourceDefinitionId, ResourceName};
+use golem_common::model::quota::{
+    ResourceCapacityLimit, ResourceDefinitionId, ResourceLimit, ResourceName,
+};
 use golem_common::model::{Pod, RetryConfig};
 use golem_schema::proto::golem::common::Empty;
 use golem_service_base::clients::shard_manager::{
@@ -181,7 +185,30 @@ impl ShardManagerService for FakeLeader {
             .map(|renewal| RenewQuotaLeaseResult {
                 result: Some(renew_quota_lease_result::Result::Success(
                     RenewQuotaLeaseSuccessResponse {
-                        lease: Some(unlimited_grant(renewal.epoch as i64)),
+                        lease: Some(WireQuotaLease {
+                            kind: Some(quota_lease::Kind::Bounded(quota_lease::Bounded {
+                                resource_definition_id: renewal.resource_definition_id,
+                                pod: Some(
+                                    Pod {
+                                        ip: "127.0.0.1".parse().unwrap(),
+                                        port: 9093,
+                                    }
+                                    .into(),
+                                ),
+                                epoch: renewal.epoch + 1,
+                                allocation: 5,
+                                resource_limit: Some(
+                                    ResourceLimit::Capacity(ResourceCapacityLimit { value: 10 })
+                                        .into(),
+                                ),
+                                enforcement_action: EnforcementAction::Reject.into(),
+                                total_available_amount: 10,
+                                lease_ttl: Some(prost_types::Duration {
+                                    seconds: renewal.epoch as i64,
+                                    nanos: 0,
+                                }),
+                            })),
+                        }),
                     },
                 )),
             })
@@ -488,8 +515,8 @@ async fn quota_batch_anchors_every_entry_to_the_successful_attempt() {
     let after = Instant::now();
 
     let mut deadline = || match replies.next().unwrap().unwrap() {
-        QuotaLease::Unlimited { expires_at, .. } => expires_at,
-        lease => panic!("expected an unlimited grant, got {lease:?}"),
+        QuotaLease::Bounded { expires_at, .. } => expires_at,
+        lease => panic!("expected a bounded grant, got {lease:?}"),
     };
     let anchor = deadline() - Duration::from_secs(3);
     assert_eq!(deadline() - Duration::from_secs(7), anchor);

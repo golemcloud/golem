@@ -71,9 +71,9 @@
 //! says the steady state is back. So the recovery reading stays on p50, and the
 //! post-fault p99 is reported as context rather than judged.
 //!
-//! [`crate::chaos::skew`] compares p50 for both, and that is not an
-//! inconsistency: a clock skew shifts *every* renewal's timing, which is a
-//! location shift. The statistic follows the mechanism.
+//! [`crate::chaos::skew`] still reports p50 for both. The original rationale
+//! was that a wall-clock step shifted every holder renewal. Holder renewal
+//! now uses elapsed time, so the statistic no longer measures that effect.
 //!
 //! Both are recorded rather than failed. What fails an S4 run lives elsewhere:
 //! the exactly-once oracle, and a shard assignment that moved.
