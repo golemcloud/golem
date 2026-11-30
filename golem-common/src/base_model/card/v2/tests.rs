@@ -804,7 +804,10 @@ fn the_tool_field_owner_belongs_only_to_the_tool_class() {
         }
     }
     for verb in Class::Tool.verbs() {
-        let text = format!("tool({{ field: \"orders\" }}) @ ?agent : {} :", verb.name());
+        let text = format!(
+            "tool({{ field: \"orders\" }}) @ ?agent : {} : *",
+            verb.name()
+        );
         assert!(text.parse::<Grant>().is_ok(), "{text}");
     }
 }
@@ -907,5 +910,32 @@ fn decoders_enforce_the_catalog() {
             desert_rust::deserialize::<Grant>(&desert_rust::serialize_to_byte_vec(&bad).unwrap())
                 .is_err()
         );
+    }
+}
+
+#[test]
+fn agent_and_tool_resources_are_validated_for_each_verb() {
+    use crate::base_model::authority::Class;
+    for class in [Class::Agent, Class::Tool] {
+        for verb in class.verbs() {
+            let selects = matches!(
+                (class, verb.name()),
+                (Class::Agent, "invoke" | "create") | (Class::Tool, "invoke")
+            );
+            for (resource, ok) in [("*", true), ("render", selects), ("", !selects)] {
+                let text = format!("{}(?env) @ * : {} : {resource}", class.name(), verb.name());
+                let text = text.trim_end();
+                match text.parse::<Grant>() {
+                    Ok(grant) => {
+                        assert!(ok, "{text}");
+                        assert_eq!(grant.to_string(), text);
+                    }
+                    Err(error) => assert!(
+                        !ok && matches!(error, ParseError::InvalidResource { .. }),
+                        "{text}: {error}"
+                    ),
+                }
+            }
+        }
     }
 }

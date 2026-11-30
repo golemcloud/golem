@@ -294,14 +294,23 @@ impl ResourcePattern {
     /// Whether a grant of `class` with `verb` may name this resource. `card : install` takes a
     /// destination pair, `card : revoke` and `card : inspect` take a card ID, and a wildcard
     /// `card` grant takes only `*`. A wildcard domain registration takes one domain.
+    /// `agent : invoke` and `agent : create` select methods and `tool : invoke` selects commands;
+    /// every other named `agent` or `tool` verb takes an empty resource or `*`.
     fn admitted(&self, class: Class, verb: Option<Verb>) -> bool {
+        let selects = matches!(
+            verb,
+            Some(Verb::Agent(AgentVerb::Invoke | AgentVerb::Create) | Verb::Tool(ToolVerb::Invoke))
+        );
+        let selects_nothing = matches!(verb, Some(Verb::Agent(_) | Verb::Tool(_))) && !selects;
         match self {
             Self::Any => true,
-            Self::Empty => !matches!(class, Class::Card | Class::AccountDomainRegistration),
+            Self::Empty => {
+                !selects && !matches!(class, Class::Card | Class::AccountDomainRegistration)
+            }
             Self::Filesystem(_) => class == Class::Filesystem,
             Self::Network(_) => class == Class::Network,
             Self::Secret(_) => matches!(class, Class::Secret | Class::PrincipalSecret),
-            Self::Tool(_) => class == Class::Tool,
+            Self::Tool(_) => class == Class::Tool && !selects_nothing,
             Self::Oplog(_) => class == Class::Oplog,
             Self::Kv(_) => class == Class::Kv,
             Self::Blob(_) => class == Class::Blob,
@@ -310,6 +319,7 @@ impl ResourcePattern {
             Self::Card(_) => matches!(verb, Some(Verb::Card(CardVerb::Revoke | CardVerb::Inspect))),
             Self::Text(text) => {
                 plain_text(text)
+                    && !selects_nothing
                     && !matches!(
                         class,
                         Class::Filesystem

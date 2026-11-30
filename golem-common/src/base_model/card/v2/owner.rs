@@ -253,8 +253,9 @@ impl OwnerPattern {
     }
 
     /// Whether a grant of `class` may name this owner, for `verb` or, with `None`, for `*`.
-    /// Every resource class accepts an account subtree. An entity ID, the tool at a field and
-    /// the tool itself are owners only in the classes that govern them.
+    /// Most classes accept an account subtree; `artifact : read` takes one artifact, and
+    /// `account : view-installation` takes only `/` or `/**`. An entity ID, the tool at a field
+    /// and the tool itself are owners only in the classes that govern them.
     pub fn validate_for_class(&self, class: Class, verb: Option<Verb>) -> Result<(), ParseError> {
         let account = matches!(self, Self::Account(_));
         let subtree = matches!(self, Self::Account(AccountPattern::Subtree(_)));
