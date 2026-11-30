@@ -286,6 +286,10 @@ fn exact_agents_keep_their_fingerprint() {
     assert!(!current.contains(&later, &w));
     assert!(!later.contains(&current, &w));
     assert!(!unknown.contains(&unknown, &w));
+    let only = w.id(0);
+    let for_one = w.grant(&format!("filesystem({only}) @ {only} : read : /data/**"));
+    assert!(current.contains(&for_one, &w));
+    assert!(!unknown.contains(&for_one, &w));
     let environment = w.grant("filesystem(/acme/customer-1/-/shop/prod) @ * : read : /data/**");
     assert!(environment.contains(&current, &w));
     assert!(environment.contains(&later, &w));

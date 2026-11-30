@@ -600,25 +600,26 @@ fn owner_contains(parent: &Grant, child: &Grant, directory: &dyn Directory) -> b
     ) else {
         return false;
     };
-    let with_holder = |fingerprints: &Fingerprints| {
-        let mut fingerprints = fingerprints.clone();
-        if let Holder::Agent {
-            agent_id,
-            fingerprint,
-            ..
-        } = &holder
+    // `?agent` takes the holder's fingerprint. An agent named by ID keeps only the fingerprint
+    // that its grant records.
+    let with_holder = |grant: &Grant| {
+        let mut fingerprints = grant.agent_fingerprints.clone();
+        if let (
+            OwnerPattern::HolderAgent,
+            Holder::Agent {
+                agent_id,
+                fingerprint,
+                ..
+            },
+        ) = (grant.owner(), &holder)
         {
-            fingerprints.entry(*agent_id).or_insert(*fingerprint);
+            fingerprints.insert(*agent_id, *fingerprint);
         }
         fingerprints
     };
     scope_contains(
-        &scope(
-            &parent_owner,
-            class,
-            &with_holder(&parent.agent_fingerprints),
-        ),
-        &scope(&child_owner, class, &with_holder(&child.agent_fingerprints)),
+        &scope(&parent_owner, class, &with_holder(parent)),
+        &scope(&child_owner, class, &with_holder(child)),
         Position::Owner,
         directory,
     )
