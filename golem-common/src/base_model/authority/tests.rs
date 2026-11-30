@@ -575,6 +575,109 @@ fn every_part_of_an_operation_with_several_parts_is_linked_except_for_task_input
 }
 
 #[test]
+fn a_listing_decides_each_row_as_its_row_operation() {
+    let environment = Target::Environment(EnvironmentTarget {
+        account_id: AccountId(Uuid::from_u128(0xacc0)),
+        application_id: ApplicationId(Uuid::from_u128(0xa0)),
+        environment_id: EnvironmentId(Uuid::from_u128(0xe0)),
+    });
+    let agents = Operation::single(
+        CatalogOperation::ListAgents,
+        Resource::None,
+        environment.clone(),
+    )
+    .unwrap();
+    let invocations = Operation::single(
+        CatalogOperation::ListInvocations,
+        Resource::None,
+        environment,
+    )
+    .unwrap();
+
+    // An agent listing decides each agent as `view-agent`.
+    assert_eq!(
+        agents.row(Target::Agent(agent())).unwrap(),
+        Operation::single(
+            CatalogOperation::ViewAgent,
+            Resource::None,
+            Target::Agent(agent())
+        )
+        .unwrap()
+    );
+    // An invocation listing decides each invocation as `read-invocation`.
+    assert_eq!(
+        invocations
+            .row(Target::Invocation(tool_invocation()))
+            .unwrap(),
+        Operation::single(
+            CatalogOperation::ReadInvocation,
+            Resource::None,
+            Target::Invocation(tool_invocation())
+        )
+        .unwrap()
+    );
+
+    // A row of another kind is refused.
+    assert!(matches!(
+        agents.row(Target::Invocation(tool_invocation())),
+        Err(OperationShapeError::Target { .. })
+    ));
+    assert!(matches!(
+        invocations.row(Target::Agent(agent())),
+        Err(OperationShapeError::Target { .. })
+    ));
+
+    // An operation that is not a listing has no rows.
+    let view = Operation::single(
+        CatalogOperation::ViewAgent,
+        Resource::None,
+        Target::Agent(agent()),
+    )
+    .unwrap();
+    assert!(matches!(
+        view.row(Target::Agent(agent())),
+        Err(OperationShapeError::NoRows { .. })
+    ));
+
+    // The listing itself still takes only its scope, never a row.
+    assert!(
+        Operation::single(
+            CatalogOperation::ListAgents,
+            Resource::None,
+            Target::Agent(agent())
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn a_row_operation_has_the_verb_and_the_resource_of_its_listing() {
+    let listings: Vec<CatalogOperation> = CatalogOperation::ALL
+        .iter()
+        .copied()
+        .filter(|operation| operation.row_operation().is_some())
+        .collect();
+    assert_eq!(
+        listings,
+        vec![
+            CatalogOperation::ListInvocations,
+            CatalogOperation::ListAgents
+        ]
+    );
+    for listing in listings {
+        let row = listing.row_operation().unwrap();
+        match (listing.parts(), row.parts()) {
+            ([listing_part], [row_part]) => {
+                assert_eq!(row_part.verb, listing_part.verb, "{listing}");
+                assert_eq!(row_part.resource, listing_part.resource, "{listing}");
+                assert!(row.row_operation().is_none(), "{row} has rows of its own");
+            }
+            _ => panic!("{listing} and its row operation {row} must have one part each"),
+        }
+    }
+}
+
+#[test]
 fn grantors_keep_every_ancestor_and_presenting_token_through_json_and_desert() {
     let long_chain: Vec<CardId> = (0..300).map(|n| CardId(Uuid::from_u128(n))).collect();
     let grantors = Grantors {
@@ -1236,7 +1339,8 @@ fn render_catalog() -> String {
     out.push_str(
         "\n# Operations, in encoding order. A part is `class : verb [resource] @ targets`, \
          with the allowed owner kinds in parentheses. After the parts, `linked by` names what \
-         the parts must have in common.\n",
+         the parts must have in common, and `rows` names the operation that decides each row \
+         of a listing.\n",
     );
     for operation in CatalogOperation::ALL {
         let parts: Vec<String> = operation
@@ -1276,7 +1380,14 @@ fn render_catalog() -> String {
         } else {
             format!(" ; linked by {}", links.join(", "))
         };
-        out.push_str(&format!("{operation}: {}{links}\n", parts.join(" ; ")));
+        let rows = operation
+            .row_operation()
+            .map(|row| format!(" ; rows {row}"))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "{operation}: {}{links}{rows}\n",
+            parts.join(" ; ")
+        ));
     }
     out
 }

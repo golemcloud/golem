@@ -31,7 +31,7 @@ package: publish read de-publish restore deprecate attach-card
 domain: publish
 protocol: publish
 
-# Operations, in encoding order. A part is `class : verb [resource] @ targets`, with the allowed owner kinds in parentheses. After the parts, `linked by` names what the parts must have in common.
+# Operations, in encoding order. A part is `class : verb [resource] @ targets`, with the allowed owner kinds in parentheses. After the parts, `linked by` names what the parts must have in common, and `rows` names the operation that decides each row of a listing.
 create-agent: agent : create [none] @ agent
 invoke-agent: agent : invoke [method] @ agent
 invoke-tool: tool : invoke [command] @ tool
@@ -41,7 +41,7 @@ retry-tool-invocation: invocation : read [none] @ invocation (tool) ; tool : inv
 read-invocation: invocation : read [none] @ invocation
 cancel-invocation: invocation : cancel [none] @ invocation
 send-invocation-input: invocation : send [none] @ invocation
-list-invocations: invocation : read [none] @ agent | tool | environment
+list-invocations: invocation : read [none] @ agent | tool | environment ; rows read-invocation
 read-task: invocation : read [none] @ task
 cancel-task: invocation : cancel [none] @ task
 send-task-input: invocation : read [none] @ task ; promise : send [none] @ promise
@@ -54,7 +54,7 @@ read-tool-files: tool : invoke [all] @ tool
 view-agent: agent : view [none] @ agent
 read-agent-oplog: oplog : read [none] @ agent
 read-tool-invocation-oplog: oplog : read [none] @ invocation (tool)
-list-agents: agent : view [none] @ environment
+list-agents: agent : view [none] @ environment ; rows view-agent
 delete-agent: agent : delete [none] @ agent
 interrupt-agent: agent : interrupt [none] @ agent
 resume-agent: agent : resume [none] @ agent

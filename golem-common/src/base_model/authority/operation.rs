@@ -108,7 +108,14 @@ impl Display for PartLink {
 /// and the catalog's golden file shows every change in review.
 ///
 /// `linked by` names what the parts of one operation must have in common (see [`PartLink`]).
+/// `rows` names the operation that decides each row of a listing (see [`Operation::row`]).
 macro_rules! catalog {
+    (@row) => {
+        None
+    };
+    (@row $row:ident) => {
+        Some(CatalogOperation::$row)
+    };
     ($(
         $(#[$doc:meta])*
         $op:ident ($name:literal) => [
@@ -120,6 +127,7 @@ macro_rules! catalog {
             )),* $(,)?
         ]
         $(linked by [$($link:ident($first:literal, $second:literal)),+])?
+        $(rows $row:ident)?
     ),+ $(,)?) => {
         /// An operation of the catalog. Each operation has one or more parts, in the order in which
         /// `decide` checks them: parts whose targets are designated kinds first.
@@ -159,6 +167,13 @@ macro_rules! catalog {
             pub fn links(self) -> &'static [PartLink] {
                 match self {
                     $(CatalogOperation::$op => &[$($(PartLink::$link($first, $second)),+)?],)+
+                }
+            }
+
+            /// For a listing, the operation that decides each row. Other operations have none.
+            pub fn row_operation(self) -> Option<CatalogOperation> {
+                match self {
+                    $(CatalogOperation::$op => catalog!(@row $($row)?),)+
                 }
             }
         }
@@ -205,10 +220,11 @@ catalog! {
     SendInvocationInput("send-invocation-input") => [
         (Verb::Invocation(InvocationVerb::Send), None, [Invocation]),
     ],
-    /// Invocation listing: `scope`, then `filter` on each invocation of the owner.
+    /// Invocation listing: `scope`, then `filter`, which decides each invocation of the owner as
+    /// `read-invocation`.
     ListInvocations("list-invocations") => [
         (Verb::Invocation(InvocationVerb::Read), None, [Agent, Tool, Environment]),
-    ],
+    ] rows ReadInvocation,
     /// A2A task access and cancellation, on invocation grants.
     ReadTask("read-task") => [(Verb::Invocation(InvocationVerb::Read), None, [Task])],
     CancelTask("cancel-task") => [(Verb::Invocation(InvocationVerb::Cancel), None, [Task])],
@@ -237,8 +253,9 @@ catalog! {
     ReadToolInvocationOplog("read-tool-invocation-oplog") => [
         (Verb::Oplog(OplogVerb::Read), None, [Invocation] owned by [Tool]),
     ],
-    /// Agent listing: `scope`, then `filter` on each agent in this part's place.
-    ListAgents("list-agents") => [(Verb::Agent(AgentVerb::View), None, [Environment])],
+    /// Agent listing: `scope`, then `filter`, which decides each agent as `view-agent`.
+    ListAgents("list-agents") => [(Verb::Agent(AgentVerb::View), None, [Environment])]
+        rows ViewAgent,
     DeleteAgent("delete-agent") => [(Verb::Agent(AgentVerb::Delete), None, [Agent])],
     InterruptAgent("interrupt-agent") => [(Verb::Agent(AgentVerb::Interrupt), None, [Agent])],
     ResumeAgent("resume-agent") => [(Verb::Agent(AgentVerb::Resume), None, [Agent])],
@@ -597,6 +614,8 @@ pub enum OperationShapeError {
         operation: &'static str,
         link: PartLink,
     },
+    #[error("{operation} is not a listing, so it has no rows")]
+    NoRows { operation: &'static str },
 }
 
 impl Operation {
@@ -696,6 +715,23 @@ impl Operation {
                 ),
             ],
         )
+    }
+
+    /// The decision of one row of this listing: the listing's row operation on `target`, with the
+    /// listing's resource. A row of another kind than the row operation targets is refused, and so
+    /// is every row of an operation that is not a listing.
+    pub fn row(&self, target: Target) -> Result<Operation, OperationShapeError> {
+        let row = self
+            .name
+            .row_operation()
+            .ok_or(OperationShapeError::NoRows {
+                operation: self.name.name(),
+            })?;
+        let resource = self
+            .parts
+            .first()
+            .map_or(Resource::None, |part| part.resource.clone());
+        Self::single(row, resource, target)
     }
 
     pub fn name(&self) -> CatalogOperation {
