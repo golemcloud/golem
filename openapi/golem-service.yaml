@@ -14558,7 +14558,32 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/Volume'
+                example:
+                  config:
+                    auth: corpus-reader
+                    bucket: example-bucket
+                    endpoint: null
+                    kind: s3
+                    prefix: corpus/
+                    region: us-east-1
+                  environmentId: 00000000-0000-0000-0000-000000000002
+                  id: 00000000-0000-0000-0000-000000000001
+                  name: corpus
+                  revision: 1
+                allOf:
+                - $ref: '#/components/schemas/Volume'
+                - example:
+                    config:
+                      auth: corpus-reader
+                      bucket: example-bucket
+                      endpoint: null
+                      kind: s3
+                      prefix: corpus/
+                      region: us-east-1
+                    environmentId: 00000000-0000-0000-0000-000000000002
+                    id: 00000000-0000-0000-0000-000000000001
+                    name: corpus
+                    revision: 1
         '400':
           description: Invalid request, returning with a list of issues detected in the request
           content:
@@ -32088,6 +32113,7 @@ components:
         kind:
           $ref: '#/components/schemas/VolumeKind'
         endpoint:
+          nullable: true
           type: string
         bucket:
           type: string

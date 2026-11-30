@@ -2846,7 +2846,7 @@ pub enum VolumeSubcommand {
     List,
 }
 
-#[derive(Debug, Clone, clap::Args)]
+#[derive(Clone, clap::Args)]
 pub struct VolumeTargetArgs {
     /// S3 bucket name
     #[clap(long)]
@@ -2863,6 +2863,16 @@ pub struct VolumeTargetArgs {
     /// Secret reference that holds static AWS keys
     #[clap(long)]
     pub auth: String,
+}
+
+impl std::fmt::Debug for VolumeTargetArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VolumeTargetArgs")
+            .field("bucket", &self.bucket)
+            .field("prefix", &self.prefix)
+            .field("region", &self.region)
+            .finish_non_exhaustive()
+    }
 }
 
 pub mod retry_policy {

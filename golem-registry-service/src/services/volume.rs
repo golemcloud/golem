@@ -31,8 +31,12 @@ pub enum VolumeError {
         "A volume name must start with a letter or underscore and contain only letters, digits, hyphens or underscores"
     )]
     InvalidName,
-    #[error("Bucket, region and auth secret reference must not be empty")]
+    #[error("Bucket and region must not be empty")]
     InvalidConfig,
+    #[error("Supply an auth secret reference, not AWS credentials")]
+    InvalidAuth,
+    #[error("Supply a valid HTTP or HTTPS endpoint without credentials or a query")]
+    InvalidEndpoint,
     #[error("Volume not found")]
     NotFound,
     #[error(transparent)]
@@ -191,16 +195,25 @@ fn authorize(
 }
 
 fn validate_config(config: &VolumeConfig) -> Result<(), VolumeError> {
-    if [
-        config.bucket.as_str(),
-        config.region.as_str(),
-        config.auth.as_str(),
-    ]
-    .iter()
-    .any(|value| value.trim().is_empty())
-    {
-        Err(VolumeError::InvalidConfig)
-    } else {
-        Ok(())
+    if config.bucket.trim().is_empty() || config.region.trim().is_empty() {
+        return Err(VolumeError::InvalidConfig);
     }
+    if config.auth.trim().is_empty()
+        || serde_json::from_str::<serde_json::Value>(&config.auth).is_ok_and(|value| {
+            value.get("accessKeyId").is_some() || value.get("secretAccessKey").is_some()
+        })
+    {
+        return Err(VolumeError::InvalidAuth);
+    }
+    if let Some(endpoint) = &config.endpoint {
+        let uri: http::Uri = endpoint.parse().map_err(|_| VolumeError::InvalidEndpoint)?;
+        if !matches!(uri.scheme_str(), Some("http" | "https"))
+            || uri.host().is_none()
+            || uri.authority().is_some_and(|a| a.as_str().contains('@'))
+            || uri.query().is_some()
+        {
+            return Err(VolumeError::InvalidEndpoint);
+        }
+    }
+    Ok(())
 }

@@ -3081,6 +3081,9 @@ pub async fn test_agent_secret_environment_restore(deps: &Deps) {
 }
 
 pub async fn volume_catalog_revisions(deps: &Deps) {
+    use futures::StreamExt;
+    use std::time::Duration;
+
     let owner = deps.create_account().await;
     let app = deps.create_application(owner.revision.account_id).await;
     let first = deps.create_env(app.revision.application_id).await;
@@ -3106,24 +3109,174 @@ pub async fn volume_catalog_revisions(deps: &Deps) {
     assert_ne!(other.id, original.id);
     assert_eq!(repo.get(second, "corpus").await.unwrap().unwrap(), other);
 
+    let mut failing = config.clone();
+    failing.bucket = "reject-revision-insert".into();
+    let trigger = |sql: &'static str, sqlite_sql: &'static str| async move {
+        match &deps.test_db {
+            TestDb::Postgres(pool) => {
+                pool.with_rw("volume-test", "trigger")
+                    .execute(sqlx::query(sql))
+                    .await
+                    .unwrap();
+            }
+            TestDb::Sqlite(pool) => {
+                pool.with_rw("volume-test", "trigger")
+                    .execute(sqlx::query(sqlite_sql))
+                    .await
+                    .unwrap();
+            }
+        };
+    };
+    trigger(
+        "CREATE FUNCTION reject_volume_revision() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture rejected volume revision'; END; $$",
+        "CREATE TRIGGER reject_volume_revision BEFORE INSERT ON volume_revisions WHEN json_extract(NEW.config, '$.bucket') = 'reject-revision-insert' BEGIN SELECT RAISE(ABORT, 'fixture rejected volume revision'); END",
+    ).await;
+    if let TestDb::Postgres(pool) = &deps.test_db {
+        pool.with_rw("volume-test", "trigger").execute(sqlx::query("CREATE TRIGGER reject_volume_revision BEFORE INSERT ON volume_revisions FOR EACH ROW WHEN ((NEW.config::jsonb ->> 'bucket') = 'reject-revision-insert') EXECUTE FUNCTION reject_volume_revision()")).await.unwrap();
+    }
+    assert!(matches!(
+        repo.create(first, "contested", &failing, actor).await,
+        Err(VolumeRepoError::Internal(_))
+    ));
+    assert!(repo.get(first, "contested").await.unwrap().is_none());
+    let count: (i64,) = match &deps.test_db {
+        TestDb::Postgres(pool) => pool
+            .with_ro("volume-test", "absent")
+            .fetch_one_as(
+                sqlx::query_as(
+                    "SELECT COUNT(*) FROM volumes WHERE environment_id = $1 AND name = 'contested'",
+                )
+                .bind(first.0),
+            )
+            .await
+            .unwrap(),
+        TestDb::Sqlite(pool) => pool
+            .with_ro("volume-test", "absent")
+            .fetch_one_as(
+                sqlx::query_as(
+                    "SELECT COUNT(*) FROM volumes WHERE environment_id = $1 AND name = 'contested'",
+                )
+                .bind(first.0),
+            )
+            .await
+            .unwrap(),
+    };
+    assert_eq!(count.0, 0);
+    assert!(matches!(
+        repo.update(first, original.id, original.revision, &failing, actor)
+            .await,
+        Err(VolumeRepoError::Internal(_))
+    ));
+    assert_eq!(
+        repo.get(first, "corpus").await.unwrap(),
+        Some(original.clone())
+    );
+    trigger(
+        "DROP TRIGGER reject_volume_revision ON volume_revisions",
+        "DROP TRIGGER reject_volume_revision",
+    )
+    .await;
+    if let TestDb::Postgres(pool) = &deps.test_db {
+        pool.with_rw("volume-test", "trigger")
+            .execute(sqlx::query("DROP FUNCTION reject_volume_revision()"))
+            .await
+            .unwrap();
+    }
+
     config.bucket = "replacement-bucket".to_string();
-    let updated = repo
-        .update(first, original.id, original.revision, &config, actor)
+    let competing = VolumeConfig {
+        bucket: "competing-bucket".into(),
+        ..config.clone()
+    };
+    let create_first = repo.create(first, "contested", &config, actor);
+    let create_second = repo.create(first, "contested", &competing, actor);
+    let update_first = repo.update(first, original.id, original.revision, &config, actor);
+    let update_second = repo.update(first, original.id, original.revision, &competing, actor);
+    let (created, updated) = tokio::time::timeout(Duration::from_secs(15), async {
+        match &deps.test_db {
+            TestDb::Postgres(pool) => {
+                let sql = pool.with_rw("volume-test", "gate");
+                let mut gate = sql.begin().await.unwrap();
+                let (pid,): (i32,) = gate.fetch_one_as(sqlx::query_as("SELECT pg_backend_pid() FROM pg_advisory_xact_lock(1619)")).await.unwrap();
+                let mut trigger_sql = pool.with_rw("volume-test", "trigger");
+                trigger_sql.execute(sqlx::query("CREATE FUNCTION pause_volume_revision() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(1619); RETURN NEW; END; $$")).await.unwrap();
+                trigger_sql.execute(sqlx::query("CREATE TRIGGER pause_volume_revision BEFORE INSERT ON volume_revisions FOR EACH ROW EXECUTE FUNCTION pause_volume_revision()")).await.unwrap();
+                let wait_for_lock = |blocker| async move {
+                    futures::stream::repeat(()).then(|()| async move {
+                        pool.with_ro("volume-test", "observe").fetch_optional_as::<(i32,), _>(sqlx::query_as("SELECT pid FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND $1 = ANY(pg_blocking_pids(pid))").bind(blocker)).await.unwrap()
+                    }).filter_map(futures::future::ready).boxed().next().await.unwrap().0
+                };
+                // Block competing updates while the first update has changed the pointer.
+                let finish_update = async {
+                    let writer = wait_for_lock(pid).await;
+                    let observe = async {
+                        wait_for_lock(writer).await;
+                        assert_eq!(repo.get(first, "corpus").await.unwrap(), Some(original.clone()));
+                        gate.commit().await.unwrap();
+                    };
+                    tokio::join!(update_second, observe).0
+                };
+                let updated = tokio::join!(update_first, finish_update);
+                let mut gate = sql.begin().await.unwrap();
+                let (pid,): (i32,) = gate.fetch_one_as(sqlx::query_as("SELECT pg_backend_pid() FROM pg_advisory_xact_lock(1619)")).await.unwrap();
+                let finish_create = async {
+                    let writer = wait_for_lock(pid).await;
+                    let observe = async {
+                        wait_for_lock(writer).await;
+                        assert!(repo.get(first, "contested").await.unwrap().is_none());
+                        gate.commit().await.unwrap();
+                    };
+                    tokio::join!(create_second, observe).0
+                };
+                let created = tokio::join!(create_first, finish_create);
+                trigger_sql.execute(sqlx::query("DROP TRIGGER pause_volume_revision ON volume_revisions")).await.unwrap();
+                trigger_sql.execute(sqlx::query("DROP FUNCTION pause_volume_revision()")).await.unwrap();
+                (created, updated)
+            }
+            TestDb::Sqlite(pool) => {
+                let reserve = pool.with_rw("volume-test", "gate");
+                let gate = reserve.begin().await.unwrap();
+                let (mut create_first, mut create_second) = (create_first, create_second);
+                assert!(futures::poll!(&mut create_first).is_pending());
+                assert!(futures::poll!(&mut create_second).is_pending());
+                gate.commit().await.unwrap();
+                let created = tokio::join!(create_first, create_second);
+
+                let gate = reserve.begin().await.unwrap();
+                let (mut update_first, mut update_second) = (update_first, update_second);
+                assert!(futures::poll!(&mut update_first).is_pending());
+                assert!(futures::poll!(&mut update_second).is_pending());
+                assert_eq!(repo.get(first, "corpus").await.unwrap(), Some(original.clone()));
+                gate.commit().await.unwrap();
+                (created, tokio::join!(update_first, update_second))
+            }
+        }
+    }).await.expect("volume write ordering timed out");
+    let created = match created {
+        (Ok(entry), Err(VolumeRepoError::NameConflict))
+        | (Err(VolumeRepoError::NameConflict), Ok(entry)) => entry,
+        other => panic!("expected one active name: {other:?}"),
+    };
+    assert_eq!(
+        repo.get(first, "contested").await.unwrap(),
+        Some(created.clone())
+    );
+    repo.delete(first, created.id, created.revision, actor)
         .await
         .unwrap();
+    let winning_config = match updated {
+        (Ok(_), Err(VolumeRepoError::RevisionConflict)) => &config,
+        (Err(VolumeRepoError::RevisionConflict), Ok(_)) => &competing,
+        other => panic!("expected one revision advance: {other:?}"),
+    };
+    // Discard the successful reply and retry the same write.
+    let updated = repo.get(first, "corpus").await.unwrap().unwrap();
     assert_eq!(updated.revision, VolumeRevision::INITIAL.next().unwrap());
-    assert_eq!(repo.get(first, "corpus").await.unwrap().unwrap(), updated);
-    assert_eq!(updated.config.bucket, "replacement-bucket");
+    assert_eq!(&updated.config, winning_config);
 
     assert!(matches!(
-        repo.update(
-            first,
-            original.id,
-            original.revision,
-            &original.config,
-            actor
-        )
-        .await,
+        repo.update(first, original.id, original.revision, winning_config, actor)
+            .await,
         Err(VolumeRepoError::RevisionConflict)
     ));
     assert!(matches!(
@@ -3137,11 +3290,27 @@ pub async fn volume_catalog_revisions(deps: &Deps) {
     assert!(repo.get(first, "corpus").await.unwrap().is_none());
     let recreated = repo.create(first, "corpus", &config, actor).await.unwrap();
     assert_ne!(recreated.id, original.id);
+    assert!(matches!(
+        repo.update(
+            first,
+            original.id,
+            updated.revision,
+            &original.config,
+            actor
+        )
+        .await,
+        Err(VolumeRepoError::RevisionConflict)
+    ));
+    assert!(matches!(
+        repo.delete(first, original.id, updated.revision, actor)
+            .await,
+        Err(VolumeRepoError::RevisionConflict)
+    ));
     assert_eq!(repo.list(first).await.unwrap(), vec![recreated]);
 
     // Check the stored history without adding a catalog history operation.
-    let statement = "SELECT config FROM volume_revisions WHERE volume_id = $1 ORDER BY revision_id";
-    let history: Vec<(String,)> = match &deps.test_db {
+    let statement = "SELECT revision_id, config FROM volume_revisions WHERE volume_id = $1 ORDER BY revision_id";
+    let history: Vec<(i64, String)> = match &deps.test_db {
         TestDb::Postgres(pool) => pool
             .with_ro("volume-test", "history")
             .fetch_all_as(sqlx::query_as(statement).bind(original.id.0))
@@ -3153,14 +3322,12 @@ pub async fn volume_catalog_revisions(deps: &Deps) {
             .await
             .unwrap(),
     };
-    assert_eq!(history.len(), 2);
     assert_eq!(
-        serde_json::from_str::<VolumeConfig>(&history[0].0).unwrap(),
-        original.config
-    );
-    assert_eq!(
-        serde_json::from_str::<VolumeConfig>(&history[1].0).unwrap(),
-        config
+        history
+            .into_iter()
+            .map(|(key, config)| (key, serde_json::from_str::<VolumeConfig>(&config).unwrap()))
+            .collect::<Vec<_>>(),
+        vec![(0, original.config), (1, winning_config.clone())]
     );
 }
 

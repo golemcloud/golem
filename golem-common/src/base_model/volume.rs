@@ -26,18 +26,34 @@ pub enum VolumeKind {
     S3,
 }
 
-declare_structs! {
-    /// The storage target and credential reference for one volume revision.
-    pub struct VolumeConfig {
-        pub kind: VolumeKind,
-        pub endpoint: Option<String>,
-        pub bucket: String,
-        pub prefix: String,
-        pub region: String,
-        /// The path of the secret that holds the static AWS keys.
-        pub auth: String,
-    }
+/// The storage target and credential reference for one volume revision.
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "full", derive(poem_openapi::Object))]
+#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
+#[serde(rename_all = "camelCase")]
+pub struct VolumeConfig {
+    pub kind: VolumeKind,
+    #[cfg_attr(feature = "full", oai(nullable))]
+    pub endpoint: Option<String>,
+    pub bucket: String,
+    pub prefix: String,
+    pub region: String,
+    /// The path of the secret that holds the static AWS keys.
+    pub auth: String,
+}
 
+impl std::fmt::Debug for VolumeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VolumeConfig")
+            .field("kind", &self.kind)
+            .field("bucket", &self.bucket)
+            .field("prefix", &self.prefix)
+            .field("region", &self.region)
+            .finish_non_exhaustive()
+    }
+}
+
+declare_structs! {
     pub struct Volume {
         pub id: VolumeId,
         pub environment_id: EnvironmentId,

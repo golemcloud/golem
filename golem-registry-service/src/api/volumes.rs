@@ -18,15 +18,18 @@ use crate::services::{
     volume::{VolumeError, VolumeService},
 };
 use golem_common::base_model::volume::{
-    Volume, VolumeCreation, VolumeId, VolumeRevision, VolumeUpdate,
+    Volume, VolumeConfig, VolumeCreation, VolumeId, VolumeKind, VolumeRevision, VolumeUpdate,
 };
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::poem::NoContentResponse;
 use golem_service_base::{api_tags::ApiTags, model::auth::GolemSecurityScheme};
+use poem::{Endpoint, EndpointExt, IntoEndpoint, IntoResponse, Response};
 use poem_openapi::{
     OpenApi,
+    error::ParseRequestPayloadError,
     param::{Path, Query},
     payload::Json,
+    types::Example,
 };
 use std::sync::Arc;
 
@@ -35,12 +38,59 @@ pub struct VolumesApi {
     pub(crate) auth: Arc<AuthService>,
 }
 
+fn with_safe_volume_payload(endpoint: impl IntoEndpoint) -> impl Endpoint<Output = Response> {
+    endpoint
+        .into_endpoint()
+        .catch_error(|_: ParseRequestPayloadError| async {
+            ApiError::bad_request("INVALID_VOLUME", "Invalid volume request body".to_string())
+                .into_response()
+        })
+}
+
+fn checked_revision(revision: VolumeRevision) -> ApiResult<VolumeRevision> {
+    VolumeRevision::new(revision.get()).map_err(|_| {
+        ApiError::bad_request(
+            "INVALID_VOLUME",
+            "Volume revision is out of range".to_string(),
+        )
+    })
+}
+
+#[derive(poem_openapi::NewType)]
+#[oai(
+    example,
+    from_parameter = false,
+    from_multipart = false,
+    to_header = false
+)]
+struct UpdatedVolume(Volume);
+
+impl Example for UpdatedVolume {
+    fn example() -> Self {
+        Self(Volume {
+            id: VolumeId(uuid::Uuid::from_u128(1)),
+            environment_id: EnvironmentId(uuid::Uuid::from_u128(2)),
+            name: "corpus".into(),
+            revision: VolumeRevision::new(1).unwrap(),
+            config: VolumeConfig {
+                kind: VolumeKind::S3,
+                endpoint: None,
+                bucket: "example-bucket".into(),
+                prefix: "corpus/".into(),
+                region: "us-east-1".into(),
+                auth: "corpus-reader".into(),
+            },
+        })
+    }
+}
+
 #[OpenApi(prefix_path = "/v1", tag = ApiTags::RegistryService, tag = ApiTags::Environment)]
 impl VolumesApi {
     /// Register a volume in an environment.
     #[oai(
         path = "/envs/:environment_id/volumes",
         method = "post",
+        transform = "with_safe_volume_payload",
         operation_id = "create_volume"
     )]
     async fn create_volume(
@@ -92,6 +142,7 @@ impl VolumesApi {
     #[oai(
         path = "/envs/:environment_id/volumes/:name",
         method = "put",
+        transform = "with_safe_volume_payload",
         operation_id = "update_volume"
     )]
     async fn update_volume(
@@ -101,13 +152,15 @@ impl VolumesApi {
         id: Query<VolumeId>,
         data: Json<VolumeUpdate>,
         token: GolemSecurityScheme,
-    ) -> ApiResult<Json<Volume>> {
+    ) -> ApiResult<Json<UpdatedVolume>> {
         let auth = self.auth.authenticate_token(token.secret()).await?;
-        Ok(Json(
+        let mut data = data.0;
+        data.current_revision = checked_revision(data.current_revision)?;
+        Ok(Json(UpdatedVolume(
             self.volumes
-                .update(environment_id.0, &name.0, id.0, data.0, &auth)
+                .update(environment_id.0, &name.0, id.0, data, &auth)
                 .await?,
-        ))
+        )))
     }
 
     /// Delete a volume name. This keeps the stored revisions and does not delete files.
@@ -126,7 +179,13 @@ impl VolumesApi {
     ) -> ApiResult<NoContentResponse> {
         let auth = self.auth.authenticate_token(token.secret()).await?;
         self.volumes
-            .delete(environment_id.0, &name.0, id.0, revision.0, &auth)
+            .delete(
+                environment_id.0,
+                &name.0,
+                id.0,
+                checked_revision(revision.0)?,
+                &auth,
+            )
             .await?;
         Ok(NoContentResponse::NoContent)
     }
@@ -136,9 +195,10 @@ impl From<VolumeError> for ApiError {
     fn from(error: VolumeError) -> Self {
         let message = error.to_string();
         match error {
-            VolumeError::InvalidName | VolumeError::InvalidConfig => {
-                Self::bad_request("INVALID_VOLUME", message)
-            }
+            VolumeError::InvalidName
+            | VolumeError::InvalidConfig
+            | VolumeError::InvalidAuth
+            | VolumeError::InvalidEndpoint => Self::bad_request("INVALID_VOLUME", message),
             VolumeError::NotFound => Self::not_found("VOLUME_NOT_FOUND", message),
             VolumeError::Environment(error) => error.into(),
             VolumeError::Unauthorized(error) => error.into(),

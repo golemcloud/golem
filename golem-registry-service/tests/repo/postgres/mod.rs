@@ -82,13 +82,15 @@ inherit_test_dep!(Tracing);
 
 define_matrix_dimension!(postgres_variant: Deps -> "postgres", "postgres_tls");
 
+mod tests;
+
 #[test]
 async fn package_version_repository(#[dimension(postgres_variant)] deps: &Deps) {
     crate::repo::common::package_version_repository_contract(deps).await;
 }
 
-const SERVER_CERT_PEM: &[u8] = include_bytes!("tls/server.crt");
-const SERVER_KEY_PEM: &[u8] = include_bytes!("tls/server.key");
+const SERVER_CERT_PEM: &[u8] = include_bytes!("../tls/server.crt");
+const SERVER_KEY_PEM: &[u8] = include_bytes!("../tls/server.key");
 
 const SSL_INIT_SCRIPT: &str = r#"#!/bin/bash
 set -euo pipefail
@@ -566,19 +568,6 @@ async fn test_retry_policy_and_agent_secret_natural_key_lookups(
     #[dimension(postgres_variant)] deps: &Deps,
 ) {
     crate::repo::common::test_retry_policy_and_agent_secret_natural_key_lookups(deps).await;
-}
-
-#[test]
-async fn volume_catalog_revisions(#[dimension(postgres_variant)] deps: &Deps) {
-    crate::repo::common::volume_catalog_revisions(deps).await;
-}
-
-#[test]
-async fn volume_catalog_rest(db: &PostgresDb) {
-    super::volumes::volume_catalog_rest(golem_common::config::DbConfig::Postgres(
-        db.config.clone(),
-    ))
-    .await;
 }
 
 #[test]
