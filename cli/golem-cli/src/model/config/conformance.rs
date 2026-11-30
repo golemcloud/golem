@@ -13,14 +13,18 @@
 // limitations under the License.
 
 use super::resolver::{ConfigLayer, ConfigSchemaResolution, ConfigSourcePlan};
+use crate::model::app_raw::Application;
+use anyhow::Context;
 use golem_common::model::agent::extraction::extract_agent_type_schemas;
 use golem_common::schema::agent::AgentConfigDeclarationSchema;
 use golem_common::schema::config::{
     ConfigCatalogSources, ConfigFieldKind, ConfigFieldSchema, ConfigOrigin, ConfigSchema,
 };
+use golem_common::schema::external::ExternalSchemaValue;
 use golem_common::schema::render::to_json_value;
-use golem_common::schema::validation::is_equivalent_cross_graph;
-use golem_common::schema::{SchemaGraph, SchemaType};
+use golem_common::schema::validation::{is_equivalent_cross_graph, validate_graph, validate_value};
+use golem_common::schema::{SchemaGraph, SchemaType, SchemaTypeDef};
+use golem_schema::schema::render::{from_untrusted_json_value, to_json_schema};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -132,6 +136,7 @@ fn origin(layer: &str) -> ConfigOrigin {
         file: format!("{layer}.yaml").into(),
         path: vec!["config".into(), "local".into()],
         layer: layer.into(),
+        package: None,
     }
 }
 
@@ -150,6 +155,7 @@ fn resolve(schema: &ConfigSchema, inputs: &Inputs) -> Result<Value, String> {
         .map(|(index, value)| ConfigLayer {
             origin: origin(&format!("layer{index}")),
             value: value.clone(),
+            project_to_owner: false,
         })
         .collect::<Vec<_>>();
     let plan = schema
@@ -226,11 +232,143 @@ fn config_corpus() {
     }
 }
 
+#[derive(Deserialize)]
+struct TypeCorpus {
+    version: u32,
+    defs: Vec<SchemaTypeDef>,
+    types: BTreeMap<String, SchemaType>,
+    values: Vec<TypeValueCase>,
+    errors: Vec<TypeErrorCase>,
+}
+
+#[derive(Deserialize)]
+struct TypeValueCase {
+    id: String,
+    #[serde(rename = "type")]
+    type_name: String,
+    json: Value,
+    yaml: String,
+    wire: ExternalSchemaValue,
+}
+
+#[derive(Deserialize)]
+struct TypeErrorCase {
+    id: String,
+    #[serde(rename = "type")]
+    type_name: String,
+    json: Value,
+    yaml: String,
+}
+
+fn manifest_type_value(yaml: &str) -> anyhow::Result<Value> {
+    let yaml = yaml
+        .lines()
+        .map(|line| format!("        {line}\n"))
+        .collect::<String>();
+    let app = Application::from_yaml_str(&format!(
+        "agents:\n  MatrixAgent:\n    config:\n      setting:\n{yaml}"
+    ))?;
+    let agent = golem_common::model::agent::AgentTypeName("MatrixAgent".into());
+    Ok(app.agents[&agent].config.as_ref().unwrap()["setting"].clone())
+}
+
+#[test]
+fn type_corpus_preserves_json_yaml_and_structural_values() -> anyhow::Result<()> {
+    let corpus: TypeCorpus = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../test-data/config-conformance/types.json"
+    )))?;
+    assert_eq!(corpus.version, 1);
+    let mut ids = HashSet::new();
+    let mut exercised_types = HashSet::new();
+    for case in &corpus.values {
+        assert!(ids.insert(&case.id), "duplicate case {}", case.id);
+        exercised_types.insert(case.type_name.as_str());
+        let graph = SchemaGraph {
+            defs: corpus.defs.clone(),
+            root: corpus.types[&case.type_name].clone(),
+        };
+        validate_graph(&graph).unwrap_or_else(|error| panic!("{}: {error:?}", case.id));
+        validate_value(&graph, &graph.root, case.wire.as_inner())
+            .unwrap_or_else(|error| panic!("{}: {error:?}", case.id));
+        let json_schema = to_json_schema(&graph, &graph.root);
+        let validator = jsonschema::validator_for(&json_schema)
+            .with_context(|| format!("{}: JSON Schema", case.id))?;
+        assert!(validator.is_valid(&case.json), "{}: JSON Schema", case.id);
+        let yaml = manifest_type_value(&case.yaml)?;
+        assert_eq!(yaml, case.json, "{}: manifest YAML", case.id);
+        for input in [&case.json, &yaml] {
+            let value = from_untrusted_json_value(&graph, &graph.root, input)
+                .with_context(|| format!("{}: canonical input", case.id))?;
+            assert_eq!(&value, case.wire.as_inner(), "{}: decoded value", case.id);
+            assert_eq!(
+                to_json_value(&graph, &graph.root, &value)?,
+                case.json,
+                "{}: canonical JSON",
+                case.id
+            );
+            let schema = ConfigSchema {
+                graph: graph.clone(),
+                descriptors: BTreeMap::new(),
+                fields: vec![ConfigFieldSchema {
+                    path: vec!["setting".into()],
+                    kind: ConfigFieldKind::Static,
+                    value_type: graph.root.clone(),
+                    default: None,
+                }],
+            };
+            let inputs = Inputs {
+                catalog: json!({}),
+                layers: vec![json!({ "setting": input })],
+                expected: None,
+                error: None,
+            };
+            assert_eq!(
+                resolve(&schema, &inputs).unwrap()["setting"],
+                case.json,
+                "{}: config resolution",
+                case.id
+            );
+        }
+    }
+    assert_eq!(
+        exercised_types,
+        corpus.types.keys().map(String::as_str).collect(),
+        "every declared type needs a value case"
+    );
+    for case in &corpus.errors {
+        assert!(ids.insert(&case.id), "duplicate case {}", case.id);
+        let graph = SchemaGraph {
+            defs: corpus.defs.clone(),
+            root: corpus.types[&case.type_name].clone(),
+        };
+        validate_graph(&graph).unwrap_or_else(|error| panic!("{}: {error:?}", case.id));
+        let json_schema = to_json_schema(&graph, &graph.root);
+        let validator = jsonschema::validator_for(&json_schema)
+            .with_context(|| format!("{}: JSON Schema", case.id))?;
+        assert!(!validator.is_valid(&case.json), "{}: JSON Schema", case.id);
+        let yaml = manifest_type_value(&case.yaml)?;
+        assert_eq!(yaml, case.json, "{}: rejected manifest YAML", case.id);
+        for input in [&case.json, &yaml] {
+            if let Ok(value) = from_untrusted_json_value(&graph, &graph.root, input) {
+                assert!(
+                    validate_value(&graph, &graph.root, &value).is_err(),
+                    "{}: accepted invalid value {input}",
+                    case.id
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn provisioning_binding_preserves_nested_origins_and_portable_locations() {
     use super::{StaticConfigFieldView, StaticConfigSource};
     use golem_common::model::component::ComponentName;
-    use golem_common::model::component_metadata::{ConfigBindingOrigin, ConfigOriginLocation};
+    use golem_common::model::component_metadata::{
+        ConfigBindingOrigin, ConfigOriginLocation, ConfigPackageOrigin,
+    };
 
     let root = std::env::temp_dir().join("binding-origin-test");
     let app = root.join("app");
@@ -248,6 +386,10 @@ fn provisioning_binding_preserves_nested_origins_and_portable_locations() {
                     file: app.join("golem.yaml"),
                     path: vec!["config".into(), "local".into(), "timeout".into()],
                     layer: "application".into(),
+                    package: Some(ConfigPackageOrigin {
+                        source: "https://packages.example.com/settings.golem".into(),
+                        package_digest: "sha256:package-content".into(),
+                    }),
                 },
             },
             StaticConfigSource {
@@ -256,6 +398,7 @@ fn provisioning_binding_preserves_nested_origins_and_portable_locations() {
                     file: root.join("shared/golem.yaml"),
                     path: vec!["config".into(), "local".into(), "retryCount".into()],
                     layer: "code".into(),
+                    package: None,
                 },
             },
             StaticConfigSource {
@@ -264,6 +407,7 @@ fn provisioning_binding_preserves_nested_origins_and_portable_locations() {
                     file: wasm.clone(),
                     path: vec!["config".into(), "settings".into(), "batchSize".into()],
                     layer: "display label".into(),
+                    package: None,
                 },
             },
         ],
@@ -280,9 +424,10 @@ fn provisioning_binding_preserves_nested_origins_and_portable_locations() {
         vec![
             ConfigBindingOrigin {
                 value_path: vec!["timeout".into()],
-                location: ConfigOriginLocation::Manifest {
-                    file: "golem.yaml".into()
-                },
+                location: ConfigOriginLocation::Package(ConfigPackageOrigin {
+                    source: "https://packages.example.com/settings.golem".into(),
+                    package_digest: "sha256:package-content".into(),
+                }),
                 source_path: vec!["config".into(), "local".into(), "timeout".into()],
                 layer: "application".into()
             },
