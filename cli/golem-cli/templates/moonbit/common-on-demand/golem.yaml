@@ -11,7 +11,7 @@ componentTemplates:
           dir: "{{ componentBuildRootDir }}"
         - command: GOLEM_MOONBIT_BUILD_TOOLS_CMD agents "{{ componentBuildRootDir }}" --component-dir "{{ componentDir }}"
           dir: "{{ componentBuildRootDir }}"
-        - command: moon build --target wasm
+        - command: moon build --target wasm "{{ componentDir }}"
           dir: "{{ componentBuildRootDir }}"
         - command: wasm-tools component embed "GOLEM_MOONBIT_BUILD_SDK_PATH/wit" "{{ componentBuildRootDir }}/_build/wasm/debug/build/{{ moonbitProducerName | default('app-name') }}/{{ moonbitBuildPackagePath }}" --world agent-guest --encoding utf16 --output "{{ componentBuildRootDir }}/_build/wasm/debug/{{ componentName | to_snake_case }}.embed.wasm"
           dir: "{{ componentBuildRootDir }}"
@@ -34,7 +34,7 @@ componentTemplates:
           dir: "{{ componentBuildRootDir }}"
         - command: GOLEM_MOONBIT_BUILD_TOOLS_CMD agents "{{ componentBuildRootDir }}" --component-dir "{{ componentDir }}"
           dir: "{{ componentBuildRootDir }}"
-        - command: moon build --target wasm --release
+        - command: moon build --target wasm --release "{{ componentDir }}"
           dir: "{{ componentBuildRootDir }}"
         - command: wasm-tools component embed "GOLEM_MOONBIT_BUILD_SDK_PATH/wit" "{{ componentBuildRootDir }}/_build/wasm/release/build/{{ moonbitProducerName | default('app-name') }}/{{ moonbitBuildPackagePath }}" --world agent-guest --encoding utf16 --output "{{ componentBuildRootDir }}/_build/wasm/release/{{ componentName | to_snake_case }}.embed.wasm"
           dir: "{{ componentBuildRootDir }}"
