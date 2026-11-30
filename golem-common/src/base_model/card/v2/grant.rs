@@ -27,8 +27,7 @@ use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
-#[cfg_attr(feature = "full", desert(evolution()))]
+#[serde(try_from = "GrantRecord", into = "GrantRecord")]
 pub struct Grant {
     pub class: Class,
     pub owner: OwnerPattern,
@@ -41,9 +40,57 @@ pub struct Grant {
     pub agent_fingerprints: BTreeMap<AgentId, AgentFingerprint>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The stored form of a grant: its canonical text and its agent fingerprints. The decoders
+/// parse the text, so a stored grant passes the same checks as a grant that a user writes.
+#[derive(Serialize, Deserialize)]
 #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
 #[cfg_attr(feature = "full", desert(evolution()))]
+struct GrantRecord {
+    text: String,
+    agent_fingerprints: BTreeMap<AgentId, AgentFingerprint>,
+}
+
+impl TryFrom<GrantRecord> for Grant {
+    type Error = ParseError;
+
+    fn try_from(record: GrantRecord) -> Result<Self, Self::Error> {
+        let mut grant: Grant = record.text.parse()?;
+        grant.agent_fingerprints = record.agent_fingerprints;
+        Ok(grant)
+    }
+}
+
+impl From<Grant> for GrantRecord {
+    fn from(grant: Grant) -> Self {
+        Self {
+            text: grant.to_string(),
+            agent_fingerprints: grant.agent_fingerprints,
+        }
+    }
+}
+
+#[cfg(feature = "full")]
+impl desert_rust::BinarySerializer for Grant {
+    fn serialize<O: desert_rust::BinaryOutput>(
+        &self,
+        context: &mut desert_rust::SerializationContext<O>,
+    ) -> desert_rust::Result<()> {
+        desert_rust::BinarySerializer::serialize(&GrantRecord::from(self.clone()), context)
+    }
+}
+
+#[cfg(feature = "full")]
+impl desert_rust::BinaryDeserializer for Grant {
+    fn deserialize(
+        context: &mut desert_rust::DeserializationContext<'_>,
+    ) -> desert_rust::Result<Self> {
+        let record: GrantRecord = desert_rust::BinaryDeserializer::deserialize(context)?;
+        Self::try_from(record)
+            .map_err(|error| desert_rust::Error::DeserializationFailure(error.to_string()))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResourcePattern {
     Any,
     Empty,

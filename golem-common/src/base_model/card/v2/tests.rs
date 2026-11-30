@@ -82,6 +82,10 @@ fn spec_grants_round_trip_and_match_the_golden_file() {
             "card(?account) @ ?agent : revoke : {}",
             CardId::Stored(Uuid::from_u128(23))
         ),
+        format!(
+            "card({}) @ ?agent : install : *",
+            CardId::Stored(Uuid::from_u128(23))
+        ),
     ];
     for text in GRANTS
         .iter()
@@ -187,9 +191,44 @@ fn malformed_and_removed_forms_have_named_errors() {
         "agent(?env) @ * : mount : *",
         "agent(?app) @ * : invoke : *",
         "agent(00000000-0000-4000-8000-000000000001) @ * : invoke : *",
+        "invocation(acme/shop/prod/cart-svc/CartAgent) @ * : cancel : *",
+        "invocation(invocation-123) @ * : cancel : *",
+        "card(acme) @ ?agent : install : *",
+        "card(card_s_zz) @ ?agent : install : *",
+        "promise(acme) @ * : send :",
+        "promise(00000007-0000-8000-8000-000000000013/00000000-0000-0000-0000-000000000025/081) @ * : send :",
+        "promise(00000007-0000-8000-8000-000000000013/00000000-0000-0000-0000-000000000025) @ * : send :",
     ] {
         assert!(text.parse::<Grant>().is_err(), "{text}");
     }
+}
+
+#[test]
+fn decoders_refuse_grants_that_the_parser_refuses() {
+    let valid: Grant = "principal-secret(?agent) @ ?agent : hold : tokens.*"
+        .parse()
+        .unwrap();
+    let mut wrong_owner = valid.clone();
+    wrong_owner.class = crate::base_model::authority::Class::Secret;
+    let mut empty_recipient = valid.clone();
+    empty_recipient.recipient = Recipient::Set(vec![]);
+    for grant in [wrong_owner, empty_recipient] {
+        assert!(
+            serde_json::from_str::<Grant>(&serde_json::to_string(&grant).unwrap()).is_err(),
+            "{grant:?}"
+        );
+        assert!(
+            desert_rust::deserialize::<Grant>(&desert_rust::serialize_to_byte_vec(&grant).unwrap())
+                .is_err(),
+            "{grant:?}"
+        );
+    }
+    let empty = Recipient::Set(vec![]);
+    assert!(serde_json::from_str::<Recipient>(&serde_json::to_string(&empty).unwrap()).is_err());
+    assert!(
+        desert_rust::deserialize::<Recipient>(&desert_rust::serialize_to_byte_vec(&empty).unwrap())
+            .is_err()
+    );
 }
 
 #[test]
@@ -243,15 +282,24 @@ fn typed_card_ids_locate_their_records() {
         fingerprint: AgentFingerprint(Uuid::from_u128(37)),
     };
     let ids = [
-        ("card_s_", CardId::Stored(Uuid::from_u128(23))),
+        (
+            "card_s_",
+            CardId::Stored(Uuid::from_u128(23)),
+            "card_s_aeaaaaaaaaaaaaaaaaaaaaaaaaabo",
+        ),
         (
             "card_c_",
             CardId::Creation {
                 entity,
                 issuance: 3,
             },
+            "card_c_aeaqaaaaaadqaaeaacaaaaaaaaaaaeyaaaaaaaaaaaaaaaaaaaaaaabfaaaaaay",
         ),
-        ("card_i_", initial.clone()),
+        (
+            "card_i_",
+            initial,
+            "card_i_aebaaaaaaaaaaaavnb2hi4dthixs6z3pnrsw2ltfpbqw24dmmuaaaaaaaaaaaclbm5sw45bngezdgaiaaaaaaaaaaaaaaaaaaaaaaaalaaaaaaaaaaaag4demy",
+        ),
         (
             "card_n_",
             CardId::Narrowing {
@@ -259,10 +307,14 @@ fn typed_card_ids_locate_their_records() {
                 fingerprint: AgentFingerprint(Uuid::from_u128(37)),
                 entry: OplogIndex::from_u64(81),
             },
+            "card_n_aebqaaaaa4aabaaaqaaaaaaaaaabgaaaaaaaaaaaaaaaaaaaaaaaajiaaaaaaaaaabiq",
         ),
     ];
-    for (prefix, id) in &ids {
+    // Each expected text encodes, by hand, the version byte, the kind byte and the fields in
+    // declaration order. An initial card ID holds no revision, so an update keeps its text.
+    for (prefix, id, expected) in &ids {
         let text = id.to_string();
+        assert_eq!(text, *expected);
         assert!(text.starts_with(prefix));
         assert!(
             text.bytes()
@@ -277,11 +329,12 @@ fn typed_card_ids_locate_their_records() {
         assert!(text.to_uppercase().parse::<CardId>().is_err());
     }
     assert_eq!(
-        initial,
         CardId::Initial {
             holder,
             declared_by
         }
+        .to_string(),
+        ids[2].2
     );
     assert!(
         ids[0]
