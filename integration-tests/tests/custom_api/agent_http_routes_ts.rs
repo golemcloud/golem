@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::assert_json_content_type;
+use super::http_routes;
 use crate::custom_api::http_test_context::{HttpTestContext, per_database_test_context};
 use golem_test_framework::config::EnvBasedTestDependencies;
 use pretty_assertions::assert_eq;
@@ -71,83 +72,25 @@ async fn query_binding_forms(#[dimension(db)] agent: &HttpTestContext) -> anyhow
 #[test]
 #[tracing::instrument]
 async fn string_path_var(#[dimension(db)] agent: &HttpTestContext) -> anyhow::Result<()> {
-    let response = agent
-        .client
-        .get(
-            agent
-                .base_url
-                .join("/http-agents/test-agent/string-path-var/foo")?,
-        )
-        .send()
-        .await?;
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-    assert_json_content_type(&response);
-
-    let body: serde_json::Value = response.json().await?;
-    assert_eq!(body, json!({ "value": "foo" }));
-    Ok(())
+    http_routes::string_path_var(agent).await
 }
 
 #[test]
 #[tracing::instrument]
 async fn multi_path_vars(#[dimension(db)] agent: &HttpTestContext) -> anyhow::Result<()> {
-    let response = agent
-        .client
-        .get(
-            agent
-                .base_url
-                .join("/http-agents/test-agent/multi-path-vars/foo/bar")?,
-        )
-        .send()
-        .await?;
-
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-    assert_json_content_type(&response);
-
-    let body: serde_json::Value = response.json().await?;
-    assert_eq!(body, json!({ "joined": "foo:bar" }));
-
-    Ok(())
+    http_routes::multi_path_vars(agent).await
 }
 
 #[test]
 #[tracing::instrument]
 async fn remaining_path_variable(#[dimension(db)] agent: &HttpTestContext) -> anyhow::Result<()> {
-    let response = agent
-        .client
-        .get(
-            agent
-                .base_url
-                .join("/http-agents/test-agent/rest/a/b/c/d")?,
-        )
-        .send()
-        .await?;
-
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-    assert_json_content_type(&response);
-
-    let body: serde_json::Value = response.json().await?;
-    assert_eq!(
-        body,
-        json!({
-            "tail": "a/b/c/d"
-        })
-    );
-
-    Ok(())
+    http_routes::remaining_path_variable(agent).await
 }
 
 #[test]
 #[tracing::instrument]
 async fn remaining_path_missing(#[dimension(db)] agent: &HttpTestContext) -> anyhow::Result<()> {
-    let response = agent
-        .client
-        .get(agent.base_url.join("/http-agents/test-agent/rest")?)
-        .send()
-        .await?;
-
-    assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
-    Ok(())
+    http_routes::remaining_path_missing(agent).await
 }
 
 #[test]
@@ -256,22 +199,7 @@ async fn json_body_missing_field(#[dimension(db)] agent: &HttpTestContext) -> an
 #[test]
 #[tracing::instrument]
 async fn json_body_wrong_type(#[dimension(db)] agent: &HttpTestContext) -> anyhow::Result<()> {
-    let response = agent
-        .client
-        .post(
-            agent
-                .base_url
-                .join("/http-agents/test-agent/json-body/item-1")?,
-        )
-        .json(&json!({
-            "name": "test",
-            "count": "not-a-number"
-        }))
-        .send()
-        .await?;
-
-    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
-    Ok(())
+    http_routes::json_body_wrong_type(agent).await
 }
 
 #[test]
@@ -404,20 +332,7 @@ async fn restricted_unstructured_binary_missing_body(
 async fn restricted_unstructured_binary_unsupported_mime_type(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
-    let response = agent
-        .client
-        .post(
-            agent
-                .base_url
-                .join("/http-agents/test-agent/restricted-unstructured-binary/my-bucket")?,
-        )
-        .json(&json!({ "oops": true }))
-        .send()
-        .await?;
-
-    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
-
-    Ok(())
+    http_routes::restricted_unstructured_binary_unsupported_mime_type(agent).await
 }
 
 #[test]
@@ -442,41 +357,13 @@ async fn response_no_content(#[dimension(db)] agent: &HttpTestContext) -> anyhow
 #[test]
 #[tracing::instrument]
 async fn response_json(#[dimension(db)] agent: &HttpTestContext) -> anyhow::Result<()> {
-    let response = agent
-        .client
-        .get(agent.base_url.join("/http-agents/test-agent/resp/json")?)
-        .send()
-        .await?;
-
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-    assert_json_content_type(&response);
-
-    let body: serde_json::Value = response.json().await?;
-    assert_eq!(body, json!({ "value": "ok" }));
-
-    Ok(())
+    http_routes::response_json(agent).await
 }
 
 #[test]
 #[tracing::instrument]
 async fn response_optional_found(#[dimension(db)] agent: &HttpTestContext) -> anyhow::Result<()> {
-    let response = agent
-        .client
-        .get(
-            agent
-                .base_url
-                .join("/http-agents/test-agent/resp/optional/true")?,
-        )
-        .send()
-        .await?;
-
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-    assert_json_content_type(&response);
-
-    let body: serde_json::Value = response.json().await?;
-    assert_eq!(body, json!({ "value": "yes" }));
-
-    Ok(())
+    http_routes::response_optional_found(agent).await
 }
 
 #[test]
@@ -503,23 +390,7 @@ async fn response_optional_not_found(
 #[test]
 #[tracing::instrument]
 async fn response_result_ok(#[dimension(db)] agent: &HttpTestContext) -> anyhow::Result<()> {
-    let response = agent
-        .client
-        .get(
-            agent
-                .base_url
-                .join("/http-agents/test-agent/resp/result-json-json/true")?,
-        )
-        .send()
-        .await?;
-
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-    assert_json_content_type(&response);
-
-    let body: serde_json::Value = response.json().await?;
-    assert_eq!(body, json!({ "value": "ok" }));
-
-    Ok(())
+    http_routes::response_result_ok(agent).await
 }
 
 #[test]
@@ -550,90 +421,25 @@ async fn response_result_err(#[dimension(db)] agent: &HttpTestContext) -> anyhow
 #[test]
 #[tracing::instrument]
 async fn response_result_void_err(#[dimension(db)] agent: &HttpTestContext) -> anyhow::Result<()> {
-    let response = agent
-        .client
-        .post(
-            agent
-                .base_url
-                .join("/http-agents/test-agent/resp/result-void-json")?,
-        )
-        .send()
-        .await?;
-
-    assert_eq!(
-        response.status(),
-        reqwest::StatusCode::INTERNAL_SERVER_ERROR
-    );
-    assert_json_content_type(&response);
-
-    let body: serde_json::Value = response.json().await?;
-    assert_eq!(body, json!({ "error": "fail" }));
-
-    Ok(())
+    http_routes::response_result_void_err(agent).await
 }
 
 #[test]
 #[tracing::instrument]
 async fn response_result_json_void(#[dimension(db)] agent: &HttpTestContext) -> anyhow::Result<()> {
-    let response = agent
-        .client
-        .get(
-            agent
-                .base_url
-                .join("/http-agents/test-agent/resp/result-json-void")?,
-        )
-        .send()
-        .await?;
-
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-    assert_json_content_type(&response);
-
-    let body: serde_json::Value = response.json().await?;
-    assert_eq!(body, json!({ "value": "ok" }));
-
-    Ok(())
+    http_routes::response_result_json_void(agent).await
 }
 
 #[test]
 #[tracing::instrument]
 async fn response_binary(#[dimension(db)] agent: &HttpTestContext) -> anyhow::Result<()> {
-    let response = agent
-        .client
-        .get(agent.base_url.join("/http-agents/test-agent/resp/binary")?)
-        .send()
-        .await?;
-
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-
-    let content_type = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .unwrap()
-        .to_str()?;
-    assert_eq!(content_type, "application/octet-stream");
-
-    let body = response.bytes().await?;
-    assert_eq!(&body[..], &[1, 2, 3, 4]);
-
-    Ok(())
+    http_routes::response_binary(agent).await
 }
 
 #[test]
 #[tracing::instrument]
 async fn negative_missing_path_var(#[dimension(db)] agent: &HttpTestContext) -> anyhow::Result<()> {
-    // second path variable missing
-    let response = agent
-        .client
-        .get(
-            agent
-                .base_url
-                .join("/http-agents/test-agent/multi-path-vars/foo")?,
-        )
-        .send()
-        .await?;
-
-    assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
-    Ok(())
+    http_routes::negative_missing_path_var(agent).await
 }
 
 #[test]
@@ -641,18 +447,7 @@ async fn negative_missing_path_var(#[dimension(db)] agent: &HttpTestContext) -> 
 async fn negative_extra_path_segment(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
-    let response = agent
-        .client
-        .get(
-            agent
-                .base_url
-                .join("/http-agents/test-agent/string-path-var/foo/bar")?,
-        )
-        .send()
-        .await?;
-
-    assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
-    Ok(())
+    http_routes::negative_extra_path_segment(agent).await
 }
 
 #[test]
@@ -660,18 +455,7 @@ async fn negative_extra_path_segment(
 async fn negative_missing_query_param(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
-    let response = agent
-        .client
-        .get(
-            agent
-                .base_url
-                .join("/http-agents/test-agent/path-and-query/item-123")?,
-        )
-        .send()
-        .await?;
-
-    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
-    Ok(())
+    http_routes::negative_missing_query_param(agent).await
 }
 
 #[test]
@@ -679,68 +463,19 @@ async fn negative_missing_query_param(
 async fn negative_invalid_query_param_type(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
-    let response = agent
-        .client
-        .get(
-            agent
-                .base_url
-                .join("/http-agents/test-agent/path-and-query/item-123?limit=not-a-number")?,
-        )
-        .send()
-        .await?;
-
-    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
-    Ok(())
+    http_routes::negative_invalid_query_param_type(agent).await
 }
 
 #[test]
 #[tracing::instrument]
 async fn negative_missing_header(#[dimension(db)] agent: &HttpTestContext) -> anyhow::Result<()> {
-    let response = agent
-        .client
-        .get(
-            agent
-                .base_url
-                .join("/http-agents/test-agent/path-and-header/res-42")?,
-        )
-        // no x-request-id header
-        .send()
-        .await?;
-
-    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
-    Ok(())
+    http_routes::negative_missing_header(agent).await
 }
 
 #[test]
 #[tracing::instrument]
 async fn cors_preflight_wildcard(#[dimension(db)] agent: &HttpTestContext) -> anyhow::Result<()> {
-    let response = agent
-        .client
-        .request(
-            reqwest::Method::OPTIONS,
-            agent.base_url.join("/cors-agents/test-agent/wildcard")?,
-        )
-        .header("Origin", "https://any-origin.com")
-        .header("Access-Control-Request-Method", "GET")
-        .send()
-        .await?;
-
-    assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
-
-    let allow_origin = response
-        .headers()
-        .get("access-control-allow-origin")
-        .unwrap()
-        .to_str()?;
-    assert_eq!(allow_origin, "https://any-origin.com");
-
-    let vary = response.headers().get("vary").unwrap().to_str()?;
-    assert_eq!(
-        vary,
-        "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
-    );
-
-    Ok(())
+    http_routes::cors_preflight_wildcard(agent).await
 }
 
 #[test]
@@ -748,42 +483,7 @@ async fn cors_preflight_wildcard(#[dimension(db)] agent: &HttpTestContext) -> an
 async fn cors_preflight_specific_origin(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
-    let response = agent
-        .client
-        .request(
-            reqwest::Method::OPTIONS,
-            agent
-                .base_url
-                .join("/cors-agents/test-agent/preflight-required")?,
-        )
-        .header("Origin", "https://app.example.com")
-        .header("Access-Control-Request-Method", "POST")
-        .send()
-        .await?;
-
-    assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
-
-    let allow_origin = response
-        .headers()
-        .get("access-control-allow-origin")
-        .unwrap()
-        .to_str()?;
-    assert_eq!(allow_origin, "https://app.example.com");
-
-    let allow_methods = response
-        .headers()
-        .get("access-control-allow-methods")
-        .unwrap()
-        .to_str()?;
-    assert!(allow_methods.contains("POST"));
-
-    let vary = response.headers().get("vary").unwrap().to_str()?;
-    assert_eq!(
-        vary,
-        "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
-    );
-
-    Ok(())
+    http_routes::cors_preflight_specific_origin(agent).await
 }
 
 #[test]
@@ -791,26 +491,7 @@ async fn cors_preflight_specific_origin(
 async fn cors_get_with_origin_header(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
-    let response = agent
-        .client
-        .get(agent.base_url.join("/cors-agents/test-agent/inherited")?)
-        .header("Origin", "https://mount.example.com")
-        .send()
-        .await?;
-
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-
-    let allow_origin = response
-        .headers()
-        .get("access-control-allow-origin")
-        .unwrap()
-        .to_str()?;
-    assert_eq!(allow_origin, "https://mount.example.com");
-
-    let vary = response.headers().get("vary").unwrap().to_str()?;
-    assert_eq!(vary, "Origin, Authorization, Cookie, Golem-Token");
-
-    Ok(())
+    http_routes::cors_get_with_origin_header(agent).await
 }
 
 #[test]
@@ -818,48 +499,13 @@ async fn cors_get_with_origin_header(
 async fn cors_get_with_origin_header_invalid(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
-    let response = agent
-        .client
-        .get(agent.base_url.join("/cors-agents/test-agent/inherited")?)
-        .header("Origin", "https://not-allowed.com")
-        .send()
-        .await?;
-
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-
-    assert!(
-        response
-            .headers()
-            .get("access-control-allow-origin")
-            .is_none()
-    );
-
-    Ok(())
+    http_routes::cors_get_with_origin_header_invalid(agent).await
 }
 
 #[test]
 #[tracing::instrument]
 async fn cors_get_wildcard_origin(#[dimension(db)] agent: &HttpTestContext) -> anyhow::Result<()> {
-    let response = agent
-        .client
-        .get(agent.base_url.join("/cors-agents/test-agent/wildcard")?)
-        .header("Origin", "https://random-origin.com")
-        .send()
-        .await?;
-
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-
-    let allow_origin = response
-        .headers()
-        .get("access-control-allow-origin")
-        .unwrap()
-        .to_str()?;
-    assert_eq!(allow_origin, "https://random-origin.com");
-
-    let vary = response.headers().get("vary").unwrap().to_str()?;
-    assert_eq!(vary, "Origin, Authorization, Cookie, Golem-Token");
-
-    Ok(())
+    http_routes::cors_get_wildcard_origin(agent).await
 }
 
 #[test]
@@ -953,66 +599,13 @@ async fn webhook_callback(#[dimension(db)] agent: &HttpTestContext) -> anyhow::R
 #[test]
 #[tracing::instrument]
 async fn patch_resource_success(#[dimension(db)] agent: &HttpTestContext) -> anyhow::Result<()> {
-    let response = agent
-        .client
-        .patch(
-            agent
-                .base_url
-                .join("/http-agents/test-agent/resource/item-123")?,
-        )
-        .json(&json!({
-            "update": {
-                "name": "Updated Item",
-                "description": "Updated description",
-                "enabled": true
-            }
-        }))
-        .send()
-        .await?;
-
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-    assert_json_content_type(&response);
-
-    let body: serde_json::Value = response.json().await?;
-    assert_eq!(
-        body,
-        json!({
-            "id": "item-123",
-            "updated": true,
-            "method": "PATCH"
-        })
-    );
-
-    Ok(())
+    http_routes::patch_resource_success(agent).await
 }
 
 #[test]
 #[tracing::instrument]
 async fn patch_partial_success(#[dimension(db)] agent: &HttpTestContext) -> anyhow::Result<()> {
-    let response = agent
-        .client
-        .patch(
-            agent
-                .base_url
-                .join("/http-agents/test-agent/resource/item-456/partial")?,
-        )
-        .send()
-        .await?;
-
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-    assert_json_content_type(&response);
-
-    let body: serde_json::Value = response.json().await?;
-    assert_eq!(
-        body,
-        json!({
-            "id": "item-456",
-            "updated": true,
-            "method": "PATCH"
-        })
-    );
-
-    Ok(())
+    http_routes::patch_partial_success(agent).await
 }
 
 #[test]
@@ -1020,16 +613,5 @@ async fn patch_partial_success(#[dimension(db)] agent: &HttpTestContext) -> anyh
 async fn patch_resource_missing_body(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
-    let response = agent
-        .client
-        .patch(
-            agent
-                .base_url
-                .join("/http-agents/test-agent/resource/item-123")?,
-        )
-        .send()
-        .await?;
-
-    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
-    Ok(())
+    http_routes::patch_resource_missing_body(agent).await
 }

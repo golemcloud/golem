@@ -16,6 +16,7 @@ mod agent_http_principal_ts;
 mod agent_http_routes_rust;
 mod agent_http_routes_ts;
 mod durable_streams;
+mod http_routes;
 mod http_test_context;
 mod live_files;
 mod mcp;
@@ -48,6 +49,16 @@ fn assert_json_content_type(response: &reqwest::Response) {
         content_type.starts_with("application/json"),
         "expected Content-Type: application/json, got: {content_type:?}"
     );
+}
+
+/// Checks the status and the JSON content type of `response`, then decodes its body.
+async fn json_body(
+    response: reqwest::Response,
+    status: reqwest::StatusCode,
+) -> anyhow::Result<serde_json::Value> {
+    pretty_assertions::assert_eq!(response.status(), status);
+    assert_json_content_type(&response);
+    Ok(response.json().await?)
 }
 
 fn assert_no_invocation_receipt(response: &reqwest::Response) {
