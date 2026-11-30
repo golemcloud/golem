@@ -318,7 +318,7 @@ fn quantity_rejects_disallowed_unit() {
     assert!(Quantity::<TestBytes>::new(1, 0, "kg").is_err());
 }
 
-mod config_type_conformance {
+mod schema_type_conformance {
     use super::{
         FromSchema, IntoSchema, Schema, decode_typed_schema_value, encode_typed_schema_value,
         try_into_schema_graph,
@@ -580,9 +580,9 @@ mod config_type_conformance {
     }
 
     #[test]
-    fn config_type_corpus_matches_native_rust_values() {
+    fn schema_type_corpus_matches_native_rust_values() {
         let corpus: Corpus = serde_json::from_str(include_str!(
-            "../../../../test-data/config-conformance/types.json"
+            "../../../../test-data/schema-conformance/types-v1.json"
         ))
         .unwrap();
         assert_eq!(corpus.version, 1);
