@@ -15,7 +15,7 @@ use super::super::remote_releases::{
 };
 use super::super::{Output, TestContext};
 use crate::Tracing;
-use futures_util::{TryStreamExt, stream};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use golem_cli::command::VolumeTargetArgs;
 use golem_cli::fs;
 use golem_cli::versions::sdk::MANIFEST;
