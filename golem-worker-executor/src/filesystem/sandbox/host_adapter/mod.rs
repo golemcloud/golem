@@ -1605,7 +1605,13 @@ impl HostHandle {
         let is_file = matches!(self, Self::File(_));
         let file = match self {
             Self::File(file) => file.as_ref().try_clone()?.into_std(),
-            Self::Directory(directory) => directory.open(Component::CurDir)?.into_std(),
+            Self::Directory(_directory) => {
+                // Windows does not support FlushFileBuffers on directories.
+                #[cfg(windows)]
+                return Ok(());
+                #[cfg(unix)]
+                _directory.try_clone()?.into_std_file()
+            }
         };
         let result = match level {
             SandboxFlushLevel::Data => file.sync_data(),

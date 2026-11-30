@@ -363,6 +363,17 @@ fn set_initial_file_read_only(file: &std::fs::File) -> std::io::Result<()> {
     file.set_permissions(permissions)
 }
 
+fn remove_initial_file(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        // Windows cannot delete a read-only file. Only its final owner may clear protection.
+        let mut permissions = std::fs::metadata(path)?.permissions();
+        permissions.set_readonly(false);
+        std::fs::set_permissions(path, permissions)?;
+    }
+    std::fs::remove_file(path)
+}
+
 /// Gives the size of a download after a chunk of `chunk_bytes` bytes, from the size before it.
 /// A size that overflows, or that is larger than `expected_size`, gives an error.
 fn downloaded_size(
@@ -430,7 +441,7 @@ impl InitializedCacheEntry {
 impl Drop for InitializedCacheEntry {
     fn drop(&mut self) {
         debug!("Removing file {}", self.path.as_path().display());
-        std::fs::remove_file(self.path.as_path()).expect("Failed to remove cached component file — executor filesystem is in an inconsistent state");
+        remove_initial_file(self.path.as_path()).expect("Failed to remove cached component file — executor filesystem is in an inconsistent state");
     }
 }
 
@@ -758,12 +769,16 @@ mod tests {
 
         let source = loading.await.unwrap();
         assert!(source.path().as_path().is_file());
+        let source_path = source.path().as_path().to_path_buf();
+        assert!(source_path.metadata().unwrap().permissions().readonly());
         let other = source.clone();
         assert!(futures::poll!(&mut closing).is_pending());
         drop(source);
         assert!(futures::poll!(&mut closing).is_pending());
         assert!(path.is_dir());
+        assert!(source_path.metadata().unwrap().permissions().readonly());
         drop(other);
+        assert!(!source_path.exists());
         closing.await.unwrap();
         assert!(!path.exists());
         let reads = storage.reads();
@@ -819,13 +834,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(source2.path().as_path(), path);
+        assert!(path.metadata().unwrap().permissions().readonly());
         drop(source1);
         assert!(path.exists());
+        assert!(path.metadata().unwrap().permissions().readonly());
         drop(loader);
         assert!(
             path.is_file(),
             "a source lease keeps its cache directory alive"
         );
+        assert!(path.metadata().unwrap().permissions().readonly());
         drop(source2);
         assert!(!path.exists());
     }
@@ -861,7 +879,11 @@ mod tests {
 
         assert_eq!(source.path().as_path().parent(), Some(cache.as_path()));
         assert_eq!(std::fs::read(source.path().as_path()).unwrap(), content);
+        let path = source.path().as_path().to_path_buf();
+        assert!(path.metadata().unwrap().permissions().readonly());
         drop(source);
+        assert!(!path.exists());
+        assert!(cache.is_dir());
         drop(loader);
         assert!(
             !cache.exists(),

@@ -1489,6 +1489,118 @@ async fn storage_full_while_seeding_a_restored_tree_is_classified_like_initial_f
 }
 
 #[test]
+async fn a_host_permission_failure_observing_initial_files_preserves_its_cause() {
+    let store = InitialFileStore::new().await;
+    let file = store
+        .declare("/refused", AgentFilePermissions::ReadWrite, b"refused")
+        .await;
+    for restoring in [false, true] {
+        let (filesystem, control, _) =
+            bound_reconstructing_with_recovery(ResolvedStorageLimits::Unlimited, None).await;
+        if restoring {
+            control.push_seed(Ok(()));
+            control.push_set_times(Ok(()));
+            control.push_get_attributes(Err(sandbox_error(
+                "observe restored initial file",
+                std::io::ErrorKind::PermissionDenied,
+            )));
+            let capture_record = record(&[], serde_json::json!([]), serde_json::json!([]));
+            let failure = materialize_baseline(
+                filesystem,
+                store.prepare(std::slice::from_ref(&file)).await,
+                Some(FixtureRestore(move |into: &Path| {
+                    write_capture_directory(into, &[], &capture_record);
+                    Ok(())
+                })),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(&failure.source, Error::Sandbox(source)
+                if source.io_kind() == Some(std::io::ErrorKind::PermissionDenied)),
+                "{}",
+                failure.source
+            );
+            assert!(
+                failure
+                    .filesystem
+                    .generation
+                    .as_ref()
+                    .unwrap()
+                    .registry
+                    .is_invalidated()
+            );
+            control.push_delete_and_verify(Ok(()));
+            delete(failure.filesystem).await.unwrap();
+        } else {
+            let resident = scripted_resident(&control, filesystem, store.prepare(&[]).await).await;
+            control.push_get_attributes(Err(sandbox_error(
+                "observe updated initial file",
+                std::io::ErrorKind::PermissionDenied,
+            )));
+            let error = update_initial_files(
+                &resident_generation_handle(&resident),
+                Arc::clone(&store.loader),
+                store.environment_id,
+                vec![file.clone()],
+            )
+            .unwrap()
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(&error, Error::Sandbox(source)
+                if source.io_kind() == Some(std::io::ErrorKind::PermissionDenied)),
+                "{error}"
+            );
+            assert!(filesystem_activity(&resident).has_terminal_failure());
+            delete_scripted_resident(&control, resident).await;
+        }
+    }
+}
+
+#[test]
+async fn a_terminal_usage_failure_during_seed_retains_the_observation_error() {
+    let store = InitialFileStore::new().await;
+    let file = store
+        .declare("/full", AgentFilePermissions::ReadWrite, b"data")
+        .await;
+    let (filesystem, control, entry) =
+        bound_reconstructing_with_recovery(ResolvedStorageLimits::Finite(limits(4096, 8)), None)
+            .await;
+    let window = open_resource_usage_window(&filesystem, permit(&entry).await)
+        .await
+        .unwrap();
+    control.push_seed(Err(sandbox_error("seed", std::io::ErrorKind::StorageFull)));
+    control.push_observe_allocation(Err(sandbox_error(
+        "observe usage",
+        std::io::ErrorKind::PermissionDenied,
+    )));
+    let failure = materialize_baseline(filesystem, store.prepare(&[file]).await, NO_RESTORE)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&failure.source, Error::Sandbox(source)
+        if source.io_kind() == Some(std::io::ErrorKind::PermissionDenied)),
+        "{}",
+        failure.source
+    );
+    assert!(
+        failure
+            .filesystem
+            .generation
+            .as_ref()
+            .unwrap()
+            .registry
+            .is_invalidated()
+    );
+    close_window(window, Instant::now() + Duration::from_secs(1))
+        .await
+        .unwrap();
+    control.push_delete_and_verify(Ok(()));
+    delete(failure.filesystem).await.unwrap();
+}
+
+#[test]
 async fn a_host_permission_failure_while_seeding_initial_files_invalidates_the_generation() {
     let store = InitialFileStore::new().await;
     // An install of initial files invalidates the generation when a step fails, whatever the
@@ -1506,7 +1618,8 @@ async fn a_host_permission_failure_while_seeding_initial_files_invalidates_the_g
         .await
         .unwrap_err();
     assert!(
-        matches!(failure.source, Error::RuntimeInvalidated),
+        matches!(&failure.source, Error::Sandbox(source)
+            if source.io_kind() == Some(std::io::ErrorKind::PermissionDenied)),
         "{}",
         failure.source
     );
@@ -1546,7 +1659,8 @@ async fn a_host_permission_failure_while_seeding_a_restored_tree_invalidates_the
     .await
     .unwrap_err();
     assert!(
-        matches!(failure.source, Error::RuntimeInvalidated),
+        matches!(&failure.source, Error::Sandbox(source)
+            if source.io_kind() == Some(std::io::ErrorKind::PermissionDenied)),
         "{}",
         failure.source
     );
@@ -1594,6 +1708,41 @@ async fn a_failed_hard_link_of_a_restored_tree_returns_the_sealed_filesystem() {
 
     assert!(matches!(failure.source, Error::Sandbox(_)));
     assert!(scratch_is_empty(&scratch));
+    control.push_delete_and_verify(Ok(()));
+    delete(failure.filesystem).await.unwrap();
+}
+
+#[test]
+async fn a_failed_cleanup_before_retrying_a_restored_tree_preserves_both_causes() {
+    let store = InitialFileStore::new().await;
+    let capture_record = record(&[], serde_json::json!([]), serde_json::json!([]));
+    let (filesystem, control, _) =
+        bound_reconstructing_with_recovery(ResolvedStorageLimits::Unlimited, None).await;
+    control.push_seed(Err(sandbox_error(
+        "seed restored tree",
+        std::io::ErrorKind::WouldBlock,
+    )));
+    control.push_open(Err(sandbox_error(
+        "open partial tree for cleanup",
+        std::io::ErrorKind::PermissionDenied,
+    )));
+    let failure = materialize_baseline(
+        filesystem,
+        store.prepare(&[]).await,
+        Some(FixtureRestore(move |into: &Path| {
+            write_capture_directory(into, &[], &capture_record);
+            Ok(())
+        })),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(&failure.source, Error::Sandbox(source) if source.cleanup_failed()));
+    let details = failure.source.to_string();
+    assert!(details.contains("seed restored tree"), "{details}");
+    assert!(
+        details.contains("open partial tree for cleanup"),
+        "{details}"
+    );
     control.push_delete_and_verify(Ok(()));
     delete(failure.filesystem).await.unwrap();
 }

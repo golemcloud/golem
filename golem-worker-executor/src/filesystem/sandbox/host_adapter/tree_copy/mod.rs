@@ -739,9 +739,25 @@ pub(in crate::filesystem::sandbox) fn set_host_directory_attributes(
     permissions: &cap_std::fs::Permissions,
     modified: Option<SystemTime>,
 ) -> std::io::Result<()> {
-    let directory = File::open(directory)?;
-    directory.set_permissions(host_permissions(permissions, &directory)?)?;
-    modified.map_or(Ok(()), |modified| directory.set_modified(modified))
+    #[cfg(windows)]
+    {
+        if let Some(modified) = modified {
+            fs_set_times::set_times(
+                directory,
+                None,
+                Some(fs_set_times::SystemTimeSpec::Absolute(modified)),
+            )?;
+        }
+        let mut host = std::fs::metadata(directory)?.permissions();
+        host.set_readonly(permissions.readonly());
+        std::fs::set_permissions(directory, host)
+    }
+    #[cfg(not(windows))]
+    {
+        let directory = File::open(directory)?;
+        directory.set_permissions(host_permissions(permissions, &directory)?)?;
+        modified.map_or(Ok(()), |modified| directory.set_modified(modified))
+    }
 }
 
 /// What a seed entry needs to make objects in one sandbox.

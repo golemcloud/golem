@@ -538,7 +538,8 @@ pub(super) async fn seed_with_retry<Adapter: SandboxFilesystemAdapter>(
                 match decide_write_effect(generation, &error, EffectEvidence::NoEffect, budget)
                     .await
                 {
-                    EffectDecision::RetryAfterProvenNoEffect if budget.consume() => {
+                    Err(source) => Some(Err(classify_startup_error(generation, source))),
+                    Ok(EffectDecision::RetryAfterProvenNoEffect) if budget.consume() => {
                         match prepare_retry(sandbox, preparation).await {
                             Ok(()) => None,
                             Err(failure) => {
@@ -547,22 +548,24 @@ pub(super) async fn seed_with_retry<Adapter: SandboxFilesystemAdapter>(
                                     "Failed to prepare the retry of an initial-file seed"
                                 );
                                 generation.invalidate();
-                                Some(Err(Error::RuntimeInvalidated))
+                                Some(Err(Error::Sandbox(error.with_cleanup_failure(failure))))
                             }
                         }
                     }
-                    EffectDecision::ReturnFailure(cause) => {
+                    Ok(EffectDecision::ReturnFailure(cause)) => {
                         Some(Err(classified_error(cause, error)))
                     }
-                    EffectDecision::ReclaimCapacityThenRetry => {
+                    Ok(EffectDecision::ReclaimCapacityThenRetry) => {
                         Some(Err(Error::PhysicalCapacity(error)))
                     }
-                    EffectDecision::Invalidate
-                    | EffectDecision::RetryAfterProvenNoEffect
-                    | EffectDecision::RetryUnwrittenSuffix
-                    | EffectDecision::Succeed => {
+                    Ok(
+                        EffectDecision::Invalidate
+                        | EffectDecision::RetryAfterProvenNoEffect
+                        | EffectDecision::RetryUnwrittenSuffix
+                        | EffectDecision::Succeed,
+                    ) => {
                         generation.invalidate();
-                        Some(Err(Error::RuntimeInvalidated))
+                        Some(Err(Error::Sandbox(error)))
                     }
                 }
             }
@@ -1156,7 +1159,7 @@ async fn install_resident<Adapter: SandboxFilesystemAdapter>(
     let old = state.declarations();
     let states = observe(sandbox.as_ref(), &old, new, &state.installed)
         .await
-        .map_err(|source| classify_query_error(generation, source))?;
+        .map_err(|source| classify_startup_error(generation, source))?;
     install(
         generation,
         sandbox.as_ref(),

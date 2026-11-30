@@ -771,21 +771,34 @@ impl RunningWorker {
                 Arc::downgrade(&parent.active_agents()),
                 crate::filesystem_pressure::FilesystemWritePressurePolicy::from_config(pressure),
             );
-        let created = filesystems
+        let created = match filesystems
             .create_fresh_with_pressure_recovery(
                 parent.owned_agent_id.clone(),
                 limits,
                 pressure_recovery,
             )
             .await
-            .map_err(|failure| CreateWorkerInstanceError::Failed {
-                error: WorkerExecutorError::recovery_required(failure.source.to_string()),
-                filesystem_cleanup_failure: failure.source.cleanup_failed().then(|| {
-                    UnloadCleanupFailure::Other(WorkerExecutorError::runtime(
-                        failure.source.to_string(),
-                    ))
-                }),
-            })?;
+        {
+            Ok(created) => created,
+            Err(failure) => {
+                let source = failure.source;
+                let filesystem_cleanup_failure = source.cleanup_failed().then(|| {
+                    UnloadCleanupFailure::Other(WorkerExecutorError::runtime(source.to_string()))
+                });
+                let error = crate::services::agent_filesystem::Error::Sandbox(source);
+                return Err(Self::end_failed_start(
+                    &parent,
+                    &start_filesystem.replay().role,
+                    pending_update_ref.as_ref(),
+                    start_outcome::RawStartError::Filesystem(&error),
+                    async move |error| CreateWorkerInstanceError::Failed {
+                        error,
+                        filesystem_cleanup_failure,
+                    },
+                )
+                .await);
+            }
+        };
         created.observe_release(&parent.release_scope());
         let retained_memory_grant = parent.linear_memory_grant();
         let admitted_startup_bytes = retained_memory_grant.lock().unwrap().bytes();
