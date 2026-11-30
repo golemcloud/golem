@@ -4390,6 +4390,8 @@ The batch caller is part of that request: the installed plugin's `installed_by` 
 and the source agent as immediate, both pinned by the delivery snapshot. The first batch also
 creates the processor owner, so its caller is the owner's recorded creator.
 
+The status fold tracks active plugins and processor checkpoints together. It keeps checkpoint progress while a plugin is active or a batch is in flight. When a checkpoint confirms the outstanding batch for an inactive plugin, the fold drops the checkpoint. A later activation starts at its own index. The same rule applies at a checkpoint or chunk boundary. The resident forwarder is unchanged.
+
 ## Permission-card handles
 
 Persistent `derive` and `derive-from-wallet` return the host-tagged `persistent-card` sum:
