@@ -30,7 +30,7 @@ def load(source: str, name: str = "app") -> types.ModuleType:
     module = types.ModuleType(name)
     module.__file__ = f"{name}.py"
     code = compile(textwrap.dedent(source), module.__file__, "exec")
-    exec(code, module.__dict__)  # noqa: S102 - the tests define the source
+    exec(code, module.__dict__)  # noqa: S102  (the tests define the source)
     return module
 
 
