@@ -217,6 +217,7 @@ fn kind(value: &SchemaValue) -> &'static str {
         SchemaValue::QuotaToken(_) => "quota-token",
         SchemaValue::PermissionCard(_) => "permission-card",
         SchemaValue::Stream(_) => "stream",
+        SchemaValue::Json(_) => "json",
     }
 }
 

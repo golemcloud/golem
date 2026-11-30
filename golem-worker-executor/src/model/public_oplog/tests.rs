@@ -2872,6 +2872,7 @@ async fn referring_host_responses_resolve_the_journal_and_keep_the_public_shape(
                 None,
                 ComponentRevision::INITIAL,
                 ClaimVisibility::Hidden,
+                None,
             )
             .await;
             if invalid {
@@ -3066,6 +3067,7 @@ async fn remote_public_projection_matches_inline_for_nested_rpc_and_custom_error
                 None,
                 ComponentRevision::INITIAL,
                 ClaimVisibility::Hidden,
+                None,
             )
             .await
             .unwrap();

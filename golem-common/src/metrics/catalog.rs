@@ -1378,6 +1378,10 @@ pub fn render_docs_page() -> String {
          intent, and application), not unique logical cancellations. One cancellation can \
          produce several records. A session result and its eventual stream or session terminal \
          are separate events; an early result is not stream completion.\n\n\
+         `session-result` counts each callee `AgentInvocationReturned` and each caller \
+         `RemoteResult` journal summary. Scalar invocation terminals do not contribute. The \
+         later callee `AgentInvocationFinished(Returned)` does not count the early result \
+         again.\n\n\
          Collector delivery is best effort even though source lifecycle state advances when a \
          batch is accepted.\n\n\
          </div>\n\n\
