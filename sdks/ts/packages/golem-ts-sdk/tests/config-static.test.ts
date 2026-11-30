@@ -4,10 +4,12 @@ import { z } from 'zod';
 import { z as z3 } from 'zod3';
 import * as valibot from 'valibot';
 import { type } from 'arktype';
+import { Schema as EffectSchema } from 'effect';
 import { getConfigValue } from 'golem:agent/host@2.0.0';
 import { buildConfigAccessor, compileConfig, compileConfigTree } from '../src/config';
 import { s } from '../src/schema/markers';
 import { SchemaRef } from '../src/schema/ref';
+import { compileSchema } from '../src/schema/adapter';
 import { defineAgent } from '../src/defineAgent';
 import { method } from '../src/method';
 import { AgentTypeRegistry } from '../src/internal/registry/agentTypeRegistry';
@@ -19,6 +21,7 @@ import {
 } from '../src/internal/schema-model';
 import '../src/schema/valibot';
 import '../src/schema/arktype';
+import '../src/schema/effect';
 
 const corpus = JSON.parse(
   readFileSync(
@@ -213,6 +216,43 @@ describe('static config', () => {
         new SchemaRef(declaration.graph).packJson({ deliveryKind: 'queue', queueName: 'work' }),
       ),
     ).toEqual({ delivery_kind: 'queue', queue_name: 'work' });
+  });
+
+  it.each([
+    [{ _tag: 'SendMail', max_chars: 13 }, { sendMail: { maxChars: 13 } }],
+    [{ _tag: 'NoDelivery' }, 'noDelivery'],
+  ])('projects named Variant cases without changing native values: %j', (native, json) => {
+    const schema = EffectSchema.standardSchemaV1(
+      EffectSchema.Union(
+        EffectSchema.TaggedStruct('SendMail', { max_chars: EffectSchema.Number }),
+        EffectSchema.TaggedStruct('NoDelivery', {}),
+      ),
+    );
+    const ordinary = compileSchema(schema);
+    const [declaration] = compileConfig({ delivery: s.default(schema, json) });
+    const ref = new SchemaRef(declaration.graph);
+    expect(ref.unpackJson(declaration.defaultValue!)).toEqual(json);
+    expect(ref.unpackJson(declaration.codec.toValue(native))).toEqual(json);
+    expect(declaration.codec.fromValue(ref.packJson(json))).toEqual(native);
+    expect(
+      declaration.codec.fromValue(
+        schemaValueFromWit(schemaValueToWit(declaration.codec.toValue(native))),
+      ),
+    ).toEqual(native);
+    expect(new SchemaRef(ordinary.graph).unpackJson(ordinary.toValue(native))).toEqual(
+      native._tag === 'SendMail' ? { SendMail: { max_chars: 13 } } : 'NoDelivery',
+    );
+  });
+
+  it('rejects Variant case names that collide after config projection', () => {
+    const schema = EffectSchema.standardSchemaV1(
+      EffectSchema.Union(
+        EffectSchema.TaggedStruct('APIKey', {}),
+        EffectSchema.TaggedStruct('api_key', {}),
+      ),
+    );
+    expect(() => compileConfig({ credential: schema })).toThrow(/Duplicate canonical config case/);
+    expect(() => compileSchema(schema)).not.toThrow();
   });
 
   it('can reuse a recursive schema in config and methods without merging different field names', () => {

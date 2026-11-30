@@ -185,14 +185,27 @@ function structural(value: SchemaValue): unknown {
   }
 }
 
-type Node = { display_name: string; next?: Node | undefined };
+type Node = { displayName: string; next?: Node | undefined };
 
 function schemas(vendor: string): Record<string, StandardSchemaV1> {
+  const recordUnion = (mail: StandardSchemaV1, queue: StandardSchemaV1) =>
+    s.union([
+      {
+        tag: 'mail',
+        schema: mail,
+        discriminator: { tag: 'field-equals', val: { fieldName: 'kind', literal: 'mail' } },
+      },
+      {
+        tag: 'queue',
+        schema: queue,
+        discriminator: { tag: 'field-equals', val: { fieldName: 'kind', literal: 'queue' } },
+      },
+    ]);
   let vendorSchemas: Record<string, StandardSchemaV1>;
   switch (vendor) {
     case 'Zod': {
       const node: z.ZodType<Node> = z.lazy(() =>
-        z.object({ display_name: z.string(), next: node.optional() }),
+        z.object({ displayName: z.string(), next: node.optional() }),
       );
       vendorSchemas = {
         bool: z.boolean(),
@@ -201,16 +214,16 @@ function schemas(vendor: string): Record<string, StandardSchemaV1> {
         enum: z.enum(['disabled', 'enabled']),
         'optional-list': z.array(z.string()).optional(),
         recursive: node,
-        'record-union': z.discriminatedUnion('kind', [
+        'record-union': recordUnion(
           z.object({ kind: z.literal('mail'), address: z.string() }),
-          z.object({ kind: z.literal('queue'), queue_name: z.string() }),
-        ]),
+          z.object({ kind: z.literal('queue'), queueName: z.string() }),
+        ),
       };
       break;
     }
     case 'Valibot': {
       const node: valibot.GenericSchema<Node> = valibot.lazy(() =>
-        valibot.object({ display_name: valibot.string(), next: valibot.optional(node) }),
+        valibot.object({ displayName: valibot.string(), next: valibot.optional(node) }),
       );
       vendorSchemas = {
         bool: valibot.boolean(),
@@ -219,10 +232,10 @@ function schemas(vendor: string): Record<string, StandardSchemaV1> {
         enum: valibot.picklist(['disabled', 'enabled']),
         'optional-list': valibot.optional(valibot.array(valibot.string())),
         recursive: node,
-        'record-union': valibot.variant('kind', [
+        'record-union': recordUnion(
           valibot.object({ kind: valibot.literal('mail'), address: valibot.string() }),
-          valibot.object({ kind: valibot.literal('queue'), queue_name: valibot.string() }),
-        ]),
+          valibot.object({ kind: valibot.literal('queue'), queueName: valibot.string() }),
+        ),
       };
       break;
     }
@@ -234,12 +247,12 @@ function schemas(vendor: string): Record<string, StandardSchemaV1> {
         enum: type("'disabled' | 'enabled'"),
         'optional-list': type('string[] | undefined'),
         recursive: type
-          .scope({ node: { display_name: 'string', next: 'node | undefined' } })
+          .scope({ node: { displayName: 'string', next: 'node | undefined' } })
           .export().node,
-        'record-union': type({ kind: "'mail'", address: 'string' }).or({
-          kind: "'queue'",
-          queue_name: 'string',
-        }),
+        'record-union': recordUnion(
+          type({ kind: "'mail'", address: 'string' }),
+          type({ kind: "'queue'", queueName: 'string' }),
+        ),
       };
       break;
     default:
@@ -297,7 +310,7 @@ const nativeValues: Record<string, unknown> = {
   'string/yaml-boolean-looking': 'true',
   'string/empty': '',
   'union/mail': { kind: 'mail', address: 'ops@example.test' },
-  'union/queue': { kind: 'queue', queue_name: 'jobs' },
+  'union/queue': { kind: 'queue', queueName: 'jobs' },
   'enum/second': 'enabled',
   'tuple/absent-first-slot': [undefined, 'retained'],
   'optional-list/absent': undefined,
@@ -305,8 +318,8 @@ const nativeValues: Record<string, unknown> = {
   'result/ok': Result.ok('ready'),
   'result/err': Result.err(7),
   'recursive/finite': {
-    display_name: 'outer',
-    next: { display_name: 'inner', next: undefined },
+    displayName: 'outer',
+    next: { displayName: 'inner', next: undefined },
   },
   'union/prefix-mail': 'mail:ops',
   'union/prefix-queue': 'queue:jobs',

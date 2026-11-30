@@ -14,7 +14,7 @@ export function canonicalConfigName(name: string): string {
     .join('');
 }
 
-/** Keep source codecs positional while projecting their record and discriminator names. */
+/** Keep source codecs positional while projecting record, case and discriminator names. */
 export function canonicalConfigGraph(source: SchemaGraph): SchemaGraph {
   const visit = (type: SchemaType): SchemaType => {
     const body = type.body;
@@ -54,15 +54,19 @@ export function canonicalConfigGraph(source: SchemaGraph): SchemaGraph {
       case 'tuple':
         projected = { ...body, elements: body.elements.map(visit) };
         break;
-      case 'variant':
+      case 'variant': {
+        const names = new Set<string>();
         projected = {
           ...body,
-          cases: body.cases.map((entry) => ({
-            ...entry,
-            payload: entry.payload && visit(entry.payload),
-          })),
+          cases: body.cases.map((entry) => {
+            const name = canonicalConfigName(entry.name);
+            if (names.has(name)) throw new TypeError(`Duplicate canonical config case '${name}'`);
+            names.add(name);
+            return { ...entry, name, payload: entry.payload && visit(entry.payload) };
+          }),
         };
         break;
+      }
       case 'map':
         projected = { ...body, key: visit(body.key), value: visit(body.value) };
         break;
