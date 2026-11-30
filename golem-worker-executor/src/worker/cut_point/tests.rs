@@ -795,7 +795,10 @@ async fn the_revert_walk_counts_invocations_back_to_the_retained_start() {
 
     let reverted: HashMap<u64, OplogEntry> = [
         (4, invocation_started()),
-        (6, OplogEntry::revert(OplogRegion::from_range(2..=5))),
+        (
+            6,
+            OplogEntry::revert(OplogRegion::from_range(2..=5), ComponentRevision::INITIAL),
+        ),
     ]
     .into_iter()
     .collect();
@@ -806,7 +809,10 @@ async fn the_revert_walk_counts_invocations_back_to_the_retained_start() {
     assert_eq!(cut_before(&reverted, at(3), 6, 1).await, Ok(None));
     let reverted_after_the_start: HashMap<u64, OplogEntry> = [
         (4, invocation_started()),
-        (6, OplogEntry::revert(OplogRegion::from_range(5..=5))),
+        (
+            6,
+            OplogEntry::revert(OplogRegion::from_range(5..=5), ComponentRevision::INITIAL),
+        ),
     ]
     .into_iter()
     .collect();
