@@ -357,6 +357,13 @@ New in the 7 + 7 + 7 round:
 - `Datetime.afterSeconds` takes a `Double`; `inDays` passes
   `days * 86400.0` (an `Int * Long` argument is a deprecation error under
   `-deprecation -Werror`).
+- The generated RPC clients (`<Agent>Client.scala` in `src_managed`) pass
+  the execution context to `.map(bindRemote)` without `using`. Scala 3.8
+  warns "Implicit parameters should be provided with a `using` clause.", and
+  `-Werror` turns the warning into an error. `build.sbt` silences that one
+  message in the generated sources only:
+  ``-Wconf:src=.*/src_managed/.*&msg=Implicit parameters should be provided with a `using` clause:s``.
+  The snippets keep `-Werror`.
 
 ## Departures from the TypeScript (all forced by Scala or the Scala SDK)
 
@@ -489,7 +496,7 @@ New in the 7 + 7 + 7 round:
   InvocationContext)` header takes two lines (68 columns). TS `pageFor`
   returns a promise, so the page is built in `.flatMap`.
 
-## Artifacts and middleware: no SDK gap, no shim
+## Artifacts and middleware: no shim
 
 All seven artifacts snippets and tools/middleware compile against the
 published SDK as written: the live-file mapping, query-variable endpoints,
@@ -498,7 +505,9 @@ and in `Option`), `auth = true` with an `InvocationContext` parameter, a
 `requiresFilesystem` tool with a usage error enum, a raw `@httpRouter`
 calling an agent's generated client that returns a byte stream, and a typed
 `@toolMiddleware` using host promises. The only non-Golem pieces are the `openai`
-facade (real npm client) and the `node:fs` facade.
+facade (real npm client) and the `node:fs` facade. The typed middleware has
+one SDK gap that needs no shim: it reads the caller only through a tool
+parameter (see tools/middleware in "Departures from the TypeScript" above).
 
 ## Secrets: no SDK bug of the TypeScript kind (read source and compiled)
 
@@ -525,11 +534,11 @@ with a compiler error located in that snippet's spliced file. It then reruns
 
 Result of the recorded run (Oct 22 2026, 7 + 7 + 7 round): all 20 fail as expected, `NEG_OK`; the
 restore run ends `ALL_OK`. The rows for `artifacts/login`, `artifacts/signin`
-and `tools/middleware` changed on Nov 24 2026 and were not run (see
-"Caller identity 2.0" below). "Located in" is where the compiler reports it:
-Golem macro validations fire where the codegen expands the macro (the
-generated auto-registration or RPC client for that snippet's package), which
-`neg.sh` accepts alongside the spliced file.
+and `tools/middleware` changed on Nov 24 2026. They ran on Nov 30 2026 and
+fail as expected (see "Caller identity 2.0" below). "Located in" is where
+the compiler reports it: Golem macro validations fire where the codegen
+expands the macro (the generated auto-registration or RPC client for that
+snippet's package), which `neg.sh` accepts alongside the spliced file.
 
 | Snippet | Mutation | Expected error (located in) |
 |---|---|---|
@@ -607,12 +616,18 @@ or `Caller` in a signature is now a Golem macro error. `login` reads
 chain, stores it with the chart and compares with `isSameAs`; `signin`
 matches `Principal.User` and reads `issuer` and `subject`.
 
-This change is not compiled. The display rules (31 lines, 68 columns) and
-the comment comparison with the TypeScript pass for all three snippets.
-Publishing the in-tree SDK at this branch's base (main of Nov 24 2026)
-failed in the SDK itself, before the snippets: `core` does not compile
-(`core/js/src/main/scala/golem/host/OplogApi.scala:770-771`, `componentId`
-and `agentId` are not members of `golem.host.js.JsAgentId`, which became a
-single UUID with the UUIDv8 agent IDs). Main fixes those two lines in #4695.
-The snippets follow the SDK sources (`model/src/main/scala/golem/InvocationContext.scala`),
-and the negative-control rows above for them were not run.
+Compiled on Nov 30 2026 at this branch's head. The in-tree SDK was
+published first with `sbt golemPublishLocal` (in a linked worktree, with
+the setting file described above). The display rules (31 lines, 68
+columns) and the comment comparison with the TypeScript pass for all three
+snippets. `sbt clean fastLinkJS` compiles and links them under `-Werror`,
+with the `-Wconf` rule from "Scala-specific workarounds". The three
+negative-control rows above fail as expected:
+
+- `artifacts/login`: E008 "value principal is not a member of
+  golem.InvocationContext" (spliced file).
+- `artifacts/signin`: the Golem macro error "Parameter 'caller' of method
+  'ask' of agent 'BillingAgent': Principal and Caller cannot appear in a
+  method, constructor or tool signature, or inside a value type."
+  (generated auto-registration).
+- `tools/middleware`: E006 "Not found: caller" (spliced file).

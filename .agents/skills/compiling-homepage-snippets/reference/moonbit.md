@@ -77,6 +77,7 @@ add. They are hand-formatted with 2-space indentation and are not
   ```sh
   cd sdks/moonbit/golem_sdk
   ./scripts/install-wit-bindgen.sh   # Golem fork, pinned rev of branch wit-bindgen-golem-2.0 (wit-bindgen-cli 0.63.0)
+  moon update                        # the package index; the script's last step (.mbti) needs it
   ./scripts/regen-bindings.sh
   ```
   In this checkout the fork binary is at
@@ -218,7 +219,7 @@ control; a final clean run must print `ALL_OK`.
 | analyst_agent | `expose_files("/*", "/out/$1")` → `expose_files("/*", "/out")` | golem_sdk_tools: `AgentParseError` (a `/*` subtree needs a `/$1` target) |
 | app_tool | `get="/sales?region={region}"` → `get="/sales?region={area}"` | golem_sdk_tools: `AgentParseError` (query variable is not a parameter) |
 | chart_agent | `UnstructuredBinary[Png]` → `UnstructuredBinary[String]` | moonc: `String does not implement trait AllowedMimeTypes` |
-| private_charts_agent | `ctx : @agents.InvocationContext` → `ctx : String` in `ask` | not run (see "Caller identity 2.0") |
+| private_charts_agent | `ctx : @agents.InvocationContext` → `ctx : String` in `ask` | moonc: `Type String has no method caller.` (at `ctx.caller()`) |
 | digest_agent | `SummarizeClient::new().summarize(` → `Summarize::client().summarize(` | moonc: `Summarize has no method client` |
 | build_agent | `OutlineClient::new().outline(` → `Outline::client().outline(` | moonc: `Outline has no method client` |
 | stripe_refund | drop `.unwrap()` after `@http.send(...)` | moonc: type mismatch (`Result` vs `@http.Response`) |
@@ -227,7 +228,7 @@ control; a final clean run must print `ALL_OK`.
 | refund_policy (middleware) | `@api.await_promise(approval)` → `@api.get_promise(approval)` | moonc: type mismatch (`@api.PromiseResult` vs `Bytes` at `approved(verdict)`) |
 | dashboard_agent | `fn DashboardAgent::new(user : String)` → `(name : String)` | golem_sdk_tools: `AgentParseError` (mount variable `{user}` is not a constructor parameter) |
 | exports_router | `AnalystAgentClient::upsert(` → `AnalystAgent::upsert(` | moonc: `Type AnalystAgent has no method upsert` |
-| billing_agent | `ctx : @agents.InvocationContext` → `caller : @common.Principal` (the 1.6 parameter) | not run (see "Caller identity 2.0") |
+| billing_agent | `ctx : @agents.InvocationContext` → `caller : @common.Principal` (the 1.6 parameter) | golem_sdk_tools (`reexports` step): `Principal and Caller cannot appear in a method, constructor or tool signature, or inside a value type.` |
 | support_agent (secrets) | pass `self.config.stripe_key` (a `@config.Secret[String]`) straight to `RefundClient::refund` | moonc: type mismatch (`@config.Secret[String]` vs `@secrets.SecretHandle[String]`) |
 
 The code generator prints only the error type (`AgentParseError`), not its
@@ -686,15 +687,26 @@ from a runtime-supplied `@agents.InvocationContext` (agents) or
 compares with `==` (`PrincipalRef` derives `Eq`); its `Png` type moved into the
 harness for height, and `tools/middleware` lost one blank line for height.
 
-Verification of this change is partial. With a toolchain at the release CI's
-pin (`moonc v0.10.18+6c83a7f62`, `.github/workflows/prepare-golem-release.yaml`)
-the display rules, the comment comparison with the TypeScript and the Golem
-codegen (`reexports` and `agents`, which parse the files and validate the
-agent, tool and middleware declarations) pass for all three snippets.
-`moon build --target wasm` was not completed: in a fresh checkout the SDK's
-generated bindings are partly missing (`golem_sdk/async-core` holds only its
-two tracked files, so `stream_transfer.mbt` finds no `Stream`), and
-regenerating them needs the Golem wit-bindgen fork (`sdks/moonbit/AGENTS.md`).
-The newest MoonBit (`moonc v0.10.22`) also rejects a pinned dependency
-(`moonbit-community/prettyprinter`), so use the CI pin. The negative-control
-rows above for these snippets were not run.
+Compiled on Nov 30 2026 at this branch's head, with a toolchain at the
+release CI's pin (`moonc v0.10.18+6c83a7f62`,
+`.github/workflows/prepare-golem-release.yaml`). The newest MoonBit
+(`moonc v0.10.22`) rejects a pinned dependency
+(`moonbit-community/prettyprinter`), so use the CI pin.
+
+In a fresh checkout the SDK's generated bindings are partly missing
+(`golem_sdk/async-core` holds only its two tracked files, so
+`stream_transfer.mbt` finds no `Stream`). Regenerate them first, from
+`sdks/moonbit/golem_sdk`:
+
+```sh
+./scripts/install-wit-bindgen.sh   # the pinned Golem fork (cargo install)
+moon update                        # the package index; the .mbti step of the next script needs it
+./scripts/regen-bindings.sh
+```
+
+The regeneration changes no tracked file. Then these steps pass for all
+three snippets: the display rules, the comment comparison with the
+TypeScript, the Golem codegen (`reexports` and `agents`), `moon build
+--target wasm`, and the component link and validation. The three
+negative-control rows above fail as expected, and a clean run after them
+passes.

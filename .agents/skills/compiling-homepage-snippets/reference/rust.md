@@ -627,8 +627,9 @@ schema taken from `T`.
   which Golem fills and the generated agent client does not take
   (`golem-rust-macro/src/agentic/agent_definition_impl.rs:675`).
 
-No SDK gap was found for these four features: every call compiles against
-the in-tree SDK without a shim.
+Apart from the typed-middleware caller gap above, no SDK gap was found for
+these four features: every call compiles against the in-tree SDK without a
+shim.
 
 ## artifacts/overview: UUID file names (Oct 22 2026)
 
