@@ -309,6 +309,7 @@ mod tests {
             account_roles: Default::default(),
             effective_surface: surface,
             delegation_surface: None,
+            authenticated_by: None,
         })
     }
 

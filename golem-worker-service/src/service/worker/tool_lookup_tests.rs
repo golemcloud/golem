@@ -80,7 +80,7 @@ mod tool_lookup_tests {
 
         let got = harness
             .worker_service
-            .get_invocation(harness.environment_id, &id, auth.clone())
+            .get_invocation(harness.environment_id, &id, auth.clone(), Surface::Rest)
             .await
             .unwrap();
         assert_eq!(got.summary.invocation_id, id.to_string());
@@ -104,6 +104,7 @@ mod tool_lookup_tests {
                     Some(&tool),
                     command,
                     auth.clone(),
+                    Surface::Rest,
                 )
                 .await
                 .unwrap();
@@ -167,13 +168,13 @@ mod tool_lookup_tests {
         ));
         let direct = harness
             .worker_service
-            .get_invocation(harness.environment_id, &id, auth.clone())
+            .get_invocation(harness.environment_id, &id, auth.clone(), Surface::Rest)
             .await
             .unwrap();
         assert_eq!(direct.summary.invocation_id, id.to_string());
         harness
             .worker_service
-            .cancel_invocation_by_id(harness.environment_id, &id, auth.clone())
+            .cancel_invocation_by_id(harness.environment_id, &id, auth.clone(), Surface::Rest)
             .await
             .unwrap();
         assert!(
@@ -194,6 +195,7 @@ mod tool_lookup_tests {
                 Some(&tool),
                 Some("current"),
                 auth.clone(),
+                Surface::Rest,
             )
             .await
             .unwrap();
@@ -208,6 +210,7 @@ mod tool_lookup_tests {
                 Some(&tool),
                 Some("current"),
                 auth.clone(),
+                Surface::Rest,
             )
             .await
             .unwrap();
@@ -226,6 +229,7 @@ mod tool_lookup_tests {
                     Some(&tool),
                     None,
                     auth.clone(),
+                    Surface::Rest,
                 )
                 .await
                 .unwrap_err();
@@ -249,7 +253,12 @@ mod tool_lookup_tests {
         );
         harness
             .worker_service
-            .get_invocation(harness.environment_id, &renamed, auth.clone())
+            .get_invocation(
+                harness.environment_id,
+                &renamed,
+                auth.clone(),
+                Surface::Rest,
+            )
             .await
             .unwrap();
         assert_ne!(
@@ -272,7 +281,7 @@ mod tool_lookup_tests {
         assert!(matches!(
             harness
                 .worker_service
-                .get_invocation(harness.environment_id, &never, auth)
+                .get_invocation(harness.environment_id, &never, auth, Surface::Rest)
                 .await,
             Err(WorkerServiceError::InvocationNotFound(_))
         ));
@@ -378,6 +387,7 @@ mod tool_lookup_tests {
                 request,
                 Some(key.clone()),
                 auth.clone(),
+                Surface::Rest,
             )
             .await
             .expect("the outward middleware command is callable");
@@ -402,7 +412,7 @@ mod tool_lookup_tests {
             .set_metadata_component_revision(harness.component_revision);
         let direct = harness
             .worker_service
-            .get_invocation(harness.environment_id, &id, auth.clone())
+            .get_invocation(harness.environment_id, &id, auth.clone(), Surface::Rest)
             .await
             .expect("the invocation exists and is readable");
         assert_eq!(direct.summary.invocation_id, id.to_string());
@@ -417,6 +427,7 @@ mod tool_lookup_tests {
                     Some(&tool_name),
                     command,
                     auth.clone(),
+                    Surface::Rest,
                 )
                 .await
                 .expect("lookup must accept the currently callable outward command");
@@ -432,6 +443,7 @@ mod tool_lookup_tests {
                     Some(&tool_name),
                     command,
                     auth.clone(),
+                    Surface::Rest,
                 )
                 .await
                 .unwrap();

@@ -106,6 +106,7 @@ impl WorkerService {
             &auth_ctx,
             AgentVerb::View,
             AgentResourcePattern::Any,
+            surface,
         )
         .await?;
         self.agent_for_invocation_read(
@@ -170,6 +171,7 @@ impl WorkerService {
         tool_name: Option<&ToolName>,
         command: Option<&str>,
         auth_ctx: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<Vec<InvocationSummary>> {
         if let Some(tool_name) = tool_name {
             if let Some(agent_id) = agent_id {
@@ -178,6 +180,7 @@ impl WorkerService {
                     &auth_ctx,
                     AgentVerb::View,
                     AgentResourcePattern::Any,
+                    surface,
                 )
                 .await?;
             }
@@ -220,6 +223,7 @@ impl WorkerService {
                                 AgentVerb::View,
                                 AgentResourcePattern::Any,
                             )]),
+                            surface,
                         )
                         .await?;
                     let agent_type_name = agent
@@ -294,6 +298,7 @@ impl WorkerService {
                             idempotency_key,
                             Some(operation),
                             auth_ctx.clone(),
+                            surface,
                         )
                         .await
                     {
@@ -315,7 +320,7 @@ impl WorkerService {
                     let id =
                         OwnedInvocationId::new(InvocationOwner::Tool(tool_name.clone()), unique);
                     match self
-                        .get_invocation(environment_id, &id, auth_ctx.clone())
+                        .get_invocation(environment_id, &id, auth_ctx.clone(), surface)
                         .await
                     {
                         Ok(found) => matches.push(found.summary),
@@ -347,6 +352,7 @@ impl WorkerService {
             idempotency_key,
             operation,
             auth_ctx,
+            surface,
         )
         .await
     }
@@ -365,6 +371,7 @@ impl WorkerService {
             &auth_ctx,
             AgentVerb::View,
             AgentResourcePattern::Any,
+            surface,
         )
         .await?;
         self.agent_for_invocation_read(

@@ -1907,6 +1907,7 @@ impl WorkerService {
                     AgentVerb::View,
                     AgentResourcePattern::Empty,
                 )]),
+                surface,
             )
             .await?;
             return Err(WorkerServiceError::AgentNotFound(agent_id.agent_id));
@@ -1933,6 +1934,7 @@ impl WorkerService {
         &self,
         agent_id: &OwnedAgentId,
         auth_ctx: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<(AgentFingerprint, OplogIndex)> {
         let agent = self
             .managed_agent(
@@ -1944,6 +1946,7 @@ impl WorkerService {
                     AgentVerb::View,
                     AgentResourcePattern::Empty,
                 ),
+                surface,
             )
             .await?;
         Ok((agent.metadata.fingerprint, agent.state_oplog_index))
@@ -2082,6 +2085,7 @@ impl WorkerService {
             &auth_ctx,
             AgentVerb::UpdateRevision,
             AgentResourcePattern::Empty,
+            surface,
         )
         .await?;
         let agent = self
@@ -2621,6 +2625,7 @@ impl WorkerService {
             &auth_ctx,
             AgentVerb::Fork,
             AgentResourcePattern::Empty,
+            surface,
         )
         .await?;
         let agent = self
@@ -2695,6 +2700,7 @@ impl WorkerService {
             &auth_ctx,
             AgentVerb::Revert,
             AgentResourcePattern::Any,
+            surface,
         )
         .await?;
         let agent = self
@@ -4717,6 +4723,7 @@ impl WorkerService {
                     auth,
                     verb,
                     AgentResourcePattern::Any,
+                    surface,
                 )
                 .await?;
                 let agent = self
@@ -4789,7 +4796,9 @@ impl WorkerService {
                         CatalogOperation::InvokeTool,
                         Resource::None,
                         [AgentPermission::Agent(verb, AgentResourcePattern::Any)],
-                    ), surface,)
+                    ),
+                    surface,
+                )
                 .await?;
                 Ok((target, component, None, true, command_path, final_key, name))
             }
@@ -4977,6 +4986,7 @@ impl WorkerService {
                     &auth,
                     AgentVerb::View,
                     AgentResourcePattern::Any,
+                    surface,
                 )
                 .await?;
                 let agent = self
@@ -5085,6 +5095,7 @@ impl WorkerService {
         auth: &AuthCtx,
         verb: AgentVerb,
         resource: AgentResourcePattern,
+        surface: Surface,
     ) -> WorkerResult<()> {
         if self
             .agent_types
@@ -5110,10 +5121,11 @@ impl WorkerService {
                     metadata: existing.metadata,
                     state_oplog_index: existing.state_oplog_index,
                 };
-                self.authorize_managed(&agent, auth, &access).await?;
+                self.authorize_managed(&agent, auth, &access, surface)
+                    .await?;
             }
             Err(error) if is_agent_not_found(&error) => {
-                self.authorize_missing(id, auth, &access).await?;
+                self.authorize_missing(id, auth, &access, surface).await?;
                 // No Create entry exists against which to authorize the non-agent address.
                 if !auth.is_system() {
                     return Err(WorkerServiceError::AgentAccessDenied(id.agent_id));
@@ -11185,6 +11197,7 @@ mod tests {
                             &agent.agent_id,
                             Default::default(),
                             auth.clone(),
+                            Surface::Rest,
                         )
                         .await
                         .unwrap_err(),
@@ -11197,6 +11210,7 @@ mod tests {
                             None,
                             None,
                             auth.clone(),
+                            Surface::Rest,
                         )
                         .await
                         .unwrap_err(),
@@ -11209,11 +11223,20 @@ mod tests {
                             Some(&tool),
                             None,
                             auth.clone(),
+                            Surface::Rest,
                         )
                         .await
                         .unwrap_err(),
                     service
-                        .fork_worker(&agent, None, OplogIndex::INITIAL, None, None, auth.clone())
+                        .fork_worker(
+                            &agent,
+                            None,
+                            OplogIndex::INITIAL,
+                            None,
+                            None,
+                            auth.clone(),
+                            Surface::Rest,
+                        )
                         .await
                         .unwrap_err(),
                     service
@@ -11225,6 +11248,7 @@ mod tests {
                             None,
                             None,
                             auth.clone(),
+                            Surface::Rest,
                         )
                         .await
                         .unwrap_err(),
@@ -11236,6 +11260,7 @@ mod tests {
                             }),
                             None,
                             auth.clone(),
+                            Surface::Rest,
                         )
                         .await
                         .unwrap_err(),
@@ -11249,6 +11274,7 @@ mod tests {
                             &[],
                             AgentVerb::Invoke,
                             &auth,
+                            Surface::Rest,
                         )
                         .await
                         .unwrap_err(),
@@ -11261,6 +11287,7 @@ mod tests {
                                 tool_name: "weather".into(),
                             },
                             auth,
+                            Surface::Rest,
                         )
                         .await
                         .unwrap_err(),
@@ -11697,7 +11724,13 @@ mod tests {
         request.mode = NativeToolInvocationMode::Schedule;
         harness
             .worker_service
-            .invoke_tool_rest(harness.environment_id, request, None, AuthCtx::system())
+            .invoke_tool_rest(
+                harness.environment_id,
+                request,
+                None,
+                AuthCtx::system(),
+                Surface::Rest,
+            )
             .await
             .unwrap();
         let template = harness
@@ -11726,6 +11759,7 @@ mod tests {
                         Box::pin(futures::stream::empty()),
                         true,
                         AuthCtx::system(),
+                        Surface::Rest,
                     )
                     .await
                     .unwrap();
@@ -11767,6 +11801,7 @@ mod tests {
                         Some(&ToolName::try_from(name).unwrap()),
                         Some(command),
                         denied.clone(),
+                        Surface::Rest,
                     )
                     .await
                     .unwrap_err()
@@ -11779,7 +11814,7 @@ mod tests {
             errors.push(
                 harness
                     .worker_service
-                    .get_invocation(harness.environment_id, &id, denied.clone())
+                    .get_invocation(harness.environment_id, &id, denied.clone(), Surface::Rest)
                     .await
                     .unwrap_err()
                     .to_string(),
@@ -11787,7 +11822,12 @@ mod tests {
             errors.push(
                 harness
                     .worker_service
-                    .cancel_invocation_by_id(harness.environment_id, &id, denied.clone())
+                    .cancel_invocation_by_id(
+                        harness.environment_id,
+                        &id,
+                        denied.clone(),
+                        Surface::Rest,
+                    )
                     .await
                     .unwrap_err()
                     .to_string(),
@@ -12060,7 +12100,7 @@ mod tests {
             assert!(matches!(
                 harness
                     .worker_service
-                    .get_metadata(&id, None, AuthCtx::system())
+                    .get_metadata(&id, None, AuthCtx::system(), Surface::Rest)
                     .await,
                 Err(WorkerServiceError::AgentNotFound(_))
             ));
@@ -12074,6 +12114,7 @@ mod tests {
                     None,
                     None,
                     AuthCtx::system(),
+                    Surface::Rest,
                 )
                 .await;
             let fork = harness
@@ -12085,6 +12126,7 @@ mod tests {
                     None,
                     None,
                     AuthCtx::system(),
+                    Surface::Rest,
                 )
                 .await;
             let revert = harness
@@ -12096,6 +12138,7 @@ mod tests {
                     }),
                     None,
                     AuthCtx::system(),
+                    Surface::Rest,
                 )
                 .await;
             for error in [update.unwrap_err(), fork.unwrap_err(), revert.unwrap_err()] {
@@ -12132,7 +12175,12 @@ mod tests {
         ));
         let got = harness
             .worker_service
-            .get_invocation(harness.environment_id, &id, AuthCtx::system())
+            .get_invocation(
+                harness.environment_id,
+                &id,
+                AuthCtx::system(),
+                Surface::Rest,
+            )
             .await
             .unwrap();
         assert_eq!(got.summary.invocation_id, id.to_string());
@@ -13111,6 +13159,7 @@ mod tests {
                         request,
                         Some(RestHarness::tool_key()),
                         AuthCtx::system(),
+                        Surface::Rest,
                     )
                     .await
                     .unwrap();
@@ -13133,7 +13182,12 @@ mod tests {
                 ));
                 let got = harness
                     .worker_service
-                    .get_invocation(harness.environment_id, &id, AuthCtx::system())
+                    .get_invocation(
+                        harness.environment_id,
+                        &id,
+                        AuthCtx::system(),
+                        Surface::Rest,
+                    )
                     .await
                     .unwrap();
                 assert_eq!(got.summary.invocation_id, response.invocation_id);
