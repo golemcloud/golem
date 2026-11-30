@@ -26,34 +26,33 @@ use golem_common::base_model::volume::{
 use std::sync::Arc;
 
 pub async fn handle_command(ctx: &Arc<Context>, command: VolumeSubcommand) -> anyhow::Result<()> {
-    let environment = ctx
-        .environment_handler()
-        .resolve_environment_with_manifest_creation(
-            EnvironmentResolveMode::Any,
-            matches!(command, VolumeSubcommand::Create { .. }),
-        )
-        .await?;
-    let env = &environment.environment_id.0;
-    let client = &ctx.golem_clients().await?.environment;
+    let resolve = async |allow_create| {
+        let environment = ctx
+            .environment_handler()
+            .resolve_environment_with_manifest_creation(EnvironmentResolveMode::Any, allow_create)
+            .await?;
+        let client = &ctx.golem_clients().await?.environment;
+        Ok::<_, anyhow::Error>((environment.environment_id.0, client))
+    };
     match command {
         VolumeSubcommand::Create { name, target } => {
+            let creation = VolumeCreation {
+                name,
+                config: target.try_into()?,
+            };
+            let (env, client) = resolve(true).await?;
             let entry = client
-                .create_volume(
-                    env,
-                    &VolumeCreation {
-                        name,
-                        config: target.try_into()?,
-                    },
-                )
+                .create_volume(&env, &creation)
                 .await
                 .map_service_error()?;
             ctx.log_handler().log_output(VolumeEntryView(entry))?;
         }
         VolumeSubcommand::Update { name, target } => {
-            let entry = client.get_volume(env, &name).await.map_service_error()?;
+            let (env, client) = resolve(false).await?;
+            let entry = client.get_volume(&env, &name).await.map_service_error()?;
             let entry = client
                 .update_volume(
-                    env,
+                    &env,
                     &name,
                     &entry.id.0,
                     &VolumeUpdate {
@@ -66,15 +65,17 @@ pub async fn handle_command(ctx: &Arc<Context>, command: VolumeSubcommand) -> an
             ctx.log_handler().log_output(VolumeEntryView(entry))?;
         }
         VolumeSubcommand::Delete { name } => {
-            let entry = client.get_volume(env, &name).await.map_service_error()?;
+            let (env, client) = resolve(false).await?;
+            let entry = client.get_volume(&env, &name).await.map_service_error()?;
             client
-                .delete_volume(env, &name, &entry.id.0, entry.revision.get())
+                .delete_volume(&env, &name, &entry.id.0, entry.revision.get())
                 .await
                 .map_service_error()?;
             ctx.log_handler().log_output(VolumeDeleteView { name })?;
         }
         VolumeSubcommand::List => {
-            let volumes = client.list_volumes(env).await.map_service_error()?;
+            let (env, client) = resolve(false).await?;
+            let volumes = client.list_volumes(&env).await.map_service_error()?;
             ctx.log_handler().log_output(VolumeListView { volumes })?;
         }
     }

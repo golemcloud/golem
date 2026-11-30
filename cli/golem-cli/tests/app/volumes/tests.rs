@@ -134,11 +134,28 @@ async fn exercise_catalog(
 ) -> anyhow::Result<()> {
     let missing_app = "missing-volume-app";
     let missing_env = "missing-volume-env";
+    let message = "Supply an auth secret reference, not AWS credentials";
+    let invalid_path = "fixture-auth..reader";
+    let create_args = |env_name, auth| {
+        [
+            "-E",
+            env_name,
+            "volume",
+            "create",
+            "corpus",
+            "--bucket",
+            "next-bucket",
+            "--region",
+            "eu-west-2",
+            "--auth",
+            auth,
+        ]
+    };
     stream::iter(
         [
             (
                 missing_app,
-                env,
+                missing_env,
                 format!("Application {missing_app} not found"),
             ),
             (
@@ -179,6 +196,12 @@ async fn exercise_catalog(
                     }
                 })
                 .await;
+            let failure = ctx.cli(create_args(env_name, invalid_path)).await;
+            assert!(!failure.success());
+            assert!(!failure.stdout_contains("fixture-auth"));
+            assert!(!failure.stderr_contains("fixture-auth"));
+            assert!(failure.stdout_contains(message) || failure.stderr_contains(message));
+
             let applications = client.list_account_applications(&app.account_id.0).await?;
             assert!(
                 applications
@@ -197,6 +220,26 @@ async fn exercise_catalog(
         }
     })
     .await?;
+
+    write_manifest(missing_app, missing_env)?;
+    let created = ctx.cli(create_args(missing_env, "aws.corpusReader")).await;
+    assert!(created.success_or_dump());
+    let applications = client.list_account_applications(&app.account_id.0).await?;
+    let provisioned_app = applications
+        .values
+        .iter()
+        .find(|app| app.name.0 == missing_app)
+        .context("valid create did not provision the application")?;
+    let environments = client
+        .list_application_environments(&provisioned_app.id.0)
+        .await?;
+    assert!(
+        environments
+            .values
+            .iter()
+            .any(|env| env.name.0 == missing_env)
+    );
+
     write_manifest(&app.name.0, env)?;
     let created = single_json(
         ctx.cli([
@@ -269,29 +312,6 @@ async fn exercise_catalog(
     };
     let debug = format!("{raw:?}");
     assert!(KEYS.iter().all(|(_, marker)| !debug.contains(marker)));
-    let invalid_path = "fixture-auth..reader";
-    let failure = ctx
-        .cli([
-            "-E",
-            env,
-            "volume",
-            "create",
-            "invalid-auth",
-            "--bucket",
-            "next-bucket",
-            "--region",
-            "eu-west-2",
-            "--auth",
-            invalid_path,
-        ])
-        .await;
-    let message = "Supply an auth secret reference, not AWS credentials";
-    assert!(!failure.success());
-    assert!(!failure.stdout_contains(invalid_path));
-    assert!(!failure.stderr_contains(invalid_path));
-    assert!(!failure.stdout_contains("fixture-auth"));
-    assert!(!failure.stderr_contains("fixture-auth"));
-    assert!(failure.stdout_contains(message) || failure.stderr_contains(message));
 
     let failure = ctx
         .cli([
