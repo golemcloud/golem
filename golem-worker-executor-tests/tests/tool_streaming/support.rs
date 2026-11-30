@@ -39,7 +39,7 @@ use golem_common::schema::tool::{ToolMiddleware, ToolMiddlewareScope};
 use golem_common::schema::{FromSchema, SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue};
 use golem_common::{
     data_value,
-    model::{AgentId, AgentInvocationResult, IdempotencyKey, OwnedAgentId},
+    model::{AgentId, AgentInvocationResult, IdempotencyKey, OwnedAgentId, RetryConfig},
 };
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, spin_until, within};
@@ -50,8 +50,8 @@ use golem_worker_executor::services::environment_state::{
 };
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, PromiseCheckpoint, TestContext, TestExecutorOverrides,
-    TestWorkerExecutor, ToolDeployment, WorkerExecutorTestDependencies,
+    LastUniqueId, PrecompiledComponent, PromiseCheckpoint, PromiseCheckpointServer, TestContext,
+    TestExecutorOverrides, TestWorkerExecutor, ToolDeployment, WorkerExecutorTestDependencies,
     native_streaming_tool_metadata, start_with_overrides,
 };
 use std::collections::{BTreeMap, HashMap};
@@ -962,6 +962,47 @@ pub(super) fn assert_tool_error(
 
 /// The host function that runs a tool or middleware entity body.
 pub(super) const ENTITY_INVOKE_FN: &str = "golem::entity::invoke";
+
+/// The host function that writes one chunk of a tool's output stream.
+pub(super) const TOOL_OUTPUT_WRITE_FN: &str = "golem::tool::streams::tool-output-writer::write";
+
+/// A retry policy of `max_attempts` attempts with a delay of 1 ms and no jitter.
+pub(super) fn fast_retry(max_attempts: u32) -> RetryConfig {
+    RetryConfig {
+        max_attempts,
+        min_delay: std::time::Duration::from_millis(1),
+        max_delay: std::time::Duration::from_millis(1),
+        multiplier: 1.0,
+        max_jitter_factor: None,
+    }
+}
+
+/// When the agent has active entity metadata, asserts that it holds no tool operation, no lane
+/// holder, no active lane invocation and no slot invocation. Absent metadata passes.
+pub(super) async fn assert_no_active_tool_work(
+    executor: &TestWorkerExecutor,
+    agent_id: &OwnedAgentId,
+) {
+    if let Some(active) = executor.active_entity_metadata(agent_id).await {
+        assert!(active.tool_operations.operations.is_empty());
+        assert!(active.lane.holder.is_none());
+        assert_eq!(active.lane.active_invocation_count, 0);
+        assert!(active.slots.iter().all(|slot| slot.invocations.is_empty()));
+    }
+}
+
+/// Waits for the next promise checkpoint, asserts that it is `name`, then waits until the agent
+/// awaits its promise, and returns the checkpoint.
+pub(super) async fn reach_awaiting_promise(
+    checkpoints: &mut PromiseCheckpointServer,
+    executor: &TestWorkerExecutor,
+    agent_id: &AgentId,
+    name: &str,
+) -> anyhow::Result<PromiseCheckpoint> {
+    let checkpoint = checkpoints.reach(name).await?;
+    wait_for_promise_checkpoint_to_await(executor, agent_id, &checkpoint).await?;
+    Ok(checkpoint)
+}
 
 /// Whether `entry` is the `Start` of the host function `function_name`.
 pub(super) fn is_start_of(entry: &PublicOplogEntry, function_name: &str) -> bool {

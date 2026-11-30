@@ -16,17 +16,69 @@
 //! large and retained tool output across crashes, restarts and forks.
 
 use super::support::{
-    StreamEvidence, assert_evidence, rust_provider_deployment, start_with_agent_sockets,
-    wait_for_active_tool_operations, wait_for_promise_checkpoint_to_await,
+    CALLER_AGENT_TYPE, ENTITY_INVOKE_FN, RustProviderFixture, StreamEvidence, TOOL_OUTPUT_WRITE_FN,
+    assert_evidence, assert_no_active_tool_work, extracted_metadata, fast_retry, is_start_of,
+    reach_awaiting_promise, rust_provider_deployment, wait_for_active_tool_operations,
+    wait_for_promise_checkpoint_to_await,
 };
 use super::*;
+use crate::agent::invoke_and_await_agent_by_id;
+use crate::fork::start_with_local_resume_and;
+use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::durable_stream::StreamConsumerObservation;
+use golem_common::model::oplog::attachment::{
+    ByteStreamCloseCause, ToolAttachmentReadObservation, ToolAttachmentReadOutcome,
+    ToolAttachmentSlot,
+};
+use golem_common::model::oplog::host_functions::HostFunctionName;
+use golem_common::model::oplog::{AgentError, HostResponseToolAttachmentClosed, OplogPayload};
+use golem_test_framework::dsl::{assert_pending_for, poll_until};
+use golem_test_framework::local_http::LocalHttpServer;
+use golem_test_framework::oplog::OplogView;
+use golem_worker_executor::services::golem_config::SnapshotPolicy;
+use golem_worker_executor_test_utils::{ReplayAdmissionGateHandle, Teardown, assert_worker_error};
+use std::future::Future;
 use test_r::{test, timeout};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{Barrier, mpsc};
+use tokio_util::task::AbortOnDropHandle;
 
-type HttpGateState = (
-    Arc<tokio::sync::Barrier>,
-    tokio::sync::mpsc::UnboundedSender<(String, Vec<u8>)>,
-    tokio::sync::mpsc::UnboundedSender<(String, Vec<u8>)>,
-);
+/// The host function that writes one chunk to a tool's stdin.
+const TOOL_STDIN_WRITE_FN: &str = "golem::tool::host::tool-stdin-writer::write";
+/// The host function that waits until a tool's stdin closes.
+const TOOL_STDIN_CLOSED_WAIT_FN: &str = "golem::tool::host::tool-stdin-closed::wait";
+
+/// How long the live client test waits for each upload signal of the gated HTTP server.
+const UPLOAD_SIGNAL_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a diagnostic read after a timed-out call may take.
+const DIAGNOSTIC_READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the memory-pressure victim may take to grow to its working set.
+const VICTIM_GROWTH_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a large stream may take to finish after its last crash.
+const RECOVERED_STREAM_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a failed stdin receipt must stay pending while the owner's failure election is held.
+const ELECTION_PENDING_WINDOW: Duration = Duration::from_millis(250);
+/// How often a sleeping oplog or load-count wait reads again.
+const OPLOG_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// The number of 4 KiB chunks that the provider's `large` stream writes.
+const LARGE_OUTPUT_CHUNKS: usize = 512;
+/// The tool attachment capacity of the unread stdin and piped output tests.
+const UNREAD_STDIN_CAPACITY: u32 = 64;
+/// The observation of a read that the owner's own guest made, outside any entity.
+const PRIMARY_GUEST_READ: StreamConsumerObservation = StreamConsumerObservation::Guest {
+    parent_start_index: None,
+};
+
+/// What the gated HTTP handler shares: a barrier that holds each upload after its first chunk
+/// until both uploads have it, and the channels that report, by tag, the first chunk and the
+/// complete body of each upload.
+#[derive(Clone)]
+struct HttpGateState {
+    barrier: Arc<Barrier>,
+    first: mpsc::UnboundedSender<(String, Vec<u8>)>,
+    complete: mpsc::UnboundedSender<(String, Vec<u8>)>,
+}
 
 async fn gated_http_stream(State(state): State<HttpGateState>, request: Request) -> Response<Body> {
     let tag = request.uri().path().trim_start_matches('/').to_string();
@@ -37,10 +89,10 @@ async fn gated_http_stream(State(state): State<HttpGateState>, request: Request)
         .expect("gated HTTP request has an initial body chunk")
         .expect("read gated HTTP request body");
     state
-        .1
+        .first
         .send((tag.clone(), first.to_vec()))
         .expect("record initial gated HTTP upload");
-    state.0.wait().await;
+    state.barrier.wait().await;
 
     let (response_tx, response_rx) = tokio::sync::mpsc::channel(1);
     tokio::spawn(async move {
@@ -62,7 +114,7 @@ async fn gated_http_stream(State(state): State<HttpGateState>, request: Request)
                 .expect("echo remaining gated HTTP upload");
         }
         state
-            .2
+            .complete
             .send((tag, received))
             .expect("record completed gated HTTP upload");
     });
@@ -73,57 +125,181 @@ async fn gated_http_stream(State(state): State<HttpGateState>, request: Request)
         .expect("build gated HTTP response")
 }
 
-async fn start_gated_http_server() -> (
-    u16,
-    tokio::task::JoinHandle<()>,
-    tokio::sync::mpsc::UnboundedReceiver<(String, Vec<u8>)>,
-    tokio::sync::mpsc::UnboundedReceiver<(String, Vec<u8>)>,
-) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind gated HTTP server");
-    let port = listener.local_addr().expect("gated HTTP address").port();
-    let (first_tx, first_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (complete_tx, complete_rx) = tokio::sync::mpsc::unbounded_channel();
-    let app = Router::new()
-        .route("/{tag}", post(gated_http_stream))
-        .with_state((
-            Arc::new(tokio::sync::Barrier::new(2)),
-            first_tx,
-            complete_tx,
-        ));
-    let task = tokio::spawn(async move {
-        axum::serve(listener, app)
-            .await
-            .expect("serve gated HTTP requests");
-    });
-    (port, task, first_rx, complete_rx)
+/// An HTTP server that echoes two concurrent uploads, `POST /{tag}`, behind a barrier that their
+/// first chunks pass together. Dropping it stops the server.
+struct GatedHttpServer {
+    server: LocalHttpServer,
+    first_uploads: mpsc::UnboundedReceiver<(String, Vec<u8>)>,
+    complete_uploads: mpsc::UnboundedReceiver<(String, Vec<u8>)>,
 }
 
-async fn start_trap_attempt_server() -> (u16, tokio::task::JoinHandle<()>, Arc<AtomicUsize>) {
-    use tokio::io::AsyncWriteExt;
+impl GatedHttpServer {
+    async fn start() -> anyhow::Result<Self> {
+        let (first, first_uploads) = mpsc::unbounded_channel();
+        let (complete, complete_uploads) = mpsc::unbounded_channel();
+        let app = Router::new()
+            .route("/{tag}", post(gated_http_stream))
+            .with_state(HttpGateState {
+                barrier: Arc::new(Barrier::new(2)),
+                first,
+                complete,
+            });
+        Ok(Self {
+            server: LocalHttpServer::serve(app).await?,
+            first_uploads,
+            complete_uploads,
+        })
+    }
+}
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind trap-attempt server");
-    let port = listener.local_addr().expect("trap-attempt address").port();
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let recorded_attempts = attempts.clone();
-    let task = tokio::spawn(async move {
-        loop {
-            let (mut connection, _) = listener
-                .accept()
-                .await
-                .expect("accept trap-attempt connection");
-            connection
-                .write_all(&[u8::from(
-                    recorded_attempts.fetch_add(1, Ordering::SeqCst) != 0,
-                )])
-                .await
-                .expect("write trap-attempt response");
+/// A TCP server that answers each connection with one byte: 0 for the first connection, 1 for
+/// every later one. A tool body that traps once reads it to know whether it already trapped.
+/// Dropping it stops accepting connections.
+struct TrapAttemptServer {
+    port: u16,
+    _task: AbortOnDropHandle<()>,
+}
+
+impl TrapAttemptServer {
+    async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind trap-attempt server");
+        let port = listener.local_addr().expect("trap-attempt address").port();
+        let attempts = AtomicUsize::new(0);
+        let task = tokio::spawn(async move {
+            loop {
+                let (mut connection, _) = listener
+                    .accept()
+                    .await
+                    .expect("accept trap-attempt connection");
+                connection
+                    .write_all(&[u8::from(attempts.fetch_add(1, Ordering::SeqCst) != 0)])
+                    .await
+                    .expect("write trap-attempt response");
+            }
+        });
+        Self {
+            port,
+            _task: AbortOnDropHandle::new(task),
         }
-    });
-    (port, task, attempts)
+    }
+}
+
+/// Awaits `call` for at most [`SETTLE_TIMEOUT`]. On a timeout, fails with `what` and the active
+/// entity metadata of `owner`.
+async fn report_active_on_timeout<T>(
+    executor: &TestWorkerExecutor,
+    owner: &OwnedAgentId,
+    what: &str,
+    call: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    match tokio::time::timeout(SETTLE_TIMEOUT, call).await {
+        Ok(result) => result,
+        Err(_) => {
+            let active = executor.active_entity_metadata(owner).await;
+            anyhow::bail!("{what} timed out; active metadata: {active:#?}")
+        }
+    }
+}
+
+/// The `golem::entity::invoke` `Start` entries whose parent is the `Start` at
+/// `invocation_start`, in oplog order.
+fn entity_starts_of_invocation(
+    oplog: &[PublicOplogEntryWithIndex],
+    invocation_start: OplogIndex,
+) -> Vec<OplogIndex> {
+    oplog
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::Start(start)
+                if start.parent_start_index == Some(invocation_start)
+                    && start.function_name == ENTITY_INVOKE_FN =>
+            {
+                Some(entry.oplog_index)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Commits and reads the oplog of `worker` until some `Start` of `function_name` has no `End`.
+/// A `Cancelled` does not end the wait.
+async fn wait_for_start_without_end(
+    executor: &TestWorkerExecutor,
+    worker: &OwnedAgentId,
+    function_name: &str,
+) -> anyhow::Result<()> {
+    let what = format!("a `{function_name}` Start without an End");
+    within(
+        SETTLE_TIMEOUT,
+        &what,
+        spin_until(SETTLE_TIMEOUT, &what, || async {
+            let entries = executor.committed_oplog(worker).await?;
+            let ended = entries
+                .iter()
+                .filter_map(|entry| match &entry.entry {
+                    PublicOplogEntry::End(end) => Some(end.start_index),
+                    _ => None,
+                })
+                .collect::<BTreeSet<_>>();
+            if entries.iter().any(|entry| {
+                is_start_of(&entry.entry, function_name) && !ended.contains(&entry.oplog_index)
+            }) {
+                Ok(Ok(()))
+            } else {
+                Ok(Err(format!("every `{function_name}` Start has an End")))
+            }
+        }),
+    )
+    .await??;
+    Ok(())
+}
+
+/// One decoded `ToolAttachmentRead` entry.
+struct AttachmentRead {
+    index: OplogIndex,
+    observation: ToolAttachmentReadObservation,
+    payload: Option<Vec<u8>>,
+}
+
+/// Every `ToolAttachmentRead` entry of `oplog`, decoded, in oplog order. Panics when one does not
+/// decode.
+fn tool_attachment_reads(oplog: &[PublicOplogEntryWithIndex]) -> Vec<AttachmentRead> {
+    oplog
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::ToolAttachmentRead(read) => Some(AttachmentRead {
+                index: entry.oplog_index,
+                observation: ToolAttachmentReadObservation::from_value(read.observation.value())
+                    .expect("decode attachment observation"),
+                payload: read.payload.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The reads of `oplog` that the owner's own guest made, outside any entity.
+fn primary_reads(oplog: &[PublicOplogEntryWithIndex]) -> Vec<AttachmentRead> {
+    tool_attachment_reads(oplog)
+        .into_iter()
+        .filter(|read| read.observation.observation == PRIMARY_GUEST_READ)
+        .collect()
+}
+
+/// The bytes of the provider's `large` stream: [`LARGE_OUTPUT_CHUNKS`] chunks of 4 KiB, chunk
+/// `i` filled with `i % 251`.
+fn large_tool_output() -> Vec<u8> {
+    (0..LARGE_OUTPUT_CHUNKS as u32)
+        .flat_map(|index| std::iter::repeat_n((index % 251) as u8, 4096))
+        .collect()
+}
+
+/// The `rust-live` caller agent of the live client test.
+struct LiveAgent {
+    key: ParsedAgentKey,
+    worker: OwnedAgentId,
 }
 
 #[test]
@@ -136,58 +312,56 @@ async fn rust_generated_client_streams_live_and_handles_edges(
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    let executor = start_with_agent_sockets(
+    let fixture = RustProviderFixture::start(
         deps,
-        &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            ..Default::default()
-        },
+        last_unique_id,
+        provider,
+        caller,
+        TestExecutorOverrides::agent_sockets_enabled(),
     )
     .await?;
-    let (http_port, http_server, mut first_http_uploads, mut complete_http_uploads) =
-        start_gated_http_server().await;
-    let (trap_once_port, trap_once_server, _trap_attempts) = start_trap_attempt_server().await;
+    let mut gated_http = GatedHttpServer::start().await?;
+    let trap_attempts = TrapAttemptServer::start().await;
+    fixture.deploy(fixture.provider_deployment());
 
-    let provider_component = executor
-        .component_dep(&context.default_environment_id, provider)
-        .store()
-        .await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
-    let provider_path = deps
-        .component_directory
-        .join(format!("{}.wasm", provider.wasm_name));
-    let metadata = extract_component_metadata(&provider_path, false, true).await?;
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(
-            rust_provider_deployment(context.account_id, &provider_component, metadata.tools)
-                .bound_to("ToolStreamingCaller")
-                .build(),
+    let key = agent_key!(CALLER_AGENT_TYPE, "rust-live");
+    let env = HashMap::from([
+        (
+            "HTTP_GATE_PORT".to_string(),
+            gated_http.server.port().to_string(),
         ),
-    );
-
-    let agent_id = agent_key!("ToolStreamingCaller", "rust-live");
-    let mut env = HashMap::new();
-    env.insert("HTTP_GATE_PORT".to_string(), http_port.to_string());
-    env.insert("TRAP_ONCE_PORT".to_string(), trap_once_port.to_string());
-    let worker_id = executor
-        .start_agent_with(&caller_component.id, agent_id.clone(), env, Vec::new())
+        ("TRAP_ONCE_PORT".to_string(), trap_attempts.port.to_string()),
+    ]);
+    let worker = fixture
+        .executor
+        .start_agent_with(&fixture.caller.id, key.clone(), env, Vec::new())
         .await?;
+    let agent = LiveAgent { key, worker };
 
-    let owned_agent_id = worker_id.clone();
+    check_principal_context(&fixture, &agent).await?;
+    check_live_stream_edges(&fixture, &agent).await?;
+    check_gated_http_uploads(&fixture, &agent, &mut gated_http).await?;
+    check_capable_contracts(&fixture, &agent).await?;
+    check_stdout_drop_and_edges(&fixture, &agent).await?;
+    check_nested_and_capable_cohorts(&fixture, &agent).await?;
+    check_trap_once_consumes_effect_once(&fixture, &agent).await?;
+
+    assert_no_active_tool_work(&fixture.executor, &agent.worker).await;
+    drop(gated_http);
+    drop(trap_attempts);
+    Ok(())
+}
+
+async fn check_principal_context(
+    fixture: &RustProviderFixture,
+    agent: &LiveAgent,
+) -> anyhow::Result<()> {
+    let executor = &fixture.executor;
     let account = callers::account(AccountId::new());
     let principal_context: Vec<String> = executor
         .invoke_and_await_agent_as_caller(
-            &caller_component,
-            &agent_id,
+            &fixture.caller,
+            &agent.key,
             account.clone(),
             "principal_context",
             data_value!(),
@@ -196,20 +370,23 @@ async fn rust_generated_client_streams_live_and_handles_edges(
         .into_typed()?;
     // The agent sees the account in both roles. The tool that it calls keeps the account as the
     // original caller and sees the agent, and the tool that this tool calls sees the tool.
-    let agent = callers::agent_in(
-        worker_id.agent_id,
-        agent_id.agent_type.clone(),
-        executor.get_worker_metadata(&worker_id).await?.fingerprint,
-        context.default_environment_id,
+    let caller_agent = callers::agent_in(
+        agent.worker.agent_id,
+        agent.key.agent_type.clone(),
+        executor
+            .get_worker_metadata(&agent.worker)
+            .await?
+            .fingerprint,
+        fixture.context.default_environment_id,
     )
     .immediate;
-    let tool = callers::tool_principal(context.default_environment_id, "streaming");
+    let tool = callers::tool_principal(fixture.context.default_environment_id, "streaming");
     assert_eq!(
         principal_context,
         [
             callers::caller_text(&account),
             callers::caller_text(&Caller {
-                immediate: agent,
+                immediate: caller_agent,
                 ..account.clone()
             }),
             callers::caller_text(&Caller {
@@ -218,24 +395,27 @@ async fn rust_generated_client_streams_live_and_handles_edges(
             }),
         ]
     );
+    Ok(())
+}
 
-    let marker_result = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
+async fn check_live_stream_edges(
+    fixture: &RustProviderFixture,
+    agent: &LiveAgent,
+) -> anyhow::Result<()> {
+    let executor = &fixture.executor;
+    let marker: StreamEvidence = report_active_on_timeout(
+        executor,
+        &agent.worker,
+        "marker-before-EOF call",
         executor.invoke_and_await_agent(
-            &caller_component,
-            &agent_id,
+            &fixture.caller,
+            &agent.key,
             "marker_before_eof",
             data_value!(b"first".to_vec(), b"second".to_vec()),
         ),
     )
-    .await;
-    let marker: StreamEvidence = match marker_result {
-        Ok(result) => result?.into_typed()?,
-        Err(_) => {
-            let active = executor.active_entity_metadata(&owned_agent_id).await;
-            anyhow::bail!("marker-before-EOF call timed out; active metadata: {active:#?}")
-        }
-    };
+    .await?
+    .into_typed()?;
     assert_evidence(&marker, b"marker:firstsecond", 2, 11);
 
     let alternating_chunks = (0..128_u16)
@@ -244,8 +424,8 @@ async fn rust_generated_client_streams_live_and_handles_edges(
     let alternating_output = alternating_chunks.concat();
     let alternating: StreamEvidence = executor
         .invoke_and_await_agent(
-            &caller_component,
-            &agent_id,
+            &fixture.caller,
+            &agent.key,
             "alternating_echo",
             data_value!(128_u32, 4096_u32),
         )
@@ -261,8 +441,8 @@ async fn rust_generated_client_streams_live_and_handles_edges(
     let binary_input = vec![0, 1, 255, 128, 0, 13, 10];
     let echo: StreamEvidence = executor
         .invoke_and_await_agent(
-            &caller_component,
-            &agent_id,
+            &fixture.caller,
+            &agent.key,
             "collect",
             data_value!("echo", binary_input.clone(), 2_u32),
         )
@@ -272,8 +452,8 @@ async fn rust_generated_client_streams_live_and_handles_edges(
 
     let empty: StreamEvidence = executor
         .invoke_and_await_agent(
-            &caller_component,
-            &agent_id,
+            &fixture.caller,
+            &agent.key,
             "collect",
             data_value!("empty", Vec::<u8>::new(), 1_u32),
         )
@@ -283,8 +463,8 @@ async fn rust_generated_client_streams_live_and_handles_edges(
 
     let binary: StreamEvidence = executor
         .invoke_and_await_agent(
-            &caller_component,
-            &agent_id,
+            &fixture.caller,
+            &agent.key,
             "collect",
             data_value!("binary", Vec::<u8>::new(), 1_u32),
         )
@@ -294,8 +474,8 @@ async fn rust_generated_client_streams_live_and_handles_edges(
 
     let fragmented: StreamEvidence = executor
         .invoke_and_await_agent(
-            &caller_component,
-            &agent_id,
+            &fixture.caller,
+            &agent.key,
             "collect",
             data_value!("fragmented", Vec::<u8>::new(), 1_u32),
         )
@@ -305,8 +485,8 @@ async fn rust_generated_client_streams_live_and_handles_edges(
 
     let partial_error: StreamEvidence = executor
         .invoke_and_await_agent(
-            &caller_component,
-            &agent_id,
+            &fixture.caller,
+            &agent.key,
             "result_before_stdout",
             data_value!("declared-error"),
         )
@@ -317,8 +497,8 @@ async fn rust_generated_client_streams_live_and_handles_edges(
 
     let concurrent: Vec<Vec<u8>> = executor
         .invoke_and_await_agent(
-            &caller_component,
-            &agent_id,
+            &fixture.caller,
+            &agent.key,
             "two_live_calls",
             data_value!(b"left".to_vec(), b"right".to_vec()),
         )
@@ -328,15 +508,23 @@ async fn rust_generated_client_streams_live_and_handles_edges(
         concurrent,
         [b"marker:left".to_vec(), b"marker:right".to_vec()]
     );
+    Ok(())
+}
 
+async fn check_gated_http_uploads(
+    fixture: &RustProviderFixture,
+    agent: &LiveAgent,
+    gated_http: &mut GatedHttpServer,
+) -> anyhow::Result<()> {
     let left_first = b"left-first\0".to_vec();
     let left_rest = vec![255, b'l', b'e', b'f', b't'];
     let right_first = b"right-first\0".to_vec();
     let right_rest = vec![128, b'r', b'i', b'g', b'h', b't'];
-    let http: Vec<StreamEvidence> = executor
+    let http: Vec<StreamEvidence> = fixture
+        .executor
         .invoke_and_await_agent(
-            &caller_component,
-            &agent_id,
+            &fixture.caller,
+            &agent.key,
             "two_http_calls",
             data_value!(
                 left_first.clone(),
@@ -357,19 +545,21 @@ async fn rust_generated_client_streams_live_and_handles_edges(
     let mut initial_uploads = BTreeMap::new();
     let mut complete_uploads = BTreeMap::new();
     for _ in 0..2 {
-        let (tag, bytes) =
-            tokio::time::timeout(std::time::Duration::from_secs(5), first_http_uploads.recv())
-                .await
-                .expect("initial gated HTTP upload checkpoint timed out")
-                .expect("initial gated HTTP upload channel closed");
+        let (tag, bytes) = within(
+            UPLOAD_SIGNAL_TIMEOUT,
+            "the initial gated HTTP upload checkpoint",
+            gated_http.first_uploads.recv(),
+        )
+        .await?
+        .expect("initial gated HTTP upload channel closed");
         initial_uploads.insert(tag, bytes);
 
-        let (tag, bytes) = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            complete_http_uploads.recv(),
+        let (tag, bytes) = within(
+            UPLOAD_SIGNAL_TIMEOUT,
+            "the completed gated HTTP upload checkpoint",
+            gated_http.complete_uploads.recv(),
         )
-        .await
-        .expect("completed gated HTTP upload checkpoint timed out")
+        .await?
         .expect("completed gated HTTP upload channel closed");
         complete_uploads.insert(tag, bytes);
     }
@@ -387,12 +577,19 @@ async fn rust_generated_client_streams_live_and_handles_edges(
             ("right".to_string(), right_body),
         ])
     );
+    Ok(())
+}
 
+async fn check_capable_contracts(
+    fixture: &RustProviderFixture,
+    agent: &LiveAgent,
+) -> anyhow::Result<()> {
+    let executor = &fixture.executor;
     let capable_input = b"staged-capable-input".to_vec();
     let capable: StreamEvidence = executor
         .invoke_and_await_agent(
-            &caller_component,
-            &agent_id,
+            &fixture.caller,
+            &agent.key,
             "collect_capable",
             data_value!("/capable.bin", capable_input.clone()),
         )
@@ -401,17 +598,18 @@ async fn rust_generated_client_streams_live_and_handles_edges(
     assert_evidence(&capable, &capable_input, 1, capable_input.len() as u64);
     assert_eq!(
         executor
-            .get_file_contents(&worker_id, "/capable.bin")
+            .get_file_contents(&agent.worker, "/capable.bin")
             .await?,
         capable_input
     );
 
     let stdout_only_capable_input = b"stdout-only-capable".to_vec();
-    let started_contracts: Vec<Vec<u8>> = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
+    let started_contracts: Vec<Vec<u8>> = within(
+        SETTLE_TIMEOUT,
+        "the started invocation contract checks",
         executor.invoke_and_await_agent(
-            &caller_component,
-            &agent_id,
+            &fixture.caller,
+            &agent.key,
             "started_invocation_contracts",
             data_value!(
                 "/stdout-only-capable.bin",
@@ -419,8 +617,7 @@ async fn rust_generated_client_streams_live_and_handles_edges(
             ),
         ),
     )
-    .await
-    .expect("started invocation contract checks timed out")?
+    .await??
     .into_typed()?;
     assert_eq!(
         started_contracts,
@@ -433,132 +630,24 @@ async fn rust_generated_client_streams_live_and_handles_edges(
     );
     assert_eq!(
         executor
-            .get_file_contents(&worker_id, "/stdout-only-capable.bin")
+            .get_file_contents(&agent.worker, "/stdout-only-capable.bin")
             .await?,
         stdout_only_capable_input
     );
+    Ok(())
+}
 
-    let raw_agent_id = agent_key!("ToolStreamingCaller", "rust-raw-modes");
-    let raw_worker_id = executor
-        .start_agent(&caller_component.id, raw_agent_id.clone())
-        .await?;
-    let raw_modes: Vec<String> = executor
-        .invoke_and_await_agent(
-            &caller_component,
-            &raw_agent_id,
-            "raw_modes_and_handles",
-            data_value!(),
-        )
-        .await?
-        .into_typed()?;
-    assert_eq!(
-        raw_modes,
-        ["invoke-and-await", "invoke", "async-invoke-and-await",]
-    );
-
-    let raw_handles: Vec<String> = executor
-        .invoke_and_await_agent(
-            &caller_component,
-            &raw_agent_id,
-            "raw_handle_lifecycles",
-            data_value!(),
-        )
-        .await?
-        .into_typed()?;
-    assert_eq!(
-        raw_handles,
-        [
-            "out-of-order-get",
-            "explicit-cancel",
-            "result-detach",
-            "stdout-detach",
-            "stdout-operation-resume",
-        ]
-    );
-
-    let observer_detach: Vec<String> = executor
-        .invoke_and_await_agent(
-            &caller_component,
-            &raw_agent_id,
-            "raw_observer_detach_and_fire_open",
-            data_value!(),
-        )
-        .await?
-        .into_typed()?;
-    assert_eq!(
-        observer_detach,
-        ["invoke-open-stdin", "invoke-and-await-observer-detach"]
-    );
-    let raw_oplog = executor
-        .get_oplog(&raw_worker_id, OplogIndex::INITIAL)
-        .await?;
-    let raw_entity_starts = raw_oplog
-        .iter()
-        .filter(|entry| {
-            matches!(
-                &entry.entry,
-                PublicOplogEntry::Start(params)
-                    if params.function_name == "golem::entity::invoke"
-            )
-        })
-        .count();
-    assert!(raw_entity_starts >= 9, "{raw_oplog:#?}");
-    for start in raw_oplog.iter().filter_map(|entry| match &entry.entry {
-        PublicOplogEntry::Start(params) if params.function_name == "golem::entity::invoke" => {
-            Some(entry.oplog_index)
-        }
-        _ => None,
-    }) {
-        assert!(
-            raw_oplog.iter().any(|entry| {
-                matches!(&entry.entry, PublicOplogEntry::End(params) if params.start_index == start)
-                    || matches!(&entry.entry, PublicOplogEntry::Cancelled(params) if params.start_index == start)
-            }),
-            "raw lifecycle entity Start {start} was not settled"
-        );
-    }
-    executor.simulated_crash(&raw_worker_id).await?;
-    let _: String = executor
-        .invoke_and_await_agent(
-            &caller_component,
-            &raw_agent_id,
-            "replay_probe",
-            data_value!(),
-        )
-        .await?
-        .into_typed()?;
-    let replayed_raw_oplog = executor
-        .get_oplog(&raw_worker_id, OplogIndex::INITIAL)
-        .await?;
-    assert_eq!(
-        replayed_raw_oplog
-            .iter()
-            .filter(|entry| {
-                matches!(
-                    &entry.entry,
-                    PublicOplogEntry::Start(params)
-                        if params.function_name == "golem::entity::invoke"
-                )
-            })
-            .count(),
-        raw_entity_starts,
-        "replay after cancellation and observer/output detach repeated a tool effect"
-    );
-    if let Some(active) = executor
-        .active_entity_metadata(&raw_worker_id.clone())
-        .await
-    {
-        assert!(active.tool_operations.operations.is_empty());
-        assert!(active.slots.iter().all(|slot| slot.invocations.is_empty()));
-    }
-    executor.delete_worker(&raw_worker_id).await?;
-
+async fn check_stdout_drop_and_edges(
+    fixture: &RustProviderFixture,
+    agent: &LiveAgent,
+) -> anyhow::Result<()> {
+    let executor = &fixture.executor;
     eprintln!("starting stdout_drop_preserves_sibling");
     let stdout_drop_result = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
+        SETTLE_TIMEOUT,
         executor.invoke_and_await_agent(
-            &caller_component,
-            &agent_id,
+            &fixture.caller,
+            &agent.key,
             "stdout_drop_preserves_sibling",
             data_value!(),
         ),
@@ -567,14 +656,15 @@ async fn rust_generated_client_streams_live_and_handles_edges(
     let stdout_drop: Vec<String> = match stdout_drop_result {
         Ok(result) => result?.into_typed()?,
         Err(_) => {
+            let owned_agent_id = &agent.worker;
             let active = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                executor.active_entity_metadata(&owned_agent_id),
+                DIAGNOSTIC_READ_TIMEOUT,
+                executor.active_entity_metadata(owned_agent_id),
             )
             .await;
             let oplog = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                executor.get_oplog(&worker_id, OplogIndex::INITIAL),
+                DIAGNOSTIC_READ_TIMEOUT,
+                executor.get_oplog(owned_agent_id, OplogIndex::INITIAL),
             )
             .await;
             let oplog_tail = oplog.as_ref().ok().and_then(|result| {
@@ -598,8 +688,8 @@ async fn rust_generated_client_streams_live_and_handles_edges(
 
     let edge_lifecycles: Vec<String> = executor
         .invoke_and_await_agent(
-            &caller_component,
-            &agent_id,
+            &fixture.caller,
+            &agent.key,
             "edge_lifecycles",
             data_value!(),
         )
@@ -618,11 +708,19 @@ async fn rust_generated_client_streams_live_and_handles_edges(
             "unused-stdout",
         ]
     );
+    Ok(())
+}
 
+async fn check_nested_and_capable_cohorts(
+    fixture: &RustProviderFixture,
+    agent: &LiveAgent,
+) -> anyhow::Result<()> {
+    let executor = &fixture.executor;
+    let worker = &agent.worker;
     let nested: StreamEvidence = executor
         .invoke_and_await_agent(
-            &caller_component,
-            &agent_id,
+            &fixture.caller,
+            &agent.key,
             "collect",
             data_value!("nested", b"nested-input".to_vec(), 2_u32),
         )
@@ -635,11 +733,13 @@ async fn rust_generated_client_streams_live_and_handles_edges(
     assert_eq!(nested.completion, "ok");
 
     let nested_capable_input = b"nested-capable-input".to_vec();
-    let nested_capable_result = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
+    let nested_capable: StreamEvidence = report_active_on_timeout(
+        executor,
+        worker,
+        "nested capable parent-end call",
         executor.invoke_and_await_agent(
-            &caller_component,
-            &agent_id,
+            &fixture.caller,
+            &agent.key,
             "collect",
             data_value!(
                 "nested-capable-parent-end",
@@ -648,28 +748,21 @@ async fn rust_generated_client_streams_live_and_handles_edges(
             ),
         ),
     )
-    .await;
-    let nested_capable: StreamEvidence = match nested_capable_result {
-        Ok(result) => result?.into_typed()?,
-        Err(_) => {
-            let active = executor.active_entity_metadata(&owned_agent_id).await;
-            anyhow::bail!("nested capable parent-end call timed out; active metadata: {active:#?}")
-        }
-    };
+    .await?
+    .into_typed()?;
     assert_evidence(&nested_capable, b"nested-capable-started", 0, 0);
     assert_eq!(
         executor
-            .get_file_contents(&worker_id, "/nested-capable-parent-end.bin")
+            .get_file_contents(worker, "/nested-capable-parent-end.bin")
             .await?,
         nested_capable_input
     );
-    let nested_oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let nested_oplog = executor.get_oplog(worker, OplogIndex::INITIAL).await?;
     let entity_starts = nested_oplog
-        .iter()
+        .starts_of(ENTITY_INVOKE_FN)
+        .into_iter()
         .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(params) if params.function_name == "golem::entity::invoke" => {
-                Some((entry.oplog_index, params.parent_start_index))
-            }
+            PublicOplogEntry::Start(params) => Some((entry.oplog_index, params.parent_start_index)),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -682,8 +775,8 @@ async fn rust_generated_client_streams_live_and_handles_edges(
 
     let capable_modes: Vec<String> = executor
         .invoke_and_await_agent(
-            &caller_component,
-            &agent_id,
+            &fixture.caller,
+            &agent.key,
             "capable_modes_and_cohorts",
             data_value!(),
         )
@@ -702,7 +795,7 @@ async fn rust_generated_client_streams_live_and_handles_edges(
     );
     assert_eq!(
         executor
-            .get_file_contents(&worker_id, "/capable-order.log")
+            .get_file_contents(worker, "/capable-order.log")
             .await?,
         b"R1R2S1S2P1P2".as_slice()
     );
@@ -715,14 +808,11 @@ async fn rust_generated_client_streams_live_and_handles_edges(
         ("/capable-parent-async.bin", b"parent-async".as_slice()),
         ("/capable-parent-fire.bin", b"parent-fire".as_slice()),
     ] {
-        assert_eq!(
-            executor.get_file_contents(&worker_id, path).await?,
-            expected
-        );
+        assert_eq!(executor.get_file_contents(worker, path).await?, expected);
     }
     assert!(
         executor
-            .get_file_contents(&worker_id, "/capable-parent-no-body.bin")
+            .get_file_contents(worker, "/capable-parent-no-body.bin")
             .await
             .is_err(),
         "cancelled no-body parent cohort member must never execute"
@@ -731,8 +821,8 @@ async fn rust_generated_client_streams_live_and_handles_edges(
     let nested_lane_input = b"nested-lane-inheritance".to_vec();
     let nested_lane: StreamEvidence = executor
         .invoke_and_await_agent(
-            &caller_component,
-            &agent_id,
+            &fixture.caller,
+            &agent.key,
             "collect_capable",
             data_value!(
                 "nested-capable:/capable-nested-outer.bin",
@@ -749,23 +839,31 @@ async fn rust_generated_client_streams_live_and_handles_edges(
     );
     for path in ["/capable-nested-inner.bin", "/capable-nested-outer.bin"] {
         assert_eq!(
-            executor.get_file_contents(&worker_id, path).await?,
+            executor.get_file_contents(worker, path).await?,
             nested_lane_input
         );
     }
     assert_eq!(
         executor
-            .get_file_contents(&worker_id, "/capable-order.log")
+            .get_file_contents(worker, "/capable-order.log")
             .await?,
         b"R1R2S1S2P1P2NO".as_slice()
     );
+    Ok(())
+}
 
-    let trap_once_oplog_start = executor.oplog_max_index(&worker_id).await?;
+async fn check_trap_once_consumes_effect_once(
+    fixture: &RustProviderFixture,
+    agent: &LiveAgent,
+) -> anyhow::Result<()> {
+    let executor = &fixture.executor;
+    let worker = &agent.worker;
+    let trap_once_oplog_start = executor.oplog_max_index(worker).await?;
     let trap_once_input = b"durable-capable-effect".to_vec();
     let trap_once: StreamEvidence = executor
         .invoke_and_await_agent(
-            &caller_component,
-            &agent_id,
+            &fixture.caller,
+            &agent.key,
             "collect_capable",
             data_value!("trap-once:/capable-trap-once.bin", trap_once_input.clone()),
         )
@@ -779,52 +877,143 @@ async fn rust_generated_client_streams_live_and_handles_edges(
     );
     assert_eq!(
         executor
-            .get_file_contents(&worker_id, "/capable-trap-once.bin")
+            .get_file_contents(worker, "/capable-trap-once.bin")
             .await?,
         trap_once_input
     );
-    let trap_once_oplog = executor
-        .get_oplog(&worker_id, trap_once_oplog_start)
-        .await?;
+    let trap_once_oplog = executor.get_oplog(worker, trap_once_oplog_start).await?;
     let trap_once_entity_starts = trap_once_oplog
-        .iter()
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(params) if params.function_name == "golem::entity::invoke" => {
-                Some(entry.oplog_index)
-            }
-            _ => None,
-        })
+        .starts_of(ENTITY_INVOKE_FN)
+        .into_iter()
+        .map(|entry| entry.oplog_index)
         .collect::<Vec<_>>();
     assert_eq!(
         trap_once_entity_starts.len(),
         1,
         "trap recovery must retain the original entity Start"
     );
-    let durable_effects = trap_once_oplog
-        .iter()
-        .filter(|entry| {
-            matches!(
-                &entry.entry,
-                PublicOplogEntry::Start(params)
-                    if params.function_name == "golem::api::generate_idempotency-key"
-                        && params.parent_start_index == Some(trap_once_entity_starts[0])
-            )
-        })
-        .count();
+    let durable_effects = trap_once_oplog.count_of(|entry| {
+        matches!(
+            entry,
+            PublicOplogEntry::Start(params)
+                if params.function_name == "golem::api::generate_idempotency-key"
+                    && params.parent_start_index == Some(trap_once_entity_starts[0])
+        )
+    });
     assert_eq!(
         durable_effects, 1,
         "trap recovery must consume the recorded nested durable effect exactly once"
     );
+    Ok(())
+}
 
-    if let Some(active) = executor.active_entity_metadata(&owned_agent_id).await {
+#[test]
+#[tracing::instrument]
+#[timeout("5m")]
+async fn rust_generated_client_raw_modes_settle_and_replay_without_repeated_effects(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = RustProviderFixture::start(
+        deps,
+        last_unique_id,
+        provider,
+        caller,
+        TestExecutorOverrides::agent_sockets_enabled(),
+    )
+    .await?;
+    fixture.deploy(fixture.provider_deployment());
+    let executor = &fixture.executor;
+
+    let raw_agent_id = agent_key!(CALLER_AGENT_TYPE, "rust-raw-modes");
+    let raw_worker_id = executor
+        .start_agent(&fixture.caller.id, raw_agent_id.clone())
+        .await?;
+    let raw_modes: Vec<String> = executor
+        .invoke_and_await_agent(
+            &fixture.caller,
+            &raw_agent_id,
+            "raw_modes_and_handles",
+            data_value!(),
+        )
+        .await?
+        .into_typed()?;
+    assert_eq!(
+        raw_modes,
+        ["invoke-and-await", "invoke", "async-invoke-and-await",]
+    );
+
+    let raw_handles: Vec<String> = executor
+        .invoke_and_await_agent(
+            &fixture.caller,
+            &raw_agent_id,
+            "raw_handle_lifecycles",
+            data_value!(),
+        )
+        .await?
+        .into_typed()?;
+    assert_eq!(
+        raw_handles,
+        [
+            "out-of-order-get",
+            "explicit-cancel",
+            "result-detach",
+            "stdout-detach",
+            "stdout-operation-resume",
+        ]
+    );
+
+    let observer_detach: Vec<String> = executor
+        .invoke_and_await_agent(
+            &fixture.caller,
+            &raw_agent_id,
+            "raw_observer_detach_and_fire_open",
+            data_value!(),
+        )
+        .await?
+        .into_typed()?;
+    assert_eq!(
+        observer_detach,
+        ["invoke-open-stdin", "invoke-and-await-observer-detach"]
+    );
+    let raw_oplog = executor
+        .get_oplog(&raw_worker_id, OplogIndex::INITIAL)
+        .await?;
+    let raw_entity_starts = raw_oplog.starts_of(ENTITY_INVOKE_FN);
+    assert!(raw_entity_starts.len() >= 9, "{raw_oplog:#?}");
+    for start in &raw_entity_starts {
+        let start = start.oplog_index;
+        assert!(
+            raw_oplog.call(start).terminal_count() > 0,
+            "raw lifecycle entity Start {start} was not settled"
+        );
+    }
+    executor.simulated_crash(&raw_worker_id).await?;
+    let _: String = executor
+        .invoke_and_await_agent(
+            &fixture.caller,
+            &raw_agent_id,
+            "replay_probe",
+            data_value!(),
+        )
+        .await?
+        .into_typed()?;
+    let replayed_raw_oplog = executor
+        .get_oplog(&raw_worker_id, OplogIndex::INITIAL)
+        .await?;
+    assert_eq!(
+        replayed_raw_oplog.starts_of(ENTITY_INVOKE_FN).len(),
+        raw_entity_starts.len(),
+        "replay after cancellation and observer/output detach repeated a tool effect"
+    );
+    if let Some(active) = executor.active_entity_metadata(&raw_worker_id).await {
         assert!(active.tool_operations.operations.is_empty());
-        assert!(active.lane.holder.is_none());
-        assert_eq!(active.lane.active_invocation_count, 0);
         assert!(active.slots.iter().all(|slot| slot.invocations.is_empty()));
     }
-    http_server.abort();
-    trap_once_server.abort();
-
+    executor.delete_worker(&raw_worker_id).await?;
     Ok(())
 }
 
@@ -842,97 +1031,76 @@ async fn rust_generated_client_interrupt_releases_held_tool_streams(
     // bounds how many writes the unread stdout needs before the producer blocks.
     const CAPACITY: usize = 64 * 1024;
 
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    let executor = start_with_overrides(
+    let fixture = RustProviderFixture::start(
         deps,
-        &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            configure: Some(Arc::new(|config| {
-                config.limits.max_tool_attachment_bytes = CAPACITY;
-            })),
-            ..Default::default()
-        },
+        last_unique_id,
+        provider,
+        caller,
+        TestExecutorOverrides::configured(|config| {
+            config.limits.max_tool_attachment_bytes = CAPACITY;
+        }),
     )
     .await?;
-
-    let provider_component = executor
-        .component_dep(&context.default_environment_id, provider)
-        .store()
-        .await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
-    let provider_path = deps
-        .component_directory
-        .join(format!("{}.wasm", provider.wasm_name));
-    let metadata = extract_component_metadata(&provider_path, false, true).await?;
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(
-            rust_provider_deployment(context.account_id, &provider_component, metadata.tools)
-                .bound_to("ToolStreamingCaller")
-                .build(),
-        ),
-    );
+    fixture.deploy(fixture.provider_deployment());
+    let executor = &fixture.executor;
 
     for (name, method, calls) in [
         ("interrupt-stdin", "hold_open_stdin", 3_u32),
         ("interrupt-stdout", "hold_unread_stdout", 1_u32),
     ] {
-        let held_agent_id = agent_key!("ToolStreamingCaller", name);
-        let held_worker_id = executor
-            .start_agent(&caller_component.id, held_agent_id.clone())
+        let held_agent_id = agent_key!(CALLER_AGENT_TYPE, name);
+        let held_worker = executor
+            .start_agent(&fixture.caller.id, held_agent_id.clone())
             .await?;
-        let held_owned_agent_id = held_worker_id.clone();
         executor
-            .invoke_agent(
-                &caller_component,
-                &held_agent_id,
-                method,
-                data_value!(calls),
-            )
+            .invoke_agent(&fixture.caller, &held_agent_id, method, data_value!(calls))
             .await?;
-        wait_for_active_tool_operations(&executor, &held_owned_agent_id, calls as usize).await?;
+        wait_for_active_tool_operations(executor, &held_worker, calls as usize).await?;
         if method == "hold_unread_stdout" {
-            let stdout = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-                loop {
-                    if let Some(stdout) = executor
-                        .active_entity_metadata(&held_owned_agent_id)
+            let what = "await-result-before-read to reach bounded backpressure";
+            let stdout = within(
+                SETTLE_TIMEOUT,
+                what,
+                spin_until(SETTLE_TIMEOUT, what, || async {
+                    let stdout = executor
+                        .active_entity_metadata(&held_worker)
                         .await
                         .and_then(|active| active.tool_operations.operations.into_iter().next())
-                        .and_then(|operation| operation.stdout)
-                        && stdout.buffered_bytes == CAPACITY
-                    {
-                        break stdout;
+                        .and_then(|operation| operation.stdout);
+                    match stdout {
+                        Some(stdout) if stdout.buffered_bytes == CAPACITY => Ok(Ok(stdout)),
+                        other => Ok(Err(format!(
+                            "buffered stdout bytes: {:?}",
+                            other.map(|stdout| stdout.buffered_bytes)
+                        ))),
                     }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!("await-result-before-read never reached bounded backpressure")
-            })?;
+                }),
+            )
+            .await??;
             assert_eq!(stdout.capacity_bytes, CAPACITY);
             assert_eq!(stdout.accepted_bytes, CAPACITY as u64);
             assert_eq!(stdout.delivered_bytes, 0);
             assert!(!stdout.terminal_selected);
         }
-        executor.interrupt(&held_worker_id).await?;
-        if let Some(active) = executor.active_entity_metadata(&held_owned_agent_id).await {
-            assert!(active.tool_operations.operations.is_empty());
-            assert!(active.lane.holder.is_none());
-            assert_eq!(active.lane.active_invocation_count, 0);
-            assert!(active.slots.iter().all(|slot| slot.invocations.is_empty()));
-        }
-        executor.delete_worker(&held_worker_id).await?;
+        executor.interrupt(&held_worker).await?;
+        assert_no_active_tool_work(executor, &held_worker).await;
+        executor.delete_worker(&held_worker).await?;
     }
 
     Ok(())
+}
+
+/// How the trapping tool of the isolation runner behaves.
+enum TrapIsolationCase<'a> {
+    /// The tool traps without allocating.
+    Plain,
+    /// The tool allocates before it traps.
+    Allocating,
+    /// The tool allocates while a co-resident agent holds most of the memory, so its growth
+    /// admission fails with an owner `Out of memory` error before the tool traps.
+    AllocatingUnderPressure {
+        large_dynamic_memory: &'a PrecompiledComponent,
+    },
 }
 
 #[test]
@@ -943,262 +1111,288 @@ async fn rust_tool_trap_isolated_with_partial_effects_and_completed_replay(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    run_tool_trap_isolation_case(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        TrapIsolationCase::Plain,
+    )
+    .await
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("2m")]
+async fn allocating_tool_trap_isolated_with_partial_effects_and_completed_replay(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    run_tool_trap_isolation_case(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        TrapIsolationCase::Allocating,
+    )
+    .await
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("2m")]
+async fn allocating_tool_trap_reacquires_memory_after_capacity_out_of_memory(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     #[tagged_as("large_dynamic_memory")] large_dynamic_memory: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    for (allocation, pressure) in [(false, false), (true, false), (true, true)] {
-        let context = TestContext::new(last_unique_id);
-        let environment_state = Arc::new(TestEnvironmentStateService::default());
-        let executor = start_with_overrides(
-            deps,
-            &context,
-            TestExecutorOverrides {
-                environment_state_service: Some(environment_state.clone()),
-                configure: Some(Arc::new(move |config| {
-                    config.memory.system_memory_override = Some(64 * 1024 * 1024);
-                    config.memory.worker_memory_ratio = 1.0;
-                    config.memory.component_size_coefficient = 0.0;
-                    config.retry = RetryConfig {
-                        max_attempts: 2,
-                        min_delay: std::time::Duration::from_millis(1),
-                        max_delay: std::time::Duration::from_millis(1),
-                        multiplier: 1.0,
-                        max_jitter_factor: None,
-                    };
-                })),
-                ..Default::default()
-            },
-        )
+    run_tool_trap_isolation_case(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        TrapIsolationCase::AllocatingUnderPressure {
+            large_dynamic_memory,
+        },
+    )
+    .await
+}
+
+async fn run_tool_trap_isolation_case(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    provider: &PrecompiledComponent,
+    caller: &PrecompiledComponent,
+    case: TrapIsolationCase<'_>,
+) -> anyhow::Result<()> {
+    let allocation = !matches!(case, TrapIsolationCase::Plain);
+    let pressure = matches!(case, TrapIsolationCase::AllocatingUnderPressure { .. });
+    let out_of_memory = |entry: &PublicOplogEntry| {
+        matches!(entry, PublicOplogEntry::Error(error)
+            if error.error == AgentError::OutOfMemory.message())
+    };
+    let fixture = RustProviderFixture::start(
+        deps,
+        last_unique_id,
+        provider,
+        caller,
+        TestExecutorOverrides::configured(|config| {
+            config.memory.system_memory_override = Some(64 * 1024 * 1024);
+            config.memory.worker_memory_ratio = 1.0;
+            config.memory.component_size_coefficient = 0.0;
+            config.retry = fast_retry(2);
+        }),
+    )
+    .await?;
+    fixture.deploy(fixture.provider_deployment());
+    let executor = &fixture.executor;
+
+    let (effect_port, mut effects, effect_server) =
+        middleware_acceptance::start_probe_effect_server().await;
+    let agent_id = agent_key!(CALLER_AGENT_TYPE, "rust-trap");
+    let mut env = HashMap::from([(
+        "MIDDLEWARE_PROBE_EFFECT_PORT".to_string(),
+        effect_port.to_string(),
+    )]);
+    if allocation {
+        env.insert("TOOL_TRAP_ALLOCATION".to_string(), "1".to_string());
+    }
+    let worker_id = executor
+        .start_agent_with(&fixture.caller.id, agent_id.clone(), env, Vec::new())
         .await?;
-
-        let provider_component = executor
-            .component_dep(&context.default_environment_id, provider)
+    let victim = if let TrapIsolationCase::AllocatingUnderPressure {
+        large_dynamic_memory,
+    } = case
+    {
+        let component = executor
+            .component_dep(
+                &fixture.context.default_environment_id,
+                large_dynamic_memory,
+            )
             .store()
             .await?;
-        let caller_component = executor
-            .component_dep(&context.default_environment_id, caller)
-            .store()
-            .await?;
-        let provider_path = deps
-            .component_directory
-            .join(format!("{}.wasm", provider.wasm_name));
-        let metadata = extract_component_metadata(&provider_path, false, true).await?;
-        environment_state.set_tool_deployment(
-            context.default_environment_id,
-            caller_component.id,
-            caller_component.revision,
-            Some(
-                rust_provider_deployment(context.account_id, &provider_component, metadata.tools)
-                    .bound_to("ToolStreamingCaller")
-                    .build(),
-            ),
+        let agent = agent_key!("LargeDynamicMemoryAgent", "tool-reacquire-victim");
+        let worker = executor.start_agent(&component.id, agent.clone()).await?;
+        let work = executor.spawn_invoke_and_await(
+            &component,
+            &agent,
+            "run_with_memory_and_work",
+            data_value!(30u64, 60_000u64),
         );
-
-        let (effect_port, mut effects, effect_server) =
-            middleware_acceptance::start_probe_effect_server().await;
-        let agent_id = agent_key!("ToolStreamingCaller", "rust-trap");
-        let mut env = HashMap::from([(
-            "MIDDLEWARE_PROBE_EFFECT_PORT".to_string(),
-            effect_port.to_string(),
-        )]);
-        if allocation {
-            env.insert("TOOL_TRAP_ALLOCATION".to_string(), "1".to_string());
-        }
-        let worker_id = executor
-            .start_agent_with(&caller_component.id, agent_id.clone(), env, Vec::new())
-            .await?;
-        let owner = worker_id.clone();
-        let victim = if pressure {
-            let component = executor
-                .component_dep(&context.default_environment_id, large_dynamic_memory)
-                .store()
-                .await?;
-            let agent = agent_key!("LargeDynamicMemoryAgent", "tool-reacquire-victim");
-            let worker = executor.start_agent(&component.id, agent.clone()).await?;
-            let work = tokio::spawn({
-                let executor = executor.clone();
-                async move {
-                    executor
-                        .invoke_and_await_agent(
-                            &component,
-                            &agent,
-                            "run_with_memory_and_work",
-                            data_value!(30u64, 60_000u64),
-                        )
-                        .await
-                }
-            });
-            let owned = worker.clone();
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while executor
-                    .worker_memory_requirement(&owned)
+        let what = "the victim to require 30 MiB";
+        within(
+            VICTIM_GROWTH_TIMEOUT,
+            what,
+            spin_until(VICTIM_GROWTH_TIMEOUT, what, || async {
+                let bytes = executor
+                    .worker_memory_requirement(&worker)
                     .await
-                    .unwrap_or(0)
-                    < 30 * 1024 * 1024
-                {
-                    tokio::task::yield_now().await;
+                    .unwrap_or(0);
+                if bytes >= 30 * 1024 * 1024 {
+                    Ok(Ok(()))
+                } else {
+                    Ok(Err(format!("victim memory requirement: {bytes}")))
                 }
-            })
-            .await?;
-            assert!(executor.worker_eviction_class(&owned).await.is_none());
-            let owner_bytes = executor.worker_memory_requirement(&owner).await?;
-            let victim_bytes = executor.worker_memory_requirement(&owned).await?;
-            assert!(owner_bytes + victim_bytes <= 64 * 1024 * 1024);
-            assert!(owner_bytes + 40 * 1024 * 1024 <= 64 * 1024 * 1024);
-            assert!(owner_bytes + victim_bytes + 40 * 1024 * 1024 > 64 * 1024 * 1024);
-            Some((worker, work))
-        } else {
-            None
-        };
-        let invocation = executor.invoke_and_await_agent(
-            &caller_component,
+            }),
+        )
+        .await??;
+        assert!(executor.worker_eviction_class(&worker).await.is_none());
+        let owner_bytes = executor.worker_memory_requirement(&worker_id).await?;
+        let victim_bytes = executor.worker_memory_requirement(&worker).await?;
+        assert!(owner_bytes + victim_bytes <= 64 * 1024 * 1024);
+        assert!(owner_bytes + 40 * 1024 * 1024 <= 64 * 1024 * 1024);
+        assert!(owner_bytes + victim_bytes + 40 * 1024 * 1024 > 64 * 1024 * 1024);
+        Some((worker, work))
+    } else {
+        None
+    };
+    let invocation = executor.invoke_and_await_agent(
+        &fixture.caller,
+        &agent_id,
+        "permanent_tool_trap_isolation",
+        data_value!(),
+    );
+    tokio::pin!(invocation);
+    if let Some((victim, work)) = victim {
+        let what = "an owner `Out of memory` error";
+        tokio::select! {
+            result = &mut invocation => panic!("tool finished before capacity OOM: {result:?}"),
+            failure = within(CALL_TIMEOUT, what, poll_until(
+                CALL_TIMEOUT,
+                OPLOG_POLL_INTERVAL,
+                what,
+                || async {
+                    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+                    if oplog.count_of(out_of_memory) > 0 {
+                        Ok(Ok(()))
+                    } else {
+                        Ok(Err("no `Out of memory` error yet".to_string()))
+                    }
+                },
+            )) => { failure??; }
+        }
+        // The running co-resident cannot be evicted. Release it only after real growth
+        // admission has trapped, so the owner must reconstruct and reacquire permits.
+        executor.interrupt(&victim).await?;
+        assert!(work.await?.is_err());
+    }
+    let result: Vec<String> = invocation.await?.into_typed()?;
+    assert_eq!(result.len(), 5);
+    assert_eq!(result[0], "partial-state");
+    assert!(result[1].contains("Failed"), "{result:?}");
+    assert!(result[1].contains("unreachable"), "{result:?}");
+    assert!(result[2].starts_with("Rpc(RemoteInternal("), "{result:?}");
+    assert_eq!(result[3], "partial-state");
+    assert_eq!(result[4], "healthy");
+    assert_eq!(effects.recv().await.as_deref(), Some("permanent-tool-trap"));
+
+    let before = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let terminals = before
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::End(params) => params.response.as_ref(),
+            _ => None,
+        })
+        .filter_map(|response| PublicToolOperationTerminal::from_value(response.value()).ok())
+        .collect::<Vec<_>>();
+    assert_eq!(terminals.len(), 2, "both same-tool operations settle");
+    assert_eq!(
+        terminals[0].body_execution,
+        SerializableEntityBodyExecution::Trapped
+    );
+    assert!(matches!(
+        &terminals[0].result,
+        Err(SerializableToolRpcError::RemoteInternalError(details))
+            if details.contains("unreachable")
+    ));
+    assert_eq!(
+        terminals[1].body_execution,
+        SerializableEntityBodyExecution::Executed
+    );
+    assert!(terminals[1].result.is_ok());
+    let recovery_errors = before.count_of(out_of_memory);
+    assert_eq!(recovery_errors, usize::from(pressure), "{before:#?}");
+    assert_eq!(
+        before.count_of(|entry| matches!(entry, PublicOplogEntry::Error(_))),
+        recovery_errors
+    );
+
+    executor.simulated_crash(&worker_id).await?;
+    let fresh: StreamEvidence = executor
+        .invoke_and_await_agent(
+            &fixture.caller,
+            &agent_id,
+            "collect_capable",
+            data_value!("/fresh-after-reconstruction", b"fresh".to_vec()),
+        )
+        .await?
+        .into_typed()?;
+    assert_eq!(fresh.completion, "ok");
+    assert_eq!(fresh.output, b"fresh");
+    assert_eq!(
+        executor
+            .get_file_contents(
+                &worker_id,
+                if allocation {
+                    "/allocation-permanent-trap-state"
+                } else {
+                    "/permanent-trap-state"
+                }
+            )
+            .await?,
+        b"partial-state".to_vec()
+    );
+    assert!(
+        effects.try_recv().is_err(),
+        "completed HTTP effect repeated during replay"
+    );
+    let repeated: Vec<String> = executor
+        .invoke_and_await_agent(
+            &fixture.caller,
             &agent_id,
             "permanent_tool_trap_isolation",
             data_value!(),
-        );
-        tokio::pin!(invocation);
-        if let Some((victim, work)) = victim {
-            tokio::select! {
-                result = &mut invocation => panic!("tool finished before capacity OOM: {result:?}"),
-                failure = tokio::time::timeout(Duration::from_secs(20), async {
-                    loop {
-                        let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-                        if oplog.iter().any(|entry| matches!(&entry.entry,
-                            PublicOplogEntry::Error(error) if error.error == "Out of memory")) {
-                            return Ok::<(), anyhow::Error>(());
-                        }
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                }) => { failure??; }
-            }
-            // The running co-resident cannot be evicted. Release it only after real growth
-            // admission has trapped, so the owner must reconstruct and reacquire permits.
-            executor.interrupt(&victim).await?;
-            assert!(work.await?.is_err());
-        }
-        let result: Vec<String> = invocation.await?.into_typed()?;
-        assert_eq!(result.len(), 5);
-        assert_eq!(result[0], "partial-state");
-        assert!(result[1].contains("Failed"), "{result:?}");
-        assert!(result[1].contains("unreachable"), "{result:?}");
-        assert!(result[2].starts_with("Rpc(RemoteInternal("), "{result:?}");
-        assert_eq!(result[3], "partial-state");
-        assert_eq!(result[4], "healthy");
-        assert_eq!(effects.recv().await.as_deref(), Some("permanent-tool-trap"));
-
-        let before = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-        let terminals = before
-            .iter()
-            .filter_map(|entry| match &entry.entry {
-                PublicOplogEntry::End(params) => params.response.as_ref(),
-                _ => None,
-            })
-            .filter_map(|response| PublicToolOperationTerminal::from_value(response.value()).ok())
-            .collect::<Vec<_>>();
-        assert_eq!(terminals.len(), 2, "both same-tool operations settle");
-        assert_eq!(
-            terminals[0].body_execution,
-            SerializableEntityBodyExecution::Trapped
-        );
-        assert!(matches!(
-            &terminals[0].result,
-            Err(SerializableToolRpcError::RemoteInternalError(details))
-                if details.contains("unreachable")
-        ));
-        assert_eq!(
-            terminals[1].body_execution,
-            SerializableEntityBodyExecution::Executed
-        );
-        assert!(terminals[1].result.is_ok());
-        let recovery_errors = before
-            .iter()
-            .filter(|entry| {
-                matches!(&entry.entry, PublicOplogEntry::Error(error)
-                    if error.error == "Out of memory")
-            })
-            .count();
-        assert_eq!(recovery_errors, usize::from(pressure), "{before:#?}");
-        assert_eq!(
-            before
-                .iter()
-                .filter(|entry| matches!(entry.entry, PublicOplogEntry::Error(_)))
-                .count(),
-            recovery_errors
-        );
-
-        executor.simulated_crash(&worker_id).await?;
-        let fresh: StreamEvidence = executor
-            .invoke_and_await_agent(
-                &caller_component,
-                &agent_id,
-                "collect_capable",
-                data_value!("/fresh-after-reconstruction", b"fresh".to_vec()),
-            )
-            .await?
-            .into_typed()?;
-        assert_eq!(fresh.completion, "ok");
-        assert_eq!(fresh.output, b"fresh");
-        assert_eq!(
-            executor
-                .get_file_contents(
-                    &worker_id,
-                    if allocation {
-                        "/allocation-permanent-trap-state"
-                    } else {
-                        "/permanent-trap-state"
-                    }
-                )
-                .await?,
-            b"partial-state".to_vec()
-        );
-        assert!(
-            effects.try_recv().is_err(),
-            "completed HTTP effect repeated during replay"
-        );
-        let repeated: Vec<String> = executor
-            .invoke_and_await_agent(
-                &caller_component,
-                &agent_id,
-                "permanent_tool_trap_isolation",
-                data_value!(),
-            )
-            .await?
-            .into_typed()?;
-        assert_eq!(repeated, result);
-        assert_eq!(effects.recv().await.as_deref(), Some("permanent-tool-trap"));
-        assert!(
-            effects.try_recv().is_err(),
-            "fresh body executes one HTTP effect"
-        );
-        let after = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-        let replayed_terminals = after
-            .iter()
-            .filter_map(|entry| match &entry.entry {
-                PublicOplogEntry::End(params) => params.response.as_ref(),
-                _ => None,
-            })
-            .filter_map(|response| PublicToolOperationTerminal::from_value(response.value()).ok())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            replayed_terminals.len(),
-            5,
-            "replay must not append duplicate terminals"
-        );
-        assert_eq!(&replayed_terminals[..2], terminals.as_slice());
-        assert_eq!(
-            after
-                .iter()
-                .filter(|entry| matches!(entry.entry, PublicOplogEntry::Error(_)))
-                .count(),
-            recovery_errors
-        );
-        let owner = worker_id.clone();
-        if let Some(active) = executor.active_entity_metadata(&owner).await {
-            assert!(active.tool_operations.operations.is_empty());
-            assert!(active.lane.holder.is_none());
-        }
-        effect_server.abort();
+        )
+        .await?
+        .into_typed()?;
+    assert_eq!(repeated, result);
+    assert_eq!(effects.recv().await.as_deref(), Some("permanent-tool-trap"));
+    assert!(
+        effects.try_recv().is_err(),
+        "fresh body executes one HTTP effect"
+    );
+    let after = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let replayed_terminals = after
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::End(params) => params.response.as_ref(),
+            _ => None,
+        })
+        .filter_map(|response| PublicToolOperationTerminal::from_value(response.value()).ok())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        replayed_terminals.len(),
+        5,
+        "replay must not append duplicate terminals"
+    );
+    assert_eq!(&replayed_terminals[..2], terminals.as_slice());
+    assert_eq!(
+        after.count_of(|entry| matches!(entry, PublicOplogEntry::Error(_))),
+        recovery_errors
+    );
+    if let Some(active) = executor.active_entity_metadata(&worker_id).await {
+        assert!(active.tool_operations.operations.is_empty());
+        assert!(active.lane.holder.is_none());
     }
+    effect_server.abort();
 
     Ok(())
 }
@@ -1213,59 +1407,26 @@ async fn guest_trap_preserves_a_blocked_same_tool_sibling_and_drains_cleanup(
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    let executor = start_with_overrides(
+    let fixture = RustProviderFixture::start(
         deps,
-        &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            configure: Some(Arc::new(|config| {
-                config.retry = RetryConfig {
-                    max_attempts: 1,
-                    min_delay: std::time::Duration::from_millis(1),
-                    max_delay: std::time::Duration::from_millis(1),
-                    multiplier: 1.0,
-                    max_jitter_factor: None,
-                };
-            })),
-            ..Default::default()
-        },
+        last_unique_id,
+        provider,
+        caller,
+        TestExecutorOverrides::configured(|config| config.retry = fast_retry(1)),
     )
     .await?;
-
-    let provider_component = executor
-        .component_dep(&context.default_environment_id, provider)
-        .store()
-        .await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
-    let provider_path = deps
-        .component_directory
-        .join(format!("{}.wasm", provider.wasm_name));
-    let metadata = extract_component_metadata(&provider_path, false, true).await?;
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(
-            rust_provider_deployment(context.account_id, &provider_component, metadata.tools)
-                .bound_to("ToolStreamingCaller")
-                .build(),
-        ),
-    );
+    fixture.deploy(fixture.provider_deployment());
+    let executor = &fixture.executor;
 
     // Observe Store context destruction without re-entering a poisoned guest event loop.
-    let healthy_agent = agent_key!("ToolStreamingCaller", "settlement-eof-control");
+    let healthy_agent = agent_key!(CALLER_AGENT_TYPE, "settlement-eof-control");
     let healthy_worker = executor
-        .start_agent(&caller_component.id, healthy_agent.clone())
+        .start_agent(&fixture.caller.id, healthy_agent.clone())
         .await?;
     let mut healthy_probe = executor.probe_entity_store_disposal(&healthy_worker.agent_id);
     let healthy: StreamEvidence = executor
         .invoke_and_await_agent(
-            &caller_component,
+            &fixture.caller,
             &healthy_agent,
             "marker_before_eof",
             data_value!(b"first".to_vec(), b"second".to_vec()),
@@ -1273,50 +1434,39 @@ async fn guest_trap_preserves_a_blocked_same_tool_sibling_and_drains_cleanup(
         .await?
         .into_typed()?;
     assert_evidence(&healthy, b"marker:firstsecond", 2, 11);
-    let healthy_start =
-        tokio::time::timeout(std::time::Duration::from_secs(30), healthy_probe.recv())
-            .await?
-            .expect("healthy Store context destruction receipt");
+    let healthy_start = within(
+        SETTLE_TIMEOUT,
+        "the healthy Store context destruction",
+        healthy_probe.recv(),
+    )
+    .await?
+    .expect("healthy Store context destruction receipt");
     let healthy_oplog = executor
         .get_oplog(&healthy_worker, OplogIndex::INITIAL)
         .await?;
     assert!(healthy_oplog.iter().any(|entry| {
-        entry.oplog_index == healthy_start
-            && matches!(&entry.entry, PublicOplogEntry::Start(params)
-                if params.function_name == "golem::entity::invoke")
+        entry.oplog_index == healthy_start && is_start_of(&entry.entry, ENTITY_INVOKE_FN)
     }));
-    assert!(healthy_oplog.iter().any(|entry| {
-        matches!(&entry.entry, PublicOplogEntry::End(params)
-            if params.start_index == healthy_start)
-    }));
+    assert!(!healthy_oplog.call(healthy_start).ends.is_empty());
     eprintln!("EOF control Start {healthy_start}: Store context destroyed");
 
-    let agent_id = agent_key!("ToolStreamingCaller", "trap-with-blocked-sibling");
+    let agent_id = agent_key!(CALLER_AGENT_TYPE, "trap-with-blocked-sibling");
     let worker_id = executor
-        .start_agent(&caller_component.id, agent_id.clone())
+        .start_agent(&fixture.caller.id, agent_id.clone())
         .await?;
     let mut disposal_probe = executor.probe_entity_store_disposal(&worker_id.agent_id);
-    let owned_agent_id = worker_id.clone();
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
+    report_active_on_timeout(
+        executor,
+        &worker_id,
+        "guest trap draining its blocked sibling",
         executor.invoke_and_await_agent(
-            &caller_component,
+            &fixture.caller,
             &agent_id,
             "trap_with_blocked_sibling",
             data_value!(),
         ),
     )
-    .await;
-    let result = match result {
-        Ok(result) => result,
-        Err(_) => {
-            let active = executor.active_entity_metadata(&owned_agent_id).await;
-            anyhow::bail!(
-                "guest trap did not drain its blocked sibling; active metadata: {active:#?}"
-            );
-        }
-    };
-    result?;
+    .await?;
 
     // Both bodies settle before the owner returns.
     let mut destroyed = Vec::new();
@@ -1333,51 +1483,30 @@ async fn guest_trap_preserves_a_blocked_same_tool_sibling_and_drains_cleanup(
         "duplicate Store receipt"
     );
 
-    let cleanup = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        loop {
-            if executor
-                .active_entity_metadata(&owned_agent_id)
-                .await
-                .is_none_or(|active| {
-                    active.tool_operations.operations.is_empty()
-                        && active.lane.holder.is_none()
-                        && active.lane.active_invocation_count == 0
-                        && active.slots.iter().all(|slot| slot.invocations.is_empty())
-                })
-            {
-                break;
+    let what = "guest-trap owner cleanup";
+    within(
+        SETTLE_TIMEOUT,
+        what,
+        spin_until(SETTLE_TIMEOUT, what, || async {
+            let active = executor.active_entity_metadata(&worker_id).await;
+            if active.as_ref().is_none_or(|active| {
+                active.tool_operations.operations.is_empty()
+                    && active.lane.holder.is_none()
+                    && active.lane.active_invocation_count == 0
+                    && active.slots.iter().all(|slot| slot.invocations.is_empty())
+            }) {
+                Ok(Ok(()))
+            } else {
+                Ok(Err(format!("active metadata: {active:#?}")))
             }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await;
-    if cleanup.is_err() {
-        let active = executor.active_entity_metadata(&owned_agent_id).await;
-        anyhow::bail!(
-            "timed out waiting for guest-trap owner cleanup; active metadata: {active:#?}"
-        );
-    }
+        }),
+    )
+    .await??;
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     let invocation_start = oplog
-        .iter()
-        .rev()
-        .find_map(|entry| {
-            matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_))
-                .then_some(entry.oplog_index)
-        })
+        .last_index_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationStarted(_)))
         .expect("failed invocation has an AgentInvocationStarted entry");
-    let entity_starts = oplog
-        .iter()
-        .filter(|entry| {
-            matches!(
-                &entry.entry,
-                PublicOplogEntry::Start(params)
-                    if params.parent_start_index == Some(invocation_start)
-                        && params.function_name == "golem::entity::invoke"
-            )
-        })
-        .map(|entry| entry.oplog_index)
-        .collect::<Vec<_>>();
+    let entity_starts = entity_starts_of_invocation(&oplog, invocation_start);
     assert_eq!(
         entity_starts.len(),
         2,
@@ -1385,17 +1514,15 @@ async fn guest_trap_preserves_a_blocked_same_tool_sibling_and_drains_cleanup(
     );
     assert!(
         oplog.iter().all(|entry| {
-            !matches!(&entry.entry, PublicOplogEntry::Cancelled(params)
-                if entity_starts.contains(&params.start_index))
+            !matches!(&entry.entry, PublicOplogEntry::Cancelled(cancelled)
+                if entity_starts.contains(&cancelled.start_index))
         }),
         "an unrelated sibling must not be cancelled"
     );
     assert_eq!(
-        oplog
-            .iter()
-            .filter(|entry| matches!(&entry.entry,
-        PublicOplogEntry::End(end) if entity_starts.contains(&end.start_index)))
-            .count(),
+        oplog.count_of(|entry| {
+            matches!(entry, PublicOplogEntry::End(end) if entity_starts.contains(&end.start_index))
+        }),
         2
     );
     assert_eq!(destroyed, entity_starts);
@@ -1421,71 +1548,33 @@ async fn run_isolated_trap_sibling_lifecycle_case(
     caller: &PrecompiledComponent,
     lifecycle: &str,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    let executor = start_with_overrides(
+    let fixture = RustProviderFixture::start(
         deps,
-        &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            configure: Some(Arc::new(|config| {
-                config.retry = RetryConfig {
-                    max_attempts: 1,
-                    min_delay: std::time::Duration::from_millis(1),
-                    max_delay: std::time::Duration::from_millis(1),
-                    multiplier: 1.0,
-                    max_jitter_factor: None,
-                };
-            })),
-            ..Default::default()
-        },
+        last_unique_id,
+        provider,
+        caller,
+        TestExecutorOverrides::configured(|config| config.retry = fast_retry(1)),
     )
     .await?;
-    let provider_component = executor
-        .component_dep(&context.default_environment_id, provider)
-        .store()
-        .await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
-    let metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", provider.wasm_name)),
-        false,
-        true,
-    )
-    .await?;
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(
-            rust_provider_deployment(context.account_id, &provider_component, metadata.tools)
-                .bound_to("ToolStreamingCaller")
-                .build(),
-        ),
-    );
+    fixture.deploy(fixture.provider_deployment());
+    let executor = &fixture.executor;
 
-    let agent_id = agent_key!("ToolStreamingCaller", format!("trap-{lifecycle}"));
+    let agent_id = agent_key!(CALLER_AGENT_TYPE, format!("trap-{lifecycle}"));
     let worker_id = executor
-        .start_agent(&caller_component.id, agent_id.clone())
+        .start_agent(&fixture.caller.id, agent_id.clone())
         .await?;
-    let owner = worker_id.clone();
     let mut disposals = executor.probe_entity_store_disposal(&worker_id.agent_id);
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
+    within(
+        SETTLE_TIMEOUT,
+        format!("the {lifecycle} waiter to wake after the isolated tool trap"),
         executor.invoke_and_await_agent(
-            &caller_component,
+            &fixture.caller,
             &agent_id,
             "trap_with_sibling_lifecycle",
             data_value!(lifecycle),
         ),
     )
-    .await
-    .map_err(|_| anyhow::anyhow!("{lifecycle} waiter did not wake after isolated tool trap"))?;
-    result?;
+    .await??;
 
     let mut destroyed = Vec::new();
     for _ in 0..2 {
@@ -1497,31 +1586,13 @@ async fn run_isolated_trap_sibling_lifecycle_case(
     }
     destroyed.sort();
     assert!(disposals.try_recv().is_err());
-    if let Some(active) = executor.active_entity_metadata(&owner).await {
-        assert!(active.tool_operations.operations.is_empty());
-        assert!(active.lane.holder.is_none());
-        assert_eq!(active.lane.active_invocation_count, 0);
-        assert!(active.slots.iter().all(|slot| slot.invocations.is_empty()));
-    }
+    assert_no_active_tool_work(executor, &worker_id).await;
 
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     let invocation_start = oplog
-        .iter()
-        .rfind(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
-        .expect("failed invocation has an AgentInvocationStarted entry")
-        .oplog_index;
-    let entity_starts = oplog
-        .iter()
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(start)
-                if start.parent_start_index == Some(invocation_start)
-                    && start.function_name == "golem::entity::invoke" =>
-            {
-                Some(entry.oplog_index)
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
+        .last_index_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationStarted(_)))
+        .expect("failed invocation has an AgentInvocationStarted entry");
+    let entity_starts = entity_starts_of_invocation(&oplog, invocation_start);
     assert_eq!(
         entity_starts.len(),
         2,
@@ -1532,37 +1603,31 @@ async fn run_isolated_trap_sibling_lifecycle_case(
     assert_eq!(destroyed, sorted_starts);
     assert!(
         oplog.iter().all(|entry| {
-            !matches!(&entry.entry, PublicOplogEntry::Cancelled(cancelled) if entity_starts.contains(&cancelled.start_index))
+            !matches!(&entry.entry, PublicOplogEntry::Cancelled(cancelled)
+                if entity_starts.contains(&cancelled.start_index))
         }),
         "the unrelated {lifecycle} sibling must not be cancelled"
     );
     assert_eq!(
-        oplog
-            .iter()
-            .filter(|entry| matches!(&entry.entry,
-        PublicOplogEntry::End(end) if entity_starts.contains(&end.start_index)))
-            .count(),
+        oplog.count_of(|entry| {
+            matches!(entry, PublicOplogEntry::End(end) if entity_starts.contains(&end.start_index))
+        }),
         2
     );
     assert_eq!(
         oplog
             .iter()
-            .filter(|entry| entry.oplog_index > invocation_start
-                && matches!(entry.entry, PublicOplogEntry::Error(_)))
+            .filter(|entry| {
+                entry.oplog_index > invocation_start
+                    && matches!(entry.entry, PublicOplogEntry::Error(_))
+            })
             .count(),
         0
     );
 
     let settled = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     assert_eq!(
-        settled
-            .iter()
-            .filter(|entry| {
-                matches!(&entry.entry, PublicOplogEntry::Start(start)
-                    if start.parent_start_index == Some(invocation_start)
-                        && start.function_name == "golem::entity::invoke")
-            })
-            .count(),
+        entity_starts_of_invocation(&settled, invocation_start).len(),
         2,
         "settlement must not dispatch duplicate bodies"
     );
@@ -1619,140 +1684,95 @@ async fn detached_and_fire_and_forget_traps_settle_without_failing_the_owner(
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    let executor = start_with_overrides(
+    let fixture = RustProviderFixture::start(
         deps,
-        &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            configure: Some(Arc::new(|config| {
-                config.retry = RetryConfig {
-                    max_attempts: 1,
-                    min_delay: std::time::Duration::from_millis(1),
-                    max_delay: std::time::Duration::from_millis(1),
-                    multiplier: 1.0,
-                    max_jitter_factor: None,
-                };
-            })),
-            ..Default::default()
-        },
+        last_unique_id,
+        provider,
+        caller,
+        TestExecutorOverrides::configured(|config| config.retry = fast_retry(1)),
     )
     .await?;
-
-    let provider_component = executor
-        .component_dep(&context.default_environment_id, provider)
-        .store()
-        .await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
-    let provider_path = deps
-        .component_directory
-        .join(format!("{}.wasm", provider.wasm_name));
-    let metadata = extract_component_metadata(&provider_path, false, true).await?;
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(
-            rust_provider_deployment(context.account_id, &provider_component, metadata.tools)
-                .bound_to("ToolStreamingCaller")
-                .build(),
-        ),
-    );
+    fixture.deploy(fixture.provider_deployment());
 
     for (name, method) in [
         ("trap-with-waiter", "collect"),
         ("trap-after-result-drop", "drop_trapping_result"),
         ("trap-fire-and-forget", "fire_and_forget_trap"),
     ] {
-        let agent_id = agent_key!("ToolStreamingCaller", name);
-        let worker_id = executor
-            .start_agent(&caller_component.id, agent_id.clone())
-            .await?;
-        let result = if method == "collect" {
-            executor
-                .invoke_and_await_agent(
-                    &caller_component,
-                    &agent_id,
-                    method,
-                    data_value!("trap", Vec::<u8>::new(), 1_u32),
-                )
-                .await
-        } else {
-            executor
-                .invoke_and_await_agent(&caller_component, &agent_id, method, data_value!())
-                .await
-        };
-        result?;
-
-        let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-        let invocation_start = oplog
-            .iter()
-            .rev()
-            .find_map(|entry| {
-                matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_))
-                    .then_some(entry.oplog_index)
-            })
-            .expect("failed invocation has an AgentInvocationStarted entry");
-        assert!(
-            oplog.iter().any(|entry| {
-                entry.oplog_index > invocation_start
-                    && matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_))
-            }),
-            "{method} must finish despite a detached tool trap"
-        );
-        let entity_starts = oplog
-            .iter()
-            .filter_map(|entry| match &entry.entry {
-                PublicOplogEntry::Start(params)
-                    if params.parent_start_index == Some(invocation_start)
-                        && params.function_name == "golem::entity::invoke" =>
-                {
-                    Some(entry.oplog_index)
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            entity_starts.len(),
-            1,
-            "{method} must retain exactly one accepted entity Start"
-        );
-        let responses = oplog
-            .iter()
-            .filter_map(|entry| match &entry.entry {
-                PublicOplogEntry::End(params) if entity_starts.contains(&params.start_index) => {
-                    params.response.as_ref()
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(responses.len(), 1, "{method} has exactly one terminal");
-        let terminal = PublicToolOperationTerminal::from_value(responses[0].value())?;
-        assert_eq!(
-            terminal.body_execution,
-            SerializableEntityBodyExecution::Trapped
-        );
-        assert!(matches!(
-            terminal.result,
-            Err(SerializableToolRpcError::RemoteInternalError(_))
-        ));
-        assert_eq!(
-            oplog
-                .iter()
-                .filter(|entry| {
-                    entry.oplog_index > invocation_start
-                        && matches!(entry.entry, PublicOplogEntry::Error(_))
-                })
-                .count(),
-            0,
-            "{method} must not fail the owner"
-        );
+        assert_detached_trap_settles(&fixture, name, method).await?;
     }
 
+    Ok(())
+}
+
+/// Runs `method` on a new caller agent `name`, whose tool traps without a waiter that fails, and
+/// checks that the trap settles as one trapped entity terminal and does not fail the owner.
+async fn assert_detached_trap_settles(
+    fixture: &RustProviderFixture,
+    name: &str,
+    method: &str,
+) -> anyhow::Result<()> {
+    let executor = &fixture.executor;
+    let agent_id = agent_key!(CALLER_AGENT_TYPE, name);
+    let worker_id = executor
+        .start_agent(&fixture.caller.id, agent_id.clone())
+        .await?;
+    let params = if method == "collect" {
+        data_value!("trap", Vec::<u8>::new(), 1_u32)
+    } else {
+        data_value!()
+    };
+    executor
+        .invoke_and_await_agent(&fixture.caller, &agent_id, method, params)
+        .await?;
+
+    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let invocation_start = oplog
+        .last_index_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationStarted(_)))
+        .expect("failed invocation has an AgentInvocationStarted entry");
+    assert!(
+        oplog.iter().any(|entry| {
+            entry.oplog_index > invocation_start
+                && matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_))
+        }),
+        "{method} must finish despite a detached tool trap"
+    );
+    let entity_starts = entity_starts_of_invocation(&oplog, invocation_start);
+    assert_eq!(
+        entity_starts.len(),
+        1,
+        "{method} must retain exactly one accepted entity Start"
+    );
+    let responses = oplog
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::End(params) if entity_starts.contains(&params.start_index) => {
+                params.response.as_ref()
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(responses.len(), 1, "{method} has exactly one terminal");
+    let terminal = PublicToolOperationTerminal::from_value(responses[0].value())?;
+    assert_eq!(
+        terminal.body_execution,
+        SerializableEntityBodyExecution::Trapped
+    );
+    assert!(matches!(
+        terminal.result,
+        Err(SerializableToolRpcError::RemoteInternalError(_))
+    ));
+    assert_eq!(
+        oplog
+            .iter()
+            .filter(|entry| {
+                entry.oplog_index > invocation_start
+                    && matches!(entry.entry, PublicOplogEntry::Error(_))
+            })
+            .count(),
+        0,
+        "{method} must not fail the owner"
+    );
     Ok(())
 }
 
@@ -1766,17 +1786,34 @@ async fn piped_unread_tool_output_reconstructs_before_downstream_reads(
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    for cancel_read in [false, true] {
-        unread_stdin_reconstructs_before_downstream_reads(
-            last_unique_id,
-            deps,
-            provider,
-            caller,
-            StdinRecoveryCase::Piped { cancel_read },
-        )
-        .await?;
-    }
-    Ok(())
+    unread_stdin_reconstruction_case(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        UnreadStdinCase::Piped { cancel_read: false },
+    )
+    .await
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("2m")]
+async fn piped_unread_tool_output_reconstructs_after_a_cancelled_read(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    unread_stdin_reconstruction_case(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        UnreadStdinCase::Piped { cancel_read: true },
+    )
+    .await
 }
 
 #[test]
@@ -1789,12 +1826,12 @@ async fn direct_unread_stdin_reconstructs_before_downstream_reads(
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    unread_stdin_reconstructs_before_downstream_reads(
+    unread_stdin_reconstruction_case(
         last_unique_id,
         deps,
         provider,
         caller,
-        StdinRecoveryCase::Direct,
+        UnreadStdinCase::Direct,
     )
     .await
 }
@@ -1809,14 +1846,7 @@ async fn failed_direct_stdin_receipt_interrupts_primary_after_acknowledgment_dro
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    unread_stdin_reconstructs_before_downstream_reads(
-        last_unique_id,
-        deps,
-        provider,
-        caller,
-        StdinRecoveryCase::FailedReceipt,
-    )
-    .await
+    failed_stdin_receipt_case(last_unique_id, deps, provider, caller, false).await
 }
 
 #[test]
@@ -1829,14 +1859,7 @@ async fn failed_direct_stdin_receipt_waits_for_owner_failure_election(
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    unread_stdin_reconstructs_before_downstream_reads(
-        last_unique_id,
-        deps,
-        provider,
-        caller,
-        StdinRecoveryCase::FailedReceiptWithoutTool,
-    )
-    .await
+    failed_stdin_receipt_case(last_unique_id, deps, provider, caller, true).await
 }
 
 #[test]
@@ -1901,11 +1924,47 @@ async fn identical_stdin_waits_keep_identity_under_reversed_replay_admission(
     .await
 }
 
+#[derive(Clone, Copy)]
 enum StdinAdmissionCase {
     Waits,
     Writes,
     IdenticalWrites,
     IdenticalWaits,
+}
+
+impl StdinAdmissionCase {
+    /// The caller method that the case runs.
+    fn method_name(self) -> &'static str {
+        match self {
+            Self::IdenticalWaits => "identical_stdin_wait_order",
+            Self::IdenticalWrites => "identical_stdin_write_order",
+            Self::Writes => "direct_stdin_write_order",
+            Self::Waits => "direct_stdin_wait_order",
+        }
+    }
+
+    /// Whether the live run holds the delivery of the first stdin write.
+    fn gates_live_write(self) -> bool {
+        matches!(self, Self::Writes | Self::IdenticalWrites)
+    }
+
+    /// The replay admission that the first operation of the case passes.
+    fn first_wait_key(self) -> &'static str {
+        if self.gates_live_write() {
+            "tool-stdin-writer::write"
+        } else {
+            "tool-stdin-closed::wait"
+        }
+    }
+
+    /// The replay admission that finishes the stdin of the case.
+    fn first_finish_key(self) -> &'static str {
+        match self {
+            Self::IdenticalWrites | Self::IdenticalWaits => "http::client::send",
+            Self::Writes => "tool-stdin-writer::fail",
+            Self::Waits => "tool-stdin-writer::finish",
+        }
+    }
 }
 
 async fn direct_stdin_reversed_replay_admission(
@@ -1916,21 +1975,15 @@ async fn direct_stdin_reversed_replay_admission(
 ) -> anyhow::Result<()> {
     let identical = matches!(case, StdinAdmissionCase::IdenticalWrites);
     let same_watcher = matches!(case, StdinAdmissionCase::IdenticalWaits);
-    let writes = matches!(
-        case,
-        StdinAdmissionCase::Writes | StdinAdmissionCase::IdenticalWrites
-    );
+    let writes = case.gates_live_write();
     let context = TestContext::new(last_unique_id);
     let executor = start_with_overrides(
         deps,
         &context,
-        TestExecutorOverrides {
-            configure: Some(Arc::new(|config| {
-                config.retry.max_attempts = 0;
-                config.limits.max_tool_attachment_bytes = 64;
-            })),
-            ..Default::default()
-        },
+        TestExecutorOverrides::configured(|config| {
+            config.retry.max_attempts = 0;
+            config.limits.max_tool_attachment_bytes = 64;
+        }),
     )
     .await?;
     let caller_component = executor
@@ -1938,7 +1991,7 @@ async fn direct_stdin_reversed_replay_admission(
         .store()
         .await?;
     let mut checkpoints = PromiseCheckpointServer::start().await?;
-    let agent = agent_key!("ToolStreamingCaller", "stdin-wait-order");
+    let agent = agent_key!(CALLER_AGENT_TYPE, "stdin-wait-order");
     let worker = executor
         .start_agent_with(
             &caller_component.id,
@@ -1947,7 +2000,7 @@ async fn direct_stdin_reversed_replay_admission(
             Vec::new(),
         )
         .await?;
-    let mut live_write = writes.then(|| {
+    let mut live_write = case.gates_live_write().then(|| {
         executor.gate_next_replay_access_admission(
             &worker.agent_id,
             "tool-stdin-writer::write",
@@ -1957,55 +2010,32 @@ async fn direct_stdin_reversed_replay_admission(
     let invocation = executor.invoke_and_await_agent(
         &caller_component,
         &agent,
-        if same_watcher {
-            "identical_stdin_wait_order"
-        } else if identical {
-            "identical_stdin_write_order"
-        } else if writes {
-            "direct_stdin_write_order"
-        } else {
-            "direct_stdin_wait_order"
-        },
+        case.method_name(),
         data_value!(),
     );
     let synchronize = async {
         if let Some(gate) = &mut live_write {
-            tokio::time::timeout(Duration::from_secs(30), gate.entered()).await?;
-            let first = checkpoints.reach("first-stdin-write-accepted").await?;
-            wait_for_promise_checkpoint_to_await(&executor, &worker.agent_id, &first).await?;
-            executor
-                .complete_promise(
-                    &executor.context.default_environment_id,
-                    &executor.promise_id(&worker, first.oplog_index).await?,
-                    Vec::new(),
-                )
-                .await?;
-            if !identical {
-                let second = checkpoints.reach("second-stdin-write-done").await?;
-                wait_for_promise_checkpoint_to_await(&executor, &worker.agent_id, &second).await?;
-                executor
-                    .complete_promise(
-                        &executor.context.default_environment_id,
-                        &executor.promise_id(&worker, second.oplog_index).await?,
-                        Vec::new(),
-                    )
-                    .await?;
-                gate.release();
-            }
+            drive_live_writes(&executor, &worker, &mut checkpoints, gate, identical).await?;
         }
         if same_watcher {
-            let started = checkpoints.reach("same-watcher-started").await?;
-            wait_for_promise_checkpoint_to_await(&executor, &worker.agent_id, &started).await?;
+            let started = reach_awaiting_promise(
+                &mut checkpoints,
+                &executor,
+                &worker.agent_id,
+                "same-watcher-started",
+            )
+            .await?;
             executor
-                .complete_promise(
-                    &executor.context.default_environment_id,
-                    &executor.promise_id(&worker, started.oplog_index).await?,
-                    Vec::new(),
-                )
+                .complete_promise_at(&worker, started.oplog_index)
                 .await?;
         }
-        let checkpoint = checkpoints.reach("direct-stdin-waits-done").await?;
-        wait_for_promise_checkpoint_to_await(&executor, &worker.agent_id, &checkpoint).await?;
+        let checkpoint = reach_awaiting_promise(
+            &mut checkpoints,
+            &executor,
+            &worker.agent_id,
+            "direct-stdin-waits-done",
+        )
+        .await?;
         if identical {
             live_write
                 .take()
@@ -2014,16 +2044,13 @@ async fn direct_stdin_reversed_replay_admission(
         }
         let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
         let mut waits: Vec<_> = entries
-            .iter()
+            .starts_of(TOOL_STDIN_CLOSED_WAIT_FN)
+            .into_iter()
             .filter_map(|entry| match &entry.entry {
-                PublicOplogEntry::Start(start)
-                    if start.function_name == "golem::tool::host::tool-stdin-closed::wait" =>
-                {
-                    Some((
-                        start.invocation_id.expect("wait invocation identity"),
-                        entry.oplog_index,
-                    ))
-                }
+                PublicOplogEntry::Start(start) => Some((
+                    start.invocation_id.expect("wait invocation identity"),
+                    entry.oplog_index,
+                )),
                 _ => None,
             })
             .collect();
@@ -2033,78 +2060,32 @@ async fn direct_stdin_reversed_replay_admission(
         assert_eq!(waits.len(), if identical { 0 } else { 2 });
         if same_watcher {
             assert!(
-                entries.iter().any(|entry| matches!(&entry.entry,
-                    PublicOplogEntry::Cancelled(cancel) if cancel.start_index == waits[0]
-                )),
+                !entries.call(waits[0]).cancellations.is_empty(),
                 "first wait must be cancelled before closing stdin"
             );
-            assert!(entries.iter().any(|entry| matches!(&entry.entry,
-                PublicOplogEntry::CompletionDelivered(delivery) if delivery.start_index == waits[1]
-            )), "second wait must receive the close cause");
+            assert!(
+                !entries.call(waits[1]).deliveries.is_empty(),
+                "second wait must receive the close cause"
+            );
         } else if !identical {
             let first_cause = entries
-                .iter()
-                .find_map(|entry| match &entry.entry {
-                    PublicOplogEntry::End(end) if end.start_index == waits[0] => Some(
-                        golem_common::model::oplog::HostResponseToolAttachmentClosed::from_value(
+                .call(waits[0])
+                .ends
+                .first()
+                .map(|entry| match &entry.entry {
+                    PublicOplogEntry::End(end) => {
+                        HostResponseToolAttachmentClosed::from_value(
                             end.response.as_ref().expect("wait response").value(),
                         )
                         .expect("decode wait response")
-                        .cause,
-                    ),
-                    _ => None,
+                        .cause
+                    }
+                    _ => unreachable!("CallRecord::ends holds only End entries"),
                 })
                 .expect("first wait End");
-            assert_eq!(
-                first_cause,
-                golem_common::model::oplog::attachment::ByteStreamCloseCause::Finished
-            );
+            assert_eq!(first_cause, ByteStreamCloseCause::Finished);
         }
-        let loads = executor.instance_load_count(&worker.agent_id);
-        let mut first_wait = executor.gate_next_replay_access_admission(
-            &worker.agent_id,
-            if writes {
-                "tool-stdin-writer::write"
-            } else {
-                "tool-stdin-closed::wait"
-            },
-            ReplayAdmissionStage::BeforeScope,
-        );
-        let mut first_finish = executor.gate_next_replay_access_admission(
-            &worker.agent_id,
-            if identical || same_watcher {
-                "http::client::send"
-            } else if writes {
-                "tool-stdin-writer::fail"
-            } else {
-                "tool-stdin-writer::finish"
-            },
-            ReplayAdmissionStage::BeforeScope,
-        );
-        executor.simulated_crash(&worker).await?;
-        tokio::time::timeout(Duration::from_secs(30), first_wait.entered()).await?;
-        tokio::time::timeout(Duration::from_secs(30), first_finish.entered()).await?;
-        if same_watcher || identical {
-            let mut completed = executor.gate_next_replay_access_admission(
-                &worker.agent_id,
-                "http::client::send",
-                ReplayAdmissionStage::BeforeScope,
-            );
-            first_finish.release();
-            tokio::time::timeout(Duration::from_secs(30), completed.entered()).await?;
-            first_finish = completed;
-        }
-        // The second operation must complete while the first cannot claim its Start.
-        assert!(executor.instance_load_count(&worker.agent_id) > loads);
-        first_finish.release();
-        first_wait.release();
-        executor
-            .complete_promise(
-                &executor.context.default_environment_id,
-                &executor.promise_id(&worker, checkpoint.oplog_index).await?,
-                Vec::new(),
-            )
-            .await?;
+        crash_with_reversed_admission(&executor, &worker, case, &checkpoint).await?;
         Ok::<_, anyhow::Error>(())
     };
     let (result, ()) = tokio::try_join!(invocation, synchronize)?;
@@ -2120,102 +2101,166 @@ async fn direct_stdin_reversed_replay_admission(
         }
     );
     let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    assert_eq!(entries.iter().filter(|entry| matches!(&entry.entry,
-        PublicOplogEntry::Start(start) if start.function_name == "golem::tool::host::tool-stdin-closed::wait"
-    )).count(), if identical { 1 } else { 2 });
+    assert_eq!(
+        entries.starts_of(TOOL_STDIN_CLOSED_WAIT_FN).len(),
+        if identical { 1 } else { 2 }
+    );
     if writes {
-        assert_eq!(entries.iter().filter(|entry| matches!(&entry.entry,
-            PublicOplogEntry::Start(start) if start.function_name == "golem::tool::host::tool-stdin-writer::write"
-        )).count(), 2);
+        assert_eq!(entries.starts_of(TOOL_STDIN_WRITE_FN).len(), 2);
     }
     if identical {
         let write_starts: Vec<_> = entries
-            .iter()
-            .filter_map(|entry| match &entry.entry {
-                PublicOplogEntry::Start(start)
-                    if start.function_name == "golem::tool::host::tool-stdin-writer::write" =>
-                {
-                    Some(entry.oplog_index)
-                }
-                _ => None,
-            })
+            .starts_of(TOOL_STDIN_WRITE_FN)
+            .into_iter()
+            .map(|entry| entry.oplog_index)
             .collect();
         // The checkpoint admits the second write only after the first has its End.
-        assert!(entries.iter().any(|entry| matches!(&entry.entry,
-            PublicOplogEntry::CompletionDiscarded(marker) if marker.start_index == write_starts[0]
-        )));
-        assert!(entries.iter().any(|entry| matches!(&entry.entry,
-            PublicOplogEntry::CompletionDelivered(marker) if marker.start_index == write_starts[1]
-        )));
+        assert!(!entries.call(write_starts[0]).discards.is_empty());
+        assert!(!entries.call(write_starts[1]).deliveries.is_empty());
     }
     drop(checkpoints);
     executor.delete_worker(&worker).await?;
     Ok(())
 }
 
-enum StdinRecoveryCase {
-    Piped { cancel_read: bool },
-    Direct,
-    FailedReceipt,
-    FailedReceiptWithoutTool,
+/// Lets the live stdin writes of a write case proceed: waits for the held delivery of the first
+/// write, completes the promise after its acceptance and, unless both writes are identical, the
+/// promise after the second write, and then releases the delivery.
+async fn drive_live_writes(
+    executor: &TestWorkerExecutor,
+    worker: &OwnedAgentId,
+    checkpoints: &mut PromiseCheckpointServer,
+    gate: &mut ReplayAdmissionGateHandle,
+    identical: bool,
+) -> anyhow::Result<()> {
+    within(
+        SETTLE_TIMEOUT,
+        "the first stdin write delivery gate",
+        gate.entered(),
+    )
+    .await?;
+    let first = reach_awaiting_promise(
+        checkpoints,
+        executor,
+        &worker.agent_id,
+        "first-stdin-write-accepted",
+    )
+    .await?;
+    executor
+        .complete_promise_at(worker, first.oplog_index)
+        .await?;
+    if !identical {
+        let second = reach_awaiting_promise(
+            checkpoints,
+            executor,
+            &worker.agent_id,
+            "second-stdin-write-done",
+        )
+        .await?;
+        executor
+            .complete_promise_at(worker, second.oplog_index)
+            .await?;
+        gate.release();
+    }
+    Ok(())
 }
 
-async fn unread_stdin_reconstructs_before_downstream_reads(
+/// Crashes the agent with the replay admission of its first stdin operation held, lets the
+/// operation that finishes the stdin complete first, then releases both and completes the promise
+/// of `checkpoint`.
+async fn crash_with_reversed_admission(
+    executor: &TestWorkerExecutor,
+    worker: &OwnedAgentId,
+    case: StdinAdmissionCase,
+    checkpoint: &PromiseCheckpoint,
+) -> anyhow::Result<()> {
+    let loads = executor.instance_load_count(&worker.agent_id);
+    let mut first_wait = executor.gate_next_replay_access_admission(
+        &worker.agent_id,
+        case.first_wait_key(),
+        ReplayAdmissionStage::BeforeScope,
+    );
+    let mut first_finish = executor.gate_next_replay_access_admission(
+        &worker.agent_id,
+        case.first_finish_key(),
+        ReplayAdmissionStage::BeforeScope,
+    );
+    executor.simulated_crash(worker).await?;
+    within(
+        SETTLE_TIMEOUT,
+        "the replay admission of the first stdin operation",
+        first_wait.entered(),
+    )
+    .await?;
+    within(
+        SETTLE_TIMEOUT,
+        "the replay admission of the stdin finish",
+        first_finish.entered(),
+    )
+    .await?;
+    if matches!(
+        case,
+        StdinAdmissionCase::IdenticalWaits | StdinAdmissionCase::IdenticalWrites
+    ) {
+        let mut completed = executor.gate_next_replay_access_admission(
+            &worker.agent_id,
+            "http::client::send",
+            ReplayAdmissionStage::BeforeScope,
+        );
+        first_finish.release();
+        within(
+            SETTLE_TIMEOUT,
+            "the replay admission of the completing HTTP send",
+            completed.entered(),
+        )
+        .await?;
+        first_finish = completed;
+    }
+    // The second operation must complete while the first cannot claim its Start.
+    assert!(executor.instance_load_count(&worker.agent_id) > loads);
+    first_finish.release();
+    first_wait.release();
+    executor
+        .complete_promise_at(worker, checkpoint.oplog_index)
+        .await?;
+    Ok(())
+}
+
+/// The executor, caller agent and promise checkpoints of an unread stdin case.
+struct StdinRecoveryFixture {
+    fixture: RustProviderFixture,
+    checkpoints: PromiseCheckpointServer,
+    agent: ParsedAgentKey,
+    worker: OwnedAgentId,
+}
+
+/// Starts the Rust provider fixture with a tool attachment capacity of
+/// [`UNREAD_STDIN_CAPACITY`] and no retries, deploys the provider, and starts the `piped-unread`
+/// caller agent with the provider's and the caller's promise checkpoints.
+async fn start_stdin_recovery(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     provider: &PrecompiledComponent,
     caller: &PrecompiledComponent,
-    case: StdinRecoveryCase,
-) -> anyhow::Result<()> {
-    let direct = !matches!(case, StdinRecoveryCase::Piped { .. });
-    let no_tool = matches!(case, StdinRecoveryCase::FailedReceiptWithoutTool);
-    let fail_receipt = matches!(
-        case,
-        StdinRecoveryCase::FailedReceipt | StdinRecoveryCase::FailedReceiptWithoutTool
-    );
-    const CAPACITY: u32 = 64;
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    let overrides = TestExecutorOverrides {
-        environment_state_service: Some(environment_state.clone()),
-        configure: Some(Arc::new(|config| {
-            config.limits.max_tool_attachment_bytes = CAPACITY as usize;
+) -> anyhow::Result<StdinRecoveryFixture> {
+    let fixture = RustProviderFixture::start(
+        deps,
+        last_unique_id,
+        provider,
+        caller,
+        TestExecutorOverrides::configured(|config| {
+            config.limits.max_tool_attachment_bytes = UNREAD_STDIN_CAPACITY as usize;
             config.retry.max_attempts = 0;
-        })),
-        ..Default::default()
-    };
-    let mut executor = start_with_overrides(deps, &context, overrides.clone()).await?;
-    let provider_component = executor
-        .component_dep(&context.default_environment_id, provider)
-        .store()
-        .await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
-    let metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", provider.wasm_name)),
-        false,
-        true,
+        }),
     )
     .await?;
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(
-            rust_provider_deployment(context.account_id, &provider_component, metadata.tools)
-                .bound_to("ToolStreamingCaller")
-                .build(),
-        ),
-    );
-    let mut checkpoints = PromiseCheckpointServer::start().await?;
-    let agent = agent_key!("ToolStreamingCaller", "piped-unread");
-    let worker = executor
+    fixture.deploy(fixture.provider_deployment());
+    let checkpoints = PromiseCheckpointServer::start().await?;
+    let agent = agent_key!(CALLER_AGENT_TYPE, "piped-unread");
+    let worker = fixture
+        .executor
         .start_agent_with(
-            &caller_component.id,
+            &fixture.caller.id,
             agent.clone(),
             checkpoints
                 .agent_env("PROVIDER")
@@ -2225,19 +2270,37 @@ async fn unread_stdin_reconstructs_before_downstream_reads(
             Vec::new(),
         )
         .await?;
-    let write_function = if direct {
-        "golem::tool::host::tool-stdin-writer::write"
-    } else {
-        "golem::tool::streams::tool-output-writer::write"
-    };
-    let failure_gate = fail_receipt.then(|| {
-        executor.gate_next_oplog_function_end(
-            &worker.agent_id,
-            golem_common::model::oplog::host_functions::HostFunctionName::GolemToolStdinWrite,
-            true,
-        )
-    });
-    let mut election_gate = no_tool.then(|| {
+    Ok(StdinRecoveryFixture {
+        fixture,
+        checkpoints,
+        agent,
+        worker,
+    })
+}
+
+/// Fails the persistence of a direct stdin write's `End` after the caller dropped the write's
+/// acknowledgment (or, `without_tool`, while the owner's failure election is held), and checks
+/// that the primary fails and that the write has no terminal and no acknowledgment.
+async fn failed_stdin_receipt_case(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    provider: &PrecompiledComponent,
+    caller: &PrecompiledComponent,
+    without_tool: bool,
+) -> anyhow::Result<()> {
+    let StdinRecoveryFixture {
+        fixture,
+        mut checkpoints,
+        agent,
+        worker,
+    } = start_stdin_recovery(last_unique_id, deps, provider, caller).await?;
+    let executor = &fixture.executor;
+    let (entered, release) = executor.gate_next_oplog_function_end(
+        &worker.agent_id,
+        HostFunctionName::GolemToolStdinWrite,
+        true,
+    );
+    let mut election_gate = without_tool.then(|| {
         executor.gate_next_replay_access_admission(
             &worker.agent_id,
             "tool-stdin-writer::write",
@@ -2245,13 +2308,144 @@ async fn unread_stdin_reconstructs_before_downstream_reads(
         )
     });
     let invocation = executor.invoke_and_await_agent(
-        &caller_component,
+        &fixture.caller,
         &agent,
-        if no_tool {
+        if without_tool {
             "fail_direct_stdin_without_tool"
-        } else if fail_receipt {
+        } else {
             "drop_direct_stdin_write_and_spin"
-        } else if direct {
+        },
+        data_value!(),
+    );
+    let synchronize = async {
+        if without_tool {
+            within(SETTLE_TIMEOUT, "the failed stdin write End", entered).await??;
+            release.send(()).expect("failure receipt is retained");
+            return Ok(());
+        }
+        let mut before = None;
+        for _ in 0..2 {
+            let checkpoint = within(SETTLE_TIMEOUT, "a promise checkpoint", checkpoints.recv())
+                .await?
+                .expect("promise checkpoint server stopped");
+            wait_for_promise_checkpoint_to_await(executor, &worker.agent_id, &checkpoint).await?;
+            if checkpoint.name == "direct-stdin-before-drop" {
+                before = Some(checkpoint);
+            } else {
+                assert_eq!(checkpoint.name, "piped-sink-before-read");
+            }
+        }
+        within(SETTLE_TIMEOUT, "the failed stdin write End", entered).await??;
+        executor
+            .complete_promise_at(&worker, before.expect("caller checkpoint").oplog_index)
+            .await?;
+        let what = "the `direct-stdin-write-dropped` log";
+        within(
+            SETTLE_TIMEOUT,
+            what,
+            spin_until(SETTLE_TIMEOUT, what, || async {
+                let entries = executor.committed_oplog(&worker).await?;
+                if entries.iter().any(|entry| matches!(&entry.entry,
+                    PublicOplogEntry::Log(log) if log.message.contains("direct-stdin-write-dropped")
+                )) {
+                    Ok(Ok(()))
+                } else {
+                    Ok(Err("no `direct-stdin-write-dropped` log yet".to_string()))
+                }
+            }),
+        )
+        .await??;
+        release
+            .send(())
+            .expect("failed receipt remains owned after acknowledgment drop");
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::pin!(invocation);
+    tokio::select! {
+        result = invocation.as_mut() => panic!("invocation settled before receipt failure: {result:?}"),
+        result = synchronize => result?,
+    }
+    if let Some(gate) = &mut election_gate {
+        tokio::select! {
+            result = invocation.as_mut() => panic!("invocation settled before failure election: {result:?}"),
+            result = within(SETTLE_TIMEOUT, "the owner failure election", gate.entered()) => result?,
+        }
+        assert_pending_for(
+            &mut invocation.as_mut(),
+            ELECTION_PENDING_WINDOW,
+            "failed receipt must not bypass pending owner failure election",
+        )
+        .await;
+        election_gate.take().unwrap().release();
+    }
+    let error = within(SETTLE_TIMEOUT, "the primary to fail", invocation.as_mut())
+        .await?
+        .expect_err("failed stdin persistence must fail the primary");
+    assert_worker_error!(
+        error,
+        WorkerExecutorError::InvocationFailed {
+            error: AgentError::Unknown(details),
+            ..
+        } if details.contains("injected End append failure"),
+        "the primary fails with the injected End append failure"
+    );
+    let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let write = entries
+        .first_index_of(|entry| is_start_of(entry, TOOL_STDIN_WRITE_FN))
+        .expect("stdin write Start");
+    let write_call = entries.call(write);
+    assert!(
+        write_call.ends.is_empty()
+            && write_call.cancellations.is_empty()
+            && write_call.deliveries.is_empty()
+            && write_call.discards.is_empty(),
+        "failed acceptance must not publish a terminal or acknowledgment"
+    );
+    if let Some(active) = executor.active_entity_metadata(&worker).await {
+        assert!(active.slots.iter().all(|slot| slot.invocations.is_empty()));
+    }
+    drop(checkpoints);
+    executor.delete_worker(&worker).await?;
+    Ok(())
+}
+
+/// Where the unread chunks of a reconstruction case come from.
+enum UnreadStdinCase {
+    /// A source tool's output piped into a sink tool's stdin; `cancel_read` cancels one guest
+    /// read of the source output first.
+    Piped { cancel_read: bool },
+    /// Chunks that the caller writes to a tool's stdin itself.
+    Direct,
+}
+
+/// Holds three accepted chunks unread at a capacity of one chunk, crashes the agent, and checks
+/// that reconstruction regenerates the chunks before the sink reads them, and that completed
+/// replay after a restart reuses every read observation.
+async fn unread_stdin_reconstruction_case(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    provider: &PrecompiledComponent,
+    caller: &PrecompiledComponent,
+    case: UnreadStdinCase,
+) -> anyhow::Result<()> {
+    let direct = matches!(case, UnreadStdinCase::Direct);
+    let cancel_read = matches!(case, UnreadStdinCase::Piped { cancel_read: true });
+    let StdinRecoveryFixture {
+        mut fixture,
+        mut checkpoints,
+        agent,
+        worker,
+    } = start_stdin_recovery(last_unique_id, deps, provider, caller).await?;
+    let write_function = if direct {
+        TOOL_STDIN_WRITE_FN
+    } else {
+        TOOL_OUTPUT_WRITE_FN
+    };
+    let executor = &fixture.executor;
+    let invocation = executor.invoke_and_await_agent(
+        &fixture.caller,
+        &agent,
+        if direct {
             "recover_direct_stdin"
         } else {
             "recover_piped_unread_output"
@@ -2259,152 +2453,45 @@ async fn unread_stdin_reconstructs_before_downstream_reads(
         if direct {
             data_value!()
         } else {
-            data_value!(
-                CAPACITY,
-                matches!(case, StdinRecoveryCase::Piped { cancel_read: true })
-            )
+            data_value!(UNREAD_STDIN_CAPACITY, cancel_read)
         },
     );
-    if let Some((entered, release)) = failure_gate {
-        let synchronize = async {
-            if no_tool {
-                tokio::time::timeout(Duration::from_secs(30), entered).await??;
-                release.send(()).expect("failure receipt is retained");
-                return Ok(());
-            }
-            let mut before = None;
-            for _ in 0..2 {
-                let checkpoint = tokio::time::timeout(Duration::from_secs(30), checkpoints.recv())
-                    .await?
-                    .expect("promise checkpoint server stopped");
-                wait_for_promise_checkpoint_to_await(&executor, &worker.agent_id, &checkpoint)
-                    .await?;
-                if checkpoint.name == "direct-stdin-before-drop" {
-                    before = Some(checkpoint);
-                } else {
-                    assert_eq!(checkpoint.name, "piped-sink-before-read");
-                }
-            }
-            tokio::time::timeout(Duration::from_secs(30), entered).await??;
-            executor
-                .complete_promise(
-                    &executor.context.default_environment_id,
-                    &executor
-                        .promise_id(&worker, before.expect("caller checkpoint").oplog_index)
-                        .await?,
-                    Vec::new(),
-                )
-                .await?;
-            tokio::time::timeout(Duration::from_secs(30), async {
-                loop {
-                    executor.commit_oplog(&worker.agent_id).await?;
-                    let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-                    if entries.iter().any(|entry| matches!(&entry.entry,
-                        PublicOplogEntry::Log(log) if log.message.contains("direct-stdin-write-dropped")
-                    )) {
-                        break Ok::<_, anyhow::Error>(());
-                    }
-                    tokio::task::yield_now().await;
-                }
-            }).await??;
-            release
-                .send(())
-                .expect("failed receipt remains owned after acknowledgment drop");
-            Ok::<_, anyhow::Error>(())
-        };
-        tokio::pin!(invocation);
-        tokio::select! {
-            result = invocation.as_mut() => panic!("invocation settled before receipt failure: {result:?}"),
-            result = synchronize => result?,
-        }
-        if let Some(gate) = &mut election_gate {
-            tokio::select! {
-                result = invocation.as_mut() => panic!("invocation settled before failure election: {result:?}"),
-                result = tokio::time::timeout(Duration::from_secs(30), gate.entered()) => result?,
-            }
-            assert!(
-                tokio::time::timeout(Duration::from_millis(250), invocation.as_mut())
-                    .await
-                    .is_err(),
-                "failed receipt must not bypass pending owner failure election"
-            );
-            election_gate.take().unwrap().release();
-        }
-        let error = tokio::time::timeout(Duration::from_secs(30), invocation.as_mut())
-            .await?
-            .expect_err("failed stdin persistence must fail the primary");
-        assert!(
-            format!("{error:?}").contains("injected End append failure"),
-            "{error:?}"
-        );
-        let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-        let write = entries
-            .iter()
-            .find_map(|entry| {
-                matches!(&entry.entry,
-                    PublicOplogEntry::Start(start) if start.function_name == write_function
-                )
-                .then_some(entry.oplog_index)
-            })
-            .expect("stdin write Start");
-        assert!(
-            !entries.iter().any(|entry| match &entry.entry {
-                PublicOplogEntry::End(end) => end.start_index == write,
-                PublicOplogEntry::Cancelled(cancel) => cancel.start_index == write,
-                PublicOplogEntry::CompletionDelivered(marker) => marker.start_index == write,
-                PublicOplogEntry::CompletionDiscarded(marker) => marker.start_index == write,
-                _ => false,
-            }),
-            "failed acceptance must not publish a terminal or acknowledgment"
-        );
-        if let Some(active) = executor.active_entity_metadata(&worker.clone()).await {
-            assert!(active.slots.iter().all(|slot| slot.invocations.is_empty()));
-        }
-        drop(checkpoints);
-        executor.delete_worker(&worker).await?;
-        return Ok(());
-    }
     let synchronize = async {
-        if matches!(case, StdinRecoveryCase::Piped { cancel_read: true }) {
-            let checkpoint = tokio::time::timeout(Duration::from_secs(30), checkpoints.recv())
-                .await?
-                .expect("promise checkpoint server stopped");
-            assert_eq!(checkpoint.name, "piped-before-cancel");
-            wait_for_promise_checkpoint_to_await(&executor, &worker.agent_id, &checkpoint).await?;
-            tokio::time::timeout(Duration::from_secs(30), async {
-                loop {
-                    executor.commit_oplog(&worker.agent_id).await?;
-                    let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-                    let first_write = entries.iter().find(|entry| {
-                        matches!(&entry.entry, PublicOplogEntry::Start(start)
-                            if start.function_name == write_function)
-                    });
-                    if first_write.is_some_and(|write| {
-                        entries.iter().any(|entry| {
-                            matches!(&entry.entry, PublicOplogEntry::CompletionDelivered(marker)
-                                if marker.start_index == write.oplog_index)
-                        })
-                    }) {
-                        break Ok::<_, anyhow::Error>(());
+        if cancel_read {
+            let checkpoint = reach_awaiting_promise(
+                &mut checkpoints,
+                executor,
+                &worker.agent_id,
+                "piped-before-cancel",
+            )
+            .await?;
+            let what = "the delivery of the first source output write";
+            within(
+                SETTLE_TIMEOUT,
+                what,
+                spin_until(SETTLE_TIMEOUT, what, || async {
+                    let entries = executor.committed_oplog(&worker).await?;
+                    let delivered = entries
+                        .first_index_of(|entry| is_start_of(entry, write_function))
+                        .is_some_and(|write| !entries.call(write).deliveries.is_empty());
+                    if delivered {
+                        Ok(Ok(()))
+                    } else {
+                        Ok(Err("the first write is not delivered".to_string()))
                     }
-                    tokio::task::yield_now().await;
-                }
-            })
+                }),
+            )
             .await??;
             executor
-                .complete_promise(
-                    &executor.context.default_environment_id,
-                    &executor.promise_id(&worker, checkpoint.oplog_index).await?,
-                    Vec::new(),
-                )
+                .complete_promise_at(&worker, checkpoint.oplog_index)
                 .await?;
         }
         let mut held = Vec::new();
         for _ in 0..2 {
-            let checkpoint = tokio::time::timeout(Duration::from_secs(30), checkpoints.recv())
+            let checkpoint = within(SETTLE_TIMEOUT, "a promise checkpoint", checkpoints.recv())
                 .await?
                 .expect("promise checkpoint server stopped");
-            wait_for_promise_checkpoint_to_await(&executor, &worker.agent_id, &checkpoint).await?;
+            wait_for_promise_checkpoint_to_await(executor, &worker.agent_id, &checkpoint).await?;
             held.push(checkpoint);
         }
         held.sort_by(|left, right| left.name.cmp(&right.name));
@@ -2419,13 +2506,9 @@ async fn unread_stdin_reconstructs_before_downstream_reads(
         );
         let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
         let writes: Vec<_> = entries
-            .iter()
-            .filter_map(|entry| match &entry.entry {
-                PublicOplogEntry::Start(start) if start.function_name == write_function => {
-                    Some(entry.oplog_index)
-                }
-                _ => None,
-            })
+            .starts_of(write_function)
+            .into_iter()
+            .map(|entry| entry.oplog_index)
             .collect();
         assert_eq!(
             writes.len(),
@@ -2433,10 +2516,7 @@ async fn unread_stdin_reconstructs_before_downstream_reads(
             "three chunks accepted before the sink reads"
         );
         for start in &writes {
-            assert!(entries.iter().any(|entry| matches!(
-                &entry.entry,
-                PublicOplogEntry::CompletionDelivered(marker) if marker.start_index == *start
-            )));
+            assert!(!entries.call(*start).deliveries.is_empty());
         }
         let loads = executor.instance_load_count(&worker.agent_id);
         let mut regeneration = executor.gate_next_replay_access_admission(
@@ -2449,27 +2529,31 @@ async fn unread_stdin_reconstructs_before_downstream_reads(
             ReplayAdmissionStage::BeforeScope,
         );
         executor.simulated_crash(&worker).await?;
-        tokio::time::timeout(Duration::from_secs(30), regeneration.entered()).await?;
+        within(
+            SETTLE_TIMEOUT,
+            "the replay admission of the regenerated write",
+            regeneration.entered(),
+        )
+        .await?;
         assert!(executor.instance_load_count(&worker.agent_id) > loads);
         regeneration.release();
-        let owner = worker.clone();
-        tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                if executor.owner_replay_is_live(&owner).await? {
-                    break Ok::<_, anyhow::Error>(());
+        let what = "the owner replay to go live";
+        within(
+            SETTLE_TIMEOUT,
+            what,
+            spin_until(SETTLE_TIMEOUT, what, || async {
+                if executor.owner_replay_is_live(&worker).await? {
+                    Ok(Ok(()))
+                } else {
+                    Ok(Err("the owner replay is not live".to_string()))
                 }
-                tokio::task::yield_now().await;
-            }
-        })
+            }),
+        )
         .await??;
         // Both promises remain unresolved while reconstruction reaches the live frontier.
         for checkpoint in held {
             executor
-                .complete_promise(
-                    &executor.context.default_environment_id,
-                    &executor.promise_id(&worker, checkpoint.oplog_index).await?,
-                    Vec::new(),
-                )
+                .complete_promise_at(&worker, checkpoint.oplog_index)
                 .await?;
         }
         Ok::<_, anyhow::Error>(())
@@ -2480,7 +2564,7 @@ async fn unread_stdin_reconstructs_before_downstream_reads(
     let lengths = if direct {
         [11, 19, 34]
     } else {
-        [CAPACITY as usize; 3]
+        [UNREAD_STDIN_CAPACITY as usize; 3]
     };
     let expected: Vec<u8> = [0x13, 0xa7, 0x42]
         .into_iter()
@@ -2490,34 +2574,21 @@ async fn unread_stdin_reconstructs_before_downstream_reads(
     assert_eq!(output, expected);
     let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
     if direct {
-        use golem_common::model::durable_stream::StreamConsumerObservation;
-        use golem_common::model::oplog::attachment::{
-            ToolAttachmentReadObservation, ToolAttachmentSlot,
-        };
-        let stdin_reads = entries
-            .iter()
-            .filter_map(|entry| match &entry.entry {
-                PublicOplogEntry::ToolAttachmentRead(read) => {
-                    let observation =
-                        ToolAttachmentReadObservation::from_value(read.observation.value())
-                            .expect("decode stdin observation");
-                    (observation.attachment.slot == ToolAttachmentSlot::Stdin)
-                        .then_some((observation, read.payload.clone()))
-                }
-                _ => None,
-            })
+        let stdin_reads = tool_attachment_reads(&entries)
+            .into_iter()
+            .filter(|read| read.observation.attachment.slot == ToolAttachmentSlot::Stdin)
             .collect::<Vec<_>>();
         assert_eq!(stdin_reads.len(), 4, "three tool stdin chunks and EOF");
-        for (ordinal, (read, payload)) in stdin_reads.iter().enumerate() {
-            assert_eq!(read.ordinal, ordinal as u64);
+        for (ordinal, read) in stdin_reads.iter().enumerate() {
+            assert_eq!(read.observation.ordinal, ordinal as u64);
             assert!(matches!(
-                read.observation,
+                read.observation.observation,
                 StreamConsumerObservation::Guest {
                     parent_start_index: Some(_)
                 }
             ));
             assert_eq!(
-                payload.as_deref(),
+                read.payload.as_deref(),
                 match ordinal {
                     0 => Some(&expected[..11]),
                     1 => Some(&expected[11..30]),
@@ -2527,70 +2598,46 @@ async fn unread_stdin_reconstructs_before_downstream_reads(
             );
         }
     } else {
-        use golem_common::model::durable_stream::StreamConsumerObservation;
-        use golem_common::model::oplog::attachment::ToolAttachmentReadObservation;
-        let host_reads = entries
-            .iter()
-            .filter_map(|entry| match &entry.entry {
-                PublicOplogEntry::ToolAttachmentRead(read) => {
-                    let observation =
-                        ToolAttachmentReadObservation::from_value(read.observation.value())
-                            .expect("decode pipe observation");
-                    (observation.observation == StreamConsumerObservation::Host)
-                        .then_some((observation, read.payload.clone()))
-                }
-                _ => None,
-            })
+        let host_reads = tool_attachment_reads(&entries)
+            .into_iter()
+            .filter(|read| read.observation.observation == StreamConsumerObservation::Host)
             .collect::<Vec<_>>();
         assert_eq!(host_reads.len(), 4, "three pipe input chunks and EOF");
-        for (ordinal, (read, payload)) in host_reads.iter().enumerate() {
-            assert_eq!(read.ordinal, ordinal as u64);
+        for (ordinal, read) in host_reads.iter().enumerate() {
+            assert_eq!(read.observation.ordinal, ordinal as u64);
             assert_eq!(
-                read.read_attempt_ordinal,
-                ordinal as u64
-                    + u64::from(matches!(
-                        case,
-                        StdinRecoveryCase::Piped { cancel_read: true }
-                    )),
+                read.observation.read_attempt_ordinal,
+                ordinal as u64 + u64::from(cancel_read),
                 "cancelled guest read consumes no value ordinal"
             );
             assert_eq!(
-                payload.as_deref(),
-                expected.chunks(CAPACITY as usize).nth(ordinal),
+                read.payload.as_deref(),
+                expected.chunks(UNREAD_STDIN_CAPACITY as usize).nth(ordinal),
             );
         }
     }
-    drop(executor);
-    executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    fixture.executor = fixture.executor.restart(Teardown::Drop).await?;
+    let executor = &fixture.executor;
     assert_eq!(executor.instance_load_count(&worker.agent_id), 0);
     let _: String = executor
-        .invoke_and_await_agent(&caller_component, &agent, "replay_probe", data_value!())
+        .invoke_and_await_agent(&fixture.caller, &agent, "replay_probe", data_value!())
         .await?
         .into_typed()?;
     assert!(executor.instance_load_count(&worker.agent_id) > 0);
     let replayed = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let is_read =
+        |entry: &PublicOplogEntry| matches!(entry, PublicOplogEntry::ToolAttachmentRead(_));
     assert_eq!(
-        replayed
-            .iter()
-            .filter(|entry| matches!(entry.entry, PublicOplogEntry::ToolAttachmentRead(_)))
-            .count(),
-        entries
-            .iter()
-            .filter(|entry| matches!(entry.entry, PublicOplogEntry::ToolAttachmentRead(_)))
-            .count(),
+        replayed.count_of(is_read),
+        entries.count_of(is_read),
         "completed replay must reuse stdin and stdout observations"
     );
     let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
     assert_eq!(
-        entries
-            .iter()
-            .filter(|entry| matches!(
-                &entry.entry,
-                PublicOplogEntry::Start(start)
-                    if start.function_name == "golem::tool::streams::tool-output-writer::write"
-                        || (direct && start.function_name == write_function)
-            ))
-            .count(),
+        entries.count_of(|entry| {
+            is_start_of(entry, TOOL_OUTPUT_WRITE_FN)
+                || (direct && is_start_of(entry, write_function))
+        }),
         6,
         "source and sink each write exactly three chunks"
     );
@@ -2608,81 +2655,49 @@ async fn large_tool_output_reconstructs_with_one_chunk_capacity(
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    let overrides = TestExecutorOverrides {
-        environment_state_service: Some(environment_state.clone()),
-        configure: Some(Arc::new(|config| {
+    let mut fixture = RustProviderFixture::start(
+        deps,
+        last_unique_id,
+        provider,
+        caller,
+        TestExecutorOverrides::configured(|config| {
             config.limits.max_tool_attachment_bytes = 4096;
             config.retry.max_attempts = 0;
-        })),
-        ..Default::default()
-    };
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
-    let provider_component = executor
-        .component_dep(&context.default_environment_id, provider)
-        .store()
-        .await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
-    let metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", provider.wasm_name)),
-        false,
-        true,
+        }),
     )
     .await?;
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(
-            rust_provider_deployment(context.account_id, &provider_component, metadata.tools)
-                .bound_to("ToolStreamingCaller")
-                .build(),
-        ),
-    );
-    let agent = agent_key!("ToolStreamingCaller", "one-chunk-capacity");
-    let worker = executor
-        .start_agent(&caller_component.id, agent.clone())
+    fixture.deploy(fixture.provider_deployment());
+    let agent = agent_key!(CALLER_AGENT_TYPE, "one-chunk-capacity");
+    let worker = fixture
+        .executor
+        .start_agent(&fixture.caller.id, agent.clone())
         .await?;
-    let result: StreamEvidence = executor
+    let result: StreamEvidence = fixture
+        .executor
         .invoke_and_await_agent(
-            &caller_component,
+            &fixture.caller,
             &agent,
             "collect",
             data_value!("large", Vec::<u8>::new(), 1_u32),
         )
         .await?
         .into_typed()?;
-    let expected: Vec<u8> = (0..512_u32)
-        .flat_map(|index| std::iter::repeat_n((index % 251) as u8, 4096))
-        .collect();
-    assert_eq!(result.output, expected);
+    assert_eq!(result.output, large_tool_output());
     assert_eq!(result.completion, "ok");
     assert!(!result.output_closed);
-    drop(executor);
-    let executor = start_with_overrides(deps, &context, overrides).await?;
+
+    fixture.executor = fixture.executor.restart(Teardown::Drop).await?;
+    let executor = &fixture.executor;
     assert_eq!(executor.instance_load_count(&worker.agent_id), 0);
     let _: String = executor
-        .invoke_and_await_agent(&caller_component, &agent, "replay_probe", data_value!())
+        .invoke_and_await_agent(&fixture.caller, &agent, "replay_probe", data_value!())
         .await?
         .into_typed()?;
     assert!(executor.instance_load_count(&worker.agent_id) > 0);
     let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
     assert_eq!(
-        oplog
-            .iter()
-            .filter(|entry| matches!(
-                &entry.entry,
-                PublicOplogEntry::Start(params)
-                    if params.function_name == "golem::tool::streams::tool-output-writer::write"
-            ))
-            .count(),
-        512,
+        oplog.starts_of(TOOL_OUTPUT_WRITE_FN).len(),
+        LARGE_OUTPUT_CHUNKS,
         "reconstruction must not append replacement output writes"
     );
     executor.delete_worker(&worker).await?;
@@ -2703,63 +2718,31 @@ async fn large_tool_output_survives_crashes_while_it_is_consumed(
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::oplog::attachment::{
-        ToolAttachmentReadObservation, ToolAttachmentSlot,
-    };
-
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    let executor = start_with_overrides(
+    let fixture = RustProviderFixture::start(
         deps,
-        &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            configure: Some(Arc::new(|config| {
-                config.limits.max_tool_attachment_bytes = 4096;
-                config.retry.max_attempts = 0;
-            })),
-            ..Default::default()
-        },
+        last_unique_id,
+        provider,
+        caller,
+        TestExecutorOverrides::configured(|config| {
+            config.limits.max_tool_attachment_bytes = 4096;
+            config.retry.max_attempts = 0;
+        }),
     )
     .await?;
-    let provider_component = executor
-        .component_dep(&context.default_environment_id, provider)
-        .store()
-        .await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
-    let metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", provider.wasm_name)),
-        false,
-        true,
-    )
-    .await?;
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(
-            rust_provider_deployment(context.account_id, &provider_component, metadata.tools)
-                .bound_to("ToolStreamingCaller")
-                .build(),
-        ),
-    );
+    fixture.deploy(fixture.provider_deployment());
+    let executor = &fixture.executor;
     let mut checkpoints = PromiseCheckpointServer::start().await?;
-    let agent = agent_key!("ToolStreamingCaller", "crash-while-consumed");
+    let agent = agent_key!(CALLER_AGENT_TYPE, "crash-while-consumed");
     let worker = executor
         .start_agent_with(
-            &caller_component.id,
+            &fixture.caller.id,
             agent.clone(),
             checkpoints.agent_env("CALLER"),
             Vec::new(),
         )
         .await?;
     let invocation = executor.invoke_and_await_agent(
-        &caller_component,
+        &fixture.caller,
         &agent,
         "collect",
         data_value!("large", Vec::<u8>::new(), 1_u32),
@@ -2767,43 +2750,18 @@ async fn large_tool_output_survives_crashes_while_it_is_consumed(
     tokio::pin!(invocation);
     let crashes = async {
         for chunks_before_crash in [16, 128, 320] {
-            let checkpoint = checkpoints
-                .reach(&format!("large-output-consumed-{chunks_before_crash}"))
-                .await?;
-            wait_for_promise_checkpoint_to_await(&executor, &worker.agent_id, &checkpoint).await?;
+            let checkpoint = reach_awaiting_promise(
+                &mut checkpoints,
+                executor,
+                &worker.agent_id,
+                &format!("large-output-consumed-{chunks_before_crash}"),
+            )
+            .await?;
             // The paused consumer leaves the producer in a write without an End.
-            tokio::time::timeout(Duration::from_secs(30), async {
-                loop {
-                    executor.commit_oplog(&worker.agent_id).await?;
-                    let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-                    let ended = entries
-                        .iter()
-                        .filter_map(|entry| match &entry.entry {
-                            PublicOplogEntry::End(end) => Some(end.start_index),
-                            _ => None,
-                        })
-                        .collect::<BTreeSet<_>>();
-                    if entries.iter().any(|entry| {
-                        matches!(
-                            &entry.entry,
-                            PublicOplogEntry::Start(start)
-                                if start.function_name
-                                    == "golem::tool::streams::tool-output-writer::write"
-                        ) && !ended.contains(&entry.oplog_index)
-                    }) {
-                        return Ok::<_, anyhow::Error>(());
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await??;
+            wait_for_start_without_end(executor, &worker, TOOL_OUTPUT_WRITE_FN).await?;
             executor.simulated_crash(&worker).await?;
             executor
-                .complete_promise(
-                    &executor.context.default_environment_id,
-                    &executor.promise_id(&worker, checkpoint.oplog_index).await?,
-                    Vec::new(),
-                )
+                .complete_promise_at(&worker, checkpoint.oplog_index)
                 .await?;
         }
         Ok::<(), anyhow::Error>(())
@@ -2812,12 +2770,14 @@ async fn large_tool_output_survives_crashes_while_it_is_consumed(
         result = invocation.as_mut() => panic!("the stream finished before the last crash: {result:?}"),
         crashed = crashes => crashed?,
     }
-    let result: StreamEvidence = tokio::time::timeout(Duration::from_secs(120), invocation)
-        .await??
-        .into_typed()?;
-    let expected: Vec<u8> = (0..512_u32)
-        .flat_map(|index| std::iter::repeat_n((index % 251) as u8, 4096))
-        .collect();
+    let result: StreamEvidence = within(
+        RECOVERED_STREAM_TIMEOUT,
+        "the large stream to finish after the last crash",
+        invocation,
+    )
+    .await??
+    .into_typed()?;
+    let expected = large_tool_output();
     assert_eq!(result.output.len(), expected.len());
     assert!(
         result.output == expected,
@@ -2827,15 +2787,8 @@ async fn large_tool_output_survives_crashes_while_it_is_consumed(
 
     let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
     assert_eq!(
-        oplog
-            .iter()
-            .filter(|entry| matches!(
-                &entry.entry,
-                PublicOplogEntry::Start(params)
-                    if params.function_name == "golem::tool::streams::tool-output-writer::write"
-            ))
-            .count(),
-        512,
+        oplog.starts_of(TOOL_OUTPUT_WRITE_FN).len(),
+        LARGE_OUTPUT_CHUNKS,
         "recovery must not append replacement output writes"
     );
     let mut consumed = Vec::new();
@@ -2877,61 +2830,33 @@ async fn tool_stdin_closed_wait_survives_a_crash_while_stdin_is_open(
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    const WAIT: &str = "golem::tool::host::tool-stdin-closed::wait";
     const CHECKPOINT: &str = "nested-stdin-closed-wait-pending";
 
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    let executor = start_with_agent_sockets(
+    let fixture = RustProviderFixture::start(
         deps,
-        &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            configure: Some(Arc::new(|config| {
-                config.retry.max_attempts = 0;
-            })),
-            ..Default::default()
-        },
+        last_unique_id,
+        provider,
+        caller,
+        TestExecutorOverrides::configured(|config| {
+            config.retry.max_attempts = 0;
+        })
+        .with_agent_sockets(),
     )
     .await?;
-    let provider_component = executor
-        .component_dep(&context.default_environment_id, provider)
-        .store()
-        .await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
-    let metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", provider.wasm_name)),
-        false,
-        true,
-    )
-    .await?;
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(
-            rust_provider_deployment(context.account_id, &provider_component, metadata.tools)
-                .bound_to("ToolStreamingCaller")
-                .build(),
-        ),
-    );
+    fixture.deploy(fixture.provider_deployment());
+    let executor = &fixture.executor;
     let mut checkpoints = CrashCheckpointServer::start().await?;
-    let agent = agent_key!("ToolStreamingCaller", "crash-in-stdin-closed-wait");
+    let agent = agent_key!(CALLER_AGENT_TYPE, "crash-in-stdin-closed-wait");
     let worker = executor
         .start_agent_with(
-            &caller_component.id,
+            &fixture.caller.id,
             agent.clone(),
             checkpoints.agent_env("PROVIDER"),
             Vec::new(),
         )
         .await?;
     let invocation = executor.invoke_and_await_agent(
-        &caller_component,
+        &fixture.caller,
         &agent,
         "collect",
         data_value!("nested-open-stdin-wait", Vec::<u8>::new(), 1_u32),
@@ -2940,29 +2865,7 @@ async fn tool_stdin_closed_wait_survives_a_crash_while_stdin_is_open(
     let crash = async {
         let held = checkpoints.reach(CHECKPOINT).await?;
         // Crash only inside the window: the entity's wait has a committed Start and no End.
-        tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                executor.commit_oplog(&worker.agent_id).await?;
-                let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-                let ended = entries
-                    .iter()
-                    .filter_map(|entry| match &entry.entry {
-                        PublicOplogEntry::End(end) => Some(end.start_index),
-                        _ => None,
-                    })
-                    .collect::<BTreeSet<_>>();
-                if entries.iter().any(|entry| {
-                    matches!(
-                        &entry.entry,
-                        PublicOplogEntry::Start(start) if start.function_name == WAIT
-                    ) && !ended.contains(&entry.oplog_index)
-                }) {
-                    return Ok::<_, anyhow::Error>(());
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await??;
+        wait_for_start_without_end(executor, &worker, TOOL_STDIN_CLOSED_WAIT_FN).await?;
         executor.simulated_crash(&worker).await?;
         drop(held);
         // Replay reaches the checkpoint again; releasing it lets the recovered entity finish its
@@ -2975,9 +2878,13 @@ async fn tool_stdin_closed_wait_survives_a_crash_while_stdin_is_open(
         result = invocation.as_mut() => panic!("the call finished before the crash: {result:?}"),
         crashed = crash => crashed?,
     }
-    let result: StreamEvidence = tokio::time::timeout(Duration::from_secs(120), invocation)
-        .await??
-        .into_typed()?;
+    let result: StreamEvidence = within(
+        RECOVERED_STREAM_TIMEOUT,
+        "the recovered call to finish",
+        invocation,
+    )
+    .await??
+    .into_typed()?;
     assert_eq!(
         String::from_utf8_lossy(&result.output),
         "ByteStreamCloseCause::Finished:marker:open-recovered",
@@ -3024,7 +2931,18 @@ async fn retained_tool_output_fork_survives_source_deletion(
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    retained_tool_output_fork(last_unique_id, deps, provider, caller, false, (None, None)).await
+    retained_tool_output_fork(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        false,
+        ConsumeRoutes {
+            before_fork: None,
+            after_fork: None,
+        },
+    )
+    .await
 }
 
 #[test]
@@ -3037,7 +2955,18 @@ async fn reverted_tool_output_reobserves_after_fork_and_source_deletion(
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    retained_tool_output_fork(last_unique_id, deps, provider, caller, true, (None, None)).await
+    retained_tool_output_fork(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        true,
+        ConsumeRoutes {
+            before_fork: None,
+            after_fork: None,
+        },
+    )
+    .await
 }
 
 #[test]
@@ -3050,7 +2979,7 @@ async fn reverted_tool_output_routing_reobserves_after_fork_and_source_deletion(
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    for routes in [
+    for (before_fork, after_fork) in [
         (Some(false), Some(false)),
         (Some(true), Some(true)),
         (None, Some(false)),
@@ -3058,9 +2987,28 @@ async fn reverted_tool_output_routing_reobserves_after_fork_and_source_deletion(
         (Some(false), None),
         (Some(true), None),
     ] {
-        retained_tool_output_fork(last_unique_id, deps, provider, caller, true, routes).await?;
+        retained_tool_output_fork(
+            last_unique_id,
+            deps,
+            provider,
+            caller,
+            true,
+            ConsumeRoutes {
+                before_fork,
+                after_fork,
+            },
+        )
+        .await?;
     }
     Ok(())
+}
+
+/// How the retained output is consumed before and after the fork: `None` reads it in the guest,
+/// `Some(cancel)` pipes it through the host, cancelling one guest read first when `cancel`.
+#[derive(Clone, Copy)]
+struct ConsumeRoutes {
+    before_fork: Option<bool>,
+    after_fork: Option<bool>,
 }
 
 async fn retained_tool_output_fork(
@@ -3069,26 +3017,16 @@ async fn retained_tool_output_fork(
     provider: &PrecompiledComponent,
     caller: &PrecompiledComponent,
     reobserve: bool,
-    routes: (Option<bool>, Option<bool>),
+    routes: ConsumeRoutes,
 ) -> anyhow::Result<()> {
-    use crate::fork::start_with_local_resume_and;
-    use golem_common::model::agent::{RevertToOplogIndex, RevertWorkerTarget};
-    use golem_common::model::durable_stream::StreamConsumerObservation;
-    use golem_common::model::oplog::attachment::ToolAttachmentReadObservation;
-    use golem_common::model::oplog::{OplogEntry, OplogPayload};
-
     let context = TestContext::new(last_unique_id);
     let environment_state = Arc::new(TestEnvironmentStateService::default());
-    let overrides = TestExecutorOverrides {
-        environment_state_service: Some(environment_state.clone()),
-        configure: Some(Arc::new(|config| {
-            config.retry.max_attempts = 0;
-            config.oplog.default_snapshotting =
-                golem_worker_executor::services::golem_config::SnapshotPolicy::Disabled;
-            config.oplog.max_payload_size = 1;
-        })),
-        ..Default::default()
-    };
+    let overrides = TestExecutorOverrides::configured(|config| {
+        config.retry.max_attempts = 0;
+        config.oplog.default_snapshotting = SnapshotPolicy::Disabled;
+        config.oplog.max_payload_size = 1;
+    })
+    .with_environment_state(&environment_state);
     let executor = start_with_local_resume_and(deps, &context, overrides.clone()).await?;
     let provider_component = executor
         .component_dep(&context.default_environment_id, provider)
@@ -3098,25 +3036,18 @@ async fn retained_tool_output_fork(
         .component_dep(&context.default_environment_id, caller)
         .store()
         .await?;
-    let metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", provider.wasm_name)),
-        false,
-        true,
-    )
-    .await?;
+    let metadata = extracted_metadata(deps, &provider.wasm_name).await?;
     environment_state.set_tool_deployment(
         context.default_environment_id,
         caller_component.id,
         caller_component.revision,
         Some(
             rust_provider_deployment(context.account_id, &provider_component, metadata.tools)
-                .bound_to("ToolStreamingCaller")
+                .bound_to(CALLER_AGENT_TYPE)
                 .build(),
         ),
     );
-    let parent_name = agent_key!("ToolStreamingCaller", "retained-output-fork-parent");
+    let parent_name = agent_key!(CALLER_AGENT_TYPE, "retained-output-fork-parent");
     let parent = executor
         .start_agent(&caller_component.id, parent_name.clone())
         .await?;
@@ -3138,13 +3069,7 @@ async fn retained_tool_output_fork(
                 return None;
             };
             let read = ToolAttachmentReadObservation::from_value(read.observation.value()).unwrap();
-            matches!(
-                read.observation,
-                StreamConsumerObservation::Guest {
-                    parent_start_index: None
-                }
-            )
-            .then_some(read.attachment)
+            (read.observation == PRIMARY_GUEST_READ).then_some(read.attachment)
         })
         .expect("source output observation");
     let consumption = |pipe: Option<bool>| {
@@ -3163,7 +3088,7 @@ async fn retained_tool_output_fork(
         .expect("completed producer history")
         .oplog_index;
     if reobserve {
-        let (consume_method, consume_params) = consumption(routes.0);
+        let (consume_method, consume_params) = consumption(routes.before_fork);
         let bytes: Vec<u8> = executor
             .invoke_and_await_agent(
                 &caller_component,
@@ -3215,10 +3140,12 @@ async fn retained_tool_output_fork(
     executor.delete_worker(&parent).await?;
     drop(executor);
 
+    // Each start needs its own emulated worker service, so the executor restarts by starting
+    // anew rather than with `restart`.
     let executor = start_with_local_resume_and(deps, &context, overrides.clone()).await?;
     assert_eq!(executor.instance_load_count(&child.agent_id), 0);
-    let (consume_method, consume_params) = consumption(routes.1);
-    let bytes: Vec<u8> = crate::agent::invoke_and_await_agent_by_id(
+    let (consume_method, consume_params) = consumption(routes.after_fork);
+    let bytes: Vec<u8> = invoke_and_await_agent_by_id(
         &executor,
         &caller_component,
         &child,
@@ -3236,7 +3163,7 @@ async fn retained_tool_output_fork(
     drop(executor);
 
     let executor = start_with_local_resume_and(deps, &context, overrides).await?;
-    let _: String = crate::agent::invoke_and_await_agent_by_id(
+    let _: String = invoke_and_await_agent_by_id(
         &executor,
         &caller_component,
         &child,
@@ -3247,21 +3174,9 @@ async fn retained_tool_output_fork(
     .await?
     .into_typed()?;
     let history = executor.get_oplog(&child, OplogIndex::INITIAL).await?;
-    let reads = history
-        .iter()
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::ToolAttachmentRead(read) => {
-                let observation =
-                    ToolAttachmentReadObservation::from_value(read.observation.value())
-                        .expect("attachment observation");
-                (observation.attachment == source_attachment).then_some((
-                    entry.oplog_index,
-                    observation,
-                    read.payload.clone(),
-                ))
-            }
-            _ => None,
-        })
+    let reads = tool_attachment_reads(&history)
+        .into_iter()
+        .filter(|read| read.observation.attachment == source_attachment)
         .collect::<Vec<_>>();
     assert_eq!(
         reads.len(),
@@ -3272,7 +3187,7 @@ async fn retained_tool_output_fork(
         reads
             .iter()
             .take(4)
-            .map(|(_, _, payload)| payload.clone())
+            .map(|read| read.payload.clone())
             .collect::<Vec<_>>(),
         vec![
             Some(b"marker:".to_vec()),
@@ -3281,49 +3196,48 @@ async fn retained_tool_output_fork(
             None,
         ]
     );
-    for (ordinal, (_, read, _)) in reads.iter().take(4).enumerate() {
+    for (ordinal, read) in reads.iter().take(4).enumerate() {
+        let read = &read.observation;
         assert_eq!(read.ordinal, ordinal as u64);
-        assert_eq!(read.attachment, reads[0].1.attachment);
+        assert_eq!(read.attachment, reads[0].observation.attachment);
         assert!(read.reobserves.is_none());
         assert_eq!(
             read.observation,
-            if ordinal != 0 && routes.0.is_some() {
+            if ordinal != 0 && routes.before_fork.is_some() {
                 StreamConsumerObservation::Host
             } else {
-                StreamConsumerObservation::Guest {
-                    parent_start_index: None,
-                }
+                PRIMARY_GUEST_READ
             }
         );
         assert_eq!(
             read.read_attempt_ordinal,
-            ordinal as u64 + u64::from(ordinal != 0 && routes.0 == Some(true))
+            ordinal as u64 + u64::from(ordinal != 0 && routes.before_fork == Some(true))
         );
     }
-    for ((_, read, payload), (original_index, original, _)) in
-        reads.iter().skip(4).zip(reads.iter().skip(1))
-    {
-        assert_eq!(read.reobserves, Some(*original_index));
-        assert_eq!(read.attachment, original.attachment);
-        assert_eq!(read.logical_invocation, original.logical_invocation);
-        assert_eq!(read.ordinal, original.ordinal);
-        assert_eq!(read.outcome, original.outcome);
+    for (replacement, original) in reads.iter().skip(4).zip(reads.iter().skip(1)) {
+        let read = &replacement.observation;
+        assert_eq!(read.reobserves, Some(original.index));
+        assert_eq!(read.attachment, original.observation.attachment);
+        assert_eq!(
+            read.logical_invocation,
+            original.observation.logical_invocation
+        );
+        assert_eq!(read.ordinal, original.observation.ordinal);
+        assert_eq!(read.outcome, original.observation.outcome);
         assert_eq!(
             read.observation,
-            if routes.1.is_some() {
+            if routes.after_fork.is_some() {
                 StreamConsumerObservation::Host
             } else {
-                StreamConsumerObservation::Guest {
-                    parent_start_index: None,
-                }
+                PRIMARY_GUEST_READ
             }
         );
         assert_eq!(
             read.read_attempt_ordinal,
-            read.ordinal + u64::from(routes.1 == Some(true))
+            read.ordinal + u64::from(routes.after_fork == Some(true))
         );
         assert!(
-            payload.is_none(),
+            replacement.payload.is_none(),
             "re-observation must not copy original bytes"
         );
     }
@@ -3338,72 +3252,43 @@ async fn retained_tool_output_reconstruction(
     caller: &PrecompiledComponent,
     snapshots: bool,
 ) -> anyhow::Result<()> {
-    use golem_common::model::durable_stream::StreamConsumerObservation;
-    use golem_common::model::oplog::attachment::ToolAttachmentReadObservation;
-
-    let primary_reads = |entries: &[PublicOplogEntryWithIndex]| {
-        entries
-            .iter()
-            .filter_map(|entry| match &entry.entry {
-                PublicOplogEntry::ToolAttachmentRead(read) => {
-                    let observation =
-                        ToolAttachmentReadObservation::from_value(read.observation.value())
-                            .expect("decode attachment observation");
-                    matches!(
-                        observation.observation,
-                        StreamConsumerObservation::Guest {
-                            parent_start_index: None
-                        }
-                    )
-                    .then_some((observation, read.payload.clone()))
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    };
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    let overrides = TestExecutorOverrides {
-        environment_state_service: Some(environment_state.clone()),
-        configure: Some(Arc::new(move |config| {
+    let fixture = RustProviderFixture::start(
+        deps,
+        last_unique_id,
+        provider,
+        caller,
+        TestExecutorOverrides::configured(move |config| {
             config.retry.max_attempts = 0;
             if snapshots {
-                config.oplog.default_snapshotting =
-                    golem_worker_executor::services::golem_config::SnapshotPolicy::EveryNInvocation {
-                        count: 1,
-                    };
+                config.oplog.default_snapshotting = SnapshotPolicy::EveryNInvocation { count: 1 };
             }
-        })),
-        ..Default::default()
-    };
-    let mut executor = start_with_overrides(deps, &context, overrides.clone()).await?;
-    let provider_component = executor
-        .component_dep(&context.default_environment_id, provider)
-        .store()
-        .await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
-    let metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", provider.wasm_name)),
-        false,
-        true,
+        }),
     )
     .await?;
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(
-            rust_provider_deployment(context.account_id, &provider_component, metadata.tools)
-                .bound_to("ToolStreamingCaller")
-                .build(),
-        ),
-    );
+    fixture.deploy(fixture.provider_deployment());
     let mut checkpoints = PromiseCheckpointServer::start().await?;
+    let fixture = retained_output_cases(fixture, &mut checkpoints, snapshots).await?;
+    let fixture = retained_failed_output_cases(fixture).await?;
+    if snapshots {
+        retained_stdin_closed_blocks_snapshots(fixture).await?;
+    }
+    assert!(
+        checkpoints.try_next().is_none(),
+        "replay must not repeat checkpoint HTTP effects"
+    );
+    drop(checkpoints);
+    Ok(())
+}
+
+/// Retains a tool output across invocations after consuming none or one of its chunks, with and
+/// without cancelled reads and with and without a crash before the next read, then consumes the
+/// rest and checks that reconstruction keeps the original writes and reads. With `snapshots`,
+/// checks that the unread attachment blocks a snapshot until it is consumed.
+async fn retained_output_cases(
+    mut fixture: RustProviderFixture,
+    checkpoints: &mut PromiseCheckpointServer,
+    snapshots: bool,
+) -> anyhow::Result<RustProviderFixture> {
     for (cancel_read, cancel_ready, cancel_positive) in [
         (false, false, false),
         (true, false, false),
@@ -3412,63 +3297,72 @@ async fn retained_tool_output_reconstruction(
     ] {
         for crash_before_read in [false, true] {
             let agent = agent_key!(
-                "ToolStreamingCaller",
+                CALLER_AGENT_TYPE,
                 format!(
                     "retained-output-{cancel_read}-{cancel_ready}-{cancel_positive}-{crash_before_read}"
                 )
             );
+            let executor = &fixture.executor;
             let worker = executor
                 .start_agent_with(
-                    &caller_component.id,
+                    &fixture.caller.id,
                     agent.clone(),
                     checkpoints.agent_env("CALLER"),
                     Vec::new(),
                 )
                 .await?;
             let invocation = executor.invoke_and_await_agent(
-                &caller_component,
+                &fixture.caller,
                 &agent,
                 "retain_tool_output",
                 data_value!(cancel_read, cancel_ready, cancel_positive),
             );
             let synchronize = async {
                 if cancel_positive {
-                    let checkpoint = checkpoints
-                        .reach("retained-output-before-positive-cancel")
-                        .await?;
-                    wait_for_promise_checkpoint_to_await(&executor, &worker.agent_id, &checkpoint)
-                        .await?;
-                    tokio::time::timeout(Duration::from_secs(30), async {
-                        loop {
-                            executor.commit_oplog(&worker.agent_id).await?;
-                            let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+                    let checkpoint = reach_awaiting_promise(
+                        &mut *checkpoints,
+                        executor,
+                        &worker.agent_id,
+                        "retained-output-before-positive-cancel",
+                    )
+                    .await?;
+                    let what = "the second primary read";
+                    let reads = within(
+                        SETTLE_TIMEOUT,
+                        what,
+                        poll_until(SETTLE_TIMEOUT, OPLOG_POLL_INTERVAL, what, || async {
+                            let entries = executor.committed_oplog(&worker).await?;
                             let reads = primary_reads(&entries);
                             if reads.len() == 2 {
-                                assert_eq!(reads[1].1, Some(vec![0, 255, 19]));
-                                break Ok::<_, anyhow::Error>(());
+                                Ok(Ok(reads))
+                            } else {
+                                Ok(Err(format!("{} primary reads", reads.len())))
                             }
-                            tokio::time::sleep(Duration::from_millis(10)).await;
-                        }
-                    })
+                        }),
+                    )
                     .await??;
+                    assert_eq!(reads[1].payload, Some(vec![0, 255, 19]));
                     let loads = executor.instance_load_count(&worker.agent_id);
                     if crash_before_read {
                         executor.simulated_crash(&worker).await?;
                     }
                     executor
-                        .complete_promise(
-                            &executor.context.default_environment_id,
-                            &executor.promise_id(&worker, checkpoint.oplog_index).await?,
-                            Vec::new(),
-                        )
+                        .complete_promise_at(&worker, checkpoint.oplog_index)
                         .await?;
                     if crash_before_read {
-                        tokio::time::timeout(Duration::from_secs(30), async {
-                            while executor.instance_load_count(&worker.agent_id) == loads {
-                                tokio::time::sleep(Duration::from_millis(10)).await;
-                            }
-                        })
-                        .await?;
+                        let what = "the agent to load again after the crash";
+                        within(
+                            SETTLE_TIMEOUT,
+                            what,
+                            poll_until(SETTLE_TIMEOUT, OPLOG_POLL_INTERVAL, what, || async {
+                                if executor.instance_load_count(&worker.agent_id) == loads {
+                                    Ok(Err(format!("{loads} loads")))
+                                } else {
+                                    Ok(Ok(()))
+                                }
+                            }),
+                        )
+                        .await??;
                     }
                 }
                 Ok::<_, anyhow::Error>(())
@@ -3490,33 +3384,29 @@ async fn retained_tool_output_reconstruction(
                 if cancel_positive { 2 } else { 1 },
                 "only consumed chunks own read records"
             );
-            assert_eq!(reads[0].1.as_deref(), Some(b"marker:".as_slice()));
+            assert_eq!(reads[0].payload.as_deref(), Some(b"marker:".as_slice()));
+            let creation_start = reads[0].observation.attachment.creation_start;
             if snapshots {
                 executor
-                    .invoke_and_await_agent(
-                        &caller_component,
-                        &agent,
-                        "replay_probe",
-                        data_value!(),
-                    )
+                    .invoke_and_await_agent(&fixture.caller, &agent, "replay_probe", data_value!())
                     .await?;
                 let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
                 assert!(
-                    !entries.iter().any(|entry| {
-                        entry.oplog_index > reads[0].0.attachment.creation_start
-                            && matches!(entry.entry, PublicOplogEntry::Snapshot(_))
-                    }),
+                    !entries
+                        .snapshot_indexes()
+                        .iter()
+                        .any(|snapshot| *snapshot > creation_start),
                     "an unread attachment must prevent a snapshot from cutting its constructor"
                 );
             }
             if crash_before_read {
-                drop(executor);
-                executor = start_with_overrides(deps, &context, overrides.clone()).await?;
-                assert_eq!(executor.instance_load_count(&worker.agent_id), 0);
+                fixture.executor = fixture.executor.restart(Teardown::Drop).await?;
+                assert_eq!(fixture.executor.instance_load_count(&worker.agent_id), 0);
             }
+            let executor = &fixture.executor;
             let bytes: Vec<u8> = executor
                 .invoke_and_await_agent(
-                    &caller_component,
+                    &fixture.caller,
                     &agent,
                     "consume_retained_tool_output",
                     data_value!(),
@@ -3535,38 +3425,31 @@ async fn retained_tool_output_reconstruction(
                 assert!(executor.instance_load_count(&worker.agent_id) > 0);
             }
             if snapshots {
-                tokio::time::timeout(Duration::from_secs(30), async {
-                    loop {
-                        let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-                        if entries.iter().any(|entry| {
-                            entry.oplog_index > reads[0].0.attachment.creation_start
-                                && matches!(entry.entry, PublicOplogEntry::Snapshot(_))
-                        }) {
-                            break Ok::<_, anyhow::Error>(());
-                        }
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                })
-                .await??;
+                executor
+                    .wait_for_snapshot_after(&worker, creation_start, SETTLE_TIMEOUT)
+                    .await?;
             }
-            drop(executor);
-            executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+            fixture.executor = fixture.executor.restart(Teardown::Drop).await?;
+            let executor = &fixture.executor;
             assert_eq!(executor.instance_load_count(&worker.agent_id), 0);
             let _: String = executor
-                .invoke_and_await_agent(&caller_component, &agent, "replay_probe", data_value!())
+                .invoke_and_await_agent(&fixture.caller, &agent, "replay_probe", data_value!())
                 .await?
                 .into_typed()?;
             assert!(executor.instance_load_count(&worker.agent_id) > 0);
             let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-            assert_eq!(oplog.iter().filter(|entry| matches!(
-                &entry.entry,
-                PublicOplogEntry::Start(params)
-                    if params.function_name == "golem::tool::streams::tool-output-writer::write"
-            )).count(), 3, "reconstruction must retain the original output writes");
+            assert_eq!(
+                oplog.starts_of(TOOL_OUTPUT_WRITE_FN).len(),
+                3,
+                "reconstruction must retain the original output writes"
+            );
             let reads = primary_reads(&oplog);
             assert_eq!(reads.len(), 4, "three consumed chunks and one EOF");
             assert_eq!(
-                reads.iter().map(|read| read.1.clone()).collect::<Vec<_>>(),
+                reads
+                    .iter()
+                    .map(|read| read.payload.clone())
+                    .collect::<Vec<_>>(),
                 vec![
                     Some(b"marker:".to_vec()),
                     Some(vec![0, 255, 19]),
@@ -3574,38 +3457,51 @@ async fn retained_tool_output_reconstruction(
                     None,
                 ]
             );
-            for (ordinal, (read, _)) in reads.iter().enumerate() {
-                assert_eq!(read.ordinal, ordinal as u64);
-                assert_eq!(read.logical_invocation, reads[0].0.logical_invocation);
-                assert!(read.reobserves.is_none());
+            for (ordinal, read) in reads.iter().enumerate() {
+                assert_eq!(read.observation.ordinal, ordinal as u64);
+                assert_eq!(
+                    read.observation.logical_invocation,
+                    reads[0].observation.logical_invocation
+                );
+                assert!(read.observation.reobserves.is_none());
             }
             executor.delete_worker(&worker).await?;
         }
     }
+    Ok(fixture)
+}
+
+/// Retains a tool output whose source failed, with and without a crash before its EOF is read,
+/// and checks that the consumer reads one error and then EOF.
+async fn retained_failed_output_cases(
+    mut fixture: RustProviderFixture,
+) -> anyhow::Result<RustProviderFixture> {
     for crash_before_eof in [false, true] {
         let agent = agent_key!(
-            "ToolStreamingCaller",
+            CALLER_AGENT_TYPE,
             format!("retained-error-{crash_before_eof}")
         );
-        let worker = executor
-            .start_agent(&caller_component.id, agent.clone())
+        let worker = fixture
+            .executor
+            .start_agent(&fixture.caller.id, agent.clone())
             .await?;
-        executor
+        fixture
+            .executor
             .invoke_and_await_agent(
-                &caller_component,
+                &fixture.caller,
                 &agent,
                 "retain_failed_tool_output",
                 data_value!(),
             )
             .await?;
         if crash_before_eof {
-            drop(executor);
-            executor = start_with_overrides(deps, &context, overrides.clone()).await?;
-            assert_eq!(executor.instance_load_count(&worker.agent_id), 0);
+            fixture.executor = fixture.executor.restart(Teardown::Drop).await?;
+            assert_eq!(fixture.executor.instance_load_count(&worker.agent_id), 0);
         }
+        let executor = &fixture.executor;
         let bytes: Vec<u8> = executor
             .invoke_and_await_agent(
-                &caller_component,
+                &fixture.caller,
                 &agent,
                 "consume_retained_tool_output",
                 data_value!(),
@@ -3618,97 +3514,88 @@ async fn retained_tool_output_reconstruction(
         );
         let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
         let reads = primary_reads(&oplog);
-        use golem_common::model::oplog::attachment::ToolAttachmentReadOutcome;
         assert_eq!(
             reads
                 .iter()
-                .filter(|(read, _)| matches!(read.outcome, ToolAttachmentReadOutcome::Error { .. }))
+                .filter(|read| matches!(
+                    read.observation.outcome,
+                    ToolAttachmentReadOutcome::Error { .. }
+                ))
                 .count(),
             1
         );
         assert!(matches!(
-            reads.last().unwrap().0.outcome,
+            reads.last().unwrap().observation.outcome,
             ToolAttachmentReadOutcome::Eof { .. }
         ));
         executor.delete_worker(&worker).await?;
     }
-    if snapshots {
-        let agent = agent_key!("ToolStreamingCaller", "retained-stdin-closed");
-        let worker = executor
-            .start_agent(&caller_component.id, agent.clone())
-            .await?;
-        executor
-            .invoke_and_await_agent(
-                &caller_component,
-                &agent,
-                "retain_stdin_closed",
-                data_value!(),
-            )
-            .await?;
-        let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-        let constructor = entries
-            .iter()
-            .find_map(|entry| {
-                matches!(&entry.entry, PublicOplogEntry::Start(start)
-                if start.function_name == "golem::tool::host::create-stdin")
-                .then_some(entry.oplog_index)
-            })
-            .expect("stdin constructor");
-        for method in ["replay_probe", "wait_retained_stdin_closed"] {
-            let result: String = executor
-                .invoke_and_await_agent(&caller_component, &agent, method, data_value!())
-                .await?
-                .into_typed()?;
-            if method == "wait_retained_stdin_closed" {
-                assert_eq!(
-                    result,
-                    "ByteStreamCloseCause::Failed(ByteStreamFailure::Abandoned)"
-                );
-                executor
-                    .invoke_and_await_agent(
-                        &caller_component,
-                        &agent,
-                        "replay_probe",
-                        data_value!(),
-                    )
-                    .await?;
-            }
-            let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-            assert!(
-                !entries.iter().any(|entry| entry.oplog_index > constructor
-                    && matches!(entry.entry, PublicOplogEntry::Snapshot(_))),
-                "a retained closure watcher must prevent snapshots even after it resolves"
+    Ok(fixture)
+}
+
+/// Retains a stdin-closed watcher, and checks that it blocks snapshots after its stdin
+/// constructor across restarts, also after it resolves, until the caller drops it.
+async fn retained_stdin_closed_blocks_snapshots(
+    mut fixture: RustProviderFixture,
+) -> anyhow::Result<()> {
+    let agent = agent_key!(CALLER_AGENT_TYPE, "retained-stdin-closed");
+    let worker = fixture
+        .executor
+        .start_agent(&fixture.caller.id, agent.clone())
+        .await?;
+    fixture
+        .executor
+        .invoke_and_await_agent(
+            &fixture.caller,
+            &agent,
+            "retain_stdin_closed",
+            data_value!(),
+        )
+        .await?;
+    let entries = fixture
+        .executor
+        .get_oplog(&worker, OplogIndex::INITIAL)
+        .await?;
+    let constructor = entries
+        .first_index_of(|entry| is_start_of(entry, "golem::tool::host::create-stdin"))
+        .expect("stdin constructor");
+    for method in ["replay_probe", "wait_retained_stdin_closed"] {
+        let executor = &fixture.executor;
+        let result: String = executor
+            .invoke_and_await_agent(&fixture.caller, &agent, method, data_value!())
+            .await?
+            .into_typed()?;
+        if method == "wait_retained_stdin_closed" {
+            assert_eq!(
+                result,
+                "ByteStreamCloseCause::Failed(ByteStreamFailure::Abandoned)"
             );
-            drop(executor);
-            executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+            executor
+                .invoke_and_await_agent(&fixture.caller, &agent, "replay_probe", data_value!())
+                .await?;
         }
-        executor
-            .invoke_and_await_agent(
-                &caller_component,
-                &agent,
-                "drop_retained_stdin_closed",
-                data_value!(),
-            )
-            .await?;
-        tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-                if entries.iter().any(|entry| {
-                    entry.oplog_index > constructor
-                        && matches!(entry.entry, PublicOplogEntry::Snapshot(_))
-                }) {
-                    break Ok::<_, anyhow::Error>(());
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await??;
-        executor.delete_worker(&worker).await?;
+        let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        assert!(
+            !entries
+                .snapshot_indexes()
+                .iter()
+                .any(|snapshot| *snapshot > constructor),
+            "a retained closure watcher must prevent snapshots even after it resolves"
+        );
+        fixture.executor = fixture.executor.restart(Teardown::Drop).await?;
     }
-    assert!(
-        checkpoints.try_next().is_none(),
-        "replay must not repeat checkpoint HTTP effects"
-    );
-    drop(checkpoints);
+    let executor = &fixture.executor;
+    executor
+        .invoke_and_await_agent(
+            &fixture.caller,
+            &agent,
+            "drop_retained_stdin_closed",
+            data_value!(),
+        )
+        .await?;
+    executor
+        .wait_for_snapshot_after(&worker, constructor, SETTLE_TIMEOUT)
+        .await?;
+    executor.delete_worker(&worker).await?;
     Ok(())
 }

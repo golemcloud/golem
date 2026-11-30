@@ -18,11 +18,12 @@
 use super::support::{
     ATTACHMENT_PRESSURE_TEST_PERMIT, CALLER_AGENT_TYPE, ENTITY_INVOKE_FN,
     RUST_MIDDLEWARE_RECORDED_NAME, ReorderedToolActivationService, RustProviderFixture,
-    StreamEvidence, assert_cancelled_open_call_history, assert_each_invocation_finished_once,
-    assert_evidence, describe_public_entry, empty_middleware_parameters, extracted_metadata,
-    install_middleware_chain, is_start_of, native_deployment_state, native_streaming_definition,
-    nearest_entity_body, parameterized_middleware_parameters, rust_provider_deployment,
-    start_held_websocket_peer, start_with_agent_sockets, wait_for_active_tool_operations,
+    StreamEvidence, TOOL_OUTPUT_WRITE_FN, assert_cancelled_open_call_history,
+    assert_each_invocation_finished_once, assert_evidence, describe_public_entry,
+    empty_middleware_parameters, extracted_metadata, install_middleware_chain, is_start_of,
+    native_deployment_state, native_streaming_definition, nearest_entity_body,
+    parameterized_middleware_parameters, rust_provider_deployment, start_held_websocket_peer,
+    start_with_agent_sockets, wait_for_active_tool_operations,
     wait_for_promise_checkpoint_to_await,
 };
 use super::*;
@@ -58,7 +59,6 @@ const MCP_CALL_FN: &str = "golem::tool::mcp::call";
 const WEBSOCKET_RECEIVE_FN: &str = "golem:websocket/client::receive";
 const WEBSOCKET_RECEIVE_WITH_TIMEOUT_FN: &str = "golem:websocket/client::receive-with-timeout";
 const INVOCATION_REJECTED_FN: &str = "golem::tool::internal::invocation-rejected";
-const TOOL_OUTPUT_WRITE_FN: &str = "golem::tool::streams::tool-output-writer::write";
 
 /// How long a test watches a future that a gate it holds keeps pending, such as a producer
 /// gate that hides a typed stream from its consumer.
