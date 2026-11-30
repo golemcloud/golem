@@ -1402,16 +1402,31 @@ const PAGE_TYPES: [&str; 4] = [
 /// layers, has no scan time and scans one key per storage batch, so each call stops after one
 /// key, inside a type or between its storage layers.
 async fn one_call_pages_context(primary_only: bool) -> TestContext {
-    let mut env = vec![("GOLEM__WORKER_EXECUTOR__LIMITS__AGENT_PAGE_CALLS", "1")];
+    let mut env = vec![(
+        "GOLEM_ADVANCED__WORKER_EXECUTOR__LIMITS__AGENT_PAGE_CALLS",
+        "1",
+    )];
     if primary_only {
         env.extend([
-            ("GOLEM__WORKER_EXECUTOR__OPLOG__INDEXED_STORAGE_LAYERS", "1"),
-            ("GOLEM__WORKER_EXECUTOR__OPLOG__BLOB_STORAGE_LAYERS", "0"),
+            (
+                "GOLEM_ADVANCED__WORKER_EXECUTOR__OPLOG__INDEXED_STORAGE_LAYERS",
+                "1",
+            ),
+            (
+                "GOLEM_ADVANCED__WORKER_EXECUTOR__OPLOG__BLOB_STORAGE_LAYERS",
+                "0",
+            ),
         ]);
     } else {
         env.extend([
-            ("GOLEM__WORKER_EXECUTOR__LIMITS__SCAN_BUDGET__TIME", "0s"),
-            ("GOLEM__WORKER_EXECUTOR__LIMITS__AGENT_SCAN_BATCH_SIZE", "1"),
+            (
+                "GOLEM_ADVANCED__WORKER_EXECUTOR__LIMITS__SCAN_BUDGET__TIME",
+                "0s",
+            ),
+            (
+                "GOLEM_ADVANCED__WORKER_EXECUTOR__LIMITS__AGENT_SCAN_BATCH_SIZE",
+                "1",
+            ),
         ]);
     }
     let ctx = counters_context_with(&["local"], "", &env).await;
