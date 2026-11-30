@@ -864,7 +864,7 @@ pub async fn test_an_api_token_revoke_writes_one_audit_record(deps: &Deps) {
     let token = tokens
         .create(
             account_id,
-            Utc::now() + chrono::Duration::days(1),
+            Timestamp::now() + jiff::SignedDuration::from_hours(24),
             &AuthCtx::System,
         )
         .await
@@ -927,7 +927,7 @@ pub async fn test_an_api_token_revoke_whose_record_cannot_be_written_is_unavaila
     let token = tokens
         .create(
             account_id,
-            Utc::now() + chrono::Duration::days(1),
+            Timestamp::now() + jiff::SignedDuration::from_hours(24),
             &AuthCtx::System,
         )
         .await

@@ -45,7 +45,6 @@ use crate::metrics::authorization as metrics;
 use crate::model::auth::surface::Surface;
 use crate::model::auth::{AuthCtx, Authorizer};
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use golem_common::model::AgentFingerprint;
 use golem_common::model::account::AccountId;
 use golem_common::model::application::ApplicationId;
@@ -58,6 +57,7 @@ use golem_common::model::authority::{
 use golem_common::model::caller::{AccountAuthentication, Caller, Principal, TokenProvenance};
 use golem_common::model::card::CardId;
 use golem_common::model::environment::EnvironmentId;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
@@ -403,7 +403,7 @@ pub struct AuditRecord {
     pub version: u32,
     /// Stable across retries of the same record.
     pub event_id: Uuid,
-    pub recorded_at: DateTime<Utc>,
+    pub recorded_at: Timestamp,
     pub surface: String,
     pub operation: String,
     /// The operation's parts, each with its target. For a file read, the part's resource is the
@@ -443,7 +443,7 @@ impl AuditRecord {
         Self {
             version: AUDIT_RECORD_VERSION,
             event_id: Uuid::new_v4(),
-            recorded_at: Utc::now(),
+            recorded_at: Timestamp::now(),
             surface: context.surface.label().to_string(),
             operation: operation.name().name().to_string(),
             parts: operation.parts().iter().map(AuditPart::from).collect(),
