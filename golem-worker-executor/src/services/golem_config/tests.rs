@@ -42,7 +42,10 @@ fn redis_is_rejected_for_durable_storage_but_accepted_for_the_cache() {
             json!({"indexed_storage": redis}),
             json!({"indexed_storage": {"type": "KVStoreRedis", "config": {}}}),
             json!({"key_value_storage": {
-                "type": "NamespaceRouted", "config": {"persistent": redis},
+                "type": "NamespaceRouted", "config": {
+                    "cache": {"type": "InMemory", "config": {}},
+                    "persistent": redis,
+                },
             }}),
         ]
         .into_iter()
