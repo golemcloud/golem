@@ -179,12 +179,8 @@ fn rest() -> AuditContext {
     AuditContext::new(Surface::Rest).authenticated_by(TokenId(Uuid::from_u128(0x70)))
 }
 
-fn audited(decision: Decision, sink: Arc<dyn AuditSink>) -> AuditedAuthorizer {
-    AuditedAuthorizer::new(
-        Arc::new(FixedAuthorizer(decision)),
-        sink,
-        Duration::from_secs(5),
-    )
+fn audited(decision: Decision, sink: Arc<dyn AuditSink>) -> AuditedAuthorizer<FixedAuthorizer> {
+    AuditedAuthorizer::new(FixedAuthorizer(decision), sink, Duration::from_secs(5))
 }
 
 /// The current value of one counter series in the default registry, or 0 before its first use.

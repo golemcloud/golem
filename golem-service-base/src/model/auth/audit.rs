@@ -122,7 +122,7 @@ impl DecisionAudit {
     }
 
     /// `inner`, with every decision audited and counted.
-    pub fn authorizer(&self, inner: Arc<dyn Authorizer>) -> AuditedAuthorizer {
+    pub fn authorizer<A: Authorizer>(&self, inner: A) -> AuditedAuthorizer<A> {
         let authorizer = AuditedAuthorizer::new(inner, self.sink.clone(), self.retry_after);
         if self.record_allowed {
             authorizer
@@ -163,25 +163,26 @@ pub trait AuditSink: Send + Sync {
 }
 
 /// The service's [`Authorizer`], with every decision audited and counted.
-pub struct AuditedAuthorizer {
-    inner: Arc<dyn Authorizer>,
+pub struct AuditedAuthorizer<A> {
+    inner: A,
     sink: Arc<dyn AuditSink>,
     retry_after: Duration,
     record_allowed: bool,
 }
 
-impl AuditedAuthorizer {
-    pub fn new(
-        inner: Arc<dyn Authorizer>,
-        sink: Arc<dyn AuditSink>,
-        retry_after: Duration,
-    ) -> Self {
+impl<A: Authorizer> AuditedAuthorizer<A> {
+    pub fn new(inner: A, sink: Arc<dyn AuditSink>, retry_after: Duration) -> Self {
         Self {
             inner,
             sink,
             retry_after,
             record_allowed: true,
         }
+    }
+
+    /// The authorizer whose decisions this one audits.
+    pub fn inner(&self) -> &A {
+        &self.inner
     }
 
     /// This authorizer, but it records only denials (see [`DecisionAudit::denials_only`]). It

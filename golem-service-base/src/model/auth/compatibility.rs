@@ -27,7 +27,6 @@ use golem_common::model::card::{
     decide_with_checks,
 };
 use std::collections::HashMap;
-use std::sync::Arc;
 
 /// Answers `decide` from the card checks that the call site makes today, for one authenticated
 /// request, until the switch to the new card model replaces it. Build one for each request: the
@@ -175,15 +174,11 @@ pub async fn decide_with_todays_checks(
     if auth.is_system() {
         return Ok(Grantors::default());
     }
-    let authorizer = Arc::new(CompatibilityAuthorizer::new(auth, checks));
+    let authorizer = audit.authorizer(CompatibilityAuthorizer::new(auth, checks));
     let context = AuditContext::for_request(auth, surface);
-    match audit
-        .authorizer(authorizer.clone())
-        .decide(&request, &context)
-        .await
-    {
+    match authorizer.decide(&request, &context).await {
         Ok(Decision::Allow(grantors)) => Ok(grantors),
-        Ok(Decision::Deny(_)) => Err(authorizer.todays_error(&request)),
+        Ok(Decision::Deny(_)) => Err(authorizer.inner().todays_error(&request)),
         Err(unavailable) => Err(AuthorizationError::AuditUnavailable(unavailable)),
     }
 }
