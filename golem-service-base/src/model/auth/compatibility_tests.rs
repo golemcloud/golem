@@ -161,18 +161,9 @@ async fn filter_keeps_the_rows_whose_checks_allow_and_drops_rows_without_checks(
             vec![check(2, AgentVerb::View, AgentResourcePattern::Empty)],
         ),
     ]);
-    let listing = AuthorizationRequest::new(
-        caller(),
-        Operation::single(
-            CatalogOperation::ViewAgent,
-            Resource::None,
-            Target::Agent(agent(1)),
-        )
-        .unwrap(),
-    );
     let kept = authorizer
         .filter(
-            &listing,
+            &agent_listing(),
             vec![
                 Target::Agent(agent(1)),
                 Target::Agent(agent(2)),
@@ -181,6 +172,40 @@ async fn filter_keeps_the_rows_whose_checks_allow_and_drops_rows_without_checks(
         )
         .await;
     assert_eq!(kept, vec![Target::Agent(agent(1))]);
+}
+
+#[test]
+async fn filter_drops_a_row_that_the_row_operation_refuses() {
+    let auth = user(&[&format!(
+        "agent({OWNER}/{}) @ acme : view :",
+        AgentId::from_parts(7, 1)
+    )]);
+    let allowed = vec![check(1, AgentVerb::View, AgentResourcePattern::Empty)];
+    let authorizer = CompatibilityAuthorizer::new(&auth, vec![]).with_row_checks([
+        (Target::Agent(agent(1)), allowed.clone()),
+        (prod(), allowed),
+    ]);
+    let kept = authorizer
+        .filter(&agent_listing(), vec![Target::Agent(agent(1)), prod()])
+        .await;
+    assert_eq!(kept, vec![Target::Agent(agent(1))]);
+}
+
+/// The environment of the agent fixtures.
+fn prod() -> Target {
+    Target::Environment(golem_common::model::authority::EnvironmentTarget {
+        account_id: AccountId(Uuid::from_u128(1)),
+        application_id: golem_common::model::application::ApplicationId(Uuid::from_u128(2)),
+        environment_id: EnvironmentId(Uuid::from_u128(0xe1)),
+    })
+}
+
+/// The listing of the agents of `prod()`, as the worker service builds it.
+fn agent_listing() -> AuthorizationRequest {
+    AuthorizationRequest::new(
+        caller(),
+        Operation::single(CatalogOperation::ListAgents, Resource::None, prod()).unwrap(),
+    )
 }
 
 #[test]
@@ -204,20 +229,7 @@ async fn scope_names_the_agent_types_whose_checks_allow() {
             )],
         ),
     ]);
-    let listing = AuthorizationRequest::new(
-        caller(),
-        Operation::single(
-            CatalogOperation::ListAgents,
-            Resource::None,
-            Target::Environment(golem_common::model::authority::EnvironmentTarget {
-                account_id: AccountId(Uuid::from_u128(1)),
-                application_id: golem_common::model::application::ApplicationId(Uuid::from_u128(2)),
-                environment_id: EnvironmentId(Uuid::from_u128(0xe1)),
-            }),
-        )
-        .unwrap(),
-    );
-    let scope = authorizer.scope(&listing).await;
+    let scope = authorizer.scope(&agent_listing()).await;
     assert!(!scope.whole_environment);
     assert_eq!(scope.agent_types, vec![AgentTypeName("Cart".to_string())]);
 }

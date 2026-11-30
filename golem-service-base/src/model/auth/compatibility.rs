@@ -110,16 +110,22 @@ impl Authorizer for CompatibilityAuthorizer<'_> {
         }
     }
 
+    /// Each target is decided as the listing's row operation. A target that the row operation
+    /// refuses is dropped, and so is a row without today's check.
     async fn filter(&self, request: &AuthorizationRequest, targets: Vec<Target>) -> Vec<Target> {
-        let Some(surface) = self.surface() else {
-            return targets;
-        };
-        let [part] = request.operation.parts() else {
-            return Vec::new();
-        };
+        let surface = self.surface();
         targets
             .into_iter()
             .filter(|target| {
+                let Ok(row) = request.operation.row(target.clone()) else {
+                    return false;
+                };
+                let Some(surface) = surface else {
+                    return true;
+                };
+                let [part] = row.parts() else {
+                    return false;
+                };
                 self.row_checks
                     .get(target)
                     .is_some_and(|checks| checks_allow(surface, part.verb, checks))
