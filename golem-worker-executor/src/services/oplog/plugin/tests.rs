@@ -1932,47 +1932,28 @@ fn standalone_metadata(
     tool_plugins: Vec<InstalledPlugin>,
     middleware_plugins: Vec<Vec<InstalledPlugin>>,
 ) -> AgentMetadata {
-    use golem_common::model::deployment::DeploymentRevision;
-    use golem_common::model::entity::FilesystemCapability;
-    use golem_common::model::json::NormalizedJsonValue;
     use golem_common::model::tool::*;
     use golem_common::model::tool_middleware::*;
     use golem_common::schema::IntoTypedSchemaValue;
     use golem_common::schema::SchemaGraph;
-    use golem_common::schema::tool::{CommandTree, Tool, ToolMiddleware, ToolMiddlewareScope};
+    use golem_common::schema::tool::{ToolMiddleware, ToolMiddlewareScope};
 
-    let definition = Tool {
-        version: "1.0.0".into(),
-        requires_filesystem: false,
-        http_mount: None,
-        commands: CommandTree { nodes: Vec::new() },
-        schema: SchemaGraph::empty(),
-    };
     let source = ToolSource::Component {
         component_id: ComponentId::new(),
         component_revision: ComponentRevision::INITIAL,
         component_name: "test:tool".try_into().unwrap(),
     };
-    let binding = CompiledToolBinding {
-        deployment_revision: DeploymentRevision::INITIAL,
-        release_id: None,
-        owner: ToolBindingOwner::ComponentBaseline {
+    let mut activation = crate::test_tools::tool_activation(
+        "report".try_into().unwrap(),
+        source,
+        ToolBindingOwner::ComponentBaseline {
             component_id: ComponentId::new(),
         },
-        tool_name: "report".try_into().unwrap(),
-        version: "1.0.0".into(),
-        metadata_version: String::new(),
-        metadata_digest: Default::default(),
-        account_id: AccountId::new(),
-        account_email: "owner@example.com".into(),
-        parameters: NormalizedJsonValue::new(serde_json::json!({})),
-        config_keys_readable: Default::default(),
-        secret_keys_readable: Default::default(),
-        secret_keys_revealable: Default::default(),
-        filesystem_access: ToolFilesystemAccess::Denied,
-        source: source.clone(),
-        shell: false,
-    };
+        AccountId::new(),
+    );
+    activation.registered_tool.provision.plugins = tool_plugins;
+    let binding = &activation.binding;
+    let definition = &activation.registered_tool.definition;
     let occurrences = middleware_plugins
         .into_iter()
         .map(|plugins| CompiledToolMiddlewareOccurrence {
@@ -2013,33 +1994,13 @@ fn standalone_metadata(
             compatibility: None,
         })
         .collect();
-    let activation = ToolActivationSnapshot {
-        registered_tool: ToolRegistration {
-            deployment_revision: binding.deployment_revision,
-            release_id: None,
-            definition: definition.clone(),
-            provision: ToolProvisionConfig {
-                plugins: tool_plugins,
-                ..Default::default()
-            },
-            component_bindings: Default::default(),
-            source,
-            owner_account_id: binding.account_id,
-            owner_account_email: binding.account_email.clone(),
-            metadata_version: String::new(),
-            metadata_digest: Default::default(),
-        },
-        middleware_chain: Some(CompiledToolMiddlewareChain {
-            deployment_revision: binding.deployment_revision,
-            owner: binding.owner.clone(),
-            tool_name: binding.tool_name.clone(),
-            effective_definition: definition,
-            occurrences,
-        }),
-        binding,
-        filesystem: FilesystemCapability::Incapable,
-        mcp_import: None,
-    };
+    activation.middleware_chain = Some(CompiledToolMiddlewareChain {
+        deployment_revision: binding.deployment_revision,
+        owner: binding.owner.clone(),
+        tool_name: binding.tool_name.clone(),
+        effective_definition: definition.clone(),
+        occurrences,
+    });
     let active = activation
         .processor_plugins()
         .map(|p| p.environment_plugin_grant_id)

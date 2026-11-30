@@ -24542,13 +24542,62 @@ async fn standalone_create_pin_survives_loss_before_pending_and_unavailable_disc
         assigned.result,
         Some(assign_shards_response::Result::Success(_))
     ));
-    call.result(&executor).await?;
+    let pinned_revision = pin.registered_tool.deployment_revision;
+    let mismatched_revision = pinned_revision.next()?;
+    let mut retry = call.request.clone();
+    retry
+        .external_tool
+        .as_mut()
+        .unwrap()
+        .expected_deployment_revision = Some(mismatched_revision.into());
+    let error = executor
+        .invoke_agent_session(retry.clone())
+        .await
+        .expect_err("Create alone must not bypass expected deployment validation");
+    assert!(
+        matches!(&error.downcast_ref::<InvocationSessionRejection>().expect("typed rejection").worker_error,
+            Some(WorkerExecutorError::InvalidRequest { details }) if details == "external tool deployment revision does not match"),
+        "{error:#}"
+    );
+    assert_eq!(
+        executor.stored_oplog(&call.owned.agent_id).await,
+        before,
+        "a revision mismatch must leave only the winning Create"
+    );
+    assert_eq!(fixture.effects.load(Ordering::SeqCst), 0);
+    assert_eq!(discovery.activation_calls(), 1);
+    retry
+        .external_tool
+        .as_mut()
+        .unwrap()
+        .expected_deployment_revision = Some(pinned_revision.into());
+    let result = executor.invoke_agent_session(retry.clone()).await?;
+    retry
+        .external_tool
+        .as_mut()
+        .unwrap()
+        .expected_deployment_revision = Some(mismatched_revision.into());
+    assert_eq!(
+        executor.invoke_agent_session(retry).await?,
+        result,
+        "an accepted retry must retain its result despite a changed expected revision"
+    );
     assert_eq!(
         discovery.activation_calls(),
         1,
         "the Create pin bypasses unavailable discovery"
     );
     assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        executor
+            .stored_oplog(&call.owned.agent_id)
+            .await
+            .iter()
+            .filter(|entry| matches!(entry, OplogEntry::PendingAgentInvocation { .. }))
+            .count(),
+        1,
+        "accepted retries must not append another Pending"
+    );
     assert_eq!(
         standalone_middleware::accepted_activation(&executor, &call.owned).await?,
         pin
@@ -24562,6 +24611,69 @@ async fn standalone_create_pin_survives_loss_before_pending_and_unavailable_disc
             .is_empty()
     );
     assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn standalone_accepted_revision_precedence_running_and_reconstructed(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let StandaloneSetup { fixture, executor } =
+        StandaloneFixture::start(last_unique_id, deps, provider, caller).await?;
+    let call = fixture.call(&executor, "revision-precedence", "native-order")?;
+    fixture.effect_gate.hold_next.store(true, Ordering::SeqCst);
+    let original = call.attach(&executor).await?;
+    tokio::time::timeout(CHECKPOINT_TIMEOUT, fixture.effect_gate.arrived.notified()).await?;
+    let mut retry = call.request.clone();
+    retry
+        .external_tool
+        .as_mut()
+        .unwrap()
+        .expected_deployment_revision = Some(999);
+    let mut retried_call = fixture.call(&executor, "revision-precedence", "native-order")?;
+    retried_call.request = retry.clone();
+    let follower = retried_call.attach(&executor).await?;
+    fixture.effect_gate.release.notify_one();
+    let result = original.result().await?;
+    assert_eq!(follower.result().await?, result);
+    assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
+
+    executor.shutdown_and_wait_for_invocation_loops().await?;
+    drop(executor);
+    let executor = start_with_overrides(deps, &fixture.context, fixture.overrides.clone()).await?;
+    assert_eq!(executor.invoke_agent_session(retry.clone()).await?, result);
+    assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
+
+    let changed_input = ToolValueInput {
+        value: "native-error".into(),
+    }
+    .into_typed_schema_value()?;
+    retry.external_tool.as_mut().unwrap().input =
+        Some(changed_input.try_into().map_err(anyhow::Error::msg)?);
+    let error = executor.invoke_agent_session(retry).await.unwrap_err();
+    assert_eq!(
+        error
+            .downcast_ref::<InvocationSessionRejection>()
+            .expect("typed rejection")
+            .reason,
+        InvocationRejectionReason::IdempotencyConflict
+    );
+    assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        executor
+            .stored_oplog(&call.owned.agent_id)
+            .await
+            .iter()
+            .filter(|entry| matches!(entry, OplogEntry::PendingAgentInvocation { .. }))
+            .count(),
+        1
+    );
     Ok(())
 }
 

@@ -433,12 +433,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
         }
         if !already_accepted {
-            if standalone.is_none() {
-                require_expected_tool_deployment_revision(
-                    expected_deployment_revision,
-                    activation.registered_tool.deployment_revision,
-                )?;
-            }
+            require_expected_tool_deployment_revision(
+                expected_deployment_revision,
+                activation.registered_tool.deployment_revision,
+            )?;
             require_canonical_command_path(&activation, &tool_name, &command_path)?;
             if let Some(scope_card) = &scope_card {
                 crate::services::card::validate_scope_card(

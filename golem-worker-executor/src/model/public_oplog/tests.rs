@@ -712,6 +712,7 @@ async fn checkpoint_after_plugin_removal_uses_recorded_source_revision() {
         None,
         source_revision,
         ClaimVisibility::Hidden,
+        None,
     )
     .await
     .unwrap();
@@ -741,6 +742,7 @@ async fn checkpoint_after_plugin_removal_uses_recorded_source_revision() {
         None,
         updated_revision,
         ClaimVisibility::Hidden,
+        None,
     )
     .await
     .unwrap();
@@ -914,6 +916,7 @@ async fn public_oplog_enrichment_uses_authoritative_kind_without_rewriting_creat
             None,
             revision,
             ClaimVisibility::Hidden,
+            None,
         )
         .await
         .unwrap();
@@ -947,6 +950,7 @@ async fn public_oplog_enrichment_uses_authoritative_kind_without_rewriting_creat
             None,
             revision,
             ClaimVisibility::Hidden,
+            None,
         )
         .await;
         assert_eq!(
@@ -988,6 +992,7 @@ async fn public_oplog_enrichment_uses_authoritative_kind_without_rewriting_creat
         None,
         ComponentRevision::new(9).unwrap(),
         ClaimVisibility::Hidden,
+        None,
     )
     .await
     .unwrap();
@@ -2392,6 +2397,7 @@ async fn p3_payloads_render_through_public_oplog_api_and_wit() {
             None,
             ComponentRevision::new(1).unwrap(),
             ClaimVisibility::Hidden,
+            None,
         )
         .await
         .unwrap_or_else(|err| panic!("rendering oplog entry {index} failed: {err}"));
@@ -2677,6 +2683,7 @@ async fn pending_and_started_methods_expose_original_input_without_component_met
             None,
             ComponentRevision::INITIAL,
             ClaimVisibility::Hidden,
+            None,
         )
         .await
         .unwrap();
@@ -3370,43 +3377,17 @@ fn external_tool_activation(
         component_revision: ComponentRevision::INITIAL,
         component_name: "test:tool".try_into().unwrap(),
     };
-    golem_common::model::tool::ToolActivationSnapshot {
-        registered_tool: golem_common::model::tool::ToolRegistration {
-            deployment_revision: DeploymentRevision::INITIAL,
-            release_id: None,
-            definition: test_tool_definition(),
-            provision: Default::default(),
-            source: source.clone(),
-            owner_account_id: Default::default(),
-            owner_account_email: "owner@example.com".into(),
-            metadata_version: String::new(),
-            metadata_digest: Default::default(),
-            component_bindings: Default::default(),
+    let mut activation = crate::test_tools::tool_activation(
+        tool_name.clone(),
+        source,
+        golem_common::model::tool::ToolBindingOwner::AgentType {
+            agent_type_name: "Test".parse().unwrap(),
         },
-        binding: CompiledToolBinding {
-            deployment_revision: DeploymentRevision::INITIAL,
-            release_id: None,
-            owner: golem_common::model::tool::ToolBindingOwner::AgentType {
-                agent_type_name: "Test".parse().unwrap(),
-            },
-            tool_name: tool_name.clone(),
-            version: "1.0.0".to_string(),
-            metadata_version: String::new(),
-            metadata_digest: Default::default(),
-            account_id: Default::default(),
-            account_email: "owner@example.com".into(),
-            parameters: NormalizedJsonValue::new(serde_json::Value::Null),
-            config_keys_readable: Default::default(),
-            secret_keys_readable: Default::default(),
-            secret_keys_revealable: Default::default(),
-            filesystem_access: ToolFilesystemAccess::Denied,
-            shell: false,
-            source,
-        },
-        filesystem: FilesystemCapability::Incapable,
-        middleware_chain: None,
-        mcp_import: None,
-    }
+        Default::default(),
+    );
+    activation.registered_tool.owner_account_id = Default::default();
+    activation.binding.parameters = NormalizedJsonValue::new(serde_json::Value::Null);
+    activation
 }
 
 #[test]
@@ -3632,14 +3613,37 @@ async fn standalone_create_and_confirmed_checkpoint_use_persisted_activation() {
 
     // Raw guest projections preserve the identity but cannot carry activation or caller claims.
     let raw: wit::OplogEntry = create.try_into().unwrap();
-    let OplogEnrichmentEntry::CreateProjection { parameters, .. } =
-        OplogEnrichmentEntry::try_from(raw).unwrap()
-    else {
+    let mut projection = OplogEnrichmentEntry::try_from(raw).unwrap();
+    let OplogEnrichmentEntry::CreateProjection { parameters, .. } = &mut projection else {
         panic!("expected raw Create projection");
     };
     assert_eq!(
         parameters.standalone_tool,
         Some(standalone.public(ClaimVisibility::Hidden))
+    );
+    parameters.owner_kind = OwnerKind::ComponentAgent;
+    let enriched = PublicOplogEntry::from_enrichment_entry(
+        OplogIndex::INITIAL,
+        projection,
+        oplog_service,
+        metadata_component_service(&owner),
+        &owner,
+        AgentMode::Ephemeral,
+        test_component_id(),
+        OwnerKind::StandaloneTool,
+        None,
+        ComponentRevision::INITIAL,
+        ClaimVisibility::Hidden,
+        Some(&[plugin]),
+    )
+    .await
+    .unwrap();
+    let PublicOplogEntry::Create(params) = enriched else {
+        panic!("expected enriched Create");
+    };
+    assert_eq!(
+        params.initial_active_plugins,
+        [expected_plugin].into_iter().collect()
     );
 }
 
@@ -4236,6 +4240,7 @@ async fn the_public_enrich_request_holds_no_raw_entries() {
             None,
             ComponentRevision::INITIAL,
             ClaimVisibility::Hidden,
+            None,
         )
         .await
         .unwrap();

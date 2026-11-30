@@ -313,7 +313,9 @@ type ID and invocation's unique part; that unique part is also its `InvocationId
 records the tool name, command path, invocation ID, caller and full `ToolActivationSnapshot`,
 along with the component revision. Fresh creation validates the expected deployment and canonical
 command before Create. Pending derives its activation from the returned owner's winning Create
-pin, never an independently resolved candidate. Existing owners need no deployment or discovery
+pin, never an independently resolved candidate. Before Pending is accepted, an expected deployment
+revision must match that winning pin, including Create-only recovery and concurrent creation.
+Already-accepted same-key retries retain the recorded invocation. Existing owners need no deployment or discovery
 lookup, including after a crash between Create and Pending. Acceptance still requires committed
 Pending. Another component or argument set at the same address is an idempotency conflict, not
 another invocation.
@@ -324,6 +326,11 @@ descriptor and parameters. Status records membership only. New forwarding batche
 recovery use pinned descriptors, not component baseline plugins. Hosted tool entries stay with
 the agent's processors. Standalone activation and deactivation are refused. Public Create and
 confirmed checkpoint descriptions use the pin internally without exposing the activation.
+Enrichment resolves the pinned descriptors once per batch; public oplog readers resolve them once
+per page, including across search chunks. Guest enrichment of standalone Create projections and
+checkpoints requires an oplog grant for index 1 as well as the supplied and divergence indexes.
+Guest standalone page/search reads also require index 1, including incomplete-call repair. An
+already-resolved identity is not authority to disclose processor parameters from its Create pin.
 
 `RunningWorker::create_instance` reads owner
 metadata and instantiates that component through `InstanceHost::instantiate`, with normal executable,
