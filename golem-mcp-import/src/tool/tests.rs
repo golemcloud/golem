@@ -230,7 +230,7 @@ fn canonical_inputs_restore_exact_json_property_names() {
         &model.record_schema.root,
         &json!({
             "user-id":"customer-4","count":7,"settings":{"punctuation.name":false},
-            "additional-properties":[["vendor$flag","[false,3]"]]
+            "additional-properties":[["vendor$flag",[false,3]]]
         }),
     )
     .unwrap();
