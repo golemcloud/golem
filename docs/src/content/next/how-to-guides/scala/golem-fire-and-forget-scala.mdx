@@ -9,14 +9,19 @@ A **fire-and-forget** call enqueues a method invocation on the target agent and 
 For stream-free methods, access `.trigger()` on the per-method wrapper. In both durable and ephemeral clients it returns `Future[golem.runtime.rpc.Invocation[Out]]`, where `Out` is the method's result type. The future completes with the invocation's handle once the target has durably accepted the invocation, without waiting for its result; it fails with `golem.runtime.rpc.AgentRpcException` when the target rejects it. Compose or return that future to observe acceptance. Streaming methods require awaited calls; bridge clients omit trigger helpers for those methods, while definition-derived clients can expose helpers that reject live stream inputs at runtime. `trigger` never lends a scope card.
 
 ```scala
+import golem.concurrent.Implicits.global
+import scala.concurrent.Future
+
 val counter = CounterAgentClient.upsert("my-counter")
 
-// Fire-and-forget — completes when the target accepted the invocation
-counter.increment.trigger()
+// Fire-and-forget — the returned future completes when the target accepted the invocation
+def bump(): Future[Unit] =
+  counter.increment.trigger().map(_ => ())
 
 // With arguments
 val processor = DataProcessorAgentClient.upsert("pipeline-1")
-processor.processBatch.trigger(batchData)
+def submit(): Future[Unit] =
+  processor.processBatch.trigger(batchData).map(_ => ())
 ```
 
 ## The Invocation Handle

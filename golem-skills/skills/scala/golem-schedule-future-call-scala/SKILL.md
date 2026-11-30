@@ -15,18 +15,24 @@ For stream-free methods, `.scheduleAt(when)` enqueues the call for the given tim
 
 ```scala
 import golem.Datetime
+import golem.concurrent.Implicits.global
+import scala.concurrent.Future
 
 val counter = CounterAgentClient.upsert("my-counter")
 
-// Schedule increment to run 5 seconds from now
-counter.increment.scheduleAt(Datetime.afterSeconds(5))
+// Schedule increment to run 5 seconds from now; the future completes on acceptance
+def scheduleIncrement(): Future[Unit] =
+  counter.increment.scheduleAt(Datetime.afterSeconds(5)).map(_ => ())
 
 // Schedule with arguments — method params first, then when
 val reporter = ReportAgentClient.upsert("daily")
-reporter.generateReport.scheduleAt(
-  "summary",
-  when = Datetime.afterSeconds(3600) // 1 hour from now
-)
+def scheduleReport(): Future[Unit] =
+  reporter.generateReport
+    .scheduleAt(
+      "summary",
+      when = Datetime.afterSeconds(3600) // 1 hour from now
+    )
+    .map(_ => ())
 ```
 
 ## Datetime Helper

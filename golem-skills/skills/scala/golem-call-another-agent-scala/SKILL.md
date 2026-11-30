@@ -63,8 +63,11 @@ Failures arrive as a failed `Future` with `golem.runtime.rpc.AgentRpcException`,
 Each stream-free method also supports trigger and scheduling. Both return `Future[golem.runtime.rpc.Invocation[Out]]`, the handle of the accepted invocation, and never lend a scope card:
 
 ```scala
-counter.increment.trigger()                             // returns once the target accepted it
-counter.increment.scheduleAt(Datetime.afterSeconds(60)) // scheduled
+import golem.runtime.rpc.Invocation
+
+// Each future completes once the target accepted the invocation; return or compose it
+val triggered: Future[Invocation[Int]] = counter.increment.trigger()
+val scheduled: Future[Invocation[Int]] = counter.increment.scheduleAt(Datetime.afterSeconds(60))
 ```
 
 The handle has `id`, `status()`, `awaitResult()` and `cancel()`. The ID is a locator, not authority: only the starter or a caller with the applicable management permission can observe or cancel the invocation. Dropping the handle only detaches, and a running invocation cannot be cancelled (`AgentRpcError.CannotCancelRunning`). See the `golem-fire-and-forget-scala` and `golem-schedule-future-call-scala` skills.

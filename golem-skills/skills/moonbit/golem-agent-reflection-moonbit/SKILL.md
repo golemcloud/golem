@@ -290,7 +290,7 @@ counter.trigger(
   "reset",
   ResetInput::{},
   (@schema.type_tag() : @schema.TypeTag[Unit]),
-)
+).drop()
 ```
 
 ## Identity and lifecycle boundaries
