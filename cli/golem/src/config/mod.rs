@@ -62,9 +62,10 @@ use golem_shard_manager::config::ShardManagerConfig;
 use golem_worker_executor::services::golem_config::{
     AgentWebhooksServiceConfig, EnvironmentStateServiceConfig, FilesystemStorageConfig,
     FilesystemStorageMode, GolemConfig as WorkerExecutorConfig, IndexedStorageConfig,
-    IndexedStorageKVStoreMultiSqliteConfig, IndexedStoragePostgresConfig, KeyValueStorageCacheConfig,
-    KeyValueStorageConfig, KeyValueStorageInnerConfig, KeyValueStorageMultiSqliteConfig,
-    KeyValueStoragePostgresConfig, SchedulerStorageConfig, SchedulerStoragePostgresConfig,
+    IndexedStorageKVStoreMultiSqliteConfig, IndexedStoragePostgresConfig,
+    KeyValueStorageCacheConfig, KeyValueStorageConfig, KeyValueStorageInnerConfig,
+    KeyValueStorageMultiSqliteConfig, KeyValueStoragePostgresConfig, SchedulerStorageConfig,
+    SchedulerStoragePostgresConfig,
 };
 use golem_worker_service::config::{
     DEFAULT_POSTGRES_SESSION_STORE_SCHEMA, PostgresSessionStoreConfig, RouteResolverConfig,
@@ -543,7 +544,9 @@ impl GolemServerConfig {
                     KeyValueStorageConfig::NamespaceRouted(config) => {
                         let cache_inside = match &config.cache {
                             KeyValueStorageCacheConfig::Redis(_) => false,
-                            KeyValueStorageCacheConfig::Storage(storage) => key_value_inside(storage),
+                            KeyValueStorageCacheConfig::Storage(storage) => {
+                                key_value_inside(storage)
+                            }
                         };
                         cache_inside && key_value_inside(&config.persistent)
                     }
