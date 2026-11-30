@@ -101,6 +101,8 @@ serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 semver = { workspace = true }
 sha2 = { workspace = true }
+sigstore-crypto = { workspace = true }
+sigstore-types = { workspace = true }
 shadow-rs = { workspace = true }
 shlex = { workspace = true }
 stacker = { workspace = true }
@@ -175,6 +177,7 @@ sqlx = { workspace = true }
 syn = { workspace = true, features = ["full", "parsing"] }
 testcontainers = { workspace = true }
 test-r = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 tokio-rustls = { workspace = true }
 wat = { workspace = true }
 
