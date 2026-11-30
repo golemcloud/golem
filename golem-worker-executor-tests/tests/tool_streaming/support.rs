@@ -14,6 +14,7 @@
 
 use axum::Router;
 use axum::routing::post;
+use futures::StreamExt;
 use golem_common::agent_key;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::AgentTypeName;
@@ -1082,4 +1083,122 @@ pub(super) async fn wait_for_completed_entity_terminal(
         }),
     )
     .await?
+}
+
+/// A WebSocket peer that counts the connections it accepts per request path, sends nothing, and
+/// holds every connection open until the peer stops.
+pub(super) async fn start_held_websocket_peer() -> (
+    u16,
+    Arc<std::sync::Mutex<BTreeMap<String, usize>>>,
+    tokio_util::task::AbortOnDropHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind held WebSocket peer");
+    let port = listener
+        .local_addr()
+        .expect("held WebSocket address")
+        .port();
+    let connections = Arc::new(std::sync::Mutex::new(BTreeMap::<String, usize>::new()));
+    let accepted = connections.clone();
+    let peer = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        let mut held = tokio::task::JoinSet::new();
+        loop {
+            let (socket, _) = listener.accept().await.expect("accept a held WebSocket");
+            let accepted = accepted.clone();
+            held.spawn(async move {
+                let mut socket = tokio_tungstenite::accept_hdr_async(
+                    socket,
+                    |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                     response| {
+                        *accepted
+                            .lock()
+                            .unwrap()
+                            .entry(request.uri().path().to_string())
+                            .or_default() += 1;
+                        Ok(response)
+                    },
+                )
+                .await
+                .expect("accept the held WebSocket handshake");
+                while socket.next().await.is_some() {}
+            });
+        }
+    }));
+    (port, connections, peer)
+}
+
+/// The nearest entity body of the `Start` at `index`, through its `parent_start_index` and
+/// `observational_owner` chain.
+pub(super) fn nearest_entity_body(
+    oplog: &[PublicOplogEntryWithIndex],
+    index: OplogIndex,
+) -> Option<OplogIndex> {
+    let start = |index: OplogIndex| {
+        oplog.iter().find_map(|entry| match &entry.entry {
+            PublicOplogEntry::Start(start) if entry.oplog_index == index => Some(start),
+            _ => None,
+        })
+    };
+    let mut current = start(index)?;
+    loop {
+        let parent = current.parent_start_index.or(current.observational_owner)?;
+        let parent_start = start(parent)?;
+        if parent_start.function_name == "golem::entity::invoke" {
+            return Some(parent);
+        }
+        current = parent_start;
+    }
+}
+
+/// Checks the history of a Wasm tool body that the caller cancelled while `open_call` was in
+/// flight under it: the body has one `Cancelled`, the in-flight call has no terminal and is the only
+/// `Start` without one, and every invocation finishes once.
+pub(super) fn assert_cancelled_open_call_history(
+    oplog: &[PublicOplogEntryWithIndex],
+    body: OplogIndex,
+    open_call: OplogIndex,
+) {
+    let terminals = |start: OplogIndex| {
+        oplog
+            .iter()
+            .filter(|entry| match &entry.entry {
+                PublicOplogEntry::End(end) => end.start_index == start,
+                PublicOplogEntry::Cancelled(cancelled) => cancelled.start_index == start,
+                _ => false,
+            })
+            .collect::<Vec<_>>()
+    };
+    let body_terminals = terminals(body);
+    assert!(
+        matches!(
+            body_terminals.as_slice(),
+            [terminal] if matches!(terminal.entry, PublicOplogEntry::Cancelled(_))
+        ),
+        "the cancelled body at {body} has one terminal, a Cancelled: {body_terminals:?}"
+    );
+    assert!(
+        terminals(open_call).is_empty(),
+        "the call in flight at the cancellation keeps no terminal"
+    );
+    for entry in oplog {
+        if let PublicOplogEntry::Start(start) = &entry.entry {
+            assert!(
+                entry.oplog_index == open_call || !terminals(entry.oplog_index).is_empty(),
+                "the Start of {} at {} has no terminal",
+                start.function_name,
+                entry.oplog_index
+            );
+        }
+    }
+    let mut finished = BTreeMap::new();
+    for entry in oplog {
+        if let PublicOplogEntry::AgentInvocationFinished(params) = &entry.entry {
+            *finished.entry(params.invocation_id).or_insert(0) += 1;
+        }
+    }
+    assert!(
+        finished.values().all(|count| *count == 1),
+        "every invocation finishes once: {finished:?}"
+    );
 }
