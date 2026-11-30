@@ -153,28 +153,16 @@ pub mod tls {
 }
 
 pub mod authorization {
+    use golem_common::metrics::catalog;
     use lazy_static::lazy_static;
     use prometheus::*;
 
     lazy_static! {
-        static ref DECISIONS_TOTAL: IntCounterVec = register_int_counter_vec!(
-            "golem_authorization_decisions_total",
-            "Authorization decisions, by the class of each decided part and the outcome",
-            &["class", "outcome"]
-        )
-        .unwrap();
-        static ref DENIALS_TOTAL: IntCounterVec = register_int_counter_vec!(
-            "golem_authorization_denials_total",
-            "Authorization denials, by the class of the failing part and the surface",
-            &["class", "surface"]
-        )
-        .unwrap();
-        static ref AUDIT_RECORDS_LOST_TOTAL: IntCounterVec = register_int_counter_vec!(
-            "golem_audit_records_lost_total",
-            "Denials whose audit record could not be written, by surface",
-            &["surface"]
-        )
-        .unwrap();
+        static ref DECISIONS_TOTAL: IntCounterVec =
+            catalog::AUTHORIZATION_DECISIONS_TOTAL.register();
+        static ref DENIALS_TOTAL: IntCounterVec = catalog::AUTHORIZATION_DENIALS_TOTAL.register();
+        static ref AUDIT_RECORDS_LOST_TOTAL: IntCounterVec =
+            catalog::AUDIT_RECORDS_LOST_TOTAL.register();
     }
 
     pub fn record_decision(class: &str, outcome: &str) {
