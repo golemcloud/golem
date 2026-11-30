@@ -31,7 +31,7 @@ import (
 // The cross-SDK reflection conformance corpus: the same cases every SDK runs
 // against its canonical JSON, validation and JSON Schema, so they cannot drift
 // apart. Each case names a fixture that each SDK builds from its own model.
-const conformanceCorpus = "../../../../test-data/reflection-conformance/v1.json"
+const conformanceCorpus = "../../../../test-data/schema-conformance/model-v1.json"
 
 // kindsBeyondCorpus are schema kinds the shared corpus does not enumerate yet.
 var kindsBeyondCorpus = []string{"uuid"}
