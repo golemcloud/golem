@@ -1,4 +1,5 @@
 {
   "type": "component",
-  "description": "Python component"
+  "description": "Python component",
+  "devOnly": true
 }

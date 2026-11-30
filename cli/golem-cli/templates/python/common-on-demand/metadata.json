@@ -1,4 +1,5 @@
 {
   "type": "common-on-demand",
-  "description": "On demand common template for Python Agents"
+  "description": "On demand common template for Python Agents",
+  "devOnly": true
 }

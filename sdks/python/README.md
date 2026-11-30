@@ -19,17 +19,19 @@ the CLI at it:
 
 ```shell
 cargo make python-sdk-wheel
-export GOLEM_PYTHON_SDK_WHEEL="$PWD/sdks/python/target/wheel/golem_py_sdk-0.0.0-py3-none-any.whl"
+export GOLEM_PYTHON_SDK_WHEEL="$(ls "$PWD"/sdks/python/target/wheel/golem_py_sdk-*-py3-none-any.whl)"
 ```
 
-Then create, deploy and call an application with a local server:
+The Python templates exist only in dev mode while the wheel is unpublished,
+so pass the global `--dev-mode` flag to every `golem` command of a Python
+application. Then create, deploy and call an application with a local server:
 
 ```shell
-golem new counter --template python
+golem --dev-mode new counter --template python
 cd counter
-golem deploy --yes
-golem agent invoke --yes 'CounterAgent("c")' add 7
-golem agent invoke --yes 'CounterAgent("c")' value
+golem --dev-mode deploy --yes
+golem --dev-mode agent invoke --yes 'CounterAgent("c")' add 7
+golem --dev-mode agent invoke --yes 'CounterAgent("c")' value
 ```
 
 The `python` template has one component. Its `src/counter_agent.py` declares

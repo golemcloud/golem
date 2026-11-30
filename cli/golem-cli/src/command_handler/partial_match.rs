@@ -299,7 +299,7 @@ impl ErrorHandler {
 
                 match target {
                     ShowClapHelpTarget::AppNew => {
-                        self.ctx.app_handler().log_languages_help();
+                        self.ctx.app_handler().log_languages_help()?;
                     }
                     ShowClapHelpTarget::ProfileNew
                     | ShowClapHelpTarget::SecretCreate

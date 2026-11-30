@@ -4339,15 +4339,17 @@ impl AppCommandHandler {
         Ok(true)
     }
 
-    pub fn log_languages_help(&self) {
+    pub fn log_languages_help(&self) -> anyhow::Result<()> {
+        let languages = self.ctx.app_template_repo()?.languages();
         logln(format!("\n{}", "Available languages:".underline().bold(),));
-        for language in GuestLanguage::iter() {
+        for language in GuestLanguage::iter().filter(|language| languages.contains(language)) {
             logln(format!(
                 "- {}: {}",
                 language.name(),
                 language.id().log_color_highlight()
             ));
         }
+        Ok(())
     }
 
     pub fn log_templates_help(

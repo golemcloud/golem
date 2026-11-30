@@ -14,6 +14,8 @@
 
 //! These tests need the `golem-py-sdk` wheel, which `cargo make python-sdk-wheel`
 //! builds; `cargo make cli-integration-tests-python` builds it and runs them.
+//! The Python templates exist only in dev mode while the wheel is unpublished,
+//! so every command passes `--dev-mode`.
 
 use crate::Tracing;
 use crate::app::{TestContext, cmd, flag};
@@ -50,7 +52,7 @@ fn edit(path: &Path, from: &str, to: &str) {
 /// Builds the application and returns its output, failing the test when the
 /// build fails.
 async fn build(ctx: &TestContext) -> String {
-    let outputs = ctx.cli([flag::YES, cmd::BUILD]).await;
+    let outputs = ctx.cli([flag::DEV_MODE, flag::YES, cmd::BUILD]).await;
     assert!(outputs.success_or_dump());
     format!("{}\n{}", outputs.stdout_text(), outputs.stderr_text())
 }
@@ -67,7 +69,14 @@ fn ran_assembly(text: &str) -> bool {
 }
 
 async fn invoke(ctx: &TestContext, agent: &str, method: &str, args: &[&str]) -> i64 {
-    let mut argv = vec![flag::YES, cmd::AGENT, cmd::INVOKE, agent, method];
+    let mut argv = vec![
+        flag::DEV_MODE,
+        flag::YES,
+        cmd::AGENT,
+        cmd::INVOKE,
+        agent,
+        method,
+    ];
     argv.extend_from_slice(args);
     let outputs = ctx.cli(argv).await;
     assert!(outputs.success_or_dump());
@@ -88,12 +97,23 @@ async fn test_python_counter_builds_deploys_and_recovers() {
     let mut ctx = TestContext::new();
     ctx.start_server().await;
     assert!(
-        ctx.cli([flag::YES, cmd::NEW, "py-counter", flag::TEMPLATE, "python"])
+        ctx.cli([
+            flag::DEV_MODE,
+            flag::YES,
+            cmd::NEW,
+            "py-counter",
+            flag::TEMPLATE,
+            "python"
+        ])
+        .await
+        .success_or_dump()
+    );
+    ctx.cd("py-counter");
+    assert!(
+        ctx.cli([flag::DEV_MODE, cmd::DEPLOY, flag::YES])
             .await
             .success_or_dump()
     );
-    ctx.cd("py-counter");
-    assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());
 
     let agent = r#"CounterAgent("c")"#;
     assert_eq!(invoke(&ctx, agent, "increment", &[]).await, 1);
@@ -105,6 +125,8 @@ async fn test_python_counter_builds_deploys_and_recovers() {
     // The executor restores the state from the agent's oplog after a restart.
     ctx.server_process.take().unwrap().kill().await.unwrap();
     ctx.startup_ports = None;
+    // The server loads the application manifest, which uses the dev-only Python template.
+    ctx.add_server_args([flag::DEV_MODE]);
     ctx.start_server().await;
     assert_eq!(invoke(&ctx, agent, "value", &[]).await, 19);
     assert_eq!(invoke(&ctx, agent, "add", &["3"]).await, 22);
@@ -112,7 +134,7 @@ async fn test_python_counter_builds_deploys_and_recovers() {
     // A build with unchanged inputs skips the assembly and keeps the component.
     let wasm = component_wasm(&ctx);
     let before = std::fs::read(&wasm).unwrap();
-    let unchanged = ctx.cli([flag::YES, cmd::BUILD]).await;
+    let unchanged = ctx.cli([flag::DEV_MODE, flag::YES, cmd::BUILD]).await;
     assert!(unchanged.success_or_dump());
     let text = format!("{}\n{}", unchanged.stdout_text(), unchanged.stderr_text());
     assert!(text.contains("assembling Python modules in"), "{text}");
@@ -126,14 +148,18 @@ async fn test_python_counter_builds_deploys_and_recovers() {
         "    @method\n    def value(self) -> int:\n",
         "    @method\n    def doubled(self) -> int:\n        return 2 * self.count\n\n    @method\n    def value(self) -> int:\n",
     );
-    let changed = ctx.cli([flag::YES, cmd::BUILD]).await;
+    let changed = ctx.cli([flag::DEV_MODE, flag::YES, cmd::BUILD]).await;
     assert!(changed.success_or_dump());
     assert!(
         changed.stdout_text().contains("Assembling")
             || changed.stderr_text().contains("Assembling")
     );
     assert_ne!(std::fs::read(&wasm).unwrap(), before);
-    assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());
+    assert!(
+        ctx.cli([flag::DEV_MODE, cmd::DEPLOY, flag::YES])
+            .await
+            .success_or_dump()
+    );
     assert_eq!(invoke(&ctx, r#"CounterAgent("e")"#, "add", &["4"]).await, 4);
     assert_eq!(
         invoke(&ctx, r#"CounterAgent("e")"#, "doubled", &[]).await,
@@ -148,12 +174,23 @@ async fn test_python_counter_builds_deploys_and_recovers() {
 async fn test_python_build_failures_keep_the_last_component() {
     let mut ctx = TestContext::new();
     assert!(
-        ctx.cli([flag::YES, cmd::NEW, "py-fail", flag::TEMPLATE, "python"])
+        ctx.cli([
+            flag::DEV_MODE,
+            flag::YES,
+            cmd::NEW,
+            "py-fail",
+            flag::TEMPLATE,
+            "python"
+        ])
+        .await
+        .success_or_dump()
+    );
+    ctx.cd("py-fail");
+    assert!(
+        ctx.cli([flag::DEV_MODE, flag::YES, cmd::BUILD])
             .await
             .success_or_dump()
     );
-    ctx.cd("py-fail");
-    assert!(ctx.cli([flag::YES, cmd::BUILD]).await.success_or_dump());
     let wasm = component_wasm(&ctx);
     let valid = std::fs::read(&wasm).unwrap();
 
@@ -237,7 +274,7 @@ async fn test_python_build_failures_keep_the_last_component() {
     ];
     for (case, path, from, to, expected) in cases {
         edit(path, from, to);
-        let failed = ctx.cli([flag::YES, cmd::BUILD]).await;
+        let failed = ctx.cli([flag::DEV_MODE, flag::YES, cmd::BUILD]).await;
         let text = format!("{}\n{}", failed.stdout_text(), failed.stderr_text());
         assert!(!failed.success(), "{case}: the build succeeded: {text}");
         // Package source values can contain credentials, so the output omits them.
@@ -275,9 +312,16 @@ async fn test_python_build_failures_keep_the_last_component() {
 async fn test_python_build_follows_removed_source_files() {
     let mut ctx = TestContext::new();
     assert!(
-        ctx.cli([flag::YES, cmd::NEW, "py-removed", flag::TEMPLATE, "python"])
-            .await
-            .success_or_dump()
+        ctx.cli([
+            flag::DEV_MODE,
+            flag::YES,
+            cmd::NEW,
+            "py-removed",
+            flag::TEMPLATE,
+            "python"
+        ])
+        .await
+        .success_or_dump()
     );
     ctx.cd("py-removed");
     let src = component_dir(&ctx).join("src");
@@ -297,7 +341,7 @@ async fn test_python_build_follows_removed_source_files() {
     assert_eq!(std::fs::read(&wasm).unwrap(), valid);
 
     std::fs::remove_file(&helper).unwrap();
-    let failed = ctx.cli([flag::YES, cmd::BUILD]).await;
+    let failed = ctx.cli([flag::DEV_MODE, flag::YES, cmd::BUILD]).await;
     let text = format!("{}\n{}", failed.stdout_text(), failed.stderr_text());
     assert!(
         !failed.success(),
@@ -350,9 +394,16 @@ components:
 async fn test_python_build_follows_entry_module_switches() {
     let mut ctx = TestContext::new();
     assert!(
-        ctx.cli([flag::YES, cmd::NEW, "py-entries", flag::TEMPLATE, "python"])
-            .await
-            .success_or_dump()
+        ctx.cli([
+            flag::DEV_MODE,
+            flag::YES,
+            cmd::NEW,
+            "py-entries",
+            flag::TEMPLATE,
+            "python"
+        ])
+        .await
+        .success_or_dump()
     );
     ctx.cd("py-entries");
     let component = component_dir(&ctx);

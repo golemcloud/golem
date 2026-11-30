@@ -1055,12 +1055,18 @@ fn preload_app(
             .and_then(|_| {
                 let referenced_template_names =
                     Application::referenced_template_names_from_raw_apps(&loaded_raw_apps.raw_apps);
+                let declared_template_names = loaded_raw_apps
+                    .raw_apps
+                    .iter()
+                    .flat_map(|app| app.application.component_templates.keys().cloned())
+                    .collect::<BTreeSet<_>>();
 
                 Application::preload_from_raw_apps(loaded_raw_apps.raw_apps.as_slice())
                     .and_then(|application_preload| {
                         ValidatedResult::from_result(ensure_on_demand_commons(
                             &application_preload.application_name.value,
                             &referenced_template_names,
+                            &declared_template_names,
                             dev_mode,
                         ))
                         .map(|on_demand_common_raw_apps| {
@@ -1388,9 +1394,12 @@ fn development_manifests(
 fn ensure_on_demand_commons(
     application_name: &ApplicationName,
     referenced_template_names: &BTreeSet<String>,
+    declared_template_names: &BTreeSet<String>,
     dev_mode: bool,
 ) -> anyhow::Result<Vec<app_raw::ApplicationWithSource>> {
     let app_template_repo = AppTemplateRepo::get(dev_mode)?;
+    app_template_repo
+        .ensure_builtin_templates_available(referenced_template_names, declared_template_names)?;
 
     let mut on_demand_raw_apps = Vec::new();
 

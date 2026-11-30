@@ -1,4 +1,5 @@
 {
   "type": "agent",
-  "description": "A simple agent implementing a counter"
+  "description": "A simple agent implementing a counter",
+  "devOnly": true
 }

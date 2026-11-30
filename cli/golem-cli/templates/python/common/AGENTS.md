@@ -78,14 +78,14 @@ class CounterAgent:
 
 ## Building
 
-- `golem build` — assemble the components
-- `golem deploy` — deploy them
+- `golem --dev-mode build` — assemble the components
+- `golem --dev-mode deploy` — deploy them
 
-The `golem-py-sdk` wheel is not published yet. Build it in a Golem checkout with `cargo make python-sdk-wheel` and set `GOLEM_PYTHON_SDK_WHEEL` to its path.
+The `golem-py-sdk` wheel is not published yet. Build it in a Golem checkout with `cargo make python-sdk-wheel` and set `GOLEM_PYTHON_SDK_WHEEL` to its path. Until then the Python templates exist only in dev mode, so pass the global `--dev-mode` flag to every `golem` command in this application.
 
 ## Running Golem CLI commands non-interactively
 
-In non-interactive contexts (CI, scripts, coding agents) **always pass `--yes` (or `-y`) to mutating commands**, such as `golem build --yes` and `golem deploy --yes`.
+In non-interactive contexts (CI, scripts, coding agents) **always pass `--yes` (or `-y`) to mutating commands**, such as `golem --dev-mode build --yes` and `golem --dev-mode deploy --yes`.
 
 ## Documentation
 

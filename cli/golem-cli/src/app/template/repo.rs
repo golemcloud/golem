@@ -46,6 +46,7 @@ pub struct BuiltinComponentTemplate {
 
 #[derive(Debug)]
 pub struct AppTemplateRepo {
+    dev_mode: bool,
     languages: HashSet<GuestLanguage>,
     templates: GroupedAppTemplates,
     builtin_component_templates: BTreeMap<String, BuiltinComponentTemplate>,
@@ -56,6 +57,7 @@ impl AppTemplateRepo {
         let templates = Self::collect_grouped_templates(dev_mode)?;
         let builtin_component_templates = Self::collect_builtin_component_templates(&templates)?;
         Ok(Self {
+            dev_mode,
             languages: templates.keys().cloned().collect::<HashSet<_>>(),
             templates,
             builtin_component_templates,
@@ -73,6 +75,31 @@ impl AppTemplateRepo {
         referenced_template_names: impl IntoIterator<Item = &'a String>,
     ) -> BTreeSet<GuestLanguage> {
         builtin_template_languages(&self.builtin_component_templates, referenced_template_names)
+    }
+
+    /// Fails with a hint to pass `--dev-mode` when one of the referenced template names is a
+    /// built-in template that exists only in dev mode and the manifests do not declare it.
+    pub fn ensure_builtin_templates_available<'a>(
+        &self,
+        referenced_template_names: impl IntoIterator<Item = &'a String>,
+        declared_template_names: &BTreeSet<String>,
+    ) -> anyhow::Result<()> {
+        if self.dev_mode {
+            return Ok(());
+        }
+        for name in referenced_template_names {
+            if !self.builtin_component_templates.contains_key(name)
+                && !declared_template_names.contains(name)
+                && Self::get(true)?
+                    .builtin_component_templates
+                    .contains_key(name)
+            {
+                bail!(
+                    "The built-in template `{name}` is available only in dev mode; pass the global --dev-mode flag"
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn get(dev_mode: bool) -> anyhow::Result<&'static AppTemplateRepo> {
@@ -183,9 +210,17 @@ impl AppTemplateRepo {
         &self,
         language: GuestLanguage,
     ) -> anyhow::Result<&AppTemplatesForLanguage> {
-        self.templates
-            .get(&language)
-            .ok_or_else(|| anyhow!("No templates are available for {}", language))
+        self.templates.get(&language).ok_or_else(|| {
+            let dev_only = !self.dev_mode
+                && Self::get(true).is_ok_and(|dev| dev.templates.contains_key(&language));
+            if dev_only {
+                anyhow!(
+                    "The {language} templates are available only in dev mode; pass the global --dev-mode flag"
+                )
+            } else {
+                anyhow!("No templates are available for {}", language)
+            }
+        })
     }
 
     fn collect_grouped_templates(dev_mode: bool) -> anyhow::Result<GroupedAppTemplates> {
@@ -437,15 +472,6 @@ mod tests {
                 .keys()
                 .map(|name| name.name())
                 .collect::<BTreeSet<_>>();
-            // The Python SDK supports only primitive synchronous methods so far.
-            if *language == GuestLanguage::Python {
-                assert_eq!(
-                    actual,
-                    BTreeSet::from(["default"]),
-                    "template set for {language}"
-                );
-                continue;
-            }
             let mut expected =
                 BTreeSet::from(["default", "human-in-the-loop", "json", "streaming"]);
             // Go snapshot recovery is not supported.
@@ -474,11 +500,65 @@ mod tests {
                 ("go", GuestLanguage::Go),
                 ("effect", GuestLanguage::Effect),
                 ("moonbit", GuestLanguage::MoonBit),
-                ("python", GuestLanguage::Python),
                 ("rust", GuestLanguage::Rust),
                 ("scala", GuestLanguage::Scala),
                 ("ts", GuestLanguage::TypeScript),
             ])
+        );
+    }
+
+    #[test]
+    fn python_templates_exist_only_in_dev_mode() {
+        let public = AppTemplateRepo::get(false).unwrap();
+        assert!(!public.languages().contains(&GuestLanguage::Python));
+        assert!(!public.builtin_component_templates().contains_key("python"));
+        let python = String::from("python");
+        let rust = String::from("rust");
+        let none = BTreeSet::new();
+        for error in [
+            public.common_template(GuestLanguage::Python).unwrap_err(),
+            public
+                .ensure_builtin_templates_available([&rust, &python], &none)
+                .unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("--dev-mode"), "{error}");
+        }
+        public
+            .ensure_builtin_templates_available([&rust, &String::from("my-template")], &none)
+            .unwrap();
+        // Outside dev mode, `python` is not reserved, so an application may declare its own.
+        let declared = BTreeSet::from([python.clone()]);
+        public
+            .ensure_builtin_templates_available([&rust, &python], &declared)
+            .unwrap();
+
+        let dev = AppTemplateRepo::get(true).unwrap();
+        dev.ensure_builtin_templates_available([&python], &none)
+            .unwrap();
+        // The Python SDK supports only primitive synchronous methods so far.
+        assert_eq!(
+            dev.agent_templates(GuestLanguage::Python)
+                .unwrap()
+                .keys()
+                .map(|name| name.name())
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from(["default"])
+        );
+        assert!(
+            dev.common_template(GuestLanguage::Python)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            dev.component_templates(GuestLanguage::Python)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            dev.builtin_component_templates()
+                .get("python")
+                .map(|template| template.language),
+            Some(GuestLanguage::Python)
         );
     }
 
