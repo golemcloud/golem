@@ -1557,8 +1557,11 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         _bytes: Vec<u8>,
         _context: golem_rust::agentic::SnapshotRestoreContext,
     ) -> Result<Self, String> {
-        if std::env::var("SNAPSHOT_ATTACHMENTS").as_deref() == Ok("load-stdin") {
-            drop(tool_host::create_stdin());
+        match std::env::var("SNAPSHOT_ATTACHMENTS").as_deref() {
+            Ok("load-stdin") => drop(tool_host::create_stdin()),
+            Ok("load-output") => drop(tool_host::create_output()),
+            Ok("load-stream") => drop(closed_raw_stdin()),
+            _ => {}
         }
         Ok(Self {
             retained_output: std::cell::RefCell::new(None),
