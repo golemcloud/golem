@@ -115,12 +115,33 @@ impl SafeDisplay for KeyValueStorageNamespaceRoutedConfig {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", content = "config")]
 pub enum KeyValueStorageCacheConfig {
     Redis(RedisConfig),
     #[serde(untagged)]
     Storage(KeyValueStorageInnerConfig),
+}
+
+impl<'de> Deserialize<'de> for KeyValueStorageCacheConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        if value.get("type").and_then(serde_json::Value::as_str) == Some("Redis") {
+            let config = value
+                .get("config")
+                .ok_or_else(|| serde::de::Error::missing_field("config"))?;
+            RedisConfig::deserialize(config)
+                .map(Self::Redis)
+                .map_err(serde::de::Error::custom)
+        } else {
+            KeyValueStorageInnerConfig::deserialize(value)
+                .map(Self::Storage)
+                .map_err(serde::de::Error::custom)
+        }
+    }
 }
 
 impl SafeDisplay for KeyValueStorageCacheConfig {

@@ -100,6 +100,41 @@ fn redis_is_rejected_for_durable_storage_but_accepted_for_the_cache() {
 }
 
 #[test]
+fn cache_configuration_errors_identify_the_invalid_value_or_backend() {
+    [
+        (
+            json!({"type": "Sqlite", "config": {
+                "database": "cache.db", "max_connections": "ten", "foreign_keys": false,
+            }}),
+            "ten",
+            "u32",
+        ),
+        (
+            json!({"type": "Redis", "config": {
+                "host": "localhost", "port": "bad-port", "database": 0, "tracing": false,
+                "pool_size": 2, "retries": {
+                    "max_attempts": 3, "min_delay": "1ms", "max_delay": "10ms",
+                    "multiplier": 2.0, "max_jitter_factor": null,
+                },
+                "key_prefix": "", "username": null, "password": null, "tls": false,
+            }}),
+            "bad-port",
+            "u16",
+        ),
+        (json!({"type": "Sqlit", "config": {}}), "Sqlit", "Sqlite"),
+        (json!({"type": "Redis"}), "missing field", "config"),
+    ]
+    .into_iter()
+    .for_each(|(cache, invalid, expected)| {
+        let error = serde_json::from_value::<super::KeyValueStorageCacheConfig>(cache)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(invalid), "Missing invalid value in {error}");
+        assert!(error.contains(expected), "Missing expected type in {error}");
+    });
+}
+
+#[test]
 fn the_storage_mode_shows_its_name_and_its_root() {
     let root = || Box::from(std::path::Path::new("/var/lib/golem/agents"));
     assert_eq!(

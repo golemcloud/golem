@@ -24,7 +24,11 @@ Currently Golem provides the following implementations, configurable through the
 | Indexed storage | PostgreSQL, SQLite, multi-SQLite, in-memory |
 | Scheduler storage | PostgreSQL, SQLite, in-memory |
 
-Redis is available only as the cache of namespace-routed key-value storage. The executor rebuilds its cache from the oplog after cache loss. Redis cannot hold oplogs, persistent key-value data or indexed storage. Losing Redis also ends worker-service sessions that use Redis, but does not remove agent state.
+Redis is available only as the cache of namespace-routed key-value storage. The executor rebuilds its cache from the oplog after Redis loss. Redis cannot hold oplogs, persistent key-value data or indexed storage. Losing Redis ends worker-service sessions that use Redis. Losing Redis does not remove agent state.
+
+<Callout type="warning">
+  Do not use a SQLite cache with `KVStoreSqlite` blob storage. This combination can store durable blobs in the cache database.
+</Callout>
 
 ## Blob storage on S3
 
