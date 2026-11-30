@@ -461,6 +461,19 @@ impl TextOutput for PublicOplogEntry {
                     logln(format!("{pad}scope card:        {scope_card_id}"));
                 }
             }
+            PublicOplogEntry::AgentInvocationReturned(params) => {
+                logln(format_message_highlight("INVOKE RETURNED"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                logln(format!(
+                    "{pad}invocation id:     {}",
+                    format_id(&params.invocation_id)
+                ));
+                logln(format!("{pad}output:"));
+                log_typed_schema_value(pad, &params.result);
+            }
             PublicOplogEntry::AgentInvocationFinished(params) => {
                 let variant_label = match &params.result {
                     PublicAgentInvocationResult::AgentInitialization(_) => "initialization",
@@ -2185,7 +2198,7 @@ mod tests {
                     "database",
                     "password",
                     "\"version\":7",
-                    "\"resolvedAt\":\"2023-11-14T22:13:20+00:00\"",
+                    "\"resolvedAt\":\"2023-11-14T22:13:20Z\"",
                     "\"category\":\"api-key\"",
                     "<redacted: quota-token>",
                     "<redacted: permission-card>",

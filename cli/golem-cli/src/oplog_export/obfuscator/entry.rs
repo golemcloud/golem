@@ -1125,6 +1125,7 @@ impl Walker<'_, '_> {
                 local_agent_config,
                 instance_id,
                 never_live,
+                standalone_tool,
             }) => Fields::new()
                 .add(
                     "agentId",
@@ -1184,6 +1185,20 @@ impl Walker<'_, '_> {
                 )
                 .add("instanceId", text(instance_id.to_string()))
                 .add("neverLive", self.boolean(*never_live))
+                .opt(
+                    "standaloneTool",
+                    standalone_tool.as_ref().map(|tool| {
+                        Fields::new()
+                            .add(
+                                "toolName",
+                                self.str_leaf(tool.tool_name.as_str(), Region::Customer),
+                            )
+                            .add("commandPath", self.tok(&tool.command_path))
+                            .add("invocationId", self.tok(&tool.invocation_id))
+                            .add("caller", self.caller(&tool.caller))
+                            .build()
+                    }),
+                )
                 .build(),
             PublicOplogEntry::Start(StartParams {
                 timestamp: _,
@@ -1281,6 +1296,18 @@ impl Walker<'_, '_> {
             }) => Fields::new()
                 .add("invocation", self.invocation(invocation))
                 .add("walletPin", self.tok(wallet_pin))
+                .build(),
+            PublicOplogEntry::AgentInvocationReturned(AgentInvocationReturnedParams {
+                timestamp: _,
+                invocation_id,
+                result,
+                method_name,
+                component_revision,
+            }) => Fields::new()
+                .add("invocationId", self.tok(invocation_id))
+                .add("result", self.customer(result))
+                .opt("methodName", method_name.as_ref().map(|m| text(m.clone())))
+                .add("componentRevision", number(component_revision.get()))
                 .build(),
             PublicOplogEntry::AgentInvocationFinished(AgentInvocationFinishedParams {
                 timestamp: _,

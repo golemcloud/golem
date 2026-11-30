@@ -704,6 +704,9 @@ pub enum GolemCliSubcommand {
     Install {
         /// Archive path, HTTP(S) URL, or oci:// registry reference
         source: String,
+        /// Replace the bundled OCI signer trust store with this PEM public key file
+        #[arg(long, value_name = "PATH")]
+        trust_store: Option<PathBuf>,
     },
     /// Preview a package's OCI manifest digest and omitted exports without contacting a server
     Publish {
@@ -1486,10 +1489,10 @@ pub mod tool {
     #[derive(Debug, Args)]
     #[command(group(ArgGroup::new("target").required(true).multiple(false).args(["agent", "component"])))]
     pub struct ToolInvokeArgs {
-        /// Existing agent; for --lookup use the receipt's agent ID
+        /// Existing agent
         #[arg(long)]
         pub agent: Option<RawAgentId>,
-        /// Component used to create a fresh ephemeral invocation owner without constructing an agent
+        /// Component used as the baseline of a standalone tool invocation
         #[arg(long)]
         pub component: Option<ComponentName>,
         /// Deployed tool name
@@ -1513,15 +1516,12 @@ pub mod tool {
         #[arg(long, requires = "stderr")]
         pub stderr_output: Option<std::path::PathBuf>,
         /// Enqueue without waiting
-        #[arg(long, conflicts_with_all = ["lookup", "stdin", "stdout", "output", "stderr", "stderr_output"])]
+        #[arg(long, conflicts_with_all = ["stdin", "stdout", "output", "stderr", "stderr_output"])]
         pub trigger: bool,
-        /// Look up the receipt's final invocation UUID and owner without starting execution or input
-        #[arg(long, conflicts_with_all = ["trigger", "schedule_at", "stdin", "stdout", "output", "stderr", "stderr_output"])]
-        pub lookup: bool,
         /// Schedule execution at an RFC 3339 timestamp
         #[arg(long, requires = "trigger", conflicts_with_all = ["stdin", "stdout", "output", "stderr", "stderr_output"])]
         pub schedule_at: Option<Timestamp>,
-        /// Request seed; `-` generates a fresh seed. With --lookup, the receipt's final invocation UUID
+        /// Idempotency key; `-` generates a fresh key
         #[arg(long, short)]
         pub idempotency_key: Option<IdempotencyKey>,
     }
@@ -1854,9 +1854,12 @@ pub mod worker {
             /// size, 50), from the selected components in the order of their names. On a server
             /// whose indexed storage is Redis, `--max-count` is a target: Redis `SCAN` treats its
             /// count as a hint, so a page can have more agents. The output has the `cursor` of the
-            /// next page when there can be more agents; pass it back as `--scan-cursor`. A page
-            /// ends early when the server's scan budget ends a component's scan, so a page with a
-            /// cursor can have fewer agents, or none.
+            /// next page when there can be more agents; pass it back as `--scan-cursor`. One page
+            /// shares one scan budget of the server across its agent types: it makes at most the
+            /// server's configured number of page calls, each with a share of the keys of the
+            /// budget, within the server's scan time. So a page with a cursor can have fewer
+            /// agents, or none; follow the cursor. A page call is not retried: a page that failed
+            /// can be read again with the same cursor.
             ///
             /// Mutually exclusive with `--refresh`.
             #[arg(long, conflicts_with = "refresh")]
@@ -2764,12 +2767,12 @@ pub mod invocation {
 
     #[derive(Debug, Args)]
     pub struct InvocationSelector {
-        /// Invocation ID, `<agent ID>.<UUID>`, as listed by
-        /// `invocation list`. It is resolved in the current environment; select another one with
+        /// Invocation ID, `<agent ID>.<UUID>` or `<tool name>.<UUID>`.
+        /// It is resolved in the current environment; select another one with
         /// `--environment`. Mutually exclusive with `--agent` and `--idempotency-key`.
         #[arg(
-            required_unless_present = "agent",
-            conflicts_with_all = ["agent", "idempotency_key", "method"]
+            required_unless_present_any = ["agent", "tool"],
+            conflicts_with_all = ["agent", "tool", "idempotency_key", "method", "command"]
         )]
         pub invocation_id: Option<String>,
         /// The agent that received the invocation; requires `--idempotency-key`
@@ -2781,8 +2784,14 @@ pub mod invocation {
             verbatim_doc_comment,
         )]
         pub agent: Option<RawAgentId>,
-        /// The idempotency key the invocation was made with; requires `--agent`
-        #[arg(long, requires = "agent")]
+        /// The tool; with `--agent`, finds invocations hosted on that agent
+        #[arg(long, requires = "idempotency_key", conflicts_with = "method")]
+        pub tool: Option<String>,
+        /// The tool command path, for example `x y`; without it, finds every matching command
+        #[arg(long, requires = "tool")]
+        pub command: Option<String>,
+        /// The idempotency key the invocation was made with
+        #[arg(long)]
         pub idempotency_key: Option<String>,
         /// The method or `tool:<tool>/<command path>`, when the same key was used for more than
         /// one operation on the agent
@@ -3738,9 +3747,7 @@ mod test {
             &["--trigger", "--stdin", "-"][..],
             &["--trigger", "--stdout"][..],
             &["--trigger", "--stderr"][..],
-            &["--lookup", "--input", "{}"][..],
-            &["--lookup", "--stdin", "-"][..],
-            &["--lookup", "--stderr-output", "errors.bin"][..],
+            &["--lookup"][..],
             &["--output", "result.bin"][..],
             &["--stderr-output", "errors.bin"][..],
         ] {
