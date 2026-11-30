@@ -36,7 +36,6 @@ use crate::sdk_overrides::sdk_overrides;
 use anyhow::{Context as AnyhowContext, anyhow, bail};
 use camino::{Utf8Path, Utf8PathBuf};
 use golem_common::model::component::ComponentName;
-use sha2::{Digest, Sha256};
 use std::path::Path;
 use tokio::process::Command;
 use wasm_rquickjs::{EmbeddingMode, JsModuleSpec};
@@ -94,7 +93,7 @@ async fn execute_assemble_python(
              `cargo make python-sdk-wheel` in a Golem checkout"
         )
     })?;
-    let wheel_digest = format!("{:x}", Sha256::digest(wheel_bytes));
+    let wheel_digest = blake3::hash(&wheel_bytes).to_hex().to_string();
 
     let source_files = python_source_files(source_dir.as_std_path());
 

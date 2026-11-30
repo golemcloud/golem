@@ -257,7 +257,7 @@ pub struct AssemblePythonCommandMarkerHash<'a> {
     /// The files of the source directory, so that removing or renaming one
     /// reruns the assembly.
     pub source_files: &'a [String],
-    /// The SHA-256 of the SDK wheel, which contains the SDK sources and the
+    /// The BLAKE3 hash of the SDK wheel, which contains the SDK sources and the
     /// prepared runtime and bindings.
     pub sdk_wheel: &'a str,
     pub prepared_identity: &'a str,
