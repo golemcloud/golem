@@ -46,7 +46,7 @@ use golem_common::model::card::{
 use golem_common::model::component::{
     AgentFilePermissions, AgentTypeInitialPermissions, AgentTypeProvisionConfigCreation,
     AgentTypeProvisionConfigUpdate, CanonicalFilePath, ComponentDto, ComponentId,
-    ComponentRevision, PluginInstallation, PluginPriority,
+    ComponentRevision, ComponentUpdate, PluginInstallation, PluginPriority,
 };
 use golem_common::schema::{
     FromSchema, IntoSchema, SchemaValue, TypedSchemaValue, try_into_typed_schema_value,
@@ -59,11 +59,17 @@ use golem_common::model::agent::{
 use golem_common::model::deployment::{
     CurrentDeployment, DeploymentCreation, DeploymentPlan, DeploymentRevision, DeploymentVersion,
 };
+use golem_common::model::diff::{self, Hashable};
 use golem_common::model::domain_registration::{Domain, DomainRegistrationCreation};
-use golem_common::model::environment::{Environment, EnvironmentId};
+use golem_common::model::environment::{Environment, EnvironmentId, EnvironmentUpdate};
 use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
+use golem_common::model::environment_tool_grant::EnvironmentToolGrantWithDetails;
+use golem_common::model::environment_tool_middleware_grant::EnvironmentToolMiddlewareGrantWithDetails;
 use golem_common::model::oplog::PublicOplogEntryWithIndex;
-use golem_common::model::tool::{ToolBindingInput, ToolName};
+use golem_common::model::tool::{RemoteToolDeployment, ToolBindingInput, ToolName};
+use golem_common::model::tool_middleware::{
+    RemoteToolMiddlewareDeployment, ToolMiddlewareInstallation,
+};
 use golem_common::model::{AgentFilter, AgentStatus, IdempotencyKey, OplogIndex, ScanCursor};
 use golem_service_base::error::worker_executor::{InterruptKind, WorkerExecutorError};
 use std::collections::{BTreeMap, HashMap};
@@ -132,6 +138,160 @@ pub fn deployment_from_plan(plan: &DeploymentPlan, version: &str) -> DeploymentC
         environment_tool_middleware_bindings: Default::default(),
         agent_tool_middleware_bindings: Default::default(),
         replace_incompatible_agent_secrets: false,
+    }
+}
+
+/// A deployment of the environment that `plan` describes, built together with its hash input:
+/// each part goes into the request and into the hash input, so the expected hash matches the
+/// request.
+pub struct DeploymentBuilder {
+    creation: DeploymentCreation,
+    hash_input: diff::Deployment,
+}
+
+impl DeploymentBuilder {
+    /// Starts from `deployment_from_plan(plan, version)` and `plan.to_diffable()`.
+    pub fn from_plan(plan: &DeploymentPlan, version: &str) -> Self {
+        Self {
+            creation: deployment_from_plan(plan, version),
+            hash_input: plan.to_diffable(),
+        }
+    }
+
+    /// Publishes the tool: adds it to `publish_tools` and to the hash input's `published_tools`.
+    pub fn publish_tool(mut self, name: &ToolName) -> Self {
+        self.creation.publish_tools.push(name.clone());
+        self.hash_input.published_tools.insert(name.to_string());
+        self
+    }
+
+    /// Deploys the granted release as `request` describes. The hash input comes from the grant's
+    /// release and owner and from the request's provision and agent bindings. Panics when the
+    /// request has an environment binding or component bindings: the builder supports only agent
+    /// bindings.
+    pub fn remote_tool(
+        mut self,
+        grant: &EnvironmentToolGrantWithDetails,
+        request: RemoteToolDeployment,
+    ) -> Self {
+        assert!(
+            request.environment_binding.is_none() && request.component_bindings.is_empty(),
+            "DeploymentBuilder::remote_tool supports only agent bindings"
+        );
+        let hash_input = diff::RemoteToolDeployment {
+            release_id: grant.release.id,
+            version: grant.release.version.clone(),
+            source_digest: grant.release.source_digest,
+            owner_account_id: grant.release_owner.id,
+            owner_account_email: grant.release_owner.email.clone(),
+            metadata_version: grant.release.metadata_version.clone(),
+            metadata_digest: grant.release.metadata_digest,
+            provision: (&request.provision).into(),
+            component_bindings: BTreeMap::new(),
+            bindings: request
+                .agent_bindings
+                .iter()
+                .filter_map(|(agent, binding)| {
+                    diff::effective_tool_binding(None, Some(binding))
+                        .map(|(effective, _)| (agent.clone(), effective))
+                })
+                .collect(),
+            environment_middleware_binding: None,
+            component_middleware_bindings: BTreeMap::new(),
+            agent_middleware_bindings: request
+                .agent_bindings
+                .iter()
+                .map(|(agent, binding)| {
+                    (
+                        agent.clone(),
+                        diff::ToolMiddlewareBindingInput::from(binding),
+                    )
+                })
+                .collect(),
+        };
+        self.hash_input
+            .remote_tools
+            .insert(request.name.to_string(), hash_input.into());
+        self.creation.remote_tools.push(request);
+        self
+    }
+
+    /// The hash of the remote tool `name` in the hash input: the hash that the deployment
+    /// summary reports for the remote tool of that name.
+    pub fn remote_tool_hash(&self, name: &ToolName) -> anyhow::Result<diff::Hash> {
+        Ok(self
+            .hash_input
+            .remote_tools
+            .get(name.as_str())
+            .with_context(|| format!("the deployment has no remote tool {name}"))?
+            .hash()?)
+    }
+
+    /// Deploys the granted middleware release.
+    pub fn remote_middleware(
+        mut self,
+        grant: &EnvironmentToolMiddlewareGrantWithDetails,
+        request: RemoteToolMiddlewareDeployment,
+    ) -> Self {
+        self.hash_input.remote_tool_middleware_deployments.insert(
+            request.name.to_string(),
+            diff::RemoteToolMiddlewareDeployment::from_metadata(
+                &grant.release,
+                grant.release_owner.id,
+                grant.release_owner.email.clone(),
+                request.provision.clone(),
+            )
+            .into(),
+        );
+        self.creation.remote_tool_middlewares.push(request);
+        self
+    }
+
+    /// Installs the middleware for every tool.
+    pub fn universal_middleware(mut self, installation: ToolMiddlewareInstallation) -> Self {
+        self.creation.universal_tool_middlewares.push(installation);
+        self
+    }
+
+    /// The request, with `expected_deployment_hash` set to the hash of the hash input. The hash
+    /// input's universal middlewares become exactly the request's. Remote tools and remote
+    /// middlewares are inserted over the plan's entries of the same name.
+    pub fn build(mut self) -> anyhow::Result<DeploymentCreation> {
+        self.hash_input.universal_tool_middlewares =
+            self.creation.universal_tool_middlewares.clone();
+        self.creation.expected_deployment_hash = self.hash_input.hash()?;
+        Ok(self.creation)
+    }
+}
+
+/// A component update at `current_revision` that changes nothing; a base for struct-update
+/// syntax.
+pub fn component_update(current_revision: ComponentRevision) -> ComponentUpdate {
+    ComponentUpdate {
+        current_revision,
+        package_metadata: None,
+        config_schema: None,
+        component_provision_config: None,
+        agent_types: None,
+        agent_type_provision_config_updates: None,
+        tools: None,
+        tool_deployment_config_updates: None,
+        tool_middlewares: None,
+        tool_middleware_provision_config_updates: None,
+        allow_incompatible_config: false,
+    }
+}
+
+/// An update of `environment` at its current revision that changes nothing; a base for
+/// struct-update syntax.
+pub fn environment_update(environment: &Environment) -> EnvironmentUpdate {
+    EnvironmentUpdate {
+        current_revision: environment.revision,
+        name: None,
+        compatibility_check: None,
+        tool_compatibility_mode: None,
+        version_check: None,
+        security_overrides: None,
     }
 }
 

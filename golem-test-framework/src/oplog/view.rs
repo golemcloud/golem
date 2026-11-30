@@ -19,7 +19,8 @@ use anyhow::{anyhow, ensure};
 use golem_common::model::InvocationId;
 use golem_common::model::durable_stream::{StreamSessionRecord, StreamTerminalRecord};
 use golem_common::model::oplog::{
-    OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
+    OplogIndex, PublicAgentEntityKind, PublicAgentInvocation, PublicEntityInvocationContext,
+    PublicOplogEntry, PublicOplogEntryAttribution, PublicOplogEntryWithIndex,
 };
 use golem_common::schema::FromSchema;
 
@@ -78,6 +79,24 @@ pub trait OplogView {
 
     /// The `AgentInvocationStarted` entries of every invocation, in oplog order.
     fn invocation_starts(&self) -> Vec<&PublicOplogEntryWithIndex>;
+
+    /// The `golem::entity::invoke` `Start` entries that the entity of this kind and name
+    /// executes, in oplog order.
+    fn entity_starts(
+        &self,
+        kind: PublicAgentEntityKind,
+        name: &str,
+    ) -> Vec<&PublicOplogEntryWithIndex>;
+
+    /// The `entity_starts` of the entity of `kind` and `name` whose immediate parent entity
+    /// invocation is of `parent_kind` and `parent_name`, in oplog order.
+    fn entity_starts_with_parent(
+        &self,
+        kind: PublicAgentEntityKind,
+        name: &str,
+        parent_kind: PublicAgentEntityKind,
+        parent_name: &str,
+    ) -> Vec<&PublicOplogEntryWithIndex>;
 
     /// The index of the last entry that `predicate` accepts.
     fn last_index_of(&self, predicate: impl Fn(&PublicOplogEntry) -> bool) -> Option<OplogIndex>;
@@ -140,6 +159,34 @@ impl OplogView for [PublicOplogEntryWithIndex] {
     fn invocation_starts(&self) -> Vec<&PublicOplogEntryWithIndex> {
         self.iter()
             .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
+            .collect()
+    }
+
+    fn entity_starts(
+        &self,
+        kind: PublicAgentEntityKind,
+        name: &str,
+    ) -> Vec<&PublicOplogEntryWithIndex> {
+        self.iter()
+            .filter(|entry| entity_start_context(entry, kind, name).is_some())
+            .collect()
+    }
+
+    fn entity_starts_with_parent(
+        &self,
+        kind: PublicAgentEntityKind,
+        name: &str,
+        parent_kind: PublicAgentEntityKind,
+        parent_name: &str,
+    ) -> Vec<&PublicOplogEntryWithIndex> {
+        self.iter()
+            .filter(|entry| {
+                entity_start_context(entry, kind, name).is_some_and(|context| {
+                    context.ancestors.last().is_some_and(|parent| {
+                        parent.entity.kind == parent_kind && parent.entity.name == parent_name
+                    })
+                })
+            })
             .collect()
     }
 
@@ -289,6 +336,25 @@ impl OplogView for [PublicOplogEntryWithIndex] {
     }
 }
 
+/// The entity attribution of `entry` when it is a `golem::entity::invoke` `Start` that the
+/// entity of `kind` and `name` executes.
+fn entity_start_context<'a>(
+    entry: &'a PublicOplogEntryWithIndex,
+    kind: PublicAgentEntityKind,
+    name: &str,
+) -> Option<&'a PublicEntityInvocationContext> {
+    let PublicOplogEntry::Start(start) = &entry.entry else {
+        return None;
+    };
+    let PublicOplogEntryAttribution::Entity(context) = &entry.attribution else {
+        return None;
+    };
+    (start.function_name == "golem::entity::invoke"
+        && context.invocation.entity.kind == kind
+        && context.invocation.entity.name == name)
+        .then_some(context)
+}
+
 /// The invocation ID an `AgentInvocationStarted` carries, when its kind has one.
 pub(crate) fn started_invocation_id(invocation: &PublicAgentInvocation) -> Option<&InvocationId> {
     match invocation {
@@ -324,5 +390,91 @@ fn describe_entry(entry: &PublicOplogEntry) -> String {
             params.method_name.as_deref().unwrap_or("?")
         ),
         other => other.entry_type().to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OplogView;
+    use golem_common::model::Timestamp;
+    use golem_common::model::oplog::public_oplog_entry::StartParams;
+    use golem_common::model::oplog::{
+        DurableFunctionType, OplogIndex, PublicAgentEntity, PublicAgentEntityKind,
+        PublicEntityCallMode, PublicEntityInvocation, PublicEntityInvocationContext,
+        PublicOplogEntry, PublicOplogEntryAttribution, PublicOplogEntryWithIndex,
+    };
+    use test_r::test;
+
+    fn invocation(kind: PublicAgentEntityKind, name: &str) -> PublicEntityInvocation {
+        PublicEntityInvocation {
+            entity: PublicAgentEntity {
+                kind,
+                name: name.to_string(),
+            },
+            start_index: OplogIndex::from_u64(1),
+            call_mode: PublicEntityCallMode::Synchronous,
+            operation: None,
+        }
+    }
+
+    fn entity_start(
+        index: u64,
+        entity: PublicEntityInvocation,
+        ancestors: Vec<PublicEntityInvocation>,
+    ) -> PublicOplogEntryWithIndex {
+        PublicOplogEntryWithIndex {
+            oplog_index: OplogIndex::from_u64(index),
+            attribution: PublicOplogEntryAttribution::entity(PublicEntityInvocationContext {
+                invocation: entity,
+                ancestors,
+            }),
+            entry: PublicOplogEntry::Start(StartParams {
+                timestamp: Timestamp::now_utc(),
+                parent_start_index: None,
+                function_name: "golem::entity::invoke".into(),
+                invocation_id: None,
+                observational_owner: None,
+                driver: None,
+                request: None,
+                durable_function_type: DurableFunctionType::WriteRemote.into(),
+                span_started: None,
+                denial: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn entity_starts_with_parent_checks_only_the_immediate_parent() {
+        let tool = || invocation(PublicAgentEntityKind::Tool, "write-file");
+        let policy = || invocation(PublicAgentEntityKind::ToolMiddleware, "path-policy");
+        let other = || invocation(PublicAgentEntityKind::ToolMiddleware, "audit");
+        let oplog = [
+            entity_start(1, tool(), vec![policy()]),
+            entity_start(2, tool(), vec![policy(), other()]),
+            entity_start(3, other(), vec![policy()]),
+        ];
+
+        let starts = oplog.entity_starts(PublicAgentEntityKind::Tool, "write-file");
+        assert_eq!(
+            starts
+                .iter()
+                .map(|entry| entry.oplog_index)
+                .collect::<Vec<_>>(),
+            vec![OplogIndex::from_u64(1), OplogIndex::from_u64(2)]
+        );
+
+        let with_parent = oplog.entity_starts_with_parent(
+            PublicAgentEntityKind::Tool,
+            "write-file",
+            PublicAgentEntityKind::ToolMiddleware,
+            "path-policy",
+        );
+        assert_eq!(
+            with_parent
+                .iter()
+                .map(|entry| entry.oplog_index)
+                .collect::<Vec<_>>(),
+            vec![OplogIndex::from_u64(1)]
+        );
     }
 }
