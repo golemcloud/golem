@@ -1,4 +1,6 @@
-use super::{assert_invocation_receipt, assert_no_invocation_receipt};
+use super::{
+    assert_invocation_receipt, assert_no_invocation_receipt, assert_varies_on_credentials,
+};
 use crate::custom_api::http_test_context::{
     HttpTestContext, per_database_test_context, streaming_body,
 };
@@ -148,13 +150,7 @@ async fn router_files_and_responses_apply_cache_policy(
             "{path}"
         );
         if !authenticated {
-            let vary = response.headers()["vary"].to_str()?;
-            for name in ["Authorization", "Cookie", "Golem-Token"] {
-                assert!(
-                    vary.split(',')
-                        .any(|token| token.trim().eq_ignore_ascii_case(name))
-                );
-            }
+            assert_varies_on_credentials(response.headers(), path);
         }
         if path.contains("cache-") {
             let vary = response.headers()["vary"].to_str()?;

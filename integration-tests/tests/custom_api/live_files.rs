@@ -1,5 +1,5 @@
-use super::SelectorRoute;
 use super::http_test_context::HttpTestContext;
+use super::{SelectorRoute, assert_varies_on_credentials};
 use flate2::{Compression, write::GzEncoder};
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     GetFileContentsResponse, get_file_contents_response,
@@ -504,13 +504,7 @@ async fn mounted_live_file_responses_apply_ranges_conditions_and_denials(
         let response = request.send().await?;
         assert_eq!(response.status(), status, "{suffix}");
         assert_eq!(response.headers()["cache-control"], "no-store");
-        let vary = response.headers()["vary"].to_str()?;
-        for name in ["Authorization", "Cookie", "Golem-Token"] {
-            assert!(
-                vary.split(',')
-                    .any(|token| token.trim().eq_ignore_ascii_case(name))
-            );
-        }
+        assert_varies_on_credentials(response.headers(), &format!("/files/{suffix}"));
         assert_eq!(
             response.headers()["access-control-allow-origin"],
             "https://allowed.test"

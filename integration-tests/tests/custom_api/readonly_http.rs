@@ -29,14 +29,17 @@
 //! - Anonymous responses vary on credential headers independently of principal usage
 //! - Authenticated responses are private and require revalidation
 
-use super::{assert_invocation_receipt, assert_json_content_type, assert_no_invocation_receipt};
+use super::{
+    assert_invocation_receipt, assert_json_content_type, assert_no_invocation_receipt,
+    assert_varies_on_credentials,
+};
 use crate::custom_api::http_test_context::{HttpTestContext, per_database_test_context};
 use golem_common::model::oplog::PublicOplogEntry;
 use golem_common::model::{AgentId, OplogIndex, OwnedAgentId};
 use golem_test_framework::config::EnvBasedTestDependencies;
 use golem_test_framework::dsl::TestDsl;
 use pretty_assertions::assert_eq;
-use reqwest::header::{CACHE_CONTROL, CONTENT_LENGTH, ETAG, HeaderValue, IF_NONE_MATCH, VARY};
+use reqwest::header::{CACHE_CONTROL, CONTENT_LENGTH, ETAG, HeaderValue, IF_NONE_MATCH};
 use test_r::define_matrix_dimension;
 use test_r::{inherit_test_dep, test};
 
@@ -86,15 +89,6 @@ fn etag_agent_and_index(
         OwnedAgentId::new(agent.env_id, &AgentId(agent_id.parse()?)),
         index.parse()?,
     ))
-}
-
-/// True if `header_value` contains `token` as a complete comma-separated
-/// entry, case-insensitive. Used for `Vary` assertions so that an entry like
-/// `X-Authorization-Mode` cannot satisfy a check for `Authorization`.
-fn header_has_token(header_value: &str, token: &str) -> bool {
-    header_value
-        .split(',')
-        .any(|part| part.trim().eq_ignore_ascii_case(token))
 }
 
 #[test]
@@ -387,13 +381,7 @@ async fn h4_anonymous_request_without_credentials_is_public_with_vary(
         "an anonymous UntilWrite read must emit `public, no-cache`"
     );
 
-    let vary = header_str(response.headers().get(VARY)).unwrap_or("");
-    for credential in ["Authorization", "Cookie", "Golem-Token"] {
-        assert!(
-            header_has_token(vary, credential),
-            "missing {credential}: {vary}"
-        );
-    }
+    assert_varies_on_credentials(response.headers(), "the anonymous read without credentials");
 
     Ok(())
 }
@@ -421,14 +409,7 @@ async fn h4_anonymous_principal_aware_read_is_public_and_varies_on_credentials(
         "anonymous UntilWrite read must emit `public, no-cache`"
     );
 
-    let vary = header_str(response.headers().get(VARY))
-        .expect("expected Vary header for principal-aware read");
-    for credential in ["Authorization", "Cookie", "Golem-Token"] {
-        assert!(
-            header_has_token(vary, credential),
-            "missing {credential}: {vary}"
-        );
-    }
+    assert_varies_on_credentials(response.headers(), "the anonymous principal-aware read");
 
     Ok(())
 }
@@ -459,13 +440,7 @@ async fn h4_an_unverified_credential_leaves_the_read_public_and_varying_on_crede
         "a credential that the route does not verify leaves the caller anonymous: `public, no-cache`"
     );
 
-    let vary = header_str(response.headers().get(VARY)).expect("expected Vary header");
-    for credential in ["Authorization", "Cookie", "Golem-Token"] {
-        assert!(
-            header_has_token(vary, credential),
-            "missing {credential}: {vary}"
-        );
-    }
+    assert_varies_on_credentials(response.headers(), "the read with an unverified credential");
 
     Ok(())
 }

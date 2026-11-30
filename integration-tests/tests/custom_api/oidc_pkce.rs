@@ -6,6 +6,7 @@
 //
 //     http://license.golem.cloud/LICENSE
 
+use super::assert_varies_on_credentials;
 use crate::custom_api::http_test_context::HttpTestContext;
 use golem_client::api::RegistryServiceClient;
 use golem_common::model::http_api_deployment::{
@@ -453,7 +454,10 @@ async fn readonly_cache_varies_when_valid_bearer_principal_changes(
                 cross_principal.headers()[reqwest::header::ETAG],
                 *first_etag
             );
-            assert_credential_vary(cross_principal.headers());
+            assert_varies_on_credentials(
+                cross_principal.headers(),
+                &format!("the cross-principal read of {subject}"),
+            );
             assert_eq!(
                 cross_principal.json::<Value>().await?["value"]["ref"]["subject"],
                 subject
@@ -494,28 +498,12 @@ async fn readonly_cache_varies_when_valid_bearer_principal_changes(
             cached.headers()[reqwest::header::CACHE_CONTROL],
             "private, no-cache"
         );
-        for headers in [&headers, cached.headers()] {
-            assert_credential_vary(headers);
-        }
+        assert_varies_on_credentials(&headers, &format!("the read of {subject}"));
+        assert_varies_on_credentials(cached.headers(), &format!("the revalidation of {subject}"));
         assert!(cached.bytes().await?.is_empty());
         if first_etag.is_none() {
             first_etag = Some(etag);
         }
     }
     Ok(())
-}
-
-fn assert_credential_vary(headers: &reqwest::header::HeaderMap) {
-    let vary: Vec<_> = headers
-        .get_all(reqwest::header::VARY)
-        .iter()
-        .flat_map(|value| value.to_str().unwrap().split(',').map(str::trim))
-        .collect();
-    for credential in ["Authorization", "Cookie", "Golem-Token"] {
-        assert!(
-            vary.iter()
-                .any(|name| name.eq_ignore_ascii_case(credential)),
-            "missing Vary: {credential}"
-        );
-    }
 }

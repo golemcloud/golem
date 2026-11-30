@@ -28,6 +28,7 @@ mod readonly_http;
 mod stream_requests;
 
 use golem_test_framework::config::EnvBasedTestDependencies;
+use reqwest::header::{HeaderMap, VARY};
 use std::fmt::Display;
 use test_r::inherit_test_dep;
 
@@ -111,6 +112,37 @@ async fn json_body(
     pretty_assertions::assert_eq!(response.status(), status);
     assert_json_content_type(&response);
     Ok(response.json().await?)
+}
+
+/// The request headers that carry a credential. A response whose content can depend on the caller
+/// must vary on all of them.
+pub const CREDENTIAL_HEADERS: [&str; 3] = ["Authorization", "Cookie", "Golem-Token"];
+
+/// Asserts that the `Vary` headers of the response `what` name every [`CREDENTIAL_HEADERS`] entry.
+///
+/// Several `Vary` headers form one comma-separated list. Each credential must match a whole
+/// entry of that list, case-insensitive, so an entry like `X-Authorization-Mode` does not
+/// satisfy `Authorization`. A `Vary` value that is not UTF-8 panics.
+pub fn assert_varies_on_credentials(headers: &HeaderMap, what: &str) {
+    let values: Vec<&str> = headers
+        .get_all(VARY)
+        .iter()
+        .map(|value| value.to_str().unwrap())
+        .collect();
+    assert!(!values.is_empty(), "{what}: missing Vary header");
+    let tokens: Vec<&str> = values
+        .iter()
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .collect();
+    for credential in CREDENTIAL_HEADERS {
+        assert!(
+            tokens
+                .iter()
+                .any(|token| token.eq_ignore_ascii_case(credential)),
+            "{what}: Vary does not name {credential}: {tokens:?}"
+        );
+    }
 }
 
 fn assert_no_invocation_receipt(response: &reqwest::Response) {
