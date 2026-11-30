@@ -300,6 +300,7 @@ fn standalone_tool_create(caller: Caller) -> OplogEntry {
         command_path: vec!["search".to_string()],
         invocation_id: InvocationId(Uuid::from_u128(0x7)),
         caller: caller.clone(),
+        activation: tool_activation(),
     };
     create_entry(caller, Some(Box::new(tool)))
 }
