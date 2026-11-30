@@ -2128,7 +2128,7 @@ mod tests {
 
     fn conformance_corpus() -> Value {
         serde_json::from_str(include_str!(
-            "../../../../../test-data/reflection-conformance/v1.json"
+            "../../../../../test-data/schema-conformance/model-v1.json"
         ))
         .expect("valid reflection conformance corpus")
     }
