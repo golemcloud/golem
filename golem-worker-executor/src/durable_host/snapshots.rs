@@ -15,6 +15,27 @@
 use super::*;
 use crate::golem_started::GolemStartedWork;
 
+/// The text of a failed snapshot hook. A read-only violation names the hook and the host function
+/// that it refused, so the failure says which call the hook must not make.
+pub(crate) fn snapshot_hook_error_text(
+    error: &golem_common::model::oplog::AgentError,
+    stderr: &str,
+) -> String {
+    match error {
+        golem_common::model::oplog::AgentError::ReadOnlyViolation(
+            golem_common::model::oplog::ReadOnlyViolationError {
+                method,
+                host_function,
+            },
+        ) => golem_service_base::error::worker_executor::GolemSpecificWasmTrap::WorkerReadOnlyViolation {
+            method: method.clone(),
+            host_function: host_function.clone(),
+        }
+        .to_string(),
+        _ => error.to_string(stderr),
+    }
+}
+
 impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// Best-effort mid-invocation clean status checkpoint. Called from `end_durable_function` after
     /// it commits, so the worker's `last_known_status` reflects the committed tip. Writes a
@@ -211,7 +232,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                     .get_public_state()
                     .event_service()
                     .get_last_invocation_errors();
-                let error = error.to_string(&stderr);
+                let error = snapshot_hook_error_text(&error, &stderr);
                 Err(ManualLoadResult::Failed(format!(
                     "Manual update failed to load snapshot: {error}"
                 )))
@@ -540,7 +561,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                     .get_public_state()
                     .event_service()
                     .get_last_invocation_errors();
-                let error = error.to_string(&stderr);
+                let error = snapshot_hook_error_text(&error, &stderr);
                 Some((
                     format!("Snapshot recovery failed to load snapshot: {error}"),
                     provenance,

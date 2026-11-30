@@ -1,8 +1,10 @@
 use super::*;
+use crate::durable_host::snapshots::snapshot_hook_error_text;
 use crate::golem_started::GolemStartedWork;
-use golem_common::model::InvocationId;
+use crate::model::event::InternalWorkerEvent;
 use golem_common::model::caller::Caller;
 use golem_common::model::oplog::UpdateFailureClass;
+use golem_common::model::{InvocationId, LogLevel};
 
 impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
     /// Waits, before this generation, with `mark`, ends for the automatic update at the head of
@@ -401,7 +403,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                 // after an out-of-memory invocation; on this instance the next save traps at once.
                 // Other failures of the save hook would repeat, so the instance stays.
                 let out_of_memory = error == AgentError::OutOfMemory;
-                let error = error.to_string(&stderr);
+                let error = snapshot_hook_error_text(&error, &stderr);
                 Err(
                     match self
                         .fail_update(
@@ -585,21 +587,32 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             .await;
 
         if let Some(outcome) = periodic_snapshot_failure_outcome(&result) {
-            match &result {
+            let message = match &result {
                 Ok(
                     InvokeResult::Failed { error, .. } | InvokeResult::MethodFailed { error, .. },
                 ) => {
-                    warn!(
-                        "Periodic snapshot save function failed: {error:?}; restarting worker to recover the store"
-                    );
+                    let stderr = self
+                        .store
+                        .data()
+                        .get_public_state()
+                        .event_service()
+                        .get_last_invocation_errors();
+                    let error = snapshot_hook_error_text(error, &stderr);
+                    format!("Periodic snapshot save function failed: {error}")
                 }
-                Err(err) => {
-                    warn!(
-                        "Periodic snapshot save invocation error: {err}; restarting worker to recover the store"
-                    );
-                }
+                Err(err) => format!("Periodic snapshot save invocation error: {err}"),
                 _ => unreachable!(),
-            }
+            };
+            warn!("{message}; restarting worker to recover the store");
+            // The agent's event stream says why the period wrote no snapshot.
+            self.store
+                .data()
+                .get_public_state()
+                .event_service()
+                .emit_event(
+                    InternalWorkerEvent::log(LogLevel::Warn, "save-snapshot", &message, None),
+                    true,
+                );
 
             return Err(outcome);
         }

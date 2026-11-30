@@ -213,6 +213,26 @@ struct SnapshotFallback {
     loaded: OplogIndex,
 }
 
+/// Waits for the log event that says why a periodic save wrote no snapshot, and gives its message.
+pub(crate) async fn periodic_snapshot_save_failure(
+    events: &mut UnboundedReceiver<LogEvent>,
+) -> String {
+    within(SNAPSHOT_TIMEOUT, "the periodic save failure", async {
+        while let Some(event) = events.recv().await {
+            if let Ok(AgentEvent::Log {
+                context, message, ..
+            }) = AgentEvent::try_from(event)
+                && context == "save-snapshot"
+            {
+                return message;
+            }
+        }
+        panic!("Worker event stream ended before the periodic save failure");
+    })
+    .await
+    .expect("Timed out waiting for the periodic save failure")
+}
+
 /// Expects the recovery to reject the snapshot at one index with `expected_error` and then to
 /// load the snapshot at another index.
 async fn snapshot_recovery_fell_back(
@@ -2751,9 +2771,16 @@ async fn snapshot_load_rejects_and_falls_back(
     let executor = executor.restart(Teardown::Drop).await?;
     let mut events = executor.capture_output(&worker_id).await?;
     executor.resume(&worker_id, false).await?;
+    let host_function = match mode {
+        "write" => "golem::api::create_promise",
+        "http" => "http::client::send",
+        _ => "golem::rpc::wasm-rpc::upsert",
+    };
     let fallback = snapshot_recovery_fell_back(
         &mut events,
-        "Read-only agent method attempted a side effect",
+        &format!(
+            "Read-only agent method 'load-snapshot' attempted side effect via '{host_function}'"
+        ),
     )
     .await;
     assert_eq!(
@@ -2816,7 +2843,8 @@ async fn snapshot_load_rejects_and_falls_back(
 }
 
 /// The periodic save hook runs read-only: a write, an HTTP request and an RPC call in it are
-/// refused before they reach their peer, and the save writes no snapshot.
+/// refused with a read-only violation of `save-snapshot` before they reach their peer, and the
+/// save writes no snapshot.
 #[test]
 #[timeout("120s")]
 #[tracing::instrument]
@@ -2826,57 +2854,73 @@ async fn periodic_snapshot_save_refuses_write_http_and_rpc(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start_with_snapshot_policy(
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_snapshot_policy(
         deps,
-        &context,
-        SnapshotPolicy::EveryNInvocation { count: 1 },
+        last_unique_id,
+        agent_sdk_rust,
+        EVERY_INVOCATION,
     )
     .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
     let requests = Arc::new(AtomicU32::new(0));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let port = listener.local_addr()?.port();
-    let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
-        let requests = requests.clone();
-        async move {
-            let route = Router::new().route(
-                "/",
-                get(move || {
-                    requests.fetch_add(1, Ordering::SeqCst);
-                    async { "ok" }
-                }),
-            );
-            axum::serve(listener, route).await.unwrap();
-        }
-    }));
+    let http_peer = LocalHttpServer::serve(Router::new().route(
+        "/",
+        get({
+            let requests = requests.clone();
+            move || {
+                requests.fetch_add(1, Ordering::SeqCst);
+                async { "ok" }
+            }
+        }),
+    ))
+    .await?;
 
-    for (mode, peer) in [
-        ("write", String::new()),
-        ("http", format!("http://127.0.0.1:{port}/")),
-        ("rpc", "periodic-snapshot-save-rpc-peer".to_string()),
+    for (mode, peer, host_function) in [
+        ("write", String::new(), "golem::api::create_promise"),
+        ("http", http_peer.url("/"), "http::client::send"),
+        (
+            "rpc",
+            "periodic-snapshot-save-rpc-peer".to_string(),
+            "golem::rpc::wasm-rpc::upsert",
+        ),
     ] {
         let agent_id = agent_key!("SnapshotSaveProbe", mode, peer.clone());
-        let worker_id = executor.keyed_agent_id(component.environment_id, &agent_id)?;
+        let worker_id = executor
+            .start_agent(&component.id, agent_id.clone())
+            .await?;
+        let mut events = executor.capture_output(&worker_id).await?;
         let incremented = executor
             .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
             .await?;
         assert_eq!(incremented.into_typed::<u64>()?, 1);
+        let failure = periodic_snapshot_save_failure(&mut events).await;
+        assert!(
+            failure.contains(&format!(
+                "Read-only agent method 'save-snapshot' attempted side effect via '{host_function}'"
+            )),
+            "{mode}: {failure}"
+        );
         // The save after `increment` ends before the agent runs `get`.
         let value = executor
             .invoke_and_await_agent(&component, &agent_id, "get", data_value!())
             .await?;
-        assert_eq!(value.into_typed::<u64>()?, 1, "{mode}");
+        assert_eq!(
+            value.into_typed::<u64>()?,
+            1,
+            "{mode}: the agent keeps its state"
+        );
         let snapshots = executor
             .get_oplog(&worker_id, OplogIndex::INITIAL)
             .await?
-            .iter()
-            .filter(|entry| matches!(entry.entry, PublicOplogEntry::Snapshot(_)))
-            .count();
-        assert_eq!(snapshots, 0, "{mode}: the refused save writes no snapshot");
+            .snapshot_indexes();
+        assert_eq!(
+            snapshots,
+            Vec::<OplogIndex>::new(),
+            "{mode}: the refused save writes no snapshot"
+        );
     }
 
     assert_eq!(
