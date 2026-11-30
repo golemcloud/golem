@@ -1,16 +1,18 @@
 use axum::http::{HeaderMap, HeaderValue};
 use futures::future::BoxFuture;
 use golem_client::api::{RegistryServiceClient, RegistryServiceClientLive};
-use golem_common::base_model::agent::AgentTypeName;
+use golem_common::base_model::agent::{AgentMode, AgentTypeName};
 use golem_common::base_model::deployment::DeploymentRevision;
 use golem_common::base_model::domain_registration::{Domain, DomainRegistrationCreation};
 use golem_common::base_model::environment::EnvironmentId;
 use golem_common::base_model::http_api_deployment::{
     HttpApiDeploymentAgentOptions, HttpApiDeploymentCreation,
 };
+use golem_common::model::agent::AgentMetadataDto;
 use golem_common::model::application::Application;
 use golem_common::model::component::ComponentId;
 use golem_common::model::environment::Environment;
+use golem_common::model::{AgentFilter, FilterComparator, ScanCursor};
 use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{EnvironmentOptions, TestDsl, TestDslExtended};
@@ -19,6 +21,23 @@ use reqwest::{Method, RequestBuilder, Url};
 use std::collections::BTreeMap;
 use std::fmt::{Debug, Formatter};
 use std::future::Future;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+
+/// The sender half of a [`streaming_body`].
+#[allow(dead_code)]
+pub type BodySender = mpsc::Sender<Result<Vec<u8>, std::io::Error>>;
+
+/// A request body the test feeds chunk by chunk through the sender and ends by dropping the
+/// sender. The channel buffers up to `capacity` chunks.
+#[allow(dead_code)]
+pub fn streaming_body(capacity: usize) -> (BodySender, reqwest::Body) {
+    let (sender, receiver) = mpsc::channel(capacity);
+    (
+        sender,
+        reqwest::Body::wrap_stream(ReceiverStream::new(receiver)),
+    )
+}
 
 #[allow(dead_code)]
 pub struct HttpTestContext {
@@ -83,6 +102,33 @@ impl HttpTestContext {
 
     pub fn delete(&self, path: &str) -> RequestBuilder {
         self.request(Method::DELETE, path)
+    }
+}
+
+#[allow(dead_code)]
+impl HttpTestContext {
+    /// The first page of at most `count` ephemeral agents of `agent_type` in the environment.
+    pub async fn ephemeral_agents(
+        &self,
+        agent_type: &str,
+        count: u64,
+        precise: bool,
+    ) -> anyhow::Result<Vec<AgentMetadataDto>> {
+        let (_, agents) = self
+            .user
+            .get_workers_metadata(
+                &self.env_id,
+                &AgentTypeName(agent_type.to_string()),
+                Some(AgentFilter::new_mode(
+                    FilterComparator::Equal,
+                    AgentMode::Ephemeral,
+                )),
+                ScanCursor::default(),
+                count,
+                precise,
+            )
+            .await?;
+        Ok(agents)
     }
 }
 
