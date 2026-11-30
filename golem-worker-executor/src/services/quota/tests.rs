@@ -392,16 +392,23 @@ fn expired_unlimited_grant_waits_for_a_live_replacement() {
         let svc = GrpcQuotaService::new_inner(
             mock.clone(),
             ExecutorEndpoint::without_advertised_ip(9093),
-            Duration::from_millis(200),
+            Duration::ZERO,
             Duration::from_secs(60),
         );
         let mut interest = svc
             .acquire(test_env_id(), test_resource_name(), 10, 0, None)
             .await;
+        let acquisitions = || mock.acquire_calls.load(std::sync::atomic::Ordering::SeqCst);
         tokio::time::advance(Duration::from_millis(299_999)).await;
         assert_matches!(
             svc.try_reserve(&mut interest, 3).await,
             ReserveResult::Ok(Reservation::Unlimited)
+        );
+        svc.renew_all().await;
+        assert_eq!(
+            acquisitions(),
+            1,
+            "do not renew a live grant at zero threshold"
         );
 
         tokio::time::advance(Duration::from_millis(1)).await;
@@ -409,6 +416,7 @@ fn expired_unlimited_grant_waits_for_a_live_replacement() {
         assert!(futures::poll!(&mut reservation).is_pending());
         // The reply arrives after all of its TTL has elapsed.
         svc.renew_all().await;
+        assert_eq!(acquisitions(), 2, "reacquire by name at expiry");
         assert!(futures::poll!(&mut reservation).is_pending());
 
         *mock.acquire_response.lock().unwrap() =

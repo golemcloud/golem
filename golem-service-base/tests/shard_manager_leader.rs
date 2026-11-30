@@ -21,16 +21,18 @@ use golem_api_grpc::proto::golem::shardmanager::v1::shard_manager_service_server
     ShardManagerService, ShardManagerServiceServer,
 };
 use golem_api_grpc::proto::golem::shardmanager::v1::{
-    AcquireQuotaLeaseRequest, AcquireQuotaLeaseResponse, BatchRenewQuotaLeasesRequest,
-    BatchRenewQuotaLeasesResponse, DeregisterRequest, DeregisterResponse, GetRoutingTableRequest,
-    GetRoutingTableResponse, RegisterRequest, RegisterResponse, ReleaseQuotaLeaseRequest,
-    ReleaseQuotaLeaseResponse, RenewQuotaLeaseRequest, RenewQuotaLeaseResponse,
-    RenewQuotaLeaseResult, RenewQuotaLeaseSuccessResponse, RenewShardLeaseRequest,
-    RenewShardLeaseResponse, deregister_response, get_routing_table_response,
+    AcquireQuotaLeaseRequest, AcquireQuotaLeaseResponse, AcquireQuotaLeaseSuccessResponse,
+    BatchRenewQuotaLeasesRequest, BatchRenewQuotaLeasesResponse, DeregisterRequest,
+    DeregisterResponse, GetRoutingTableRequest, GetRoutingTableResponse, RegisterRequest,
+    RegisterResponse, ReleaseQuotaLeaseRequest, ReleaseQuotaLeaseResponse, RenewQuotaLeaseRequest,
+    RenewQuotaLeaseResponse, RenewQuotaLeaseResult, RenewQuotaLeaseSuccessResponse,
+    RenewShardLeaseRequest, RenewShardLeaseResponse, acquire_quota_lease_response,
+    deregister_response, get_routing_table_response, renew_quota_lease_response,
     renew_quota_lease_result,
 };
 use golem_common::model::base64::Base64;
-use golem_common::model::quota::ResourceDefinitionId;
+use golem_common::model::environment::EnvironmentId;
+use golem_common::model::quota::{ResourceDefinitionId, ResourceName};
 use golem_common::model::{Pod, RetryConfig};
 use golem_schema::proto::golem::common::Empty;
 use golem_service_base::clients::shard_manager::{
@@ -61,12 +63,37 @@ use tonic::server::NamedService;
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
-/// Serves the two calls these tests make, and counts them.
+/// Serves and counts the supported calls to the leader.
 #[derive(Clone, Default)]
 struct FakeLeader {
     calls: Arc<AtomicUsize>,
     /// Delays the next supported response by this much, once.
     delay_next: Arc<Mutex<Option<Duration>>>,
+}
+
+async fn delay_reply(delay_next: &Mutex<Option<Duration>>) {
+    let delay = delay_next.lock().unwrap().take();
+    if let Some(delay) = delay {
+        tokio::time::sleep(delay).await;
+    }
+}
+
+fn unlimited_grant(ttl_seconds: i64) -> WireQuotaLease {
+    WireQuotaLease {
+        kind: Some(quota_lease::Kind::Unlimited(quota_lease::Unlimited {
+            pod: Some(
+                Pod {
+                    ip: "127.0.0.1".parse().unwrap(),
+                    port: 9093,
+                }
+                .into(),
+            ),
+            lease_ttl: Some(prost_types::Duration {
+                seconds: ttl_seconds,
+                nanos: 0,
+            }),
+        })),
+    }
 }
 
 #[tonic::async_trait]
@@ -76,10 +103,7 @@ impl ShardManagerService for FakeLeader {
         _: Request<GetRoutingTableRequest>,
     ) -> Result<Response<GetRoutingTableResponse>, Status> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        let delay = self.delay_next.lock().unwrap().take();
-        if let Some(delay) = delay {
-            tokio::time::sleep(delay).await;
-        }
+        delay_reply(&self.delay_next).await;
         Ok(Response::new(GetRoutingTableResponse {
             result: Some(get_routing_table_response::Result::Success(
                 GrpcRoutingTable {
@@ -118,14 +142,30 @@ impl ShardManagerService for FakeLeader {
         &self,
         _: Request<AcquireQuotaLeaseRequest>,
     ) -> Result<Response<AcquireQuotaLeaseResponse>, Status> {
-        Err(Status::unimplemented("acquire_quota_lease"))
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        delay_reply(&self.delay_next).await;
+        Ok(Response::new(AcquireQuotaLeaseResponse {
+            result: Some(acquire_quota_lease_response::Result::Success(
+                AcquireQuotaLeaseSuccessResponse {
+                    lease: Some(unlimited_grant(3)),
+                },
+            )),
+        }))
     }
 
     async fn renew_quota_lease(
         &self,
         _: Request<RenewQuotaLeaseRequest>,
     ) -> Result<Response<RenewQuotaLeaseResponse>, Status> {
-        Err(Status::unimplemented("renew_quota_lease"))
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        delay_reply(&self.delay_next).await;
+        Ok(Response::new(RenewQuotaLeaseResponse {
+            result: Some(renew_quota_lease_response::Result::Success(
+                RenewQuotaLeaseSuccessResponse {
+                    lease: Some(unlimited_grant(7)),
+                },
+            )),
+        }))
     }
 
     async fn batch_renew_quota_leases(
@@ -133,14 +173,7 @@ impl ShardManagerService for FakeLeader {
         request: Request<BatchRenewQuotaLeasesRequest>,
     ) -> Result<Response<BatchRenewQuotaLeasesResponse>, Status> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        let delay = self.delay_next.lock().unwrap().take();
-        if let Some(delay) = delay {
-            tokio::time::sleep(delay).await;
-        }
-        let pod = Pod {
-            ip: "127.0.0.1".parse().unwrap(),
-            port: 9093,
-        };
+        delay_reply(&self.delay_next).await;
         let results = request
             .into_inner()
             .renewals
@@ -148,15 +181,7 @@ impl ShardManagerService for FakeLeader {
             .map(|renewal| RenewQuotaLeaseResult {
                 result: Some(renew_quota_lease_result::Result::Success(
                     RenewQuotaLeaseSuccessResponse {
-                        lease: Some(WireQuotaLease {
-                            kind: Some(quota_lease::Kind::Unlimited(quota_lease::Unlimited {
-                                pod: Some(pod.into()),
-                                lease_ttl: Some(prost_types::Duration {
-                                    seconds: renewal.epoch as i64,
-                                    nanos: 0,
-                                }),
-                            })),
-                        }),
+                        lease: Some(unlimited_grant(renewal.epoch as i64)),
                     },
                 )),
             })
@@ -230,10 +255,7 @@ impl Service<http::Request<Body>> for FakeReplica {
                 Mode::Leader => leader.call(request).await,
                 Mode::Standby(named) => {
                     refusals.fetch_add(1, Ordering::SeqCst);
-                    let delay = delay_next.lock().unwrap().take();
-                    if let Some(delay) = delay {
-                        tokio::time::sleep(delay).await;
-                    }
+                    delay_reply(&delay_next).await;
                     let status = match named {
                         Some(address) => not_leader_status(&address),
                         None => Status::unavailable("no shard manager leader is ready yet; retry"),
@@ -477,6 +499,49 @@ async fn quota_batch_anchors_every_entry_to_the_successful_attempt() {
     assert_eq!(standby.refusals(), 1);
     assert_eq!(leader.calls(), 1);
     standby.stop().await;
+    leader.stop().await;
+}
+
+#[test]
+async fn quota_unary_replies_anchor_to_send_before_delayed_receipt() {
+    let leader = run_replica(Mode::Leader).await;
+    let client = client_for(&leader);
+    let endpoint = ExecutorEndpoint::without_advertised_ip(9093);
+    let delay = Duration::from_millis(50);
+    let assert_anchor = |lease, ttl, before, rpc| {
+        let after = Instant::now();
+        let QuotaLease::Unlimited { expires_at, .. } = lease else {
+            panic!("{rpc}: expected an unlimited grant, got {lease:?}");
+        };
+        let anchor = expires_at - ttl;
+        assert!(anchor >= before, "{rpc}: anchor precedes the call");
+        assert!(
+            anchor <= after - delay,
+            "{rpc}: transit must come out of the grant"
+        );
+    };
+
+    leader.delay_next_call(delay);
+    let before = Instant::now();
+    let lease = client
+        .acquire_quota_lease(
+            EnvironmentId::new(),
+            ResourceName("tokens".to_string()),
+            endpoint,
+        )
+        .await
+        .unwrap();
+    assert_anchor(lease, Duration::from_secs(3), before, "acquire");
+
+    leader.delay_next_call(delay);
+    let before = Instant::now();
+    let lease = client
+        .renew_quota_lease(ResourceDefinitionId::new(), endpoint, 1, 0, vec![])
+        .await
+        .unwrap();
+    assert_anchor(lease, Duration::from_secs(7), before, "renew");
+
+    assert_eq!(leader.calls(), 2);
     leader.stop().await;
 }
 

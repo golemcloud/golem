@@ -2482,7 +2482,7 @@ entitled to nothing it did not record. Kind and owner are validated before consu
   other classes (or of none) do not suppress the charge. The charging sites name their class
   (HTTP for P3 HTTP, MCP dispatch and external durable streams; RPC for `golem:rpc` invokes).
 
-Resource quotas are separate from these per-call quotas. `services/quota/mod.rs` checks the local monotonic deadline on each reservation grant, including waiters already queued. The bounded and unlimited replies carry a duration measured from the successful RPC attempt's send time. Expiry does not change settlement of a reservation already granted.
+Resource quotas are separate from these per-call quotas. `services/quota/mod.rs` checks the local monotonic deadline on each reservation grant, including waiters already queued. Both reply variants carry a duration. The executor counts that duration from the successful RPC attempt's send time. An unused amount can still return to a retained bounded lease with the same epoch. A renewal error at or after the holder deadline can mark that lease lost earlier than under the former grantor deadline, so a later commit can skip the refund.
 
 Tests: `replay_state/tests.rs` (`positional_reader_waits_for_a_retained_entity_start_to_be_claimed`,
 `interleaved_positional_markers_are_consumed_only_by_the_recording_store`,

@@ -186,11 +186,10 @@ pub enum ScenarioCode {
     /// One executor's wall clock moved half a minute behind the rest of the
     /// cluster.
     ///
-    /// A uniformly wrong clock is invisible to every comparison a pod makes
-    /// between two of its own readings, so the fault can only be seen where one
-    /// machine's clock is judged against another's. On this platform that is the
-    /// quota lease: the shard-manager mints `expires_at` and the executor decides
-    /// against it when to renew and whether the lease is already dead.
+    /// S19 originally targeted the comparison between the shard manager's
+    /// `expires_at` and the executor's wall clock. The executor now counts the
+    /// grant duration from the successful RPC attempt's local monotonic send
+    /// time. The shard manager still uses wall-clock expiry for reclaim.
     S19,
 }
 

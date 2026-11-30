@@ -930,13 +930,10 @@ scenarios:
 
   # S19 — one executor's wall clock moved half a minute behind.
   #
-  # A clock that is uniformly wrong is undetectable from inside the pod it runs
-  # on: every comparison the pod makes between two of its own readings is
-  # correct, because the error cancels. Only a comparison between its clock and
-  # another machine's can go wrong, and on this platform there is exactly one of
-  # those — the quota lease. The shard-manager mints `expiresAt` on its clock and
-  # the executor decides against its own clock when to renew and whether the
-  # lease is already dead.
+  # S19 originally targeted the comparison between the shard manager's
+  # `expiresAt` and the executor's wall clock. The executor now counts the
+  # grant duration from the successful RPC attempt's local monotonic send
+  # time. The shard manager still uses wall-clock expiry for reclaim.
   #
   # The scheduler is deliberately *not* the target, though the ticket names it.
   # An executor claims due actions `WHERE shardId = ANY(...) AND availableAtMs <=
@@ -953,9 +950,9 @@ scenarios:
   # harm produces, and neither has anything missing from it. Two guards close
   # that: `skew.toleranceMs` fails a run whose measured offset does not match the
   # one asked for, and the driver refuses to inject at all if every quota agent
-  # landed on one executor — the shard-manager only reclaims a stale lease when
-  # some *other* pod touches the same resource, so a one-sided population makes
-  # the fault inert by construction.
+  # landed on one executor. Under the old holder comparison, another pod had
+  # to touch the same resource during the late renewal window to expose the
+  # stale lease. That was the reason for the placement guard.
   - code: S19
     name: executor-clock-skew
     # Parked, and it must stay parked until TimeChaos is understood here. The

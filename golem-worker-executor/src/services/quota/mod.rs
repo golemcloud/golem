@@ -429,6 +429,10 @@ struct UnlimitedLease {
     expires_at: Instant,
 }
 
+fn can_grant_reservation(now: Instant, expires_at: Instant) -> bool {
+    now < expires_at
+}
+
 pub struct GrpcQuotaService {
     client: Arc<dyn ShardManager>,
     endpoint: ExecutorEndpoint,
@@ -585,7 +589,9 @@ impl GrpcQuotaService {
             TrackedLease::Bounded(b) => b,
             TrackedLease::Unlimited(lease) => {
                 slot.waiters
-                    .extract_if(.., |_| Instant::now() < lease.expires_at)
+                    .extract_if(.., |_| {
+                        can_grant_reservation(Instant::now(), lease.expires_at)
+                    })
                     .for_each(|w| {
                         let _ = w.tx.send(WaiterOutcome::Granted(Reservation::Unlimited));
                     });
@@ -613,7 +619,7 @@ impl GrpcQuotaService {
         let mut remaining_waiters: Vec<Waiter> = Vec::with_capacity(waiters.len());
 
         for waiter in waiters {
-            if Instant::now() >= lease.expires_at {
+            if !can_grant_reservation(Instant::now(), lease.expires_at) {
                 remaining_waiters.push(waiter);
                 continue;
             }
@@ -818,8 +824,9 @@ impl GrpcQuotaService {
                         bounded_to_renew.push((key.clone(), slot_mutex.clone()));
                     }
                     TrackedLease::Unlimited(u) => {
-                        if u.expires_at.saturating_duration_since(Instant::now())
-                            >= self.renewal_threshold
+                        let now = Instant::now();
+                        if can_grant_reservation(now, u.expires_at)
+                            && u.expires_at.duration_since(now) >= self.renewal_threshold
                         {
                             continue;
                         }
