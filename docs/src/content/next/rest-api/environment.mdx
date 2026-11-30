@@ -7420,7 +7420,10 @@ Path|Method|Protected
     "name": "string",
     "revision": 0,
     "config": {
-      "auth": "corpus-reader",
+      "auth": [
+        "aws",
+        "corpusReader"
+      ],
       "bucket": "example-bucket",
       "endpoint": null,
       "kind": "s3",
@@ -7442,7 +7445,10 @@ Path|Method|Protected
 {
   "name": "string",
   "config": {
-    "auth": "corpus-reader",
+    "auth": [
+      "aws",
+      "corpus-reader"
+    ],
     "bucket": "example-bucket",
     "endpoint": null,
     "kind": "s3",
@@ -7461,7 +7467,10 @@ Path|Method|Protected
   "name": "string",
   "revision": 0,
   "config": {
-    "auth": "corpus-reader",
+    "auth": [
+      "aws",
+      "corpusReader"
+    ],
     "bucket": "example-bucket",
     "endpoint": null,
     "kind": "s3",
@@ -7486,7 +7495,10 @@ Path|Method|Protected
   "name": "string",
   "revision": 0,
   "config": {
-    "auth": "corpus-reader",
+    "auth": [
+      "aws",
+      "corpusReader"
+    ],
     "bucket": "example-bucket",
     "endpoint": null,
     "kind": "s3",
@@ -7496,7 +7508,7 @@ Path|Method|Protected
 }
 ```
 
-## Append a revision to a volume.
+## Update a volume. Append a revision only if its configuration changes.
 
 Path|Method|Protected
 ---|---|---
@@ -7513,7 +7525,10 @@ id|string|Yes|-
 {
   "currentRevision": 0,
   "config": {
-    "auth": "corpus-reader",
+    "auth": [
+      "aws",
+      "corpus-reader"
+    ],
     "bucket": "example-bucket",
     "endpoint": null,
     "kind": "s3",
@@ -7528,7 +7543,10 @@ id|string|Yes|-
 ```json copy
 {
   "config": {
-    "auth": "corpus-reader",
+    "auth": [
+      "aws",
+      "corpusReader"
+    ],
     "bucket": "example-bucket",
     "endpoint": null,
     "kind": "s3",

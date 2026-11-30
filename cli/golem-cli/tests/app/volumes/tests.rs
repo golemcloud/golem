@@ -69,7 +69,7 @@ async fn volume_catalog_cli_round_trip(_tracing: &Tracing) -> anyhow::Result<()>
                     .create_agent_secret(
                         &environment.id.0,
                         &AgentSecretCreation {
-                            path: AgentSecretPath(vec![path.to_string()]),
+                            path: AgentSecretPath(vec!["aws".into(), path.to_string()]),
                             secret_type: SchemaGraph::anonymous(SchemaType::record(
                                 KEYS.iter()
                                     .map(|(name, _)| NamedFieldType {
@@ -158,7 +158,7 @@ async fn exercise_catalog(
                 "--region",
                 "eu-west-2",
                 "--auth",
-                "corpus-reader",
+                "aws.corpus-reader",
             ]
             .as_slice();
             let delete = ["volume", "delete", "corpus"].as_slice();
@@ -211,14 +211,14 @@ async fn exercise_catalog(
             "--prefix",
             "corpus/raw/",
             "--auth",
-            "corpus-reader",
+            "aws.corpus-reader",
         ])
         .await,
     );
     assert_eq!(created["$type"], "volume.entry");
     assert_eq!(
         created["config"],
-        json!({"kind":"s3","bucket":"first-bucket","auth":"corpus-reader","endpoint":"https://first.s3.example.test:9443","prefix":"corpus/raw/","region":"us-east-1"})
+        json!({"kind":"s3","bucket":"first-bucket","auth":["aws","corpusReader"],"endpoint":"https://first.s3.example.test:9443","prefix":"corpus/raw/","region":"us-east-1"})
     );
     assert_eq!(created["revision"], 0);
 
@@ -240,13 +240,13 @@ async fn exercise_catalog(
             "--prefix",
             "archive/2026/",
             "--auth",
-            "archive-reader",
+            "aws.archive-reader",
         ])
         .await,
     );
     assert_eq!(updated["id"], created["id"]);
     assert_eq!(updated["revision"], 1);
-    let expected_config = json!({"kind":"s3","bucket":"next-bucket","auth":"archive-reader","endpoint":"http://next.s3.example.test:9000","prefix":"archive/2026/","region":"eu-west-2"});
+    let expected_config = json!({"kind":"s3","bucket":"next-bucket","auth":["aws","archiveReader"],"endpoint":"http://next.s3.example.test:9000","prefix":"archive/2026/","region":"eu-west-2"});
     assert_eq!(updated["config"], expected_config);
 
     let inline_auth = KEYS
@@ -269,8 +269,8 @@ async fn exercise_catalog(
             "-E",
             env,
             "volume",
-            "update",
-            "corpus",
+            "create",
+            "invalid-auth",
             "--bucket",
             "next-bucket",
             "--region",
@@ -281,6 +281,10 @@ async fn exercise_catalog(
         .await;
     assert!(!failure.success());
     assert_value_free(&failure);
+    assert!(!failure.stdout_contains(&inline_auth));
+    assert!(!failure.stderr_contains(&inline_auth));
+    let message = "Supply an auth secret reference, not AWS credentials";
+    assert!(failure.stdout_contains(message) || failure.stderr_contains(message));
 
     let updated = single_json(
         ctx.cli([
@@ -296,11 +300,11 @@ async fn exercise_catalog(
             "--region",
             "ap-southeast-2",
             "--auth",
-            "corpus-reader",
+            "aws.corpus-reader",
         ])
         .await,
     );
-    let expected_config = json!({"kind":"s3","bucket":"final-bucket","auth":"corpus-reader","endpoint":null,"prefix":"","region":"ap-southeast-2"});
+    let expected_config = json!({"kind":"s3","bucket":"final-bucket","auth":["aws","corpusReader"],"endpoint":null,"prefix":"","region":"ap-southeast-2"});
     assert_eq!(updated["id"], created["id"]);
     assert_eq!(updated["revision"], 2);
     assert_eq!(updated["config"], expected_config);
@@ -344,11 +348,11 @@ async fn exercise_catalog(
             "--region",
             "eu-west-2",
             "--auth",
-            "archive-reader",
+            "aws.archive-reader",
         ])
         .await;
     assert!(text.success_or_dump());
-    assert!(text.stdout_contains("archive-reader"));
+    assert!(text.stdout_contains("aws.archiveReader"));
     assert_value_free(&text);
     Ok(())
 }

@@ -14517,7 +14517,7 @@ paths:
       tags:
       - RegistryService
       - Environment
-      summary: Append a revision to a volume.
+      summary: Update a volume. Append a revision only if its configuration changes.
       operationId: update_volume
       parameters:
       - in: path
@@ -14560,7 +14560,9 @@ paths:
               schema:
                 example:
                   config:
-                    auth: corpus-reader
+                    auth:
+                    - aws
+                    - corpusReader
                     bucket: example-bucket
                     endpoint: null
                     kind: s3
@@ -14574,7 +14576,9 @@ paths:
                 - $ref: '#/components/schemas/Volume'
                 - example:
                     config:
-                      auth: corpus-reader
+                      auth:
+                      - aws
+                      - corpusReader
                       bucket: example-bucket
                       endpoint: null
                       kind: s3
@@ -32108,14 +32112,16 @@ components:
       - config
     VolumeConfig:
       example:
-        auth: corpus-reader
+        auth:
+        - aws
+        - corpusReader
         bucket: example-bucket
         endpoint: null
         kind: s3
         prefix: corpus/
         region: us-east-1
       title: VolumeConfig
-      description: The storage target and credential reference for one volume revision.
+      description: The storage target and canonical credential reference for one volume revision.
       type: object
       properties:
         kind:
@@ -32131,8 +32137,53 @@ components:
         region:
           type: string
         auth:
-          description: The path of the secret that holds the static AWS keys.
+          title: Canonical representation of an agent secret path (segments are each camelCase)
+          description: The path of the environment secret, as an array of segments. This is not the secret value.
+          type: array
+          items:
+            type: string
+      required:
+      - kind
+      - bucket
+      - prefix
+      - region
+      - auth
+    VolumeConfigInput:
+      example:
+        auth:
+        - aws
+        - corpus-reader
+        bucket: example-bucket
+        endpoint: null
+        kind: s3
+        prefix: corpus/
+        region: us-east-1
+      title: VolumeConfigInput
+      description: |-
+        A storage target and credential reference to save. The path needs at least one segment.
+        Each segment starts with an ASCII letter and contains only ASCII letters, digits, hyphens, and underscores.
+      type: object
+      properties:
+        kind:
+          $ref: '#/components/schemas/VolumeKind'
+        endpoint:
+          nullable: true
           type: string
+        bucket:
+          type: string
+        prefix:
+          description: An empty root prefix or a relative directory path ending in '/', at most 1024 bytes.
+          type: string
+        region:
+          type: string
+        auth:
+          title: |-
+            Agent secret path in any casing. All agent secret paths
+            are converted to the same casing internally to allow easier cross-language use.
+          description: The path of the environment secret, as an array of segments. This is not the secret value.
+          type: array
+          items:
+            type: string
       required:
       - kind
       - bucket
@@ -32146,7 +32197,7 @@ components:
         name:
           type: string
         config:
-          $ref: '#/components/schemas/VolumeConfig'
+          $ref: '#/components/schemas/VolumeConfigInput'
       required:
       - name
       - config
@@ -32163,7 +32214,7 @@ components:
           type: integer
           format: uint64
         config:
-          $ref: '#/components/schemas/VolumeConfig'
+          $ref: '#/components/schemas/VolumeConfigInput'
       required:
       - currentRevision
       - config

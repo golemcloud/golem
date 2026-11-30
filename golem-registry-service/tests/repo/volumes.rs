@@ -11,7 +11,7 @@
 // limitations under the License.
 
 use golem_common::base_model::error::ErrorsBody;
-use golem_common::base_model::volume::VolumeConfig;
+use golem_common::base_model::volume::VolumeConfigInput;
 use golem_common::config::DbConfig;
 use golem_common::model::agent_secret::{AgentSecretCreation, AgentSecretPath};
 use golem_common::model::application::{ApplicationCreation, ApplicationName};
@@ -139,7 +139,7 @@ pub(super) async fn volume_catalog_rest(db: DbConfig) {
         .create(
             env.id,
             AgentSecretCreation {
-                path: AgentSecretPath(vec!["aws-keys".to_string()]),
+                path: AgentSecretPath(vec!["aws".into(), "my-reader".into()]),
                 secret_type: SchemaGraph::anonymous(SchemaType::record(
                     KEYS.iter()
                         .map(|(name, _)| NamedFieldType {
@@ -164,7 +164,7 @@ pub(super) async fn volume_catalog_rest(db: DbConfig) {
     let endpoint = make_open_api_service(&services).into_endpoint();
     let catalog = format!("/v1/envs/{}/volumes", env.id);
     let volume = format!("{catalog}/corpus");
-    let config = json!({"kind": "s3", "bucket": "first-bucket", "prefix": "corpus/", "region": "us-east-1", "auth": "aws-keys"});
+    let config = json!({"kind": "s3", "bucket": "first-bucket", "prefix": "corpus/", "region": "us-east-1", "auth": ["aws", "my-reader"]});
     let create = json!({"name": "corpus", "config": config});
     let created = value_free_body(
         request(&endpoint, Method::POST, &catalog, token, create.clone()).await,
@@ -173,6 +173,7 @@ pub(super) async fn volume_catalog_rest(db: DbConfig) {
     .await;
     let id = created["id"].as_str().unwrap();
     assert!(created["config"]["endpoint"].is_null());
+    assert_eq!(created["config"]["auth"], json!(["aws", "myReader"]));
     let put = format!("{volume}?id={id}");
     let update = json!({"currentRevision": 0, "config": config});
     let delete = format!("{put}&revision=0");
@@ -226,28 +227,79 @@ pub(super) async fn volume_catalog_rest(db: DbConfig) {
     );
     let mut invalid_create = json!({"name": "invalid", "config": config});
     invalid_create["config"]["auth"] = record.clone();
-    assert_invalid(
-        request(
-            &endpoint,
-            Method::POST,
-            &catalog,
-            token,
-            invalid_create.clone(),
+    let body_error = json!({"code":"INVALID_VOLUME","errors":["Invalid volume request body"]});
+    assert_eq!(
+        value_free_body(
+            request(
+                &endpoint,
+                Method::POST,
+                &catalog,
+                token,
+                invalid_create.clone()
+            )
+            .await,
+            StatusCode::BAD_REQUEST,
         )
         .await,
-    )
-    .await;
+        body_error
+    );
     invalid_create["config"]["auth"] = json!(record.to_string());
-    assert_invalid(request(&endpoint, Method::POST, &catalog, token, invalid_create).await).await;
+    assert_eq!(
+        value_free_body(
+            request(
+                &endpoint,
+                Method::POST,
+                &catalog,
+                token,
+                invalid_create.clone()
+            )
+            .await,
+            StatusCode::BAD_REQUEST,
+        )
+        .await,
+        body_error
+    );
     let mut invalid_update = update.clone();
     invalid_update["config"]["auth"] = record.clone();
-    assert_invalid(request(&endpoint, Method::PUT, &put, token, invalid_update).await).await;
+    assert_eq!(
+        value_free_body(
+            request(&endpoint, Method::PUT, &put, token, invalid_update.clone()).await,
+            StatusCode::BAD_REQUEST,
+        )
+        .await,
+        body_error
+    );
+    let auth_error = json!({"code":"INVALID_VOLUME","errors":["Supply an auth secret reference, not AWS credentials"]});
+    for path in [
+        json!([]),
+        json!(["aws", ""]),
+        json!(["aws", "_reader"]),
+        json!(["aws", "1reader"]),
+        json!(["aws", "réader"]),
+        json!(["aws", record.to_string()]),
+    ] {
+        invalid_create["config"]["auth"] = path.clone();
+        invalid_update["config"]["auth"] = path;
+        for (method, uri, data) in [
+            (Method::POST, &catalog, &invalid_create),
+            (Method::PUT, &put, &invalid_update),
+        ] {
+            assert_eq!(
+                value_free_body(
+                    request(&endpoint, method, uri, token, data.clone()).await,
+                    StatusCode::BAD_REQUEST,
+                )
+                .await,
+                auth_error
+            );
+        }
+    }
     let mut invalid_update = update.clone();
     invalid_update["config"]["endpoint"] = json!(format!("https://{}@s3.example.test", KEYS[0].1));
     assert_invalid(request(&endpoint, Method::PUT, &put, token, invalid_update.clone()).await)
         .await;
-    invalid_update["config"]["auth"] = json!(record.to_string());
-    let raw: VolumeConfig = serde_json::from_value(invalid_update["config"].clone()).unwrap();
+    invalid_update["config"]["auth"] = json!([record.to_string()]);
+    let raw: VolumeConfigInput = serde_json::from_value(invalid_update["config"].clone()).unwrap();
     let debug = format!("{raw:?}");
     assert!(KEYS.iter().all(|(_, marker)| !debug.contains(marker)));
 
@@ -299,6 +351,7 @@ pub(super) async fn volume_catalog_rest(db: DbConfig) {
     );
 
     let mut invalid = update.clone();
+    invalid["config"]["bucket"] = json!("different-bucket");
     invalid["currentRevision"] = json!(i64::MAX);
     value_free_body(
         request(&endpoint, Method::PUT, &put, token, invalid.clone()).await,
@@ -429,6 +482,49 @@ pub(super) async fn volume_catalog_rest(db: DbConfig) {
     );
 
     let mut valid_update = update.clone();
+    valid_update["config"]["auth"] = json!(["aws", "my_reader"]);
+    assert_eq!(
+        value_free_body(
+            request(&endpoint, Method::PUT, &put, outsider, valid_update.clone()).await,
+            StatusCode::OK,
+        )
+        .await,
+        created
+    );
+    assert_eq!(
+        value_free_body(read_owner(&volume).await, StatusCode::OK).await,
+        created
+    );
+    valid_update["config"]["bucket"] = json!("second-bucket");
+    let bucket_updated = value_free_body(
+        request(&endpoint, Method::PUT, &put, outsider, valid_update.clone()).await,
+        StatusCode::OK,
+    )
+    .await;
+    let mut expected = created.clone();
+    expected["revision"] = json!(1);
+    expected["config"]["bucket"] = json!("second-bucket");
+    assert_eq!(bucket_updated, expected);
+
+    valid_update["currentRevision"] = json!(1);
+    valid_update["config"]["auth"] = json!(["aws", "missing-reader2"]);
+    let auth_updated = value_free_body(
+        request(&endpoint, Method::PUT, &put, outsider, valid_update.clone()).await,
+        StatusCode::OK,
+    )
+    .await;
+    expected["revision"] = json!(2);
+    expected["config"]["auth"] = json!(["aws", "missingReader2"]);
+    assert_eq!(auth_updated, expected);
+    assert_code(
+        request(&endpoint, Method::PUT, &put, outsider, valid_update.clone()).await,
+        StatusCode::CONFLICT,
+        "CONCURRENT_UPDATE",
+    )
+    .await;
+
+    valid_update["currentRevision"] = json!(2);
+    valid_update["config"]["auth"] = expected["config"]["auth"].clone();
     valid_update["config"]["prefix"] = json!("corpus/raw/");
     valid_update["config"]["endpoint"] = json!("https://s3.example.test:9443");
     let updated = value_free_body(
@@ -436,7 +532,7 @@ pub(super) async fn volume_catalog_rest(db: DbConfig) {
         StatusCode::OK,
     )
     .await;
-    assert_eq!(updated["revision"], 1);
+    assert_eq!(updated["revision"], 3);
     assert_eq!(updated["config"], valid_update["config"]);
     grant(
         "environment-view",
@@ -509,7 +605,7 @@ pub(super) async fn volume_catalog_rest(db: DbConfig) {
     )
     .await;
     let wrong_id = format!("{volume}?id={}", other_entry["id"].as_str().unwrap());
-    valid_update["currentRevision"] = json!(1);
+    valid_update["currentRevision"] = json!(3);
     assert_code(
         request(
             &endpoint,
@@ -527,7 +623,7 @@ pub(super) async fn volume_catalog_rest(db: DbConfig) {
         request(
             &endpoint,
             Method::DELETE,
-            &format!("{wrong_id}&revision=1"),
+            &format!("{wrong_id}&revision=3"),
             token,
             Value::Null,
         )
@@ -629,7 +725,7 @@ pub(super) async fn volume_catalog_rest(db: DbConfig) {
             request(
                 &endpoint,
                 Method::DELETE,
-                &format!("{put}&revision=1"),
+                &format!("{put}&revision=3"),
                 outsider,
                 Value::Null
             )

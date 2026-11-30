@@ -10938,7 +10938,13 @@
         "bucket": { "type": "string" },
         "prefix": { "type": "string" },
         "region": { "type": "string" },
-        "auth": { "type": "string", "description": "Secret reference, not its value." }
+        "auth": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string" },
+          "description": "Canonical environment secret path, not its value.",
+          "examples": [["aws", "corpusReader"]]
+        }
       },
       "additionalProperties": false
     },

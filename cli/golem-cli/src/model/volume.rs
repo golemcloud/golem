@@ -37,7 +37,7 @@ impl MessageWithFields for VolumeEntryView {
             ("Revision".to_owned(), entry.revision.to_string()),
             ("Bucket".to_owned(), entry.config.bucket.clone()),
             ("Prefix".to_owned(), entry.config.prefix.clone()),
-            ("Auth reference".to_owned(), entry.config.auth.clone()),
+            ("Auth reference".to_owned(), entry.config.auth.to_string()),
         ]
     }
 }

@@ -251,6 +251,7 @@ fn generate(yaml_path: PathBuf, out_dir: OsString) {
             ),
             ("Volume", "golem_common::base_model::volume::Volume"),
             ("VolumeConfig", "golem_common::base_model::volume::VolumeConfig"),
+            ("VolumeConfigInput", "golem_common::base_model::volume::VolumeConfigInput"),
             ("VolumeKind", "golem_common::base_model::volume::VolumeKind"),
             ("VolumeCreation", "golem_common::base_model::volume::VolumeCreation"),
             ("VolumeUpdate", "golem_common::base_model::volume::VolumeUpdate"),

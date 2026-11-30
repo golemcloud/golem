@@ -11,6 +11,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::args::parse_secret_path;
 use crate::command::{VolumeSubcommand, VolumeTargetArgs};
 use crate::command_handler::Handlers;
 use crate::context::Context;
@@ -18,7 +19,9 @@ use crate::error::service::MapServiceError;
 use crate::model::environment::EnvironmentResolveMode;
 use crate::model::volume::{VolumeDeleteView, VolumeEntryView, VolumeListView};
 use golem_client::api::EnvironmentClient;
-use golem_common::base_model::volume::{VolumeConfig, VolumeCreation, VolumeKind, VolumeUpdate};
+use golem_common::base_model::volume::{
+    INVALID_VOLUME_AUTH, VolumeConfigInput, VolumeCreation, VolumeKind, VolumeUpdate,
+};
 use std::sync::Arc;
 
 pub async fn handle_command(ctx: &Arc<Context>, command: VolumeSubcommand) -> anyhow::Result<()> {
@@ -38,7 +41,7 @@ pub async fn handle_command(ctx: &Arc<Context>, command: VolumeSubcommand) -> an
                     env,
                     &VolumeCreation {
                         name,
-                        config: target.into(),
+                        config: target.try_into()?,
                     },
                 )
                 .await
@@ -54,7 +57,7 @@ pub async fn handle_command(ctx: &Arc<Context>, command: VolumeSubcommand) -> an
                     &entry.id.0,
                     &VolumeUpdate {
                         current_revision: entry.revision,
-                        config: target.into(),
+                        config: target.try_into()?,
                     },
                 )
                 .await
@@ -77,15 +80,18 @@ pub async fn handle_command(ctx: &Arc<Context>, command: VolumeSubcommand) -> an
     Ok(())
 }
 
-impl From<VolumeTargetArgs> for VolumeConfig {
-    fn from(value: VolumeTargetArgs) -> Self {
-        Self {
+impl TryFrom<VolumeTargetArgs> for VolumeConfigInput {
+    type Error = anyhow::Error;
+
+    fn try_from(value: VolumeTargetArgs) -> Result<Self, Self::Error> {
+        Ok(Self {
             kind: VolumeKind::S3,
             endpoint: value.endpoint,
             bucket: value.bucket,
             prefix: value.prefix,
             region: value.region,
-            auth: value.auth,
-        }
+            auth: parse_secret_path(&value.auth)
+                .map_err(|_| anyhow::anyhow!(INVALID_VOLUME_AUTH))?,
+        })
     }
 }

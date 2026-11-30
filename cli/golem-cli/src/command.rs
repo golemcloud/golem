@@ -2860,8 +2860,8 @@ pub struct VolumeTargetArgs {
     /// S3-compatible endpoint, if different from AWS
     #[clap(long)]
     pub endpoint: Option<String>,
-    /// Secret reference that holds static AWS keys
-    #[clap(long)]
+    /// Dot-separated environment secret path, for example aws.reader
+    #[clap(long, allow_hyphen_values = true)]
     pub auth: String,
 }
 

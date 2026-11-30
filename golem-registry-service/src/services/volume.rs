@@ -14,7 +14,8 @@
 use super::environment::{EnvironmentError, EnvironmentService};
 use crate::repo::volume::{VolumeRepo, VolumeRepoError};
 use golem_common::base_model::volume::{
-    Volume, VolumeConfig, VolumeCreation, VolumeId, VolumeRevision, VolumeUpdate,
+    INVALID_VOLUME_AUTH, Volume, VolumeConfig, VolumeConfigInput, VolumeCreation, VolumeId,
+    VolumeRevision, VolumeUpdate,
 };
 use golem_common::model::card::owner::EnvironmentOwnerPattern;
 use golem_common::model::card::{
@@ -38,7 +39,7 @@ pub enum VolumeError {
         "Supply an empty prefix or a valid directory path ending in '/' with at most 1024 bytes"
     )]
     InvalidPrefix,
-    #[error("Supply an auth secret reference, not AWS credentials")]
+    #[error("{INVALID_VOLUME_AUTH}")]
     InvalidAuth,
     #[error("Supply a valid HTTP or HTTPS endpoint without credentials, a query, or a fragment")]
     InvalidEndpoint,
@@ -71,10 +72,10 @@ impl VolumeService {
         let name = EnvironmentVolumeName::parse(&data.name).ok_or(VolumeError::InvalidName)?;
         let owner = self.environments.get_owner_unchecked(env).await?;
         authorize(auth, owner, name, EnvironmentVolumeVerb::Create)?;
-        validate_config(&data.config)?;
+        let config = validate_config(data.config)?;
         Ok(self
             .repo
-            .create(env, &data.name, &data.config, auth.actor_account_id())
+            .create(env, &data.name, &config, auth.actor_account_id())
             .await?)
     }
 
@@ -133,14 +134,14 @@ impl VolumeService {
     ) -> Result<Volume, VolumeError> {
         self.authorize_write(env, name, id, EnvironmentVolumeVerb::Update, auth)
             .await?;
-        validate_config(&data.config)?;
+        let config = validate_config(data.config)?;
         Ok(self
             .repo
             .update(
                 env,
                 id,
                 data.current_revision,
-                &data.config,
+                &config,
                 auth.actor_account_id(),
             )
             .await?)
@@ -199,7 +200,7 @@ fn authorize(
     ))
 }
 
-fn validate_config(config: &VolumeConfig) -> Result<(), VolumeError> {
+fn validate_config(config: VolumeConfigInput) -> Result<VolumeConfig, VolumeError> {
     if config.bucket.trim().is_empty() || config.region.trim().is_empty() {
         return Err(VolumeError::InvalidConfig);
     }
@@ -212,9 +213,11 @@ fn validate_config(config: &VolumeConfig) -> Result<(), VolumeError> {
     {
         return Err(VolumeError::InvalidPrefix);
     }
-    if config.auth.trim().is_empty()
-        || serde_json::from_str::<serde_json::Value>(&config.auth).is_ok_and(|value| {
-            value.get("accessKeyId").is_some() || value.get("secretAccessKey").is_some()
+    if config.auth.0.is_empty()
+        || !config.auth.0.iter().all(|segment| {
+            let mut bytes = segment.bytes();
+            bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
+                && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
         })
     {
         return Err(VolumeError::InvalidAuth);
@@ -239,5 +242,12 @@ fn validate_config(config: &VolumeConfig) -> Result<(), VolumeError> {
             return Err(VolumeError::InvalidEndpoint);
         }
     }
-    Ok(())
+    Ok(VolumeConfig {
+        kind: config.kind,
+        endpoint: config.endpoint,
+        bucket: config.bucket,
+        prefix: config.prefix,
+        region: config.region,
+        auth: config.auth.into(),
+    })
 }

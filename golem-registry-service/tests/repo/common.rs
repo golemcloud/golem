@@ -3101,7 +3101,7 @@ pub async fn volume_catalog_revisions(deps: &Deps) {
         bucket: "first-bucket".to_string(),
         prefix: "corpus/".to_string(),
         region: "us-east-1".to_string(),
-        auth: "aws-keys".to_string(),
+        auth: CanonicalAgentSecretPath(vec!["awsKeys".into()]),
     };
     let original = repo.create(first, "corpus", &config, actor).await.unwrap();
     config.bucket = "second-bucket".to_string();
@@ -3184,10 +3184,10 @@ pub async fn volume_catalog_revisions(deps: &Deps) {
     }
 
     config.bucket = "replacement-bucket".to_string();
-    config.auth = "rotated-aws-keys".into();
+    config.auth = CanonicalAgentSecretPath(vec!["rotatedAwsKeys".into()]);
     let competing = VolumeConfig {
         bucket: "competing-bucket".into(),
-        auth: "competing-aws-keys".into(),
+        auth: CanonicalAgentSecretPath(vec!["competingAwsKeys".into()]),
         ..config.clone()
     };
     let create_first = repo.create(first, "contested", &config, actor);

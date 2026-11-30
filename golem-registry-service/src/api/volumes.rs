@@ -178,7 +178,7 @@ impl VolumesApi {
         ))
     }
 
-    /// Append a revision to a volume.
+    /// Update a volume. Append a revision only if its configuration changes.
     #[oai(
         path = "/envs/:environment_id/volumes/:name",
         method = "put",

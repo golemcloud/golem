@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::base_model::agent_secret::{AgentSecretPath, CanonicalAgentSecretPath};
 use crate::base_model::environment::EnvironmentId;
 use crate::{declare_revision, declare_structs, newtype_uuid};
 
@@ -26,47 +27,68 @@ pub enum VolumeKind {
     S3,
 }
 
-/// The storage target and credential reference for one volume revision.
-#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-#[cfg_attr(feature = "full", derive(poem_openapi::Object))]
-#[cfg_attr(feature = "full", oai(rename_all = "camelCase", example))]
-#[serde(rename_all = "camelCase")]
-pub struct VolumeConfig {
-    pub kind: VolumeKind,
-    #[cfg_attr(feature = "full", oai(nullable))]
-    pub endpoint: Option<String>,
-    pub bucket: String,
-    /// An empty root prefix or a relative directory path ending in '/', at most 1024 bytes.
-    pub prefix: String,
-    pub region: String,
-    /// The path of the secret that holds the static AWS keys.
-    pub auth: String,
-}
+pub const INVALID_VOLUME_AUTH: &str = "Supply an auth secret reference, not AWS credentials";
 
-#[cfg(feature = "full")]
-impl poem_openapi::types::Example for VolumeConfig {
-    fn example() -> Self {
-        Self {
-            kind: VolumeKind::S3,
-            endpoint: None,
-            bucket: "example-bucket".into(),
-            prefix: "corpus/".into(),
-            region: "us-east-1".into(),
-            auth: "corpus-reader".into(),
+macro_rules! volume_config {
+    ($(#[$doc:meta])* $name:ident, $path:ident, $example:literal) => {
+        $(#[$doc])*
+        #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+        #[cfg_attr(feature = "full", derive(poem_openapi::Object))]
+        #[cfg_attr(feature = "full", oai(rename_all = "camelCase", example))]
+        #[serde(rename_all = "camelCase")]
+        pub struct $name {
+            pub kind: VolumeKind,
+            #[cfg_attr(feature = "full", oai(nullable))]
+            pub endpoint: Option<String>,
+            pub bucket: String,
+            /// An empty root prefix or a relative directory path ending in '/', at most 1024 bytes.
+            pub prefix: String,
+            pub region: String,
+            /// The path of the environment secret, as an array of segments. This is not the secret value.
+            pub auth: $path,
         }
-    }
+
+        #[cfg(feature = "full")]
+        impl poem_openapi::types::Example for $name {
+            fn example() -> Self {
+                Self {
+                    kind: VolumeKind::S3,
+                    endpoint: None,
+                    bucket: "example-bucket".into(),
+                    prefix: "corpus/".into(),
+                    region: "us-east-1".into(),
+                    auth: $path(vec!["aws".into(), $example.into()]),
+                }
+            }
+        }
+
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct(stringify!($name))
+                    .field("kind", &self.kind)
+                    .field("bucket", &self.bucket)
+                    .field("prefix", &self.prefix)
+                    .field("region", &self.region)
+                    .finish_non_exhaustive()
+            }
+        }
+    };
 }
 
-impl std::fmt::Debug for VolumeConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("VolumeConfig")
-            .field("kind", &self.kind)
-            .field("bucket", &self.bucket)
-            .field("prefix", &self.prefix)
-            .field("region", &self.region)
-            .finish_non_exhaustive()
-    }
-}
+volume_config!(
+    /// The storage target and canonical credential reference for one volume revision.
+    VolumeConfig,
+    CanonicalAgentSecretPath,
+    "corpusReader"
+);
+
+volume_config!(
+    /// A storage target and credential reference to save. The path needs at least one segment.
+    /// Each segment starts with an ASCII letter and contains only ASCII letters, digits, hyphens, and underscores.
+    VolumeConfigInput,
+    AgentSecretPath,
+    "corpus-reader"
+);
 
 declare_structs! {
     pub struct Volume {
@@ -79,12 +101,12 @@ declare_structs! {
 
     pub struct VolumeCreation {
         pub name: String,
-        pub config: VolumeConfig,
+        pub config: VolumeConfigInput,
     }
 
     pub struct VolumeUpdate {
         /// The current revision, in the inclusive range 0..=9223372036854775807.
         pub current_revision: VolumeRevision,
-        pub config: VolumeConfig,
+        pub config: VolumeConfigInput,
     }
 }
