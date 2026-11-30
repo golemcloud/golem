@@ -220,22 +220,31 @@ fn[
 ] check_native(
   name : String,
   values : Array[(String, T)],
+  config_projection~ : Bool,
 ) -> Unit raise {
   let data = corpus()
   let tag : @schema.TypeTag[T] = @schema.type_tag()
+  let wire_graph = @schema.wire_schema(tag)
   let graph = @model.schema_graph_from_wit(
-    @schema.canonical_config_graph(@schema.wire_schema(tag)),
+    if config_projection {
+      @schema.canonical_config_graph(wire_graph)
+    } else {
+      wire_graph
+    },
   )
   let expected = field(field(data, "types"), name)
   assert_true(
     same_shape(graph, graph.root, expected, array(field(data, "defs")), []),
     msg=name,
   )
-  let model_graph = @model.schema_graph_from_wit(
-    @schema.canonical_config_graph(
-      @model.schema_graph_to_wit(@schema.into_schema_graph(tag)),
-    ),
-  )
+  let native_graph = @schema.into_schema_graph(tag)
+  let model_graph = if config_projection {
+    @model.schema_graph_from_wit(
+      @schema.canonical_config_graph(@model.schema_graph_to_wit(native_graph)),
+    )
+  } else {
+    native_graph
+  }
   assert_true(
     same_shape(
       model_graph,
@@ -284,7 +293,7 @@ fn[
 }
 
 ///|
-test "native schema type and value corpus with explicit authoring gaps" {
+fn check_native_corpus(config_projection~ : Bool) -> Unit raise {
   let supported = [
     "bool", "s16", "s32", "s64", "u8", "u16", "u32", "u64", "f32", "f64", "char",
     "string", "variant", "enum", "tuple", "list", "optional-list", "map", "result",
@@ -316,53 +325,94 @@ test "native schema type and value corpus with explicit authoring gaps" {
   for _, reason in unsupported {
     assert_false(reason.is_empty())
   }
-  check_native("bool", [("bool/false", false)])
-  check_native("s16", [("s16/max", (32767 : Int16))])
-  check_native("s32", [("s32/min", -2147483648)])
-  check_native("s64", [("s64/beyond-js-integer", -9007199254740993L)])
-  check_native("u8", [("u8/max", (255 : Byte))])
-  check_native("u16", [("u16/max", (65535 : UInt16))])
-  check_native("u32", [("u32/max", 4294967295U)])
-  check_native("u64", [("u64/max", 18446744073709551615UL)])
-  check_native("f32", [("f32/fraction", (1.25 : Float))])
-  check_native("f64", [("f64/fraction", -19.625)])
-  check_native("char", [("char/unicode", '中')])
-  check_native("string", [
-    ("string/yaml-boolean-looking", "true"),
-    ("string/empty", ""),
-  ])
-  check_native("variant", [
-    ("variant/unit", Delivery::Disabled),
-    ("variant/record", Delivery::Mail({ address: "ops@example.test", })),
-    ("variant/zero", Delivery::Retry(0U)),
-  ])
-  check_native("enum", [("enum/second", Mode::Enabled)])
-  check_native("tuple", [
-    ("tuple/absent-first-slot", ((None : UInt32?), "retained")),
-  ])
-  check_native("list", [
-    (
-      "list/optional-slots",
-      [Some(Delivery::Disabled), None, Some(Delivery::Retry(7U))],
-    ),
-    ("list/empty", []),
-  ])
-  check_native("optional-list", [
-    ("optional-list/absent", (None : Array[String]?)),
-    ("optional-list/present-empty", Some([])),
-  ])
-  check_native("map", [("map/entry", ({ "jobs": 7U } : Map[String, UInt32]))])
-  check_native("result", [
-    ("result/ok", (Ok("ready") : Result[String, UInt32])),
-    ("result/err", Err(7U)),
-  ])
-  check_native("recursive", [
-    (
-      "recursive/finite",
-      Node::{
-        display_name: "outer",
-        next: Some({ display_name: "inner", next: None, }),
-      },
-    ),
-  ])
+  check_native("bool", [("bool/false", false)], config_projection~)
+  check_native("s16", [("s16/max", (32767 : Int16))], config_projection~)
+  check_native("s32", [("s32/min", -2147483648)], config_projection~)
+  check_native(
+    "s64",
+    [("s64/beyond-js-integer", -9007199254740993L)],
+    config_projection~,
+  )
+  check_native("u8", [("u8/max", (255 : Byte))], config_projection~)
+  check_native("u16", [("u16/max", (65535 : UInt16))], config_projection~)
+  check_native("u32", [("u32/max", 4294967295U)], config_projection~)
+  check_native("u64", [("u64/max", 18446744073709551615UL)], config_projection~)
+  check_native("f32", [("f32/fraction", (1.25 : Float))], config_projection~)
+  check_native("f64", [("f64/fraction", -19.625)], config_projection~)
+  check_native("char", [("char/unicode", '中')], config_projection~)
+  check_native(
+    "string",
+    [("string/yaml-boolean-looking", "true"), ("string/empty", "")],
+    config_projection~,
+  )
+  check_native(
+    "variant",
+    [
+      ("variant/unit", Delivery::Disabled),
+      ("variant/record", Delivery::Mail({ address: "ops@example.test", })),
+      ("variant/zero", Delivery::Retry(0U)),
+    ],
+    config_projection~,
+  )
+  check_native("enum", [("enum/second", Mode::Enabled)], config_projection~)
+  check_native(
+    "tuple",
+    [("tuple/absent-first-slot", ((None : UInt32?), "retained"))],
+    config_projection~,
+  )
+  check_native(
+    "list",
+    [
+      (
+        "list/optional-slots",
+        [Some(Delivery::Disabled), None, Some(Delivery::Retry(7U))],
+      ),
+      ("list/empty", []),
+    ],
+    config_projection~,
+  )
+  check_native(
+    "optional-list",
+    [
+      ("optional-list/absent", (None : Array[String]?)),
+      ("optional-list/present-empty", Some([])),
+    ],
+    config_projection~,
+  )
+  check_native(
+    "map",
+    [("map/entry", ({ "jobs": 7U } : Map[String, UInt32]))],
+    config_projection~,
+  )
+  check_native(
+    "result",
+    [
+      ("result/ok", (Ok("ready") : Result[String, UInt32])),
+      ("result/err", Err(7U)),
+    ],
+    config_projection~,
+  )
+  check_native(
+    "recursive",
+    [
+      (
+        "recursive/finite",
+        Node::{
+          display_name: "outer",
+          next: Some({ display_name: "inner", next: None, }),
+        },
+      ),
+    ],
+    config_projection~,
+  )
+}
+
+///|
+test "native schema type and value corpus with explicit authoring gaps" {
+  check_native_corpus(config_projection=false)
+}
+
+///|
+test "config projection consumes the native schema type and value corpus" {
+  check_native_corpus(config_projection=true)
 }
