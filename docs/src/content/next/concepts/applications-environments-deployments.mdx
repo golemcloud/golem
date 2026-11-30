@@ -36,7 +36,7 @@ A rollback with `golem deploy --revision` or `golem deploy --version` selects th
 
 ## Follow a deployment timeline
 
-Start with a new local environment and components A, B and C. Do not set any agent actions in the environment or on the deploy commands. The table shows the deployment revision and the component revisions it selects. From the application directory, use `golem component list -L` to inspect component revisions after each step.
+Start with a new local environment and components A, B and C. Do not set any agent actions in the environment or on the deploy commands. The table shows the deployment revision and the component revisions it selects. After each step, run `golem environment list -L` from the application directory. Check the `Deployment Revision` column in the `local` row for this application. Use `golem component list -L` to check the component revisions.
 
 | Step | Command | Deployment revision | Component revisions |
 | --- | --- | --- | --- |
@@ -60,4 +60,4 @@ golem agent update -L 'CounterAgent("first")' automatic 1 --await
 golem agent update -L 'CounterAgent("second")' automatic 1 --await
 ```
 
-Use `golem agent get -L 'CounterAgent("first")'` and the equivalent command for `second` to check the revisions. The first update leaves `second` on revision 0. Neither update changes deployment revision 2. After the rollback both agents stay on revision 1.
+Use `golem agent get -L 'CounterAgent("first")'` and the equivalent command for `second` to check the agent revisions. The first update leaves `second` on revision 0. After each update, check the `local` row with `golem environment list -L`. The deployment revision stays at 2. After the rollback both agents stay on revision 1.
