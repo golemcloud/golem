@@ -499,7 +499,9 @@ impl GoBridgeGenerator {
                     "values.UnstructuredBinary[{}]",
                     self.content_markers.marker(false, &mime_types)
                 ),
-                content::Content::BasicMultimodal => "values.Multimodal".to_string(),
+                content::Content::BasicMultimodal => {
+                    "values.MultimodalOf[values.Modality]".to_string()
+                }
                 content::Content::Multimodal(element) => {
                     format!("values.MultimodalOf[{}]", self.named(element)?)
                 }

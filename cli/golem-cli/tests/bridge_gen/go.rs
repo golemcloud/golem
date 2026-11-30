@@ -1784,14 +1784,19 @@ fn go_clients_spell_unstructured_and_multimodal_content(env: &GoEnv) {
         for expected in [
             "values.UnstructuredText[LanguagesEnDe]",
             "values.UnstructuredBinary[values.AnyMimeType]",
-            "values.Multimodal",
-            "values.MultimodalOf[",
+            "values.MultimodalOf[values.Modality]",
         ] {
             assert!(
                 client.contains(expected),
                 "missing {expected} in:\n{client}"
             );
         }
+        assert!(
+            client
+                .match_indices("values.MultimodalOf[")
+                .any(|(at, _)| !client[at..].starts_with("values.MultimodalOf[values.Modality]")),
+            "missing the custom multimodal in:\n{client}"
+        );
         let types = generated.read("types.go");
         assert!(types.contains("type LanguagesEnDe struct{}"), "{types}");
         assert!(types.contains("Caption"), "{types}");
