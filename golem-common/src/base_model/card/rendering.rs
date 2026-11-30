@@ -170,7 +170,7 @@ where
     })
 }
 
-trait RenderFragment {
+pub(super) trait RenderFragment {
     fn render_fragment(&self) -> Result<String, String>;
 }
 
