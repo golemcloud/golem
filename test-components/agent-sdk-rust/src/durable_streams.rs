@@ -44,6 +44,12 @@ pub trait DurableStreamAgent {
     #[endpoint(put = "/delayed-output/{handle_delay_ms}?delay_ms={delay_ms}")]
     async fn delayed_output(&self, handle_delay_ms: u64, delay_ms: u64) -> AgentStream<String>;
 
+    #[endpoint(put = "/create-output-gate")]
+    fn create_output_gate(&mut self) -> u64;
+
+    #[endpoint(put = "/gated-output")]
+    async fn gated_output(&self) -> AgentStream<String>;
+
     #[endpoint(put = "/echo")]
     fn echo(&self, input: AgentStream<String>) -> EchoOutput;
 
@@ -128,12 +134,14 @@ pub trait DurableStreamAgent {
     fn isolated_b(&self, count: u32) -> AgentStream<String>;
 }
 
-struct DurableStreamAgentImpl;
+struct DurableStreamAgentImpl {
+    output_gate: Option<golem_rust::PromiseId>,
+}
 
 #[agent_implementation]
 impl DurableStreamAgent for DurableStreamAgentImpl {
     fn new(_id: String) -> Self {
-        Self
+        Self { output_gate: None }
     }
 
     fn instance(&self) -> String {
@@ -176,6 +184,19 @@ impl DurableStreamAgent for DurableStreamAgentImpl {
             let _ = writer.close().await;
         });
         stream
+    }
+
+    fn create_output_gate(&mut self) -> u64 {
+        let gate = golem_rust::create_promise();
+        let index = gate.oplog_idx;
+        self.output_gate = Some(gate);
+        index
+    }
+
+    async fn gated_output(&self) -> AgentStream<String> {
+        golem_rust::await_promise(self.output_gate.as_ref().expect("output gate created")).await;
+        MARKERS.fetch_add(1, Ordering::Relaxed);
+        stream_with_delay(["released".to_string()], 0)
     }
 
     fn echo(&self, mut input: AgentStream<String>) -> EchoOutput {
