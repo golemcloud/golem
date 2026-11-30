@@ -1176,17 +1176,27 @@ impl ReplayState {
         terminal: (OplogIndex, OplogEntry),
     ) -> Result<(OplogIndex, AgentInvocationResult), WorkerExecutorError> {
         match terminal {
-            (index, OplogEntry::AgentInvocationFinished { result, .. }) => {
-                let result = self
-                    .cursor
-                    .oplog
-                    .download_payload(result)
-                    .await
-                    .map_err(|err| {
-                        WorkerExecutorError::runtime(format!(
-                            "failed to deserialize agent invocation result payload: {err}"
-                        ))
-                    })?;
+            (
+                index,
+                OplogEntry::AgentInvocationFinished {
+                    invocation_id,
+                    result,
+                    ..
+                },
+            ) => {
+                let oplog = &self.cursor.oplog;
+                let result = crate::services::oplog::resolve_finished_result(
+                    oplog,
+                    index,
+                    invocation_id,
+                    result,
+                )
+                .await
+                .map_err(|err| {
+                    WorkerExecutorError::runtime(format!(
+                        "failed to deserialize agent invocation result payload: {err}"
+                    ))
+                })?;
                 Ok((index, result))
             }
             (index, entry) => Err(WorkerExecutorError::unexpected_oplog_entry(

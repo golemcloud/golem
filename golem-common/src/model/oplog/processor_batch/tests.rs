@@ -680,6 +680,16 @@ fn an_entry_without_claims_keeps_its_bytes() {
             timestamp: Timestamp::now_utc().rounded(),
             delta: 100,
         },
+        OplogEntry::AgentInvocationReturned {
+            timestamp: Timestamp::now_utc().rounded(),
+            invocation_id: Uuid::from_u128(0x6).into(),
+            result: serialized_inline(crate::model::oplog::ReturnedValue {
+                value: vec![1, 2, 3],
+                stream_bindings: Vec::new(),
+            }),
+            method_name: Some("report".to_string()),
+            component_revision: ComponentRevision::INITIAL,
+        },
     ];
     for entry in entries {
         let stored = crate::serialization::serialize(&entry).unwrap();

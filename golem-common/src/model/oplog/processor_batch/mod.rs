@@ -71,6 +71,7 @@ fn hide_from_oplog_processor(entry: &mut OplogEntry) -> Result<bool, String> {
         OplogEntry::OplogProcessorCheckpoint { delivery, .. } => Ok(delivery.take().is_some()),
         OplogEntry::End { .. }
         | OplogEntry::Cancelled { .. }
+        | OplogEntry::AgentInvocationReturned { .. }
         | OplogEntry::AgentInvocationFinished { .. }
         | OplogEntry::AgentInvocationFailed { .. }
         | OplogEntry::AgentInvocationSettled { .. }

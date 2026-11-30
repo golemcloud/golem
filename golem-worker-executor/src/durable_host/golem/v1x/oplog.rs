@@ -241,6 +241,7 @@ fn without_installation_parameters(mut entry: PublicOplogEntry) -> PublicOplogEn
         PublicOplogEntry::DeactivatePlugin(params) => clear(&mut params.plugin),
         PublicOplogEntry::OplogProcessorCheckpoint(params) => clear(&mut params.plugin),
         PublicOplogEntry::AgentInvocationFailed(_)
+        | PublicOplogEntry::AgentInvocationReturned(_)
         | PublicOplogEntry::AgentInvocationFinished(_)
         | PublicOplogEntry::AgentInvocationSettled(_)
         | PublicOplogEntry::AgentInvocationStarted(_)
