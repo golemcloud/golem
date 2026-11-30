@@ -775,6 +775,22 @@ fn tool_access(
     }
 }
 
+/// The access of an invocation session's start. A tool start on an existing agent is a hosted
+/// exec, as on the REST door; every other start is an invocation in its mode.
+fn session_start_access(start: &InvocationStart) -> AgentAccess {
+    let key = start.idempotency_key.as_ref().map(|key| key.value.as_str());
+    match start.external_tool.as_ref() {
+        Some(tool) if !tool.fresh_owner => tool_access(
+            start.mode() == golem_api_grpc::proto::golem::worker::AgentInvocationMode::Lookup,
+            key,
+            agent_verb_for_invocation_mode(start.mode),
+            &tool.tool_name,
+            &tool.command_path,
+        ),
+        _ => AgentAccess::invocation(start.mode, start.method_name.as_ref(), key),
+    }
+}
+
 /// An agent owner without an agent type has no decision target yet. Its requests keep the 1.6
 /// card check, outside `decide`, and so write no audit record: the owner of a standalone tool call
 /// until standalone tool invocations get a decision target of their own, and an oplog processor
@@ -3171,11 +3187,7 @@ impl WorkerService {
             .external_tool
             .as_ref()
             .is_some_and(|tool| tool.fresh_owner);
-        let access = AgentAccess::invocation(
-            start.mode,
-            start.method_name.as_ref(),
-            start.idempotency_key.as_ref().map(|key| key.value.as_str()),
-        );
+        let access = session_start_access(&start);
         let (target, component) = if fresh_tool_owner {
             let Some(tool) = start.external_tool.as_ref() else {
                 unreachable!("a fresh owner is an external tool's");
@@ -11801,8 +11813,10 @@ mod tests {
     /// Each access that a call site of this service decides, named by its call sites. A call
     /// site that builds a new access adds it here.
     fn call_site_accesses() -> Vec<(&'static str, super::AgentAccess)> {
-        use super::{AgentAccess, AgentPermission, tool_access};
-        use golem_api_grpc::proto::golem::worker::AgentInvocationMode;
+        use super::{AgentAccess, AgentPermission, session_start_access, tool_access};
+        use golem_api_grpc::proto::golem::worker::{
+            AgentInvocationMode, ExternalToolInvocation, IdempotencyKey, InvocationStart,
+        };
         use golem_common::model::InvocationId;
         use golem_common::model::authority::{CatalogOperation as Op, Resource};
         use golem_common::model::card::AgentResourcePattern as R;
@@ -11821,6 +11835,17 @@ mod tests {
             oplog_idx: OplogIndex::from_u64(3),
         };
         let agent = |operation, verb, resource| AgentAccess::agent(operation, verb, resource);
+        let tool_start = |mode, idempotency_key| InvocationStart {
+            mode,
+            idempotency_key,
+            external_tool: Some(ExternalToolInvocation {
+                tool_name: "bash".to_string(),
+                command_path: vec!["ls".to_string()],
+                fresh_owner: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
         vec![
             ("create, launch", AgentAccess::create_agent(R::Any)),
             ("upsert", AgentAccess::upsert_agent()),
@@ -11952,6 +11977,17 @@ mod tests {
             (
                 "tool call on an agent",
                 tool_access(false, None, AgentVerb::Invoke, "bash", &["ls".to_string()]),
+            ),
+            (
+                "gRPC tool lookup on an agent",
+                session_start_access(&tool_start(
+                    lookup,
+                    Some(IdempotencyKey { value: key.clone() }),
+                )),
+            ),
+            (
+                "gRPC tool start on an agent",
+                session_start_access(&tool_start(call, None)),
             ),
         ]
     }
@@ -12110,6 +12146,44 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{site}: {error}"));
             assert_checks_belong_to_parts(site, &operation, &checks);
         }
+    }
+
+    /// A gRPC tool start on an existing agent is the hosted exec of the REST door, not a create.
+    #[test]
+    fn grpc_tool_start_on_existing_agent_is_decided_as_hosted_exec() {
+        use golem_api_grpc::proto::golem::worker::{
+            AgentInvocationMode, ExternalToolInvocation, InvocationStart,
+        };
+        use golem_common::model::authority::CatalogOperation;
+
+        let agent_id = AgentId::from_parts(0, 9);
+        let target = super::DecisionAgentTarget {
+            environment_id: EnvironmentId(Uuid::from_u128(1)),
+            agent_type: AgentTypeName("Counter".to_string()),
+            agent_id,
+            fingerprint: Some(AgentFingerprint(Uuid::from_u128(0xf1))),
+        };
+        let owner = AgentOwnerPattern::parse(&format!("acme/shop/prod/cart/{agent_id}")).unwrap();
+        let start = InvocationStart {
+            mode: AgentInvocationMode::Await as i32,
+            method_name: None,
+            external_tool: Some(ExternalToolInvocation {
+                tool_name: "bash".to_string(),
+                command_path: vec!["ls".to_string()],
+                fresh_owner: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        // The access that `invoke_agent_session` builds.
+        let access = super::session_start_access(&start);
+        let (operation, _) = access.decision(target.clone(), &owner).unwrap();
+        let (rest, _) =
+            super::tool_access(false, None, AgentVerb::Invoke, "bash", &["ls".to_string()])
+                .decision(target, &owner)
+                .unwrap();
+        assert_eq!(rest.name(), CatalogOperation::HostedExec);
+        assert_eq!(operation.name(), CatalogOperation::HostedExec);
     }
 
     /// A fork or an update that an agent asks for over gRPC names the calling agent, which asks
