@@ -536,9 +536,123 @@ A non-empty `URL` selects a reference; otherwise `Text` or `Data` holds inline c
 </Tabs.Tab>
 </Tabs>
 
-## Multimodal values
+## Standard multimodal value
 
-A multimodal value is an ordered list of named variant cases. Each occurrence carries one of the declared payload types. Cases, casing, and guest wrappers depend on the SDK; there is no single set of wrapper types shared by every language.
+The standard multimodal value is an ordered list of parts that HTTP, MCP, RPC and A2A share. A part is one of:
+
+- `text`: a string;
+- `binary`: inline bytes or a URL;
+- `data`: a JSON value.
+
+Every part also has an optional `media-type`, an optional `filename` and optional `metadata` (a map of JSON values). Absent metadata and empty metadata are different values, so an A2A part round-trips without loss. Its canonical JSON is:
+
+```json
+[
+  {
+    "text": {
+      "text": "hi",
+      "media-type": "text/plain",
+      "filename": null,
+      "metadata": null
+    }
+  },
+  {
+    "binary": {
+      "content": { "url": "https://example.com/a.pdf" },
+      "media-type": "application/pdf",
+      "filename": "a.pdf",
+      "metadata": null
+    }
+  },
+  {
+    "data": {
+      "data": { "pages": 3 },
+      "media-type": null,
+      "filename": null,
+      "metadata": { "source": "a2a" }
+    }
+  }
+]
+```
+
+Inline binary content is `{"inline": {"bytes": "<base64url>"}}`. A task update, which an A2A handler streams, is either `{"progress": [parts]}` or `{"artifact": {"id": "summary", "parts": [parts], "append": false, "last": true}}`.
+
+<Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
+<Tabs.Tab>
+
+```typescript
+import { Multimodal, s, TaskUpdate } from "@golemcloud/golem-ts-sdk"
+
+// Schemas: s.multimodal() and s.stream(s.taskUpdate())
+const reply: Multimodal = [Multimodal.text("done"), Multimodal.data({ pages: 3 })]
+const update = TaskUpdate.artifact("summary", reply, { last: true })
+```
+
+</Tabs.Tab>
+<Tabs.Tab>
+
+```typescript
+import { Multimodal, TaskUpdate } from "@golemcloud/effect-golem"
+
+// Schemas: Multimodal.standard() and AgentStream(TaskUpdate.schema)
+const reply = [Multimodal.text("done"), Multimodal.data({ pages: 3 })]
+const update = TaskUpdate.artifact("summary", reply, { last: true })
+```
+
+</Tabs.Tab>
+<Tabs.Tab>
+
+```rust
+use golem_rust::agentic::{Multimodal, StandardPart, TaskUpdate};
+
+let reply = Multimodal::new([StandardPart::text("done"), StandardPart::data(r#"{"pages":3}"#)]);
+let update = TaskUpdate::progress([StandardPart::text("working")]);
+```
+
+</Tabs.Tab>
+<Tabs.Tab>
+
+```scala
+import golem.schema.{Multimodal, TaskUpdate}
+
+val reply  = Multimodal.of(Multimodal.text("done"))
+val update = TaskUpdate.artifact("summary", reply.parts, last = true)
+```
+
+</Tabs.Tab>
+<Tabs.Tab>
+
+```moonbit
+let reply = @multimodal.Standard::new([
+  @multimodal.Part::text("done"),
+  @multimodal.Part::data({ "pages": 3 }),
+])
+let update = @multimodal.TaskUpdate::artifact("summary", reply.parts, last=true)
+```
+
+</Tabs.Tab>
+<Tabs.Tab>
+
+```go
+reply := golem.Multimodal{
+	golem.TextPart{Text: "done"},
+	golem.DataPart{Data: json.RawMessage(`{"pages":3}`)},
+}
+update := golem.ArtifactUpdate{ID: "summary", Parts: reply, Last: true}
+```
+
+</Tabs.Tab>
+</Tabs>
+
+### A2A handler declaration
+
+An agent type declares one method as its A2A handler: `a2a` in TypeScript's `defineAgent` and Effect's agent definition, `#[agent_definition(a2a(handler = "..."))]` in Rust, `@agentDefinition(a2a = A2a(handler = "..."))` in Scala, `#derive.a2a(handler="...")` in MoonBit, and `Spec.A2A` in Go. The declaration can also list the media types the handler accepts and produces, and the skills of its agent card.
+
+The handler takes exactly one standard multimodal parameter. It returns nothing, a multimodal value, a stream of multimodal values or a stream of task updates. Each of these may be the `Ok` case of a result. A case named `rejected` in the result's error variant rejects the A2A task. Each SDK checks the handler name and its parameter when it builds the agent. `golem deploy` and the registry check the complete rule.
+
+## Custom multimodal values
+
+A custom multimodal value is an ordered list of named variant cases. Each occurrence carries one of the declared payload types. Cases, casing, and guest wrappers depend on the SDK; there is no single set of wrapper types shared by every language.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
 <Tabs.Tab>
@@ -598,12 +712,12 @@ let content = MultimodalAdvanced {
 };
 ```
 
-Canonical JSON is `[{"Text":"hi"}]`. `Multimodal` provides unstructured `Text` / `Binary` cases (names preserved); `MultimodalCustom<T>` adds a structured `Custom` case. Use `MultimodalAdvanced<T>` with a `MultimodalSchema` enum for an explicit case set.
+Canonical JSON is `[{"Text":"hi"}]`. `MultimodalCustom<T>` has unstructured text and binary cases and a structured `Custom` case. Use `MultimodalAdvanced<T>` with a `MultimodalSchema` enum for an explicit case set. `Multimodal` is the standard multimodal value.
 
 </Tabs.Tab>
 <Tabs.Tab>
 
-The Scala SDK currently has no public multimodal wrappers. Use supported structured schemas instead.
+The Scala SDK has no custom multimodal wrappers. Use `golem.schema.Multimodal`, the standard multimodal value, or supported structured schemas.
 
 </Tabs.Tab>
 <Tabs.Tab>
@@ -636,7 +750,7 @@ var _ = golem.DefineVariant[TextOrImage](
 content := golem.MultimodalOf[TextOrImage]{Text{Value: "hi"}, Image{Value: []byte{1, 2, 3}}}
 ```
 
-Canonical JSON is `[{"text":"hi"},{"image":[1,2,3]}]`. `golem.Multimodal` provides unstructured text/binary cases. For custom combinations, register a variant and use `golem.MultimodalOf[T]`; `WrappedCase` unwraps the `Value` field.
+Canonical JSON is `[{"text":"hi"},{"image":[1,2,3]}]`. `golem.MultimodalOf[golem.Modality]` has unstructured text and binary cases. For custom combinations, register a variant and use `golem.MultimodalOf[T]`; `WrappedCase` unwraps the `Value` field. `golem.Multimodal` is the standard multimodal value.
 
 </Tabs.Tab>
 </Tabs>
