@@ -26,10 +26,11 @@ use golem_service_base::{
     api_tags::ApiTags,
     model::auth::{AuthorizationError, GolemSecurityScheme},
 };
+use poem::http::StatusCode;
 use poem::{Endpoint, EndpointExt, IntoEndpoint, IntoResponse, Response};
 use poem_openapi::{
     OpenApi,
-    error::{ParseParamError, ParseRequestPayloadError},
+    error::{ContentTypeError, ParseParamError, ParsePathError, ParseRequestPayloadError},
     param::{Path, Query},
     payload::Json,
     types::Example,
@@ -42,11 +43,29 @@ pub struct VolumesApi {
 }
 
 fn with_safe_volume_payload(endpoint: impl IntoEndpoint) -> impl Endpoint<Output = Response> {
-    endpoint
-        .into_endpoint()
+    with_safe_volume_path(endpoint)
         .catch_error(|_: ParseRequestPayloadError| async {
             ApiError::bad_request("INVALID_VOLUME", "Invalid volume request body".to_string())
                 .into_response()
+        })
+        .catch_error(|_: ContentTypeError| async {
+            (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Unsupported volume request content type",
+            )
+                .into_response()
+        })
+}
+
+fn with_safe_volume_path(endpoint: impl IntoEndpoint) -> impl Endpoint<Output = Response> {
+    endpoint
+        .into_endpoint()
+        .catch_error(|_: ParsePathError| async {
+            ApiError::bad_request(
+                "INVALID_VOLUME",
+                "Invalid volume path parameters".to_string(),
+            )
+            .into_response()
         })
 }
 
@@ -60,15 +79,26 @@ fn checked_revision(revision: VolumeRevision) -> ApiResult<VolumeRevision> {
 }
 
 fn with_safe_volume_delete_query(endpoint: impl IntoEndpoint) -> impl Endpoint<Output = Response> {
-    endpoint
-        .into_endpoint()
-        .catch_error(|_: ParseParamError| async {
-            ApiError::bad_request(
-                "INVALID_VOLUME",
-                "Invalid volume delete parameters".to_string(),
-            )
-            .into_response()
-        })
+    with_safe_volume_query(
+        with_safe_volume_path(endpoint),
+        "Invalid volume delete parameters",
+    )
+}
+
+fn with_safe_volume_update(endpoint: impl IntoEndpoint) -> impl Endpoint<Output = Response> {
+    with_safe_volume_query(
+        with_safe_volume_payload(endpoint),
+        "Invalid volume update parameters",
+    )
+}
+
+fn with_safe_volume_query(
+    endpoint: impl Endpoint<Output = Response>,
+    message: &'static str,
+) -> impl Endpoint<Output = Response> {
+    endpoint.catch_error(move |_: ParseParamError| async move {
+        ApiError::bad_request("INVALID_VOLUME", message.to_string()).into_response()
+    })
 }
 
 #[derive(poem_openapi::NewType)]
@@ -117,6 +147,7 @@ impl VolumesApi {
     #[oai(
         path = "/envs/:environment_id/volumes",
         method = "get",
+        transform = "with_safe_volume_path",
         operation_id = "list_volumes"
     )]
     async fn list_volumes(
@@ -132,6 +163,7 @@ impl VolumesApi {
     #[oai(
         path = "/envs/:environment_id/volumes/:name",
         method = "get",
+        transform = "with_safe_volume_path",
         operation_id = "get_volume"
     )]
     async fn get_volume(
@@ -150,7 +182,7 @@ impl VolumesApi {
     #[oai(
         path = "/envs/:environment_id/volumes/:name",
         method = "put",
-        transform = "with_safe_volume_payload",
+        transform = "with_safe_volume_update",
         operation_id = "update_volume"
     )]
     async fn update_volume(

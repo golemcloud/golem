@@ -228,7 +228,7 @@ fn validate_config(config: &VolumeConfig) -> Result<(), VolumeError> {
         let host = authority.host();
         let suffix = &authority.as_str()[host.len()..];
         if !matches!(uri.scheme_str(), Some("http" | "https"))
-            || host.is_empty()
+            || matches!(host, "" | "[]")
             || authority.as_str().contains('@')
             || uri.query().is_some()
             || (!suffix.is_empty()

@@ -40,23 +40,49 @@ async fn request(
     token: &str,
     body: Value,
 ) -> Response {
+    request_with_content_type(endpoint, method, uri, token, body, "application/json").await
+}
+
+async fn request_with_content_type(
+    endpoint: &impl Endpoint,
+    method: Method,
+    uri: &str,
+    token: &str,
+    body: Value,
+    content_type: &str,
+) -> Response {
     endpoint
         .get_response(
             Request::builder()
                 .method(method)
                 .uri(uri.parse::<Uri>().unwrap())
                 .header("Authorization", format!("Bearer {token}"))
-                .header("Content-Type", "application/json")
+                .header("Content-Type", content_type)
                 .body(body.to_string()),
         )
         .await
 }
 
 async fn value_free_body(response: Response, expected: StatusCode) -> Value {
+    serde_json::from_slice(&value_free_bytes(response, expected).await).unwrap()
+}
+
+async fn value_free_bytes(response: Response, expected: StatusCode) -> Vec<u8> {
     assert_eq!(response.status(), expected);
-    let body = response.into_body().into_string().await.unwrap();
-    assert!(KEYS.iter().all(|(_, marker)| !body.contains(marker)));
-    serde_json::from_str(&body).unwrap()
+    let check = |bytes: &[u8]| {
+        assert!(KEYS.iter().all(|(_, marker)| {
+            !bytes
+                .windows(marker.len())
+                .any(|window| window == marker.as_bytes())
+        }));
+    };
+    response
+        .headers()
+        .iter()
+        .for_each(|(_, value)| check(value.as_bytes()));
+    let body = response.into_body().into_vec().await.unwrap();
+    check(&body);
+    body
 }
 
 const KEYS: [(&str, &str); 3] = [
@@ -151,6 +177,48 @@ pub(super) async fn volume_catalog_rest(db: DbConfig) {
     let update = json!({"currentRevision": 0, "config": config});
     let delete = format!("{put}&revision=0");
 
+    let unsupported = format!("application/{}", KEYS[0].1);
+    futures::future::join_all(
+        [
+            (Method::POST, &catalog, create.clone()),
+            (Method::PUT, &put, update.clone()),
+        ]
+        .into_iter()
+        .map(|(method, uri, data)| {
+            let endpoint = &endpoint;
+            let unsupported = &unsupported;
+            async move {
+                let response =
+                    request_with_content_type(endpoint, method, uri, token, data, unsupported)
+                        .await;
+                assert_eq!(
+                    value_free_bytes(response, StatusCode::UNSUPPORTED_MEDIA_TYPE).await,
+                    b"Unsupported volume request content type"
+                );
+            }
+        }),
+    )
+    .await;
+    let malformed_id = format!("{volume}?id={}", KEYS[0].1);
+    let bad_catalog = format!("/v1/envs/{}/volumes", KEYS[1].1);
+    let bad_volume = format!("{bad_catalog}/corpus");
+    let bad_put = format!("{bad_volume}?id={id}");
+    let bad_delete = format!("{bad_put}&revision=0");
+    futures::future::join_all(
+        [
+            (Method::PUT, &volume, update.clone()),
+            (Method::PUT, &malformed_id, update.clone()),
+            (Method::POST, &bad_catalog, create.clone()),
+            (Method::GET, &bad_catalog, Value::Null),
+            (Method::GET, &bad_volume, Value::Null),
+            (Method::PUT, &bad_put, update.clone()),
+            (Method::DELETE, &bad_delete, Value::Null),
+        ]
+        .into_iter()
+        .map(|(method, uri, data)| assert_invalid_request(&endpoint, method, uri, token, data)),
+    )
+    .await;
+
     let record = Value::Object(
         KEYS.into_iter()
             .map(|(name, marker)| (name.to_string(), json!(marker)))
@@ -186,6 +254,7 @@ pub(super) async fn volume_catalog_rest(db: DbConfig) {
     futures::future::join_all(
         [
             "http://:80/path",
+            "http://[]:80/path",
             "https://s3.example.test:",
             "https://s3.example.test:no-port",
             "https://s3.example.test:65536",
@@ -336,7 +405,7 @@ pub(super) async fn volume_catalog_rest(db: DbConfig) {
         StatusCode::FORBIDDEN,
     )
     .await;
-    value_free_body(
+    assert_code(
         request(
             &endpoint,
             Method::PUT,
@@ -346,6 +415,7 @@ pub(super) async fn volume_catalog_rest(db: DbConfig) {
         )
         .await,
         StatusCode::CONFLICT,
+        "CONCURRENT_UPDATE",
     )
     .await;
     let read_owner = |uri| request(&endpoint, Method::GET, uri, token, Value::Null);
@@ -368,11 +438,6 @@ pub(super) async fn volume_catalog_rest(db: DbConfig) {
     .await;
     assert_eq!(updated["revision"], 1);
     assert_eq!(updated["config"], valid_update["config"]);
-    services
-        .permission_share_service
-        .delete(update_grant.id, update_grant.revision, &system)
-        .await
-        .unwrap();
     grant(
         "environment-view",
         vec![format!("environment({owner_path}) @ * : view :")],
@@ -444,38 +509,82 @@ pub(super) async fn volume_catalog_rest(db: DbConfig) {
     )
     .await;
     let wrong_id = format!("{volume}?id={}", other_entry["id"].as_str().unwrap());
-    value_free_body(
-        request(&endpoint, Method::PUT, &wrong_id, token, update.clone()).await,
+    let mut valid_update = valid_update;
+    valid_update["currentRevision"] = json!(1);
+    assert_code(
+        request(
+            &endpoint,
+            Method::PUT,
+            &wrong_id,
+            token,
+            valid_update.clone(),
+        )
+        .await,
         StatusCode::CONFLICT,
+        "CONCURRENT_UPDATE",
     )
     .await;
-    value_free_body(
+    assert_code(
         request(
             &endpoint,
             Method::DELETE,
-            &format!("{wrong_id}&revision=0"),
+            &format!("{wrong_id}&revision=1"),
             token,
             Value::Null,
         )
         .await,
         StatusCode::CONFLICT,
+        "CONCURRENT_UPDATE",
     )
     .await;
-    assert_eq!(
-        value_free_body(
-            request(
-                &endpoint,
-                Method::GET,
-                &format!("{other_catalog}/corpus"),
-                token,
-                Value::Null
-            )
-            .await,
-            StatusCode::OK
-        )
-        .await,
-        other_entry
-    );
+    let other_uri = format!("{other_catalog}/corpus");
+    futures::future::join_all(
+        [(&sibling_uri, &sibling), (&other_uri, &other_entry)]
+            .into_iter()
+            .map(|(uri, entry)| {
+                let endpoint = &endpoint;
+                let mut data = valid_update.clone();
+                async move {
+                    let id = entry["id"].as_str().unwrap();
+                    let revision = entry["revision"].as_u64().unwrap();
+                    data["currentRevision"] = json!(revision);
+                    let target = format!("{uri}?id={id}");
+                    assert_code(
+                        request(endpoint, Method::PUT, &target, outsider, data).await,
+                        StatusCode::FORBIDDEN,
+                        "AUTH_FORBIDDEN",
+                    )
+                    .await;
+                    assert_code(
+                        request(
+                            endpoint,
+                            Method::DELETE,
+                            &format!("{target}&revision={revision}"),
+                            outsider,
+                            Value::Null,
+                        )
+                        .await,
+                        StatusCode::FORBIDDEN,
+                        "AUTH_FORBIDDEN",
+                    )
+                    .await;
+                    assert_eq!(
+                        &value_free_body(
+                            request(endpoint, Method::GET, uri, token, Value::Null).await,
+                            StatusCode::OK
+                        )
+                        .await,
+                        entry
+                    );
+                }
+            }),
+    )
+    .await;
+    services
+        .permission_share_service
+        .delete(update_grant.id, update_grant.revision, &system)
+        .await
+        .unwrap();
 
     let fetched = value_free_body(
         request(&endpoint, Method::GET, &volume, outsider, Value::Null).await,
@@ -483,22 +592,22 @@ pub(super) async fn volume_catalog_rest(db: DbConfig) {
     )
     .await;
     assert_eq!(fetched, updated);
-    valid_update["currentRevision"] = json!(1);
     value_free_body(
         request(&endpoint, Method::PUT, &put, outsider, valid_update).await,
         StatusCode::FORBIDDEN,
     )
     .await;
-    value_free_body(
+    assert_code(
         request(
             &endpoint,
             Method::DELETE,
-            &format!("{sibling_id}&revision=0"),
+            &format!("{sibling_id}&revision=1"),
             outsider,
             Value::Null,
         )
         .await,
         StatusCode::CONFLICT,
+        "CONCURRENT_UPDATE",
     )
     .await;
     assert_eq!(
@@ -515,17 +624,20 @@ pub(super) async fn volume_catalog_rest(db: DbConfig) {
     )
     .await;
     assert_eq!(listed, json!([updated]));
-    assert_eq!(
-        request(
-            &endpoint,
-            Method::DELETE,
-            &format!("{put}&revision=1"),
-            outsider,
-            Value::Null
+    assert!(
+        value_free_bytes(
+            request(
+                &endpoint,
+                Method::DELETE,
+                &format!("{put}&revision=1"),
+                outsider,
+                Value::Null
+            )
+            .await,
+            StatusCode::NO_CONTENT
         )
         .await
-        .status(),
-        StatusCode::NO_CONTENT
+        .is_empty()
     );
     value_free_body(
         request(
@@ -542,10 +654,13 @@ pub(super) async fn volume_catalog_rest(db: DbConfig) {
 }
 
 async fn assert_invalid(response: Response) {
-    assert_eq!(
-        value_free_body(response, StatusCode::BAD_REQUEST).await["code"],
-        "INVALID_VOLUME"
-    );
+    let errors: ErrorsBody =
+        serde_json::from_value(value_free_body(response, StatusCode::BAD_REQUEST).await).unwrap();
+    assert_eq!(errors.code, "INVALID_VOLUME");
+}
+
+async fn assert_code(response: Response, status: StatusCode, code: &str) {
+    assert_eq!(value_free_body(response, status).await["code"], code);
 }
 
 async fn assert_invalid_request(
