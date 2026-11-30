@@ -2318,16 +2318,12 @@ impl Streaming for StreamingImpl {
             let report = CallerReportClient::upsert(name.to_string()).report().await;
             return write_text(stdout, report).await;
         }
-        let after_missing_file = mode.strip_prefix("call-agent-bump-after-missing-file:");
-        if let Some(name) = after_missing_file.or_else(|| mode.strip_prefix("call-agent-bump:")) {
-            if after_missing_file.is_some() {
-                let (root, _) = wasi::filesystem::preopens::get_directories()
-                    .into_iter()
-                    .next()
-                    .expect("tool has a preopened filesystem");
+        let after_denied_fork = mode.strip_prefix("call-agent-bump-after-denied-fork:");
+        if let Some(name) = after_denied_fork.or_else(|| mode.strip_prefix("call-agent-bump:")) {
+            if after_denied_fork.is_some() {
                 assert!(matches!(
-                    root.stat_at(PathFlags::empty(), "missing-before-rpc"),
-                    Err(wasi::filesystem::types::ErrorCode::NoEntry)
+                    golem_rust::fork(),
+                    Err(golem_rust::AgentOperationError::PermissionDenied)
                 ));
             }
             let report = CallerReportClient::upsert(name.to_string())

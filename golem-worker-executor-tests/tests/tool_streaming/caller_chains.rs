@@ -22,12 +22,10 @@ use golem_common::model::caller::Principal;
 use golem_common::model::card::ScopeCard;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::host_functions::{
-    FilesystemTypesDescriptorStatAt, GolemEntityInvoke, GolemRpcWasmRpcInvokeAndAwaitResult,
+    GolemApiFork, GolemEntityInvoke, GolemRpcWasmRpcInvokeAndAwaitResult,
 };
-use golem_common::model::oplog::payload::types::FileSystemError;
 use golem_common::model::oplog::{
-    HostPayloadPair, HostRequestFileSystemPath, HostRequestGolemRpcInvoke,
-    HostResponseFileSystemStat,
+    HostPayloadPair, HostRequestGolemRpcInvoke, HostResponseGolemApiFork,
 };
 use golem_common::model::{AgentFingerprint, AgentId};
 use golem_service_base::model::auth::AuthCtx;
@@ -36,7 +34,6 @@ use golem_worker_executor::worker::target::ResolvedTarget;
 use golem_worker_executor_test_utils::callers;
 use std::sync::Mutex;
 use test_r::{test, timeout};
-use wasmtime_wasi::p2::bindings::filesystem::types::ErrorCode;
 
 /// The `ToolStreamingCaller` agents of the caller component get the `streaming` provider tools
 /// and the built-in `bash` tool, with filesystem access.
@@ -142,6 +139,7 @@ impl ChainHarness {
         .await
     }
 
+    /// Call-chain tools may call agents, but cannot fork their owning agent.
     async fn start_with(
         last_unique_id: &LastUniqueId,
         deps: &WorkerExecutorTestDependencies,
@@ -163,6 +161,14 @@ impl ChainHarness {
         .await?;
         let caller_component = executor
             .component_dep(&context.default_environment_id, caller)
+            .update_agent_provision_config("ToolStreamingCaller", |config| {
+                config.initial_permissions.lower_bound.negative.push(
+                    golem_common::model::card::parse_polymorphic_permission(
+                        "agent(?agent) @ * : fork :",
+                    )
+                    .expect("valid self-fork denial"),
+                );
+            })
             .store()
             .await?;
         let provider_component = executor
@@ -737,7 +743,7 @@ async fn a_restart_inside_the_tool_chain_keeps_every_recorded_caller(
 
 #[test]
 #[timeout("5m")]
-async fn tool_rpc_repair_after_missing_file_reuses_key_and_applies_effect_once(
+async fn tool_rpc_repair_after_denied_fork_reuses_key_and_applies_effect_once(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("tool_streaming_rust_provider")] streaming: &PrecompiledComponent,
@@ -754,10 +760,10 @@ async fn recover_tool_rpc(
     streaming: &PrecompiledComponent,
     caller: &PrecompiledComponent,
     bash: &PrecompiledComponent,
-    missing_file: bool,
+    denied_fork: bool,
 ) -> anyhow::Result<()> {
-    let mode = if missing_file {
-        "call-agent-bump-after-missing-file:chain-b"
+    let mode = if denied_fork {
+        "call-agent-bump-after-denied-fork:chain-b"
     } else {
         "call-agent-bump:chain-b"
     };
@@ -856,20 +862,15 @@ async fn recover_tool_rpc(
     )).count(), 1, "the callee must finish before shutdown");
 
     let starts = |entries: &[PublicOplogEntryWithIndex]| {
-        let mut stat = Vec::new();
+        let mut fork = Vec::new();
         let mut rpc = Vec::new();
         for entry in entries {
-            if let PublicOplogEntry::Start(start) = &entry.entry
-                && let Some(request) = &start.request
-            {
-                if start.function_name == FilesystemTypesDescriptorStatAt::FQFN
-                    && HostRequestFileSystemPath::from_value(request.value()).is_ok_and(|request| {
-                        std::path::Path::new(&request.path).ends_with("missing-before-rpc")
-                    })
-                {
-                    stat.push((entry.oplog_index, start.parent_start_index));
+            if let PublicOplogEntry::Start(start) = &entry.entry {
+                if start.function_name == GolemApiFork::FQFN {
+                    fork.push((entry.oplog_index, start.parent_start_index));
                 }
                 if start.function_name == GolemRpcWasmRpcInvokeAndAwaitResult::FQFN
+                    && let Some(request) = &start.request
                     && let Ok(request) = HostRequestGolemRpcInvoke::from_value(request.value())
                     && request.method_name == "report_and_bump"
                 {
@@ -879,10 +880,10 @@ async fn recover_tool_rpc(
                 }
             }
         }
-        (stat, rpc)
+        (fork, rpc)
     };
     let caller_before = harness.executor.get_oplog(&a, OplogIndex::INITIAL).await?;
-    let (stat_starts, rpc_starts) = starts(&caller_before);
+    let (fork_starts, rpc_starts) = starts(&caller_before);
     let &[(rpc_start, tool_start)] = rpc_starts.as_slice() else {
         panic!("expected one report_and_bump Start, got {rpc_starts:?}");
     };
@@ -893,23 +894,20 @@ async fn recover_tool_rpc(
                 if context.invocation.entity.kind == PublicAgentEntityKind::Tool
                     && context.invocation.entity.name == "streaming")
     }), "the RPC parent must be the streaming tool Start");
-    if missing_file {
-        let &[(stat_start, stat_parent)] = stat_starts.as_slice() else {
-            panic!("expected one missing-file Start, got {stat_starts:?}");
+    if denied_fork {
+        let &[(fork_start, fork_parent)] = fork_starts.as_slice() else {
+            panic!("expected one denied fork Start, got {fork_starts:?}");
         };
-        assert_eq!(stat_parent, tool_start);
-        let no_entry = FileSystemError::from_result(Ok(ErrorCode::NoEntry));
+        assert_eq!(fork_parent, tool_start);
         assert!(caller_before.iter().any(|entry| entry.oplog_index < rpc_start
-            && matches!(&entry.entry, PublicOplogEntry::End(end) if end.start_index == stat_start
+            && matches!(&entry.entry, PublicOplogEntry::End(end) if end.start_index == fork_start
                 && end.response.as_ref().is_some_and(|response| {
-                    HostResponseFileSystemStat::from_value(response.value())
-                        .is_ok_and(|response| response.result == Err(no_entry.clone()))
-                }))), "the missing-file lookup must finish with NoEntry before the RPC starts");
+                    HostResponseGolemApiFork::from_value(response.value())
+                        .is_ok_and(|response| response.result == Err("agent operation permission denied".to_string())
+                            && response.forked_agent_id.is_none())
+                }))), "the denied fork must finish without a target before the RPC starts");
     } else {
-        assert!(
-            stat_starts.is_empty(),
-            "the control must not look up the file"
-        );
+        assert!(fork_starts.is_empty(), "the control must not fork");
     }
     let assert_rpc_incomplete = |entries: &[PublicOplogEntryWithIndex]| {
         assert!(
@@ -946,7 +944,7 @@ async fn recover_tool_rpc(
 
     let caller_oplog = harness.executor.get_oplog(&a, OplogIndex::INITIAL).await?;
     assert_settled_oplog(&caller_oplog, &[], &[]);
-    assert_eq!(starts(&caller_oplog), (stat_starts, rpc_starts));
+    assert_eq!(starts(&caller_oplog), (fork_starts, rpc_starts));
     assert_eq!(
         caller_oplog
             .iter()
@@ -980,6 +978,9 @@ async fn recover_tool_rpc(
 
     // B started one invocation under the original key and applied the bump once.
     let target_oplog = harness.executor.get_oplog(&b, OplogIndex::INITIAL).await?;
+    assert_eq!(target_oplog.iter().filter(|entry| matches!(&entry.entry,
+        PublicOplogEntry::AgentInvocationFinished(finished) if finished.invocation_id == target_invocation_id
+    )).count(), 1, "recovery must retain one callee result under the original key");
     let bump_starts: Vec<_> = target_oplog
         .iter()
         .filter_map(|entry| match &entry.entry {
