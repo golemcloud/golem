@@ -3108,6 +3108,13 @@ pub async fn volume_catalog_revisions(deps: &Deps) {
     let other = repo.create(second, "corpus", &config, actor).await.unwrap();
     assert_ne!(other.id, original.id);
     assert_eq!(repo.get(second, "corpus").await.unwrap().unwrap(), other);
+    repo.delete(second, other.id, other.revision, actor)
+        .await
+        .unwrap();
+    assert!(
+        repo.get(second, "corpus").await.unwrap().is_none(),
+        "successful delete must retire corpus in the second environment"
+    );
 
     let mut failing = config.clone();
     failing.bucket = "reject-revision-insert".into();
