@@ -1842,7 +1842,7 @@ async fn unattributed_native_tool_client_result_stays_in_its_session_journal() {
     ));
     let reloaded = StreamSession::new(
         producer,
-        oplog,
+        oplog.clone(),
         StreamRegistrationInvocation::Local(identity.invocation.idempotency_key),
         [],
     );
@@ -1850,6 +1850,18 @@ async fn unattributed_native_tool_client_result_stays_in_its_session_journal() {
         reloaded.resolve_remote_result(&reference).await.unwrap(),
         value
     );
+    // Session completion reads the result through the session's result position.
+    let OplogEntry::StreamSession { record, .. } = oplog.read(reference.index).await.unwrap()
+    else {
+        panic!("the remote result reference must name a session record");
+    };
+    let StreamSessionRecord::RemoteResult(recorded) = oplog.download_payload(record).await.unwrap()
+    else {
+        panic!("the remote result reference must name a RemoteResult record");
+    };
+    let result = local_result(&reloaded).await.unwrap().unwrap();
+    assert_eq!(result.value, recorded.result);
+    assert_eq!(result.stream_bindings, recorded.stream_mappings);
 }
 
 #[async_trait::async_trait]

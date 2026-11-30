@@ -808,7 +808,7 @@ mod tests {
         generate("generated-app");
         let manifest = target.join("golem.yaml");
         let generated = std::fs::read_to_string(&manifest).unwrap();
-        assert!(generated.contains("/build/generated-app/"));
+        assert!(generated.contains("/build/{{ moonbitProducerName | default('generated-app') }}/"));
         std::fs::write(&manifest, "cached output").unwrap();
         generate("generated-app");
         assert_eq!(std::fs::read_to_string(&manifest).unwrap(), "cached output");
@@ -827,8 +827,8 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&manifest).unwrap(), generated);
         generate("renamed-app");
         let renamed = std::fs::read_to_string(&manifest).unwrap();
-        assert!(renamed.contains("/build/renamed-app/"));
-        assert!(!renamed.contains("/build/generated-app/"));
+        assert!(renamed.contains("/build/{{ moonbitProducerName | default('renamed-app') }}/"));
+        assert!(!renamed.contains("generated-app"));
     }
 
     #[test]
