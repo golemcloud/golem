@@ -912,7 +912,8 @@ fn resources_disjoint(a: &ResourcePattern, b: &ResourcePattern) -> bool {
             ResourcePattern::Filesystem(FilesystemResourcePattern::Path(b)),
         ) => !paths_overlap(&a.segments, &b.segments),
         (ResourcePattern::Pair(a), ResourcePattern::Pair(b)) => a != b,
-        (ResourcePattern::Card(a), ResourcePattern::Card(b)) => a != b,
+        // Two card IDs are never disjoint: a grant on a card also reaches its descendants, and
+        // the grant text does not say which cards descend from which.
         _ => false,
     }
 }

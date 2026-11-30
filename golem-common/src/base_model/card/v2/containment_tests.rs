@@ -592,6 +592,21 @@ fn exceptions_apply_before_containment() {
             )
             .is_ok()
     );
+
+    let x = CardId::Stored(Uuid::from_u128(500));
+    let y = CardId::Stored(Uuid::from_u128(501));
+    let except_x = format!("card(?env) @ * : revoke : {x}");
+    let source = w.card(5, &["card(?env) @ * : revoke : *"], &[&except_x]);
+    let revoke_y = format!("card(?env) @ * : revoke : {y}");
+    let child = |except: &[&str]| Card {
+        ancestors: vec![source.id.clone()],
+        ..w.card(6, &[&revoke_y], except)
+    };
+    assert!(matches!(
+        source.contains(&child(&[]), &w),
+        Err(ContainmentError::ExceptNotKept { .. })
+    ));
+    assert!(source.contains(&child(&[&except_x]), &w).is_ok());
 }
 
 #[test]
