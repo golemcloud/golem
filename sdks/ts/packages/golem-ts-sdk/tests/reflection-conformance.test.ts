@@ -38,7 +38,7 @@ interface ConformanceCorpus {
 
 const corpus = JSON.parse(
   readFileSync(
-    new URL('../../../../../test-data/reflection-conformance/v1.json', import.meta.url),
+    new URL('../../../../../test-data/schema-conformance/model-v1.json', import.meta.url),
     'utf8',
   ),
 ) as ConformanceCorpus;
