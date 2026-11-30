@@ -79,6 +79,7 @@ mod interrupted_open_input_session;
 mod invocation_result;
 mod kept_handle_deleting_child;
 mod replay_barrier_probe;
+mod task_updates;
 mod websocket_crash_probe;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);

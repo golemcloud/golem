@@ -1,3 +1,4 @@
+mod a2a_handler;
 mod background_work;
 mod capabilities;
 mod config;

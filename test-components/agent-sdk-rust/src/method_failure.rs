@@ -221,6 +221,7 @@ golem_rust::ctor::__support::ctor_parse!(
                     http_mount: None,
                     snapshotting: Snapshotting::Disabled,
                     config: vec![],
+                    a2a: None,
                 },
             );
             register_agent_initiator(type_name, std::sync::Arc::new(Initiator(type_name)));
