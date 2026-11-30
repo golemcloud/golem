@@ -66,8 +66,8 @@ The subsequent guest checks must exercise the same values through manifest
 deployment/config reads, HTTP request/response bodies, and cross-SDK calls. Keep
 the canonical HTTP body distinct from the tagged REST invocation envelope.
 Passing these local runners does not establish those checks or SDK parity.
-Other SDKs do not yet consume `types.json`; their existing reflection corpus
-runners are not substitutes for native type/value qualification.
+An SDK's existing reflection corpus runner is not a substitute for a native
+type/value consumer of `types.json`.
 Managed resources, capability transfer, futures and streams retain their separate
 runtime acceptance. Nested options have distinct structural states, but ordinary
 canonical JSON maps both outer absence and present inner absence to null; do not
