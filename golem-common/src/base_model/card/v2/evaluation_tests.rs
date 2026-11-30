@@ -130,6 +130,7 @@ impl World {
         PartTarget::Agent {
             agent_id: self.agents[n].id,
             fingerprint: Some(self.agents[n].fingerprint),
+            place: self.agent(&self.agents[n].id).unwrap(),
         }
     }
 
@@ -736,6 +737,7 @@ fn a_recorded_fingerprint_reaches_only_its_own_lifetime() {
             target: PartTarget::Agent {
                 agent_id: w.agents[0].id,
                 fingerprint,
+                place: w.agent(&w.agents[0].id).unwrap(),
             },
             resource: resource(Class::Agent, "answer"),
         }]
@@ -852,6 +854,86 @@ fn type_wide_owners_and_recipients_match_by_metadata() {
         &[],
         &parts
     ));
+}
+
+#[test]
+fn a_new_agent_matches_by_the_place_in_its_part() {
+    let w = world();
+    let account = w.account_pair(0);
+    let card = w.card(
+        1,
+        &["agent(/acme/customer-1/-/shop/prod/Report(*)) @ /acme/customer-1 : create : *"],
+        &[],
+    );
+    let new_agent = AgentId::from_parts(7, 77);
+    assert!(w.agent(&new_agent).is_none());
+    let create = |agent_type: &str| {
+        [Part {
+            verb: verb(Class::Agent, "create"),
+            target: PartTarget::Agent {
+                agent_id: new_agent,
+                fingerprint: None,
+                place: AgentPlace {
+                    environment: w.place(SHOP_PROD),
+                    agent_type: AgentTypeName(agent_type.into()),
+                },
+            },
+            resource: resource(Class::Agent, "*"),
+        }]
+    };
+    assert!(allows(
+        &w,
+        Some(&account),
+        &[wallet(&card)],
+        &[],
+        &create("Report")
+    ));
+    assert!(!allows(
+        &w,
+        Some(&account),
+        &[wallet(&card)],
+        &[],
+        &create("Support")
+    ));
+}
+
+#[test]
+fn an_authenticated_principal_that_the_directory_cannot_place_is_rejected() {
+    let w = world();
+    let card = w.card(
+        1,
+        &["agent(/acme/customer-1/-/shop/prod/Worker(*)) @ * : invoke : *"],
+        &[],
+    );
+    let unknown = Pair::new(
+        GOLEM,
+        GolemSubject::Agent {
+            agent_id: AgentId::from_parts(7, 88).as_uuid(),
+            fingerprint: AgentFingerprint(Uuid::from_u128(288)),
+        }
+        .to_string(),
+    );
+    let malformed = Pair::new(GOLEM, "agent:not-an-agent");
+    let parts = [w.invoke(1)];
+    let facts = Facts::of(&w);
+    for principal in [&unknown, &malformed] {
+        assert_eq!(
+            run(
+                &w,
+                &facts,
+                Some(principal),
+                &[wallet(&card)],
+                &[],
+                &parts,
+                request(None)
+            ),
+            Evaluation::Deny(Refusal::Error(EvaluationError::UnplacedPrincipal)),
+            "{principal}"
+        );
+    }
+    let person: Pair = PERSON.parse().unwrap();
+    assert!(allows(&w, Some(&person), &[wallet(&card)], &[], &parts));
+    assert!(allows(&w, None, &[wallet(&card)], &[], &parts));
 }
 
 #[test]
@@ -980,6 +1062,23 @@ fn ended_and_revoked_cards_and_tokens_give_nothing() {
     let mut revoked = w.card(2, &[grant], &[]);
     revoked.revoked_at = Some(at(NOW - 1));
     assert!(!allows(&w, Some(&me), &[wallet(&revoked)], &[], &parts));
+    let folded = w.card(5, &[grant], &[]);
+    let tombstoned = Facts {
+        revoked: vec![folded.id.clone()],
+        ..Facts::of(&w)
+    };
+    assert_eq!(
+        run(
+            &w,
+            &tombstoned,
+            Some(&me),
+            &[wallet(&folded)],
+            &[],
+            &parts,
+            request(None)
+        ),
+        Evaluation::Deny(Refusal::NotCovered { part: 0 })
+    );
 
     let card = w.card(3, &[grant], &[]);
     let presented = |token: &Token, facts: &Facts| {

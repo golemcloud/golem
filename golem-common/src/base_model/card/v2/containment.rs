@@ -344,6 +344,13 @@ impl Grant {
     }
 }
 
+/// Whether the directory places the principal with `pair`. A principal of another issuer is
+/// always placed; a principal of this installation only when its subject parses and the
+/// directory knows it.
+pub(super) fn places(pair: &Pair, directory: &dyn Directory) -> bool {
+    Holder::of_pair(pair, directory).is_some()
+}
+
 /// One principal, with the trusted facts that matching needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Holder {

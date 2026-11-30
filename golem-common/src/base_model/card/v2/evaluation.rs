@@ -16,12 +16,13 @@
 //! evaluator does no I/O and reads no clock. Every fact that the cards do not hold comes from a
 //! [`Directory`] or from [`Observations`], and every error denies.
 
-use super::containment::{exact_environment, resource_contains};
+use super::containment::{exact_environment, places, resource_contains};
 use super::{
-    AccountPattern, Bound, Card, CardId, Condition, Directory, EnvironmentPlace, Grant,
-    InvocationRef, Limit, OwnerPattern, PairPart, PairPattern, ParseError, PrincipalPattern,
-    Recipient, ResourcePattern, SourceNetwork, Token,
+    AccountPattern, AgentPlace, Bound, Card, CardId, Condition, Directory, EntityOwner,
+    EnvironmentPlace, Grant, InvocationRef, Limit, OwnerPattern, PairPart, PairPattern, ParseError,
+    PrincipalPattern, Recipient, ResourcePattern, SourceNetwork, Token,
 };
+use crate::base_model::account::AccountId;
 use crate::base_model::account_path::AccountPath;
 use crate::base_model::authority::{
     ApplicationVerb, CardTokenId, CardVerb, Class, EntityIdText, SessionRef, Verb,
@@ -29,6 +30,7 @@ use crate::base_model::authority::{
 use crate::base_model::caller::Pair;
 use crate::base_model::card::ResourcePattern as _;
 use crate::base_model::card::{NetworkResourcePattern, ToolPatternError, ToolResourcePattern};
+use crate::base_model::environment::EnvironmentId;
 use crate::base_model::tool::ToolName;
 use crate::base_model::{AgentFingerprint, AgentId, Timestamp};
 use std::net::IpAddr;
@@ -88,10 +90,13 @@ pub enum PartTarget {
     Account(AccountPath),
     Environment(EnvironmentPlace),
     /// An agent, with the fingerprint of its current lifetime, or `None` when the operation
-    /// makes a new lifetime.
+    /// makes a new lifetime. The place holds the agent's environment and type from its
+    /// metadata, or from the request for an agent that does not exist yet. Matching reads this
+    /// agent's place from here, not from the [`Directory`].
     Agent {
         agent_id: AgentId,
         fingerprint: Option<AgentFingerprint>,
+        place: AgentPlace,
     },
     Tool {
         environment: EnvironmentPlace,
@@ -156,6 +161,8 @@ pub enum EvaluationError {
     Part(#[from] ParseError),
     #[error("the token does not present the card it came with")]
     TokenCard,
+    #[error("the directory cannot place the authenticated principal")]
+    UnplacedPrincipal,
 }
 
 /// Evaluates the check. The request authority is the union of the usable candidates, each
@@ -176,6 +183,14 @@ fn try_evaluate<'a>(
     directory: &dyn Directory,
     observations: &dyn Observations,
 ) -> Result<Evaluation<'a>, EvaluationError> {
+    let targets = Targets {
+        directory,
+        parts: check.parts,
+    };
+    let directory: &dyn Directory = &targets;
+    if check.principal.is_some_and(|pair| !places(pair, directory)) {
+        return Err(EvaluationError::UnplacedPrincipal);
+    }
     let mut usable = Vec::new();
     for candidate in check.candidates {
         if is_usable(candidate, check, observations)? {
@@ -240,6 +255,44 @@ fn try_evaluate<'a>(
     Ok(Evaluation::Allow(supports))
 }
 
+/// The directory, with the place of each agent that a part targets taken from that part.
+struct Targets<'a> {
+    directory: &'a dyn Directory,
+    parts: &'a [Part],
+}
+
+impl Directory for Targets<'_> {
+    fn golem_issuer(&self) -> &str {
+        self.directory.golem_issuer()
+    }
+
+    fn account_path(&self, account_id: &AccountId) -> Option<AccountPath> {
+        self.directory.account_path(account_id)
+    }
+
+    fn environment(&self, environment_id: &EnvironmentId) -> Option<EnvironmentPlace> {
+        self.directory.environment(environment_id)
+    }
+
+    fn agent(&self, agent_id: &AgentId) -> Option<AgentPlace> {
+        self.parts
+            .iter()
+            .find_map(|part| match &part.target {
+                PartTarget::Agent {
+                    agent_id: id,
+                    place,
+                    ..
+                } if id == agent_id => Some(place.clone()),
+                _ => None,
+            })
+            .or_else(|| self.directory.agent(agent_id))
+    }
+
+    fn entity_owner(&self, class: Class, entity: &EntityIdText) -> Option<EntityOwner> {
+        self.directory.entity_owner(class, entity)
+    }
+}
+
 /// Whether the candidate can give authority at all: no tombstone on it or its ancestors, every
 /// bound live, every condition met by the trusted source address, and a valid token. A card
 /// confined to an invocation or bound to its holder gives nothing here, because this check
@@ -296,8 +349,8 @@ fn is_usable(
             return Ok(false);
         }
     }
-    for ancestor in &card.ancestors {
-        if observations.revoked(ancestor)? {
+    for id in std::iter::once(&card.id).chain(&card.ancestors) {
+        if observations.revoked(id)? {
             return Ok(false);
         }
     }
@@ -342,6 +395,7 @@ fn request_grant(part: &Part, recipient: Recipient) -> Result<Grant, EvaluationE
     if let PartTarget::Agent {
         agent_id,
         fingerprint: Some(fingerprint),
+        ..
     } = &part.target
     {
         grant.agent_fingerprints.insert(*agent_id, *fingerprint);
