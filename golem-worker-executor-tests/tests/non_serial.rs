@@ -53,6 +53,10 @@ inherit_test_dep!(
     #[tagged_as("agent_update_v1")]
     PrecompiledComponent
 );
+inherit_test_dep!(
+    #[tagged_as("agent_update_v2")]
+    PrecompiledComponent
+);
 inherit_test_dep!(Tracing);
 
 async fn invoke<T: FromSchema>(
@@ -200,6 +204,255 @@ async fn method_invocations(
             )
         })
         .collect())
+}
+
+/// The oplog index of the constructor's `AgentInvocationFinished`, if it is there.
+fn constructor_finished(
+    oplog: &[golem_common::model::oplog::PublicOplogEntryWithIndex],
+) -> Option<OplogIndex> {
+    let constructor = oplog.iter().find_map(|entry| match &entry.entry {
+        PublicOplogEntry::AgentInvocationStarted(params) => match &params.invocation {
+            PublicAgentInvocation::AgentInitialization(call) => Some(call.invocation_id),
+            _ => None,
+        },
+        _ => None,
+    })?;
+    oplog
+        .iter()
+        .find(|entry| {
+            matches!(
+                &entry.entry,
+                PublicOplogEntry::AgentInvocationFinished(params)
+                    if params.invocation_id == constructor
+            )
+        })
+        .map(|entry| entry.oplog_index)
+}
+
+/// O2: on an agent that is not serial, a call that arrives while the constructor runs waits
+/// until the constructor has its result, and only then starts. The constructor creates a promise
+/// and waits for it; the call is accepted meanwhile but does not start. After the promise completes, the
+/// call sees the constructed value and its `AgentInvocationStarted` lies after the constructor's
+/// `AgentInvocationFinished`. A real restart replays the same order.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_call_during_the_constructor_starts_after_its_result(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent = agent_key!("GatedSharedTally", context.redis_prefix());
+    let agent_id = crate::agent::keyed_agent_id(component.environment_id, &agent);
+
+    let construction = tokio::spawn({
+        let executor = executor.clone();
+        let component = component.clone();
+        let agent = agent.clone();
+        async move { executor.start_agent(&component.id, agent).await }
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let promise_start = loop {
+        let promise_start = executor
+            .get_oplog(&agent_id, OplogIndex::INITIAL)
+            .await
+            .ok()
+            .and_then(|oplog| {
+                oplog.into_iter().find_map(|entry| match &entry.entry {
+                    PublicOplogEntry::Start(start)
+                        if start.function_name.ends_with("create_promise") =>
+                    {
+                        Some(entry.oplog_index)
+                    }
+                    _ => None,
+                })
+            });
+        if let Some(promise_start) = promise_start {
+            break promise_start;
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the constructor did not create its promise"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let release = PromiseId {
+        agent_id: agent_id.agent_id,
+        fingerprint: executor.get_worker_metadata(&agent_id).await?.fingerprint,
+        oplog_idx: promise_start,
+    };
+    let call = tokio::spawn({
+        let executor = executor.clone();
+        let component = component.clone();
+        let agent = agent.clone();
+        async move { invoke::<bool>(&executor, &component, &agent, "constructed", data_value!()).await }
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+        if oplog.iter().any(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::PendingAgentInvocation(params)
+                if matches!(&params.invocation, PublicAgentInvocation::AgentMethodInvocation(call)
+                    if call.method_name == "constructed"))
+        }) {
+            assert!(
+                method_invocations(&executor, &agent_id, "constructed")
+                    .await?
+                    .is_empty(),
+                "the call started while the constructor ran"
+            );
+            break;
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the call was not accepted"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!construction.is_finished(), "the constructor did not wait");
+
+    executor
+        .complete_promise(&component.environment_id, &release, vec![1])
+        .await?;
+    construction.await??;
+    assert!(call.await??, "the call ran before the constructor's result");
+    let check_order = async |executor: &TestWorkerExecutor| -> anyhow::Result<()> {
+        let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+        let finished = constructor_finished(&oplog).expect("the constructor has its result");
+        let calls = method_invocations(executor, &agent_id, "constructed").await?;
+        assert!(!calls.is_empty(), "the call has no start");
+        assert!(
+            calls[0].1 > finished,
+            "the call started at {} before the constructor's result at {finished}",
+            calls[0].1
+        );
+        Ok(())
+    };
+    check_order(&executor).await?;
+
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    assert!(invoke::<bool>(&executor, &component, &agent, "constructed", data_value!()).await?);
+    check_order(&executor).await?;
+
+    drop(executor);
+    Ok(())
+}
+
+/// O2: on an agent that is not serial, a call that arrives while a manual update loads its
+/// snapshot starts only after the load. The `SharedUpdateTest` of the update's target revision
+/// waits on a timer in its snapshot load. The call is accepted after the update saved the
+/// snapshot of the old revision (its `PendingUpdate`) and before the update succeeded; it sees the loaded value, and
+/// its `AgentInvocationStarted` lies after the `SuccessfulUpdate`. A real restart keeps the
+/// order.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_call_during_a_manual_update_snapshot_load_starts_after_the_load(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_update_v2)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedUpdateTest");
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let total: u64 = invoke(&executor, &component, &agent, "add", data_value!(5u64)).await?;
+    assert_eq!(total, 5);
+    let updated = executor
+        .update_component(&component.id, "it_agent_update_v3_release")
+        .await?;
+
+    executor
+        .manual_update_worker(&agent_id, updated.revision, false)
+        .await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+        let update_started = oplog
+            .iter()
+            .any(|entry| matches!(entry.entry, PublicOplogEntry::PendingUpdate(_)));
+        if update_started {
+            break;
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the manual update did not save its snapshot"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let call = tokio::spawn({
+        let executor = executor.clone();
+        let component = component.clone();
+        let agent = agent.clone();
+        async move { invoke::<u64>(&executor, &component, &agent, "total", data_value!()).await }
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+        let accepted = oplog.iter().any(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::PendingAgentInvocation(params)
+                if matches!(&params.invocation, PublicAgentInvocation::AgentMethodInvocation(call)
+                    if call.method_name == "total"))
+        });
+        if accepted {
+            assert!(
+                !oplog
+                    .iter()
+                    .any(|entry| matches!(entry.entry, PublicOplogEntry::SuccessfulUpdate(_))),
+                "the update ended before the call arrived, so the test shows nothing"
+            );
+            break;
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the call was not accepted"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert_eq!(call.await??, 5, "the call ran before the snapshot load");
+    let check_order = async |executor: &TestWorkerExecutor| -> anyhow::Result<()> {
+        let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+        let updated_at = oplog
+            .iter()
+            .find(|entry| matches!(entry.entry, PublicOplogEntry::SuccessfulUpdate(_)))
+            .map(|entry| entry.oplog_index)
+            .expect("the update succeeded");
+        let calls = method_invocations(executor, &agent_id, "total").await?;
+        assert!(!calls.is_empty(), "the call has no start");
+        assert!(
+            calls[0].1 > updated_at,
+            "the call started at {} before the update succeeded at {updated_at}",
+            calls[0].1
+        );
+        Ok(())
+    };
+    check_order(&executor).await?;
+    assert!(invoke::<bool>(&executor, &component, &agent, "loaded", data_value!()).await?);
+
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    assert_eq!(
+        invoke::<u64>(&executor, &component, &agent, "total", data_value!()).await?,
+        5
+    );
+    check_order(&executor).await?;
+
+    drop(executor);
+    Ok(())
 }
 
 /// S3 acceptance: two invocations of a `serial = false` agent run in one Store at once. A waits
@@ -1598,6 +1851,148 @@ async fn assert_each_invocation_finished_once(
     Ok(())
 }
 
+/// Overlapping invocations change named retry policies, released in reverse start order: A sets
+/// `tally-a` and B sets `tally-b`; then C removes `tally-a` and D sets `tally-c`, and the
+/// executor restarts while C and D wait. Replay hands each recorded change to the invocation
+/// that made it, so the restarted agent has the same policies, and every change names the
+/// invocation that made it.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn retry_policy_changes_of_overlapping_invocations_survive_a_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    const SET: &str = "set_policy_when_released";
+    const REMOVE: &str = "remove_policy_when_released";
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let mut releases = Vec::new();
+    for _ in 0..4 {
+        let release: PromiseId = invoke(
+            &executor,
+            &component,
+            &agent,
+            "create_release",
+            data_value!(),
+        )
+        .await?;
+        releases.push(release);
+    }
+    let changes = [
+        (SET, "tally-a", IdempotencyKey::fresh()),
+        (SET, "tally-b", IdempotencyKey::fresh()),
+        (REMOVE, "tally-a", IdempotencyKey::fresh()),
+        (SET, "tally-c", IdempotencyKey::fresh()),
+    ];
+    let send = async |executor: &TestWorkerExecutor, index: usize| -> anyhow::Result<()> {
+        let (method, name, key) = &changes[index];
+        executor
+            .invoke_agent_with_key(
+                &component,
+                &agent,
+                key,
+                method,
+                data_value!(releases[index].clone(), name.to_string()),
+            )
+            .await?;
+        Ok(())
+    };
+    let release_and_await =
+        async |executor: &TestWorkerExecutor, index: usize| -> anyhow::Result<()> {
+            let (method, name, key) = &changes[index];
+            executor
+                .complete_promise(&component.environment_id, &releases[index], vec![1])
+                .await?;
+            executor
+                .invoke_and_await_agent_with_key(
+                    &component,
+                    &agent,
+                    key,
+                    method,
+                    data_value!(releases[index].clone(), name.to_string()),
+                )
+                .await?;
+            Ok(())
+        };
+
+    send(&executor, 0).await?;
+    send(&executor, 1).await?;
+    wait_for_started(&executor, &agent_id, SET, 2).await?;
+    release_and_await(&executor, 1).await?;
+    release_and_await(&executor, 0).await?;
+    send(&executor, 2).await?;
+    send(&executor, 3).await?;
+    wait_for_started(&executor, &agent_id, REMOVE, 1).await?;
+    wait_for_started(&executor, &agent_id, SET, 3).await?;
+
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    release_and_await(&executor, 3).await?;
+    release_and_await(&executor, 2).await?;
+
+    let names: Vec<String> =
+        invoke(&executor, &component, &agent, "policy_names", data_value!()).await?;
+    assert_eq!(
+        names
+            .into_iter()
+            .filter(|name| name.starts_with("tally-"))
+            .collect::<Vec<_>>(),
+        vec!["tally-b".to_string(), "tally-c".to_string()]
+    );
+
+    // Each change names the invocation that made it: its `AgentInvocationStarted`.
+    let set_starts = method_invocations(&executor, &agent_id, SET).await?;
+    let remove_starts = method_invocations(&executor, &agent_id, REMOVE).await?;
+    let started_at = |method: &str, nth: usize| match method {
+        SET => set_starts[nth].1,
+        _ => remove_starts[nth].1,
+    };
+    let expected = [
+        ("set", "tally-a", started_at(SET, 0)),
+        ("set", "tally-b", started_at(SET, 1)),
+        ("remove", "tally-a", started_at(REMOVE, 0)),
+        ("set", "tally-c", started_at(SET, 2)),
+    ];
+    let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+    let mut recorded = oplog
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::SetRetryPolicy(params)
+                if params.policy.name.starts_with("tally-") =>
+            {
+                Some(("set", params.policy.name.as_str(), params.invocation_id))
+            }
+            PublicOplogEntry::RemoveRetryPolicy(params) if params.name.starts_with("tally-") => {
+                Some(("remove", params.name.as_str(), params.invocation_id))
+            }
+            _ => None,
+        })
+        .map(|(kind, name, invocation_id)| (kind, name, invocation_id.map(|id| id.anchor)))
+        .collect::<Vec<_>>();
+    recorded.sort_by_key(|(kind, name, _)| (*kind, *name));
+    let mut expected = expected
+        .into_iter()
+        .map(|(kind, name, start)| (kind, name, Some(start)))
+        .collect::<Vec<_>>();
+    expected.sort_by_key(|(kind, name, _)| (*kind, *name));
+    assert_eq!(
+        recorded, expected,
+        "each change names the invocation that made it"
+    );
+
+    drop(executor);
+    Ok(())
+}
+
 /// How an automatic update changes the `serial` flag of an agent type.
 #[derive(Clone, Copy, Debug)]
 enum SerialFlip {
@@ -2118,6 +2513,56 @@ async fn an_interrupt_stops_every_running_invocation(
     wait_for_started(&executor, &agent_id, "add_when_released", 2).await?;
 
     executor.interrupt(&agent_id).await?;
+    for (amount, waiter) in [1u64, 2u64].into_iter().zip(waiters) {
+        let result = tokio::time::timeout(Duration::from_secs(30), waiter)
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("invocation {amount} kept waiting after the interrupt")
+            })??;
+        let error = result.expect_err("the interrupt stops the invocation");
+        assert!(
+            error.to_string().contains("Interrupted via the Golem API"),
+            "invocation {amount} gets the interrupt: {error}"
+        );
+    }
+
+    drop(executor);
+    Ok(())
+}
+
+/// An interrupt reaches invocations that wait only on in-guest state, where no host call and no
+/// wasm execution can see it.
+#[test]
+#[timeout("120s")]
+async fn an_interrupt_stops_invocations_that_wait_on_in_guest_state(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let waiters = [1u64, 2u64].map(|amount| {
+        let executor = executor.clone();
+        let component = component.clone();
+        let agent = agent.clone();
+        tokio::spawn(async move {
+            executor
+                .invoke_and_await_agent(&component, &agent, "wait_local", data_value!(amount))
+                .await
+        })
+    });
+    wait_for_started(&executor, &agent_id, "wait_local", 2).await?;
+
+    tokio::time::timeout(Duration::from_secs(20), executor.interrupt(&agent_id))
+        .await
+        .map_err(|_| anyhow::anyhow!("the interrupt did not complete"))??;
     for (amount, waiter) in [1u64, 2u64].into_iter().zip(waiters) {
         let result = tokio::time::timeout(Duration::from_secs(30), waiter)
             .await

@@ -1,5 +1,9 @@
 use golem_rust::agentic::{AgentStream, Principal, spawn_local};
 use golem_rust::golem_agentic::golem::agent::invocation_context;
+use golem_rust::retry::{
+    CountBoxConfig, NamedRetryPolicy, PolicyNode, PredicateNode, RetryPolicy, RetryPredicate,
+    get_retry_policies, remove_retry_policy, set_retry_policy,
+};
 use golem_rust::schema::wit::wire::InvocationOwner;
 use golem_rust::{
     PromiseId, agent_definition, agent_implementation, await_promise, create_promise, read_only,
@@ -71,6 +75,19 @@ pub trait SharedTally {
     /// Completes the channels of the background work that `leave_waiter` left, and returns how
     /// many it completed.
     fn wake_waiters(&self) -> u64;
+
+    /// Waits on a local channel that only `wake_waiters` completes, so until then the invocation
+    /// waits on in-guest state alone, then adds `amount` and returns the new total.
+    async fn wait_local(&self, amount: u64) -> u64;
+
+    /// Waits for `release`, then sets a named retry policy called `name`.
+    async fn set_policy_when_released(&self, release: PromiseId, name: String);
+
+    /// Waits for `release`, then removes the named retry policy called `name`.
+    async fn remove_policy_when_released(&self, release: PromiseId, name: String);
+
+    /// The sorted names of the named retry policies.
+    fn policy_names(&self) -> Vec<String>;
 
     /// Waits for `release`, then creates the directories `<prefix>0` .. `<prefix><n - 1>` in
     /// the root of the agent's filesystem with Preview 3 calls, yielding to the host after each.
@@ -302,6 +319,47 @@ impl SharedTally for SharedTallyImpl {
             let _ = waiter.send(());
         }
         count
+    }
+
+    async fn wait_local(&self, amount: u64) -> u64 {
+        let (wake, woken) = futures::channel::oneshot::channel::<()>();
+        self.waiters.borrow_mut().push(wake);
+        let _ = woken.await;
+        Self::add(&self.total, &self.additions, amount)
+    }
+
+    async fn set_policy_when_released(&self, release: PromiseId, name: String) {
+        await_promise(&release).await;
+        set_retry_policy(&NamedRetryPolicy {
+            name,
+            priority: 1,
+            predicate: RetryPredicate {
+                nodes: vec![PredicateNode::PredTrue],
+            },
+            policy: RetryPolicy {
+                nodes: vec![
+                    PolicyNode::CountBox(CountBoxConfig {
+                        max_retries: 3,
+                        inner: 1,
+                    }),
+                    PolicyNode::Periodic(1_000_000_000u64),
+                ],
+            },
+        });
+    }
+
+    async fn remove_policy_when_released(&self, release: PromiseId, name: String) {
+        await_promise(&release).await;
+        remove_retry_policy(&name);
+    }
+
+    fn policy_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = get_retry_policies()
+            .into_iter()
+            .map(|policy| policy.name)
+            .collect();
+        names.sort();
+        names
     }
 
     async fn make_directories(&self, release: PromiseId, prefix: String, n: u64) -> u64 {
@@ -627,5 +685,55 @@ impl SharedTallyStreamCaller for SharedTallyStreamCallerImpl {
             .collect()
             .await
             .expect("the output stream is read to its end")
+    }
+}
+
+/// A serial agent that calls `SharedTally` methods that wait.
+#[agent_definition]
+pub trait SharedTallyCaller {
+    fn new(name: String) -> Self;
+
+    /// Calls `add_when_released` on `SharedTally(tally)` and returns the tally's result.
+    async fn add_when_released(&self, tally: String, release: PromiseId, amount: u64) -> u64;
+}
+
+struct SharedTallyCallerImpl;
+
+#[agent_implementation]
+impl SharedTallyCaller for SharedTallyCallerImpl {
+    fn new(_name: String) -> Self {
+        Self
+    }
+
+    async fn add_when_released(&self, tally: String, release: PromiseId, amount: u64) -> u64 {
+        SharedTallyClient::upsert(tally)
+            .add_when_released(Some(release), amount)
+            .await
+    }
+}
+
+/// An agent with `serial = false` whose constructor creates a promise and waits for it before it
+/// returns.
+#[agent_definition(serial = false)]
+pub trait GatedSharedTally {
+    async fn new(name: String) -> Self;
+
+    /// Whether the constructor returned before this method ran.
+    fn constructed(&self) -> bool;
+}
+
+struct GatedSharedTallyImpl {
+    constructed: bool,
+}
+
+#[agent_implementation]
+impl GatedSharedTally for GatedSharedTallyImpl {
+    async fn new(_name: String) -> Self {
+        await_promise(&create_promise()).await;
+        Self { constructed: true }
+    }
+
+    fn constructed(&self) -> bool {
+        self.constructed
     }
 }

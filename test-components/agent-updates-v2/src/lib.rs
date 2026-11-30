@@ -409,3 +409,47 @@ async fn send_http_post(
     transmit_result?;
     Ok(response)
 }
+
+/// An agent with `serial = false` whose snapshot holds its total.
+#[agent_definition(serial = false)]
+pub trait SharedUpdateTest {
+    fn new() -> Self;
+    fn add(&self, amount: u64) -> u64;
+    fn total(&self) -> u64;
+}
+
+struct SharedUpdateTestImpl {
+    total: std::cell::Cell<u64>,
+}
+
+#[agent_implementation]
+impl SharedUpdateTest for SharedUpdateTestImpl {
+    fn new() -> Self {
+        Self {
+            total: std::cell::Cell::new(0),
+        }
+    }
+
+    fn add(&self, amount: u64) -> u64 {
+        self.total.set(self.total.get() + amount);
+        self.total.get()
+    }
+
+    fn total(&self) -> u64 {
+        self.total.get()
+    }
+
+    async fn save_snapshot(&self) -> Result<Vec<u8>, String> {
+        Ok(self.total.get().to_be_bytes().to_vec())
+    }
+
+    async fn load_snapshot(
+        bytes: Vec<u8>,
+        _context: golem_rust::agentic::SnapshotRestoreContext,
+    ) -> Result<Self, String> {
+        let total = u64::from_be_bytes(bytes.try_into().map_err(|_| "invalid snapshot")?);
+        Ok(Self {
+            total: std::cell::Cell::new(total),
+        })
+    }
+}
