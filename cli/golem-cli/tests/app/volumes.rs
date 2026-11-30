@@ -17,7 +17,8 @@ use golem_cli::command::VolumeTargetArgs;
 use golem_cli::fs;
 use golem_cli::versions::sdk::MANIFEST;
 use golem_client::api::RegistryServiceClient;
-use golem_common::model::agent_secret::{AgentSecretCreation, AgentSecretPath};
+use golem_client::model::AgentSecretCreation;
+use golem_common::model::agent_secret::AgentSecretPath;
 use golem_common::schema::{NamedFieldType, SchemaGraph, SchemaType, SchemaValue};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -71,7 +72,7 @@ async fn exercise_catalog(ctx: TestContext) -> anyhow::Result<()> {
     let env = environment.name.0.as_str();
 
     let client = registry_client(&base, user.token.secret());
-    futures::future::try_join_all(["corpus-reader", "archive-reader"].map(|path| async {
+    for path in ["corpus-reader", "archive-reader"] {
         client
             .create_agent_secret(
                 &environment.id.0,
@@ -98,9 +99,8 @@ async fn exercise_catalog(ctx: TestContext) -> anyhow::Result<()> {
                     ),
                 },
             )
-            .await
-    }))
-    .await?;
+            .await?;
+    }
     let created = single_json(
         ctx.cli([
             "-E",
@@ -157,11 +157,6 @@ async fn exercise_catalog(ctx: TestContext) -> anyhow::Result<()> {
     let expected_config = json!({"kind":"s3","bucket":"next-bucket","auth":"archive-reader","endpoint":"http://next.s3.example.test:9000","prefix":"archive/2026/","region":"eu-west-2"});
     assert_eq!(updated["config"], expected_config);
 
-    let text = ctx.cli(["-E", env, "volume", "list"]).await;
-    assert!(text.success_or_dump());
-    assert!(text.stdout_contains("archive-reader"));
-    assert_value_free(&text);
-
     let inline_auth = KEYS
         .into_iter()
         .map(|(name, marker)| (name.to_string(), json!(marker)))
@@ -212,5 +207,24 @@ async fn exercise_catalog(ctx: TestContext) -> anyhow::Result<()> {
             .await,
     );
     assert_eq!(listed["volumes"], serde_json::json!([]));
+
+    let text = ctx
+        .cli([
+            "-E",
+            env,
+            "volume",
+            "create",
+            "corpus",
+            "--bucket",
+            "next-bucket",
+            "--region",
+            "eu-west-2",
+            "--auth",
+            "archive-reader",
+        ])
+        .await;
+    assert!(text.success_or_dump());
+    assert!(text.stdout_contains("archive-reader"));
+    assert_value_free(&text);
     Ok(())
 }

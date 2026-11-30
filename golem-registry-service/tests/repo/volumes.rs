@@ -122,16 +122,12 @@ pub(super) async fn volume_catalog_rest(db: DbConfig) {
                         })
                         .collect(),
                 )),
-                secret_value: Some(
-                    SchemaValue::Record {
-                        fields: KEYS
-                            .iter()
-                            .map(|(_, marker)| SchemaValue::String((*marker).into()))
-                            .collect(),
-                    }
-                    .try_into()
-                    .unwrap(),
-                ),
+                secret_value: Some(SchemaValue::Record {
+                    fields: KEYS
+                        .iter()
+                        .map(|(_, marker)| SchemaValue::String((*marker).into()))
+                        .collect(),
+                }),
             },
             Vec::new(),
             &system,
