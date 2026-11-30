@@ -31,7 +31,6 @@ use aws_sdk_s3::config::{
 };
 use aws_sdk_s3::error::{BoxError, ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::operation::copy_object::CopyObjectError;
-use aws_sdk_s3::operation::delete_objects::DeleteObjectsOutput;
 use aws_sdk_s3::operation::get_object::GetObjectError;
 use aws_sdk_s3::operation::get_object::GetObjectError::NoSuchKey;
 use aws_sdk_s3::operation::head_object::{HeadObjectError, HeadObjectOutput};
@@ -1132,11 +1131,8 @@ impl S3BlobStorage {
 
     /// Sends one `DeleteObjects` request in quiet mode, with retries.
     ///
-    /// A response that reports an error for a key is an error of that attempt, so the request
-    /// goes again within the retry budget. The new attempt sends the keys that the attempt before
-    /// deleted too. In quiet mode, S3 gives an error only for a key that it did not delete. A
-    /// delete of a key that is not there is not an error, so a key that the attempt before
-    /// deleted gives no error.
+    /// In quiet mode S3 reports only failed keys. Retry only those keys, and only if all their
+    /// errors are transient. If the SDK gives no usable result, keep the current set of keys.
     async fn delete_objects_request(
         &self,
         target_label: &'static str,
@@ -1148,24 +1144,51 @@ impl S3BlobStorage {
             .set_objects(Some(keys.to_vec()))
             .quiet(true)
             .build()?;
-
         with_retries_customized(
             target_label,
             op_label,
             Some(format!("{bucket} - {} keys", keys.len())),
             &self.config.retries,
-            &(self.client.clone(), bucket, delete),
-            |(client, bucket, delete)| {
+            &(&self.client, bucket, Mutex::new(delete)),
+            |(client, bucket, pending)| {
                 Box::pin(async move {
+                    let delete = pending.lock().unwrap().clone();
+                    let requested = delete.objects().len();
                     let output = client
                         .delete_objects()
                         .bucket(*bucket)
-                        .delete(delete.clone())
+                        .delete(delete)
                         .send()
                         .await
                         .map_err(SdkErrorOrCustomError::sdk_error)?;
-                    Self::key_error(&output, bucket, delete.objects().len())
-                        .map_or(Ok(()), |err| Err(SdkErrorOrCustomError::custom_error(err)))
+
+                    let errors = output.errors();
+                    let Some(first) = errors.first() else {
+                        return Ok(());
+                    };
+                    let mut pending = pending.lock().unwrap();
+                    let requested_keys: HashSet<_> =
+                        pending.objects().iter().map(ObjectIdentifier::key).collect();
+                    let permanent = errors.iter().find(|error| {
+                        !RETRIABLE_SERVICE_ERROR_CODES.contains(&error.code().unwrap_or_default())
+                            || !error.key().is_some_and(|key| requested_keys.contains(key))
+                    });
+                    let retriable = permanent.is_none();
+                    if retriable {
+                        let failed_keys: HashSet<_> = errors.iter().filter_map(|error| error.key()).collect();
+                        pending.objects.retain(|object| failed_keys.contains(object.key()));
+                    }
+                    let error = permanent.unwrap_or(first);
+                    Err(SdkErrorOrCustomError::CustomError {
+                        error: anyhow!(
+                            "S3 did not delete {} of {requested} keys in bucket {bucket}; key error: {}: {}: {}",
+                            errors.len(),
+                            error.key().unwrap_or_default(),
+                            error.code().unwrap_or_default(),
+                            error.message().unwrap_or_default(),
+                        ),
+                        retriable,
+                    })
                 })
             },
             |err| err.is_retriable(Self::is_delete_objects_error_retriable),
@@ -1175,22 +1198,7 @@ impl S3BlobStorage {
         .await
         .map_err(|err| match err {
             SdkErrorOrCustomError::SdkError(err) => Error::new(err),
-            SdkErrorOrCustomError::CustomError(err) => err,
-        })
-    }
-
-    /// Gives an error when a `DeleteObjects` response reports an error for a key.
-    ///
-    /// The message gives the number of keys that S3 did not delete, and the details of the first.
-    fn key_error(output: &DeleteObjectsOutput, bucket: &str, requested: usize) -> Option<Error> {
-        output.errors().first().map(|first| {
-            anyhow!(
-                "S3 did not delete {} of {requested} keys in bucket {bucket}; first: {}: {}: {}",
-                output.errors().len(),
-                first.key().unwrap_or_default(),
-                first.code().unwrap_or_default(),
-                first.message().unwrap_or_default(),
-            )
+            SdkErrorOrCustomError::CustomError { error, .. } => error,
         })
     }
 
@@ -2292,7 +2300,10 @@ impl BlobStorageBackend for S3BlobStorage {
 #[allow(clippy::large_enum_variant)]
 enum SdkErrorOrCustomError<T> {
     SdkError(aws_sdk_s3::error::SdkError<T>),
-    CustomError(anyhow::Error),
+    CustomError {
+        error: anyhow::Error,
+        retriable: bool,
+    },
 }
 
 impl<T> SdkErrorOrCustomError<T> {
@@ -2301,7 +2312,7 @@ impl<T> SdkErrorOrCustomError<T> {
         T: std::error::Error + Send + Sync + 'static,
     {
         match self {
-            Self::CustomError(inner) => inner.context("from CustomError"),
+            Self::CustomError { error, .. } => error.context("from CustomError"),
             Self::SdkError(inner) => anyhow::Error::new(inner).context("from SdkError"),
         }
     }
@@ -2311,7 +2322,10 @@ impl<T> SdkErrorOrCustomError<T> {
     }
 
     fn custom_error(err: anyhow::Error) -> Self {
-        SdkErrorOrCustomError::CustomError(err)
+        SdkErrorOrCustomError::CustomError {
+            error: err,
+            retriable: true,
+        }
     }
 
     fn is_retriable<F: FnOnce(&aws_sdk_s3::error::SdkError<T>) -> bool>(
@@ -2320,7 +2334,7 @@ impl<T> SdkErrorOrCustomError<T> {
     ) -> bool {
         match self {
             SdkErrorOrCustomError::SdkError(err) => is_sdk_error_retryable(err),
-            SdkErrorOrCustomError::CustomError(_) => true,
+            SdkErrorOrCustomError::CustomError { retriable, .. } => *retriable,
         }
     }
 
@@ -2332,7 +2346,7 @@ impl<T> SdkErrorOrCustomError<T> {
             SdkErrorOrCustomError::SdkError(err) => {
                 S3BlobStorage::sdk_error_as_loggable_string(err)
             }
-            SdkErrorOrCustomError::CustomError(err) => Some(format!("{err:#}")),
+            SdkErrorOrCustomError::CustomError { error, .. } => Some(format!("{error:#}")),
         }
     }
 }
