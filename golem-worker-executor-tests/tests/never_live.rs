@@ -421,11 +421,11 @@ fn live_entries(oplog: &[PublicOplogEntryWithIndex], after: OplogIndex) -> Vec<S
         .collect()
 }
 
-fn assert_never_live_refusal(error: &anyhow::Error) {
+fn assert_never_live_refusal(error: &anyhow::Error, agent: &OwnedAgentId) {
     assert!(
         matches!(
             error.downcast_ref::<WorkerExecutorError>(),
-            Some(WorkerExecutorError::AgentNeverLive { .. })
+            Some(WorkerExecutorError::AgentNeverLive { agent_id }) if *agent_id == agent.agent_id
         ),
         "{error:?}"
     );
@@ -470,24 +470,19 @@ async fn a_never_live_fork_replays_an_update_to_its_own_revision_and_never_goes_
     )
     .await
     .expect_err("a never-live fork refuses an invocation");
-    assert_never_live_refusal(&refused);
+    assert_never_live_refusal(&refused, &fork);
     let metadata = executor.get_worker_metadata(&fork).await?;
     assert_eq!(metadata.status, AgentStatus::Sandboxed);
     assert!(metadata.underlying_status.is_some());
 
+    let before_update = tip(&executor, &fork).await?;
     let refused = executor
         .manual_update_worker(&fork, component.revision, false)
         .await
         .expect_err("a never-live fork refuses a manual update");
-    assert!(
-        matches!(
-            refused.downcast_ref::<WorkerExecutorError>(),
-            Some(WorkerExecutorError::InvalidRequest { .. })
-        ),
-        "{refused:?}"
-    );
+    assert_never_live_refusal(&refused, &fork);
+    assert_eq!(tip(&executor, &fork).await?, before_update);
 
-    let before_update = tip(&executor, &fork).await?;
     executor
         .auto_update_worker(&fork, component.revision, false)
         .await?;
@@ -565,7 +560,7 @@ async fn a_never_live_fork_of_a_failed_agent_refuses_an_invocation_as_never_live
     )
     .await
     .expect_err("a never-live fork refuses an invocation");
-    assert_never_live_refusal(&refused);
+    assert_never_live_refusal(&refused, &fork);
     Ok(())
 }
 

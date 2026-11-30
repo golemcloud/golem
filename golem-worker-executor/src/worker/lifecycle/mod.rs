@@ -383,12 +383,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
         let never_live = metadata.last_known_status.never_live;
         // A never-live agent replays its history on its current revision too. A manual update is
-        // refused: it runs the save hook as a live invocation of the current instance, and a
-        // never-live agent runs no guest code live, also not a read-only hook.
+        // refused as never-live: it runs the save hook as a live invocation of the current
+        // instance, and a never-live agent runs no guest code live, also not a read-only hook.
         if never_live && mode == UpdateMode::Manual {
-            return Err(WorkerExecutorError::invalid_request(
-                "A never-live agent cannot take a manual update",
-            ));
+            return Err(WorkerExecutorError::AgentNeverLive {
+                agent_id: owned_agent_id.agent_id,
+            });
         }
         if !never_live && metadata.last_known_status.component_revision == target_revision {
             return Err(WorkerExecutorError::invalid_request(

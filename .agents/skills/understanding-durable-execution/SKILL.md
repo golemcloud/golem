@@ -1472,12 +1472,15 @@ in `worker/status/tests.rs` and `ordinary_agent_is_not_never_live_after_restart`
 A marked agent never runs guest code live and never reaches a peer. It starts only for a pending
 update: `start_if_needed`, the recovery rules and generation admission at the top of the outer
 loop refuse it otherwise, and `Worker::stop_marked_unless_update_pending` is the one locked
-recheck-and-stop for it. Every automatic update, also to its current revision, replays the
-history and writes one `SuccessfulUpdate` or `FailedUpdate`; a manual update is refused, and
-ingress refuses new work with `AgentNeverLive`. Its replay cursor never publishes Live: settling
+recheck-and-stop for it. An activated automatic update, also to its current revision, replays
+the history and writes one `SuccessfulUpdate` or `FailedUpdate`; an exited agent refuses it, and
+`disable_wakeup` only queues it. Ingress refuses new work and update dispatch refuses a manual
+update with `AgentNeverLive`, because a manual update runs the save hook as a live invocation.
+Its replay cursor never publishes Live: settling
 ends in `ReplayTransitionPhase::Ended`, which releases the replay events, and every consumer of
-`FinishReplayToLive::Ended` stops with `InterruptKind::NeverLive`, which writes nothing. A durable
-call that executes instead of replaying is admitted only if it is `ReadLocal` and not `Custom`
+`FinishReplayToLive::Ended` stops with `InterruptKind::NeverLive`, which writes nothing. Ordinary
+replay executes no new call: a call without a recorded result executes only in the snapshot load
+hook of the update's baseline, and there it is admitted only if it is `ReadLocal` and not `Custom`
 (`durable_host/never_live/mod.rs::admits`), at the five bootstrap-refusal sites, before
 read-only strictness; a refused call traps with `NeverLiveEffectRefused`, which every classifier
 keeps typed up to the outcome table, where it is `NotReplayable` / `UPDATE_NOT_REPLAYABLE`.
