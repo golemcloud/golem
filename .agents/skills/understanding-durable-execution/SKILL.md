@@ -3417,11 +3417,15 @@ supported"); an entity body's synchronous call into its owner must pass
 Snapshot save/load runs guest code in a third mode: it neither appends nor consumes durable-call
 oplog entries (`DurableCallSession` executes with `CallRecording::Unrecorded`; `durability_is_suppressed`
 is exactly `snapshotting_mode`).
-Both hooks also run read-only: `lower_invocation` gives `save-snapshot` and `load-snapshot` a
-`read_only_method`, so every `WriteLocal`/`WriteRemote` call (outgoing HTTP, RPC, promise and
-wallet writes) is refused with `AgentError::ReadOnlyViolation` before it opens a call. Tool
-attachments stay allowed: in snapshotting mode they open no durable call. A refused save gives
-no snapshot: a periodic save restarts the agent, and a manual update fails.
+For now, both hooks also run read-only: `lower_invocation` gives `save-snapshot` and
+`load-snapshot` a `read_only_method`, so every `WriteLocal`/`WriteRemote` call (outgoing HTTP,
+RPC, promise and wallet writes) is refused with `AgentError::ReadOnlyViolation` before it opens a
+call. The tool-attachment constructors (`create-stdin`, `create-stdin-from-stream`,
+`create-output`) open no durable call in snapshotting mode, so they check `check_read_only_allows`
+themselves before they create anything. A refused save gives no snapshot: a periodic save emits a
+`save-snapshot` log event with the error and restarts the agent, and a manual update fails. This
+is an interim restriction, not the permanent contract of the hooks: tool calls from snapshot
+functions are still open work, and the load hook is planned to gain scheduling.
 
 Which history the new instance replays is decided in `Worker` construction (`worker/mod.rs`,
 `create_instance`, through `Worker::decide_start`, which loads the persisted rejections and calls

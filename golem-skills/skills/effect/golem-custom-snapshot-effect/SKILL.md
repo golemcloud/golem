@@ -114,11 +114,13 @@ For `Snapshot.define`, the SDK owns save and load:
 This decoder boundary is how Effect agents evolve snapshot state. There is no
 `Snapshot.migrate`, `migrations`, or `version` option in `@golemcloud/effect-golem`.
 
-Golem runs the save and the load in read-only mode, for an automatic snapshot and for a manual
-update, and does not write anything they do to the oplog. Mutating host operations and outgoing
-HTTP or agent RPC calls in a `Snapshot.custom` save or load are rejected before they take effect.
-A rejected save keeps no automatic snapshot of that point, and a manual update fails and the
-agent stays on its source revision.
+For now, Golem runs the save and the load in read-only mode, for an automatic snapshot and for
+a manual update, and does not write anything they do to the oplog. Mutating host operations,
+outgoing HTTP or agent RPC calls, and the creation of tool stdin and output attachments in a
+`Snapshot.custom` save or load are rejected before they take effect. A rejected save keeps no
+automatic snapshot of that point, and a manual update fails and the agent stays on its source
+revision. This is a restriction for now, not the final contract of the hooks: later versions
+can allow more calls in them.
 
 ## Agent Files
 

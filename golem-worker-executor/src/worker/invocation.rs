@@ -4259,7 +4259,8 @@ pub struct LoweredInvocation {
     pub display_name: String,
     /// `Some(method_name)` when the invocation targets an `AgentMethod` whose
     /// `read_only` metadata is set, or `Some("save-snapshot")` / `Some("load-snapshot")`
-    /// for the snapshot lifecycle calls, which never support side effects. The
+    /// for the snapshot lifecycle calls, which for now run read-only too. This is an interim
+    /// restriction of the snapshot hooks, not their permanent contract. The
     /// worker-executor uses this to enable read-only invocation strictness for the
     /// duration of the call, trapping write host calls (outgoing HTTP, RPC and every
     /// other `WriteLocal` / `WriteRemote` call) with `AgentError::ReadOnlyViolation`.

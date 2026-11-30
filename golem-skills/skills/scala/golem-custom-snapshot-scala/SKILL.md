@@ -180,7 +180,7 @@ The macro detects these convention methods and wires them into the snapshot expo
 
 ## Saving Is Read-Only
 
-Golem runs `saveSnapshot` in read-only mode too, for an automatic snapshot and for a manual update, and does not write anything it does to the oplog. Reading the agent's state, local computation, and other permitted reads can be used to build the snapshot. Mutating host operations and outgoing HTTP or agent RPC calls are rejected before they take effect, and the save fails: Golem keeps no automatic snapshot of that point, and a manual update fails and the agent stays on its source revision.
+For now, Golem runs `saveSnapshot` in read-only mode too, for an automatic snapshot and for a manual update, and does not write anything it does to the oplog. Reading the agent's state, local computation, and other permitted reads can be used to build the snapshot. Mutating host operations and outgoing HTTP or agent RPC calls are rejected before they take effect, and the save fails: Golem keeps no automatic snapshot of that point, and a manual update fails and the agent stays on its source revision. The hooks also reject the creation of tool stdin and output attachments. This is a restriction for now, not the final contract of the hooks: later versions can allow more calls in them.
 
 ## Restoration Is Read-Only
 
