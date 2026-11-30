@@ -3029,6 +3029,8 @@ async fn ts_default_json_snapshot_recovery_restores_a_principal_ref(
         );
     }
 
+    executor.check_oplog_is_queryable(&worker_id).await?;
+
     drop(executor);
     Ok(())
 }
