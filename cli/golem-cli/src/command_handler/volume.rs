@@ -26,7 +26,7 @@ pub async fn handle_command(ctx: &Arc<Context>, command: VolumeSubcommand) -> an
         .environment_handler()
         .resolve_environment_with_manifest_creation(
             EnvironmentResolveMode::Any,
-            !matches!(command, VolumeSubcommand::List),
+            matches!(command, VolumeSubcommand::Create { .. }),
         )
         .await?;
     let env = &environment.environment_id.0;
