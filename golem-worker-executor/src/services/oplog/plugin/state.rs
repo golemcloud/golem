@@ -342,9 +342,10 @@ impl ForwardingOplogState {
             return;
         }
 
-        // A processor never receives a user's verified claims, nor the delivery state of a
-        // processor installation. The stored entries keep both. An entry that cannot be cleaned
-        // stops the batch, as an unreadable one does: its raw bytes are never sent.
+        // For now, a processor receives no user's verified claims and no installation parameters
+        // of a processor (see `OplogEntry::for_oplog_processor`). The stored entries keep both. An
+        // entry that cannot be cleaned stops the batch, as an unreadable one does: its raw bytes are
+        // never sent.
         let entries = match entries
             .into_iter()
             .map(OplogEntry::for_oplog_processor)

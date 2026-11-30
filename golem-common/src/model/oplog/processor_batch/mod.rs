@@ -16,12 +16,15 @@
 //!
 //! A processor receives raw entries, and the raw form carries some records as opaque bytes. In
 //! the stored oplog these records keep a user's verified claims, so that code that reads the
-//! claims replays the same way. A processor never gets them: the oplog never gives a user's
-//! claims to a guest, and a processor's own oplog keeps a copy of every batch that it receives.
-//! A processor also never gets the delivery state that the executor keeps for each processor
-//! installation, because that state holds the installation's parameters. For the same reason, the
-//! batch request in a processor's own oplog loses its `config`, the parameters of that
-//! processor's installation.
+//! claims replays the same way. For now, a processor does not get them, and it does not get the
+//! delivery state that the executor keeps for each processor installation, because that state
+//! holds the installation's parameters. For the same reason, the batch request in a processor's
+//! own oplog loses its `config`, the parameters of that processor's installation.
+//!
+//! This is an interim rule. Today every processor passes every permission check, and installation
+//! parameters can hold plain access values. Once delivery needs the installation's permission to
+//! read the source agent's oplog, and access values are typed fields, a processor gets the
+//! complete entries and this cleaning goes.
 
 #[cfg(test)]
 mod tests;
@@ -43,7 +46,8 @@ impl OplogEntry {
     }
 }
 
-/// Removes from `entry` what an oplog processor never receives. Returns whether `entry` changed.
+/// Removes from `entry` what an oplog processor does not receive for now. Returns whether `entry`
+/// changed.
 ///
 /// The match names every entry kind, so that a new kind needs a decision here.
 fn hide_from_oplog_processor(entry: &mut OplogEntry) -> Result<bool, String> {

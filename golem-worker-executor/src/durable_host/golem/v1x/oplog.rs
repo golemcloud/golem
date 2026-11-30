@@ -214,11 +214,13 @@ fn prepare_oplog_enrichment_entries<Ctx: WorkerCtx>(
 /// claims in a chunk would reach every reader of that oplog without being asked for.
 const GUEST_CLAIM_VISIBILITY: ClaimVisibility = ClaimVisibility::Hidden;
 
-/// Guests that read an oplog get each plugin installation with its name and version, but without
-/// its parameters, which hold the installer's configuration. A guest's own oplog keeps a copy of
+/// For now, guests that read an oplog get each plugin installation with its name and version, but
+/// without its parameters, which can hold plain access values. A guest's own oplog keeps a copy of
 /// every chunk that it reads, so each guest function removes them before the host records its
 /// response, and a replay returns the same entries. A REST oplog read and `golem agent oplog` keep
-/// the parameters.
+/// the parameters. This is the same interim rule as the cleaning of a processor batch, and it ends
+/// with it: once delivery needs the installation's permission to read the agent's oplog, and
+/// access values in installation parameters are typed fields.
 ///
 /// The match names every entry kind, so that a new kind needs a decision here.
 fn without_installation_parameters(mut entry: PublicOplogEntry) -> PublicOplogEntry {

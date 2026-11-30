@@ -1902,7 +1902,7 @@ async fn direct_checkpoint_commits_are_returned_even_after_cache_pruning() {
 }
 
 // --------------------------------------------------------------------------
-// A processor never receives a user's claims, nor another installation's delivery state
+// For now, a processor receives no user's claims and no other installation's delivery state
 // --------------------------------------------------------------------------
 
 #[test]
