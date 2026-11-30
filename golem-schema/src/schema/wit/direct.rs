@@ -823,6 +823,8 @@ wire_schema_tuple!(A, B, C, D, E, F, G, H);
 pub enum WireError {
     #[error("expected wire {0}")]
     Shape(&'static str),
+    #[error("invalid JSON: {0}")]
+    InvalidJson(String),
     #[error("wire value index {0} is out of bounds")]
     OutOfBounds(ValueNodeIndex),
     #[error("wire value index {0} is referenced more than once")]

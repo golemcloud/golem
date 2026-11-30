@@ -410,7 +410,7 @@ export const Url = (restrictions: UrlRestrictions = {}): Schema.String & WitSche
     Schema.annotate({ [witSchemaNodeAnnotationKey]: { tag: "url", restrictions } }),
   )
 
-/** Native JSON value schema, carried as the first-class JSON node. @since 2.0.0 @category schemas */
+/** Native JSON with at most 127 nested arrays or objects. @since 2.0.0 @category schemas */
 export const Json = native(
   (value): value is JsonValue => {
     try {

@@ -42,6 +42,8 @@ pub fn into_wire_record(Array[&IntoWire]) -> @types.SchemaValueTree raise WireEr
 
 pub async fn into_wire_record_async(Array[&IntoWire]) -> @types.SchemaValueTree
 
+pub fn parse_json_value(String) -> Json raise FromSchemaError
+
 pub fn record_field(Array[@schema_model.SchemaValue], Int32, String) -> @schema_model.SchemaValue raise FromSchemaError
 
 pub fn[T : IntoSchema] register_in_with(@schema_model.SchemaBuilder, TypeTag[T]) -> @schema_model.SchemaType
@@ -61,6 +63,8 @@ pub fn type_id_with_args(String, Array[String]) -> String
 pub fn[T] type_tag() -> TypeTag[T]
 
 pub fn[U : QuantityUnit] unit_allowed(TypeTag[U], String) -> Bool
+
+pub fn validate_json_depth(Json) -> Unit raise FromSchemaError
 
 pub fn value_kind(@schema_model.SchemaValue) -> String
 

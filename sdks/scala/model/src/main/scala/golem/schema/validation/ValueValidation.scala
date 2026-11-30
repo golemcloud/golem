@@ -172,7 +172,7 @@ object ValueValidation {
   ): Unit = resolve(g, t, p, e).foreach { rt =>
     (rt.body, v) match {
       case (JsonType, JsonValue(text)) =>
-        zio.blocks.schema.json.Json.parse(text).left.foreach(error => e += InvalidJson(path(p), error.toString))
+        NativeJson.parse(text).left.foreach(error => e += InvalidJson(path(p), error))
       case (BoolType, BoolValue(_)) | (CharType, CharValue(_)) | (StringType, StringValue(_)) |
           (DatetimeType, DatetimeValue(_)) | (DurationType, DurationValue(_)) | (UuidType, UuidValue(_)) =>
         ()

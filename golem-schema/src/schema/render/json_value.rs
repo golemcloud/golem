@@ -192,12 +192,11 @@ fn encode(
             canonical::url::to_json(url).map_err(RenderError::from)
         }
         (SchemaType::Uuid { .. }, SchemaValue::Uuid(value)) => Ok(canonical::uuid::to_json(value)),
-        (SchemaType::Json { .. }, SchemaValue::Json(value)) => {
-            serde_json::from_str(value).map_err(|e| RenderError::ValueMismatch {
+        (SchemaType::Json { .. }, SchemaValue::Json(value)) => crate::schema::json::parse(value)
+            .map_err(|e| RenderError::ValueMismatch {
                 path: r.path.render(),
                 reason: format!("invalid JSON: {e}"),
-            })
-        }
+            }),
         (SchemaType::Datetime { .. }, SchemaValue::Datetime { value }) => {
             canonical::datetime::to_json(value).map_err(RenderError::from)
         }
@@ -634,7 +633,10 @@ fn from_json_body(
             let value = canonical::uuid::from_json(json)?;
             Ok(SchemaValue::Uuid(value))
         }
-        SchemaType::Json { .. } => Ok(SchemaValue::Json(json.to_string())),
+        SchemaType::Json { .. } => {
+            crate::schema::json::validate_depth(json)?;
+            Ok(SchemaValue::Json(json.to_string()))
+        }
         SchemaType::Datetime { .. } => {
             let dt = canonical::datetime::from_json(json)?;
             Ok(SchemaValue::Datetime { value: dt })

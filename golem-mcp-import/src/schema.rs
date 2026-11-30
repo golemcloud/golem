@@ -954,7 +954,10 @@ fn encode(
                 body: Box::new(encode(node, v, defs, path)?),
             })
         }
-        Node::Json => SchemaValue::Json(serde_json::to_string(v).map_err(|e| bad(&e.to_string()))?),
+        Node::Json => {
+            golem_schema::schema::json::validate_depth(v).map_err(|e| bad(&e.to_string()))?;
+            SchemaValue::Json(serde_json::to_string(v).map_err(|e| bad(&e.to_string()))?)
+        }
         Node::Bool => SchemaValue::Bool(v.as_bool().ok_or_else(|| bad("expected boolean"))?),
         Node::String => {
             SchemaValue::String(v.as_str().ok_or_else(|| bad("expected string"))?.into())
@@ -1076,7 +1079,7 @@ fn decode(
             json
         }
         (Node::Json, SchemaValue::Json(s)) => {
-            serde_json::from_str(s).map_err(|e| bad(&e.to_string()))?
+            golem_schema::schema::json::parse(s).map_err(|e| bad(&e.to_string()))?
         }
         (Node::Bool, SchemaValue::Bool(x)) => Value::Bool(*x),
         (Node::String, SchemaValue::String(x)) => Value::String(x.clone()),

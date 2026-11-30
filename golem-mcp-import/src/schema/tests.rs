@@ -15,6 +15,35 @@ fn roundtrip(p: &Projection, json: Value) -> SchemaValue {
 }
 
 #[test]
+fn native_json_depth_matches_host_validation() {
+    let p = project(json!({}));
+    for depth in [127, 128, 200] {
+        let mut native = Value::Null;
+        for _ in 0..depth {
+            native = Value::Array(vec![native]);
+        }
+        let raw = SchemaValue::Json(native.to_string());
+        if depth <= 127 {
+            assert_eq!(p.from_json(&native).unwrap(), raw);
+            assert_eq!(p.to_json(&raw).unwrap(), native);
+        } else {
+            assert!(
+                p.from_json(&native)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("maximum depth of 127")
+            );
+            assert!(
+                p.to_json(&raw)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("maximum depth of 127")
+            );
+        }
+    }
+}
+
+#[test]
 fn open_schemas_use_native_json_without_string_fallback() {
     for schema in [json!({}), json!(true), json!({"description":"open"})] {
         let p = project(schema);

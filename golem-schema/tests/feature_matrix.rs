@@ -8,6 +8,54 @@ use test_r::test;
 test_r::enable!();
 
 #[test]
+fn json_depth_is_consistent_across_validation_and_native_projection() {
+    let graph = SchemaGraph::anonymous(SchemaType::json());
+    for depth in [126, 127, 128, 200] {
+        for empty in [false, true] {
+            let mut native = if empty {
+                serde_json::json!([])
+            } else {
+                serde_json::json!("quoted \\\" [{}] \\ brackets".repeat(200))
+            };
+            for index in usize::from(empty)..depth {
+                native = if index % 2 == 0 {
+                    serde_json::json!([native])
+                } else {
+                    serde_json::json!({"child": native})
+                };
+            }
+            let text = native.to_string();
+            let raw = SchemaValue::Json(text.clone());
+            let accepted = depth <= 127;
+            assert_eq!(validate_value(&graph, &graph.root, &raw).is_ok(), accepted);
+            assert_eq!(
+                from_json_value(&graph, &graph.root, &native).is_ok(),
+                accepted
+            );
+            let rendered = to_json_value(&graph, &graph.root, &raw);
+            assert_eq!(rendered.is_ok(), accepted);
+            if accepted {
+                assert_eq!(rendered.unwrap(), native);
+            } else {
+                assert!(
+                    rendered
+                        .unwrap_err()
+                        .to_string()
+                        .contains("maximum depth of 127")
+                );
+            }
+            #[cfg(feature = "serde_json_types")]
+            assert_eq!(serde_json::Value::from_value(&raw).is_ok(), accepted);
+            // Raw carriers preserve text without accepting it as native JSON.
+            assert_eq!(
+                serde_json::from_str::<SchemaValue>(&serde_json::to_string(&raw).unwrap()).unwrap(),
+                raw
+            );
+        }
+    }
+}
+
+#[test]
 fn plain_values_and_constraints_work_without_rich_features() {
     let graph = SchemaGraph::anonymous(SchemaType::Text {
         restrictions: TextRestrictions {

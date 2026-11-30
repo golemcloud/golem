@@ -36,6 +36,8 @@ impl crate::schema::wit::direct::IntoWire for ::serde_json::Value {
         &self,
         writer: &mut crate::schema::wit::direct::WireWriter,
     ) -> Result<i32, crate::schema::wit::direct::WireError> {
+        crate::schema::json::validate_depth(self)
+            .map_err(|e| crate::schema::wit::direct::WireError::InvalidJson(e.to_string()))?;
         Ok(
             writer.push(crate::schema::wit::wire::SchemaValueNode::JsonValue(
                 self.to_string(),
@@ -54,8 +56,8 @@ impl crate::schema::wit::direct::FromWire for ::serde_json::Value {
         else {
             return Err(crate::schema::wit::direct::WireError::Shape("json"));
         };
-        ::serde_json::from_str(&value)
-            .map_err(|_| crate::schema::wit::direct::WireError::Shape("valid JSON"))
+        crate::schema::json::parse(&value)
+            .map_err(|e| crate::schema::wit::direct::WireError::InvalidJson(e.to_string()))
     }
 }
 
@@ -74,7 +76,7 @@ impl IntoSchema for ::serde_json::Value {
 impl FromSchema for ::serde_json::Value {
     fn from_value(v: &SchemaValue) -> Result<Self, FromSchemaError> {
         match v {
-            SchemaValue::Json(s) => ::serde_json::from_str(s)
+            SchemaValue::Json(s) => crate::schema::json::parse(s)
                 .map_err(|e| FromSchemaError::custom(format!("invalid JSON: {e}"))),
             other => Err(FromSchemaError::shape_mismatch(
                 "json",

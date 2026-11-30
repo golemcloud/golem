@@ -463,10 +463,8 @@ func (r Ref) PackJSON(value any) (SchemaValue, error) {
 
 // PackJSONBytes is [Ref.PackJSON] over serialised JSON.
 func (r Ref) PackJSONBytes(data []byte) (SchemaValue, error) {
-	var value any
+	var value json.RawMessage
 	dec := json.NewDecoder(bytes.NewReader(data))
-	// Numbers stay exact until the schema says how to read them.
-	dec.UseNumber()
 	if err := dec.Decode(&value); err != nil {
 		return nil, fmt.Errorf("golem: invalid JSON: %w", err)
 	}
@@ -477,6 +475,42 @@ func (r Ref) PackJSONBytes(data []byte) (SchemaValue, error) {
 		return nil, err
 	}
 	return r.PackJSON(value)
+}
+
+// decodePackJSON retains child text until its schema is known. JSON leaves
+// must be checked before decoding can discard duplicate object members.
+func decodePackJSON(raw json.RawMessage, shallow bool) (any, error) {
+	raw = bytes.TrimSpace(raw)
+	if shallow && len(raw) > 0 {
+		switch raw[0] {
+		case '{':
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &fields); err != nil {
+				return nil, err
+			}
+			out := make(map[string]any, len(fields))
+			for key, value := range fields {
+				out[key] = value
+			}
+			return out, nil
+		case '[':
+			var items []json.RawMessage
+			if err := json.Unmarshal(raw, &items); err != nil {
+				return nil, err
+			}
+			out := make([]any, len(items))
+			for i, value := range items {
+				out[i] = value
+			}
+			return out, nil
+		}
+	}
+	var value any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	// Numbers stay exact until the schema says how to read them.
+	dec.UseNumber()
+	err := dec.Decode(&value)
+	return value, err
 }
 
 // UnpackJSONBytes is [Ref.UnpackJSON] followed by serialisation.
@@ -501,6 +535,26 @@ func (p *packer) build(t SchemaType, value any, path string) (SchemaValue, error
 	body, err := p.ref.At(t).body()
 	if err != nil {
 		return nil, err
+	}
+	if raw, ok := value.(json.RawMessage); ok {
+		shallow, decode := false, true
+		switch body.(type) {
+		case JsonType:
+			if err := checkJSON(string(raw), path); err != nil {
+				return nil, err
+			}
+		case RecordType, VariantType, ResultType, TupleType, ListType, FixedListType, MapType:
+			shallow = true
+		case OptionType, UnionType:
+			// These wrappers use the same text as their selected inner type.
+			decode = bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+		}
+		if decode {
+			value, err = decodePackJSON(raw, shallow)
+			if err != nil {
+				return nil, fmt.Errorf("%s: invalid JSON: %w", pathOrRoot(path), err)
+			}
+		}
 	}
 
 	switch b := body.(type) {
@@ -911,6 +965,12 @@ func (p *packer) build(t SchemaType, value any, path string) (SchemaValue, error
 		}
 		entries := make([]MapEntry, 0, len(pairs))
 		for i, raw := range pairs {
+			if text, ok := raw.(json.RawMessage); ok {
+				raw, err = decodePackJSON(text, true)
+				if err != nil {
+					return nil, err
+				}
+			}
 			pair, ok := raw.([]any)
 			if !ok || len(pair) != 2 {
 				return nil, typeErr(child(path, fmt.Sprintf("[%d]", i)), "[key, value] pair", raw)
@@ -996,6 +1056,9 @@ func (p *packer) buildItems(elem SchemaType, value any, path string) ([]SchemaVa
 
 func (p *packer) buildResultArm(declared *SchemaType, value any, path string) (*SchemaValue, error) {
 	if declared == nil {
+		if raw, ok := value.(json.RawMessage); ok && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			value = nil
+		}
 		if value != nil {
 			return nil, fmt.Errorf("%s: arm declares no payload", pathOrRoot(path))
 		}

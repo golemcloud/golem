@@ -38,6 +38,20 @@ object SchemaRefSpec extends ZIOSpecDefault {
   )
 
   def spec = suite("SchemaRef")(
+    test("JSON projection and root defaults enforce the leaf depth boundary") {
+      val ref     = SchemaRef(SchemaGraph(ListMap.empty, t.json))
+      val record  = SchemaRef(SchemaGraph(ListMap.empty, t.record(List(NamedFieldType("payload", t.json)))))
+      val results = List(127, 128).map { depth =>
+        val value     = (0 until depth).foldLeft[Json](Json.Null)((value, _) => Json.Array(value))
+        val raw       = JsonValue(Json.jsonCodec.encodeToString(value))
+        val defaults  = record.withJsonDefaults(ListMap("payload" -> raw)).toJsonSchema()
+        val projected = defaults.get("properties").one.flatMap(_.get("payload").one).flatMap(_.get("default").one)
+        if (depth <= 127)
+          ref.packJson(value) == Right(raw) && ref.unpackJson(raw) == Right(value) && projected == Right(value)
+        else ref.packJson(value).isLeft && ref.unpackJson(raw).isLeft && projected.isLeft
+      }
+      assertTrue(results.forall(identity))
+    },
     test("JSON values project inline and optional JSON uses anyOf") {
       val ref      = SchemaRef(SchemaGraph(ListMap.empty, t.json))
       val optional = SchemaRef(SchemaGraph(ListMap.empty, t.option(t.json)))

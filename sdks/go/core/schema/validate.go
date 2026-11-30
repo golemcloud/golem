@@ -444,6 +444,35 @@ func checkFloat(rs *NumericRestrictions, f float64, path string) error {
 }
 
 func checkJSON(s, path string) error {
+	// Count containers in the leaf before parsing; quoted brackets do not nest.
+	const maxJSONDepth = 127
+	depth, inString, escaped := 0, false, false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inString {
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inString = false
+			}
+		} else {
+			switch c {
+			case '"':
+				inString = true
+			case '[', '{':
+				depth++
+				if depth > maxJSONDepth {
+					return fmt.Errorf("%s: JSON nesting exceeds maximum depth of %d", pathOrRoot(path), maxJSONDepth)
+				}
+			case ']', '}':
+				if depth > 0 {
+					depth--
+				}
+			}
+		}
+	}
 	var value any
 	if err := json.Unmarshal([]byte(s), &value); err != nil {
 		return fmt.Errorf("%s: invalid JSON: %w", pathOrRoot(path), err)

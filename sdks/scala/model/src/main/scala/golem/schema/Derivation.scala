@@ -505,7 +505,7 @@ private[golem] object Derivation {
     if (TypeId.structurallyEqual(reflect.typeId, jsonTypeId)) {
       val value =
         reflect.fromDynamicValue(d).fold(e => throw SchemaEncodeError(e.toString), identity).asInstanceOf[Json]
-      SchemaValue.JsonValue(Json.jsonCodec.encodeToString(value))
+      SchemaValue.JsonValue(NativeJson.encode(value).fold(e => throw SchemaEncodeError(e), identity))
     } else if (isPath(reflect))
       SchemaValue.PathValue(UnicodeText.encodeText("path", stringFromSingleValueRecord(d, "GolemPath")))
     else if (isUrl(reflect))
@@ -820,7 +820,7 @@ private[golem] object Derivation {
     if (TypeId.structurallyEqual(reflect.typeId, jsonTypeId))
       value match {
         case SchemaValue.JsonValue(text) =>
-          val parsed = Json.parse(text).fold(e => throw FromSchemaError(e.toString), identity)
+          val parsed = NativeJson.parse(text).fold(e => throw FromSchemaError(e), identity)
           reflect.toDynamicValue(parsed.asInstanceOf[A])
         case other => throw FromSchemaError(s"expected JSON value, got $other")
       }

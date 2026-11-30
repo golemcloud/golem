@@ -360,8 +360,8 @@ fn SchemaRef::validate_refinements(
     (F32(r), F32(v)) => check_numeric_refinement(r, v.to_double())
     (F64(r), F64(v)) => check_numeric_refinement(r, v)
     (Json, Json(text)) => {
-      let _ = @json.parse(text) catch {
-        error => raise Schema(error.to_string())
+      let _ = @schema.parse_json_value(text) catch {
+        error => raise Schema(repr(error))
       }
     }
     (Record(fields), Record(values)) =>
@@ -1078,8 +1078,8 @@ fn SchemaRef::unpack(
     (@model.SchemaTypeBody::Uuid, @model.SchemaValue::Uuid(value)) =>
       Json::string(@types.uuid_to_string(value))
     (@model.SchemaTypeBody::Json, @model.SchemaValue::Json(text)) =>
-      @json.parse(text) catch {
-        error => raise Schema(error.to_string())
+      @schema.parse_json_value(text) catch {
+        error => raise Schema(repr(error))
       }
     (
       @model.SchemaTypeBody::Union(branches),
@@ -1359,7 +1359,12 @@ fn SchemaRef::pack(
     }
     Path(_) => Path(json_string(json))
     Url(_) => Url(json_string(json))
-    Json => @model.SchemaValue::Json(json.stringify())
+    Json => {
+      @schema.validate_json_depth(json) catch {
+        error => raise json_error(repr(error))
+      }
+      @model.SchemaValue::Json(json.stringify())
+    }
     Uuid =>
       match @types.parse_uuid(json_string(json)) {
         Ok(value) => Uuid(value)

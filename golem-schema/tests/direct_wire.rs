@@ -179,6 +179,36 @@ fn json_values_use_the_json_node() {
     };
     assert!(decode::<serde_json::Value>(malformed).is_err());
     assert!(decode::<serde_json::Value>(encode("{").unwrap()).is_err());
+    for depth in [127, 128, 200] {
+        let mut value = serde_json::Value::Null;
+        for _ in 0..depth {
+            value = serde_json::Value::Array(vec![value]);
+        }
+        let raw = wire::SchemaValueTree {
+            value_nodes: vec![wire::SchemaValueNode::JsonValue(value.to_string())],
+            root: 0,
+        };
+        if depth <= 127 {
+            assert_eq!(
+                decode::<serde_json::Value>(encode(&value).unwrap()).unwrap(),
+                value
+            );
+            assert_eq!(decode::<serde_json::Value>(raw).unwrap(), value);
+        } else {
+            assert!(
+                encode(&value)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("maximum depth of 127")
+            );
+            assert!(
+                decode::<serde_json::Value>(raw)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("maximum depth of 127")
+            );
+        }
+    }
 }
 
 #[cfg(feature = "jiff")]

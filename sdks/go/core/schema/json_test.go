@@ -38,6 +38,75 @@ func roundTrip(t *testing.T, root SchemaType, in string) string {
 	return string(out)
 }
 
+func TestNativeJSONDepth(t *testing.T) {
+	r := NewRef(SchemaGraph{Root: typ(JsonType{})})
+	for _, depth := range []int{126, 127, 128, 200} {
+		for _, empty := range []bool{false, true} {
+			text := `"quoted \\\" [{}] \\ brackets"`
+			start := 0
+			if empty {
+				text, start = "[]", 1
+			}
+			for i := start; i < depth; i++ {
+				if i%2 == 0 {
+					text = "[" + text + "]"
+				} else {
+					text = `{"child":` + text + "}"
+				}
+			}
+			raw := JsonValue{Value: text}
+			_, packErr := r.PackJSONBytes([]byte(text))
+			_, renderErr := r.UnpackJSONBytes(raw)
+			for _, err := range []error{packErr, renderErr, r.Validate(raw)} {
+				if depth <= 127 && err != nil {
+					t.Fatalf("depth %d rejected: %v", depth, err)
+				}
+				if depth > 127 && (err == nil || !strings.Contains(err.Error(), "maximum depth of 127")) {
+					t.Fatalf("depth %d: expected depth error, got %v", depth, err)
+				}
+			}
+			wire, err := MarshalWireValue(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := UnmarshalWireValue(wire)
+			if err != nil || !reflect.DeepEqual(got, raw) {
+				t.Fatalf("raw text changed: %v", err)
+			}
+		}
+	}
+	jsonType := typ(JsonType{})
+	recordType := typ(RecordType{Fields: []NamedField{{Name: "payload", Body: jsonType}}})
+	for _, depth := range []int{127, 128} {
+		leaf := `{"x":` + strings.Repeat("[", depth-1) + "0" + strings.Repeat("]", depth-1) + `,"x":0}`
+		for _, c := range []struct {
+			name string
+			root SchemaType
+			text string
+		}{
+			{"root", jsonType, leaf},
+			{"record", recordType, `{"payload":` + leaf + `}`},
+			{"list", typ(ListType{Element: jsonType}), `[` + leaf + `]`},
+			{"option", typ(OptionType{Inner: jsonType}), leaf},
+			{"result", typ(ResultType{Ok: &jsonType}), `{"ok":` + leaf + `}`},
+			{"map", typ(MapType{Key: typ(StringType{}), Value: jsonType}), `[["key",` + leaf + `]]`},
+			{"union", typ(UnionType{Branches: []UnionBranch{{Tag: "json", Body: recordType, Discriminator: FieldAbsentRule{FieldName: "kind"}}}}), `{"payload":` + leaf + `}`},
+		} {
+			got, err := NewRef(SchemaGraph{Root: c.root}).PackJSONBytes([]byte(c.text))
+			if depth == 127 {
+				if err != nil {
+					t.Fatalf("%s: valid leaf rejected with its schema envelope: %v", c.name, err)
+				}
+				if err := NewRef(SchemaGraph{Root: c.root}).Validate(got); err != nil {
+					t.Fatalf("%s: invalid packed value: %v", c.name, err)
+				}
+			} else if err == nil {
+				t.Fatalf("%s: duplicate member concealed an over-depth leaf", c.name)
+			}
+		}
+	}
+}
+
 func TestNativeJSONProjection(t *testing.T) {
 	root := typ(JsonType{})
 	for _, in := range []string{`{"b":[1,null,{"x":"y"}],"a":1.5}`, `[null,false]`, `"text"`, `3.5`, `true`, `null`, `18446744073709551615`, `"\ud83d\ude00"`, `{"\ud83d\ude00":"\\ud800"}`} {

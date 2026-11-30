@@ -246,6 +246,7 @@ pub enum SchemaType {
         #[serde(default, skip_serializing_if = "MetadataEnvelope::is_empty")]
         metadata: MetadataEnvelope,
     },
+    /// Native JSON with at most 127 nested arrays or objects in one leaf.
     Json {
         #[serde(default, skip_serializing_if = "MetadataEnvelope::is_empty")]
         metadata: MetadataEnvelope,

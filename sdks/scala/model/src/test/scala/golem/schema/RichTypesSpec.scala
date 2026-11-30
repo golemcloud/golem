@@ -71,6 +71,34 @@ object RichTypesSpec extends ZIOSpecDefault {
     }
 
   override def spec: Spec[TestEnvironment, Any] = suite("rich semantic types")(
+    test("native JSON uses the host depth boundary in schema and concrete wire codecs") {
+      val results = for {
+        depth <- List(126, 127, 128, 200)
+        empty <- List(false, true)
+      } yield {
+        val seed: Json = if (empty) Json.Array() else Json.String("quoted \\\" [{}] \\ brackets" * 200)
+        val value      = ((if (empty) 1 else 0) until depth).foldLeft(seed) { (value, index) =>
+          if (index % 2 == 0) Json.Array(value) else Json.Object("child" -> value)
+        }
+        val raw  = SchemaValue.JsonValue(Json.jsonCodec.encodeToString(value))
+        val wire = golem.schema.wire.WitSchemaValueTree(
+          Vector(golem.schema.wire.WitSchemaValueNode.JsonValue(raw.value)),
+          0
+        )
+        val codec   = golem.schema.wire.ConcreteCodec.json
+        val encoded = scala.util.Try(IntoSchema[Json].toValue(value))
+        val direct  = scala.util.Try(codec.encodeValue(value))
+        val decoded = scala.util.Try(codec.decode(wire))
+        val from    = FromSchema[Json].fromValue(raw)
+        if (depth <= 127)
+          encoded.toOption.contains(raw) && direct.isSuccess && decoded.toOption.contains(value) && from == Right(value)
+        else
+          List(encoded, direct, decoded)
+            .forall(_.failed.toOption.exists(_.getMessage.contains("maximum depth of 127"))) &&
+          from.left.toOption.exists(_.toString.contains("maximum depth of 127"))
+      }
+      assertTrue(results.forall(identity))
+    },
     test("native JSON uses a leaf schema and roundtrips top levels and nested fields") {
       val values = List("{\"b\":[1,null,{\"x\":\"y\"}],\"a\":1.5}", "[false,2]", "null", "false", "3.5", "\"text\"")
         .map(text => Json.parse(text).toOption.get)

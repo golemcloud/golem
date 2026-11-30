@@ -16,6 +16,9 @@ import WebSocket, { type RawData } from 'ws';
 
 export { Datetime } from './datetime';
 
+// Count arrays and objects within one JSON leaf, not its schema/wire envelope.
+const MAX_JSON_DEPTH = 127;
+
 export type JsonValue =
   | null
   | boolean
@@ -38,6 +41,8 @@ export function stringifyJsonValue(value: unknown): string {
       return JSON.stringify(value);
     if (typeof value === 'number' && Number.isFinite(value)) return JSON.stringify(value);
     if (typeof value !== 'object' || value === null) throw new TypeError('Expected a JSON value');
+    if (ancestors.size >= MAX_JSON_DEPTH)
+      throw new RangeError(`JSON nesting exceeds maximum depth of ${MAX_JSON_DEPTH}`);
     if ('toJSON' in value && !Object.prototype.hasOwnProperty.call(value, 'toJSON'))
       throw new TypeError('JSON values cannot inherit serialization hooks');
     if (ancestors.has(value)) throw new TypeError('JSON values cannot contain cycles');
@@ -77,6 +82,21 @@ export function stringifyJsonValue(value: unknown): string {
 
 export function parseJsonValue(text: string): JsonValue {
   if (typeof text !== 'string') throw new TypeError('JSON wire values must contain text');
+  // Check the text before duplicate members can be discarded by JSON.parse.
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (const char of text) {
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (char === '\\') escaped = true;
+      else if (char === '"') inString = false;
+    } else if (char === '"') inString = true;
+    else if (char === '[' || char === '{') {
+      if (++depth > MAX_JSON_DEPTH)
+        throw new RangeError(`JSON nesting exceeds maximum depth of ${MAX_JSON_DEPTH}`);
+    } else if (char === ']' || char === '}') depth = Math.max(0, depth - 1);
+  }
   const value: unknown = JSON.parse(text);
   assertJsonValue(value);
   return value;
@@ -2083,8 +2103,11 @@ class PublicValueValidator {
         try {
           const parsed = parseJsonValue(payload);
           return application ? parsed : undefined;
-        } catch {
-          this.fail('validation-error', 'invalid JSON value');
+        } catch (error) {
+          this.fail(
+            'validation-error',
+            error instanceof RangeError ? error.message : 'invalid JSON value',
+          );
         }
       }
       case 'record': {

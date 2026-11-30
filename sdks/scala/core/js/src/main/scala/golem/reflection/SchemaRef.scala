@@ -535,7 +535,7 @@ private[reflection] object CanonicalJson {
           fail("expected one Unicode scalar")
         CharValue(text.codePointAt(0))
       case StringType           => StringValue(text(json))
-      case JsonType             => JsonValue(Json.jsonCodec.encodeToString(json))
+      case JsonType             => JsonValue(NativeJson.encode(json).fold(fail, identity))
       case RecordType(expected) =>
         val jsonFields = fields(json)
         jsonFields.keys
@@ -704,7 +704,7 @@ private[reflection] object CanonicalJson {
       case (F64Type(_), F64Value(x))                                                   => number(BigDecimal(x))
       case (CharType, CharValue(x))                                                    => Json.String(new String(Character.toChars(x)))
       case (StringType, StringValue(x))                                                => Json.String(x)
-      case (JsonType, JsonValue(x))                                                    => Json.parse(x).fold(e => fail(e.toString), identity)
+      case (JsonType, JsonValue(x))                                                    => NativeJson.parse(x).fold(fail, identity)
       case (RecordType(expected), RecordValue(values)) if expected.size == values.size =>
         Json.Object(expected.zip(values).map { case (field, entry) =>
           field.name -> unpackUnsafe(graph, resolve(graph, field.body), entry)

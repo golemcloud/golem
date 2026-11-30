@@ -5,6 +5,43 @@ import { SchemaRef, type JsonValue } from "../src/SchemaRef.js"
 import { Uint8, Float32, Json } from "../src/WitTypes.js"
 
 describe("compiled canonical JSON", () => {
+  it("uses the host JSON depth boundary in native encoding and decoding", () => {
+    const codec = Effect.runSync(compile(Json))
+    for (const depth of [126, 127, 128, 200]) {
+      for (const empty of [false, true]) {
+        let value: JsonValue = empty ? [] : 'quoted \\" [{}] \\ brackets'.repeat(200)
+        for (let i = empty ? 1 : 0; i < depth; i++) value = i % 2 === 0 ? [value] : { child: value }
+        const wire = {
+          valueNodes: [{ tag: "json-value" as const, val: JSON.stringify(value) }],
+          root: 0,
+        }
+        if (depth <= 127) {
+          expect(Effect.runSync(codec.decode(Effect.runSync(codec.encode(value))))).toEqual(value)
+          expect(Effect.runSync(codec.decode(wire))).toEqual(value)
+        } else {
+          expect(Schema.is(Json)(value)).toBe(false)
+          expect(() => Effect.runSync(codec.encode(value))).toThrow()
+          expect(() => Effect.runSync(codec.decode(wire))).toThrow(/maximum depth of 127/)
+        }
+      }
+    }
+  })
+
+  it("checks JSON text depth before duplicate keys discard members", () => {
+    const codec = Effect.runSync(compile(Json))
+    const wire = (depth: number) => ({
+      valueNodes: [
+        {
+          tag: "json-value" as const,
+          val: `{"x":${"[".repeat(depth)}0${"]".repeat(depth)},"x":0}`,
+        },
+      ],
+      root: 0,
+    })
+    expect(Effect.runSync(codec.decode(wire(126)))).toEqual({ x: 0 })
+    expect(() => Effect.runSync(codec.decode(wire(127)))).toThrow(/maximum depth of 127/)
+  })
+
   it("encodes proxy data properties without reading values or serialization hooks", () => {
     const value = new Proxy(
       { x: [1, null, { y: "nested" }] },

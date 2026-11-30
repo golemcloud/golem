@@ -23,6 +23,36 @@ import { encodeTool } from '../src/internal/tool';
 import { schemaValueFromWit, schemaValueToWit } from '../src/internal/schema-model';
 
 describe('tool schema markers', () => {
+  it('uses the host JSON depth boundary in native encoding and decoding', () => {
+    const codec = compileSchema(s.json());
+    for (const depth of [126, 127, 128, 200]) {
+      for (const empty of [false, true]) {
+        let value: unknown = empty ? [] : 'quoted \\" [{}] \\ brackets'.repeat(200);
+        for (let i = empty ? 1 : 0; i < depth; i++)
+          value = i % 2 === 0 ? [value] : { child: value };
+        const text = JSON.stringify(value);
+        if (depth <= 127) {
+          expect(codec.fromValue(codec.toValue(value))).toEqual(value);
+          expect(codec.fromValue({ tag: 'json', value: text })).toEqual(value);
+        } else {
+          expect(() => codec.toValue(value)).toThrow(/maximum depth of 127/);
+          expect(() => codec.fromValue({ tag: 'json', value: text })).toThrow(
+            /maximum depth of 127/,
+          );
+        }
+      }
+    }
+  });
+
+  it('checks JSON text depth before duplicate keys discard members', () => {
+    const codec = compileSchema(s.json());
+    const text = (depth: number) => `{"x":${'['.repeat(depth)}0${']'.repeat(depth)},"x":0}`;
+    expect(codec.fromValue({ tag: 'json', value: text(126) })).toEqual({ x: 0 });
+    expect(() => codec.fromValue({ tag: 'json', value: text(127) })).toThrow(
+      /maximum depth of 127/,
+    );
+  });
+
   it('encodes proxy data properties without reading values or serialization hooks', () => {
     const value = new Proxy(
       { x: [1, null, { y: 'nested' }] },

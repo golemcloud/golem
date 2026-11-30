@@ -999,7 +999,7 @@ fn check<'a>(
         }
         (SchemaType::Uuid { .. }, SchemaValue::Uuid(_)) => {}
         (SchemaType::Json { .. }, SchemaValue::Json(value)) => {
-            if let Err(error) = serde_json::from_str::<serde_json::Value>(value) {
+            if let Err(error) = crate::schema::json::parse(value) {
                 errors.push(ValueError::InvalidJson {
                     path: path.snapshot(),
                     reason: error.to_string(),
