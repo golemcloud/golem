@@ -596,11 +596,12 @@ pub(super) async fn volume_catalog_rest(db: DbConfig) {
         StatusCode::FORBIDDEN,
     )
     .await;
+    let sibling_revision = sibling["revision"].as_u64().unwrap();
     assert_code(
         request(
             &endpoint,
             Method::DELETE,
-            &format!("{sibling_id}&revision=1"),
+            &format!("{sibling_id}&revision={sibling_revision}"),
             outsider,
             Value::Null,
         )

@@ -15,6 +15,7 @@ use super::super::remote_releases::{
 };
 use super::super::{Output, TestContext};
 use crate::Tracing;
+use anyhow::Context;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use golem_cli::command::VolumeTargetArgs;
 use golem_cli::fs;
@@ -57,9 +58,48 @@ async fn volume_catalog_cli_round_trip(_tracing: &Tracing) -> anyhow::Result<()>
     let mut ctx = TestContext::new();
     ctx.start_server().await;
     let base = Url::parse(&format!("http://localhost:{}", ctx.router_port()))?;
-    let admin = registry_client(&base, golem_client::LOCAL_WELL_KNOWN_TOKEN);
-    let user = create_registry_user(&admin, &base, "volume-user").await?;
-    let (app, environment) = create_app_and_environment(&user, "volume-catalog").await?;
+    let (user, app, environment, client) = tokio::time::timeout(Duration::from_secs(30), async {
+        let admin = registry_client(&base, golem_client::LOCAL_WELL_KNOWN_TOKEN);
+        let user = create_registry_user(&admin, &base, "volume-user").await?;
+        let (app, environment) = create_app_and_environment(&user, "volume-catalog").await?;
+        let client = registry_client(&base, user.token.secret());
+        stream::iter(["corpus-reader", "archive-reader"].map(Ok))
+            .try_for_each(|path| async {
+                client
+                    .create_agent_secret(
+                        &environment.id.0,
+                        &AgentSecretCreation {
+                            path: AgentSecretPath(vec![path.to_string()]),
+                            secret_type: SchemaGraph::anonymous(SchemaType::record(
+                                KEYS.iter()
+                                    .map(|(name, _)| NamedFieldType {
+                                        name: (*name).into(),
+                                        body: SchemaType::string(),
+                                        metadata: Default::default(),
+                                    })
+                                    .collect(),
+                            )),
+                            secret_value: Some(
+                                SchemaValue::Record {
+                                    fields: KEYS
+                                        .iter()
+                                        .map(|(_, value)| SchemaValue::String((*value).into()))
+                                        .collect(),
+                                }
+                                .try_into()
+                                .unwrap(),
+                            ),
+                        },
+                    )
+                    .await?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await?;
+        Ok::<_, anyhow::Error>((user, app, environment, client))
+    })
+    .await
+    .context("volume catalog fixture setup timed out")??;
+
     let write_manifest = |app_name: &str, env_name: &str| {
         fs::write_str(
             ctx.cwd_path_join("golem.yaml"),
@@ -73,39 +113,6 @@ async fn volume_catalog_cli_round_trip(_tracing: &Tracing) -> anyhow::Result<()>
     };
     let env = environment.name.0.as_str();
 
-    let client = registry_client(&base, user.token.secret());
-    stream::iter(["corpus-reader", "archive-reader"].map(Ok))
-        .try_for_each(|path| async {
-            client
-                .create_agent_secret(
-                    &environment.id.0,
-                    &AgentSecretCreation {
-                        path: AgentSecretPath(vec![path.to_string()]),
-                        secret_type: SchemaGraph::anonymous(SchemaType::record(
-                            KEYS.iter()
-                                .map(|(name, _)| NamedFieldType {
-                                    name: (*name).into(),
-                                    body: SchemaType::string(),
-                                    metadata: Default::default(),
-                                })
-                                .collect(),
-                        )),
-                        secret_value: Some(
-                            SchemaValue::Record {
-                                fields: KEYS
-                                    .iter()
-                                    .map(|(_, value)| SchemaValue::String((*value).into()))
-                                    .collect(),
-                            }
-                            .try_into()
-                            .unwrap(),
-                        ),
-                    },
-                )
-                .await?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .await?;
     tokio::time::timeout(
         Duration::from_secs(120),
         exercise_catalog(&ctx, &client, &app, env, write_manifest),
