@@ -19,8 +19,10 @@ that the SDK can author each type through its native public API.
 Each `types-v1.json` `types` entry is a `SchemaType` root in the shared `defs`
 graph. Each value case supplies three independent expectations: canonical
 `json`, an authored `yaml` value, and the structural `wire` value in the REST
-wire form. The wire expectation fixes case indices, union tags, payloads and
-collection positions; a self-consistent but wrong encoder/decoder must not pass.
+wire form for that graph. The wire expectation fixes case indices, union tags,
+payloads and collection positions; a self-consistent but wrong encoder/decoder
+must not pass. It does not require every SDK to use the reference graph's record
+field order.
 
 The `golem-schema` runner validates the graphs and structural values, decodes
 canonical JSON, compares it with the independent structural expectation, and
@@ -41,18 +43,32 @@ Canonical JSON and YAML must describe the same value, not the same text. A
 payloadless Variant is `disabled`; a payload case is `{ mail: { address: ... } }`.
 A record Union is `{ kind: mail, address: ... }`, without a second case wrapper.
 Quote wide integer strings and boolean-looking strings in YAML. Native enums
-and tagged objects may differ, but their schemas and canonical values must
-match. Do not normalize branch names or change Union into Variant to pass.
-Definition IDs may differ across graphs. Maps use arrays of key/value pairs,
-not string-keyed objects.
+and tagged objects may differ. Their schemas must match the declared kinds,
+names and types; native record field order may differ. Do not normalize branch
+names or change Union into Variant to pass. Definition IDs may differ across
+graphs. Maps use arrays of key/value pairs, not string-keyed objects.
 
 Each SDK consumer must declare native types through its supported public schema
-API, compare emitted schemas by cross-graph equivalence, and encode/decode native
-values against these expectations. Config compilation and name projection are
-separate assertions, not substitutes for ordinary schema compilation. TypeScript
-must check Zod, Valibot and ArkType independently. A hand-built graph or local
-roundtrip does not establish native authoring. Unsupported authoring forms remain
-explicit gaps, not passing or skipped rows. Python needs its actual SDK to qualify.
+API and encode/decode independent native values. For portable schema comparison,
+the harness may put record fields in the same name order before using cross-graph
+equivalence. Do not reorder enum or Variant cases, Union branches, tuple slots or
+collection values. Keep production schema-equivalence checks unchanged: a raw
+positional value cannot be reinterpreted with a differently ordered schema.
+
+Check native positional encoding against the native schema. Separately render
+canonical JSON with the source schema and pack it with the reference schema;
+compare the result with the independent `wire` expectation. Check the reverse
+direction and exchange values between native consumers too. A JSON conversion
+test does not establish direct positional RPC compatibility. Manifest resolution
+encodes JSON against each consuming owner's declaration; generated RPC clients
+must use the callee's metadata. Those actual paths retain their guest acceptance
+checks.
+
+Config compilation and name projection are separate assertions, not substitutes
+for ordinary schema compilation. TypeScript must check Zod, Valibot and ArkType
+independently. A hand-built graph or local roundtrip does not establish native
+authoring. Unsupported authoring forms remain explicit gaps, not passing or
+skipped rows. Python needs its actual SDK to qualify.
 
 The Rust `schema_reexport` runner uses the public `Schema` derive and independent
 native values. It checks schema equivalence, canonical JSON, native decoding and
