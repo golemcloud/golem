@@ -141,6 +141,8 @@ lazy val model = crossProject(JVMPlatform, JSPlatform)
       "golem-service-base" / "tests" / "fixtures" / "http-handlers",
     Test / unmanagedResourceDirectories += (ThisBuild / baseDirectory).value.getParentFile.getParentFile /
       "test-data" / "config-conformance",
+    Test / unmanagedResourceDirectories += (ThisBuild / baseDirectory).value.getParentFile.getParentFile /
+      "test-data" / "schema-conformance",
     // The shared PrincipalRef text-form vectors.
     Test / unmanagedResourceDirectories += (ThisBuild / baseDirectory).value.getParentFile.getParentFile /
       "test-data" / "caller-identity",

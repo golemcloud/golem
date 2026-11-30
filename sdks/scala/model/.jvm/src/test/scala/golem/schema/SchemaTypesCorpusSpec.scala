@@ -8,11 +8,10 @@
  *     http://license.golem.cloud/LICENSE
  */
 
-package golem.config
+package golem.schema
 
 import golem.{UByte, UInt, ULong, UShort}
 import golem.reflection.SchemaRef
-import golem.schema.*
 import golem.schema.wire.SchemaWire
 import zio.blocks.schema.Schema
 import zio.blocks.schema.json.Json
@@ -20,7 +19,7 @@ import zio.test.*
 
 import scala.collection.immutable.ListMap
 
-object ConfigTypesCorpusSpec extends ZIOSpecDefault {
+object SchemaTypesCorpusSpec extends ZIOSpecDefault {
   enum Delivery derives Schema {
     case disabled
     case mail(address: String)
@@ -37,8 +36,8 @@ object ConfigTypesCorpusSpec extends ZIOSpecDefault {
   given Schema[Either[UInt, String]]   = Schema.derived
 
   private val corpus = {
-    val input = getClass.getResourceAsStream("/types.json")
-    require(input != null, "config-conformance/types.json resource is missing")
+    val input = getClass.getResourceAsStream("/types-v1.json")
+    require(input != null, "schema-conformance/types-v1.json resource is missing")
     try ujson.read(input)
     finally input.close()
   }
@@ -221,7 +220,7 @@ object ConfigTypesCorpusSpec extends ZIOSpecDefault {
     "result",
     "recursive"
   )
-  override def spec = suite("ConfigTypesCorpusSpec")(
+  override def spec = suite("SchemaTypesCorpusSpec")(
     test("every shared type and native value has an explicit disposition") {
       assertTrue(
         supported.intersect(unsupported.keySet).isEmpty,
