@@ -7475,6 +7475,74 @@ mod tests {
         }
     }
 
+    /// A listing for a caller keeps only the rows that today's check of each agent allows. Each row
+    /// names the component that the agent records, so an agent of a previous component needs a
+    /// grant on that component.
+    #[test]
+    async fn a_listing_keeps_only_the_rows_that_the_callers_card_allows() {
+        let mut harness = RestHarness::new(AgentMode::Durable);
+        harness
+            .worker_client
+            .set_metadata_component_revision(harness.component_revision);
+        let allowed_id = AgentId::from_parts(harness.type_id.get(), 1);
+        let allowed = harness
+            .worker_client
+            .get_metadata(&allowed_id, harness.environment_id, AuthCtx::system())
+            .await
+            .unwrap();
+        let current_component = harness
+            .worker_service
+            .component_service
+            .get_revision(harness.component_id, harness.component_revision)
+            .await
+            .unwrap();
+        let mut previous_component = current_component.clone();
+        previous_component.id = ComponentId::new();
+        previous_component.component_name = ComponentName("previous-component".into());
+        let mut refused = allowed.clone();
+        refused.component_id = previous_component.id;
+        refused.metadata.agent_id = AgentId::from_parts(harness.type_id.get(), 2);
+        let caller = auth_ctx_with_permissions(vec![
+            super::agent_type_check(&current_component, &harness.agent_type_name),
+            PermissionTarget::Environment(ClassPermissionTarget {
+                owner: golem_common::model::card::owner::EnvironmentOwnerPattern::AnyEnvironments,
+                verb: Some(golem_common::model::card::EnvironmentVerb::View),
+                resource: golem_common::model::card::EnvironmentResourcePattern::Any,
+            }),
+        ]);
+        harness.worker_service.component_service = Arc::new(StaticComponentService {
+            components: vec![current_component, previous_component],
+            tool_state: None,
+            tool_queries: Mutex::new(vec![]),
+            revision_gate: Mutex::new(None),
+        });
+        *harness.worker_client.listed_agents.lock().unwrap() = (None, vec![refused, allowed]);
+
+        let agents = harness
+            .worker_service
+            .find_metadata(
+                harness.environment_id,
+                &harness.agent_type_name,
+                None,
+                None,
+                ScanCursor::default(),
+                10,
+                false,
+                None,
+                caller,
+            )
+            .await
+            .unwrap()
+            .agents;
+        assert_eq!(
+            agents
+                .into_iter()
+                .map(|agent| agent.agent_id)
+                .collect::<Vec<_>>(),
+            vec![allowed_id]
+        );
+    }
+
     fn http_status(error: WorkerServiceError) -> poem::http::StatusCode {
         use poem::IntoResponse;
         crate::api::common::ApiEndpointError::from(error)
