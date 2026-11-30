@@ -22,13 +22,14 @@ use golem_common::model::oplog::{OplogEntry, OplogIndex};
 use golem_common::model::{IdempotencyKey, OwnedAgentId, ShardEpoch};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::local_http::LocalHttpServer;
 use golem_worker_executor::services::HasOplog;
 use golem_worker_executor::services::oplog::OplogError;
 use golem_worker_executor::storage::keyvalue::fault_injecting::{
     FaultInjectingKeyValueStorage, KeyValueStorageFaults,
 };
 use golem_worker_executor_test_utils::{
-    LastUniqueId, LocalHttpServer, PrecompiledComponent, TestContext, TestExecutorOverrides,
+    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
     WorkerExecutorTestDependencies, start, start_with_overrides, take_agent_oplog_over_at_epoch,
 };
 use std::collections::{HashMap, HashSet};

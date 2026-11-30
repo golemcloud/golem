@@ -24,9 +24,9 @@ use golem_common::model::AgentStatus;
 use golem_common::model::oplog::{LogLevel, OplogIndex, PublicOplogEntry};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::local_http::LocalHttpServer;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, LocalHttpServer, PrecompiledComponent, TestContext,
-    WorkerExecutorTestDependencies, start,
+    LastUniqueId, PrecompiledComponent, TestContext, WorkerExecutorTestDependencies, start,
 };
 use serde::Deserialize;
 use std::collections::HashMap;

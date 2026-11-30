@@ -24,10 +24,11 @@ use futures::FutureExt;
 use golem_common::model::AgentStatus;
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::local_http::LocalHttpServer;
 use golem_worker_executor::worker::EvictionClass;
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, LocalHttpServer, PrecompiledComponent, TestContext, TestExecutorOverrides,
+    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
     WorkerExecutorTestDependencies, start_with_concurrent_agent_limit,
     start_with_concurrent_agent_limit_and_overrides, start_with_invocation_limits,
     start_with_overrides, start_with_table_limit,

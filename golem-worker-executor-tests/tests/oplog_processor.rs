@@ -31,12 +31,12 @@ use golem_common::model::{AgentId, AgentStatus, InvocationId, OwnedAgentId};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
 use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::local_http::LocalHttpServer;
 use golem_worker_executor::services::oplog::OplogServiceOps;
 use golem_worker_executor::services::{HasOplogProcessorPlugin, HasOplogService, UsesAllDeps};
 use golem_worker_executor_test_utils::{
-    LastUniqueId, LocalHttpServer, PrecompiledComponent, TestContext, TestExecutorOverrides,
-    TestWorkerExecutor, WorkerExecutorTestDependencies, callers, start, start_with_overrides,
-    test_component,
+    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
+    WorkerExecutorTestDependencies, callers, start, start_with_overrides, test_component,
 };
 use std::sync::Arc;
 use std::time::Duration;

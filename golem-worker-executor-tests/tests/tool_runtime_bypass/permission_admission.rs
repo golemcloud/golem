@@ -59,6 +59,7 @@ use golem_common::{agent_key, data_value};
 use golem_service_base::error::worker_executor::{InterruptKind, WorkerExecutorError};
 use golem_service_base::model::agent_secret::AgentSecret;
 use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::local_http::LocalHttpServer;
 use golem_worker_executor::services::card::{CardService, CardState, RuntimeCardCreation};
 use golem_worker_executor::storage::scheduler::{
     ClaimedScheduledAction, SchedulerStorage, SchedulerStorageError,
@@ -67,9 +68,8 @@ use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironment
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::id_target;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, LocalHttpServer, PrecompiledComponent, TestCardService, TestContext,
-    TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies,
-    start_with_overrides,
+    LastUniqueId, PrecompiledComponent, TestCardService, TestContext, TestExecutorOverrides,
+    TestWorkerExecutor, WorkerExecutorTestDependencies, start_with_overrides,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};

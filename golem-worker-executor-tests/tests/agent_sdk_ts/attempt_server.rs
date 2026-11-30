@@ -15,7 +15,7 @@
 use axum::Router;
 use axum::extract::State;
 use axum::routing::{get, post};
-use golem_worker_executor_test_utils::LocalHttpServer;
+use golem_test_framework::local_http::LocalHttpServer;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 

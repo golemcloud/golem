@@ -49,6 +49,7 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::MonthlyResourcePolicy;
 use golem_test_framework::dsl::invocation_error::InvocationErrorExt;
 use golem_test_framework::dsl::{AgentResult, GATE_TIMEOUT, SETTLE_TIMEOUT, TestDsl, within};
+use golem_test_framework::local_http::LocalHttpServer;
 use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::agent_types::local_type_id;
 use golem_worker_executor::services::golem_config::ResourceUsageMeteringConfig;
@@ -60,10 +61,10 @@ use golem_worker_executor::storage::scheduler::SchedulerStorage;
 use golem_worker_executor::storage::scheduler::sqlite::SqliteSchedulerStorage;
 use golem_worker_executor::worker::Worker;
 use golem_worker_executor_test_utils::{
-    AgentInitializationEnqueueGateHandle, ExecutorTest, LastUniqueId, LocalHttpServer,
-    PrecompiledComponent, StoredOplogView, Teardown, TestContext, TestExecutorOverrides,
-    TestWorkerCtx, TestWorkerExecutor, WorkerExecutorTestDependencies, assert_worker_error,
-    callers, copy_agent_oplog_to, copy_create_entry_to, id_target, key_target,
+    AgentInitializationEnqueueGateHandle, ExecutorTest, LastUniqueId, PrecompiledComponent,
+    StoredOplogView, Teardown, TestContext, TestExecutorOverrides, TestWorkerCtx,
+    TestWorkerExecutor, WorkerExecutorTestDependencies, assert_worker_error, callers,
+    copy_agent_oplog_to, copy_create_entry_to, id_target, key_target,
     scheduler_sqlite_storage_config, start, start_with_resource_limits,
     start_with_resource_limits_and_configure,
 };

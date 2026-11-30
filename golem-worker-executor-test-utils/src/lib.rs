@@ -29,7 +29,6 @@ pub mod emulated_registry_service;
 pub mod emulated_worker_service;
 pub mod executor_test;
 pub mod invocation_session;
-pub mod local_http_server;
 pub mod restart;
 pub mod rpc_decorator;
 pub mod snapshot_recovery_events;
@@ -55,7 +54,6 @@ pub use golem_test_framework::dsl::invocation_session::{
     InvocationSession, InvocationSessionResultExt, InvocationStartBuilder, SessionOutcome,
     SessionTerminal, id_target, key_target, resume_attach, start_target_id, stream_reference,
 };
-pub use local_http_server::{LocalHttpServer, RawHttpServer, read_request_headers};
 pub use restart::Teardown;
 pub use rpc_decorator::{DecoratedRpc, RpcDecorator};
 pub use snapshot_recovery_events::{

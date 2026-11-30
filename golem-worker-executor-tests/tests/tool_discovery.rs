@@ -48,12 +48,13 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
 use golem_service_base::model::mcp_import::McpImportObservation;
 use golem_test_framework::dsl::{AgentResult, SETTLE_TIMEOUT, TestDsl};
+use golem_test_framework::local_http::LocalHttpServer;
 use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::resource_limits::{AtomicResourceEntry, ResourceLimits};
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::{
-    ExecutorTest, LastUniqueId, LocalHttpServer, PrecompiledComponent, Teardown, TestContext,
-    TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies, assert_worker_error,
+    ExecutorTest, LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides,
+    TestWorkerExecutor, WorkerExecutorTestDependencies, assert_worker_error,
 };
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};

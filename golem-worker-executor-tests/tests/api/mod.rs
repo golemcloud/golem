@@ -53,6 +53,7 @@ use golem_test_framework::dsl::{
     AgentResult, count_agent_invocation_pair_since, drain_connection, stdout_event_matching,
     stdout_events,
 };
+use golem_test_framework::local_http::LocalHttpServer;
 use golem_worker_executor::services::events::Event;
 use golem_worker_executor::services::golem_config::FilesystemStorageMode;
 use golem_worker_executor::services::golem_config::ResourceUsageMeteringConfig;
@@ -63,10 +64,10 @@ use golem_worker_executor::worker::{
 };
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
-    EmulatedWorkerService, LastUniqueId, LocalHttpServer, PrecompiledComponent,
-    RecordedCardTransfer, TestContext, TestExecutorOverrides, TestWorkerExecutor,
-    WorkerExecutorTestDependencies, WorkerServiceOptions, agent_oplog_length, fake_ownership,
-    registry_test_card, start, start_customized, start_with_overrides, start_with_redis_storage,
+    EmulatedWorkerService, LastUniqueId, PrecompiledComponent, RecordedCardTransfer, TestContext,
+    TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies,
+    WorkerServiceOptions, agent_oplog_length, fake_ownership, registry_test_card, start,
+    start_customized, start_with_overrides, start_with_redis_storage,
     start_with_resource_limits_and_configure, take_agent_oplog_over_at_epoch,
 };
 use pretty_assertions::assert_eq;

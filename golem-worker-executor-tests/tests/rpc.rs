@@ -65,6 +65,7 @@ use golem_service_base::model::auth::AuthCtx;
 use golem_test_framework::dsl::{
     AgentResult, CALL_TIMEOUT, GATE_TIMEOUT, OutputLedger, SETTLE_TIMEOUT, TestDsl, within,
 };
+use golem_test_framework::local_http::LocalHttpServer;
 use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::model::ExecutionStatus;
 use golem_worker_executor::services::direct_invocation_auth::{
@@ -80,8 +81,8 @@ use golem_worker_executor_test_utils::{
     start_with_concurrent_agent_limit_and_overrides, start_with_overrides,
 };
 use golem_worker_executor_test_utils::{
-    InvocationError, InvocationSession, InvocationSessionResultExt, LocalHttpServer,
-    SessionTerminal, id_target, resume_attach, stream_reference,
+    InvocationError, InvocationSession, InvocationSessionResultExt, SessionTerminal, id_target,
+    resume_attach, stream_reference,
 };
 use golem_worker_executor_test_utils::{assert_worker_error, callers};
 use pretty_assertions::assert_eq;

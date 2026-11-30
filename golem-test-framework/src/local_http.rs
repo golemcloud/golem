@@ -31,7 +31,17 @@ pub struct LocalHttpServer {
 impl LocalHttpServer {
     /// Binds `127.0.0.1:0` and serves `router` in the current tracing span.
     pub async fn serve(router: Router) -> anyhow::Result<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0")
+        Self::serve_on("127.0.0.1:0", router).await
+    }
+
+    /// Binds `0.0.0.0:0` and serves `router` in the current tracing span, for a stub that executors
+    /// in other processes reach.
+    pub async fn serve_on_all_interfaces(router: Router) -> anyhow::Result<Self> {
+        Self::serve_on("0.0.0.0:0", router).await
+    }
+
+    async fn serve_on(address: &str, router: Router) -> anyhow::Result<Self> {
+        let listener = TcpListener::bind(address)
             .await
             .context("bind local HTTP server")?;
         let port = listener.local_addr()?.port();

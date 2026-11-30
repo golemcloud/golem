@@ -913,6 +913,38 @@ pub trait TestDsl {
         precise: bool,
     ) -> anyhow::Result<(Option<ScanCursor>, Vec<AgentMetadataDto>)>;
 
+    /// Lists the agents of `agent_type` that match `filter`, following the cursors from
+    /// `ScanCursor::default()` until the listing ends, and returns every page in order.
+    async fn agent_metadata_pages(
+        &self,
+        environment_id: &EnvironmentId,
+        agent_type: &AgentTypeName,
+        filter: Option<AgentFilter>,
+        count: u64,
+        precise: bool,
+    ) -> anyhow::Result<Vec<Vec<AgentMetadataDto>>> {
+        let mut pages = Vec::new();
+        let mut cursor = ScanCursor::default();
+        loop {
+            let (next_cursor, page) = self
+                .get_workers_metadata(
+                    environment_id,
+                    agent_type,
+                    filter.clone(),
+                    cursor,
+                    count,
+                    precise,
+                )
+                .await?;
+            pages.push(page);
+            match next_cursor {
+                Some(next) => cursor = next,
+                None => break,
+            }
+        }
+        Ok(pages)
+    }
+
     async fn wait_for_status(
         &self,
         agent_id: &OwnedAgentId,
@@ -1468,6 +1500,36 @@ pub async fn within<F: Future>(
         .map_err(|_| anyhow!("timed out after {timeout:?} waiting for {what}"))
 }
 
+/// Runs `check` every `interval` until it returns `Ok(Ok(value))`, and returns that value. `check`
+/// returns `Ok(Err(state))` while the condition does not hold, with a description of what is still
+/// missing. An `Err` from `check` fails at once. After `timeout`, fails with
+/// "timed out after {timeout:?} waiting for {what}; last: {state}".
+pub async fn poll_until<T, F, Fut>(
+    timeout: Duration,
+    interval: Duration,
+    what: impl Display,
+    mut check: F,
+) -> anyhow::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = anyhow::Result<Result<T, String>>>,
+{
+    let start = tokio::time::Instant::now();
+    loop {
+        match check().await? {
+            Ok(value) => return Ok(value),
+            Err(state) => {
+                if start.elapsed() > timeout {
+                    return Err(anyhow!(
+                        "timed out after {timeout:?} waiting for {what}; last: {state}"
+                    ));
+                }
+            }
+        }
+        tokio::time::sleep(interval).await;
+    }
+}
+
 /// How long [`assert_pending`] watches a future. A pending future proves only "not yet", so
 /// the window is short.
 pub const PENDING_WINDOW: Duration = Duration::from_millis(100);
@@ -1821,11 +1883,12 @@ pub trait WorkerLogEventStream: 'static + Send {
 mod tests {
     use test_r::test;
 
-    use super::{default_test_agent_initial_permissions, schema_value};
+    use super::{default_test_agent_initial_permissions, poll_until, schema_value};
     use golem_common::model::card::PolymorphicPermissionPattern;
     use golem_common::model::card::recipient::RecipientPattern;
     use golem_common::model::component::AgentTypeInitialPermissions;
     use golem_common::schema::SchemaValue;
+    use std::time::Duration;
 
     fn is_card_grant(grant: &PolymorphicPermissionPattern) -> bool {
         matches!(grant, PolymorphicPermissionPattern::Card(_))
@@ -1866,6 +1929,62 @@ mod tests {
             SchemaValue::List {
                 elements: vec![SchemaValue::U32(1), SchemaValue::U32(2)]
             }
+        );
+    }
+
+    #[test]
+    async fn poll_until_returns_the_value_of_the_first_ready_check() {
+        let mut calls = 0;
+        let value = poll_until(
+            Duration::from_secs(10),
+            Duration::from_millis(1),
+            "the third call",
+            || {
+                calls += 1;
+                let calls = calls;
+                async move {
+                    if calls == 3 {
+                        Ok(Ok(calls))
+                    } else {
+                        Ok(Err(format!("call {calls}")))
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(value, 3);
+        assert_eq!(calls, 3, "no check runs after the ready one");
+    }
+
+    #[test]
+    async fn poll_until_names_what_and_the_last_state_on_timeout() {
+        let mut calls = 0;
+        let error =
+            poll_until(
+                Duration::from_millis(20),
+                Duration::from_millis(1),
+                "a condition that never holds",
+                || {
+                    calls += 1;
+                    let calls = calls;
+                    async move {
+                        Ok::<Result<(), String>, _>(Err(format!("still waiting at call {calls}")))
+                    }
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            error.contains("waiting for a condition that never holds"),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!("last: still waiting at call {calls}")),
+            "{error}"
         );
     }
 }

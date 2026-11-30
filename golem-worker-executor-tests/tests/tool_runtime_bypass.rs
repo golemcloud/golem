@@ -43,12 +43,13 @@ use golem_common::schema::tool::{ToolMiddleware, ToolMiddlewareScope};
 use golem_common::schema::{FromSchema, SchemaValue, TypedSchemaValue};
 use golem_service_base::model::agent_secret::AgentSecret;
 use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::local_http::LocalHttpServer;
 use golem_worker_executor::services::quota::{LeaseInterest, QuotaService, UnlimitedQuotaService};
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, LocalHttpServer, PrecompiledComponent, TestContext, TestExecutorOverrides,
-    TestWorkerExecutor, ToolDeployment, WorkerExecutorTestDependencies, start_with_overrides,
+    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
+    ToolDeployment, WorkerExecutorTestDependencies, start_with_overrides,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};

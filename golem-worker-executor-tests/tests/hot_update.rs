@@ -44,6 +44,7 @@ use golem_service_base::replayable_stream::ErasedReplayableStream;
 use golem_service_base::storage::blob::{
     BlobRefusal, BlobRefusedError, BlobStorageNamespace, NormalizedBlobPath,
 };
+use golem_test_framework::local_http::LocalHttpServer;
 use golem_test_framework::model::IFSEntry;
 use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::filesystem_snapshot_testing::{
@@ -56,7 +57,7 @@ use golem_worker_executor::services::key_value::KeyValueService;
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
     BlobStorageDecorator, BlobStorageInner, ComponentServiceOutage, EmulatedWorkerService,
-    ExecutorTest, FetchGate, LastUniqueId, LocalHttpServer, PrecompiledComponent, TestContext,
+    ExecutorTest, FetchGate, LastUniqueId, PrecompiledComponent, TestContext,
     TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies,
     WorkerServiceOptions, WrappedBlobStorage, assert_snapshot_recovery_failed,
     assert_snapshot_recovery_loaded, start, start_customized, start_with_overrides,
