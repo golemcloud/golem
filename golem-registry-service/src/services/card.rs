@@ -505,18 +505,12 @@ impl CardService {
         card_id: CardId,
         environment_id: EnvironmentId,
     ) -> Result<(AccountId, AccountEmail), CardError> {
-        let account_email = self
+        let card_ref = self
             .environment_service
             .default_card_ref_by_environment(environment_id)
             .await?
-            .ok_or(CardError::CardNotFound(card_id))?
-            .account_email;
-        let account_id = self
-            .environment_service
-            .get_unchecked(environment_id)
-            .await?
-            .owner_account_id;
-        Ok((account_id, account_email))
+            .ok_or(CardError::CardNotFound(card_id))?;
+        Ok((card_ref.account_id, card_ref.account_email))
     }
 
     /// Decides `operation` on the card `card_id` of `owner`, from today's account-wide check.
