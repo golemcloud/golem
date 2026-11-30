@@ -20,7 +20,7 @@ fn array(json : Json) -> Array[Json] {
 
 ///|
 fn corpus() -> Json raise {
-  @json.parse(config_type_corpus_json)
+  @json.parse(schema_type_corpus_json)
 }
 
 ///|
@@ -284,7 +284,7 @@ fn[
 }
 
 ///|
-test "native config type and value corpus with explicit authoring gaps" {
+test "native schema type and value corpus with explicit authoring gaps" {
   let supported = [
     "bool", "s16", "s32", "s64", "u8", "u16", "u32", "u64", "f32", "f64", "char",
     "string", "variant", "enum", "tuple", "list", "optional-list", "map", "result",

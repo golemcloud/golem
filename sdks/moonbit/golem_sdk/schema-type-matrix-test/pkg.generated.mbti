@@ -1,5 +1,5 @@
 // Generated using `moon info`, DON'T EDIT IT
-package "golemcloud/golem_sdk/config-type-matrix-test"
+package "golemcloud/golem_sdk/schema-type-matrix-test"
 
 import {
   "golemcloud/golem_sdk/schema",

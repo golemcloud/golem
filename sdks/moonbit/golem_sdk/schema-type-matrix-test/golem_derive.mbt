@@ -3,14 +3,14 @@
 ///|
 ///
 pub impl @schema.IntoSchema for Delivery with fn type_id() {
-  "config-type-matrix-test.Delivery"
+  "schema-type-matrix-test.Delivery"
 }
 
 ///|
 ///
 pub impl @schema.IntoSchema for Delivery with fn register_in(b) {
   b.register(
-    "config-type-matrix-test.Delivery",
+    "schema-type-matrix-test.Delivery",
     () => {
       @model.schema_type(
         Variant([
@@ -50,20 +50,20 @@ pub impl @schema.IntoSchema for Delivery with fn to_value(self) {
 ///
 pub impl @schema.FromSchema for Delivery with fn from_value(v) {
   let (case, payload) = @schema.expect_variant(
-    v, "config-type-matrix-test.Delivery",
+    v, "schema-type-matrix-test.Delivery",
   )
-  @schema.check_case_index(case, 3, "config-type-matrix-test.Delivery")
+  @schema.check_case_index(case, 3, "schema-type-matrix-test.Delivery")
   match case {
     0 => {
       @schema.expect_no_variant_payload(
-        payload, "config-type-matrix-test.Delivery.disabled",
+        payload, "schema-type-matrix-test.Delivery.disabled",
       )
       Disabled
     }
     1 => {
       let p : Address = @schema.from_value_as(
         @schema.expect_variant_payload(
-          payload, "config-type-matrix-test.Delivery.mail",
+          payload, "schema-type-matrix-test.Delivery.mail",
         ),
       )
       Mail(p)
@@ -71,14 +71,14 @@ pub impl @schema.FromSchema for Delivery with fn from_value(v) {
     2 => {
       let p : UInt32 = @schema.from_value_as(
         @schema.expect_variant_payload(
-          payload, "config-type-matrix-test.Delivery.retry",
+          payload, "schema-type-matrix-test.Delivery.retry",
         ),
       )
       Retry(p)
     }
     _ => {
       let err = @schema.FromSchemaError::custom(
-        "unreachable variant case for config-type-matrix-test.Delivery",
+        "unreachable variant case for schema-type-matrix-test.Delivery",
       )
       raise err
     }
@@ -118,7 +118,7 @@ pub impl @schema.IntoWire for Delivery with fn release_wire(self, releaser) {
 ///
 pub impl @schema.FromWire for Delivery with fn read_wire(tree, index) {
   let value = @schema.wire_variant(
-    tree, index, 3, "config-type-matrix-test.Delivery",
+    tree, index, 3, "schema-type-matrix-test.Delivery",
   )
   match value.case {
     0 => {
@@ -135,7 +135,7 @@ pub impl @schema.FromWire for Delivery with fn read_wire(tree, index) {
       )
     _ => {
       let error = @schema.WireError::Invalid(
-        "config-type-matrix-test.Delivery: variant case out of range",
+        "schema-type-matrix-test.Delivery: variant case out of range",
       )
       raise error
     }
@@ -146,7 +146,7 @@ pub impl @schema.FromWire for Delivery with fn read_wire(tree, index) {
 ///
 pub impl @schema.WireSchema for Delivery with fn append_wire_type(encoder) {
   encoder.named(
-    "config-type-matrix-test.Delivery",
+    "schema-type-matrix-test.Delivery",
     () => {
       encoder.push(
         @types.SchemaTypeBody::VariantType([
@@ -185,14 +185,14 @@ pub impl @schema.WireSchema for Delivery with fn append_wire_type(encoder) {
 ///|
 ///
 pub impl @schema.IntoSchema for Address with fn type_id() {
-  "config-type-matrix-test.Address"
+  "schema-type-matrix-test.Address"
 }
 
 ///|
 ///
 pub impl @schema.IntoSchema for Address with fn register_in(b) {
   b.register(
-    "config-type-matrix-test.Address",
+    "schema-type-matrix-test.Address",
     () => {
       @model.schema_type(
         Record([
@@ -219,9 +219,9 @@ pub impl @schema.IntoSchema for Address with fn to_value(self) {
 ///|
 ///
 pub impl @schema.FromSchema for Address with fn from_value(v) {
-  let fields = @schema.expect_record(v, "config-type-matrix-test.Address")
+  let fields = @schema.expect_record(v, "schema-type-matrix-test.Address")
   let address : String = @schema.from_value_as(
-    @schema.record_field(fields, 0, "config-type-matrix-test.Address"),
+    @schema.record_field(fields, 0, "schema-type-matrix-test.Address"),
   )
   { address, }
 }
@@ -243,7 +243,7 @@ pub impl @schema.IntoWire for Address with fn release_wire(self, releaser) {
 ///
 pub impl @schema.FromWire for Address with fn read_wire(tree, index) {
   let fields = @schema.wire_record(
-    tree, index, 1, "config-type-matrix-test.Address",
+    tree, index, 1, "schema-type-matrix-test.Address",
   )
   let address : String = @schema.FromWire::read_wire(tree, fields[0])
   { address, }
@@ -253,7 +253,7 @@ pub impl @schema.FromWire for Address with fn read_wire(tree, index) {
 ///
 pub impl @schema.WireSchema for Address with fn append_wire_type(encoder) {
   encoder.named(
-    "config-type-matrix-test.Address",
+    "schema-type-matrix-test.Address",
     () => {
       encoder.push(
         @types.SchemaTypeBody::RecordType([
@@ -275,14 +275,14 @@ pub impl @schema.WireSchema for Address with fn append_wire_type(encoder) {
 ///|
 ///
 pub impl @schema.IntoSchema for Mode with fn type_id() {
-  "config-type-matrix-test.Mode"
+  "schema-type-matrix-test.Mode"
 }
 
 ///|
 ///
 pub impl @schema.IntoSchema for Mode with fn register_in(b) {
   b.register(
-    "config-type-matrix-test.Mode",
+    "schema-type-matrix-test.Mode",
     () => @model.schema_type(Enum(["disabled", "enabled"])),
     Some("Mode"),
   )
@@ -300,14 +300,14 @@ pub impl @schema.IntoSchema for Mode with fn to_value(self) {
 ///|
 ///
 pub impl @schema.FromSchema for Mode with fn from_value(v) {
-  let case = @schema.expect_enum(v, "config-type-matrix-test.Mode")
-  @schema.check_case_index(case, 2, "config-type-matrix-test.Mode")
+  let case = @schema.expect_enum(v, "schema-type-matrix-test.Mode")
+  @schema.check_case_index(case, 2, "schema-type-matrix-test.Mode")
   match case {
     0 => Disabled
     1 => Enabled
     _ => {
       let err = @schema.FromSchemaError::custom(
-        "unreachable enum case for config-type-matrix-test.Mode",
+        "unreachable enum case for schema-type-matrix-test.Mode",
       )
       raise err
     }
@@ -331,7 +331,7 @@ pub impl @schema.FromWire for Mode with fn read_wire(tree, index) {
     @types.SchemaValueNode::EnumValue(case) => case
     _ => {
       let error = @schema.WireError::Invalid(
-        "config-type-matrix-test.Mode: expected enum value",
+        "schema-type-matrix-test.Mode: expected enum value",
       )
       raise error
     }
@@ -341,7 +341,7 @@ pub impl @schema.FromWire for Mode with fn read_wire(tree, index) {
     1 => Enabled
     _ => {
       let error = @schema.WireError::Invalid(
-        "config-type-matrix-test.Mode: enum case out of range",
+        "schema-type-matrix-test.Mode: enum case out of range",
       )
       raise error
     }
@@ -352,7 +352,7 @@ pub impl @schema.FromWire for Mode with fn read_wire(tree, index) {
 ///
 pub impl @schema.WireSchema for Mode with fn append_wire_type(encoder) {
   encoder.named(
-    "config-type-matrix-test.Mode",
+    "schema-type-matrix-test.Mode",
     () => encoder.push(@types.SchemaTypeBody::EnumType(["disabled", "enabled"])),
     name=Some("Mode"),
   )
@@ -361,14 +361,14 @@ pub impl @schema.WireSchema for Mode with fn append_wire_type(encoder) {
 ///|
 ///
 pub impl @schema.IntoSchema for Node with fn type_id() {
-  "config-type-matrix-test.Node"
+  "schema-type-matrix-test.Node"
 }
 
 ///|
 ///
 pub impl @schema.IntoSchema for Node with fn register_in(b) {
   b.register(
-    "config-type-matrix-test.Node",
+    "schema-type-matrix-test.Node",
     () => {
       @model.schema_type(
         Record([
@@ -405,12 +405,12 @@ pub impl @schema.IntoSchema for Node with fn to_value(self) {
 ///|
 ///
 pub impl @schema.FromSchema for Node with fn from_value(v) {
-  let fields = @schema.expect_record(v, "config-type-matrix-test.Node")
+  let fields = @schema.expect_record(v, "schema-type-matrix-test.Node")
   let display_name : String = @schema.from_value_as(
-    @schema.record_field(fields, 0, "config-type-matrix-test.Node"),
+    @schema.record_field(fields, 0, "schema-type-matrix-test.Node"),
   )
   let next : Node? = @schema.from_value_as(
-    @schema.record_field(fields, 1, "config-type-matrix-test.Node"),
+    @schema.record_field(fields, 1, "schema-type-matrix-test.Node"),
   )
   { display_name, next, }
 }
@@ -436,7 +436,7 @@ pub impl @schema.IntoWire for Node with fn release_wire(self, releaser) {
 ///
 pub impl @schema.FromWire for Node with fn read_wire(tree, index) {
   let fields = @schema.wire_record(
-    tree, index, 2, "config-type-matrix-test.Node",
+    tree, index, 2, "schema-type-matrix-test.Node",
   )
   let display_name : String = @schema.FromWire::read_wire(tree, fields[0])
   let next : Node? = @schema.FromWire::read_wire(tree, fields[1])
@@ -447,7 +447,7 @@ pub impl @schema.FromWire for Node with fn read_wire(tree, index) {
 ///
 pub impl @schema.WireSchema for Node with fn append_wire_type(encoder) {
   encoder.named(
-    "config-type-matrix-test.Node",
+    "schema-type-matrix-test.Node",
     () => {
       encoder.push(
         @types.SchemaTypeBody::RecordType([
