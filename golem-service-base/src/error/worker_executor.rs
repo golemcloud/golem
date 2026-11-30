@@ -20,9 +20,10 @@ use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::{AgentError, ReplayDivergence};
 use golem_common::model::quota::ResourceName;
-use golem_common::model::{AgentId, BackgroundFailure, OplogIndex, PromiseId, ShardId, Timestamp};
+use golem_common::model::{
+    AgentId, BackgroundFailure, InterruptKind, OplogIndex, PromiseId, ShardId, Timestamp,
+};
 use prost::Message;
-use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::error::Error;
 use std::fmt::{Display, Formatter};
@@ -46,6 +47,9 @@ pub enum WorkerExecutorError {
         requested_key: String,
     },
     AgentNotFound {
+        agent_id: AgentId,
+    },
+    NotAnAgent {
         agent_id: AgentId,
     },
     AgentCreationFailed {
@@ -408,6 +412,7 @@ impl Display for WorkerExecutorError {
             Self::AgentNotFound { agent_id } => {
                 write!(f, "Worker not found: {agent_id}")
             }
+            Self::NotAnAgent { agent_id } => write!(f, "Not an agent: {agent_id}"),
             Self::AgentCreationFailed { agent_id, details } => {
                 write!(f, "Failed to create worker: {agent_id}: {details}")
             }
@@ -596,6 +601,7 @@ impl Error for WorkerExecutorError {
             Self::CreateIdempotencyKeyConflict { .. } => "Create idempotency key conflict",
             Self::AgentKeyCollision { .. } => "Agent key collision",
             Self::AgentNotFound { .. } => "Worker not found",
+            Self::NotAnAgent { .. } => "Not an agent",
             Self::AgentCreationFailed { .. } => "Failed to create worker",
             Self::FailedToResumeAgent { .. } => "Failed to resume worker",
             Self::ComponentNotFound { .. } => "Component not found",
@@ -643,6 +649,7 @@ impl ApiErrorDetails for WorkerExecutorError {
             Self::CreateIdempotencyKeyConflict { .. } => "CreateIdempotencyKeyConflict",
             Self::AgentKeyCollision { .. } => "AgentKeyCollision",
             Self::AgentNotFound { .. } => "AgentNotFound",
+            Self::NotAnAgent { .. } => "NotAnAgent",
             Self::AgentCreationFailed { .. } => "AgentCreationFailed",
             Self::FailedToResumeAgent { .. } => "FailedToResumeAgent",
             Self::ComponentNotFound { .. } => "ComponentNotFound",
@@ -685,6 +692,7 @@ impl ApiErrorDetails for WorkerExecutorError {
             | Self::CreateIdempotencyKeyConflict { .. }
             | Self::AgentKeyCollision { .. }
             | Self::AgentNotFound { .. }
+            | Self::NotAnAgent { .. }
             | Self::PromiseNotFound { .. }
             | Self::PromiseDropped { .. }
             | Self::PromiseAlreadyCompleted { .. }
@@ -777,6 +785,7 @@ impl From<WorkerExecutorError> for Status {
     fn from(value: WorkerExecutorError) -> Self {
         match value {
             error @ (WorkerExecutorError::PreviousInvocationFailed { .. }
+            | WorkerExecutorError::NotAnAgent { .. }
             | WorkerExecutorError::CreateIdempotencyKeyConflict { .. }
             | WorkerExecutorError::InvocationCancelled
             | WorkerExecutorError::CannotCancelRunningInvocation
@@ -881,6 +890,11 @@ impl From<WorkerExecutorError> for golem::worker::v1::WorkerExecutionError {
                         },
                     ),
                 ),
+            },
+            WorkerExecutorError::NotAnAgent { agent_id } => Self {
+                error: Some(golem::worker::v1::worker_execution_error::Error::NotAnAgent(
+                    golem::worker::v1::NotAnAgent { agent_id: Some(agent_id.into()) },
+                )),
             },
             WorkerExecutorError::AgentKeyCollision {
                 agent_id,
@@ -1263,6 +1277,9 @@ impl TryFrom<golem::worker::v1::WorkerExecutionError> for WorkerExecutorError {
             )) => Ok(Self::CreateIdempotencyKeyConflict {
                 agent_id: conflict.agent_id.ok_or("Missing agent_id")?.try_into()?,
             }),
+            Some(golem::worker::v1::worker_execution_error::Error::NotAnAgent(error)) => Ok(Self::NotAnAgent {
+                agent_id: error.agent_id.ok_or("Missing agent_id")?.try_into()?,
+            }),
             Some(golem::worker::v1::worker_execution_error::Error::AgentKeyCollision(
                 collision,
             )) => Ok(Self::AgentKeyCollision {
@@ -1576,40 +1593,6 @@ impl Display for GolemSpecificWasmTrap {
 }
 
 impl Error for GolemSpecificWasmTrap {}
-
-#[derive(
-    Debug, Copy, Clone, PartialOrd, PartialEq, Eq, Hash, Serialize, Deserialize, BinaryCodec,
-)]
-pub enum InterruptKind {
-    Interrupt(Timestamp),
-    Restart,
-    Suspend(Timestamp),
-    Jump,
-    /// Cooperative cancellation of one transient entity body, not its owning agent.
-    EntityCancellation,
-    /// This executor no longer owns the agent's shard. Terminal here: the agent is stopped
-    /// without writing to its oplog or its status, dropped from the executor, and left for the
-    /// worker service to resume on the shard's owner. Never a restart in place - that would
-    /// reopen the oplog with the same stale epoch.
-    ShardLost,
-}
-
-impl Display for InterruptKind {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        match self {
-            InterruptKind::Interrupt(_) => write!(f, "Interrupted via the Golem API"),
-            InterruptKind::Restart => write!(f, "Simulated crash via the Golem API"),
-            InterruptKind::Suspend(_) => write!(f, "Suspended"),
-            InterruptKind::Jump => write!(f, "Jumping back in time"),
-            InterruptKind::EntityCancellation => write!(f, "Entity invocation cancelled"),
-            InterruptKind::ShardLost => {
-                write!(f, "This executor no longer owns the agent's shard")
-            }
-        }
-    }
-}
-
-impl Error for InterruptKind {}
 
 #[cfg(feature = "worker-executor")]
 mod service {

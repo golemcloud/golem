@@ -63,7 +63,7 @@ pub async fn execute_build_command(
             execute_inject_to_prebuilt_quick_js(ctx, &base_build_dir, command)
         }
         app_raw::BuildCommand::PreinitializeJs(command) => {
-            execute_preinitialize_js(ctx, &base_build_dir, command).await
+            execute_preinitialize_js(ctx, component_name, &base_build_dir, command).await
         }
         app_raw::BuildCommand::AssemblePython(command) => {
             execute_assemble_python(ctx, &base_build_dir, command).await
@@ -342,11 +342,13 @@ fn execute_inject_to_prebuilt_quick_js(
 
 async fn execute_preinitialize_js(
     ctx: &BuildContext<'_>,
+    component_name: &ComponentName,
     base_build_dir: &Path,
     command: &PreinitializeJs,
 ) -> anyhow::Result<()> {
     let base_build_dir = Utf8Path::from_path(base_build_dir).unwrap();
     let input = base_build_dir.join(&command.preinitialize_js);
+    let js_module = base_build_dir.join(&command.module);
     let output = base_build_dir.join(&command.into);
 
     new_task_up_to_date_check(ctx)
@@ -354,7 +356,7 @@ async fn execute_preinitialize_js(
             build_dir: base_build_dir.as_std_path(),
             command,
         })?
-        .with_sources(|| [&input])
+        .with_sources(|| [&input, &js_module])
         .with_targets(|| [&output])
         .run_async_or_skip(
             || async {
@@ -368,7 +370,24 @@ async fn execute_preinitialize_js(
                 );
                 let _indent = LogIndent::new();
 
-                golem_common::javascript::preinitialize_js(&input, &output).await
+                let source = std::fs::read_to_string(&js_module)
+                    .with_context(|| format!("Failed to read JS module from {js_module}"))?;
+                fs::create_dir_all(fs::parent_or_err(output.as_std_path())?)?;
+                let result = golem_common::javascript::preinitialize_js(
+                    component_name,
+                    &input,
+                    &output,
+                    source,
+                    Some(&ctx.application_context().js_compilation_cache_dir),
+                )
+                .await?;
+                if let Some(stats) = result.compilation_cache {
+                    log_action(
+                        "Compilation cache",
+                        format!("{} hits, {} misses", stats.hits, stats.misses),
+                    );
+                }
+                Ok(())
             },
             || {
                 log_skipping_up_to_date(format!(
@@ -560,8 +579,19 @@ pub async fn execute_external_command(
         .map(|dir| base_command_dir.join(dir))
         .unwrap_or_else(|| base_command_dir.to_path_buf());
 
-    let (sources, targets) = {
+    let (sources, targets, missing_target) = {
         if !command.sources.is_empty() && !command.targets.is_empty() {
+            let mut targets = Vec::new();
+            let mut missing_target = false;
+            for pattern in &command.targets {
+                let matches = fs::compile_and_collect_globs(
+                    app_root_dir,
+                    &build_dir,
+                    std::slice::from_ref(pattern),
+                )?;
+                missing_target |= matches.is_empty();
+                targets.extend(matches);
+            }
             (
                 fs::compile_and_collect_globs_with_expanders(
                     app_root_dir,
@@ -569,10 +599,11 @@ pub async fn execute_external_command(
                     &command.sources,
                     &[fs::GlobExpander::TsConfigInclude],
                 )?,
-                fs::compile_and_collect_globs(app_root_dir, &build_dir, &command.targets)?,
+                targets,
+                missing_target,
             )
         } else {
-            (vec![], vec![])
+            (vec![], vec![], false)
         }
     };
 
@@ -581,6 +612,7 @@ pub async fn execute_external_command(
             build_dir: &build_dir,
             command,
         })?
+        .with_skip_check(missing_target)
         .with_sources(|| sources)
         .with_targets(|| targets)
         .run_async_or_skip(

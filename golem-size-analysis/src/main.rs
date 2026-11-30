@@ -1,6 +1,8 @@
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use golem_size_analysis::collect::{CollectInputs, collect, read_module_map, to_json};
+use golem_size_analysis::collect::{
+    CollectInputs, collect, read_go_packages, read_module_map, to_json,
+};
 use golem_size_analysis::fixtures::Sdk;
 use golem_size_analysis::optimize::optimize_with_wasm_opt;
 use golem_size_analysis::report::{ReportOptions, report};
@@ -27,12 +29,15 @@ enum Command {
         /// TS, Effect and Scala: the prebuilt guest (`agent_guest.wasm`).
         #[arg(long)]
         guest: Option<PathBuf>,
-        /// TS, Effect and Scala: the guest with the bundle injected (`.dynamic.wasm`).
+        /// TS, Effect and Scala: the bundled JavaScript source.
         #[arg(long)]
-        dynamic: Option<PathBuf>,
+        module: Option<PathBuf>,
         /// TS and Effect: the rollup module map, a JSON object of module id to rendered length.
         #[arg(long)]
         module_map: Option<PathBuf>,
+        /// Go: `GOOS=wasip1 GOARCH=wasm go list -deps -json` with the build's toolchain.
+        #[arg(long)]
+        go_packages: Option<PathBuf>,
         /// Rust, Go and MoonBit: a build of the same source that keeps its `name` section.
         #[arg(long)]
         named_wasm: Option<PathBuf>,
@@ -74,20 +79,29 @@ fn main() -> anyhow::Result<()> {
             sdk,
             wasm,
             guest,
-            dynamic,
+            module,
             module_map,
+            go_packages,
             named_wasm,
             user,
             diagnostics,
         } => {
             let uploaded = std::fs::read(&wasm)
                 .with_context(|| format!("could not read {}", wasm.display()))?;
-            let (guest, dynamic, named) = (read(&guest)?, read(&dynamic)?, read(&named_wasm)?);
+            let (guest, module, named) = (read(&guest)?, read(&module)?, read(&named_wasm)?);
             let inputs = CollectInputs {
                 uploaded: &uploaded,
                 guest: guest.as_deref(),
-                dynamic: dynamic.as_deref(),
+                module: module
+                    .as_deref()
+                    .map(std::str::from_utf8)
+                    .transpose()
+                    .context("JavaScript module must be UTF-8")?,
                 module_map: module_map.as_deref().map(read_module_map).transpose()?,
+                go_packages: read(&go_packages)?
+                    .as_deref()
+                    .map(read_go_packages)
+                    .transpose()?,
                 named: named.as_deref(),
                 user: user.as_deref(),
             };

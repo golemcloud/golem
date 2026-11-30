@@ -102,6 +102,8 @@ serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 semver = { workspace = true }
 sha2 = { workspace = true }
+sigstore-crypto = { workspace = true }
+sigstore-types = { workspace = true }
 shadow-rs = { workspace = true }
 shlex = { workspace = true }
 stacker = { workspace = true }
@@ -163,6 +165,7 @@ goldenfile = { workspace = true }
 golem-common = { workspace = true, features = ["proptest"] }
 golem-model-mock = { workspace = true }
 golem-native-tool = { workspace = true }
+golem-size-analysis = { workspace = true, features = ["analysis"] }
 log = { workspace = true }
 oci-client = { workspace = true }
 poem = { workspace = true, features = ["rustls"] }
@@ -175,6 +178,7 @@ sqlx = { workspace = true }
 syn = { workspace = true, features = ["full", "parsing"] }
 testcontainers = { workspace = true }
 test-r = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 tokio-rustls = { workspace = true }
 wat = { workspace = true }
 

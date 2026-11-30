@@ -1720,6 +1720,7 @@ fn status_with_current_key(status: AgentStatus, key: &InvocationId) -> AgentStat
                 accepted_at: Timestamp::from(0),
                 operation: None,
             },
+            returned: None,
             last_change: OplogIndex::INITIAL,
             last_change_at: Timestamp::from(0),
         }),
@@ -2401,6 +2402,7 @@ fn create_intent_records_the_kind_and_only_the_key_that_identifies_the_create() 
         component_id,
         constructor: None,
         keyed: true,
+        standalone_tool: None,
     };
     let unkeyed = NewOwner::untyped(component_id);
     let recorded = |intent: CreateIntent| {

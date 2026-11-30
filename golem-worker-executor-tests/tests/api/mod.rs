@@ -43,11 +43,13 @@ use golem_common::{agent_key, data_value};
 use golem_service_base::clients::registry::{
     RegistryService, RegistryServiceError, ResourceUsageUpdate,
 };
+use golem_service_base::config::{BlobStorageConfig, LocalFileSystemBlobStorageConfig};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
 use golem_service_base::model::{AccountResourceLimits, MonthlyResourcePolicy};
+use golem_service_base::service::compiled_component::DefaultCompiledComponentService;
 use golem_service_base::storage::blob::fs::FileSystemBlobStorage;
-use golem_service_base::storage::blob::{BlobStorage, BlobStorageNamespace, join_blob_key};
+use golem_service_base::storage::blob::{BlobStorage, BlobStorageNamespace};
 use golem_test_framework::dsl::TestDsl;
 use golem_test_framework::dsl::{
     AgentResult, count_agent_invocation_pair_since, drain_connection, stdout_event_matching,
@@ -3251,6 +3253,7 @@ async fn shard_assignment_fails_when_a_recovered_worker_cannot_be_activated(
             shard_ids: vec![shard],
             revision: 1,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
+            executor_count: 1,
         })
         .await?
         .into_inner();
@@ -3280,6 +3283,7 @@ async fn shard_assignment_fails_when_a_recovered_worker_cannot_be_activated(
     );
     let assigned = client
         .assign_shards(AssignShardsRequest {
+            executor_count: 1,
             shard_epochs: vec![ShardEpochEntry {
                 shard_id: Some(shard),
                 epoch: 0,
@@ -3304,6 +3308,7 @@ async fn shard_assignment_fails_when_a_recovered_worker_cannot_be_activated(
     faults.clear();
     let assigned = client
         .assign_shards(AssignShardsRequest {
+            executor_count: 1,
             shard_epochs: vec![ShardEpochEntry {
                 shard_id: Some(shard),
                 epoch: 0,
@@ -4409,6 +4414,7 @@ async fn malformed_worker_enumeration_cursor_returns_domain_failure(
             }),
             count: 1,
             precise: false,
+            page_scan: None,
             auth_ctx: Some(executor.auth_ctx().into()),
         })
         .await?
@@ -4441,11 +4447,22 @@ impl WorkerEnumerationService for CountingWorkerEnumerationService {
         cursor: ScanCursor,
         count: u64,
         precise: bool,
-    ) -> Result<(Option<ScanCursor>, Vec<golem_common::model::AgentMetadata>), WorkerExecutorError>
-    {
+        page_scan: Option<golem_common::model::PageScanRequest>,
+    ) -> Result<
+        golem_worker_executor::services::worker_enumeration::AgentListing,
+        WorkerExecutorError,
+    > {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner
-            .get(environment_id, type_id, filter, cursor, count, precise)
+            .get(
+                environment_id,
+                type_id,
+                filter,
+                cursor,
+                count,
+                precise,
+                page_scan,
+            )
             .await
     }
 }
@@ -7126,7 +7143,13 @@ async fn trying_to_use_a_wasm_that_wasmtime_cannot_load_provides_good_error_mess
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     // case: WASM can be parsed, but wasmtime does not support it
-    let executor = start(deps, &context).await?;
+    let blob_dir = tempfile::tempdir()?;
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        isolated_compilation_cache(blob_dir.path().to_path_buf()),
+    )
+    .await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
@@ -7168,6 +7191,19 @@ async fn trying_to_use_a_wasm_that_wasmtime_cannot_load_provides_good_error_mess
     Ok(())
 }
 
+// These tests corrupt Wasm and must not read or remove an artifact shared with another test.
+fn isolated_compilation_cache(root: std::path::PathBuf) -> TestExecutorOverrides {
+    TestExecutorOverrides {
+        configure: Some(Arc::new(move |config| {
+            config.blob_storage =
+                BlobStorageConfig::LocalFileSystem(LocalFileSystemBlobStorageConfig {
+                    root: root.clone(),
+                });
+        })),
+        ..Default::default()
+    }
+}
+
 #[test]
 #[tracing::instrument]
 #[timeout("4m")]
@@ -7177,7 +7213,9 @@ async fn trying_to_use_a_wasm_that_wasmtime_cannot_load_provides_good_error_mess
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
+    let blob_dir = tempfile::tempdir()?;
+    let overrides = isolated_compilation_cache(blob_dir.path().to_path_buf());
+    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
@@ -7200,10 +7238,8 @@ async fn trying_to_use_a_wasm_that_wasmtime_cannot_load_provides_good_error_mess
     )?;
     let artifact_fingerprint =
         golem_common::wasmtime_config::wasmtime_artifact_fingerprint(&engine);
-    let compiled_component_path = join_blob_key(
-        &format!("{}/0", component.id),
-        &format!("{artifact_fingerprint}.cwasm"),
-    );
+    let compiled_component_path =
+        DefaultCompiledComponentService::key(component.wasm_hash, &artifact_fingerprint);
 
     let span = Span::current();
     tokio::task::spawn_blocking(move || {
@@ -7222,20 +7258,18 @@ async fn trying_to_use_a_wasm_that_wasmtime_cannot_load_provides_good_error_mess
     .unwrap();
 
     debug!("Deleting {:?}", compiled_component_path);
-    FileSystemBlobStorage::new(&deps.blob_storage_root())
+    FileSystemBlobStorage::new(blob_dir.path())
         .await?
         .delete(
             "test",
             "delete-compiled-component",
-            BlobStorageNamespace::CompilationCache {
-                environment_id: component.environment_id,
-            },
+            BlobStorageNamespace::CompilationCache,
             compiled_component_path.as_ref(),
         )
         .await
         .expect("Failed to delete compiled component");
 
-    let executor = start(deps, &context).await?;
+    let executor = start_with_overrides(deps, &context, overrides).await?;
 
     debug!("Trying to invoke recovered worker");
 
@@ -9990,6 +10024,16 @@ async fn owner_load_restores_lost_invocation_wake(
 
     #[async_trait]
     impl SchedulerStorage for LoseFirstWake {
+        async fn reschedule(
+            &self,
+            id: &ScheduleId,
+            owner: uuid::Uuid,
+            due: jiff::Timestamp,
+            now: jiff::Timestamp,
+        ) -> Result<bool, SchedulerStorageError> {
+            self.inner.reschedule(id, owner, due, now).await
+        }
+
         async fn insert(
             &self,
             id: ScheduleId,
@@ -10009,6 +10053,23 @@ async fn owner_load_restores_lost_invocation_wake(
 
         async fn cancel(&self, id: &ScheduleId) -> Result<(), SchedulerStorageError> {
             self.inner.cancel(id).await
+        }
+
+        async fn get_action(
+            &self,
+            id: &ScheduleId,
+        ) -> Result<Option<Vec<u8>>, SchedulerStorageError> {
+            self.inner.get_action(id).await
+        }
+
+        async fn replace_action(
+            &self,
+            id: &ScheduleId,
+            expected: &[u8],
+            action: &[u8],
+            due: jiff::Timestamp,
+        ) -> Result<bool, SchedulerStorageError> {
+            self.inner.replace_action(id, expected, action, due).await
         }
 
         async fn claim_due(
@@ -12537,6 +12598,7 @@ async fn revoke_shard_zero(executor: &TestWorkerExecutor) -> anyhow::Result<()> 
             shard_ids: vec![ShardId { value: 0 }],
             revision: 1,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
+            executor_count: 1,
         })
         .await?
         .into_inner();
@@ -12557,6 +12619,7 @@ async fn assign_shard_zero(executor: &TestWorkerExecutor) -> anyhow::Result<()> 
         .client
         .clone()
         .assign_shards(AssignShardsRequest {
+            executor_count: 1,
             shard_epochs: vec![ShardEpochEntry {
                 shard_id: Some(ShardId { value: 0 }),
                 epoch: 0,
@@ -12794,6 +12857,7 @@ async fn shard_assignment_recovery_skips_an_agent_whose_shard_is_revoked_mid_sca
             shard_ids: vec![shard],
             revision: 1,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
+            executor_count: 1,
         })
         .await?
         .into_inner();
@@ -12819,6 +12883,7 @@ async fn shard_assignment_recovery_skips_an_agent_whose_shard_is_revoked_mid_sca
             async move {
                 client
                     .assign_shards(AssignShardsRequest {
+                        executor_count: 1,
                         shard_epochs: vec![ShardEpochEntry {
                             shard_id: Some(shard),
                             epoch: 0,
@@ -12840,6 +12905,7 @@ async fn shard_assignment_recovery_skips_an_agent_whose_shard_is_revoked_mid_sca
             shard_ids: vec![shard],
             revision: 3,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
+            executor_count: 1,
         })
         .await?
         .into_inner();
@@ -13155,6 +13221,16 @@ async fn calls_after_a_failed_deletion_get_the_deletion_refusal_without_a_panic(
 
     #[async_trait]
     impl SchedulerStorage for WakeAfterArming {
+        async fn reschedule(
+            &self,
+            id: &ScheduleId,
+            owner: uuid::Uuid,
+            due: jiff::Timestamp,
+            now: jiff::Timestamp,
+        ) -> Result<bool, SchedulerStorageError> {
+            self.inner.reschedule(id, owner, due, now).await
+        }
+
         async fn insert(
             &self,
             id: ScheduleId,
@@ -13167,6 +13243,23 @@ async fn calls_after_a_failed_deletion_get_the_deletion_refusal_without_a_panic(
 
         async fn cancel(&self, id: &ScheduleId) -> Result<(), SchedulerStorageError> {
             self.inner.cancel(id).await
+        }
+
+        async fn get_action(
+            &self,
+            id: &ScheduleId,
+        ) -> Result<Option<Vec<u8>>, SchedulerStorageError> {
+            self.inner.get_action(id).await
+        }
+
+        async fn replace_action(
+            &self,
+            id: &ScheduleId,
+            expected: &[u8],
+            action: &[u8],
+            due: jiff::Timestamp,
+        ) -> Result<bool, SchedulerStorageError> {
+            self.inner.replace_action(id, expected, action, due).await
         }
 
         async fn claim_due(
@@ -13660,12 +13753,16 @@ async fn expected_fingerprint_external_tool_lookup_is_guarded(
     ] {
         let mut fresh = lookup(fingerprint);
         fresh.mode = mode as i32;
+        fresh.component_id = Some(component.id.into());
         if let Some(tool) = fresh.external_tool.as_mut() {
             tool.fresh_owner = true;
         }
         let fresh = answer(executor.invoke_agent_session(fresh).await);
         assert!(
-            fresh.contains("VALIDATION") && fresh.contains("fresh external tool owner"),
+            fresh.contains("VALIDATION")
+                && fresh.contains(
+                    "a fresh external tool owner cannot have an expected agent fingerprint",
+                ),
             "{mode:?}: {fresh}"
         );
     }

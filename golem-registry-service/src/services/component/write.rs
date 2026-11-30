@@ -478,11 +478,7 @@ impl ComponentWriteService {
                 wasm,
             )
             .await?;
-        record_component_uploaded(
-            &auth.actor_account_id().to_string(),
-            &environment_id.to_string(),
-            component_size,
-        );
+        record_component_uploaded(component_size);
 
         let record = ComponentRevisionRecord::creation(
             component_id,
@@ -531,7 +527,12 @@ impl ComponentWriteService {
             )?;
 
         self.component_compilation
-            .enqueue_compilation(environment_id, component_id, stored_component.revision)
+            .enqueue_compilation(
+                environment_id,
+                component_id,
+                stored_component.revision,
+                stored_component.wasm_hash,
+            )
             .await;
 
         Ok(stored_component)
@@ -908,11 +909,7 @@ impl ComponentWriteService {
                 .await?;
             component.wasm_hash = wasm_hash;
             component.object_store_key.clone_from(&staged.object_key);
-            record_component_uploaded(
-                &auth.actor_account_id().to_string(),
-                &environment_id.to_string(),
-                new_wasm_bytes,
-            );
+            record_component_uploaded(new_wasm_bytes);
             Some(staged)
         } else {
             None
@@ -946,7 +943,12 @@ impl ComponentWriteService {
             )?;
 
         self.component_compilation
-            .enqueue_compilation(environment_id, component_id, stored_component.revision)
+            .enqueue_compilation(
+                environment_id,
+                component_id,
+                stored_component.revision,
+                stored_component.wasm_hash,
+            )
             .await;
 
         Ok(stored_component)
