@@ -236,11 +236,13 @@ def _declare_agent(
     before = len(errors)
     name = cls.__name__
 
+    # Evaluating annotations runs application code, which can raise any
+    # exception; finalization reports it with the others instead of stopping.
     try:
         class_annotations = annotationlib.get_annotations(
             cls, format=annotationlib.Format.FORWARDREF
         )
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001
         errors.append(
             f"{entry.location}: cannot evaluate the class annotations of agent "
             f"`{name}`: {type(error).__name__}: {error}"
@@ -310,8 +312,10 @@ def _parameters(
     try:
         # Keep `Annotated` and similar wrappers, which are not supported yet,
         # instead of reducing them to the type that they wrap.
+        # Resolving the hints runs application code, which can raise any
+        # exception; finalization reports it with the others.
         hints = typing.get_type_hints(function, include_extras=True)
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001
         errors.append(
             f"{location}: cannot resolve the annotations of {what}: "
             f"{type(error).__name__}: {error}"
