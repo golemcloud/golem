@@ -15,7 +15,7 @@ use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{EnvironmentOptions, TestDsl, TestDslExtended};
 use golem_test_framework::model::IFSEntry;
-use reqwest::Url;
+use reqwest::{Method, RequestBuilder, Url};
 use std::collections::BTreeMap;
 use std::fmt::{Debug, Formatter};
 use std::future::Future;
@@ -50,6 +50,39 @@ impl HttpTestContext {
             files: Vec::new(),
             before_component: None,
         }
+    }
+}
+
+/// Requests to the deployment. Each joins `path` to the base URL and panics with the path when
+/// it does not join; the caller adds headers and a body and sends the request.
+#[allow(dead_code)]
+impl HttpTestContext {
+    pub fn request(&self, method: Method, path: &str) -> RequestBuilder {
+        let url = self
+            .base_url
+            .join(path)
+            .unwrap_or_else(|error| panic!("invalid request path {path:?}: {error}"));
+        self.client.request(method, url)
+    }
+
+    pub fn get(&self, path: &str) -> RequestBuilder {
+        self.request(Method::GET, path)
+    }
+
+    pub fn head(&self, path: &str) -> RequestBuilder {
+        self.request(Method::HEAD, path)
+    }
+
+    pub fn put(&self, path: &str) -> RequestBuilder {
+        self.request(Method::PUT, path)
+    }
+
+    pub fn post(&self, path: &str) -> RequestBuilder {
+        self.request(Method::POST, path)
+    }
+
+    pub fn delete(&self, path: &str) -> RequestBuilder {
+        self.request(Method::DELETE, path)
     }
 }
 
