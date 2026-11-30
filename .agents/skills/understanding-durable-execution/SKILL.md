@@ -4883,7 +4883,11 @@ it. A failed batch, such as a refused one, leaves the resource as it was, also i
 revision. A `get-oplog` resource that starts at index 0 starts at index 1, so its grant check covers the
 indexes it reads.
 A guest batch that starts after index 1 takes the component revision at its start from the latest
-status of the agent, not from a scan of the entries before its start.
+status of the agent, not from a scan of the entries before its start. The status leaves out the
+updates in a region that a revert deleted, so a batch that starts in such a region after
+an update holds the revision of the retained history. Every read decodes the output of an
+`AgentInvocationFinished` with the revision that the entry recorded; the other entries that use the
+revision decode with the revision of the read.
 
 Card events are hints. When replay commits a recorded entry, `skip_forward` publishes every card
 event up to the next recorded entry, and the next authority boundary applies them. A decision that

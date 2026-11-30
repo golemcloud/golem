@@ -629,11 +629,13 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     }
                 };
 
+                // The entry records the revision that ran the invocation. A read that starts inside
+                // a region that a revert deleted can hold another revision.
                 let public_result = agent_invocation_result_to_public(
                     components.clone(),
                     owner_component_id,
                     agent_type_name,
-                    component_revision,
+                    entry_component_revision,
                     method_name.clone(),
                     invocation_result,
                 )

@@ -6335,6 +6335,9 @@ async fn guest_oplog_search_stops_at_the_granted_window(
 /// revision has, between an update to that revision and an update away from it, so only that
 /// revision decodes the output of `set`. The input of an agent method invocation does not show the
 /// revision, because the public entry gives the original input without the component metadata.
+/// A revert then deletes both updates and `set`. The status no longer holds the first update, so a
+/// batch that starts after it starts with the revision of `Create`, but it still decodes the output
+/// of `set` with the revision that the `AgentInvocationFinished` entry recorded.
 #[test]
 #[timeout("3m")]
 #[tracing::instrument]
@@ -6431,6 +6434,35 @@ async fn a_later_guest_oplog_batch_decodes_with_the_revision_at_its_start(
         .await?
         .into_typed::<Result<Vec<(String, Vec<u64>)>, String>>()?;
     assert_eq!(outputs, Ok(vec![("set".to_string(), vec![7])]));
+
+    let first_pending_update = oplog
+        .iter()
+        .find(|entry| matches!(entry.entry, PublicOplogEntry::PendingUpdate(_)))
+        .map(|entry| entry.oplog_index)
+        .expect("the first update is pending before it succeeds");
+    executor
+        .revert(
+            &target,
+            RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                last_oplog_index: first_pending_update.previous(),
+            }),
+        )
+        .await?;
+    let outputs_after_revert = executor
+        .invoke_and_await_agent(
+            &reader,
+            &reader_agent,
+            "read_oplog_method_outputs",
+            data_value!(target.agent_id(), start.as_u64()),
+        )
+        .await?
+        .into_typed::<Result<Vec<(String, Vec<u64>)>, String>>()?;
+    assert_eq!(
+        outputs_after_revert,
+        Ok(vec![("set".to_string(), vec![7])]),
+        "a batch that starts in the region the revert deleted decodes the output of `set` with \
+         the revision that recorded it"
+    );
     Ok(())
 }
 
