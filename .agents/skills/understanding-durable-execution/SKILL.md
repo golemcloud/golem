@@ -3093,8 +3093,9 @@ A snapshot save or load cannot call a tool. In snapshotting mode `dispatch_tool_
 (`durable_host/tool/call.rs`) returns `ToolCallDispatch::Rejected` with
 `SerializableToolRpcError::Denied` before it claims an attempt or reads the owner invocation, so no
 entity invocation starts. `await_tool_invoke_plans` (`durable_host/tool/execution.rs`) returns the
-known results of such calls without the owner-lane wait, because no owner invocation exists. The
-guest gets `denied` as a value, so a save that handles it still writes its snapshot
+known results of such calls without the owner-lane wait: the save or load records no `Start` of
+its own, so `owner_invocation_id()` names an earlier invocation that is no longer active, or
+none. The guest gets `denied` as a value, so a save that handles it still writes its snapshot
 (`tool_streaming::caller_chains::a_tool_call_in_a_snapshot_save_or_load_is_denied`).
 
 Which history the new instance replays is decided in `Worker` construction (`worker/mod.rs`,

@@ -393,8 +393,9 @@ where
     U: Send + 'static,
     Ctx: WorkerCtx,
 {
-    // A snapshot save or load has no owner invocation, and its tool calls are refused before
-    // they start, so its results are already known and need no wait in the owner lane.
+    // A snapshot save or load records no `Start` of its own, so `owner_invocation_id()` names an
+    // earlier invocation that is no longer active, or none. Its tool calls are refused before
+    // they start, so their results are already known and need no wait in the owner lane.
     if plans
         .iter()
         .all(|plan| !matches!(plan, FutureToolInvokeGet::Active(_)))

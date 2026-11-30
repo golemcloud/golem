@@ -117,9 +117,10 @@ This decoder boundary is how Effect agents evolve snapshot state. There is no
 ## Tool Calls
 
 A snapshot save or load cannot call a tool. Each tool call from it fails with the `denied` tool
-RPC error before it reaches the tool. The code can handle that error: a save that handles it
-still writes its snapshot. Call tools in agent methods, and keep what you need from them in the
-agent state.
+RPC error before it reaches the tool: in a `Snapshot.custom` save or load, the call fails with a
+`ToolClientError` whose `phase` is `"invoke"`. The code can handle that error: a save that
+handles it still writes its snapshot. Call tools in agent methods, and keep what you need from
+them in the agent state.
 
 ## Agent Files
 

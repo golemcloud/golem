@@ -778,13 +778,13 @@ These examples save a revision counter and an in-memory binary index. The loader
 
 Snapshots are whole-buffer operations. Copies of state, part bytes, encoded payloads, and restored resources can amplify peak memory usage. The host's 64 KiB inline/blob-spill setting is a storage threshold, **not** a maximum snapshot size. Save and load hooks are unpersisted lifecycle operations and may be retried; async hooks do not make external effects exactly-once.
 
-A snapshot save or load cannot call a tool. Each tool call from it fails with the `denied` tool RPC error before it reaches the tool. The code can handle that error: a save that handles it still writes its snapshot. Call tools in agent methods, and keep what you need from them in the agent state.
-
 ## How snapshot restoration runs
 
 Snapshot loading is a specially supported SDK lifecycle operation, not an agent method. The SDKs keep it separate from normal initialization and install the returned state or instance only after restoration succeeds. Restore context exposes the agent ID and the agent's constructor parameters, plus fresh configuration where applicable. A snapshot holds no caller: an agent that must remember who created it stores `ctx.caller.original.ref`, a `PrincipalRef`, in its own state. In TypeScript, Effect and Go, the restore context still has a caller, but it is the agent itself: take the creator from the state that `init` saved. The default snapshotting implementation of the TypeScript, Effect and Rust SDKs cannot hold a `PrincipalRef` value yet, so with it keep the reference's canonical text form in the state and parse it back when you use it: `toString()` and `PrincipalRef.parse` in TypeScript, Effect and Scala, `to_string()` and `PrincipalRef::parse` in Rust and MoonBit, and `String()` and `golem.ParsePrincipalRef` in Go. Golem passes the constructor parameters to snapshot loading because the agent ID does not contain them.
 
 Golem runs snapshot loading in read-only mode and writes nothing from it to the oplog. Decoding, local computation, fresh randomness, configuration access, and other permitted reads can be used to construct the restored value. Durable host calls classified as writes, and outgoing HTTP or agent RPC calls, are rejected before they take effect. This restriction is not a general filesystem write sandbox: local filesystem writes are not blocked by it.
+
+A snapshot save or load cannot call a tool. Each tool call from it fails with the `denied` tool RPC error before it reaches the tool. The code can handle that error: a save that handles it still writes its snapshot. Call tools in agent methods, and keep what you need from them in the agent state.
 
 If loading fails, partial state is discarded:
 
