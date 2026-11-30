@@ -19,7 +19,9 @@
 //! claims replays the same way. A processor never gets them: the oplog never gives a user's
 //! claims to a guest, and a processor's own oplog keeps a copy of every batch that it receives.
 //! A processor also never gets the delivery state that the executor keeps for each processor
-//! installation, because that state holds the installation's parameters.
+//! installation, because that state holds the installation's parameters. For the same reason, the
+//! batch request in a processor's own oplog loses its `config`, the parameters of that
+//! processor's installation.
 
 #[cfg(test)]
 mod tests;
@@ -33,8 +35,8 @@ use std::fmt::Debug;
 
 impl OplogEntry {
     /// The entry as an oplog processor receives it: every caller without a user's verified
-    /// claims, and no delivery state of a processor installation. An entry without either keeps
-    /// its bytes.
+    /// claims, no delivery state of a processor installation, and no installation parameters in
+    /// the batch request of a processor. An entry without any of them keeps its bytes.
     pub fn for_oplog_processor(mut self) -> Result<Self, String> {
         hide_from_oplog_processor(&mut self)?;
         Ok(self)
@@ -150,8 +152,9 @@ where
     }
 }
 
-/// Removes a user's verified claims from every caller of a stored invocation request. Returns
-/// whether the request changed.
+/// Removes a user's verified claims from every caller of a stored invocation request, and the
+/// installation parameters from the batch request of a processor. Returns whether the request
+/// changed.
 fn remove_claims_from_invocation(
     payload: &mut StoredAgentInvocationPayload,
 ) -> Result<bool, String> {
@@ -162,11 +165,19 @@ fn remove_claims_from_invocation(
         | StoredAgentInvocationPayload::ExternalTool { caller, .. }
         | StoredAgentInvocationPayload::LoadSnapshot { caller, .. }
         | StoredAgentInvocationPayload::SaveSnapshot { caller } => Ok(caller.remove_claims()),
-        // The batch of an oplog processor whose own oplog is processed.
+        // The batch of an oplog processor whose own oplog is processed. Its `config` holds the
+        // parameters of that processor's installation.
         StoredAgentInvocationPayload::ProcessOplogEntries {
-            caller, entries, ..
+            config,
+            caller,
+            entries,
+            ..
         } => {
             let mut changed = caller.remove_claims();
+            if !config.is_empty() {
+                config.clear();
+                changed = true;
+            }
             for entry in entries {
                 changed |= hide_from_oplog_processor(entry)?;
             }

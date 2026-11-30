@@ -479,6 +479,51 @@ fn every_kind_of_invocation_loses_the_users_claims() {
 }
 
 #[test]
+fn a_nested_batch_reaches_a_processor_without_the_installation_parameters() {
+    /// Text that only the installation parameters of the nested batch hold.
+    const PARAMETER_MARKER: &[u8] = b"processor-p-parameter-7e2a";
+    let holds_parameter = |bytes: &[u8]| {
+        bytes
+            .windows(PARAMETER_MARKER.len())
+            .any(|window| window == PARAMETER_MARKER)
+    };
+    // An account caller has no claims, so only the parameters change the entry.
+    let entry = started(serialized_inline(
+        StoredAgentInvocationPayload::ProcessOplogEntries {
+            account_id: AccountId(Uuid::from_u128(0xacc0)),
+            config: vec![(
+                "target".to_string(),
+                String::from_utf8(PARAMETER_MARKER.to_vec()).unwrap(),
+            )],
+            metadata: guest_metadata(),
+            first_entry_index: OplogIndex::INITIAL,
+            entries: Vec::new(),
+            caller: Caller::entry(account_principal()),
+        },
+    ));
+    assert!(holds_parameter(
+        &crate::serialization::serialize(&entry).unwrap()
+    ));
+
+    let received = entry.for_oplog_processor().unwrap();
+
+    let proto: golem_api_grpc::proto::golem::worker::RawOplogEntry =
+        received.clone().try_into().unwrap();
+    assert!(!holds_parameter(
+        &crate::serialization::serialize(&received).unwrap()
+    ));
+    assert!(!holds_parameter(&proto.encode_to_vec()));
+    let StoredAgentInvocationPayload::ProcessOplogEntries {
+        config, metadata, ..
+    } = invocation_payload(&received)
+    else {
+        panic!("expected a batch request, got {received:?}")
+    };
+    assert!(config.is_empty());
+    assert_eq!(metadata, guest_metadata());
+}
+
+#[test]
 fn an_update_requester_reaches_a_processor_without_the_users_claims() {
     let entry = OplogEntry::PendingUpdate {
         timestamp: Timestamp::now_utc().rounded(),
