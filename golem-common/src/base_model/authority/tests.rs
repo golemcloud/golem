@@ -22,8 +22,11 @@ use crate::base_model::environment::EnvironmentId;
 use crate::base_model::security_scheme::SecuritySchemeId;
 use crate::base_model::tool::ToolName;
 use crate::base_model::{AgentFingerprint, AgentId, InvocationId, OplogIndex, PromiseId};
+use goldenfile::Mint;
 use std::collections::BTreeSet;
+use std::io::Write;
 use std::net::IpAddr;
+use std::path::Path;
 use test_r::test;
 use uuid::Uuid;
 
@@ -1020,28 +1023,22 @@ fn render_catalog() -> String {
     out
 }
 
+/// Any change to the catalog shows as a diff of this file in review. Check the change against the
+/// spec, then accept it with `UPDATE_GOLDENFILES=1`. The binary encoding of classes, verbs and
+/// operations is their position, so new entries go at the end of their lists:
+/// `encoding.order.txt` and its test guard that.
 #[test]
 fn the_catalog_matches_its_golden_file() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/src/base_model/authority/catalog.golden.txt"
-    );
-    let rendered = render_catalog();
-    if std::env::var_os("GOLEM_UPDATE_GOLDEN").is_some() {
-        std::fs::write(path, &rendered).unwrap();
-    }
-    let golden = std::fs::read_to_string(path).unwrap_or_default();
-
-    pretty_assertions::assert_eq!(
-        golden,
-        rendered,
-        "The catalog differs from {path}. The binary encoding of classes, verbs and operations is \
-         their position, so add new ones at the end of their list, never in the middle. Check the \
-         change against the spec, then run again with GOLEM_UPDATE_GOLDEN=1 to accept it."
-    );
+    let mut mint = Mint::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldenfiles"));
+    let mut golden = mint
+        .new_goldenfile("authority_catalog.txt")
+        .expect("failed to create the catalog goldenfile handle");
+    golden
+        .write_all(render_catalog().as_bytes())
+        .expect("failed to write the catalog goldenfile");
 }
 
-/// The committed order of the binary encoding. `GOLEM_UPDATE_GOLDEN` never rewrites it.
+/// The committed order of the binary encoding. `UPDATE_GOLDENFILES` never rewrites it.
 const ENCODING_ORDER: &str = include_str!("encoding.order.txt");
 
 /// The classes, each with its verbs, and the catalog operations, each list in encoding order.
