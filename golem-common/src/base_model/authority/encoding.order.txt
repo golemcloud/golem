@@ -1,6 +1,6 @@
 # The order of the binary encoding: the position of each class, of each verb in its class, and of
 # each catalog operation. A test checks that the current lists start with these lists, so a
-# recorded entry never moves, goes or changes its name. GOLEM_UPDATE_GOLDEN never rewrites this
+# recorded entry never moves, goes or changes its name. UPDATE_GOLDENFILES never rewrites this
 # file: after you add an entry at the end of a list in the code, add it at the end of the same
 # list here by hand.
 
