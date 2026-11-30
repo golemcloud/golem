@@ -1691,6 +1691,35 @@ where
     }
 }
 
+/// Runs `check` repeatedly, with [`tokio::task::yield_now`] between checks, until it returns
+/// `Ok(Ok(value))`, and returns that value. The contract of `check` and the timeout error are
+/// those of [`poll_until`]. It yields instead of sleeping because it watches transient states,
+/// such as an owner replay that is settling, which a sleep between checks could miss.
+pub async fn spin_until<T, F, Fut>(
+    timeout: Duration,
+    what: impl Display,
+    mut check: F,
+) -> anyhow::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = anyhow::Result<Result<T, String>>>,
+{
+    let start = tokio::time::Instant::now();
+    loop {
+        match check().await? {
+            Ok(value) => return Ok(value),
+            Err(state) => {
+                if start.elapsed() > timeout {
+                    return Err(anyhow!(
+                        "timed out after {timeout:?} waiting for {what}; last: {state}"
+                    ));
+                }
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
 /// How long [`assert_pending`] watches a future. A pending future proves only "not yet", so
 /// the window is short.
 pub const PENDING_WINDOW: Duration = Duration::from_millis(100);

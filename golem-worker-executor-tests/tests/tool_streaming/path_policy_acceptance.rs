@@ -164,9 +164,7 @@ fn install_audit_path_policy_chain(
         deployment,
         agent_type,
         &tool_name,
-        audit_component.id,
-        audit_component.revision,
-        "golem:audit-middleware",
+        audit_component,
         audit_definitions,
         vec![(
             audit.name.as_str(),
@@ -191,9 +189,7 @@ fn install_audit_path_policy_chain(
         deployment,
         agent_type,
         &tool_name,
-        filesystem_component.id,
-        filesystem_component.revision,
-        "golem:filesystem-tools",
+        filesystem_component,
         filesystem_middlewares,
         vec![(
             path_policy.name.as_str(),

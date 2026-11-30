@@ -94,7 +94,7 @@ use golem_mcp_import::tool::{Limits, ProjectedTool};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::component::Component as ComponentMetadata;
 use golem_service_base::model::mcp_import::McpImportObservation;
-use golem_test_framework::dsl::{CALL_TIMEOUT, SETTLE_TIMEOUT, TestDsl};
+use golem_test_framework::dsl::{CALL_TIMEOUT, SETTLE_TIMEOUT, TestDsl, spin_until, within};
 use golem_test_framework::oplog::OplogShape;
 use golem_worker_executor::durable_host::tool::{
     ToolAttachmentModeMetadata, ToolBodyAdmissionMetadata, ToolOperationLaneMetadata,
@@ -123,12 +123,12 @@ use std::time::Duration;
 use support::{
     ATTACHMENT_PRESSURE_TEST_PERMIT, CliToolEvidence, MoonBitDualOutputEvidence,
     NativeOrderHttpServer, ReorderedToolActivationService, StreamEvidence, assert_evidence,
-    describe_public_entry, empty_middleware_parameters, filesystem_cursor_none,
+    assert_tool_error, describe_public_entry, empty_middleware_parameters, filesystem_cursor_none,
     filesystem_optional_line, filesystem_tool_input, incomplete_starts_before,
-    install_middleware_chain, invoke_cli_tool, invoke_filesystem_tool,
-    invoke_filesystem_tool_success, native_deployment_state, parameterized_middleware_parameters,
-    rust_provider_deployment, start_native_order_http_server, start_with_agent_sockets,
-    wait_for_active_tool_operations, wait_for_completed_entity_terminal,
+    install_middleware_chain, install_middleware_chain_from_source, invoke_cli_tool,
+    invoke_filesystem_tool, invoke_filesystem_tool_success, native_deployment_state,
+    parameterized_middleware_parameters, rust_provider_deployment, start_native_order_http_server,
+    start_with_agent_sockets, wait_for_active_tool_operations, wait_for_completed_entity_terminal,
     wait_for_promise_checkpoint_to_await,
 };
 use test_r::{inherit_test_dep, test, timeout};
@@ -699,21 +699,6 @@ fn string_list(values: &[&str]) -> SchemaValue {
     }
 }
 
-fn assert_filesystem_tool_error(
-    result: Result<Option<SchemaValue>, SerializableToolRpcError>,
-    expected_name: &str,
-) -> anyhow::Result<()> {
-    match result {
-        Err(SerializableToolRpcError::RemoteToolError(error)) => match error.as_ref() {
-            SerializableToolError::CustomError(error) if error.name == expected_name => Ok(()),
-            other => {
-                anyhow::bail!("expected filesystem tool error '{expected_name}', got {other:?}")
-            }
-        },
-        other => anyhow::bail!("expected filesystem tool error '{expected_name}', got {other:?}"),
-    }
-}
-
 fn optional_u64(value: Option<u64>) -> (SchemaType, SchemaValue) {
     (
         SchemaType::option(SchemaType::u64()),
@@ -839,19 +824,6 @@ fn expect_web_fetch_success(
         content.clone(),
         *truncated,
     ))
-}
-
-fn assert_web_fetch_error(
-    result: Result<Option<SchemaValue>, SerializableToolRpcError>,
-    expected_name: &str,
-) -> anyhow::Result<()> {
-    match result {
-        Err(SerializableToolRpcError::RemoteToolError(error)) => match error.as_ref() {
-            SerializableToolError::CustomError(error) if error.name == expected_name => Ok(()),
-            other => anyhow::bail!("expected web-fetch error '{expected_name}', got {other:?}"),
-        },
-        other => anyhow::bail!("expected web-fetch error '{expected_name}', got {other:?}"),
-    }
 }
 
 type HttpGateState = (
@@ -1289,19 +1261,21 @@ async fn wait_for_owner_replay_settling(
     executor: &TestWorkerExecutor,
     agent_id: &OwnedAgentId,
 ) -> anyhow::Result<()> {
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        loop {
+    let what = "owner replay to enter settlement";
+    within(
+        SETTLE_TIMEOUT,
+        what,
+        spin_until(SETTLE_TIMEOUT, what, || async {
             if executor.owner_replay_is_settling(agent_id).await? {
-                return Ok::<_, anyhow::Error>(());
+                return Ok(Ok(()));
             }
             if executor.owner_replay_is_live(agent_id).await? {
                 anyhow::bail!("owner published live before reconstruction validation");
             }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("timed out waiting for owner replay to enter settlement"))??;
+            Ok(Err("owner replay is neither settling nor live".to_string()))
+        }),
+    )
+    .await??;
     Ok(())
 }
 
@@ -1357,9 +1331,7 @@ async fn nested_guest_traps_isolate_children_and_settle_parent_descendants(
         &mut deployment,
         &agent_type,
         &ToolName::try_from("middleware-probe").unwrap(),
-        provider_component.id,
-        provider_component.revision,
-        "golem-it:tool-streaming-rust-provider",
+        &provider_component,
         &metadata.tool_middlewares,
         vec![(
             definition.name.as_str(),
@@ -1600,9 +1572,7 @@ async fn middleware_chain_dispatches_universal_monomorphic_and_typed_parameters_
         &mut deployment,
         &agent_type,
         &tool_name,
-        middleware_component.id,
-        middleware_component.revision,
-        "golem-it:tool-streaming-rust-middleware",
+        &middleware_component,
         &middleware_metadata.tool_middlewares,
         vec![
             (
@@ -1624,9 +1594,7 @@ async fn middleware_chain_dispatches_universal_monomorphic_and_typed_parameters_
         &mut deployment,
         &agent_type,
         &streaming_tool_name,
-        middleware_component.id,
-        middleware_component.revision,
-        "golem-it:tool-streaming-rust-middleware",
+        &middleware_component,
         &middleware_metadata.tool_middlewares,
         vec![
             (
@@ -1749,9 +1717,7 @@ async fn middleware_chain_dispatches_universal_monomorphic_and_typed_parameters_
         &mut redeployed,
         &agent_type,
         &tool_name,
-        middleware_component.id,
-        middleware_component.revision,
-        "golem-it:tool-streaming-rust-middleware",
+        &middleware_component,
         &middleware_metadata.tool_middlewares,
         vec![(
             short_circuit.name.as_str(),
@@ -1894,7 +1860,7 @@ async fn dynamic_mcp_uses_effective_middleware_metadata_and_replays_pinned_host_
     )
     .bound_to(agent_type.0.as_str())
     .build();
-    install_middleware_chain(
+    install_middleware_chain_from_source(
         &mut deployment,
         &agent_type,
         &tool_name,
@@ -2268,7 +2234,7 @@ async fn run_cancelled_mcp_body_probe(
     )
     .bound_to(agent_type.0.as_str())
     .build();
-    install_middleware_chain(
+    install_middleware_chain_from_source(
         &mut deployment,
         &agent_type,
         &tool_name,
@@ -3542,7 +3508,7 @@ async fn overlapping_middleware_exposes_public_ancestry_across_replay(
     )
     .bound_to(agent_type.0.as_str())
     .build();
-    install_middleware_chain(
+    install_middleware_chain_from_source(
         &mut deployment,
         &agent_type,
         &tool_name,
@@ -3649,7 +3615,7 @@ async fn overlapping_middleware_exposes_public_ancestry_across_replay(
     )
     .bound_to(agent_type.0.as_str())
     .build();
-    install_middleware_chain(
+    install_middleware_chain_from_source(
         &mut redeployed,
         &agent_type,
         &tool_name,
@@ -3795,7 +3761,7 @@ async fn successful_middleware_parent_waits_for_admitted_dropped_child_observer(
     )
     .bound_to(agent_type.0.as_str())
     .build();
-    install_middleware_chain(
+    install_middleware_chain_from_source(
         &mut deployment,
         &agent_type,
         &tool_name,
@@ -4092,7 +4058,7 @@ async fn typed_tool_output_stream_waits_for_producer_and_is_durable_through_noni
         .find(|definition| definition.name == "streaming-typed-output-projection")
         .unwrap();
     let mut decorated_deployment = plain_deployment;
-    install_middleware_chain(
+    install_middleware_chain_from_source(
         &mut decorated_deployment,
         &agent_type,
         &tool_name,
@@ -4593,7 +4559,7 @@ async fn typed_tool_output_tcp_atomic_checkpoint_survives_executor_restart(
     )
     .bound_to(agent_type.0.as_str())
     .build();
-    install_middleware_chain(
+    install_middleware_chain_from_source(
         &mut deployment,
         &agent_type,
         &tool_name,
@@ -4825,7 +4791,7 @@ async fn typed_tool_input_stream_is_durable_through_universal_and_nonidentity_mi
         .find(|definition| definition.name == "streaming-typed-input-projection")
         .unwrap();
     let mut decorated_deployment = plain_deployment.clone();
-    install_middleware_chain(
+    install_middleware_chain_from_source(
         &mut decorated_deployment,
         &agent_type,
         &tool_name,
@@ -16210,7 +16176,7 @@ async fn exercise_filesystem_tools(
         ]),
     )
     .await?;
-    assert_filesystem_tool_error(stale, "stale-edit")?;
+    assert_tool_error(stale, "stale-edit", "filesystem tool")?;
 
     let replace = invoke_filesystem_tool_success(
         executor,
@@ -16267,7 +16233,7 @@ async fn exercise_filesystem_tools(
         ]),
     )
     .await?;
-    assert_filesystem_tool_error(ambiguous, "ambiguous-edit")?;
+    assert_tool_error(ambiguous, "ambiguous-edit", "filesystem tool")?;
 
     // "aa" occurs twice in "aaa" (at offsets 0 and 1), so the documented
     // unambiguous-edit contract requires rejecting this edit.
@@ -16324,7 +16290,7 @@ async fn exercise_filesystem_tools(
         ]),
     )
     .await?;
-    assert_filesystem_tool_error(overlapping, "ambiguous-edit")?;
+    assert_tool_error(overlapping, "ambiguous-edit", "filesystem tool")?;
 
     let traversal = invoke_filesystem_tool(
         executor,
@@ -16354,7 +16320,7 @@ async fn exercise_filesystem_tools(
         ]),
     )
     .await?;
-    assert_filesystem_tool_error(traversal, "unsafe-path")?;
+    assert_tool_error(traversal, "unsafe-path", "filesystem tool")?;
 
     environment_state.set_tool_deployment(
         context.default_environment_id,
@@ -21388,7 +21354,7 @@ async fn builtin_web_fetch_has_expected_behavior_and_replays_after_restart(
             web_fetch_input(source_url(path), None, None, None, None),
         )
         .await?;
-        assert_web_fetch_error(result, expected)?;
+        assert_tool_error(result, expected, "web-fetch")?;
     }
 
     let no_redirects = invoke_web_fetch(
@@ -21401,7 +21367,7 @@ async fn builtin_web_fetch_has_expected_behavior_and_replays_after_restart(
         web_fetch_input(source_url("/relative"), None, None, Some(0), None),
     )
     .await?;
-    assert_web_fetch_error(no_redirects, "redirect-limit")?;
+    assert_tool_error(no_redirects, "redirect-limit", "web-fetch")?;
 
     let invalid_limit = invoke_web_fetch(
         &executor,
@@ -21419,7 +21385,7 @@ async fn builtin_web_fetch_has_expected_behavior_and_replays_after_restart(
         ),
     )
     .await?;
-    assert_web_fetch_error(invalid_limit, "invalid-safety-limit")?;
+    assert_tool_error(invalid_limit, "invalid-safety-limit", "web-fetch")?;
 
     let timed_out = {
         let timed_out = invoke_web_fetch(
@@ -21440,7 +21406,7 @@ async fn builtin_web_fetch_has_expected_behavior_and_replays_after_restart(
             .map_err(|_| anyhow::anyhow!("slow response producer stopped before starting"))?;
         result.expect("web-fetch total deadline did not stop an active response stream")?
     };
-    assert_web_fetch_error(timed_out, "timeout")?;
+    assert_tool_error(timed_out, "timeout", "web-fetch")?;
     tokio::time::timeout(std::time::Duration::from_secs(2), timeout_cancelled)
         .await
         .expect("timed-out web-fetch did not cancel the response body")
@@ -21456,7 +21422,7 @@ async fn builtin_web_fetch_has_expected_behavior_and_replays_after_restart(
         web_fetch_input(source_url("/slow-headers"), Some(300), None, None, None),
     )
     .await?;
-    assert_web_fetch_error(header_timeout, "timeout")?;
+    assert_tool_error(header_timeout, "timeout", "web-fetch")?;
 
     let replay_key = IdempotencyKey::fresh();
     let replay_input = web_fetch_input(source_url("/cross-host"), None, None, None, None);

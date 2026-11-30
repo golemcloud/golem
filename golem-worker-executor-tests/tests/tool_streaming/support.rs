@@ -17,10 +17,11 @@ use axum::routing::post;
 use golem_common::agent_key;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::AgentTypeName;
-use golem_common::model::component::{ComponentName, ComponentRevision};
+use golem_common::model::component::{ComponentDto, ComponentName, ComponentRevision};
 use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::json::NormalizedJsonValue;
+use golem_common::model::oplog::payload::types::{SerializableToolError, SerializableToolRpcError};
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry, PublicOplogEntryWithIndex};
 use golem_common::model::tool::{
     CompiledToolBinding, HostToolId, RegisteredTool, SecretKeyScope, ToolBindingOwner,
@@ -34,10 +35,11 @@ use golem_common::schema::tool::{ToolMiddleware, ToolMiddlewareScope};
 use golem_common::schema::{FromSchema, SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue};
 use golem_common::{
     data_value,
-    model::{AgentInvocationResult, IdempotencyKey, OwnedAgentId},
+    model::{AgentId, AgentInvocationResult, IdempotencyKey, OwnedAgentId},
 };
 use golem_service_base::error::worker_executor::WorkerExecutorError;
-use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, spin_until, within};
+use golem_test_framework::local_http::LocalHttpServer;
 use golem_worker_executor::services::environment_state::{
     EnvironmentStateService, ToolDiscoveryError,
 };
@@ -359,7 +361,32 @@ pub(super) async fn invoke_cli_tool(
         .into_typed()
 }
 
+/// Installs on `deployment` a middleware chain of `tool_name` for `agent_type`, whose
+/// middlewares `middleware_definitions` come from the stored `component`.
 pub(super) fn install_middleware_chain(
+    deployment: &mut ToolDeploymentState,
+    agent_type: &AgentTypeName,
+    tool_name: &ToolName,
+    component: &ComponentDto,
+    middleware_definitions: &[ToolMiddleware],
+    occurrences: Vec<(&str, TypedSchemaValue)>,
+) {
+    install_middleware_chain_from_source(
+        deployment,
+        agent_type,
+        tool_name,
+        component.id,
+        component.revision,
+        &component.component_name.0,
+        middleware_definitions,
+        occurrences,
+    );
+}
+
+/// [`install_middleware_chain`] for a middleware source whose recorded component name differs
+/// from the stored component's name, or that has no stored component at hand.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn install_middleware_chain_from_source(
     deployment: &mut ToolDeploymentState,
     agent_type: &AgentTypeName,
     tool_name: &ToolName,
@@ -861,22 +888,16 @@ pub(super) struct NativeOrderEffectGate {
     pub(super) keys: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
+/// The native-order HTTP stub. Dropping it (or its `server`) stops the server.
 pub(super) struct NativeOrderHttpServer {
     pub(super) port: u16,
-    pub(super) server: tokio::task::JoinHandle<()>,
+    pub(super) server: LocalHttpServer,
     pub(super) effects: Arc<AtomicUsize>,
 }
 
 pub(super) async fn start_native_order_http_server(
     gate: Option<Arc<NativeOrderEffectGate>>,
 ) -> NativeOrderHttpServer {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind native-order HTTP server");
-    let port = listener
-        .local_addr()
-        .expect("native-order HTTP address")
-        .port();
     let requests = Arc::new(AtomicUsize::new(0));
     let route_requests = requests.clone();
     let app = Router::new().route(
@@ -907,25 +928,53 @@ pub(super) async fn start_native_order_http_server(
             }
         }),
     );
-    let task = tokio::spawn(async move {
-        axum::serve(listener, app)
-            .await
-            .expect("serve native-order HTTP requests");
-    });
+    let server = LocalHttpServer::serve(app)
+        .await
+        .expect("bind native-order HTTP server");
     NativeOrderHttpServer {
-        port,
-        server: task,
+        port: server.port(),
+        server,
         effects: requests,
     }
 }
 
+/// Checks that a tool invocation failed with the custom tool error `expected_name`. `what` names
+/// the tool in the failure message, as in "filesystem tool" or "web-fetch".
+pub(super) fn assert_tool_error(
+    result: Result<Option<SchemaValue>, SerializableToolRpcError>,
+    expected_name: &str,
+    what: &str,
+) -> anyhow::Result<()> {
+    match result {
+        Err(SerializableToolRpcError::RemoteToolError(error)) => match error.as_ref() {
+            SerializableToolError::CustomError(error) if error.name == expected_name => Ok(()),
+            other => anyhow::bail!("expected {what} error '{expected_name}', got {other:?}"),
+        },
+        other => anyhow::bail!("expected {what} error '{expected_name}', got {other:?}"),
+    }
+}
+
+/// The host function that runs a tool or middleware entity body.
+pub(super) const ENTITY_INVOKE_FN: &str = "golem::entity::invoke";
+
+/// Whether `entry` is the `Start` of the host function `function_name`.
+pub(super) fn is_start_of(entry: &PublicOplogEntry, function_name: &str) -> bool {
+    matches!(entry, PublicOplogEntry::Start(params) if params.function_name == function_name)
+}
+
 pub(super) async fn wait_for_promise_checkpoint_to_await(
     executor: &TestWorkerExecutor,
-    worker_id: &golem_common::model::AgentId,
+    worker_id: &AgentId,
     checkpoint: &PromiseCheckpoint,
 ) -> anyhow::Result<()> {
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        loop {
+    let what = format!(
+        "`{}` promise checkpoint to enter its durable wait",
+        checkpoint.name
+    );
+    within(
+        SETTLE_TIMEOUT,
+        &what,
+        spin_until(SETTLE_TIMEOUT, &what, || async {
             // A resident owner can park with a buffered Start; oplog reads only see commits.
             executor.commit_oplog(worker_id).await?;
             let oplog = executor
@@ -949,30 +998,31 @@ pub(super) async fn wait_for_promise_checkpoint_to_await(
                     )),
                 })
             });
-            if let Some(checkpoint_parent) = checkpoint_parent {
-                let checkpoint_parent = checkpoint_parent?;
-                if oplog.iter().any(|entry| {
-                    entry.oplog_index > checkpoint.oplog_index
-                        && matches!(
-                            &entry.entry,
-                            PublicOplogEntry::Start(parameters)
-                                if parameters.function_name == "golem::api::get_promise_result"
-                                    && parameters.parent_start_index == checkpoint_parent
-                        )
-                }) {
-                    return Ok::<_, anyhow::Error>(());
-                }
+            let Some(checkpoint_parent) = checkpoint_parent else {
+                return Ok(Err(format!(
+                    "no entry at the checkpoint index {}",
+                    checkpoint.oplog_index
+                )));
+            };
+            let checkpoint_parent = checkpoint_parent?;
+            if oplog.iter().any(|entry| {
+                entry.oplog_index > checkpoint.oplog_index
+                    && matches!(
+                        &entry.entry,
+                        PublicOplogEntry::Start(parameters)
+                            if parameters.function_name == "golem::api::get_promise_result"
+                                && parameters.parent_start_index == checkpoint_parent
+                    )
+            }) {
+                Ok(Ok(()))
+            } else {
+                Ok(Err(
+                    "no get_promise_result Start of the checkpoint's parent".to_string(),
+                ))
             }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .map_err(|_| {
-        anyhow::anyhow!(
-            "timed out waiting for `{}` promise checkpoint to enter its durable wait",
-            checkpoint.name
-        )
-    })??;
+        }),
+    )
+    .await??;
     Ok(())
 }
 
@@ -981,55 +1031,55 @@ pub(super) async fn wait_for_active_tool_operations(
     agent_id: &OwnedAgentId,
     expected: usize,
 ) -> anyhow::Result<()> {
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        loop {
-            if executor
+    let what = format!("{expected} active tool operations");
+    within(
+        SETTLE_TIMEOUT,
+        &what,
+        spin_until(SETTLE_TIMEOUT, &what, || async {
+            let active = executor
                 .active_entity_metadata(agent_id)
                 .await
-                .is_some_and(|active| active.tool_operations.operations.len() == expected)
-            {
-                return;
+                .map(|active| active.tool_operations.operations.len());
+            if active == Some(expected) {
+                Ok(Ok(()))
+            } else {
+                Ok(Err(format!("active tool operations: {active:?}")))
             }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("timed out waiting for {expected} active tool operations"))?;
+        }),
+    )
+    .await??;
     Ok(())
 }
 
 pub(super) async fn wait_for_completed_entity_terminal(
     executor: &TestWorkerExecutor,
-    worker_id: &golem_common::model::AgentId,
+    worker_id: &AgentId,
 ) -> anyhow::Result<OplogIndex> {
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        loop {
+    let what = "completed entity terminal";
+    within(
+        SETTLE_TIMEOUT,
+        what,
+        spin_until(SETTLE_TIMEOUT, what, || async {
             let oplog = executor
                 .get_oplog(
                     &OwnedAgentId::new(executor.context.default_environment_id, worker_id),
                     OplogIndex::INITIAL,
                 )
                 .await?;
-            if let Some(start_index) = oplog.iter().find_map(|entry| match &entry.entry {
-                PublicOplogEntry::Start(params)
-                    if params.function_name == "golem::entity::invoke"
+            let start_index = oplog
+                .iter()
+                .find(|entry| {
+                    is_start_of(&entry.entry, ENTITY_INVOKE_FN)
                         && oplog.iter().any(|candidate| {
                             matches!(
                                 &candidate.entry,
-                                PublicOplogEntry::End(params)
-                                    if params.start_index == entry.oplog_index
+                                PublicOplogEntry::End(end) if end.start_index == entry.oplog_index
                             )
-                        }) =>
-                {
-                    Some(entry.oplog_index)
-                }
-                _ => None,
-            }) {
-                return Ok::<_, anyhow::Error>(start_index);
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("timed out waiting for completed entity terminal"))?
+                        })
+                })
+                .map(|entry| entry.oplog_index);
+            Ok(start_index.ok_or_else(|| "no golem::entity::invoke Start has an End".to_string()))
+        }),
+    )
+    .await?
 }

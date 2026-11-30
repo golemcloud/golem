@@ -166,9 +166,7 @@ async fn gol40_k1_audit_deployment(
         &mut deployment,
         &agent_type,
         &tool_name,
-        audit_component.id,
-        audit_component.revision,
-        "golem:audit-middleware",
+        &audit_component,
         &audit_metadata.tool_middlewares,
         occurrences
             .iter()

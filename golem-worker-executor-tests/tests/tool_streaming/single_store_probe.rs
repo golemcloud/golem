@@ -12,11 +12,51 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::support::{describe_public_entry, incomplete_starts_before, start_with_agent_sockets};
+use super::support::{
+    ENTITY_INVOKE_FN, describe_public_entry, incomplete_starts_before, is_start_of,
+    start_with_agent_sockets,
+};
 use super::*;
+use anyhow::anyhow;
+use golem_common::model::agent::{RevertToOplogIndex, RevertWorkerTarget};
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, within};
+use golem_test_framework::oplog::OplogView;
+use golem_worker_executor_test_utils::Teardown;
 use test_r::{test, timeout};
+use tokio::sync::Semaphore;
 
-static SINGLE_STORE_PROBE_PERMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+static SINGLE_STORE_PROBE_PERMIT: Semaphore = Semaphore::const_new(2);
+
+/// The direct, Store-holding guest durable call of the probe.
+const IDEMPOTENCY_KEY_FN: &str = "golem::api::generate_idempotency-key";
+/// The host-side response body read of the probe.
+const CONSUME_BODY_FN: &str = "http::types::response::consume-body";
+/// The outgoing HTTP request that each probe checkpoint makes.
+const HTTP_SEND_FN: &str = "http::client::send";
+/// The crash checkpoint that the probe fixture reaches.
+const PROBE_CHECKPOINT: &str = "single-store-http-atomic";
+/// How many times one probe invocation reaches [`PROBE_CHECKPOINT`].
+const PROBE_CHECKPOINTS: usize = 8;
+/// How long the replay of the probe history may take.
+const PROBE_REPLAY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Reaches and releases [`PROBE_CHECKPOINT`] `count` times. `attempt` names the recording or
+/// replay in the failure messages.
+async fn release_checkpoints(
+    checkpoints: &mut CrashCheckpointServer,
+    count: usize,
+    attempt: &str,
+) -> anyhow::Result<()> {
+    for ordinal in 1..=count {
+        checkpoints
+            .reach(PROBE_CHECKPOINT)
+            .await
+            .map_err(|error| anyhow!("{attempt} checkpoint {ordinal}/{count} failed: {error}"))?
+            .release()
+            .map_err(|_| anyhow!("{attempt} checkpoint {ordinal}/{count} gate was dropped"))?;
+    }
+    Ok(())
+}
 
 /// Which oplog prefix of the recorded single-Store probe history is retained before replay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,8 +93,6 @@ async fn run_single_store_http_probe(
     prefix: SingleStoreProbePrefix,
     gate: SingleStoreProbeGate,
 ) -> anyhow::Result<()> {
-    use golem_common::model::agent::{RevertToOplogIndex, RevertWorkerTarget};
-
     let _single_store_probe_permit = SINGLE_STORE_PROBE_PERMIT
         .acquire()
         .await
@@ -96,24 +134,8 @@ async fn run_single_store_http_probe(
             "single_store_http_atomic_probe",
             data_value!(),
         );
-        let release = async {
-            for ordinal in 1..=8 {
-                let checkpoint = checkpoints
-                    .reach("single-store-http-atomic")
-                    .await
-                    .map_err(|error| {
-                        anyhow::anyhow!(
-                            "recording attempt {attempt} checkpoint {ordinal}/8 failed: {error}"
-                        )
-                    })?;
-                checkpoint.release().map_err(|_| {
-                    anyhow::anyhow!(
-                        "recording attempt {attempt} checkpoint {ordinal}/8 gate was dropped"
-                    )
-                })?;
-            }
-            anyhow::Ok(())
-        };
+        let recording = format!("recording attempt {attempt}");
+        let release = release_checkpoints(&mut checkpoints, PROBE_CHECKPOINTS, &recording);
         let (_result, ()) = tokio::try_join!(invocation, release)?;
         let recorded = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
         for entry in &recorded {
@@ -124,38 +146,21 @@ async fn run_single_store_http_probe(
             );
         }
         assert!(
-            !recorded.iter().any(|entry| matches!(
-                &entry.entry,
-                PublicOplogEntry::Start(params) if params.function_name == "golem::entity::invoke"
-            )),
+            !recorded
+                .iter()
+                .any(|entry| is_start_of(&entry.entry, ENTITY_INVOKE_FN)),
             "the probe must not involve entity Stores"
         );
         let key_start = recorded
-            .iter()
-            .find_map(|entry| match &entry.entry {
-                PublicOplogEntry::Start(params)
-                    if params.function_name == "golem::api::generate_idempotency-key" =>
-                {
-                    Some(entry.oplog_index)
-                }
-                _ => None,
-            })
-            .ok_or_else(|| {
-                anyhow::anyhow!("recorded direct idempotency-key Start was not found")
-            })?;
+            .first_index_of(|entry| is_start_of(entry, IDEMPOTENCY_KEY_FN))
+            .ok_or_else(|| anyhow!("recorded direct idempotency-key Start was not found"))?;
         let key_end = recorded
-            .iter()
-            .find_map(|entry| match &entry.entry {
-                PublicOplogEntry::End(params) if params.start_index == key_start => {
-                    Some(entry.oplog_index)
-                }
-                _ => None,
+            .first_index_of(|entry| {
+                matches!(entry, PublicOplogEntry::End(params) if params.start_index == key_start)
             })
-            .ok_or_else(|| anyhow::anyhow!("recorded direct idempotency-key End was not found"))?;
+            .ok_or_else(|| anyhow!("recorded direct idempotency-key End was not found"))?;
         let body_read_before_key = recorded.iter().any(|entry| {
-            entry.oplog_index < key_start
-                && matches!(&entry.entry, PublicOplogEntry::Start(params)
-                    if params.function_name == "http::types::response::consume-body")
+            entry.oplog_index < key_start && is_start_of(&entry.entry, CONSUME_BODY_FN)
         });
         let incomplete_before_key = incomplete_starts_before(&recorded, key_start);
         if body_read_before_key && incomplete_before_key.is_empty() {
@@ -165,7 +170,7 @@ async fn run_single_store_http_probe(
             "SINGLE_STORE_PROBE_RECORDING attempt {attempt}: the body scope was not complete before the first direct idempotency-key Start {key_start} (body read recorded before it: {body_read_before_key}, incomplete Starts {incomplete_before_key:?}); recording again on a fresh agent"
         );
         if attempt == RECORDING_ATTEMPTS {
-            return Err(anyhow::anyhow!(
+            return Err(anyhow!(
                 "the single-Store probe recording did not complete the body scope before the first direct call in {RECORDING_ATTEMPTS} attempts"
             ));
         }
@@ -185,10 +190,7 @@ async fn run_single_store_http_probe(
             )
             .await?;
     }
-    drop(executor);
-
-    let executor =
-        start_with_agent_sockets(deps, &context, TestExecutorOverrides::default()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let mut admission_gate = match gate {
         SingleStoreProbeGate::None => None,
         SingleStoreProbeGate::Admission(stage) => Some(executor.gate_next_replay_access_admission(
@@ -209,19 +211,18 @@ async fn run_single_store_http_probe(
         );
         let coordinate = async {
             if let Some(admission_gate) = admission_gate.as_mut() {
-                tokio::time::timeout(std::time::Duration::from_secs(30), admission_gate.entered())
-                    .await
-                    .map_err(|_| {
-                        anyhow::anyhow!("replayed consume-body admission was not reached")
-                    })?;
-                let (function, start_index) =
-                    tokio::time::timeout(std::time::Duration::from_secs(30), direct_wait.fired())
-                        .await
-                        .map_err(|_| {
-                            anyhow::anyhow!(
-                                "the guest's direct call did not reach its replay wait while consume-body admission was paused"
-                            )
-                        })?;
+                within(
+                    SETTLE_TIMEOUT,
+                    "the replayed consume-body admission to be reached",
+                    admission_gate.entered(),
+                )
+                .await?;
+                let (function, start_index) = within(
+                    SETTLE_TIMEOUT,
+                    "the guest's direct call to reach its replay wait while consume-body admission was paused",
+                    direct_wait.fired(),
+                )
+                .await?;
                 eprintln!(
                     "direct replay wait entered for `{function}` at {start_index} while consume-body admission is paused"
                 );
@@ -233,28 +234,24 @@ async fn run_single_store_http_probe(
             if retained.is_some() {
                 // The retained prefix cuts the probe invocation, so its remainder re-executes
                 // live and reaches the crash checkpoint gate for every remaining checkpoint.
-                for ordinal in 1..=8 {
-                    checkpoints.reach("single-store-http-atomic")
-                        .await
-                        .map_err(|error| {
-                            anyhow::anyhow!(
-                                "replay checkpoint {ordinal}/8 failed for retained prefix {prefix:?}: {error}"
-                            )
-                        })?
-                        .release()
-                        .map_err(|_| {
-                            anyhow::anyhow!(
-                                "replay checkpoint {ordinal}/8 gate was dropped for retained prefix {prefix:?}"
-                            )
-                        })?;
-                }
+                release_checkpoints(
+                    &mut checkpoints,
+                    PROBE_CHECKPOINTS,
+                    &format!("replay for retained prefix {prefix:?}"),
+                )
+                .await?;
             }
             anyhow::Ok(())
         };
         let (result, ()) = tokio::try_join!(invoke, coordinate)?;
         Ok::<_, anyhow::Error>(result)
     };
-    let replay = tokio::time::timeout(std::time::Duration::from_secs(60), replay).await;
+    let replay = within(
+        PROBE_REPLAY_TIMEOUT,
+        "the replay of the probe history",
+        replay,
+    )
+    .await;
     let repeated_checkpoint = checkpoints.try_next();
     drop(checkpoints);
     let replay = match replay {
@@ -267,7 +264,7 @@ async fn run_single_store_http_probe(
                     describe_public_entry(&entry.entry)
                 );
             }
-            return Err(anyhow::anyhow!(
+            return Err(anyhow!(
                 "replay of the single-Store probe history did not make progress"
             ));
         }
@@ -282,18 +279,9 @@ async fn run_single_store_http_probe(
     let last_recorded = recorded
         .last()
         .map(|entry| entry.oplog_index)
-        .ok_or_else(|| anyhow::anyhow!("the recorded history is empty"))?;
-    let is_key_start = |entry: &PublicOplogEntry| {
-        matches!(
-            entry,
-            PublicOplogEntry::Start(params)
-                if params.function_name == "golem::api::generate_idempotency-key"
-        )
-    };
-    let recorded_keys = recorded
-        .iter()
-        .filter(|entry| is_key_start(&entry.entry))
-        .count();
+        .ok_or_else(|| anyhow!("the recorded history is empty"))?;
+    let is_key_start = |entry: &PublicOplogEntry| is_start_of(entry, IDEMPOTENCY_KEY_FN);
+    let recorded_keys = recorded.count_of(is_key_start);
     let re_executed_keys = replayed
         .iter()
         .filter(|entry| entry.oplog_index > last_recorded && is_key_start(&entry.entry))
@@ -310,17 +298,8 @@ async fn run_single_store_http_probe(
         re_executed_keys, expected_re_executed,
         "exactly the discarded direct calls re-execute after replaying the retained prefix"
     );
-    let is_body_read = |entry: &PublicOplogEntry| {
-        matches!(
-            entry,
-            PublicOplogEntry::Start(params)
-                if params.function_name == "http::types::response::consume-body"
-        )
-    };
-    let recorded_body_starts = recorded
-        .iter()
-        .filter(|entry| is_body_read(&entry.entry))
-        .count();
+    let is_body_read = |entry: &PublicOplogEntry| is_start_of(entry, CONSUME_BODY_FN);
+    let recorded_body_starts = recorded.count_of(is_body_read);
     let re_executed_body_starts = replayed
         .iter()
         .filter(|entry| entry.oplog_index > last_recorded && is_body_read(&entry.entry))
@@ -335,18 +314,10 @@ async fn run_single_store_http_probe(
             let retained_checkpoints = recorded
                 .iter()
                 .filter(|entry| {
-                    entry.oplog_index <= retained
-                        && matches!(&entry.entry, PublicOplogEntry::Start(params)
-                            if params.function_name == "http::client::send")
+                    entry.oplog_index <= retained && is_start_of(&entry.entry, HTTP_SEND_FN)
                 })
                 .count();
-            let recorded_checkpoints = recorded
-                .iter()
-                .filter(|entry| {
-                    matches!(&entry.entry, PublicOplogEntry::Start(params)
-                        if params.function_name == "http::client::send")
-                })
-                .count();
+            let recorded_checkpoints = recorded.count_of(|entry| is_start_of(entry, HTTP_SEND_FN));
             (
                 retained_body_starts,
                 recorded_checkpoints - retained_checkpoints,

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::support::{
-    empty_middleware_parameters, install_middleware_chain, rust_provider_deployment,
+    empty_middleware_parameters, install_middleware_chain_from_source, rust_provider_deployment,
     start_with_agent_sockets,
 };
 use super::*;
@@ -110,7 +110,7 @@ async fn nested_leaf_trap_notifies_external_caller_while_primary_waits_on_silent
     )
     .bound_to(agent_type.0.as_str())
     .build();
-    install_middleware_chain(
+    install_middleware_chain_from_source(
         &mut deployment,
         &agent_type,
         &tool_name,

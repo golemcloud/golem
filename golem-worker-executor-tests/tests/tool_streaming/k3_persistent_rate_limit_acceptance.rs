@@ -147,9 +147,7 @@ macro_rules! setup_k3_rate_limit_chain_with_checkpoint {
             &mut deployment,
             &agent_type,
             &tool_name,
-            checkpoint_component.id,
-            checkpoint_component.revision,
-            "golem-it:k3-rate-limit-checkpoint",
+            &checkpoint_component,
             &checkpoint_metadata.tool_middlewares,
             vec![(
                 checkpoint_definition.name.as_str(),
@@ -166,9 +164,7 @@ macro_rules! setup_k3_rate_limit_chain_with_checkpoint {
             &mut deployment,
             &agent_type,
             &tool_name,
-            $rate_limit_component.id,
-            $rate_limit_component.revision,
-            "golem-it:tool-streaming-rate-limit-middleware",
+            &$rate_limit_component,
             &rate_limit_metadata.tool_middlewares,
             vec![(
                 rate_limit_definition.name.as_str(),
@@ -507,9 +503,7 @@ async fn k3_rate_3_post_admission_pre_leaf_crash_replays_without_extra_charge_or
         &mut deployment,
         &AgentTypeName("ToolStreamingCaller".into()),
         &ToolName::try_from("middleware-probe").unwrap(),
-        rate_limit_component.id,
-        rate_limit_component.revision,
-        "golem-it:tool-streaming-rate-limit-middleware",
+        &rate_limit_component,
         std::slice::from_ref(&definition),
         vec![(
             definition.name.as_str(),

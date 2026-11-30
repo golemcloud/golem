@@ -15,8 +15,8 @@
 use super::standalone_fixture::rebind_to_baseline;
 use super::support::{
     ReorderedToolActivationService, empty_middleware_parameters, incomplete_starts_before,
-    install_middleware_chain, parameterized_middleware_parameters, rust_provider_deployment,
-    start_native_order_http_server,
+    install_middleware_chain_from_source, parameterized_middleware_parameters,
+    rust_provider_deployment, start_native_order_http_server,
 };
 use super::*;
 use golem_api_grpc::proto::golem::worker::InvocationSessionResult;
@@ -168,7 +168,7 @@ async fn standalone_middleware_waits_survive_restarts_before_and_after_leaf(
         .iter()
         .find(|definition| definition.name == "streaming-lifecycle")
         .unwrap();
-    install_middleware_chain(
+    install_middleware_chain_from_source(
         &mut deployment,
         &agent_type,
         &tool_name,
@@ -552,7 +552,6 @@ async fn standalone_concurrent_candidates_use_the_winning_create_for_body_and_pr
         .provision
         .plugins = vec![winner_plugin.clone()];
     let loser_server = start_native_order_http_server(None).await;
-    let _loser_server = tokio_util::task::AbortOnDropHandle::new(loser_server.server);
     let mut loser = winner.clone();
     loser
         .tool_bindings
@@ -715,7 +714,7 @@ async fn admitted_processor_batch_survives_unconfirmed_restart(
         component_id: fixture.tools.component.id,
     };
     let mut deployment = fixture.tools.deployment.clone();
-    install_middleware_chain(
+    install_middleware_chain_from_source(
         &mut deployment,
         &AgentTypeName("ToolStreamingCaller".into()),
         &tool,

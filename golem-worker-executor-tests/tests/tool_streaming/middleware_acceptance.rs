@@ -9,8 +9,9 @@
 use super::support::{
     RedactionEvidence, SecretPolicyEvidence, SecretPolicyObservation, StreamEvidence,
     assert_evidence, audit_middleware_parameters, empty_middleware_parameters,
-    human_approval_middleware_parameters, install_middleware_chain, native_deployment_state,
-    output_redaction_parameters, rust_provider_deployment, secret_policy_middleware_parameters,
+    human_approval_middleware_parameters, install_middleware_chain,
+    install_middleware_chain_from_source, native_deployment_state, output_redaction_parameters,
+    rust_provider_deployment, secret_policy_middleware_parameters,
     wait_for_completed_entity_terminal,
 };
 use super::*;
@@ -231,9 +232,7 @@ macro_rules! setup_rate_limit_chain {
             &mut deployment,
             &$agent_type,
             &tool_name,
-            $rate_limit_component.id,
-            $rate_limit_component.revision,
-            "golem-it:tool-streaming-rate-limit-middleware",
+            &$rate_limit_component,
             &middleware_metadata.tool_middlewares,
             vec![(
                 definition.name.as_str(),
@@ -328,7 +327,7 @@ macro_rules! setup_probe_chain {
                 )
             })
             .collect();
-        install_middleware_chain(
+        install_middleware_chain_from_source(
             &mut $deployment,
             &$agent_type,
             &tool_name,
@@ -883,9 +882,7 @@ async fn shipped_audit_records_payload_free_success_error_and_stream_summaries(
         &mut deployment,
         &agent_type,
         &tool_name,
-        audit_component.id,
-        audit_component.revision,
-        "golem:audit-middleware",
+        &audit_component,
         &audit_metadata.tool_middlewares,
         vec![(
             definition.name.as_str(),
@@ -1039,7 +1036,7 @@ async fn duplicate_secret_policy_occurrences_are_isolated_from_leaf(
     )
     .bound_to(agent_type.0.as_str())
     .build();
-    install_middleware_chain(
+    install_middleware_chain_from_source(
         &mut deployment,
         &agent_type,
         &tool_name,
@@ -1457,9 +1454,7 @@ async fn shipped_audit_duplicate_occurrences_pass_opaque_secret_and_record_safe_
         &mut deployment,
         &agent_type,
         &tool_name,
-        audit_component.id,
-        audit_component.revision,
-        "golem:audit-middleware",
+        &audit_component,
         &audit_metadata.tool_middlewares,
         vec![
             (
@@ -1618,9 +1613,7 @@ async fn shipped_audit_sink_deduplicates_crash_after_commit_and_keeps_pinned_pol
         &mut deployment,
         &agent_type,
         &tool_name,
-        audit_component.id,
-        audit_component.revision,
-        "golem:audit-middleware",
+        &audit_component,
         &audit_metadata.tool_middlewares,
         vec![(
             definition.name.as_str(),
@@ -1794,7 +1787,7 @@ async fn universal_middleware_preserves_native_modes_effects_and_completed_repla
         streaming,
         native_test_tool_metadata(),
     );
-    install_middleware_chain(
+    install_middleware_chain_from_source(
         &mut deployment,
         &agent_type,
         &tool_name,
@@ -1970,7 +1963,7 @@ async fn output_redaction_preserves_structured_stream_error_and_completed_replay
     )
     .bound_to(agent_type.0.as_str())
     .build();
-    install_middleware_chain(
+    install_middleware_chain_from_source(
         &mut deployment,
         &agent_type,
         &ToolName::try_from("middleware-probe").unwrap(),
@@ -1983,7 +1976,7 @@ async fn output_redaction_preserves_structured_stream_error_and_completed_replay
             output_redaction_parameters(redaction, vec![("$", "secret", "[redacted]")], vec![]),
         )],
     );
-    install_middleware_chain(
+    install_middleware_chain_from_source(
         &mut deployment,
         &agent_type,
         &ToolName::try_from("streaming").unwrap(),
@@ -2535,7 +2528,7 @@ async fn incapable_middleware_preserves_capable_streaming_staging_and_reconstruc
         .iter()
         .find(|definition| definition.name == "streaming-universal-pass-through")
         .unwrap();
-    install_middleware_chain(
+    install_middleware_chain_from_source(
         &mut deployment,
         &agent_type,
         &ToolName::try_from("capable-streaming").unwrap(),
@@ -3318,7 +3311,7 @@ async fn mixed_chain_suspends_before_leaf_and_after_effect_without_repeating_dis
             } => (*component_id, *component_revision),
         };
     let mut changed = original_deployment;
-    install_middleware_chain(
+    install_middleware_chain_from_source(
         &mut changed,
         &agent_type,
         &tool_name,
@@ -4036,7 +4029,7 @@ async fn partial_fanout_restart_replays_completed_child_repairs_pending_and_keep
             ..
         } => (*component_id, *component_revision),
     };
-    install_middleware_chain(
+    install_middleware_chain_from_source(
         &mut changed,
         &agent_type,
         &tool_name,

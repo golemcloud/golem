@@ -19,6 +19,7 @@ use super::support::{
 use super::*;
 use golem_common::model::component::{ComponentDto, ComponentId};
 use golem_common::schema::{IntoSchema, IntoTypedSchemaValue};
+use golem_test_framework::local_http::LocalHttpServer;
 use golem_worker_executor::storage::scheduler::SchedulerStorage;
 use golem_worker_executor_test_utils::standalone_tool::StandaloneToolCall;
 use tokio_util::sync::CancellationToken;
@@ -143,7 +144,7 @@ pub(super) struct StandaloneFixture {
     pub retention_insert: Arc<retention_storage::RetentionInsertGate>,
     pub overrides: TestExecutorOverrides,
     pub tools: BaselineToolDeployment,
-    _http: tokio::task::JoinHandle<()>,
+    _http: LocalHttpServer,
 }
 
 pub(super) struct StandaloneSetup {

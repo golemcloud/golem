@@ -6,7 +6,7 @@
 //
 //     http://license.golem.cloud/LICENSE
 
-use super::support::{empty_middleware_parameters, install_middleware_chain};
+use super::support::{empty_middleware_parameters, install_middleware_chain_from_source};
 use super::*;
 use test_r::{test, timeout};
 
@@ -216,7 +216,7 @@ async fn effect_stream_runtime_middleware_replay_and_cleanup(
         .tools(provider_metadata.tools)
         .bound_to(agent_type.0.as_str())
         .build();
-    install_middleware_chain(
+    install_middleware_chain_from_source(
         &mut middleware_deployment,
         &agent_type,
         &tool_name,
@@ -391,7 +391,7 @@ async fn effect_stream_explicit_cancellation_through_universal_middleware_settle
         .tools(provider_metadata.tools)
         .bound_to(agent_type.0.as_str())
         .build();
-    install_middleware_chain(
+    install_middleware_chain_from_source(
         &mut deployment,
         &agent_type,
         &tool_name,
