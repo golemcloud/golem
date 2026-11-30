@@ -16,8 +16,14 @@
 //! `Role::Multimodal` or `Role::StandardMultimodal`, and the single definition
 //! of the standard multimodal value and the task update.
 
+#[cfg(all(feature = "guest", not(feature = "host")))]
+mod direct_wire;
+#[cfg(all(feature = "guest", not(feature = "host")))]
+pub use direct_wire::append_standard_multimodal_schema;
+
+use crate::schema::conversion::{FromSchema, FromSchemaError, IntoSchema, SchemaBuilder};
 use crate::schema::graph::{RefResolutionError, SchemaGraph};
-use crate::schema::metadata::Role;
+use crate::schema::metadata::{Role, TypeId};
 use crate::schema::schema_type::{SchemaType, VariantCaseType};
 use crate::schema::schema_value::{BinaryValuePayload, SchemaValue, VariantValuePayload};
 
@@ -647,5 +653,105 @@ impl TaskUpdate {
             }
             (other, _) => Err(format!("unknown task update case {other}")),
         }
+    }
+
+    /// A progress update.
+    pub fn progress(parts: impl IntoIterator<Item = StandardPart>) -> Self {
+        TaskUpdate::Progress(parts.into_iter().collect())
+    }
+
+    /// An artifact update with `append` and `last` both `false`.
+    pub fn artifact(id: impl Into<String>, parts: impl IntoIterator<Item = StandardPart>) -> Self {
+        TaskUpdate::Artifact {
+            id: id.into(),
+            parts: parts.into_iter().collect(),
+            append: false,
+            last: false,
+        }
+    }
+}
+
+impl StandardPart {
+    /// A text part.
+    pub fn text(text: impl Into<String>) -> Self {
+        StandardPart::Text {
+            text: text.into(),
+            annotations: PartAnnotations::default(),
+        }
+    }
+
+    /// An inline binary part with its media type.
+    pub fn binary(bytes: Vec<u8>, media_type: impl Into<String>) -> Self {
+        StandardPart::Binary {
+            content: BinaryPartContent::Inline(bytes),
+            annotations: PartAnnotations {
+                media_type: Some(media_type.into()),
+                ..PartAnnotations::default()
+            },
+        }
+    }
+
+    /// A binary part that references its content by URL.
+    pub fn url(url: impl Into<String>) -> Self {
+        StandardPart::Binary {
+            content: BinaryPartContent::Url(url.into()),
+            annotations: PartAnnotations::default(),
+        }
+    }
+
+    /// A data part holding JSON text.
+    pub fn data(json: impl Into<String>) -> Self {
+        StandardPart::Data {
+            data: json.into(),
+            annotations: PartAnnotations::default(),
+        }
+    }
+
+    pub fn annotations_mut(&mut self) -> &mut PartAnnotations {
+        match self {
+            StandardPart::Text { annotations, .. }
+            | StandardPart::Binary { annotations, .. }
+            | StandardPart::Data { annotations, .. } => annotations,
+        }
+    }
+}
+
+impl IntoSchema for StandardPart {
+    fn type_id() -> TypeId {
+        TypeId::new("golem.StandardPart")
+    }
+
+    fn register_in(_builder: &mut SchemaBuilder) -> SchemaType {
+        standard_part_schema_type()
+    }
+
+    fn to_value(&self) -> SchemaValue {
+        self.to_schema_value()
+    }
+}
+
+impl FromSchema for StandardPart {
+    fn from_value(value: &SchemaValue) -> Result<Self, FromSchemaError> {
+        Self::from_schema_value(value).map_err(FromSchemaError::custom)
+    }
+}
+
+impl IntoSchema for TaskUpdate {
+    fn type_id() -> TypeId {
+        TypeId::new("golem.TaskUpdate")
+    }
+
+    fn register_in(_builder: &mut SchemaBuilder) -> SchemaType {
+        task_update_schema_type()
+    }
+
+    fn to_value(&self) -> SchemaValue {
+        self.to_schema_value()
+    }
+}
+
+impl FromSchema for TaskUpdate {
+    fn from_value(value: &SchemaValue) -> Result<Self, FromSchemaError> {
+        Self::from_schema_value(value).map_err(FromSchemaError::custom)
     }
 }
