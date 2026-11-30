@@ -50,7 +50,6 @@ pub fn default_key_value_storage_retry() -> RetryConfig {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", content = "config")]
 pub enum KeyValueStorageConfig {
-    Redis(RedisConfig),
     Postgres(KeyValueStoragePostgresConfig),
     NamespaceRouted(KeyValueStorageNamespaceRoutedConfig),
     Sqlite(DbSqliteConfig),
@@ -62,10 +61,6 @@ impl SafeDisplay for KeyValueStorageConfig {
     fn to_safe_string(&self) -> String {
         let mut result = String::new();
         match self {
-            KeyValueStorageConfig::Redis(inner) => {
-                let _ = writeln!(&mut result, "redis:");
-                let _ = writeln!(&mut result, "{}", inner.to_safe_string_indented());
-            }
             KeyValueStorageConfig::Postgres(inner) => {
                 let _ = writeln!(&mut result, "postgres:");
                 let _ = writeln!(&mut result, "{}", inner.to_safe_string_indented());
@@ -105,7 +100,7 @@ impl SafeDisplay for KeyValueStoragePostgresConfig {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KeyValueStorageNamespaceRoutedConfig {
-    pub cache: KeyValueStorageInnerConfig,
+    pub cache: KeyValueStorageCacheConfig,
     pub persistent: KeyValueStorageInnerConfig,
 }
 
@@ -120,10 +115,47 @@ impl SafeDisplay for KeyValueStorageNamespaceRoutedConfig {
     }
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "type", content = "config")]
+pub enum KeyValueStorageCacheConfig {
+    Redis(RedisConfig),
+    #[serde(untagged)]
+    Storage(KeyValueStorageInnerConfig),
+}
+
+impl<'de> Deserialize<'de> for KeyValueStorageCacheConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        if value.get("type").and_then(serde_json::Value::as_str) == Some("Redis") {
+            let config = value
+                .get("config")
+                .ok_or_else(|| serde::de::Error::missing_field("config"))?;
+            RedisConfig::deserialize(config)
+                .map(Self::Redis)
+                .map_err(serde::de::Error::custom)
+        } else {
+            KeyValueStorageInnerConfig::deserialize(value)
+                .map(Self::Storage)
+                .map_err(serde::de::Error::custom)
+        }
+    }
+}
+
+impl SafeDisplay for KeyValueStorageCacheConfig {
+    fn to_safe_string(&self) -> String {
+        match self {
+            Self::Redis(inner) => format!("redis:\n{}\n", inner.to_safe_string_indented()),
+            Self::Storage(inner) => inner.to_safe_string(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", content = "config")]
 pub enum KeyValueStorageInnerConfig {
-    Redis(RedisConfig),
     Postgres(KeyValueStoragePostgresConfig),
     Sqlite(DbSqliteConfig),
     MultiSqlite(KeyValueStorageMultiSqliteConfig),
@@ -134,10 +166,6 @@ impl SafeDisplay for KeyValueStorageInnerConfig {
     fn to_safe_string(&self) -> String {
         let mut result = String::new();
         match self {
-            KeyValueStorageInnerConfig::Redis(inner) => {
-                let _ = writeln!(&mut result, "redis:");
-                let _ = writeln!(&mut result, "{}", inner.to_safe_string_indented());
-            }
             KeyValueStorageInnerConfig::Postgres(inner) => {
                 let _ = writeln!(&mut result, "postgres:");
                 let _ = writeln!(&mut result, "{}", inner.to_safe_string_indented());
@@ -248,8 +276,6 @@ impl SafeDisplay for SchedulerStorageInMemoryConfig {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", content = "config")]
 pub enum IndexedStorageConfig {
-    KVStoreRedis(IndexedStorageKVStoreRedisConfig),
-    Redis(RedisConfig),
     Postgres(IndexedStoragePostgresConfig),
     KVStoreSqlite(IndexedStorageKVStoreSqliteConfig),
     KVStoreMultiSqlite(IndexedStorageKVStoreMultiSqliteConfig),
@@ -262,14 +288,6 @@ impl SafeDisplay for IndexedStorageConfig {
     fn to_safe_string(&self) -> String {
         let mut result = String::new();
         match self {
-            IndexedStorageConfig::KVStoreRedis(inner) => {
-                let _ = writeln!(&mut result, "redis kv-store:");
-                let _ = writeln!(&mut result, "{}", inner.to_safe_string_indented());
-            }
-            IndexedStorageConfig::Redis(inner) => {
-                let _ = writeln!(&mut result, "redis:");
-                let _ = writeln!(&mut result, "{}", inner.to_safe_string_indented());
-            }
             IndexedStorageConfig::Postgres(inner) => {
                 let _ = writeln!(&mut result, "postgres:");
                 let _ = writeln!(&mut result, "{}", inner.to_safe_string_indented());
@@ -296,15 +314,6 @@ impl SafeDisplay for IndexedStorageConfig {
             }
         }
         result
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct IndexedStorageKVStoreRedisConfig {}
-
-impl SafeDisplay for IndexedStorageKVStoreRedisConfig {
-    fn to_safe_string(&self) -> String {
-        "".to_string()
     }
 }
 
@@ -402,13 +411,9 @@ impl Default for KeyValueStorageConfig {
 }
 
 impl KeyValueStorageConfig {
-    pub fn default_redis() -> Self {
-        Self::Redis(RedisConfig::default())
-    }
-
     pub fn default_namespace_routed() -> Self {
         Self::NamespaceRouted(KeyValueStorageNamespaceRoutedConfig {
-            cache: KeyValueStorageInnerConfig::Redis(RedisConfig::default()),
+            cache: KeyValueStorageCacheConfig::Redis(RedisConfig::default()),
             persistent: KeyValueStorageInnerConfig::Sqlite(DbSqliteConfig {
                 database: "../data/worker-executor-key-value-storage.db".to_string(),
                 max_connections: 10,

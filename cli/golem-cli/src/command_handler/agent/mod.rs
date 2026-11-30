@@ -4091,8 +4091,7 @@ impl PageScanPolicy {
 /// under one budget. `scan(position, scan_cursor, limit, page_scan)` lists the items of the type
 /// at `position` from `scan_cursor`, and gives the scan cursor of its next items and the grant of
 /// the call, or no grant when the server refused the call before it scanned (a type that it does
-/// not find). It asks for `limit` items, but a scan of a Redis indexed storage can list more, and
-/// the page keeps all of them, so `count` is a target there and a limit elsewhere.
+/// not find). It asks for `limit` items.
 /// The page ends at the first scan that gives a scan cursor, when `count` items are listed, or
 /// when the [`PageScanPolicy`] of the grants allows no further call.
 /// The next cursor includes the unfinished type and every type not yet scanned.
