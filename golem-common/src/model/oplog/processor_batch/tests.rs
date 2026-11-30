@@ -663,7 +663,8 @@ fn pinned_processor(grant: u128, marker: &[u8]) -> InstalledPlugin {
 }
 
 /// A tool activation that pins `tool` for the tool and `middleware` for its one middleware
-/// occurrence. The tool's own environment holds one variable.
+/// occurrence. As in a compiled chain, the occurrence holds `middleware` twice: in its own
+/// provision and in its middleware's registration. The tool's own environment holds one variable.
 fn activation_with_pinned_processors(
     tool: InstalledPlugin,
     middleware: InstalledPlugin,
@@ -693,7 +694,10 @@ fn activation_with_pinned_processors(
                     scope: ToolMiddlewareScope::Universal,
                     parameter_schema: SchemaGraph::empty(),
                 },
-                provision: ToolProvisionConfig::default(),
+                provision: ToolProvisionConfig {
+                    plugins: vec![middleware.clone()],
+                    ..Default::default()
+                },
                 source: ToolMiddlewareSource::Component {
                     component_id: Uuid::from_u128(0x103).into(),
                     component_revision: ComponentRevision::INITIAL,
@@ -737,39 +741,71 @@ fn a_standalone_tool_reaches_a_processor_without_its_pinned_installation_paramet
             proto.encode_to_vec(),
         ]
     };
-    // An account caller has no claims, so only the pinned parameters change the entry.
+    let pinned_activation = || {
+        activation_with_pinned_processors(
+            pinned_processor(0x31, TOOL_MARKER),
+            pinned_processor(0x32, MIDDLEWARE_MARKER),
+        )
+    };
+    // An account caller has no claims, so only the pinned parameters change the entries.
     let tool = StandaloneToolInvocation {
         tool_name: ToolName::try_from("grep").unwrap(),
         command_path: vec!["search".to_string()],
         invocation_id: InvocationId(Uuid::from_u128(0x7)),
         caller: Caller::entry(account_principal()),
-        activation: activation_with_pinned_processors(
-            pinned_processor(0x31, TOOL_MARKER),
-            pinned_processor(0x32, MIDDLEWARE_MARKER),
-        ),
+        activation: pinned_activation(),
     };
-    let entry = create_entry(Caller::entry(account_principal()), Some(Box::new(tool)));
-    for bytes in forms(&entry) {
-        assert!(holds(&bytes, TOOL_MARKER) && holds(&bytes, MIDDLEWARE_MARKER));
-    }
+    let create = create_entry(Caller::entry(account_principal()), Some(Box::new(tool)));
+    // Each invocation of the tool stores the same activation as its `create` entry.
+    let invocation = started(serialized_inline(
+        StoredAgentInvocationPayload::ExternalTool {
+            input: Box::new(TypedSchemaValue::new(
+                SchemaGraph::anonymous(SchemaType::tuple(Vec::new())),
+                SchemaValue::Tuple {
+                    elements: Vec::new(),
+                },
+            )),
+            stdin: false,
+            stdout: true,
+            stderr: false,
+            activation: Box::new(pinned_activation()),
+            caller: Caller::entry(account_principal()),
+            scope_card: None,
+        },
+    ));
 
-    let received = entry.for_oplog_processor().unwrap();
+    for entry in [create, invocation] {
+        for bytes in forms(&entry) {
+            assert!(holds(&bytes, TOOL_MARKER) && holds(&bytes, MIDDLEWARE_MARKER));
+        }
 
-    for bytes in forms(&received) {
-        assert!(!holds(&bytes, TOOL_MARKER), "{received:?}");
-        assert!(!holds(&bytes, MIDDLEWARE_MARKER), "{received:?}");
+        let received = entry.for_oplog_processor().unwrap();
+
+        for bytes in forms(&received) {
+            assert!(!holds(&bytes, TOOL_MARKER), "{received:?}");
+            assert!(!holds(&bytes, MIDDLEWARE_MARKER), "{received:?}");
+        }
+        let activation = match &received {
+            OplogEntry::Create { parameters, .. } => parameters
+                .standalone_tool
+                .as_ref()
+                .unwrap()
+                .activation
+                .clone(),
+            OplogEntry::AgentInvocationStarted { payload, .. } => match inline_value(payload) {
+                StoredAgentInvocationPayload::ExternalTool { activation, .. } => *activation,
+                other => panic!("expected an external tool invocation, got {other:?}"),
+            },
+            other => panic!("expected a create or an invocation entry, got {other:?}"),
+        };
+        let pinned = activation.processor_plugins().collect::<Vec<_>>();
+        assert_eq!(pinned.len(), 2);
+        assert!(pinned.iter().all(|plugin| plugin.parameters.is_empty()));
+        assert_eq!(
+            activation.registered_tool.provision.env,
+            BTreeMap::from([("LEVEL".to_string(), "debug".to_string())])
+        );
     }
-    let OplogEntry::Create { parameters, .. } = &received else {
-        panic!("expected a create entry, got {received:?}")
-    };
-    let activation = &parameters.standalone_tool.as_ref().unwrap().activation;
-    let pinned = activation.processor_plugins().collect::<Vec<_>>();
-    assert_eq!(pinned.len(), 2);
-    assert!(pinned.iter().all(|plugin| plugin.parameters.is_empty()));
-    assert_eq!(
-        activation.registered_tool.provision.env,
-        BTreeMap::from([("LEVEL".to_string(), "debug".to_string())])
-    );
 }
 
 #[test]

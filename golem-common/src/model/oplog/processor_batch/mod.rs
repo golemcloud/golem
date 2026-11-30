@@ -20,7 +20,8 @@
 //! delivery state that the executor keeps for each processor installation, because that state
 //! holds the installation's parameters. For the same reason, the batch request in a processor's
 //! own oplog loses its `config`, the parameters of that processor's installation, and the
-//! processor installations that a standalone tool's activation pins lose their parameters.
+//! processor installations that a tool's activation pins lose their parameters, in a standalone
+//! tool's `create` entry and in every `external-tool` invocation.
 //!
 //! This is an interim rule. Today every processor passes every permission check, and installation
 //! parameters can hold plain access values. Once delivery needs the installation's permission to
@@ -160,15 +161,21 @@ where
     }
 }
 
-/// Removes the parameters of each processor installation that a standalone tool's activation pins:
-/// those of the tool and those of each middleware occurrence. The tool's own configuration,
-/// environment and files stay. Returns whether the activation changed.
+/// Removes the parameters of each processor installation that a tool's activation pins:
+/// those of the tool and those of each middleware occurrence. An occurrence holds its
+/// installations twice, in its own provision and in its middleware's registration. The tool's own
+/// configuration, environment and files stay. Returns whether the activation changed.
 fn remove_pinned_installation_parameters(activation: &mut ToolActivationSnapshot) -> bool {
     let middleware = activation
         .middleware_chain
         .iter_mut()
         .flat_map(|chain| chain.occurrences.iter_mut())
-        .map(|occurrence| &mut occurrence.provision.plugins);
+        .flat_map(|occurrence| {
+            [
+                &mut occurrence.provision.plugins,
+                &mut occurrence.middleware.provision.plugins,
+            ]
+        });
     let mut changed = false;
     for plugins in
         std::iter::once(&mut activation.registered_tool.provision.plugins).chain(middleware)
@@ -184,9 +191,10 @@ fn remove_pinned_installation_parameters(activation: &mut ToolActivationSnapshot
     changed
 }
 
-/// Removes a user's verified claims from every caller of a stored invocation request, and the
-/// installation parameters from the batch request of a processor. Returns whether the request
-/// changed.
+/// Removes a user's verified claims from every caller of a stored invocation request, the
+/// parameters of the processor installations that an external tool invocation's activation pins,
+/// and the installation parameters from the batch request of a processor. Returns whether the
+/// request changed.
 fn remove_claims_from_invocation(
     payload: &mut StoredAgentInvocationPayload,
 ) -> Result<bool, String> {
@@ -194,9 +202,17 @@ fn remove_claims_from_invocation(
         StoredAgentInvocationPayload::ManualUpdate { requester } => Ok(requester.remove_claims()),
         StoredAgentInvocationPayload::AgentInitialization { caller, .. }
         | StoredAgentInvocationPayload::AgentMethod { caller, .. }
-        | StoredAgentInvocationPayload::ExternalTool { caller, .. }
         | StoredAgentInvocationPayload::LoadSnapshot { caller, .. }
         | StoredAgentInvocationPayload::SaveSnapshot { caller } => Ok(caller.remove_claims()),
+        // An external tool invocation stores the tool's activation, as a standalone tool's `create`
+        // entry does.
+        StoredAgentInvocationPayload::ExternalTool {
+            caller, activation, ..
+        } => {
+            let caller = caller.remove_claims();
+            let pinned = remove_pinned_installation_parameters(activation);
+            Ok(caller || pinned)
+        }
         // The batch of an oplog processor whose own oplog is processed. Its `config` holds the
         // parameters of that processor's installation.
         StoredAgentInvocationPayload::ProcessOplogEntries {
