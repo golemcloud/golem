@@ -16049,6 +16049,49 @@ async fn live_bootstrap_cursor_replays_a_partial_block_then_goes_live_locally() 
     assert!(!main.is_live_published());
 }
 
+/// The core initializer of a never-live owner that makes a durable call after its recorded
+/// block reaches the end of its history: the bootstrap cursor ends the replay with
+/// `Interrupted { NeverLive }` and does not publish Live, so the call never executes.
+#[test]
+async fn never_live_bootstrap_cursor_ends_at_its_tail_without_going_live() {
+    let oplog = oplog_of(history_with_bootstrap_block()).await;
+    let bootstrap = ReplayState::new_for_bootstrap(
+        test_agent_id(),
+        oplog.clone() as Arc<dyn Oplog>,
+        crate::durable_host::tool::operation::OwnerToolOperations::new(),
+        &DeletedRegions::default(),
+        OplogIndex::from_u64(3),
+        OplogIndex::from_u64(5),
+        BootstrapTail::Live,
+        true,
+    )
+    .await
+    .expect("failed to build bootstrap cursor");
+
+    let claimed = claim_and_resolve(&bootstrap, HostFunctionName::MonotonicClockNow).await;
+    let outcome = bootstrap
+        .claim_start_or_replay_end(StartClaim::unowned(
+            &HostFunctionName::MonotonicClockResolution,
+            &DurableFunctionType::ReadLocal,
+        ))
+        .await
+        .unwrap();
+    let switched = bootstrap.finish_bootstrap_replay().await;
+
+    assert_eq!(claimed, (4, 5));
+    assert!(matches!(outcome, ReplayStartClaimOutcome::ReplayEnded));
+    assert!(
+        matches!(
+            switched,
+            Err(WorkerExecutorError::Interrupted {
+                kind: InterruptKind::NeverLive
+            })
+        ),
+        "{switched:?}"
+    );
+    assert!(!bootstrap.is_live_published());
+}
+
 #[test]
 fn unclosed_abandoned_starts_diverge_at_the_lowest_open_index() {
     let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 1));
