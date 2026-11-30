@@ -55,6 +55,8 @@ pub struct ConfigFieldPlan {
 pub struct ConfigLayer {
     pub origin: ConfigOrigin,
     pub value: Value,
+    /// Component/template inputs can supply fields for several owners.
+    pub project_to_owner: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -253,7 +255,14 @@ impl ConfigSchemaResolution for ConfigSchema {
         schema.validate(code_origin)?;
         catalogs.validate()?;
         for layer in layers {
-            validate_fills(&layer.value, &[], &schema.fields, &layer.origin, catalogs)?;
+            validate_fills(
+                &layer.value,
+                &[],
+                &schema.fields,
+                &layer.origin,
+                catalogs,
+                layer.project_to_owner,
+            )?;
         }
         for field in &schema.fields {
             for length in 1..field.path.len() {
@@ -498,12 +507,13 @@ fn field_fill(
     }
 }
 
-fn validate_fills(
+pub(crate) fn validate_fills(
     value: &Value,
     path: &[String],
     fields: &[ConfigFieldSchema],
     origin: &ConfigOrigin,
     catalogs: &ConfigCatalogSources,
+    project_to_owner: bool,
 ) -> Result<(), ConfigError> {
     if fields.iter().any(|field| field.path == path) {
         return Ok(());
@@ -513,7 +523,7 @@ fn validate_fills(
         if catalog_kind(&value) != ConfigCatalogKind::Static {
             return Err(origin.error("a whole-group selection must refer to an ordinary group"));
         }
-        return validate_fills(&value, path, fields, &source, catalogs);
+        return validate_fills(&value, path, fields, &source, catalogs, project_to_owner);
     }
     let object = value
         .as_object()
@@ -525,9 +535,19 @@ fn validate_fills(
             .iter()
             .any(|field| field.path.starts_with(&child_path))
         {
+            if project_to_owner {
+                continue;
+            }
             return Err(origin.child(key).error("unknown config field"));
         }
-        validate_fills(child, &child_path, fields, &origin.child(key), catalogs)?;
+        validate_fills(
+            child,
+            &child_path,
+            fields,
+            &origin.child(key),
+            catalogs,
+            project_to_owner,
+        )?;
     }
     Ok(())
 }
@@ -726,8 +746,76 @@ fn merge_config(
     }
     origins.retain(|key, _| !key.starts_with(path));
     record_origins(&layer, path, origin, origins);
-    let layer = evaluate(&layer, origin)?;
-    let value = schema.descriptor_json(ty, layer, true, origin, Some(catalogs))?;
+    let mut value = layer;
+    let mut resolve_member = |ty: &SchemaType, member: &mut Value, segments: &[&str]| {
+        let mut child_path = path.to_vec();
+        child_path.extend(segments.iter().map(|segment| (*segment).to_string()));
+        let child_origin = segments
+            .iter()
+            .fold(origin.clone(), |origin, segment| origin.child(segment));
+        *member = merge_config(
+            schema,
+            ty,
+            None,
+            member.take(),
+            &child_path,
+            &child_origin,
+            origins,
+            catalogs,
+            evaluate,
+        )?;
+        Ok::<_, ConfigError>(())
+    };
+    match (ty, &mut value) {
+        (SchemaType::Tuple { elements, .. }, Value::Array(array)) => {
+            for (index, (ty, member)) in elements.iter().zip(array).enumerate() {
+                resolve_member(ty, member, &[&index.to_string()])?;
+            }
+        }
+        (
+            SchemaType::Map {
+                key,
+                value: member_type,
+                ..
+            },
+            Value::Array(entries),
+        ) => {
+            for (index, entry) in entries.iter_mut().enumerate() {
+                if let Some(pair) = entry.as_array_mut() {
+                    for (position, (ty, member)) in [key.as_ref(), member_type.as_ref()]
+                        .into_iter()
+                        .zip(pair)
+                        .enumerate()
+                    {
+                        resolve_member(ty, member, &[&index.to_string(), &position.to_string()])?;
+                    }
+                }
+            }
+        }
+        (SchemaType::Variant { cases, .. }, Value::Object(object)) => {
+            for case in cases {
+                if let (Some(ty), Some(member)) = (&case.payload, object.get_mut(&case.name)) {
+                    resolve_member(ty, member, &[&case.name])?;
+                }
+            }
+        }
+        (SchemaType::Result { spec, .. }, Value::Object(object)) => {
+            for (key, ty) in [("ok", &spec.ok), ("err", &spec.err)] {
+                if let (Some(ty), Some(member)) = (ty, object.get_mut(key)) {
+                    resolve_member(ty, member, &[key])?;
+                }
+            }
+        }
+        _ => {
+            value = schema.descriptor_json(
+                ty,
+                evaluate(&value, origin)?,
+                true,
+                origin,
+                Some(catalogs),
+            )?;
+        }
+    }
     if !contains_secret(graph, ty, &mut HashSet::new()) {
         let decoded = from_json_value(graph, ty, &value)
             .map_err(|error| origin.error(format!("invalid supplied config value: {error}")))?;
