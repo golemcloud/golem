@@ -27,7 +27,7 @@ interface CorpusRow {
 
 const corpus = JSON.parse(
   readFileSync(
-    new URL("../../../test-data/config-conformance/types.json", import.meta.url),
+    new URL("../../../test-data/schema-conformance/types-v1.json", import.meta.url),
     "utf8",
   ),
 ) as {
@@ -308,18 +308,38 @@ describe("native Effect type/value corpus", () => {
     expect(Object.keys(nativeValues).sort()).toEqual(corpus.values.map((row) => row.id).sort())
   })
 
-  it.each(Object.keys(authored))("%s exports the independently expected config schema", (name) => {
-    const compiled = Effect.runSync(
-      Config.compileConfig({ setting: Config.static(authored[name]) }, name),
+  it.each(Object.keys(authored))(
+    "%s exports the independently expected ordinary schema",
+    (name) => {
+      const codec = Effect.runSync(compile(authored[name]))
+      const expected: SchemaGraph = {
+        defs: new Map(corpus.defs.map((def) => [def.id, { body: expectedType(def.body) }])),
+        root: expectedType(corpus.types[name]),
+      }
+      expect(schemaGraphsEquivalent(schemaGraphFromWit(codec.schemaGraph), expected)).toBe(true)
+    },
+  )
+
+  describe("config consumer", () => {
+    it.each(Object.keys(authored))(
+      "%s exports the independently expected config schema",
+      (name) => {
+        const compiled = Effect.runSync(
+          Config.compileConfig({ setting: Config.static(authored[name]) }, name),
+        )
+        const expected: SchemaGraph = {
+          defs: new Map(corpus.defs.map((def) => [def.id, { body: expectedType(def.body) }])),
+          root: expectedType(corpus.types[name]),
+        }
+        expect(schemaGraphsEquivalent(compiled.leaves[0].declarationGraph, expected)).toBe(true)
+        expect(
+          schemaGraphsEquivalent(
+            schemaGraphFromWit(compiled.leaves[0].codec.schemaGraph),
+            expected,
+          ),
+        ).toBe(true)
+      },
     )
-    const expected: SchemaGraph = {
-      defs: new Map(corpus.defs.map((def) => [def.id, { body: expectedType(def.body) }])),
-      root: expectedType(corpus.types[name]),
-    }
-    expect(schemaGraphsEquivalent(compiled.leaves[0].declarationGraph, expected)).toBe(true)
-    expect(
-      schemaGraphsEquivalent(schemaGraphFromWit(compiled.leaves[0].codec.schemaGraph), expected),
-    ).toBe(true)
   })
 
   it.each(corpus.values)("$id encodes/decodes the independently authored native value", (row) => {
