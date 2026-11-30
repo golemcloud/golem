@@ -3494,16 +3494,17 @@ admission and write pressure recovery apply. APFS volumes in one container share
 so byte targets are approximate. Object counts are synthetic and very large, so object targets
 always pass. `Temporary` and `Directory` do not use this pressure recovery.
 
-On macOS, the local `golem server run` command defaults to `Apfs` at `<data_dir>/agents` and
-`Enabled` filesystem snapshots. No filesystem TOML or environment settings are needed. The
+On macOS, the local `golem server run` command defaults to `Apfs` at `<data_dir>/agents`.
+Filesystem snapshots are enabled by default for this native macOS local server. Other server
+defaults disable them. Set `filesystem_snapshots.enabled = true` or
+`GOLEM__FILESYSTEM_SNAPSHOTS__ENABLED=true` to enable them elsewhere. The
 `--agent-filesystem-root` option changes the default root. The filesystem settings are part of
-the server configuration, as `worker_executor.filesystem_storage` and
-`worker_executor.filesystem_snapshots` in the `--config` file or in the
-`GOLEM__WORKER_EXECUTOR__` environment variables, and `cli/golem/src/config.rs` applies the platform
-defaults as the lowest layer above the defaults. Standalone executors and local
-servers on other platforms keep disabled snapshots by default. To choose `Directory` or `Temporary`
-on macOS, also set `filesystem_snapshots.type = "Disabled"`. An agent still needs a snapshotting
-policy. Without a configured `repository_key`, the local server generates a 64-byte repository key
+the server configuration, as `advanced.worker_executor.filesystem_storage` and
+`filesystem_snapshots` in the `--config` file or in the
+`GOLEM_ADVANCED__WORKER_EXECUTOR__FILESYSTEM_STORAGE__*` and `GOLEM__FILESYSTEM_SNAPSHOTS__*` environment variables, and `cli/golem/src/config/mod.rs` applies the platform
+defaults as the lowest layer above the defaults. To choose `Directory` or `Temporary`, explicitly set
+`filesystem_snapshots.enabled = false`. An agent still needs a snapshotting
+policy. With snapshots enabled and no configured `repository_key`, the local server generates a 64-byte repository key
 and stores its 128 hex characters in `<data_dir>/filesystem-snapshots.repository-key`, with permissions
 `0600` on Unix. Later starts use the retained repository key. A configured key takes precedence.
 Without one, a corrupt retained repository key prevents startup and is not replaced. The snapshot
@@ -4375,8 +4376,16 @@ state. Historical host indexes and processor checkpoints are excluded so snapsho
 grow with source history. Reconstruction reuses this snapshot rather than current source metadata, even
 when the plugin is no longer attached. Both local and remote ambiguous failures retain the recorded
 target: a missing response does not prove that admission failed. Confirmation clears the snapshot
-but retains `source_component_revision`; public rendering resolves the installation at that revision,
-even after an update removes it. Request equality still compares the full delivered request; it has no processor-specific exemption.
+but retains `source_component_revision`; public rendering resolves an agent's installation at that
+revision even after an update removes it. Standalone owners instead select installations from the
+full activation pinned in `Create.standalone_tool`: tool list then middleware occurrence lists,
+distinct grants with the first descriptor and parameters winning. New batches and locality recovery
+use that pin without component-plugin lookup; status sets record membership only. Pending execution
+also derives from the returned owner's winning Create pin, so Create-before-Pending recovery never
+rediscovers activation. Public standalone Create and confirmed checkpoints use the pin internally
+without exposing activation or secrets. Hosted entries stay with their agent's processors, and
+standalone activate/deactivate is refused. Request equality still compares the full delivered request;
+it has no processor-specific exemption.
 The batch caller is part of that request: the installed plugin's `installed_by` account as original
 and the source agent as immediate, both pinned by the delivery snapshot. The first batch also
 creates the processor owner, so its caller is the owner's recorded creator.
