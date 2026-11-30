@@ -145,11 +145,20 @@ async fn reserve_and_commit_tokens(
     .ok_or_else(|| anyhow!("expected return value"))
 }
 
+macro_rules! quota_reservation_test {
+    ($($case:item)*) => {
+        $(
+            #[test]
+            #[tracing::instrument]
+            #[timeout("4m")]
+            $case
+        )*
+    };
+}
+
+quota_reservation_test! {
 /// Reserve `amount` units and commit the exact amount back.  The agent should
 /// return the reserved and committed amounts as a record.
-#[test]
-#[tracing::instrument]
-#[timeout("4m")]
 async fn reserve_and_commit_succeeds(
     deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
@@ -181,9 +190,6 @@ async fn reserve_and_commit_succeeds(
     Ok(())
 }
 
-#[test]
-#[tracing::instrument]
-#[timeout("4m")]
 async fn metered_agent_keeps_capacity_across_bounded_batch_renewals(
     deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
@@ -196,8 +202,9 @@ async fn metered_agent_keeps_capacity_across_bounded_batch_renewals(
     let agent_id = agent_key!("QuotaApi", "bounded-batch-renewal");
     let component = start_quota_agent(&user, &env.id, &agent_id).await?;
 
-    // The manager grants a baseline of 50. After spending 40, the executor must
-    // renew to reserve 35; that demand earns 52, of which 17 remain after commit.
+    // The shard manager grants a baseline of 50. After the executor spends 40,
+    // it must renew to reserve 35. The shard manager grants 52 on that renewal.
+    // The executor has 17 units left after commit.
     // The final reservation of 22 also needs a renewal. Reacquisition alone
     // cannot recover unused capacity from a prior grant.
     futures::stream::iter([Ok(40u64), Ok(35), Ok(22)])
@@ -232,6 +239,7 @@ async fn metered_agent_keeps_capacity_across_bounded_batch_renewals(
         "after committing 97 units, the metered agent cannot reserve 4 more"
     );
     Ok(())
+}
 }
 
 /// Reserve `amount` and commit less than reserved.  The unused capacity should

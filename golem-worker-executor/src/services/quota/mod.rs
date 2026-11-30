@@ -433,6 +433,10 @@ fn can_grant_reservation(now: Instant, expires_at: Instant) -> bool {
     now < expires_at
 }
 
+fn needs_periodic_renewal(now: Instant, expires_at: Instant, threshold: Duration) -> bool {
+    !can_grant_reservation(now, expires_at) || expires_at.duration_since(now) < threshold
+}
+
 pub struct GrpcQuotaService {
     client: Arc<dyn ShardManager>,
     endpoint: ExecutorEndpoint,
@@ -611,6 +615,7 @@ impl GrpcQuotaService {
         // that time spent waiting is correctly reflected in ordering.
         let waiters: Vec<Waiter> = std::mem::take(&mut slot.waiters)
             .into_iter()
+            .filter(|w| !w.tx.is_closed())
             .map(|w| (w.priority(), w))
             .sorted_unstable_by(|(a, _), (b, _)| b.total_cmp(a))
             .map(|(_, w)| w)
@@ -626,7 +631,9 @@ impl GrpcQuotaService {
             if let Some(reservation) =
                 Self::try_grant(lease, key, waiter.amount, resource_definition_id)
             {
-                let _ = waiter.tx.send(WaiterOutcome::Granted(reservation));
+                if waiter.tx.send(WaiterOutcome::Granted(reservation)).is_err() {
+                    lease.remaining += waiter.amount;
+                }
             } else {
                 let estimated_wait_time =
                     Self::estimated_wait(waiter.amount, total_available, &resource_limit);
@@ -814,26 +821,19 @@ impl GrpcQuotaService {
 
             for (key, slot_mutex) in &entries_to_renew {
                 let slot = slot_mutex.inner.lock().await;
+                let now = Instant::now();
                 match &slot.lease {
-                    TrackedLease::Bounded(b) => {
-                        let now = Instant::now();
-                        if can_grant_reservation(now, b.expires_at)
-                            && b.expires_at.duration_since(now) >= self.renewal_threshold
-                        {
-                            continue; // Plenty of time left — skip until closer to expiry.
-                        }
+                    TrackedLease::Bounded(b)
+                        if needs_periodic_renewal(now, b.expires_at, self.renewal_threshold) =>
+                    {
                         bounded_to_renew.push((key.clone(), slot_mutex.clone()));
                     }
-                    TrackedLease::Unlimited(u) => {
-                        let now = Instant::now();
-                        if can_grant_reservation(now, u.expires_at)
-                            && u.expires_at.duration_since(now) >= self.renewal_threshold
-                        {
-                            continue;
-                        }
+                    TrackedLease::Unlimited(u)
+                        if needs_periodic_renewal(now, u.expires_at, self.renewal_threshold) =>
+                    {
                         unlimited_to_renew.push((key.clone(), slot_mutex.clone()));
                     }
-                    TrackedLease::Lost => continue,
+                    _ => {}
                 }
             }
 
@@ -842,32 +842,40 @@ impl GrpcQuotaService {
             // results. This prevents concurrent try_reserve/commit/notify_demand
             // from modifying state between when we snapshot it and when we write
             // the new allocation back.
-            if !bounded_to_renew.is_empty() {
-                let mut locked: Vec<(ResourceKey, tokio::sync::MutexGuard<LeaseInner>)> =
-                    Vec::with_capacity(bounded_to_renew.len());
-                for (key, entry) in &bounded_to_renew {
-                    locked.push((key.clone(), entry.inner.lock().await));
-                }
+            let mut locked = Vec::with_capacity(bounded_to_renew.len());
+            for (key, entry) in &bounded_to_renew {
+                locked.push((key, entry.inner.lock().await));
+            }
 
-                let mut batch: Vec<BatchRenewalEntry> = Vec::with_capacity(locked.len());
-                for (_, slot) in &locked {
-                    if let TrackedLease::Bounded(b) = &slot.lease {
-                        batch.push(BatchRenewalEntry {
-                            resource_definition_id: b.resource_definition_id,
-                            epoch: b.epoch.0,
-                            unused: b.remaining,
-                            pending_reservations: slot
-                                .waiters
-                                .iter()
-                                .map(|w| PendingReservation {
-                                    amount: w.amount,
-                                    priority: w.priority(),
-                                })
-                                .collect(),
-                        });
+            let now = Instant::now();
+            let (destinations, batch): (Vec<_>, Vec<_>) = locked
+                .into_iter()
+                .filter_map(|(key, slot)| {
+                    let TrackedLease::Bounded(b) = &slot.lease else {
+                        return None;
+                    };
+                    if !needs_periodic_renewal(now, b.expires_at, self.renewal_threshold) {
+                        return None;
                     }
-                }
+                    let request = BatchRenewalEntry {
+                        resource_definition_id: b.resource_definition_id,
+                        epoch: b.epoch.0,
+                        unused: b.remaining,
+                        pending_reservations: slot
+                            .waiters
+                            .iter()
+                            .map(|w| PendingReservation {
+                                amount: w.amount,
+                                priority: w.priority(),
+                            })
+                            .collect(),
+                    };
+                    let destination = (key, b.expires_at, b.resource_definition_id, slot);
+                    Some((destination, request))
+                })
+                .unzip();
 
+            if !batch.is_empty() {
                 let rpc_result = self
                     .client
                     .batch_renew_quota_leases(self.endpoint, batch)
@@ -875,13 +883,9 @@ impl GrpcQuotaService {
 
                 match rpc_result {
                     Ok(results) => {
-                        for ((key, mut slot), result) in locked.into_iter().zip(results) {
-                            let (expires_at, resource_definition_id) =
-                                if let TrackedLease::Bounded(b) = &slot.lease {
-                                    (b.expires_at, b.resource_definition_id)
-                                } else {
-                                    continue;
-                                };
+                        for ((key, expires_at, resource_definition_id, mut slot), result) in
+                            destinations.into_iter().zip(results)
+                        {
                             match result {
                                 Ok(new_lease) => {
                                     if let QuotaLease::Bounded {
@@ -899,7 +903,7 @@ impl GrpcQuotaService {
                                         );
                                     }
                                     slot.lease = Self::from_quota_lease(&new_lease);
-                                    self.process_waiters(&mut slot, &key);
+                                    self.process_waiters(&mut slot, key);
                                 }
                                 Err(QuotaError::LeaseNotFound(_) | QuotaError::StaleEpoch(_)) => {
                                     tracing::warn!(
@@ -922,6 +926,7 @@ impl GrpcQuotaService {
                         }
                     }
                     Err(err) => {
+                        drop(destinations);
                         tracing::error!(error = %err, "batch_renew_quota_leases failed entirely");
                     }
                 }
