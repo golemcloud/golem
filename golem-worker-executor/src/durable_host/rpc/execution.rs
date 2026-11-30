@@ -80,8 +80,10 @@ pub fn classify_rpc_error(err: &InternalRpcError) -> HostFailureKind {
     }
 }
 
-/// Splits the result of a remote step that does not retry in the call: a permanent refusal is
-/// the call's result, and a transient failure traps the call, which a repair retries.
+/// Splits the final result of a remote step that admits work at the target: a permanent refusal
+/// is the call's result, and a transient failure traps the call and leaves its `Start` incomplete.
+/// A transient failure may come after the target committed the work, so it is never recorded as
+/// the call's result; a repair sends the work again with the same idempotency key.
 pub fn permanent_refusal<Pair: HostPayloadPair, T>(
     handle: &mut DurableCallSession<Pair, Cancellable>,
     result: Result<T, InternalRpcError>,

@@ -16,7 +16,9 @@
 //! its ID. Rebuilding, reading and dropping a handle are local. `status`, `await` and `cancel`
 //! are durable remote calls that the target authorizes; their recorded results replay without
 //! contacting the target. An operational failure, such as an unreachable target or an
-//! unestablished owner, traps and leaves the call's `Start` incomplete for repair.
+//! unestablished owner, is retried in the call under the agent's retry policy: the operations
+//! locate the invocation by its ID and never admit work, so asking again is safe. Once the
+//! retries are exhausted, the failure traps and leaves the call's `Start` incomplete for repair.
 
 use super::values::{deliver_rpc_result, invoke_and_await_response_to_wire};
 use super::{
@@ -28,6 +30,7 @@ use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::concurrent::Cancellable;
 use crate::durable_host::concurrent::DurableCallSession;
 use crate::durable_host::concurrent::reserve_invocation_id_before_await;
+use crate::durable_host::durability::{HostFailureKind, InternalRetryResult};
 use crate::durable_host::with_import_access;
 use crate::preview2::golem::agent::host::HostInvocation;
 use crate::preview2::golem::agent::host::HostInvocationWithStore;
@@ -42,6 +45,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
 };
 use golem_common::model::InvocationId;
 use golem_common::model::OwnedInvocationId;
+use golem_common::model::RetryContext;
 use golem_common::model::oplog::host_functions::{
     GolemRpcInvocationAwait, GolemRpcInvocationCancel, GolemRpcInvocationStatus,
 };
@@ -235,8 +239,9 @@ where
     )
 }
 
-/// Asks the target about the invocation and returns the result to record. An interrupt and an
-/// operational failure trap the call.
+/// Asks the target about the invocation and returns the result to record. An operational failure
+/// asks again after the retry policy's delay; an interrupt, and an operational failure that
+/// outlasts the retries, trap the call.
 async fn observe_outcome<U, Ctx, Pair, T>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     handle: &mut DurableCallSession<Pair, Cancellable>,
@@ -249,9 +254,38 @@ where
     Ctx: WorkerCtx,
     Pair: HostPayloadPair,
 {
-    match observe(accessor, id, operation, handle.agent_auth_ctx().clone()).await {
-        Ok(observed) => split(observed).map_err(|error| handle.trap(error)),
-        Err(interrupt) => Err(handle.trap(interrupt)),
+    let properties = RetryContext::custom(operation_verb(operation), &format!("invocation://{id}"));
+    let observed = loop {
+        let observed = observe(accessor, id, operation, handle.agent_auth_ctx().clone())
+            .await
+            .map_err(|interrupt| handle.trap(interrupt))?;
+        let operational_failure =
+            matches!(&observed, Err(error) if recorded_refusal(error).is_none());
+        let retry = operational_failure
+            && handle
+                .try_trigger_retry_or_loop_context(
+                    accessor,
+                    accessor.getter(),
+                    &observed,
+                    |_| HostFailureKind::Transient,
+                    properties.clone(),
+                )
+                .await?
+                == InternalRetryResult::RetryInternally;
+        if !retry {
+            break observed;
+        }
+    };
+    split(observed).map_err(|error| handle.trap(error))
+}
+
+/// The verb of a handle operation in the properties that the retry policy matches.
+fn operation_verb(operation: InvocationHandleOperation) -> &'static str {
+    match operation {
+        InvocationHandleOperation::Status => "invocation-status",
+        InvocationHandleOperation::Await => "invocation-await",
+        InvocationHandleOperation::Cancel => "invocation-cancel",
+        InvocationHandleOperation::Unspecified => "invocation-handle",
     }
 }
 

@@ -15,12 +15,18 @@
 //! `wasm-rpc.trigger`: invokes a remote method without awaiting its result. The call returns the
 //! invocation's handle once the target has durably accepted the invocation, and its `End`
 //! records the invocation's final ID, so replay rebuilds the handle without contacting the
-//! target.
+//! target. The `End` records an error only when no invocation was admitted: the target refused
+//! it, or the preparation of an ephemeral target failed. A transient failure of the dispatch may
+//! come after the target committed the invocation, so it is never recorded: once the call's
+//! retries are exhausted, the call traps and leaves the `Start` incomplete. A repair, which the
+//! retry policy or a resume of the agent allows, sends the invocation again with the same
+//! idempotency key.
 
 use super::execution::classify_rpc_error;
 use super::{
     CallResolution, InvocationEntry, RemoteCall, RpcCall, RpcCallKind, RpcCallOpening,
-    WasmRpcEntry, activate_known_target, interruptible, open_rpc_call, rpc_span_finished,
+    WasmRpcEntry, activate_known_target, interruptible, open_rpc_call, permanent_refusal,
+    rpc_span_finished,
 };
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::concurrent::{Cancellable, DurableCallSession, finish_span_in_memory};
@@ -137,8 +143,8 @@ fn accepted<U: Send + 'static, Ctx: WorkerCtx>(
 }
 
 /// Delivers the invocation to the target with the call's idempotency key and returns its final
-/// ID once the target accepted it. A durable target is pinned to the incarnation the client
-/// knows.
+/// ID once the target accepted it, or the target's permanent refusal. A durable target is pinned
+/// to the incarnation the client knows. A transient failure that outlasts the retries traps.
 async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     handle: &mut TriggerCall,
@@ -171,5 +177,5 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
             InternalRetryResult::RetryInternally => continue,
         }
     };
-    Ok(result.map(|()| call.final_id(fingerprint)))
+    Ok(permanent_refusal(handle, result)?.map(|()| call.final_id(fingerprint)))
 }

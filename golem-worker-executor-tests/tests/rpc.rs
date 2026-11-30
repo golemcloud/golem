@@ -78,6 +78,7 @@ mod input_gc;
 mod interrupted_open_input_session;
 mod kept_handle_deleting_child;
 mod replay_barrier_probe;
+mod transient_remote_failures;
 mod websocket_crash_probe;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);

@@ -3055,7 +3055,16 @@ repairs, retain admission without re-authorizing.
 `trigger` and `schedule` (`golem::rpc::wasm-rpc`) return an `invocation` handle only after the
 target durably accepts the invocation; their `End` records the accepted invocation ID
 (`GolemRpcInvocationAccepted`), and completed replay rebuilds the handle from that ID without
-contacting the target. The handle's own operations live in `durable_host/rpc/invocation/mod.rs`.
+contacting the target. The `End` records an error only when no invocation was admitted: a
+permanent refusal, or an exhausted failure to prepare an ephemeral `trigger` target (preparation
+never starts execution). A transient failure of the dispatch may come after the target committed
+the invocation, so it is never recorded: `trigger` retries it in the call, and once the retries
+are exhausted it traps (`permanent_refusal`) and leaves the `Start` incomplete; `schedule` traps
+at once. The in-call retries and the trap share one retry state (the trap's `retry_from`), so a
+policy that the in-call retries exhausted stays exhausted and the calling agent fails; a repair,
+when a trap policy or a resume allows one, sends the same key. The guest never gets an error for
+an invocation that the target holds. The handle's own operations live in
+`durable_host/rpc/invocation/mod.rs`.
 `get`, `id` and dropping a handle are local and record nothing; dropping a handle, or
 abandoning its `await`, releases only the observation and never cancels the invocation.
 `status` and `await` are `ReadRemote` calls (`golem::rpc::invocation`), so replay returns the
@@ -3064,7 +3073,10 @@ Repairing an incomplete handle call sends the same ID-addressed request again an
 resubmits the invocation: an incomplete `await` attaches to the same existing invocation, and a
 repaired `cancel` that the first attempt already withdrew answers `false`. The target
 authorizes every handle operation (recorded immediate caller or management permission) before
-it discloses the invocation; an operational failure traps and leaves the `Start` incomplete.
+it discloses the invocation. An operational failure (an unreachable or rerouted target, an
+unestablished owner) is asked again in the call under the agent's retry policy, which appends an
+in-call retry `Error` (with `retrying_start_index`) per attempt; once the retries are exhausted it
+traps and leaves the `Start` incomplete. It is never recorded as the call's answer.
 
 ### Pending RPC waits and proactive suspension
 `OwnerExecution` shares one `OwnerSuspension` authority across the primary, entity and native

@@ -127,8 +127,8 @@ declare module 'golem:agent/host@2.0.0' {
      * Withdraws the invocation if it has not started yet, and returns `true`.
      * Returns `false` when the invocation already finished or was already cancelled,
      * and fails with `cannot-cancel-running` when it is running. A cancel that the
-     * caller repeats after a crash, before its first answer was recorded, returns
-     * `false` when that first attempt withdrew the invocation.
+     * host sends again after a crash or a transient failure, before its first answer
+     * was recorded, returns `false` when that first attempt withdrew the invocation.
      * @throws RpcError
      */
     cancel(): Promise<boolean>;

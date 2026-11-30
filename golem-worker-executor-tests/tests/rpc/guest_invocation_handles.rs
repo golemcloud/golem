@@ -35,12 +35,12 @@ inherit_test_dep!(
 const PENDING_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(50);
-const HANDLE_AWAIT: &str = "golem::rpc::invocation::await";
+pub const HANDLE_AWAIT: &str = "golem::rpc::invocation::await";
 const HANDLE_STATUS: &str = "golem::rpc::invocation::status";
 const SCHEDULE: &str = "golem::rpc::wasm-rpc::schedule";
 
 #[derive(Debug, Clone, PartialEq, FromSchema)]
-enum RpcCallOutcome {
+pub enum RpcCallOutcome {
     Ok,
     Denied { details: String },
     NotFound { details: String },
@@ -52,7 +52,7 @@ enum RpcCallOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, FromSchema)]
-enum HandleAnswer {
+pub enum HandleAnswer {
     Status { status: String },
     Value { value: u64 },
     Unit,
@@ -313,7 +313,7 @@ impl Fixture {
     }
 }
 
-fn starts_of(oplog: &[PublicOplogEntryWithIndex], function: &str) -> Vec<OplogIndex> {
+pub fn starts_of(oplog: &[PublicOplogEntryWithIndex], function: &str) -> Vec<OplogIndex> {
     oplog
         .iter()
         .filter_map(|entry| {
@@ -331,7 +331,7 @@ fn accepted(oplog: &[PublicOplogEntryWithIndex], method: &str) -> bool {
     })
 }
 
-fn ends_of(oplog: &[PublicOplogEntryWithIndex], start: OplogIndex) -> usize {
+pub fn ends_of(oplog: &[PublicOplogEntryWithIndex], start: OplogIndex) -> usize {
     oplog
         .iter()
         .filter(
@@ -382,7 +382,7 @@ fn started_invocation_ids(oplog: &[PublicOplogEntryWithIndex], method: &str) -> 
         .collect()
 }
 
-fn started(oplog: &[PublicOplogEntryWithIndex], method: &str) -> Vec<OplogIndex> {
+pub fn started(oplog: &[PublicOplogEntryWithIndex], method: &str) -> Vec<OplogIndex> {
     oplog
         .iter()
         .filter_map(|entry| match &entry.entry {
