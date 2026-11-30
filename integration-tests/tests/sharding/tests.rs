@@ -927,16 +927,46 @@ impl DepsOps for EnvBasedTestDependencies {
     }
 
     async fn clean_shard_manager_state(&self) {
-        // Test dependencies keep the shard manager's state in its own SQLite database, whatever
-        // database the other services use.
-        let sqlite_files = [
-            "shard_manager.db",
-            "shard_manager.db-shm",
-            "shard_manager.db-wal",
-        ];
+        match self.rdb().info() {
+            DbInfo::Sqlite(_) => {
+                let sqlite_files = [
+                    "shard_manager.db",
+                    "shard_manager.db-shm",
+                    "shard_manager.db-wal",
+                ];
 
-        for file in sqlite_files {
-            let _ = tokio::fs::remove_file(self.temp_directory().join("sqlite").join(file)).await;
+                for file in sqlite_files {
+                    let _ = tokio::fs::remove_file(self.temp_directory().join("sqlite").join(file))
+                        .await;
+                }
+            }
+            DbInfo::Postgres(pg) => {
+                let pool = sqlx::PgPool::connect(&pg.public_connection_string())
+                    .await
+                    .expect("Failed to connect to Postgres");
+                sqlx::query("DELETE FROM golem_shard_manager.shard_manager_state")
+                    .execute(&pool)
+                    .await
+                    .expect("Failed to clean shard_manager_state");
+                let _ = sqlx::query("DELETE FROM golem_shard_manager.quota_leases")
+                    .execute(&pool)
+                    .await;
+                let _ = sqlx::query("DELETE FROM golem_shard_manager.quota_resources")
+                    .execute(&pool)
+                    .await;
+                // The local-mode mirror of the shard state; assignments first, because of
+                // the foreign key.
+                let _ = sqlx::query("DELETE FROM golem_shard_manager.shard_assignments")
+                    .execute(&pool)
+                    .await;
+                let _ = sqlx::query("DELETE FROM golem_shard_manager.executor_leases")
+                    .execute(&pool)
+                    .await;
+                pool.close().await;
+            }
+            DbInfo::Mysql(_) => {
+                panic!("Mysql is not supported in sharding tests");
+            }
         }
     }
 }
