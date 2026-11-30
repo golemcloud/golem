@@ -113,7 +113,8 @@ A restore does **not** run the constructor passed to `Implement`: whatever it di
 ```go
 agent.OnRestore(func(ic *golem.InitContext[session.ID, state, golem.NoConfig], s *state) error {
     // rebuild runtime-only fields of s, e.g. from ic.ID().User;
-    // ic also has AgentID(), Caller() and Config()
+    // ic also has AgentID(), Config() and Caller(); during a restore,
+    // Caller() returns the agent itself, not the creator
     return nil
 })
 ```
