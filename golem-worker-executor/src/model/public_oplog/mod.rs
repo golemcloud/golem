@@ -133,8 +133,11 @@ pub struct PublicOplogSearchResult<E = PublicOplogEntryWithIndex> {
 }
 
 /// The public form of the raw oplog entries. `claims` says whether the callers of the public
-/// entries hold the users' verified claims. A stored payload of the entry that does not read gives
-/// [`PublicEntryError::Unreadable`] at `oplog_index`.
+/// entries hold the users' verified claims. Standalone Create projections and checkpoints need
+/// `pinned_plugins` from the owner's persisted activation. A range-scoped reader must authorize
+/// the Create index before disclosing those descriptors, even if it already resolved the owner.
+/// A stored payload of the entry that does not read gives [`PublicEntryError::Unreadable`] at
+/// `oplog_index`.
 #[async_trait]
 pub trait PublicOplogEntryOps: Sized {
     async fn from_oplog_entry(
@@ -149,6 +152,7 @@ pub trait PublicOplogEntryOps: Sized {
         agent_type: Option<&AgentTypeName>,
         component_revision: ComponentRevision,
         claims: ClaimVisibility,
+        pinned_plugins: Option<&[InstalledPlugin]>,
     ) -> Result<Self, PublicEntryError> {
         Self::from_enrichment_entry(
             oplog_index,
@@ -162,6 +166,7 @@ pub trait PublicOplogEntryOps: Sized {
             agent_type,
             component_revision,
             claims,
+            pinned_plugins,
         )
         .await
     }
@@ -178,6 +183,7 @@ pub trait PublicOplogEntryOps: Sized {
         agent_type: Option<&AgentTypeName>,
         component_revision: ComponentRevision,
         claims: ClaimVisibility,
+        pinned_plugins: Option<&[InstalledPlugin]>,
     ) -> Result<Self, PublicEntryError>;
 }
 

@@ -20,6 +20,7 @@ use crate::durable_host::durable_stream::tests::TestOplog;
 use crate::services::oplog::{OplogReadError, UnreadableOplog};
 use golem_common::base_model::durable_stream::StreamError;
 use golem_common::model::AgentId;
+use golem_common::model::durable_stream::SessionFailure;
 use golem_common::model::oplog::OplogIndex;
 use test_r::test;
 
@@ -580,7 +581,7 @@ async fn end_attachment(
 ) -> (
     Vec<InvocationResponse>,
     bool,
-    Option<Result<(), Vec<u8>>>,
+    Option<Result<(), SessionFailure>>,
     bool,
 ) {
     let streams = local_session(Arc::default()).await;
@@ -684,18 +685,21 @@ async fn only_a_protocol_violation_records_a_failed_session_terminal() {
     assert_eq!(failure.kind, InvocationFailureKind::Protocol as i32);
     assert_eq!(failure.message, violation);
     assert!(drained);
-    assert_eq!(terminal, Some(Err(violation.as_bytes().to_vec())));
+    assert_eq!(
+        terminal,
+        Some(Err(SessionFailure::Protocol(violation.into())))
+    );
     assert!(detach);
 }
 
 #[test]
 async fn a_result_and_terminal_committed_between_the_reads_are_both_read() {
     use golem_common::base_model::durable_stream::{
-        StreamSessionFinishedRecord, StreamSessionInvocationResultRecord, StreamSessionRecord,
+        StreamSessionFinishedRecord, StreamSessionRecord,
     };
     use golem_common::model::Timestamp;
-    use golem_common::model::oplog::OplogEntry;
     use golem_common::model::oplog::payload::OplogPayload;
+    use golem_common::model::oplog::{FinishedResult, OplogEntry};
     use golem_schema::proto::golem::schema::{SchemaValue as ProtoSchemaValue, schema_value};
 
     let value = ProtoSchemaValue {
@@ -710,14 +714,18 @@ async fn a_result_and_terminal_committed_between_the_reads_are_both_read() {
         summary: None,
     };
     oplog.add_after_next_horizon(vec![
-        record(StreamSessionRecord::InvocationResult(
-            StreamSessionInvocationResultRecord {
-                format_version: DURABLE_STREAM_FORMAT_VERSION,
-                session_key: streams.session_reference.clone(),
-                result: value.encode_to_vec(),
-                stream_mappings: vec![],
-            },
-        )),
+        OplogEntry::agent_invocation_finished(
+            streams.session_key.idempotency_key,
+            FinishedResult::Payload(OplogPayload::Inline(Box::new(
+                golem_common::model::AgentInvocationResult::AgentMethod {
+                    output: golem_common::schema::SchemaValue::U64(7),
+                },
+            ))),
+            None,
+            0,
+            golem_common::model::component::ComponentRevision::INITIAL,
+            true,
+        ),
         record(StreamSessionRecord::Finished(StreamSessionFinishedRecord {
             format_version: DURABLE_STREAM_FORMAT_VERSION,
             session_key: streams.session_reference.clone(),
@@ -822,10 +830,10 @@ async fn an_undecodable_item_of_another_producer_fails_the_read_and_keeps_the_co
     use golem_common::base_model::durable_stream::{
         AttachmentId, StreamAttachmentKey, StreamBindingRecord, StreamInvocationId,
         StreamRegistrationInvocation, StreamSessionAttachedRecord, StreamSessionExpiryPolicy,
-        StreamSessionInvocationResultRecord, StreamSessionMappingRecord,
-        StreamSessionPreparedRecord, StreamSessionRecord,
+        StreamSessionMappingRecord, StreamSessionPreparedRecord, StreamSessionRecord,
     };
     use golem_common::model::AgentFingerprint;
+    use golem_common::model::component::ComponentRevision;
     use golem_common::model::environment::EnvironmentId;
     use golem_common::model::invocation_context::TraceId;
     use golem_common::model::oplog::{OplogEntry, payload::OplogPayload};
@@ -1002,14 +1010,14 @@ async fn an_undecodable_item_of_another_producer_fails_the_read_and_keeps_the_co
     };
     streams
         .producer
-        .append_session_record(
+        .register_invocation_return(
             None,
-            StreamSessionRecord::InvocationResult(StreamSessionInvocationResultRecord {
-                format_version: DURABLE_STREAM_FORMAT_VERSION,
-                session_key: streams.session_reference.clone(),
-                result: result.encode_to_vec(),
-                stream_mappings: vec![],
-            }),
+            consumer.invocation.clone(),
+            result.encode_to_vec(),
+            Vec::new(),
+            None,
+            None,
+            ComponentRevision::INITIAL,
         )
         .await
         .unwrap();
@@ -1152,7 +1160,7 @@ fn only_a_held_attachment_changes_its_cleanup_phase() {
 async fn an_undecodable_stored_result_is_a_read_error_at_its_entry() {
     use crate::services::oplog::OplogReadSource;
     use golem_common::base_model::durable_stream::{
-        StreamSessionInvocationResultRecord, StreamSessionRecord,
+        StreamSessionRecord, StreamSessionRemoteResultRecord,
     };
 
     let (streams, _state, _handle) = routed_stream_session(SessionStreamRole::Output).await;
@@ -1160,7 +1168,7 @@ async fn an_undecodable_stored_result_is_a_read_error_at_its_entry() {
         .producer
         .append_session_record(
             None,
-            StreamSessionRecord::InvocationResult(StreamSessionInvocationResultRecord {
+            StreamSessionRecord::RemoteResult(StreamSessionRemoteResultRecord {
                 format_version: DURABLE_STREAM_FORMAT_VERSION,
                 session_key: streams.session_reference.clone(),
                 result: vec![0xff],
@@ -1328,4 +1336,52 @@ async fn joined_output_pumps_return_only_a_temporary_read_failure() {
         join_output_pumps(&mut pumps).await,
         Err(SessionError::Unreadable(unreadable)) if unreadable == transient
     ));
+}
+
+#[test]
+fn a_failed_read_in_the_failure_cause_lookup_is_an_observation_error() {
+    use super::response::failure_cause_of_lookup;
+    use crate::model::LookupResult;
+
+    let agent_id = AgentId::from_parts(3, 1628);
+    let invocation_error = WorkerExecutorError::runtime("guest trapped");
+    let transient =
+        WorkerExecutorError::oplog_read_unavailable_of(agent_id, "primary storage did not answer");
+    let permanent =
+        WorkerExecutorError::oplog_failed(agent_id, "oplog entry 9 has an unknown version");
+
+    // A failed read gives no cause, so the caller records no session terminal.
+    for read in [
+        transient.clone(),
+        permanent,
+        WorkerExecutorError::failed_to_resume_worker(agent_id, transient.clone()),
+    ] {
+        let error = failure_cause_of_lookup(&invocation_error, Err(read.clone()))
+            .expect_err("a failed read must not become a session failure cause");
+        assert_eq!(error.to_string(), read.to_string());
+    }
+    // A transient read leaves the attachment unsettled: no detach, no cancellation.
+    assert_eq!(
+        CleanupEvent::of_observation_failure(&transient),
+        CleanupEvent::ReadFailed
+    );
+
+    // Main's causes stay for every other lookup answer.
+    assert_eq!(
+        failure_cause_of_lookup(
+            &invocation_error,
+            Ok(LookupResult::Complete(Err(invocation_error.clone())))
+        )
+        .unwrap(),
+        SessionFailure::Invocation
+    );
+    for lookup in [
+        Ok(LookupResult::Pending),
+        Err(WorkerExecutorError::runtime("lookup refused")),
+    ] {
+        assert_eq!(
+            failure_cause_of_lookup(&invocation_error, lookup).unwrap(),
+            SessionFailure::Protocol(invocation_error.to_string())
+        );
+    }
 }

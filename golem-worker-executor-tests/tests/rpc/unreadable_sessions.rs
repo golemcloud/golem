@@ -152,7 +152,7 @@ fn settling_session_records(entries: &[(u64, OplogEntry)]) -> Vec<(u64, StreamSe
                 StreamSessionRecord::Detached(_)
                     | StreamSessionRecord::Finished(_)
                     | StreamSessionRecord::CancelRequested(_)
-                    | StreamSessionRecord::InvocationResult(_)
+                    | StreamSessionRecord::RemoteResult(_)
                     | StreamSessionRecord::ConsumerTerminal(_)
                     | StreamSessionRecord::ConsumerOutcome(_)
                     | StreamSessionRecord::ConsumerCancelIntent(_)

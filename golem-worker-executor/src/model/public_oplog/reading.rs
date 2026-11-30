@@ -136,6 +136,7 @@ pub async fn get_public_oplog_chunk(
         None,
         claims,
         &mut InProcessChunk,
+        &mut None,
     )
     .await?;
     Ok(chunk)
@@ -173,6 +174,7 @@ pub async fn get_public_oplog_page(
         None,
         claims,
         &mut RemotePage::new(limits),
+        &mut None,
     )
     .await?;
     Ok(chunk)
@@ -227,6 +229,7 @@ pub async fn get_public_oplog_entry(
         None,
         claims,
         &mut InProcessChunk,
+        &mut None,
     )
     .await?;
     chunk.entries.into_iter().next().ok_or_else(|| {
@@ -257,6 +260,7 @@ async fn read_public_oplog_chunk<B: ChunkBuilder>(
     filter: Option<&Query>,
     claims: ClaimVisibility,
     builder: &mut B,
+    pinned_plugins: &mut Option<Vec<InstalledPlugin>>,
 ) -> Result<(PublicOplogChunk<B::Entry>, bool), PublicEntryError> {
     let initial_oplog_index = initial_oplog_index.max(OplogIndex::INITIAL);
     let last_index = oplog_service
@@ -275,6 +279,43 @@ async fn read_public_oplog_chunk<B: ChunkBuilder>(
             (count as u64).min(available),
         )
         .await?;
+
+    if owner_kind == OwnerKind::StandaloneTool
+        && pinned_plugins.is_none()
+        && raw_entries.values().any(|entry| {
+            matches!(
+                entry,
+                OplogEntry::Create { .. } | OplogEntry::OplogProcessorCheckpoint { .. }
+            )
+        })
+    {
+        let create;
+        let entry = if let Some(entry) = raw_entries.get(&OplogIndex::INITIAL) {
+            entry
+        } else {
+            create = oplog_service
+                .read_exact(owned_agent_id, agent_mode, OplogIndex::INITIAL, 1)
+                .await?;
+            create.get(&OplogIndex::INITIAL).ok_or_else(|| {
+                PublicEntryError::from("standalone owner has no Create entry".to_string())
+            })?
+        };
+        let OplogEntry::Create { parameters, .. } = entry else {
+            return Err("standalone owner has no Create entry".to_string().into());
+        };
+        *pinned_plugins = Some(
+            parameters
+                .standalone_tool
+                .as_ref()
+                .ok_or_else(|| {
+                    PublicEntryError::from("standalone owner has no activation".to_string())
+                })?
+                .activation
+                .processor_plugins()
+                .cloned()
+                .collect(),
+        );
+    }
 
     let mut entries = Vec::new();
     let mut current_component_revision = initial_component_revision;
@@ -308,6 +349,7 @@ async fn read_public_oplog_chunk<B: ChunkBuilder>(
             agent_type_name,
             entry_component_revision,
             claims,
+            pinned_plugins.as_deref(),
         )
         .await?;
         if filter.is_none_or(|query| entry.matches(query)) {
@@ -456,6 +498,7 @@ async fn search_public_oplog_with<B: ChunkBuilder>(
     let mut current_component_revision = initial_component_revision;
 
     let query = Query::parse(query)?;
+    let mut pinned_plugins = None;
 
     loop {
         let to_last = last_oplog_index.map_or(u64::MAX, |last| {
@@ -478,6 +521,7 @@ async fn search_public_oplog_with<B: ChunkBuilder>(
             Some(&query),
             claims,
             &mut builder,
+            &mut pinned_plugins,
         )
         .await?;
 
@@ -491,7 +535,7 @@ async fn search_public_oplog_with<B: ChunkBuilder>(
         if page_full
             || current_index > last_index
             || results.len() >= count
-            || budget.is_spent(scanned, started)
+            || budget.is_spent(scanned, started.elapsed())
         {
             break;
         }
@@ -753,6 +797,7 @@ pub async fn get_public_oplog_range_page(
         None,
         claims,
         &mut RemotePage::new(limits),
+        &mut None,
     )
     .await?;
     // The read fetches `count` entries from storage, also when the byte limit of the page admits

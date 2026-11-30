@@ -50,7 +50,7 @@ async fn lazy_result(
         .add(OplogEntry::AgentInvocationFinished {
             timestamp: Timestamp::now_utc(),
             invocation_id: InvocationId(uuid::Uuid::new_v4()),
-            result: payload,
+            result: golem_common::model::oplog::FinishedResult::Payload(payload),
             method_name: Some("count".into()),
             consumed_fuel: 17,
             component_revision: ComponentRevision::INITIAL,
@@ -655,6 +655,7 @@ impl ResidentWorker {
                 &Arc::new(crate::services::worker_activator::LazyWorkerActivator::new()),
                 shutdown.clone(),
                 &mut tasks,
+                golem_service_base::storage::blob::s3::ConfiguredS3BlobStorageFactory::default(),
             )
             .await
             .unwrap();
@@ -697,6 +698,18 @@ impl ResidentWorker {
                 command_path: vec![],
                 invocation_id,
                 caller: Caller::anonymous(),
+                activation: crate::test_tools::tool_activation(
+                    "standalone-owner".to_string().try_into().unwrap(),
+                    golem_common::model::tool::ToolSource::Component {
+                        component_id: Default::default(),
+                        component_revision: ComponentRevision::INITIAL,
+                        component_name: "test:tool".try_into().unwrap(),
+                    },
+                    golem_common::model::tool::ToolBindingOwner::AgentType {
+                        agent_type_name: "Test".parse().unwrap(),
+                    },
+                    Default::default(),
+                ),
             });
             parameters.owner_kind = golem_common::model::agent::OwnerKind::StandaloneTool;
             parameters.standalone_tool = Some(tool.clone());
@@ -1450,11 +1463,13 @@ async fn evicted_withdrawal(
             OplogEntry::AgentInvocationFinished {
                 timestamp: Timestamp::now_utc(),
                 invocation_id: key,
-                result: OplogPayload::SerializedInline {
-                    bytes: golem_common::serialization::serialize(&cached_output(42).result)
-                        .unwrap(),
-                    cached: None,
-                },
+                result: golem_common::model::oplog::FinishedResult::Payload(
+                    OplogPayload::SerializedInline {
+                        bytes: golem_common::serialization::serialize(&cached_output(42).result)
+                            .unwrap(),
+                        cached: None,
+                    },
+                ),
                 method_name: Some("count".into()),
                 consumed_fuel: 0,
                 component_revision: ComponentRevision::INITIAL,
@@ -1722,13 +1737,15 @@ async fn an_initialization_wait_without_a_recorded_result_ends_with_its_notifica
         .add(OplogEntry::AgentInvocationFinished {
             timestamp: Timestamp::now_utc(),
             invocation_id: key,
-            result: OplogPayload::SerializedInline {
-                bytes: golem_common::serialization::serialize(
-                    &AgentInvocationResult::AgentInitialization,
-                )
-                .unwrap(),
-                cached: None,
-            },
+            result: golem_common::model::oplog::FinishedResult::Payload(
+                OplogPayload::SerializedInline {
+                    bytes: golem_common::serialization::serialize(
+                        &AgentInvocationResult::AgentInitialization,
+                    )
+                    .unwrap(),
+                    cached: None,
+                },
+            ),
             method_name: None,
             consumed_fuel: 0,
             component_revision: ComponentRevision::INITIAL,
@@ -1842,13 +1859,15 @@ async fn an_initialization_wait_with_a_recorded_result_ends_at_once() {
         .add(OplogEntry::AgentInvocationFinished {
             timestamp: Timestamp::now_utc(),
             invocation_id: key,
-            result: OplogPayload::SerializedInline {
-                bytes: golem_common::serialization::serialize(
-                    &AgentInvocationResult::AgentInitialization,
-                )
-                .unwrap(),
-                cached: None,
-            },
+            result: golem_common::model::oplog::FinishedResult::Payload(
+                OplogPayload::SerializedInline {
+                    bytes: golem_common::serialization::serialize(
+                        &AgentInvocationResult::AgentInitialization,
+                    )
+                    .unwrap(),
+                    cached: None,
+                },
+            ),
             method_name: None,
             consumed_fuel: 0,
             component_revision: ComponentRevision::INITIAL,

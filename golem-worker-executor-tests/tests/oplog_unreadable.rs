@@ -738,10 +738,12 @@ async fn unreadable_replay_payloads_do_not_settle_an_automatic_update(
                         result,
                         ..
                     } if !corrupt_started && *id == invocation_id => {
-                        *result = OplogPayload::SerializedInline {
-                            bytes: vec![255],
-                            cached: None,
-                        };
+                        *result = golem_common::model::oplog::FinishedResult::Payload(
+                            OplogPayload::SerializedInline {
+                                bytes: vec![255],
+                                cached: None,
+                            },
+                        );
                     }
                     _ => return None,
                 }

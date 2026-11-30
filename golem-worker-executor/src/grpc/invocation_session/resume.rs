@@ -21,7 +21,7 @@ use super::{
     durable_stream_mapping_to_proto, ends_only_the_attachment, invocation_response,
     is_attachment_termination, mpsc, persisted_result_and_finished,
     pre_acceptance_rejection_reason, resumed_input_schema, route_durable_request,
-    send_attachment_revocation, send_protocol_failure, send_resumed_finished,
+    send_attachment_revocation, send_protocol_failure, send_resumed_finished, send_worker_failure,
     until_response_closed, with_input_server_terminals,
 };
 
@@ -578,19 +578,15 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             }
         }
         if let Some(result) = already_finished {
-            send_resumed_finished(&responses, result).await;
+            if let Err(read) = send_resumed_finished::<Ctx, _>(self, &responses, &streams, result).await {
+                cleanup.observe(CleanupEvent::of_observation_failure(&read));
+                send_worker_failure(&responses, read).await;
+            }
             drop(responses);
             let _ = forwarder.await;
             return;
         }
-        if let Err(error) = streams.complete().await {
-            cleanup.observe_error(&error);
-            send_protocol_failure(&responses, error).await;
-            drop(responses);
-            let _ = forwarder.await;
-            return;
-        }
-        if let Err(error) = streams.pump_input_cancellations(&responses, &high_waters).await {
+        if native_tool && let Err(error) = streams.complete().await {
             cleanup.observe_error(&error);
             send_protocol_failure(&responses, error).await;
             drop(responses);
@@ -621,8 +617,20 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 },
             }
         };
+        if let Err(error) = streams.pump_input_cancellations(&responses, &high_waters).await {
+            cleanup.observe_error(&error);
+            send_protocol_failure(&responses, error).await;
+            drop(responses);
+            let _ = forwarder.await;
+            return;
+        }
         match result {
-            Ok(result) => send_resumed_finished(&responses, result).await,
+            Ok(result) => {
+                if let Err(read) = send_resumed_finished::<Ctx, _>(self, &responses, &streams, result).await {
+                    cleanup.observe(CleanupEvent::of_observation_failure(&read));
+                    send_worker_failure(&responses, read).await;
+                }
+            }
             Err(error) => {
                 cleanup.observe_error(&error);
                 send_protocol_failure(&responses, error).await;

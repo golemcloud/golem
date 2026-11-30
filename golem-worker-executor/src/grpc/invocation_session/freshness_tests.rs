@@ -238,6 +238,7 @@ mod retained_admission {
             &Arc::new(LazyWorkerActivator::new()),
             shutdown.clone(),
             &mut tokio::task::JoinSet::new(),
+            golem_service_base::storage::blob::s3::ConfiguredS3BlobStorageFactory::default(),
         )
         .await
         .unwrap();

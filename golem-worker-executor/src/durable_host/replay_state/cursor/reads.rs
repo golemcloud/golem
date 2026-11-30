@@ -1184,19 +1184,48 @@ impl ReplayState {
         terminal: (OplogIndex, OplogEntry),
     ) -> Result<(OplogIndex, AgentInvocationResult), WorkerExecutorError> {
         match terminal {
-            (index, OplogEntry::AgentInvocationFinished { result, .. }) => {
-                let result = self
-                    .cursor
-                    .oplog
-                    .download_payload_classified(result)
-                    .await
-                    .map_err(|error| {
-                        self.unreadable_payload(
-                            "replayed agent invocation result payload",
+            (
+                index,
+                OplogEntry::AgentInvocationFinished {
+                    invocation_id,
+                    result,
+                    ..
+                },
+            ) => {
+                let result = match result {
+                    golem_common::model::oplog::FinishedResult::Payload(payload) => self
+                        .cursor
+                        .oplog
+                        .download_payload_classified(payload)
+                        .await
+                        .map_err(|error| {
+                            self.unreadable_payload(
+                                "replayed agent invocation result payload",
+                                index,
+                                error,
+                            )
+                        })?,
+                    golem_common::model::oplog::FinishedResult::Returned(reference) => {
+                        let oplog = &self.cursor.oplog;
+                        crate::services::oplog::resolve_finished_result(
+                            oplog,
                             index,
-                            error,
+                            invocation_id,
+                            golem_common::model::oplog::FinishedResult::Returned(reference),
                         )
-                    })?;
+                        .await
+                        .map_err(|error| {
+                            WorkerExecutorError::from(
+                                crate::services::oplog::unreadable_invocation_result(
+                                    &self.cursor.owned_agent_id.agent_id,
+                                    index,
+                                    reference,
+                                    error,
+                                ),
+                            )
+                        })?
+                    }
+                };
                 Ok((index, result))
             }
             (index, entry) => Err(WorkerExecutorError::unexpected_oplog_entry(

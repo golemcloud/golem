@@ -76,6 +76,11 @@ mod blob;
 mod compressed;
 mod ephemeral;
 mod fenced_stream;
+mod invocation_result;
+pub use invocation_result::{
+    InvocationResultReader, read_invocation_returned, resolve_finished_result,
+    unreadable_invocation_result,
+};
 mod multilayer;
 pub mod plugin;
 mod primary;

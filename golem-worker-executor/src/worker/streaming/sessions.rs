@@ -15,7 +15,9 @@
 use futures::TryStreamExt;
 use golem_common::model::InvocationId;
 use golem_common::model::caller::{Caller, Principal};
-use golem_common::model::durable_stream::{StreamInvocationId, StreamSessionAcceptance};
+use golem_common::model::durable_stream::{
+    SessionFailure, StreamInvocationId, StreamSessionAcceptance,
+};
 use golem_common::serialization::DecodeError;
 
 use crate::services::oplog::{OplogReadError, OplogReadSource};
@@ -281,7 +283,34 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 )
                 .await?;
             for (index, entry) in entries {
-                if let OplogEntry::StreamSession { record, .. } = entry {
+                if let OplogEntry::AgentInvocationReturned {
+                    invocation_id,
+                    result,
+                    ..
+                } = &entry
+                    && *invocation_id == session_key.idempotency_key
+                    && StreamRegistrationInvocation::Local(*invocation_id).qualify(
+                        self.owned_agent_id.environment_id,
+                        &self.owned_agent_id.agent_id,
+                        self.initial_worker_metadata.fingerprint,
+                    ) == *session_key
+                {
+                    let result = self
+                        .oplog
+                        .download_payload(result.clone())
+                        .await
+                        .map_err(WorkerExecutorError::runtime)?;
+                    metadata.apply_invocation_returned(index, &result.stream_bindings);
+                } else if let OplogEntry::AgentInvocationFinished { invocation_id, .. } = &entry
+                    && *invocation_id == session_key.idempotency_key
+                    && StreamRegistrationInvocation::Local(*invocation_id).qualify(
+                        self.owned_agent_id.environment_id,
+                        &self.owned_agent_id.agent_id,
+                        self.initial_worker_metadata.fingerprint,
+                    ) == *session_key
+                {
+                    metadata.apply_invocation_returned(index, &[]);
+                } else if let OplogEntry::StreamSession { record, .. } = entry {
                     let record = self
                         .oplog
                         .download_payload_classified(record)
@@ -605,7 +634,17 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         idempotency_key: &InvocationId,
         details: String,
     ) -> Result<(), WorkerExecutorError> {
-        self.finish_durable_streaming_session(idempotency_key, Err(details))
+        let Some(status) = self.durable_stream_session_status(idempotency_key).await? else {
+            return Ok(());
+        };
+        if status.finished.is_some() {
+            return Ok(());
+        }
+        let cause = match self.lookup_invocation_result(idempotency_key).await? {
+            LookupResult::Complete(Err(_)) => SessionFailure::Invocation,
+            _ => SessionFailure::Protocol(details.clone()),
+        };
+        self.finish_durable_streaming_session(idempotency_key, Err((cause, details)))
             .await
     }
     /// Records a successful terminal for the invocation's durable stream session.
@@ -616,10 +655,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         self.finish_durable_streaming_session(idempotency_key, Ok(()))
             .await
     }
-    pub(in crate::worker) async fn finish_durable_streaming_session(
+    pub(crate) async fn finish_durable_streaming_session(
         &self,
         idempotency_key: &InvocationId,
-        result: Result<(), String>,
+        result: Result<(), (SessionFailure, String)>,
     ) -> Result<(), WorkerExecutorError> {
         if let Some(streams) = self.open_unfinished_stream_session(idempotency_key).await? {
             write_stream_session_terminal(&streams, result)
@@ -650,14 +689,17 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             ));
         };
         let result_mappings = match status.invocation_result {
-            Some(index) => match self.read_stream_session_record(index).await? {
-                StreamSessionRecord::InvocationResult(record) => record.stream_mappings,
-                _ => {
-                    return Err(WorkerExecutorError::runtime(
-                        "stream session index does not refer to InvocationResult",
-                    ));
-                }
-            },
+            Some(index) => {
+                self.durable_stream_producer()
+                    .await?
+                    .read_invocation_result_value(index, *idempotency_key)
+                    .await
+                    .map_err(|error| {
+                        SessionError::from(error)
+                            .into_worker_executor_error(WorkerExecutorError::runtime)
+                    })?
+                    .stream_bindings
+            }
             None => Vec::new(),
         };
         let mappings = prepared
@@ -691,12 +733,25 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let retry = futures::stream::iter(unfinished)
             .try_fold(None, |retry, key| async move {
                 let ready = async {
-                    let LookupResult::Complete(result) =
-                        self.lookup_invocation_result(&key).await?
-                    else {
+                    let result = self.lookup_invocation_result(&key).await?;
+                    // Lookup can observe a return committed after the maintenance snapshot.
+                    let latest = self.get_repaired_status().await?;
+                    if latest.settling_invocation == Some(key)
+                        && let Some(prepared) = self.prepared_stream_session(&key).await?
+                        && prepared
+                            .stream_mappings
+                            .iter()
+                            .any(|binding| binding.role.direction() == SessionStreamRole::Input)
+                    {
+                        // Reconstruction must replay the background readers before it closes inputs.
                         return Ok::<_, WorkerExecutorError>(None);
+                    }
+                    let LookupResult::Complete(result) = result else {
+                        return Ok(None);
                     };
-                    let result = result.map(drop).map_err(|error| error.to_string());
+                    let result = result
+                        .map(drop)
+                        .map_err(|error| (SessionFailure::Invocation, error.to_string()));
                     let streams = self.open_unfinished_stream_session(&key).await?;
                     Ok(streams.map(|streams| (streams, result)))
                 }
@@ -730,11 +785,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
 async fn write_stream_session_terminal(
     streams: &StreamSession,
-    result: Result<(), String>,
+    result: Result<(), (SessionFailure, String)>,
 ) -> Result<(), SessionError> {
     match result {
         Ok(()) => streams.complete_or_defer_for_forwarded_inputs().await,
-        Err(details) => streams.fail(details).await,
+        Err((cause, details)) => streams.fail(cause, details).await,
     }
 }
 
@@ -1306,7 +1361,7 @@ pub(crate) fn stream_session_record_key(
             owner,
             owner_fingerprint,
         )),
-        StreamSessionRecord::InvocationResult(record) => Some(record.session_key.qualify(
+        StreamSessionRecord::RemoteResult(record) => Some(record.session_key.qualify(
             owner_environment_id,
             owner,
             owner_fingerprint,
@@ -1377,9 +1432,7 @@ pub(crate) fn stream_session_record_reference(
         StreamSessionRecord::Mapping(record) => {
             (&record.session_key, std::slice::from_ref(&record.mapping))
         }
-        StreamSessionRecord::InvocationResult(record) => {
-            (&record.session_key, &record.stream_mappings)
-        }
+        StreamSessionRecord::RemoteResult(record) => (&record.session_key, &record.stream_mappings),
         StreamSessionRecord::ConsumerItemValue(record) if record.reobserves.is_none() => {
             (&record.session_key, &record.recursive_mappings)
         }

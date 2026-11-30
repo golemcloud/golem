@@ -704,6 +704,9 @@ pub enum GolemCliSubcommand {
     Install {
         /// Archive path, HTTP(S) URL, or oci:// registry reference
         source: String,
+        /// Replace the bundled OCI signer trust store with this PEM public key file
+        #[arg(long, value_name = "PATH")]
+        trust_store: Option<PathBuf>,
     },
     /// Preview a package's OCI manifest digest and omitted exports without contacting a server
     Publish {
@@ -1851,9 +1854,12 @@ pub mod worker {
             /// size, 50), from the selected components in the order of their names. On a server
             /// whose indexed storage is Redis, `--max-count` is a target: Redis `SCAN` treats its
             /// count as a hint, so a page can have more agents. The output has the `cursor` of the
-            /// next page when there can be more agents; pass it back as `--scan-cursor`. A page
-            /// ends early when the server's scan budget ends a component's scan, so a page with a
-            /// cursor can have fewer agents, or none.
+            /// next page when there can be more agents; pass it back as `--scan-cursor`. One page
+            /// shares one scan budget of the server across its agent types: it makes at most the
+            /// server's configured number of page calls, each with a share of the keys of the
+            /// budget, within the server's scan time. So a page with a cursor can have fewer
+            /// agents, or none; follow the cursor. A page call is not retried: a page that failed
+            /// can be read again with the same cursor.
             ///
             /// Mutually exclusive with `--refresh`.
             #[arg(long, conflicts_with = "refresh")]
@@ -3370,16 +3376,16 @@ pub mod server {
 
     #[derive(Debug, Args, Default)]
     pub struct RunArgs {
-        /// TOML configuration file for the server. It has a `router` section and one section per
-        /// service (`registry_service`, `shard_manager`, `worker_service`, `worker_executor`,
-        /// `component_compilation_service`) with the same shape as that service's own config.
-        /// `GOLEM__<SECTION>__<FIELD>` environment variables override the file, and the flags
-        /// below override both.
+        /// TOML configuration file with the common server settings. Unsupported settings go
+        /// under `advanced.<service>`, with their service paths unchanged.
+        /// `GOLEM__<SETTING>` and `GOLEM_ADVANCED__<SERVICE>__<PATH>` environment variables
+        /// override the file within their channel. Advanced settings override supported settings,
+        /// even when the advanced value comes from the file. The flags below override both.
         #[clap(long, value_name = "FILE")]
         pub config: Option<PathBuf>,
 
         /// Override detected system memory for agent admission and eviction (e.g. 2GiB or 500MB).
-        /// Overrides worker_executor.memory.system_memory_override and
+        /// Overrides advanced.worker_executor.memory.system_memory_override and
         /// localServer.systemMemoryOverride. The executor reserves 20% for host overhead. This is
         /// not a hard RSS limit.
         #[clap(long, value_parser = golem_common::config::byte_size::parse_positive)]

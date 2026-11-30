@@ -2592,7 +2592,7 @@ async fn an_unreadable_replayed_invocation_payload_keeps_an_automatic_update_pen
     let finished = |result| OplogEntry::AgentInvocationFinished {
         timestamp: Timestamp::from(3_000),
         invocation_id,
-        result,
+        result: golem_common::model::oplog::FinishedResult::Payload(result),
         method_name: None,
         consumed_fuel: 11,
         component_revision: revision(2),

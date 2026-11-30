@@ -16,11 +16,11 @@ use crate::config::S3BlobStorageConfig;
 use crate::replayable_stream::ErasedReplayableStream;
 use crate::storage::blob::{
     BLOB_STREAM_CHUNK_SIZE, BlobMetadata, BlobNameError, BlobRangeError, BlobRangeStream,
-    BlobRefusal, BlobRefusedError, BlobStorageBackend, BlobStorageNamespace, DIR_MARKER,
-    ExistsResult, ListedBlob, NormalizedBlobPath, PutIfAbsent, agent_path_segment, blob_positions,
-    check_blob_name, join_blob_key, namespace_segments, validate_range,
+    BlobRefusal, BlobRefusedError, BlobStorage, BlobStorageBackend, BlobStorageNamespace,
+    DIR_MARKER, ExistsResult, ListedBlob, NormalizedBlobPath, PutIfAbsent, agent_path_segment,
+    blob_positions, check_blob_name, join_blob_key, namespace_segments, validate_range,
 };
-use anyhow::{Error, anyhow, ensure};
+use anyhow::{Context, Error, anyhow, ensure};
 use async_trait::async_trait;
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::http::HttpResponse;
@@ -31,13 +31,15 @@ use aws_sdk_s3::config::{
 };
 use aws_sdk_s3::error::{BoxError, ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::operation::copy_object::CopyObjectError;
-use aws_sdk_s3::operation::delete_objects::DeleteObjectsOutput;
 use aws_sdk_s3::operation::get_object::GetObjectError;
 use aws_sdk_s3::operation::get_object::GetObjectError::NoSuchKey;
 use aws_sdk_s3::operation::head_object::{HeadObjectError, HeadObjectOutput};
+use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Error;
 use aws_sdk_s3::operation::put_object::PutObjectError;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{Delete, Object, ObjectIdentifier};
+use aws_smithy_runtime_api::client::auth::AuthSchemeId;
+use aws_smithy_runtime_api::client::retries::ErrorKind;
 use bytes::{Buf, Bytes};
 use futures::stream::BoxStream;
 use futures::{Stream, TryFutureExt, TryStreamExt};
@@ -295,6 +297,130 @@ pub struct S3BlobStorage {
     config: S3BlobStorageConfig,
 }
 
+/// A namespace that storage must reach at startup.
+#[derive(Debug, Clone, Copy)]
+pub enum S3StartupNamespace {
+    Components,
+    InitialAgentFiles,
+    OplogPayload,
+    CompilationCache,
+    CustomData,
+    CompressedOplog(usize),
+    FilesystemSnapshots,
+}
+
+type StartupScope<'a> = (&'a str, Box<str>);
+
+pub(crate) fn startup_scopes<'a>(
+    config: &'a S3BlobStorageConfig,
+    namespaces: &[S3StartupNamespace],
+) -> Result<Box<[StartupScope<'a>]>, Error> {
+    ensure!(
+        !namespaces.is_empty(),
+        "S3 startup requires at least one namespace"
+    );
+    namespaces
+        .iter()
+        .try_fold(
+            Vec::with_capacity(namespaces.len()),
+            |mut scopes, namespace| {
+                let (bucket, kind): (&str, &str) = match namespace {
+                    S3StartupNamespace::Components => {
+                        (&config.components_bucket, "component_store")
+                    }
+                    S3StartupNamespace::InitialAgentFiles => {
+                        (&config.initial_agent_files_bucket, "initial_agent_files")
+                    }
+                    S3StartupNamespace::OplogPayload => {
+                        (&config.oplog_payload_bucket, "oplog_payload")
+                    }
+                    S3StartupNamespace::CompilationCache => {
+                        (&config.compilation_cache_bucket, "compilation_cache")
+                    }
+                    S3StartupNamespace::CustomData => (&config.custom_data_bucket, "custom_data"),
+                    S3StartupNamespace::CompressedOplog(level) => (
+                        config
+                            .compressed_oplog_buckets
+                            .get(*level)
+                            .with_context(|| {
+                                format!(
+                                    "No S3 bucket configured for compressed oplog level {level}"
+                                )
+                            })?,
+                        "compressed_oplog",
+                    ),
+                    S3StartupNamespace::FilesystemSnapshots => {
+                        (&config.filesystem_snapshots_bucket, "filesystem_snapshots")
+                    }
+                };
+                if !scopes.iter().any(|(selected, _)| *selected == bucket) {
+                    let kind = match namespace {
+                        S3StartupNamespace::CompressedOplog(level) if config.namespace_prefixes => {
+                            format!("{kind}/{level}")
+                        }
+                        _ => kind.to_string(),
+                    };
+                    let prefix = join_blob_key(
+                        &config.object_prefix,
+                        if config.namespace_prefixes { &kind } else { "" },
+                    );
+                    let prefix = if prefix.is_empty() {
+                        prefix
+                    } else {
+                        S3BlobStorage::prefix_with_slash(&prefix)
+                    };
+                    scopes.push((bucket, prefix.into_boxed_str()));
+                }
+                Ok::<_, Error>(scopes)
+            },
+        )
+        .map(Vec::into_boxed_slice)
+}
+
+pub(crate) fn startup_failure(bucket: &str, error: impl Into<Error>) -> Error {
+    error
+        .into()
+        .context(format!("S3 startup check failed for bucket {bucket}"))
+}
+
+/// Creates storage after validating its configuration and reaching every required bucket.
+/// Any received response establishes reachability, without a permission or existence check.
+/// Transport failures retry within one ten-second deadline for all required buckets.
+/// A failure returns no storage and retains the concrete cause.
+#[async_trait]
+pub trait S3BlobStorageFactory: Send {
+    async fn create(
+        self,
+        config: S3BlobStorageConfig,
+        startup_namespaces: &[S3StartupNamespace],
+    ) -> Result<Arc<dyn BlobStorage>, Error>;
+}
+
+pub struct ConfiguredS3BlobStorageFactory {
+    loader: aws_config::ConfigLoader,
+}
+
+impl Default for ConfiguredS3BlobStorageFactory {
+    fn default() -> Self {
+        Self {
+            loader: aws_config::defaults(BehaviorVersion::latest()),
+        }
+    }
+}
+
+#[async_trait]
+impl S3BlobStorageFactory for ConfiguredS3BlobStorageFactory {
+    async fn create(
+        self,
+        config: S3BlobStorageConfig,
+        startup_namespaces: &[S3StartupNamespace],
+    ) -> Result<Arc<dyn BlobStorage>, Error> {
+        Ok(Arc::new(
+            S3BlobStorage::with_config_loader(config, startup_namespaces, self.loader).await?,
+        ))
+    }
+}
+
 /// Records the HTTP status of the response that the SDK makes the output of a request from.
 ///
 /// The output of a request does not hold the status of its response. The SDK runs
@@ -304,12 +430,15 @@ pub struct S3BlobStorage {
 /// response that it gets, and `get` gives the status that it stored last. The output comes
 /// from the last attempt, so `get` gives the status of the response of that attempt.
 #[derive(Debug, Clone, Default)]
-struct ResponseStatus(Arc<Mutex<Option<u16>>>);
+struct ResponseStatus {
+    status: Arc<Mutex<Option<u16>>>,
+    stop_before_body: bool,
+}
 
 impl ResponseStatus {
     /// Gives the status that the interceptor stored last, or `None` when it got no response.
     fn get(&self) -> Option<u16> {
-        *self.0.lock().unwrap()
+        *self.status.lock().unwrap()
     }
 }
 
@@ -324,8 +453,12 @@ impl Intercept for ResponseStatus {
         _runtime_components: &RuntimeComponents,
         _cfg: &mut ConfigBag,
     ) -> Result<(), BoxError> {
-        *self.0.lock().unwrap() = Some(context.response().status().as_u16());
-        Ok(())
+        *self.status.lock().unwrap() = Some(context.response().status().as_u16());
+        if self.stop_before_body {
+            Err("S3 startup response headers received".into())
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -410,12 +543,81 @@ fn cut_range(mut blob: Vec<u8>, start: u64, end: u64) -> Result<Vec<u8>, BlobRan
     Ok(blob)
 }
 
-impl S3BlobStorage {
-    pub async fn new(config: S3BlobStorageConfig) -> Self {
-        let region = config.region.clone();
+async fn check_startup_access(
+    client: &Client,
+    config: &S3BlobStorageConfig,
+    bucket: &str,
+    prefix: &str,
+) -> Result<(), SdkError<ListObjectsV2Error>> {
+    with_retries_customized(
+        "s3",
+        "startup",
+        None,
+        &config.retries,
+        &(client, bucket, prefix),
+        |(client, bucket, prefix)| {
+            Box::pin(async move {
+                let status = ResponseStatus {
+                    stop_before_body: true,
+                    ..Default::default()
+                };
+                let result = client
+                    .list_objects_v2()
+                    .bucket(*bucket)
+                    .prefix(*prefix)
+                    .max_keys(1)
+                    .customize()
+                    .config_override(
+                        aws_sdk_s3::config::Builder::new()
+                            .auth_scheme_preference([AuthSchemeId::new("noAuth")]),
+                    )
+                    .interceptor(status.clone())
+                    .send()
+                    .await;
+                if status.get().is_some() {
+                    Ok(())
+                } else {
+                    result.map(|_| ())
+                }
+            })
+        },
+        |error| match error {
+            SdkError::TimeoutError(_) => true,
+            SdkError::DispatchFailure(error) => {
+                error.is_io()
+                    || error.is_timeout()
+                    || error.as_other() == Some(ErrorKind::TransientError)
+            }
+            _ => false,
+        },
+        |_| None,
+        true,
+    )
+    .await
+}
 
-        let mut config_builder =
-            aws_config::defaults(BehaviorVersion::latest()).region(Region::new(region));
+impl S3BlobStorage {
+    /// Connects to S3 and checks reachability of the required namespace buckets.
+    pub async fn new(
+        config: S3BlobStorageConfig,
+        startup_namespaces: &[S3StartupNamespace],
+    ) -> Result<Self, Error> {
+        Self::with_config_loader(
+            config,
+            startup_namespaces,
+            aws_config::defaults(BehaviorVersion::latest()),
+        )
+        .await
+    }
+
+    async fn with_config_loader(
+        config: S3BlobStorageConfig,
+        startup_namespaces: &[S3StartupNamespace],
+        config_builder: aws_config::ConfigLoader,
+    ) -> Result<Self, Error> {
+        config.validate()?;
+        startup_scopes(&config, startup_namespaces)?;
+        let mut config_builder = config_builder.region(Region::new(config.region.clone()));
 
         if let Some(endpoint_url) = &config.aws_endpoint_url {
             info!("The AWS endpoint url for blob storage is {}", &endpoint_url);
@@ -446,7 +648,22 @@ impl S3BlobStorage {
             s3_config_builder = s3_config_builder.force_path_style(*path_style);
         }
 
-        Self::with_sdk_config(config, s3_config_builder.build())
+        let storage = Self::with_sdk_config(config, s3_config_builder.build());
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let scopes = startup_scopes(&storage.config, startup_namespaces)?;
+        let storage_ref = &storage;
+        futures::stream::iter(scopes.iter().map(Ok::<_, Error>))
+            .try_for_each(|(bucket, prefix)| async move {
+                tokio::time::timeout_at(
+                    deadline,
+                    check_startup_access(&storage_ref.client, &storage_ref.config, bucket, prefix),
+                )
+                .await
+                .map_err(|error| startup_failure(bucket, error))?
+                .map_err(|error| startup_failure(bucket, error))
+            })
+            .await?;
+        Ok(storage)
     }
 
     /// Makes a blob storage that sends its requests through a client with the given S3 settings.
@@ -914,11 +1131,8 @@ impl S3BlobStorage {
 
     /// Sends one `DeleteObjects` request in quiet mode, with retries.
     ///
-    /// A response that reports an error for a key is an error of that attempt, so the request
-    /// goes again within the retry budget. The new attempt sends the keys that the attempt before
-    /// deleted too. In quiet mode, S3 gives an error only for a key that it did not delete. A
-    /// delete of a key that is not there is not an error, so a key that the attempt before
-    /// deleted gives no error.
+    /// In quiet mode S3 reports only failed keys. Retry only those keys, and only if all their
+    /// errors are transient. If the SDK gives no usable result, keep the current set of keys.
     async fn delete_objects_request(
         &self,
         target_label: &'static str,
@@ -930,24 +1144,51 @@ impl S3BlobStorage {
             .set_objects(Some(keys.to_vec()))
             .quiet(true)
             .build()?;
-
         with_retries_customized(
             target_label,
             op_label,
             Some(format!("{bucket} - {} keys", keys.len())),
             &self.config.retries,
-            &(self.client.clone(), bucket, delete),
-            |(client, bucket, delete)| {
+            &(&self.client, bucket, Mutex::new(delete)),
+            |(client, bucket, pending)| {
                 Box::pin(async move {
+                    let delete = pending.lock().unwrap().clone();
+                    let requested = delete.objects().len();
                     let output = client
                         .delete_objects()
                         .bucket(*bucket)
-                        .delete(delete.clone())
+                        .delete(delete)
                         .send()
                         .await
                         .map_err(SdkErrorOrCustomError::sdk_error)?;
-                    Self::key_error(&output, bucket, delete.objects().len())
-                        .map_or(Ok(()), |err| Err(SdkErrorOrCustomError::custom_error(err)))
+
+                    let errors = output.errors();
+                    let Some(first) = errors.first() else {
+                        return Ok(());
+                    };
+                    let mut pending = pending.lock().unwrap();
+                    let requested_keys: HashSet<_> =
+                        pending.objects().iter().map(ObjectIdentifier::key).collect();
+                    let permanent = errors.iter().find(|error| {
+                        !RETRIABLE_SERVICE_ERROR_CODES.contains(&error.code().unwrap_or_default())
+                            || !error.key().is_some_and(|key| requested_keys.contains(key))
+                    });
+                    let retriable = permanent.is_none();
+                    if retriable {
+                        let failed_keys: HashSet<_> = errors.iter().filter_map(|error| error.key()).collect();
+                        pending.objects.retain(|object| failed_keys.contains(object.key()));
+                    }
+                    let error = permanent.unwrap_or(first);
+                    Err(SdkErrorOrCustomError::CustomError {
+                        error: anyhow!(
+                            "S3 did not delete {} of {requested} keys in bucket {bucket}; key error: {}: {}: {}",
+                            errors.len(),
+                            error.key().unwrap_or_default(),
+                            error.code().unwrap_or_default(),
+                            error.message().unwrap_or_default(),
+                        ),
+                        retriable,
+                    })
                 })
             },
             |err| err.is_retriable(Self::is_delete_objects_error_retriable),
@@ -957,22 +1198,7 @@ impl S3BlobStorage {
         .await
         .map_err(|err| match err {
             SdkErrorOrCustomError::SdkError(err) => Error::new(err),
-            SdkErrorOrCustomError::CustomError(err) => err,
-        })
-    }
-
-    /// Gives an error when a `DeleteObjects` response reports an error for a key.
-    ///
-    /// The message gives the number of keys that S3 did not delete, and the details of the first.
-    fn key_error(output: &DeleteObjectsOutput, bucket: &str, requested: usize) -> Option<Error> {
-        output.errors().first().map(|first| {
-            anyhow!(
-                "S3 did not delete {} of {requested} keys in bucket {bucket}; first: {}: {}: {}",
-                output.errors().len(),
-                first.key().unwrap_or_default(),
-                first.code().unwrap_or_default(),
-                first.message().unwrap_or_default(),
-            )
+            SdkErrorOrCustomError::CustomError { error, .. } => error,
         })
     }
 
@@ -2074,7 +2300,10 @@ impl BlobStorageBackend for S3BlobStorage {
 #[allow(clippy::large_enum_variant)]
 enum SdkErrorOrCustomError<T> {
     SdkError(aws_sdk_s3::error::SdkError<T>),
-    CustomError(anyhow::Error),
+    CustomError {
+        error: anyhow::Error,
+        retriable: bool,
+    },
 }
 
 impl<T> SdkErrorOrCustomError<T> {
@@ -2083,7 +2312,7 @@ impl<T> SdkErrorOrCustomError<T> {
         T: std::error::Error + Send + Sync + 'static,
     {
         match self {
-            Self::CustomError(inner) => inner.context("from CustomError"),
+            Self::CustomError { error, .. } => error.context("from CustomError"),
             Self::SdkError(inner) => anyhow::Error::new(inner).context("from SdkError"),
         }
     }
@@ -2093,7 +2322,10 @@ impl<T> SdkErrorOrCustomError<T> {
     }
 
     fn custom_error(err: anyhow::Error) -> Self {
-        SdkErrorOrCustomError::CustomError(err)
+        SdkErrorOrCustomError::CustomError {
+            error: err,
+            retriable: true,
+        }
     }
 
     fn is_retriable<F: FnOnce(&aws_sdk_s3::error::SdkError<T>) -> bool>(
@@ -2102,7 +2334,7 @@ impl<T> SdkErrorOrCustomError<T> {
     ) -> bool {
         match self {
             SdkErrorOrCustomError::SdkError(err) => is_sdk_error_retryable(err),
-            SdkErrorOrCustomError::CustomError(_) => true,
+            SdkErrorOrCustomError::CustomError { retriable, .. } => *retriable,
         }
     }
 
@@ -2114,7 +2346,7 @@ impl<T> SdkErrorOrCustomError<T> {
             SdkErrorOrCustomError::SdkError(err) => {
                 S3BlobStorage::sdk_error_as_loggable_string(err)
             }
-            SdkErrorOrCustomError::CustomError(err) => Some(format!("{err:#}")),
+            SdkErrorOrCustomError::CustomError { error, .. } => Some(format!("{error:#}")),
         }
     }
 }

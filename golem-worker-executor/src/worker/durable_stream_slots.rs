@@ -959,11 +959,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             if expected_method.is_some_and(|expected| expected != method_name) {
                 return Ok(None);
             }
-            if let LookupResult::Complete(Err(error)) =
-                self.try_lookup_invocation_result(session_key).await?
-            {
-                return Err(error);
-            }
+            let cancelled = match self.try_lookup_invocation_result(session_key).await? {
+                LookupResult::Complete(Err(WorkerExecutorError::InvocationCancelled)) => true,
+                LookupResult::Complete(Err(error)) => return Err(error),
+                _ => false,
+            };
             return Ok(Some(Slot {
                 session: StreamRegistrationInvocation::Local(*session_key).qualify(
                     self.owned_agent_id.environment_id,
@@ -976,7 +976,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 writable: false,
                 bytes: false,
                 source: SlotSource::Pending {
-                    finished: status.expired,
+                    finished: status.expired || status.cancellation_requested || cancelled,
                 },
                 queued: true,
             }));
@@ -1076,23 +1076,28 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 )?,
             )
         } else if let Some(result_index) = content_status.invocation_result {
-            let StreamSessionRecord::InvocationResult(result) =
-                self.read_stream_session_record(result_index).await?
-            else {
-                return Err(WorkerExecutorError::runtime(
-                    "session result locator is invalid",
-                ));
-            };
+            let result = self
+                .durable_stream_producer()
+                .await?
+                .read_invocation_result_value(
+                    result_index,
+                    content_status.session_key.unwrap_or(*session_key),
+                )
+                .await
+                .map_err(|error| {
+                    crate::durable_host::durable_stream::SessionError::from(error)
+                        .into_worker_executor_error(WorkerExecutorError::runtime)
+                })?;
             if schema.is_stream {
                 let mappings = self
                     .durable_stream_producer()
                     .await?
-                    .materialize_bindings(&result.stream_mappings)
+                    .materialize_bindings(&result.stream_bindings)
                     .await
                     .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
                 SlotSource::Stream(
                     schema.extract_handle(
-                        &result.result,
+                        &result.value,
                         &mappings
                             .into_iter()
                             .map(|mapping| mapping.handle)
@@ -1101,7 +1106,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 )
             } else {
                 SlotSource::Value {
-                    encoded: result.result,
+                    encoded: result.value,
                     offset: StreamOffset::new(result_index, 0),
                 }
             }

@@ -1310,7 +1310,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         mappings.push(record.mapping.clone());
                     }
                 }
-                StreamSessionRecord::InvocationResult(record) => {
+                StreamSessionRecord::RemoteResult(record) => {
                     for mapping in &record.stream_mappings {
                         if !mappings.contains(mapping) {
                             mappings.push(mapping.clone());
@@ -1488,7 +1488,8 @@ mod tests {
     #[test]
     fn a_wake_continues_only_after_a_start_that_fails_without_a_retirement() {
         use super::{FailedStreamRecoveryWake, StreamRecoveryWake};
-        use golem_service_base::error::worker_executor::{InterruptKind, WorkerExecutorError};
+        use golem_common::model::InterruptKind;
+        use golem_service_base::error::worker_executor::WorkerExecutorError;
         use std::ops::ControlFlow;
 
         let read = WorkerExecutorError::oplog_read_unavailable("primary did not answer");

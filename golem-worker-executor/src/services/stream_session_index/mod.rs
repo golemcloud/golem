@@ -32,7 +32,7 @@ use crate::storage::keyvalue::{
 };
 use bytes::Bytes;
 use golem_common::base_model::durable_stream::{
-    LocalStreamReaderId, StreamSessionKey, StreamSessionRecord,
+    LocalStreamReaderId, StreamRegistrationInvocation, StreamSessionKey, StreamSessionRecord,
 };
 use golem_common::model::agent::AgentMode;
 use golem_common::model::oplog::{OplogEntry, OplogIndex, OplogPayload};
@@ -112,6 +112,8 @@ pub(super) struct Metadata {
     pub(super) lineage_discovered_through: OplogIndex,
     pub(super) stream_fork_lineage: StreamForkLineage,
     pub(super) export_fork_initialized_sessions: HashSet<InvocationId>,
+    /// Sessions awaiting an invocation terminal, independent of the bounded recent status index.
+    pub(super) session_invocations: HashSet<InvocationId>,
 }
 
 /// Producer identity read from the same projection as stream metadata. `covered_through` is at
@@ -1188,6 +1190,43 @@ impl StreamSessionIndexService {
                         }
                         continue;
                     }
+                    if let OplogEntry::AgentInvocationFailed { invocation_id, .. } = entry {
+                        metadata.session_invocations.remove(invocation_id);
+                        continue;
+                    }
+                    if let OplogEntry::AgentInvocationReturned { invocation_id, .. }
+                    | OplogEntry::AgentInvocationFinished { invocation_id, .. } = entry {
+                        let has_session = if matches!(entry, OplogEntry::AgentInvocationFinished { .. }) {
+                            metadata.session_invocations.remove(invocation_id)
+                        } else {
+                            metadata.session_invocations.contains(invocation_id)
+                        };
+                        if !has_session {
+                            continue;
+                        }
+                        let fingerprint = metadata.producer_fingerprint.ok_or("invocation result requires producer fingerprint metadata")?;
+                        let key = StreamRegistrationInvocation::Local(*invocation_id).qualify(id.environment_id, &id.agent_id, fingerprint);
+                        if !updates.contains_key(invocation_id) {
+                            let old: Option<DurableStreamSessionStatus> = read_projection(
+                                self.kv.as_ref(), namespace.clone(), "read", "session", &Self::field(invocation_id),
+                            ).await?;
+                            if let Some(old) = old { updates.insert(*invocation_id, old); }
+                        }
+                        if let Some(status) = updates.get_mut(invocation_id) {
+                            status.apply_invocation_result(*idx, *invocation_id);
+                        }
+                        if !controls.contains_key(&key) {
+                            let old: Option<SessionControlMetadata> = read_projection(
+                                self.kv.as_ref(), namespace.clone(), "read_control", "session", &stream_control_index_field(&key)?,
+                            ).await?;
+                            controls.insert(key.clone(), old.unwrap_or_default());
+                        }
+                        let bindings = if let OplogEntry::AgentInvocationReturned { result, .. } = entry {
+                            oplog.download_payload(id, mode, result.clone()).await.map_err(|error| payload_error(*idx, error))?.stream_bindings
+                        } else { Vec::new() };
+                        controls.get_mut(&key).unwrap().apply_invocation_returned(*idx, &bindings);
+                        continue;
+                    }
                     let OplogEntry::StreamSession { record, .. } = entry else {
                         continue;
                     };
@@ -1395,6 +1434,9 @@ impl StreamSessionIndexService {
                         entry.insert(old.unwrap_or_default());
                     }
                     let status = updates.get_mut(&key).unwrap();
+                    let had_lifecycle = status.first_prepared.is_some()
+                        || status.initial_attachment_epoch.is_some()
+                        || status.export_fork_initialized;
                     if let StreamSessionRecord::Attached(attached) = record
                         && status.lifecycle_error.is_none()
                         && status.validated_initial_pending_invocation.is_none()
@@ -1444,6 +1486,14 @@ impl StreamSessionIndexService {
                         )
                     {
                         status.apply_record(*idx, record);
+                    }
+                    if !had_lifecycle
+                        && status.lifecycle_error.is_none()
+                        && (status.first_prepared.is_some()
+                            || status.initial_attachment_epoch.is_some()
+                            || status.export_fork_initialized)
+                    {
+                        metadata.session_invocations.insert(key);
                     }
                 }
                 let recovery_pages = self

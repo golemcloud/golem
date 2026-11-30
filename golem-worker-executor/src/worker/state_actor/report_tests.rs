@@ -124,6 +124,7 @@ async fn failed_primary_reports_detach_before_same_key_admission_and_keep_storag
         &Arc::new(crate::services::worker_activator::LazyWorkerActivator::new()),
         shutdown.clone(),
         &mut tasks,
+        golem_service_base::storage::blob::s3::ConfiguredS3BlobStorageFactory::default(),
     )
     .await
     .unwrap();
@@ -622,6 +623,7 @@ async fn old_invocation_result_index_preserves_authoritative_read_errors() {
         &Arc::new(crate::services::worker_activator::LazyWorkerActivator::new()),
         shutdown.clone(),
         &mut tasks,
+        golem_service_base::storage::blob::s3::ConfiguredS3BlobStorageFactory::default(),
     )
     .await
     .unwrap();
@@ -724,11 +726,11 @@ async fn old_invocation_result_index_preserves_authoritative_read_errors() {
                     .add(OplogEntry::AgentInvocationFinished {
                         timestamp: Timestamp::now_utc(),
                         invocation_id,
-                        result: OplogPayload::Inline(Box::new(
-                            AgentInvocationResult::AgentMethod {
+                        result: golem_common::model::oplog::FinishedResult::Payload(
+                            OplogPayload::Inline(Box::new(AgentInvocationResult::AgentMethod {
                                 output: SchemaValue::U32(output),
-                            },
-                        )),
+                            })),
+                        ),
                         method_name: Some("count".into()),
                         consumed_fuel: 17,
                         component_revision: ComponentRevision::INITIAL,
