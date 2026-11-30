@@ -574,8 +574,8 @@ rejects queued writes while active local work drains.
 ### External cancellation and deleted URLs
 
 HTTP export controls reuse `ControlDurableStreamAttachment`, with a system-only export request
-carrying the route-authorized method and optional canonical slot. They do not use worker
-interruption or the pending-invocation cancellation API.
+carrying the route-authorized method and optional canonical slot. They do not interrupt the worker.
+Before preparation, session DELETE also withdraws the invocation if it is still pending.
 
 Session DELETE commits `CancelRequested` and cancellation intents for open stream mappings.
 It retains readable history and leaves existing terminal outcomes unchanged. Pending output
@@ -583,6 +583,12 @@ streams immediately read as cancelled; later result materialization commits thei
 in the same batch as registration and the result, without starting new drains. Replay still
 reconstructs historical drains and journaled observations. Cancellation is cooperative: code
 independent of the streams can continue changing state, doing I/O, and returning a result.
+
+Unprepared slot reads return an empty closed, cancelled slot when session cancellation or expiry
+is recorded, or invocation lookup reports `InvocationCancelled`. The session status and invocation
+result are separate reads: cancellation can precede withdrawal or commit between those reads.
+Other invocation errors still fail the read. Empty long-poll reads return 204, including before
+preparation and after reconstruction; ordinary GET returns an empty page and HEAD reports closure.
 
 Slot DELETE resolves the canonical schema slot under the session lock shared with result
 materialization, then atomically commits its cancellation intent and `Tombstoned` record. The

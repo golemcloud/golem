@@ -3253,6 +3253,7 @@ async fn shard_assignment_fails_when_a_recovered_worker_cannot_be_activated(
             shard_ids: vec![shard],
             revision: 1,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
+            executor_count: 1,
         })
         .await?
         .into_inner();
@@ -3282,6 +3283,7 @@ async fn shard_assignment_fails_when_a_recovered_worker_cannot_be_activated(
     );
     let assigned = client
         .assign_shards(AssignShardsRequest {
+            executor_count: 1,
             shard_epochs: vec![ShardEpochEntry {
                 shard_id: Some(shard),
                 epoch: 0,
@@ -3306,6 +3308,7 @@ async fn shard_assignment_fails_when_a_recovered_worker_cannot_be_activated(
     faults.clear();
     let assigned = client
         .assign_shards(AssignShardsRequest {
+            executor_count: 1,
             shard_epochs: vec![ShardEpochEntry {
                 shard_id: Some(shard),
                 epoch: 0,
@@ -4411,6 +4414,7 @@ async fn malformed_worker_enumeration_cursor_returns_domain_failure(
             }),
             count: 1,
             precise: false,
+            page_scan: None,
             auth_ctx: Some(executor.auth_ctx().into()),
         })
         .await?
@@ -4443,11 +4447,22 @@ impl WorkerEnumerationService for CountingWorkerEnumerationService {
         cursor: ScanCursor,
         count: u64,
         precise: bool,
-    ) -> Result<(Option<ScanCursor>, Vec<golem_common::model::AgentMetadata>), WorkerExecutorError>
-    {
+        page_scan: Option<golem_common::model::PageScanRequest>,
+    ) -> Result<
+        golem_worker_executor::services::worker_enumeration::AgentListing,
+        WorkerExecutorError,
+    > {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner
-            .get(environment_id, type_id, filter, cursor, count, precise)
+            .get(
+                environment_id,
+                type_id,
+                filter,
+                cursor,
+                count,
+                precise,
+                page_scan,
+            )
             .await
     }
 }
@@ -12583,6 +12598,7 @@ async fn revoke_shard_zero(executor: &TestWorkerExecutor) -> anyhow::Result<()> 
             shard_ids: vec![ShardId { value: 0 }],
             revision: 1,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
+            executor_count: 1,
         })
         .await?
         .into_inner();
@@ -12603,6 +12619,7 @@ async fn assign_shard_zero(executor: &TestWorkerExecutor) -> anyhow::Result<()> 
         .client
         .clone()
         .assign_shards(AssignShardsRequest {
+            executor_count: 1,
             shard_epochs: vec![ShardEpochEntry {
                 shard_id: Some(ShardId { value: 0 }),
                 epoch: 0,
@@ -12840,6 +12857,7 @@ async fn shard_assignment_recovery_skips_an_agent_whose_shard_is_revoked_mid_sca
             shard_ids: vec![shard],
             revision: 1,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
+            executor_count: 1,
         })
         .await?
         .into_inner();
@@ -12865,6 +12883,7 @@ async fn shard_assignment_recovery_skips_an_agent_whose_shard_is_revoked_mid_sca
             async move {
                 client
                     .assign_shards(AssignShardsRequest {
+                        executor_count: 1,
                         shard_epochs: vec![ShardEpochEntry {
                             shard_id: Some(shard),
                             epoch: 0,
@@ -12886,6 +12905,7 @@ async fn shard_assignment_recovery_skips_an_agent_whose_shard_is_revoked_mid_sca
             shard_ids: vec![shard],
             revision: 3,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
+            executor_count: 1,
         })
         .await?
         .into_inner();
@@ -13733,12 +13753,16 @@ async fn expected_fingerprint_external_tool_lookup_is_guarded(
     ] {
         let mut fresh = lookup(fingerprint);
         fresh.mode = mode as i32;
+        fresh.component_id = Some(component.id.into());
         if let Some(tool) = fresh.external_tool.as_mut() {
             tool.fresh_owner = true;
         }
         let fresh = answer(executor.invoke_agent_session(fresh).await);
         assert!(
-            fresh.contains("VALIDATION") && fresh.contains("fresh external tool owner"),
+            fresh.contains("VALIDATION")
+                && fresh.contains(
+                    "a fresh external tool owner cannot have an expected agent fingerprint",
+                ),
             "{mode:?}: {fresh}"
         );
     }
