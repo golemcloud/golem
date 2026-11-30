@@ -263,8 +263,8 @@ func checkTypeCorpus[T any](t *testing.T, corpus typeCorpus, name string, values
 	})
 }
 
-func TestNativeConfigTypeCorpus(t *testing.T) {
-	raw, err := os.ReadFile("../../../test-data/config-conformance/types.json")
+func TestNativeSchemaTypeCorpus(t *testing.T) {
+	raw, err := os.ReadFile("../../../test-data/schema-conformance/types-v1.json")
 	if err != nil {
 		t.Fatal(err)
 	}
