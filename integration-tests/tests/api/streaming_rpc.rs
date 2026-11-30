@@ -22,143 +22,36 @@ use golem_api_grpc::proto::golem::worker::{
 };
 use golem_client::model::ComponentDto;
 use golem_common::base_model::durable_stream::{AttachmentId, StreamError, StreamTerminal};
-use golem_common::model::agent::{AgentMode, AgentTypeName, OwnedAgentId, ParsedAgentKey};
+use golem_common::model::agent::{AgentMode, OwnedAgentId, ParsedAgentKey};
 use golem_common::model::auth::TokenSecret;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_session_public::{
-    DecimalU64, INVOCATION_SESSION_SUBPROTOCOL, INVOCATION_SESSION_VERSION, InvocationSelector,
-    PublicClientMessage, PublicErrorCode, PublicInvocationOutcome, PublicInvocationResult,
-    PublicResumeOperation, PublicServerMessage, PublicStreamDirection, PublicStreamOutcome,
-    decode_server_text, encode_client_text,
+    DecimalU64, INVOCATION_SESSION_VERSION, InvocationSelector, PublicClientMessage,
+    PublicErrorCode, PublicInvocationOutcome, PublicInvocationResult, PublicResumeOperation,
+    PublicServerMessage, PublicStreamDirection, PublicStreamOutcome,
 };
-use golem_common::model::{AgentId, IdempotencyKey, RoutingTable};
+use golem_common::model::{AgentId, IdempotencyKey};
 use golem_common::schema::{ResultValuePayload, SchemaValue, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
 use golem_schema::proto::golem::schema::{
     RecordValue, SchemaValue as ProtoSchemaValue, SchemaValueStreamReference, schema_value,
 };
 use golem_service_base::model::auth::AuthCtx;
-use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::invocation_error::InvocationError;
 use golem_test_framework::dsl::invocation_session::{
     InvocationSession, InvocationSessionResultExt, SessionTerminal, key_target,
 };
 use golem_test_framework::dsl::{TestDsl, TestDslExtended};
-use integration_tests::agents::{agent_type_id, keyed_agent_id};
+use integration_tests::agents::{agent_type_id, cross_executor_agents, keyed_agent_id};
+use integration_tests::public_session::PublicInvocationSocket;
 use test_r::{inherit_test_dep, test, timeout};
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, SEC_WEBSOCKET_PROTOCOL};
 use tokio_tungstenite::tungstenite::{Error as WebSocketError, Message};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 inherit_test_dep!(EnvBasedTestDependencies);
-
-pub(crate) type PublicInvocationSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
-
-pub(crate) async fn connect_public_invocation_socket(
-    deps: &EnvBasedTestDependencies,
-    environment_id: EnvironmentId,
-    token: Option<&TokenSecret>,
-) -> Result<PublicInvocationSocket, WebSocketError> {
-    connect_public_invocation_socket_with_subprotocol(
-        deps,
-        environment_id,
-        token,
-        Some(INVOCATION_SESSION_SUBPROTOCOL),
-    )
-    .await
-}
-
-async fn connect_public_invocation_socket_with_subprotocol(
-    deps: &EnvBasedTestDependencies,
-    environment_id: EnvironmentId,
-    token: Option<&TokenSecret>,
-    subprotocol: Option<&str>,
-) -> Result<PublicInvocationSocket, WebSocketError> {
-    let worker_service = deps.worker_service();
-    let url = format!(
-        "ws://{}:{}/v1/runtime/envs/{environment_id}/invoke-agent-session",
-        worker_service.http_host(),
-        worker_service.http_port()
-    );
-    let mut request = url.into_client_request()?;
-    if let Some(token) = token {
-        request.headers_mut().insert(
-            AUTHORIZATION,
-            format!("Bearer {}", token.secret()).parse().unwrap(),
-        );
-    }
-    if let Some(subprotocol) = subprotocol {
-        request
-            .headers_mut()
-            .insert(SEC_WEBSOCKET_PROTOCOL, subprotocol.parse().unwrap());
-    }
-    let (socket, response) = tokio_tungstenite::connect_async(request).await?;
-    if subprotocol == Some(INVOCATION_SESSION_SUBPROTOCOL) {
-        assert_eq!(
-            response
-                .headers()
-                .get(SEC_WEBSOCKET_PROTOCOL)
-                .and_then(|value| value.to_str().ok()),
-            Some(INVOCATION_SESSION_SUBPROTOCOL)
-        );
-    }
-    Ok(socket)
-}
-
-pub(crate) async fn send_public_request(
-    socket: &mut PublicInvocationSocket,
-    request: &PublicClientMessage,
-) -> anyhow::Result<()> {
-    socket
-        .send(Message::Text(encode_client_text(request)?.into()))
-        .await?;
-    Ok(())
-}
-
-pub(crate) async fn receive_public_response(
-    socket: &mut PublicInvocationSocket,
-) -> anyhow::Result<PublicServerMessage> {
-    loop {
-        match socket.next().await {
-            Some(Ok(Message::Text(text))) => {
-                return decode_server_text(text.as_bytes()).map_err(Into::into);
-            }
-            Some(Ok(Message::Ping(payload))) => socket.send(Message::Pong(payload)).await?,
-            Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {}
-            Some(Ok(Message::Binary(_))) => {
-                anyhow::bail!("public invocation returned an unexpected binary frame")
-            }
-            Some(Ok(Message::Close(close))) => {
-                anyhow::bail!("public invocation closed before its next response: {close:?}")
-            }
-            Some(Err(error)) => return Err(error.into()),
-            None => anyhow::bail!("public invocation connection ended before its next response"),
-        }
-    }
-}
-
-pub(crate) async fn receive_public_stream_readiness(
-    socket: &mut PublicInvocationSocket,
-) -> anyhow::Result<PublicServerMessage> {
-    let response = receive_public_response(socket).await?;
-    match response {
-        PublicServerMessage::InvocationAccepted { ref mappings, .. } if mappings.is_empty() => {
-            let ready = receive_public_response(socket).await?;
-            anyhow::ensure!(
-                matches!(ready, PublicServerMessage::InvocationReady { .. }),
-                "expected stream readiness, got {ready:?}"
-            );
-            Ok(ready)
-        }
-        PublicServerMessage::InvocationAccepted { .. } => Ok(response),
-        other => anyhow::bail!("invocation was not accepted: {other:?}"),
-    }
-}
 
 fn public_start(
     application_name: &str,
@@ -200,35 +93,6 @@ fn native_stream(reference: serde_json::Value) -> serde_json::Value {
     serde_json::json!({"kind": "stream", "value": reference})
 }
 
-async fn run_public_session(
-    deps: &EnvBasedTestDependencies,
-    environment_id: EnvironmentId,
-    token: &TokenSecret,
-    start: PublicClientMessage,
-) -> anyhow::Result<Vec<PublicServerMessage>> {
-    let mut socket = connect_public_invocation_socket(deps, environment_id, Some(token)).await?;
-    send_public_request(&mut socket, &start).await?;
-
-    let mut responses = Vec::new();
-    loop {
-        let response = receive_public_response(&mut socket).await?;
-        let terminal = matches!(
-            response,
-            PublicServerMessage::InvocationRejected { .. }
-                | PublicServerMessage::InvocationFinished { .. }
-        );
-        responses.push(response);
-        if terminal {
-            break;
-        }
-    }
-    match socket.next().await {
-        Some(Ok(Message::Close(_))) => {}
-        other => anyhow::bail!("completed public invocation must close cleanly, got {other:?}"),
-    }
-    Ok(responses)
-}
-
 async fn resume_public_input_with_end(
     deps: &EnvBasedTestDependencies,
     environment_id: EnvironmentId,
@@ -243,9 +107,9 @@ async fn resume_public_input_with_end(
         session_token,
         version: INVOCATION_SESSION_VERSION,
     };
-    let mut socket = connect_public_invocation_socket(deps, environment_id, Some(token)).await?;
-    send_public_request(&mut socket, &resume).await?;
-    let resumed = receive_public_stream_readiness(&mut socket).await?;
+    let mut socket = PublicInvocationSocket::connect(deps, environment_id, Some(token)).await?;
+    socket.send(&resume).await?;
+    let resumed = socket.receive_stream_readiness().await?;
     let resumed_channel = match resumed {
         PublicServerMessage::InvocationAccepted { mappings, .. }
         | PublicServerMessage::InvocationReady { mappings, .. } => mappings
@@ -268,50 +132,14 @@ async fn resume_public_input_with_end(
         sequence: DecimalU64(0),
         version: INVOCATION_SESSION_VERSION,
     };
-    send_public_request(&mut socket, &end).await?;
+    socket.send(&end).await?;
     loop {
-        let response = receive_public_response(&mut socket).await?;
+        let response = socket.receive().await?;
         if matches!(response, PublicServerMessage::InvocationFinished { .. }) {
             break;
         }
     }
     Ok(())
-}
-
-/// A caller and target name whose keyed `caller_type` and `target_type` agents are owned by
-/// different executors.
-async fn cross_executor_caller(
-    user: &TestUserContext<EnvBasedTestDependencies>,
-    component: &ComponentDto,
-    routing_table: &RoutingTable,
-    caller_type: &str,
-    target_type: &str,
-    name_prefix: &str,
-) -> anyhow::Result<(String, ParsedAgentKey)> {
-    let caller_type_id =
-        agent_type_id(user, component, &AgentTypeName(caller_type.to_string())).await?;
-    let target_type_id =
-        agent_type_id(user, component, &AgentTypeName(target_type.to_string())).await?;
-    for index in 0..10_000 {
-        let name = format!("{name_prefix}-{index}");
-        let caller_id = agent_key!(caller_type, name.clone());
-        let target = agent_key!(target_type, name.clone());
-        let caller = keyed_agent_id(component, caller_type_id, &caller_id)?;
-        let target = keyed_agent_id(component, target_type_id, &target)?;
-        let caller_pod = routing_table
-            .lookup(&caller.agent_id)
-            .ok_or_else(|| anyhow::anyhow!("caller agent has no executor assignment"))?;
-        let target_pod = routing_table
-            .lookup(&target.agent_id)
-            .ok_or_else(|| anyhow::anyhow!("target agent has no executor assignment"))?;
-        if caller_pod != target_pod {
-            return Ok((name, caller_id));
-        }
-    }
-
-    anyhow::bail!(
-        "could not find {caller_type} and {target_type} agent IDs assigned to different executors"
-    )
 }
 
 async fn invoke_agent_session(
@@ -1086,15 +914,16 @@ async fn streaming_rpc_failure_retains_callee_terminal_after_caller_crash(
         .await?;
     let routing = deps.shard_manager().get_routing_table().await?;
     for (crash, lose_source) in [(false, false), (true, false), (true, true)] {
-        let (name, caller_id) = cross_executor_caller(
-            &user,
-            &component,
-            &routing,
-            "StreamingRpcCaller",
-            "StreamingRpcTarget",
-            &format!("terminal-recovery-{crash}-{lose_source}"),
-        )
+        let agents = cross_executor_agents(&user, &component, &routing, |index| {
+            let name = format!("terminal-recovery-{crash}-{lose_source}-{index}");
+            (
+                agent_key!("StreamingRpcCaller", name.clone()),
+                agent_key!("StreamingRpcTarget", name),
+            )
+        })
         .await?;
+        let name = format!("terminal-recovery-{crash}-{lose_source}-{}", agents.index);
+        let caller_id = agents.caller;
         let caller = keyed_agent_id(
             &component,
             agent_type_id(&user, &component, &caller_id.agent_type).await?,
@@ -1308,15 +1137,15 @@ async fn generated_rust_client_streaming_rpc_cross_executor(
         .store()
         .await?;
     let routing_table = deps.shard_manager().get_routing_table().await?;
-    let (_, caller_agent_id) = cross_executor_caller(
-        &user,
-        &component,
-        &routing_table,
-        "StreamingRpcCaller",
-        "StreamingRpcTarget",
-        "generated-rust-streaming-rpc-cross",
-    )
-    .await?;
+    let caller_agent_id = cross_executor_agents(&user, &component, &routing_table, |index| {
+        let name = format!("generated-rust-streaming-rpc-cross-{index}");
+        (
+            agent_key!("StreamingRpcCaller", name.clone()),
+            agent_key!("StreamingRpcTarget", name),
+        )
+    })
+    .await?
+    .caller;
 
     let result = invoke_agent_session(deps, &component, &caller_agent_id, "run", data_value!())
         .await?
@@ -1379,15 +1208,16 @@ async fn generated_moonbit_client_streaming_rpc_cross_executor(
         .store()
         .await?;
     let routing_table = deps.shard_manager().get_routing_table().await?;
-    let (target_name, caller_agent_id) = cross_executor_caller(
-        &user,
-        &component,
-        &routing_table,
-        "MoonbitStreamingRpcCaller",
-        "MoonbitStreamingRpcCrossTarget",
-        "generated-moonbit-streaming-rpc-cross",
-    )
+    let agents = cross_executor_agents(&user, &component, &routing_table, |index| {
+        let name = format!("generated-moonbit-streaming-rpc-cross-{index}");
+        (
+            agent_key!("MoonbitStreamingRpcCaller", name.clone()),
+            agent_key!("MoonbitStreamingRpcCrossTarget", name),
+        )
+    })
     .await?;
+    let target_name = format!("generated-moonbit-streaming-rpc-cross-{}", agents.index);
+    let caller_agent_id = agents.caller;
 
     let report = invoke_agent_session(deps, &component, &caller_agent_id, "run", data_value!())
         .await?
@@ -1405,15 +1235,15 @@ async fn generated_moonbit_client_streaming_rpc_cross_executor(
     .map_err(|failure| anyhow::Error::msg(failure.message))?;
     assert_eq!(after_reader_drop, SchemaValue::U64(2));
 
-    let (_, failure_caller) = cross_executor_caller(
-        &user,
-        &component,
-        &routing_table,
-        "MoonbitStreamingRpcCaller",
-        "MoonbitStreamingRpcCrossTarget",
-        "generated-moonbit-producer-failure-cross",
-    )
-    .await?;
+    let failure_caller = cross_executor_agents(&user, &component, &routing_table, |index| {
+        let name = format!("generated-moonbit-producer-failure-cross-{index}");
+        (
+            agent_key!("MoonbitStreamingRpcCaller", name.clone()),
+            agent_key!("MoonbitStreamingRpcCrossTarget", name),
+        )
+    })
+    .await?
+    .caller;
     let failure = invoke_agent_session(
         deps,
         &component,
@@ -1429,15 +1259,15 @@ async fn generated_moonbit_client_streaming_rpc_cross_executor(
         "remote producer failure must retain an execution diagnostic"
     );
 
-    let (_, control_caller) = cross_executor_caller(
-        &user,
-        &component,
-        &routing_table,
-        "MoonbitStreamingRpcCaller",
-        "MoonbitStreamingRpcCrossTarget",
-        "generated-moonbit-after-failure-cross",
-    )
-    .await?;
+    let control_caller = cross_executor_agents(&user, &component, &routing_table, |index| {
+        let name = format!("generated-moonbit-after-failure-cross-{index}");
+        (
+            agent_key!("MoonbitStreamingRpcCaller", name.clone()),
+            agent_key!("MoonbitStreamingRpcCrossTarget", name),
+        )
+    })
+    .await?
+    .caller;
     for expected in [1, 2] {
         let value = invoke_agent_session(
             deps,
@@ -1451,15 +1281,19 @@ async fn generated_moonbit_client_streaming_rpc_cross_executor(
         assert_eq!(value, SchemaValue::U64(expected));
     }
 
-    let (cancellation_name, cancellation_caller) = cross_executor_caller(
-        &user,
-        &component,
-        &routing_table,
-        "MoonbitStreamingRpcCaller",
-        "MoonbitStreamingRpcCrossTarget",
-        "generated-moonbit-cancellation-cross",
-    )
+    let cancellation_agents = cross_executor_agents(&user, &component, &routing_table, |index| {
+        let name = format!("generated-moonbit-cancellation-cross-{index}");
+        (
+            agent_key!("MoonbitStreamingRpcCaller", name.clone()),
+            agent_key!("MoonbitStreamingRpcCrossTarget", name),
+        )
+    })
     .await?;
+    let cancellation_name = format!(
+        "generated-moonbit-cancellation-cross-{}",
+        cancellation_agents.index
+    );
+    let cancellation_caller = cancellation_agents.caller;
     let cancellation_target =
         agent_key!("MoonbitStreamingRpcCrossTarget", cancellation_name.clone());
     let producer_cancellation = invoke_agent_session(
@@ -1486,15 +1320,20 @@ async fn generated_moonbit_client_streaming_rpc_cross_executor(
         .into_typed::<u64>()?;
     assert_eq!(target_after_cancellation, 1);
 
-    let (server_cancellation_name, server_cancellation_caller) = cross_executor_caller(
-        &user,
-        &component,
-        &routing_table,
-        "MoonbitStreamingRpcCaller",
-        "MoonbitStreamingRpcCrossTarget",
-        "generated-moonbit-server-cancellation-cross",
-    )
-    .await?;
+    let server_cancellation_agents =
+        cross_executor_agents(&user, &component, &routing_table, |index| {
+            let name = format!("generated-moonbit-server-cancellation-cross-{index}");
+            (
+                agent_key!("MoonbitStreamingRpcCaller", name.clone()),
+                agent_key!("MoonbitStreamingRpcCrossTarget", name),
+            )
+        })
+        .await?;
+    let server_cancellation_name = format!(
+        "generated-moonbit-server-cancellation-cross-{}",
+        server_cancellation_agents.index
+    );
+    let server_cancellation_caller = server_cancellation_agents.caller;
     let server_cancellation = invoke_agent_session(
         deps,
         &component,
@@ -1543,15 +1382,16 @@ async fn generated_go_client_streaming_rpc_cross_executor(
         .store()
         .await?;
     let routing_table = deps.shard_manager().get_routing_table().await?;
-    let (target_name, caller_agent_id) = cross_executor_caller(
-        &user,
-        &component,
-        &routing_table,
-        "GoStreamingRpcCaller",
-        "GoStreamingRpcCrossTarget",
-        "generated-go-streaming-rpc-cross",
-    )
+    let agents = cross_executor_agents(&user, &component, &routing_table, |index| {
+        let name = format!("generated-go-streaming-rpc-cross-{index}");
+        (
+            agent_key!("GoStreamingRpcCaller", name.clone()),
+            agent_key!("GoStreamingRpcCrossTarget", name),
+        )
+    })
     .await?;
+    let target_name = format!("generated-go-streaming-rpc-cross-{}", agents.index);
+    let caller_agent_id = agents.caller;
 
     let report = invoke_agent_session(deps, &component, &caller_agent_id, "run", data_value!())
         .await?
@@ -1569,15 +1409,15 @@ async fn generated_go_client_streaming_rpc_cross_executor(
     .map_err(|failure| anyhow::Error::msg(failure.message))?;
     assert_eq!(after_reader_drop, SchemaValue::U64(2));
 
-    let (_, failure_caller) = cross_executor_caller(
-        &user,
-        &component,
-        &routing_table,
-        "GoStreamingRpcCaller",
-        "GoStreamingRpcCrossTarget",
-        "generated-go-producer-failure-cross",
-    )
-    .await?;
+    let failure_caller = cross_executor_agents(&user, &component, &routing_table, |index| {
+        let name = format!("generated-go-producer-failure-cross-{index}");
+        (
+            agent_key!("GoStreamingRpcCaller", name.clone()),
+            agent_key!("GoStreamingRpcCrossTarget", name),
+        )
+    })
+    .await?
+    .caller;
     let failure = invoke_agent_session(
         deps,
         &component,
@@ -1593,15 +1433,15 @@ async fn generated_go_client_streaming_rpc_cross_executor(
         "remote producer failure must retain an execution diagnostic"
     );
 
-    let (_, control_caller) = cross_executor_caller(
-        &user,
-        &component,
-        &routing_table,
-        "GoStreamingRpcCaller",
-        "GoStreamingRpcCrossTarget",
-        "generated-go-after-failure-cross",
-    )
-    .await?;
+    let control_caller = cross_executor_agents(&user, &component, &routing_table, |index| {
+        let name = format!("generated-go-after-failure-cross-{index}");
+        (
+            agent_key!("GoStreamingRpcCaller", name.clone()),
+            agent_key!("GoStreamingRpcCrossTarget", name),
+        )
+    })
+    .await?
+    .caller;
     for expected in [1, 2] {
         let value = invoke_agent_session(
             deps,
@@ -1615,15 +1455,19 @@ async fn generated_go_client_streaming_rpc_cross_executor(
         assert_eq!(value, SchemaValue::U64(expected));
     }
 
-    let (cancellation_name, cancellation_caller) = cross_executor_caller(
-        &user,
-        &component,
-        &routing_table,
-        "GoStreamingRpcCaller",
-        "GoStreamingRpcCrossTarget",
-        "generated-go-cancellation-cross",
-    )
+    let cancellation_agents = cross_executor_agents(&user, &component, &routing_table, |index| {
+        let name = format!("generated-go-cancellation-cross-{index}");
+        (
+            agent_key!("GoStreamingRpcCaller", name.clone()),
+            agent_key!("GoStreamingRpcCrossTarget", name),
+        )
+    })
     .await?;
+    let cancellation_name = format!(
+        "generated-go-cancellation-cross-{}",
+        cancellation_agents.index
+    );
+    let cancellation_caller = cancellation_agents.caller;
     let cancellation_target = agent_key!("GoStreamingRpcCrossTarget", cancellation_name.clone());
     let producer_cancellation = invoke_agent_session(
         deps,
@@ -1649,15 +1493,20 @@ async fn generated_go_client_streaming_rpc_cross_executor(
         .into_typed::<u64>()?;
     assert_eq!(target_after_cancellation, 1);
 
-    let (server_cancellation_name, server_cancellation_caller) = cross_executor_caller(
-        &user,
-        &component,
-        &routing_table,
-        "GoStreamingRpcCaller",
-        "GoStreamingRpcCrossTarget",
-        "generated-go-server-cancellation-cross",
-    )
-    .await?;
+    let server_cancellation_agents =
+        cross_executor_agents(&user, &component, &routing_table, |index| {
+            let name = format!("generated-go-server-cancellation-cross-{index}");
+            (
+                agent_key!("GoStreamingRpcCaller", name.clone()),
+                agent_key!("GoStreamingRpcCrossTarget", name),
+            )
+        })
+        .await?;
+    let server_cancellation_name = format!(
+        "generated-go-server-cancellation-cross-{}",
+        server_cancellation_agents.index
+    );
+    let server_cancellation_caller = server_cancellation_agents.caller;
     let server_cancellation = invoke_agent_session(
         deps,
         &component,
@@ -2344,7 +2193,7 @@ async fn public_websocket_invocation_forwards_scalar_and_streaming_sessions(
     let environment_name = &environment.name.0;
     let agent_name = format!("public-streaming-{}", uuid::Uuid::new_v4());
 
-    let scalar = run_public_session(
+    let scalar = PublicInvocationSocket::run_to_terminal(
         deps,
         environment.id,
         &user.token,
@@ -2401,7 +2250,9 @@ async fn public_websocket_invocation_forwards_scalar_and_streaming_sessions(
             expected_fingerprint: None,
         };
     }
-    let existing = run_public_session(deps, environment.id, &user.token, by_id.clone()).await?;
+    let existing =
+        PublicInvocationSocket::run_to_terminal(deps, environment.id, &user.token, by_id.clone())
+            .await?;
     assert!(matches!(
         existing[2],
         PublicServerMessage::InvocationResult { .. }
@@ -2416,7 +2267,8 @@ async fn public_websocket_invocation_forwards_scalar_and_streaming_sessions(
             expected_fingerprint: None,
         };
     }
-    let rejected = run_public_session(deps, environment.id, &user.token, by_id).await?;
+    let rejected =
+        PublicInvocationSocket::run_to_terminal(deps, environment.id, &user.token, by_id).await?;
     assert!(matches!(
         &rejected[..],
         [PublicServerMessage::InvocationRejected {
@@ -2441,7 +2293,7 @@ async fn public_websocket_invocation_forwards_scalar_and_streaming_sessions(
         "an ID session must not create an agent"
     );
 
-    let produced = run_public_session(
+    let produced = PublicInvocationSocket::run_to_terminal(
         deps,
         environment.id,
         &user.token,
@@ -2528,9 +2380,9 @@ async fn public_websocket_invocation_forwards_scalar_and_streaming_sessions(
         }))]),
     );
     let mut socket =
-        connect_public_invocation_socket(deps, environment.id, Some(&user.token)).await?;
-    send_public_request(&mut socket, &start).await?;
-    let accepted = receive_public_stream_readiness(&mut socket).await?;
+        PublicInvocationSocket::connect(deps, environment.id, Some(&user.token)).await?;
+    socket.send(&start).await?;
+    let accepted = socket.receive_stream_readiness().await?;
     let input_channel = match accepted {
         PublicServerMessage::InvocationAccepted { mappings, .. }
         | PublicServerMessage::InvocationReady { mappings, .. } => mappings
@@ -2548,8 +2400,8 @@ async fn public_websocket_invocation_forwards_scalar_and_streaming_sessions(
             value: native_u32(value),
             version: INVOCATION_SESSION_VERSION,
         };
-        send_public_request(&mut socket, &request).await?;
-        let ack = receive_public_response(&mut socket).await?;
+        socket.send(&request).await?;
+        let ack = socket.receive().await?;
         assert!(matches!(
             ack,
             PublicServerMessage::InputStreamAck {
@@ -2568,10 +2420,10 @@ async fn public_websocket_invocation_forwards_scalar_and_streaming_sessions(
         sequence: DecimalU64(2),
         version: INVOCATION_SESSION_VERSION,
     };
-    send_public_request(&mut socket, &end).await?;
+    socket.send(&end).await?;
     let mut consumed = None;
     loop {
-        let response = receive_public_response(&mut socket).await?;
+        let response = socket.receive().await?;
         match response {
             PublicServerMessage::InputStreamAck {
                 channel,
@@ -2613,9 +2465,9 @@ async fn public_websocket_invocation_forwards_scalar_and_streaming_sessions(
         }))]),
     );
     let mut blocked_socket =
-        connect_public_invocation_socket(deps, environment.id, Some(&user.token)).await?;
-    send_public_request(&mut blocked_socket, &blocked).await?;
-    let accepted = receive_public_stream_readiness(&mut blocked_socket).await?;
+        PublicInvocationSocket::connect(deps, environment.id, Some(&user.token)).await?;
+    blocked_socket.send(&blocked).await?;
+    let accepted = blocked_socket.receive_stream_readiness().await?;
     let (blocked_session_token, blocked_channel) = match accepted {
         PublicServerMessage::InvocationAccepted {
             mappings,
@@ -2636,9 +2488,9 @@ async fn public_websocket_invocation_forwards_scalar_and_streaming_sessions(
         }
         other => anyhow::bail!("blocked public invocation was not accepted: {other:?}"),
     };
-    blocked_socket.close(None).await?;
+    blocked_socket.socket().close(None).await?;
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while let Some(message) = blocked_socket.next().await {
+        while let Some(message) = blocked_socket.socket().next().await {
             match message {
                 Ok(Message::Close(_)) | Err(_) => return Ok::<_, anyhow::Error>(()),
                 Ok(_) => {}
@@ -2659,7 +2511,7 @@ async fn public_websocket_invocation_forwards_scalar_and_streaming_sessions(
     )
     .await?;
 
-    let subsequent = run_public_session(
+    let subsequent = PublicInvocationSocket::run_to_terminal(
         deps,
         environment.id,
         &user.token,
@@ -2682,10 +2534,9 @@ async fn public_websocket_invocation_forwards_scalar_and_streaming_sessions(
 
     let capability_reference = uuid::Uuid::new_v4();
     let mut capability_socket =
-        connect_public_invocation_socket(deps, environment.id, Some(&user.token)).await?;
-    send_public_request(
-        &mut capability_socket,
-        &public_start(
+        PublicInvocationSocket::connect(deps, environment.id, Some(&user.token)).await?;
+    capability_socket
+        .send(&public_start(
             application_name,
             environment_name,
             &agent_name,
@@ -2693,10 +2544,9 @@ async fn public_websocket_invocation_forwards_scalar_and_streaming_sessions(
             native_record([native_stream(serde_json::json!({
                 "provisionalRef": capability_reference
             }))]),
-        ),
-    )
-    .await?;
-    let accepted = receive_public_stream_readiness(&mut capability_socket).await?;
+        ))
+        .await?;
+    let accepted = capability_socket.receive_stream_readiness().await?;
     let (capability_session_token, capability_channel) = match accepted {
         PublicServerMessage::InvocationAccepted {
             mappings,
@@ -2717,19 +2567,17 @@ async fn public_websocket_invocation_forwards_scalar_and_streaming_sessions(
         }
         other => anyhow::bail!("capability invocation was not accepted: {other:?}"),
     };
-    send_public_request(
-        &mut capability_socket,
-        &PublicClientMessage::InputStreamItem {
+    capability_socket
+        .send(&PublicClientMessage::InputStreamItem {
             channel: capability_channel,
             sequence: DecimalU64(0),
             value: serde_json::json!({"kind": "secret", "value": {"token": "forged"}}),
             version: INVOCATION_SESSION_VERSION,
-        },
-    )
-    .await?;
+        })
+        .await?;
     let close = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
-            match capability_socket.next().await {
+            match capability_socket.socket().next().await {
                 Some(Ok(Message::Close(close))) => break Ok(close),
                 Some(Ok(_)) => {}
                 Some(Err(error)) => break Err(anyhow::Error::from(error)),
@@ -2755,7 +2603,7 @@ async fn public_websocket_invocation_forwards_scalar_and_streaming_sessions(
     .await?;
     tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        run_public_session(
+        PublicInvocationSocket::run_to_terminal(
             deps,
             environment.id,
             &user.token,
@@ -2780,7 +2628,7 @@ async fn public_websocket_invocation_enforces_auth_frames_and_rejections(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
     let environment_id = EnvironmentId(uuid::Uuid::new_v4());
-    let missing_auth = connect_public_invocation_socket(deps, environment_id, None)
+    let missing_auth = PublicInvocationSocket::connect(deps, environment_id, None)
         .await
         .expect_err("missing authentication must reject the WebSocket upgrade");
     assert!(matches!(
@@ -2789,7 +2637,7 @@ async fn public_websocket_invocation_enforces_auth_frames_and_rejections(
     ));
 
     let invalid_token = TokenSecret::trusted("not-a-valid-token".to_string());
-    let invalid_auth = connect_public_invocation_socket(deps, environment_id, Some(&invalid_token))
+    let invalid_auth = PublicInvocationSocket::connect(deps, environment_id, Some(&invalid_token))
         .await
         .expect_err("invalid authentication must reject the WebSocket upgrade");
     assert!(matches!(
@@ -2799,7 +2647,7 @@ async fn public_websocket_invocation_enforces_auth_frames_and_rejections(
 
     let user = deps.user().await?;
     for subprotocol in [None, Some("unsupported.invocation.v1")] {
-        let error = connect_public_invocation_socket_with_subprotocol(
+        let error = PublicInvocationSocket::connect_with_subprotocol(
             deps,
             environment_id,
             Some(&user.token),
@@ -2818,9 +2666,9 @@ async fn public_websocket_invocation_enforces_auth_frames_and_rejections(
         Message::Binary(vec![0x0a, 0x00].into()),
     ] {
         let mut socket =
-            connect_public_invocation_socket(deps, environment_id, Some(&user.token)).await?;
-        socket.send(invalid_message).await?;
-        let Some(Ok(Message::Close(Some(close)))) = socket.next().await else {
+            PublicInvocationSocket::connect(deps, environment_id, Some(&user.token)).await?;
+        socket.socket().send(invalid_message).await?;
+        let Some(Ok(Message::Close(Some(close)))) = socket.socket().next().await else {
             anyhow::bail!("invalid public frame did not receive a close response")
         };
         assert!(matches!(
@@ -2830,7 +2678,7 @@ async fn public_websocket_invocation_enforces_auth_frames_and_rejections(
         ));
     }
 
-    let rejected = run_public_session(
+    let rejected = PublicInvocationSocket::run_to_terminal(
         deps,
         environment_id,
         &user.token,

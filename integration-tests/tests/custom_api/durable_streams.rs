@@ -16,6 +16,7 @@ use golem_common::schema::FromSchema;
 use golem_test_framework::config::EnvBasedTestDependencies;
 use golem_test_framework::dsl::TestDsl;
 use integration_tests::agents::derive_keyed_agent_id;
+use integration_tests::public_session::PublicInvocationSocket;
 use pretty_assertions::assert_eq;
 use reqwest::header::{ALLOW, CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
 use reqwest::{Method, StatusCode};
@@ -2192,10 +2193,6 @@ async fn session_conflicts_unknown_slots_and_offsets(
 async fn websocket_and_http_sessions_have_isolated_identities(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
-    use crate::api::streaming_rpc::{
-        connect_public_invocation_socket, receive_public_response, receive_public_stream_readiness,
-        send_public_request,
-    };
     use golem_common::model::invocation_session_public::{
         DecimalU64, INVOCATION_SESSION_VERSION, InvocationSelector, PublicClientMessage,
         PublicInvocationOutcome, PublicServerMessage, PublicStreamDirection, PublicStreamOutcome,
@@ -2204,11 +2201,10 @@ async fn websocket_and_http_sessions_have_isolated_identities(
     let session = Uuid::new_v4().to_string();
     let input_reference = Uuid::new_v4();
     let mut socket =
-        connect_public_invocation_socket(&agent.user.deps, agent.env_id, Some(&agent.user.token))
+        PublicInvocationSocket::connect(&agent.user.deps, agent.env_id, Some(&agent.user.token))
             .await?;
-    send_public_request(
-        &mut socket,
-        &PublicClientMessage::InvocationStart {
+    socket
+        .send(&PublicClientMessage::InvocationStart {
             attempt_id: Uuid::new_v4(),
             config: Vec::new(),
             idempotency_key: session.clone(),
@@ -2223,10 +2219,9 @@ async fn websocket_and_http_sessions_have_isolated_identities(
                 method: "echo".into(),
             }),
             version: INVOCATION_SESSION_VERSION,
-        },
-    )
-    .await?;
-    let accepted = receive_public_stream_readiness(&mut socket).await?;
+        })
+        .await?;
+    let accepted = socket.receive_stream_readiness().await?;
     let mappings = match accepted {
         PublicServerMessage::InvocationAccepted { mappings, .. }
         | PublicServerMessage::InvocationReady { mappings, .. } => mappings,
@@ -2237,21 +2232,17 @@ async fn websocket_and_http_sessions_have_isolated_identities(
         .find(|mapping| mapping.provisional_ref == Some(input_reference))
         .ok_or_else(|| anyhow::anyhow!("missing input mapping"))?
         .channel;
-    send_public_request(
-        &mut socket,
-        &PublicClientMessage::InputStreamItem {
+    socket
+        .send(&PublicClientMessage::InputStreamItem {
             channel: input_channel,
             sequence: DecimalU64(0),
             value: native_string("ws-first"),
             version: INVOCATION_SESSION_VERSION,
-        },
-    )
-    .await?;
+        })
+        .await?;
     let mut output = Vec::new();
     loop {
-        if let PublicServerMessage::OutputStreamItem { value, .. } =
-            receive_public_response(&mut socket).await?
-        {
+        if let PublicServerMessage::OutputStreamItem { value, .. } = socket.receive().await? {
             output.push(value);
             break;
         }
@@ -2269,29 +2260,25 @@ async fn websocket_and_http_sessions_have_isolated_identities(
     // websocket invocation runs, and its append is acknowledged only after it becomes ready.
     let http_append = append_json(agent, &input_path, serde_json::json!("http-only"), true);
     let websocket = async {
-        send_public_request(
-            &mut socket,
-            &PublicClientMessage::InputStreamItem {
+        socket
+            .send(&PublicClientMessage::InputStreamItem {
                 channel: input_channel,
                 sequence: DecimalU64(1),
                 value: native_string("ws-last"),
                 version: INVOCATION_SESSION_VERSION,
-            },
-        )
-        .await?;
-        send_public_request(
-            &mut socket,
-            &PublicClientMessage::StreamEnd {
+            })
+            .await?;
+        socket
+            .send(&PublicClientMessage::StreamEnd {
                 channel: input_channel,
                 direction: PublicStreamDirection::Input,
                 outcome: PublicStreamOutcome::Finished,
                 sequence: DecimalU64(2),
                 version: INVOCATION_SESSION_VERSION,
-            },
-        )
-        .await?;
+            })
+            .await?;
         loop {
-            match receive_public_response(&mut socket).await? {
+            match socket.receive().await? {
                 PublicServerMessage::OutputStreamItem { value, .. } => output.push(value),
                 PublicServerMessage::InvocationFinished { outcome, .. } => {
                     assert!(matches!(outcome, PublicInvocationOutcome::Success));

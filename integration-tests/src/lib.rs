@@ -18,6 +18,7 @@ pub mod chaos;
 pub mod fault_matrix;
 pub mod invocation_session;
 pub mod mcp_client;
+pub mod public_session;
 
 #[cfg(test)]
 test_r::enable!();
