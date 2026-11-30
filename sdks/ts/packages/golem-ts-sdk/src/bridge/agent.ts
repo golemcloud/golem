@@ -120,6 +120,20 @@ export interface InvocationAwaitOptions {
 
 type DecodeInvocationOutput<T> = (output: SchemaValueTree | undefined) => T;
 
+/** The host handle and release state that every view of one invocation handle shares. */
+interface InvocationResource {
+  raw: HostInvocation;
+  disposed: boolean;
+  released: boolean;
+  pending: number;
+}
+
+function releaseIdleInvocation(resource: InvocationResource): void {
+  if (!resource.disposed || resource.released || resource.pending > 0) return;
+  resource.released = true;
+  (resource.raw as { [Symbol.dispose]?: () => void })[Symbol.dispose]?.();
+}
+
 let invocationFromHost: <T>(
   raw: HostInvocation,
   decode: DecodeInvocationOutput<T>,
@@ -135,8 +149,8 @@ let mapInvocationOutput: <T, U>(invocation: Invocation<T>, f: (value: T) => U) =
  * invocation, or a caller with the applicable management permission, can observe or cancel it;
  * any other caller fails with a `denied` {@link RemoteCallError}. Store {@link Invocation.id} to
  * await the invocation from a later invocation of the same agent, and rebuild the handle with
- * {@link Invocation.get}. Dropping the handle, or aborting {@link Invocation.awaitResult}, only
- * detaches: the invocation keeps running.
+ * {@link Invocation.get}. Disposing or dropping the handle, or aborting
+ * {@link Invocation.awaitResult}, only detaches: the invocation keeps running.
  *
  * `trigger` and `schedule` reject methods with stream inputs or outputs, and never send a scope
  * card.
@@ -146,21 +160,30 @@ let mapInvocationOutput: <T, U>(invocation: Invocation<T>, f: (value: T) => U) =
 export class Invocation<T> {
   /** The ID of the invocation. */
   readonly id: InvocationId;
-  readonly #raw: HostInvocation;
+  readonly #resource: InvocationResource;
   readonly #decode: DecodeInvocationOutput<T>;
 
   static {
-    invocationFromHost = (raw, decode, id) => new Invocation(raw, decode, id);
+    invocationFromHost = (raw, decode, id) =>
+      new Invocation(
+        { raw, disposed: false, released: false, pending: 0 },
+        decode,
+        id ?? invocationIdFromHost(raw.id()),
+      );
     mapInvocationOutput = <T, U>(invocation: Invocation<T>, f: (value: T) => U) => {
       const decode = invocation.#decode;
-      return new Invocation(invocation.#raw, (output) => f(decode(output)), invocation.id);
+      return new Invocation(invocation.#resource, (output) => f(decode(output)), invocation.id);
     };
   }
 
-  private constructor(raw: HostInvocation, decode: DecodeInvocationOutput<T>, id?: InvocationId) {
-    this.#raw = raw;
+  private constructor(
+    resource: InvocationResource,
+    decode: DecodeInvocationOutput<T>,
+    id: InvocationId,
+  ) {
+    this.#resource = resource;
     this.#decode = decode;
-    this.id = id ?? invocationIdFromHost(raw.id());
+    this.id = id;
   }
 
   /**
@@ -184,7 +207,7 @@ export class Invocation<T> {
    */
   async status(): Promise<InvocationStatus> {
     try {
-      return await this.#raw.status();
+      return await this.#use((raw) => raw.status());
     } catch (error) {
       throw invocationFailure(
         `Getting the status of invocation ${this.id.toString()} failed`,
@@ -204,7 +227,7 @@ export class Invocation<T> {
     throwIfAborted(signal);
     let output;
     try {
-      output = await withSignal(signal, () => this.#raw.await_());
+      output = await this.#use((raw) => withSignal(signal, () => raw.await_()));
     } catch (error) {
       throw invocationFailure(`Awaiting invocation ${this.id.toString()} failed`, error);
     }
@@ -218,9 +241,34 @@ export class Invocation<T> {
    */
   async cancel(): Promise<boolean> {
     try {
-      return await this.#raw.cancel();
+      return await this.#use((raw) => raw.cancel());
     } catch (error) {
       throw invocationFailure(`Cancelling invocation ${this.id.toString()} failed`, error);
+    }
+  }
+
+  /**
+   * Releases the host handle of the invocation. Disposing only detaches: the invocation keeps
+   * running. Later calls of `status`, `awaitResult` and `cancel` reject. A call already in
+   * progress completes first, and the host handle is released when it settles. Disposing again
+   * does nothing.
+   */
+  [Symbol.dispose](): void {
+    this.#resource.disposed = true;
+    releaseIdleInvocation(this.#resource);
+  }
+
+  async #use<R>(call: (raw: HostInvocation) => Promise<R>): Promise<R> {
+    const resource = this.#resource;
+    if (resource.disposed) {
+      throw new Error(`Invocation ${this.id.toString()} handle was disposed`);
+    }
+    resource.pending += 1;
+    try {
+      return await call(resource.raw);
+    } finally {
+      resource.pending -= 1;
+      releaseIdleInvocation(resource);
     }
   }
 }

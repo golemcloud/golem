@@ -1018,6 +1018,18 @@ describe('RPC client', () => {
     });
   });
 
+  it('releases the host handle of a rebuilt handle once when it is disposed', async () => {
+    const raw = { ...fakeHostInvocation(), [Symbol.dispose]: vi.fn() };
+    vi.mocked(HostInvocation.get).mockReturnValue(raw as never);
+
+    const invocation = Invocation.get(sdkInvocationMetadata().invocationId, clientDef.methods.ping);
+    invocation[Symbol.dispose]();
+    invocation[Symbol.dispose]();
+    expect(raw[Symbol.dispose]).toHaveBeenCalledOnce();
+    await expect(invocation.awaitResult()).rejects.toThrow('handle was disposed');
+    expect(raw.await_).not.toHaveBeenCalled();
+  });
+
   it('rolls back client input record capability adoption when a later field fails', async () => {
     const def = defineAgent({
       name: 'CapabilityInputAgent',

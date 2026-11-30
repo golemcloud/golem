@@ -15,6 +15,7 @@ import {
   type PermissionCard,
   PolymorphicPermissionCard,
 } from '../src';
+import { mapInvocation } from '../src/bridge/agent';
 import { compileSchema } from '../src/schema/adapter';
 import {
   fakeRawCard,
@@ -920,6 +921,55 @@ describe('public bridge runtime', () => {
     await expect(pending).rejects.toThrow('detached');
     expect(takeDroppedImports()).toBe(1);
     expect(raw.cancel).not.toHaveBeenCalled();
+  });
+
+  it('releases the host handle once for every view of a disposed handle', async () => {
+    const remote = bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
+    const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value as {
+      trigger: ReturnType<typeof vi.fn>;
+    };
+    const raw = { ...fakeHostInvocation(), [Symbol.dispose]: vi.fn() };
+    rpc.trigger.mockResolvedValue(raw);
+    const invocation = await remote.trigger('run', bridge.v.tuple([]));
+    const view = mapInvocation(invocation, (value) => value);
+
+    view[Symbol.dispose]();
+    expect(raw[Symbol.dispose]).toHaveBeenCalledOnce();
+    view[Symbol.dispose]();
+    invocation[Symbol.dispose]();
+    expect(raw[Symbol.dispose]).toHaveBeenCalledOnce();
+
+    expect(view.id).toEqual(sdkInvocationMetadata().invocationId);
+    for (const handle of [invocation, view]) {
+      await expect(handle.status()).rejects.toThrow('handle was disposed');
+      await expect(handle.awaitResult()).rejects.toThrow('handle was disposed');
+      await expect(handle.cancel()).rejects.toThrow('handle was disposed');
+    }
+    expect(raw.status).not.toHaveBeenCalled();
+    expect(raw.await_).not.toHaveBeenCalled();
+    expect(raw.cancel).not.toHaveBeenCalled();
+  });
+
+  it('releases the host handle of a disposed handle after its pending call settles', async () => {
+    const remote = bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
+    const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value as {
+      trigger: ReturnType<typeof vi.fn>;
+    };
+    const raw = { ...fakeHostInvocation(), [Symbol.dispose]: vi.fn() };
+    let finish!: (output: SchemaValueTree) => void;
+    raw.await_.mockReturnValue(new Promise((resolve) => (finish = resolve)));
+    rpc.trigger.mockResolvedValue(raw);
+    const invocation = await remote.trigger('run', bridge.v.tuple([]));
+
+    const pending = invocation.awaitResult();
+    await vi.waitFor(() => expect(raw.await_).toHaveBeenCalledOnce());
+    invocation[Symbol.dispose]();
+    expect(raw[Symbol.dispose]).not.toHaveBeenCalled();
+    await expect(invocation.status()).rejects.toThrow('handle was disposed');
+
+    finish({ valueNodes: [{ tag: 'u32-value', val: 7 }], root: 0 });
+    await expect(pending).resolves.toEqual(bridge.v.u32(7));
+    expect(raw[Symbol.dispose]).toHaveBeenCalledOnce();
   });
 
   it('returns unit output from an awaited agent invocation', async () => {
