@@ -49,7 +49,7 @@ fn redis_is_rejected_for_durable_storage_but_accepted_for_the_cache() {
         .try_for_each(|settings| {
             jail.create_file(
                 "config/worker-executor.toml",
-                &toml::to_string(&settings).unwrap(),
+                &toml::to_string(&json!({"advanced": {"worker_executor": settings}})).unwrap(),
             )?;
             assert!(
                 super::make_config_loader().load().is_err(),
@@ -80,9 +80,14 @@ fn redis_is_rejected_for_durable_storage_but_accepted_for_the_cache() {
         .try_for_each(|cache| {
             jail.create_file(
                 "config/worker-executor.toml",
-                &toml::to_string(&json!({"key_value_storage": {
-                    "type": "NamespaceRouted", "config": {"cache": cache},
-                }}))
+                &toml::to_string(&json!({"advanced": {"worker_executor": {
+                    "key_value_storage": {
+                        "type": "NamespaceRouted", "config": {
+                            "cache": cache,
+                            "persistent": {"type": "InMemory", "config": {}},
+                        },
+                    },
+                }}}))
                 .unwrap(),
             )?;
             let config = super::make_config_loader().load()?;
@@ -909,15 +914,16 @@ fn filesystem_snapshots_enabled_config_hides_the_key() {
 #[test]
 fn the_golem_issuer_is_not_a_configuration_key_of_the_executor() {
     use figment::Jail;
-    use golem_common::config::env_config_provider;
 
     Jail::expect_with(|jail| {
         jail.clear_env();
-        jail.set_env("GOLEM__GOLEM_ISSUER", "https://id.acme.example");
-        let config = super::make_config_loader()
-            .default_figment()
-            .merge(env_config_provider())
-            .extract::<GolemConfig>()?;
+        jail.create_dir("config")?;
+        jail.create_file("config/worker-executor.toml", "")?;
+        jail.set_env(
+            "GOLEM_ADVANCED__WORKER_EXECUTOR__GOLEM_ISSUER",
+            "https://id.acme.example",
+        );
+        let config = super::make_config_loader().load()?;
         // The registry service gives the issuer at start, whatever the environment says.
         assert_eq!(config.golem_issuer, None);
         Ok(())
