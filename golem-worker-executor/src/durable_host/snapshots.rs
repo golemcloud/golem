@@ -381,7 +381,9 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                     store,
                     snapshot_index,
                     false,
-                    Some(unreadable.to_string()),
+                    Some(format!(
+                        "Failed to download snapshot payload at {snapshot_index}: {unreadable}"
+                    )),
                 );
                 let result = payload_download_failure(
                     store
@@ -843,10 +845,15 @@ pub(in crate::durable_host) fn snapshot_entry_read_failure(
 /// Candidate selection: a periodic record is skipped for the start attempt and the start retries
 /// at once (the caller marks it unavailable); nothing is recorded.
 ///
-/// Every other baseline, also the selected record of a snapshot-assisted update, gets the read
-/// error as it is: a store that did not answer is a recovery that the read caused, and a payload
-/// that is missing or does not decode is a failed oplog. The start passes both in every column, so
-/// a read error is never a failed update or a failed invocation.
+/// The selected record of a snapshot-assisted update whose payload is missing or does not decode,
+/// for good, is lost: the update fails with `UPDATE_SNAPSHOT_UNAVAILABLE`, rejects the record and
+/// keeps the source revision. The payload is an optional artifact of the update; the history of the
+/// agent still reads, so the read error is not a failed oplog of the agent.
+///
+/// Every other baseline, and a selected record whose store did not answer, gets the read error as
+/// it is: a store that did not answer is a recovery that the read caused, and a payload that is
+/// missing or does not decode is a failed oplog. The start passes both in every column, so such a
+/// read error is never a failed update or a failed invocation.
 pub(in crate::durable_host) fn payload_download_failure(
     purpose: SnapshotReplayPurpose,
     unreadable: UnreadableOplog,
@@ -854,6 +861,9 @@ pub(in crate::durable_host) fn payload_download_failure(
     match purpose {
         SnapshotReplayPurpose::PeriodicRecovery => {
             SnapshotRecoveryResult::Retry(RetryDecision::Immediate)
+        }
+        SnapshotReplayPurpose::AssistedUpdate if !unreadable.is_transient() => {
+            SnapshotRecoveryResult::Lost(WorkerExecutorError::runtime(unreadable.to_string()))
         }
         SnapshotReplayPurpose::AssistedUpdate
         | SnapshotReplayPurpose::AutomaticUpdate

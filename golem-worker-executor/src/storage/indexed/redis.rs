@@ -16,6 +16,7 @@ use crate::storage::indexed::{
     IndexedStorage, IndexedStorageError, IndexedStorageMetaNamespace, IndexedStorageNamespace,
     ScanResume,
 };
+use crate::storage::keyvalue::redis::is_failover_refusal;
 use async_trait::async_trait;
 use bytes::Bytes;
 use fred::error::ErrorKind;
@@ -420,12 +421,19 @@ return 1
     }
 
     /// Classifies the error of a command that reads, or that gives the same result when it is sent
-    /// again, so a lost connection or a timeout is safe to retry.
-    fn classify_idempotent_error(error: RedisError) -> IndexedStorageError {
-        if matches!(
-            error.kind(),
-            ErrorKind::IO | ErrorKind::Timeout | ErrorKind::Canceled
-        ) {
+    /// again, so a lost connection or a timeout is safe to retry. So are the refusals of a node
+    /// during a failover (`LOADING`, `MASTERDOWN`, `TRYAGAIN`, `READONLY`, `CLUSTERDOWN`) and a
+    /// command that the client did not queue (`Backpressure`): the storage did not answer yet.
+    pub(crate) fn classify_idempotent_error(error: RedisError) -> IndexedStorageError {
+        let transient = match error.kind() {
+            ErrorKind::IO | ErrorKind::Timeout | ErrorKind::Canceled | ErrorKind::Backpressure => {
+                true
+            }
+            ErrorKind::Unknown => is_failover_refusal(error.details()),
+            ErrorKind::Cluster => error.details().split_whitespace().next() == Some("CLUSTERDOWN"),
+            _ => false,
+        };
+        if transient {
             IndexedStorageError::Transient(error.to_string())
         } else {
             IndexedStorageError::Other(error.to_string())
@@ -999,6 +1007,55 @@ mod tests {
                 IndexedStorageError::Indeterminate(_)
             ));
         }
+    }
+
+    #[test]
+    fn idempotent_command_failover_refusals_are_transient_and_other_replies_are_not() {
+        let transient = [
+            (
+                ErrorKind::Unknown,
+                "LOADING Redis is loading the dataset in memory",
+            ),
+            (ErrorKind::Unknown, "MASTERDOWN Link with MASTER is down"),
+            (
+                ErrorKind::Unknown,
+                "TRYAGAIN Multiple keys request during rehashing of slot",
+            ),
+            (
+                ErrorKind::Unknown,
+                "READONLY You can't write against a read only replica.",
+            ),
+            (ErrorKind::Cluster, "CLUSTERDOWN The cluster is down"),
+            (ErrorKind::Backpressure, "max in-flight commands reached"),
+        ];
+        let permanent = [
+            (ErrorKind::Unknown, "ERR unknown command"),
+            (ErrorKind::Unknown, "NOSCRIPT No matching script"),
+            (ErrorKind::Cluster, "MOVED 3999 127.0.0.1:6381"),
+            (ErrorKind::Parse, "LOADING is not a reply here"),
+        ];
+        let wrong = transient
+            .iter()
+            .filter(|(kind, details)| {
+                !matches!(
+                    RedisIndexedStorage::classify_idempotent_error(RedisError::new(
+                        kind.clone(),
+                        *details
+                    )),
+                    IndexedStorageError::Transient(_)
+                )
+            })
+            .chain(permanent.iter().filter(|(kind, details)| {
+                !matches!(
+                    RedisIndexedStorage::classify_idempotent_error(RedisError::new(
+                        kind.clone(),
+                        *details
+                    )),
+                    IndexedStorageError::Other(_)
+                )
+            }))
+            .collect::<Vec<_>>();
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 
     #[test]

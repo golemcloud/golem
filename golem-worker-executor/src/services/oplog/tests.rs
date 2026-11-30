@@ -3792,38 +3792,59 @@ async fn primary_storage_read_failures_return_from_all_read_paths(_tracing: &Tra
 
 #[test]
 async fn exhausted_primary_read_retries_remain_transient(_tracing: &Tracing) {
-    let indexed_storage = Arc::new(ReadCountingIndexedStorage::failing_reads(
-        IndexedStorageError::Transient("injected transient read failure".to_string()),
-    ));
-    let retry_config = RetryConfig {
-        max_attempts: 3,
-        min_delay: Duration::ZERO,
-        max_delay: Duration::ZERO,
-        multiplier: 1.0,
-        max_jitter_factor: None,
-    };
-    let oplog_service = PrimaryOplogService::new(
-        indexed_storage.clone(),
-        Arc::new(InMemoryBlobStorage::new()),
-        1,
-        1,
-        100,
-        32,
-        retry_config,
-    )
-    .await;
-    let agent_id = AgentId::from_parts(7, 20);
-    let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &agent_id);
+    use crate::storage::indexed::redis::RedisIndexedStorage;
+    use fred::error::ErrorKind;
+    use golem_common::redis::RedisError;
 
-    let error = assert_unreadable(oplog_service.read_exact(
-        &owned_agent_id,
-        AgentMode::Durable,
-        OplogIndex::INITIAL,
-        1,
-    ))
-    .await;
-    assert!(error.is_transient());
-    assert_eq!(indexed_storage.reads(), 3);
+    // The Redis refusal goes through the classifier of the Redis indexed storage, so a node that
+    // is still loading its dataset after a failover leaves the read transient.
+    let failures = [
+        IndexedStorageError::Transient("injected transient read failure".to_string()),
+        RedisIndexedStorage::classify_idempotent_error(RedisError::new(
+            ErrorKind::Unknown,
+            "LOADING Redis is loading the dataset in memory",
+        )),
+    ];
+    for failure in failures {
+        let described = format!("{failure:?}");
+        let indexed_storage = Arc::new(ReadCountingIndexedStorage::failing_reads(failure));
+        let retry_config = RetryConfig {
+            max_attempts: 3,
+            min_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+            multiplier: 1.0,
+            max_jitter_factor: None,
+        };
+        let oplog_service = PrimaryOplogService::new(
+            indexed_storage.clone(),
+            Arc::new(InMemoryBlobStorage::new()),
+            1,
+            1,
+            100,
+            32,
+            retry_config,
+        )
+        .await;
+        let agent_id = AgentId::from_parts(7, 20);
+        let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &agent_id);
+
+        let error = assert_unreadable(oplog_service.read_exact(
+            &owned_agent_id,
+            AgentMode::Durable,
+            OplogIndex::INITIAL,
+            1,
+        ))
+        .await;
+        assert!(error.is_transient(), "{described}: {error:?}");
+        assert!(
+            !matches!(
+                WorkerExecutorError::from(error),
+                WorkerExecutorError::OplogFailed { .. }
+            ),
+            "{described}"
+        );
+        assert_eq!(indexed_storage.reads(), 3, "{described}");
+    }
 }
 
 #[test]

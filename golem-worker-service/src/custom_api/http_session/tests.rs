@@ -1218,32 +1218,160 @@ fn read_failure(
     }
 }
 
-/// A Resume refused because the oplog did not read for a time, also inside a failed resume, is
-/// not an outcome: the session ends without a cancel or an interrupt.
+fn unavailable_read() -> golem_api_grpc::proto::golem::worker::v1::WorkerExecutionError {
+    use golem_api_grpc::proto::golem::worker::v1::{OplogReadUnavailable, oplog_read_failure};
+    read_failure(oplog_read_failure::Kind::Unavailable(
+        OplogReadUnavailable { agent_id: None },
+    ))
+}
+
+/// The two forms of a Resume that the executor refuses because the oplog did not read for a
+/// time: a direct rejection and a rejection that wraps the read in a failed resume.
+fn transient_read_refusals() -> [InvocationResponse; 2] {
+    [
+        rejected_resume(Some(unavailable_read())),
+        resume_failed(unavailable_read()),
+    ]
+}
+
+/// A Resume refused because the oplog did not read for a time is not an outcome. The session
+/// sends the same Resume again, and the accepted Resume replays the input from the same cursors.
 #[test]
 #[test_timeout("20s")]
-async fn resume_refused_on_an_unreadable_oplog_neither_cancels_nor_interrupts() {
-    use golem_api_grpc::proto::golem::worker::v1::{OplogReadUnavailable, oplog_read_failure};
-    let unavailable = || {
-        read_failure(oplog_read_failure::Kind::Unavailable(
-            OplogReadUnavailable { agent_id: None },
-        ))
-    };
-    let refusals = [
-        rejected_resume(Some(unavailable())),
-        resume_failed(unavailable()),
-    ];
-    futures::stream::iter(refusals)
+async fn resume_refused_on_an_unreadable_oplog_reattaches_with_the_same_request() {
+    futures::stream::iter(transient_read_refusals())
         .for_each(|refusal| async move {
             let described = format!("{refusal:?}");
-            let (session, h) = session_with_refused_resume(refusal).await;
-            assert_eq!(
-                cleanups_after_the_session_ended(session, h).await,
-                Vec::new(),
-                "{described} must not clean up"
+            let mut h = harness(3);
+            let mut session =
+                HttpSession::start_with_transport(start(), h.transport.clone(), limits()).unwrap();
+            let Call::Start(_, mut first_tail) = call(&mut h.calls).await else {
+                panic!()
+            };
+            send(&h.response_txs[0], accepted(1, None)).await;
+            let _ = event(&mut session).await;
+            session.input.send_chunk(vec![10]).await.unwrap();
+            session.input.send_chunk(vec![11]).await.unwrap();
+            for _ in 0..2 {
+                timeout(Duration::from_secs(1), first_tail.next())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            drop(h.response_txs.remove(0));
+
+            let Call::Resume(refused, _) = call(&mut h.calls).await else {
+                panic!()
+            };
+            send(&h.response_txs[0], refusal).await;
+            let Call::Resume(again, mut tail) = call(&mut h.calls).await else {
+                panic!("{described} must reattach")
+            };
+            assert_eq!(*again, *refused, "{described}");
+            send(&h.response_txs[1], resumed_accepted(&again, Some(0))).await;
+            let invocation_request::Request::InputItem(item) = input(
+                timeout(Duration::from_secs(1), tail.next())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            ) else {
+                panic!("{described}")
+            };
+            assert_eq!((item.sequence, item.epoch), (1, 2), "{described}");
+            assert!(
+                timeout(Duration::from_millis(50), session.events.recv())
+                    .await
+                    .is_err(),
+                "{described} must not end the session"
+            );
+            assert!(
+                timeout(Duration::from_millis(50), h.calls.recv())
+                    .await
+                    .is_err(),
+                "{described} must not reattach again"
             );
         })
         .await;
+}
+
+/// Resumes refused because the oplog did not read for a time, until the reattach budget ends,
+/// end the session without a cancel or an interrupt.
+#[test]
+#[test_timeout("20s")]
+async fn resumes_refused_on_an_unreadable_oplog_until_exhaustion_neither_cancel_nor_interrupt() {
+    let mut h = harness(3);
+    let mut l = limits();
+    l.max_resume_attempts = 2;
+    let mut session = HttpSession::start_with_transport(start(), h.transport.clone(), l).unwrap();
+    let Call::Start(_, _) = call(&mut h.calls).await else {
+        panic!()
+    };
+    send(&h.response_txs[0], accepted(1, None)).await;
+    let _ = event(&mut session).await;
+    drop(h.response_txs.remove(0));
+    for (index, refusal) in transient_read_refusals().into_iter().enumerate() {
+        let Call::Resume(_, _) = call(&mut h.calls).await else {
+            panic!()
+        };
+        send(&h.response_txs[index], refusal).await;
+    }
+    assert!(matches!(
+        event(&mut session).await,
+        HttpSessionEvent::Error(HttpSessionError::ResumeExhausted)
+    ));
+    assert_eq!(
+        cleanups_after_the_session_ended(session, h).await,
+        Vec::new()
+    );
+}
+
+/// An accepted Resume after a Resume refused on an unreadable oplog restores the right to clean
+/// up: a cancellation by the client after the recovery cancels and interrupts once.
+#[test]
+#[test_timeout("20s")]
+async fn cancellation_after_a_recovered_read_refusal_cleans_up_exactly_once() {
+    let mut h = harness(3);
+    let mut session =
+        HttpSession::start_with_transport(start(), h.transport.clone(), limits()).unwrap();
+    let Call::Start(_, _) = call(&mut h.calls).await else {
+        panic!()
+    };
+    send(&h.response_txs[0], accepted(1, None)).await;
+    let _ = event(&mut session).await;
+    drop(h.response_txs.remove(0));
+    let Call::Resume(_, _) = call(&mut h.calls).await else {
+        panic!()
+    };
+    send(
+        &h.response_txs[0],
+        rejected_resume(Some(unavailable_read())),
+    )
+    .await;
+    let Call::Resume(again, mut tail) = call(&mut h.calls).await else {
+        panic!()
+    };
+    send(&h.response_txs[1], resumed_accepted(&again, None)).await;
+    session.input.send_chunk(vec![10]).await.unwrap();
+    assert!(matches!(
+        input(
+            timeout(Duration::from_secs(1), tail.next())
+                .await
+                .unwrap()
+                .unwrap()
+        ),
+        invocation_request::Request::InputItem(_)
+    ));
+    drop(session.events);
+    let (agent, _) = timeout(Duration::from_secs(1), h.cleanups.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(agent, owned_agent());
+    assert!(
+        timeout(Duration::from_millis(50), h.cleanups.recv())
+            .await
+            .is_err()
+    );
 }
 
 /// A Resume refused with a runtime error that no transient oplog read caused, for example an

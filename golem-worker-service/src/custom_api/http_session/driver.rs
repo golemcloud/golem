@@ -221,6 +221,17 @@ pub(super) async fn run_session(
                 recovery.pending.as_mut().unwrap().operation = operation as i32;
                 continue;
             }
+            invocation_response::Response::Rejected(rejected)
+                if accepted.is_some()
+                    && ExecutorEnd::of_rejection(&rejected) == Some(ExecutorEnd::ReadRefused) =>
+            {
+                debug!(
+                    error = %rejected.error,
+                    "HTTP session Resume refused on an unreadable oplog, reattaching"
+                );
+                cleanup.suspend();
+                continue;
+            }
             invocation_response::Response::Rejected(rejected) => {
                 tracing::warn!(
                     reason = rejected.reason,
@@ -335,6 +346,7 @@ pub(super) async fn run_session(
         }
         if recovery.deadline.take().is_some() {
             recovery.pending = None;
+            cleanup.restore();
             crate::metrics::record_http_session_reattach_outcome(
                 "accepted",
                 recovery

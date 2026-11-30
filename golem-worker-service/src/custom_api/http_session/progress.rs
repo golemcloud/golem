@@ -20,6 +20,7 @@ use golem_schema::proto::golem::schema::{ListValue, SchemaValue, schema_value};
 use prost::Message;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::Instant;
 
@@ -319,20 +320,32 @@ impl ExecutorEnd {
 
 /// The right of the worker service to cancel the invocation and interrupt the agent when the
 /// session ends. The right is open until the first executor end, which closes it. Later ends
-/// do not change it.
+/// do not change it. A Resume that the executor refuses because it cannot read the history for
+/// a time suspends the right until the executor accepts a later Resume.
 #[derive(Default)]
-pub(super) struct CleanupAuthority(OnceLock<ExecutorEnd>);
+pub(super) struct CleanupAuthority {
+    end: OnceLock<ExecutorEnd>,
+    suspended: AtomicBool,
+}
 
 impl CleanupAuthority {
     pub(super) fn observe(&self, end: ExecutorEnd) {
-        let _ = self.0.set(end);
+        let _ = self.end.set(end);
+    }
+
+    pub(super) fn suspend(&self) {
+        self.suspended.store(true, Ordering::Release);
+    }
+
+    pub(super) fn restore(&self) {
+        self.suspended.store(false, Ordering::Release);
     }
 
     pub(super) fn grants_cleanup(&self) -> bool {
-        self.0.get().is_none()
+        self.end.get().is_none() && !self.suspended.load(Ordering::Acquire)
     }
 
     pub(super) fn finished(&self) -> bool {
-        self.0.get() == Some(&ExecutorEnd::Finished)
+        self.end.get() == Some(&ExecutorEnd::Finished)
     }
 }

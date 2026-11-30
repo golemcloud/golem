@@ -11313,9 +11313,10 @@ mod tests {
         }
     }
 
-    /// A completed invocation whose result a failed oplog read refuses is an internal error, not
-    /// an invocation without a result, also when a failed resume wraps the read. The internal
-    /// error does not show the details of the read.
+    /// A completed invocation whose result a transient oplog read refuses is an internal error,
+    /// not an invocation without a result, also when a failed resume wraps the read. The errors
+    /// go through the gRPC conversion, as the executor sends them. The internal error does not
+    /// show the details of the read.
     #[test]
     async fn a_completed_invocation_with_an_unreadable_result_is_an_error() {
         use golem_api_grpc::proto::golem::workerexecutor::v1::{
@@ -11335,6 +11336,10 @@ mod tests {
             Some("run".to_string()),
         ));
         let read_with = async |lookup_error: WorkerExecutorError| {
+            let lookup_error = WorkerExecutorError::try_from(
+                golem_api_grpc::proto::golem::worker::v1::WorkerExecutionError::from(lookup_error),
+            )
+            .expect("the executor error decodes");
             *harness
                 .worker_client
                 .invocation_lookup_error
@@ -11345,17 +11350,11 @@ mod tests {
                 .get_invocation(harness.environment_id, &owned, AuthCtx::system())
                 .await
         };
-        let failed = WorkerExecutorError::oplog_failed(
-            agent_id,
-            "oplog entry 43 has unknown serialization version 255",
-        );
         let unavailable = WorkerExecutorError::oplog_read_unavailable(
             "primary storage did not answer for entry 43 with version 255",
         );
         let redacted = [
-            failed.clone(),
             unavailable.clone(),
-            WorkerExecutorError::failed_to_resume_worker(agent_id, failed),
             WorkerExecutorError::failed_to_resume_worker(agent_id, unavailable),
         ];
         futures::stream::iter(redacted)

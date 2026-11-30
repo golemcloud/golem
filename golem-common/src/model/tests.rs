@@ -1043,16 +1043,34 @@ fn timestamp_conversion() {
 fn decode_rejects_a_timestamp_outside_the_calendar() {
     use crate::serialization::{DecodeError, decode, serialize};
 
-    [i64::MAX as u64, u64::MAX].into_iter().for_each(|millis| {
-        let bytes = serialize(&millis).unwrap();
-        assert!(matches!(
-            decode::<Timestamp>(&bytes),
-            Err(DecodeError::InvalidData(_))
-        ));
-    });
+    [i64::MAX as u64, i64::MIN as u64]
+        .into_iter()
+        .for_each(|millis| {
+            let bytes = serialize(&millis).unwrap();
+            assert!(matches!(
+                decode::<Timestamp>(&bytes),
+                Err(DecodeError::InvalidData(_))
+            ));
+        });
 
     let bytes = serialize(&1_234u64).unwrap();
     assert_eq!(decode::<Timestamp>(&bytes).unwrap().to_millis(), 1_234);
+}
+
+#[test]
+fn a_timestamp_before_the_epoch_round_trips() {
+    use crate::serialization::{decode, serialize};
+
+    [-1i64, -1_000].into_iter().for_each(|millis| {
+        let before = Timestamp(
+            iso8601_timestamp::Timestamp::UNIX_EPOCH
+                .checked_add(iso8601_timestamp::Duration::milliseconds(millis))
+                .unwrap(),
+        );
+        let bytes = serialize(&before).unwrap();
+        assert_eq!(bytes, serialize(&(millis as u64)).unwrap(), "{millis}");
+        assert_eq!(decode::<Timestamp>(&bytes).unwrap(), before, "{millis}");
+    });
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize, BinaryCodec)]

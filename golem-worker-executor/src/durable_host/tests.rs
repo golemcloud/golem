@@ -35,13 +35,14 @@ use std::task::{Context, Poll, Waker};
 use test_r::test;
 
 /// A payload of an application snapshot that does not download skips a periodic record for
-/// the start attempt, whatever the read error is. Every other start gets the read error as it is:
-/// a store that did not answer is a recovery that the read caused, and a payload that is missing
-/// or does not decode is a failed oplog. This holds for a snapshot-assisted attempt, for the start
-/// of a pending automatic update and for a start without an update. The outcome table passes both
-/// in every start column, with the purpose that the start replays for: it writes no failed update,
-/// rejects no record and reports no failed invocation. A snapshot record that does not read gives
-/// the same.
+/// the start attempt, whatever the read error is. The selected record of a snapshot-assisted
+/// update whose payload is missing or does not decode, for good, is lost: the update fails once
+/// with `UPDATE_SNAPSHOT_UNAVAILABLE` and rejects the record. Every other start, and a
+/// snapshot-assisted attempt whose store did not answer, gets the read error as it is: a store
+/// that did not answer is a recovery that the read caused, and a payload that is missing or does
+/// not decode is a failed oplog. The outcome table passes both in every start column: it writes
+/// no failed update, rejects no record and reports no failed invocation. A snapshot record that
+/// does not read gives the same.
 #[test]
 fn a_payload_that_does_not_download_passes_its_read_error_through_every_start() {
     use crate::services::oplog::OplogPayloadDownloadError;
@@ -106,8 +107,46 @@ fn a_payload_that_does_not_download_passes_its_read_error_through_every_start() 
         payload_download_failure(SnapshotReplayPurpose::PeriodicRecovery, read),
         SnapshotRecoveryResult::Retry(RetryDecision::Immediate)
     )));
+    let assisted_role = start_outcome::BaselineRole::AssistedPending(Arc::new(assisted.clone()));
+    assert!(matches!(
+        payload_download_failure(SnapshotReplayPurpose::AssistedUpdate, store_down()),
+        SnapshotRecoveryResult::Unavailable(ref error, _) if is_transient_read(error)
+    ));
+    let lost = payload_download_failure(SnapshotReplayPurpose::AssistedUpdate, missing());
+    match start_outcome::decide(
+        &assisted_role,
+        Some(&assisted),
+        start_outcome::RawStartError::Load(&lost),
+        &agent_id,
+        false,
+    ) {
+        start_outcome::StartAction::FailUpdate {
+            entry:
+                OplogEntry::FailedUpdate {
+                    details,
+                    snapshot_assisted_details: Some(selected),
+                    snapshot_fault,
+                    ..
+                },
+            reject,
+        } => {
+            assert!(
+                details.as_deref().is_some_and(
+                    |details| details.starts_with(start_outcome::UPDATE_SNAPSHOT_UNAVAILABLE)
+                ),
+                "{details:?}"
+            );
+            assert_eq!(selected.snapshot_index, OplogIndex::from_u64(7));
+            assert_eq!(
+                snapshot_fault,
+                Some(golem_common::model::oplog::SnapshotFault::Unavailable)
+            );
+            assert_eq!(reject, Some(OplogIndex::from_u64(7)));
+        }
+        other => panic!("a lost payload fails the update, got {other:?}"),
+    }
+
     let purposes = [
-        SnapshotReplayPurpose::AssistedUpdate,
         SnapshotReplayPurpose::AutomaticUpdate,
         SnapshotReplayPurpose::None,
     ];
@@ -157,13 +196,15 @@ fn a_payload_that_does_not_download_passes_its_read_error_through_every_start() 
         .iter()
         .flat_map(|(role, head)| {
             let purpose = role.purpose(*head);
+            let lost_payload = purpose == SnapshotReplayPurpose::AssistedUpdate;
             [
-                payload_download_failure(purpose, store_down()),
-                payload_download_failure(purpose, missing()),
-                snapshot_entry_read_failure(store_down()),
-                snapshot_entry_read_failure(missing()),
+                Some(payload_download_failure(purpose, store_down())),
+                (!lost_payload).then(|| payload_download_failure(purpose, missing())),
+                Some(snapshot_entry_read_failure(store_down())),
+                Some(snapshot_entry_read_failure(missing())),
             ]
             .into_iter()
+            .flatten()
             .map(|result| {
                 let action = start_outcome::decide(
                     role,
