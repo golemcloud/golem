@@ -7,7 +7,8 @@ application's entry modules.
 from componentize_py_types import Err
 from wit.exports.golem.agent_v2 import Guest as AgentGuest
 from wit.exports.golem.agent_v2.guest import guest as agent_guest
-from wit.exports.golem.tool_v0_1 import Guest as ToolGuest, ToolMiddlewareGuest
+from wit.exports.golem.tool_v0_1 import Guest as ToolGuest
+from wit.exports.golem.tool_v0_1 import ToolMiddlewareGuest
 from wit.exports.golem.tool_v0_1.guest import guest as tool_guest
 from wit.exports.golem.tool_v0_1.tool_middleware_guest import (
     guest as tool_middleware_guest,
