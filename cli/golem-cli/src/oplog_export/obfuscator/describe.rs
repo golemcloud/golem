@@ -223,6 +223,7 @@ pub fn describe_agent_type(registered: &RegisteredAgentTypeSchema) -> ReportNode
         dependencies,
         mode: _,
         http_mount: _,
+        a2a: _,
         snapshotting: _,
         config: _,
     } = agent_type;

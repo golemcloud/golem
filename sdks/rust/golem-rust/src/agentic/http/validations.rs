@@ -901,6 +901,7 @@ mod tests {
             snapshotting: Snapshotting::Disabled,
             config: vec![],
             sorted_method_indices: vec![],
+            a2a: None,
         };
         for binding in [
             AgentIdBinding::Path(AgentIdBindingDetails { name: "id".into() }),

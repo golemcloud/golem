@@ -88,6 +88,7 @@ fn live_files_harness() -> InvocationHarness {
             http_mount: None,
             snapshotting: golem_common::model::agent::Snapshotting::Disabled(Empty {}),
             config: vec![],
+            a2a: None,
         },
         ComponentId(uuid::Uuid::nil()),
         EnvironmentId(uuid::Uuid::nil()),

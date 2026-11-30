@@ -1506,6 +1506,7 @@ fn sample_agent_type_schema(
             path: vec!["db".to_string(), "password".to_string()],
             value_type: golem_common::schema::SchemaType::string(),
         }],
+        a2a: None,
     }
 }
 
@@ -3854,6 +3855,7 @@ fn arb_agent_type() -> BoxedStrategy<golem_common::schema::agent::AgentTypeSchem
                     http_mount,
                     snapshotting,
                     config,
+                    a2a: None,
                 }
             },
         )

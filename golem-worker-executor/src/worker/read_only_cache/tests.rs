@@ -117,6 +117,7 @@ fn metadata_with_one_agent_type(
         http_mount: None,
         snapshotting: Snapshotting::Disabled(Empty {}),
         config: vec![],
+        a2a: None,
     };
     ComponentMetadata::from_parts(KnownExports::default(), vec![], vec![at], BTreeMap::new())
 }

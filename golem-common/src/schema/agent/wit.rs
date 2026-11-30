@@ -28,10 +28,11 @@
 
 use crate::base_model::agent::AgentTypeName;
 use crate::base_model::agent::{
-    AgentConfigSource, AgentHttpAuthDetails, AgentIdBinding, AgentIdBindingDetails, AgentMode,
-    CachePolicy, CachePolicyTtl, CorsOptions, HttpEndpointDetails, HttpMethod, HttpMountDetails,
-    PathSegment, ReadOnlyConfig, Snapshotting, SnapshottingConfig, SnapshottingEveryNInvocation,
-    SnapshottingPeriodic, SystemVariable, SystemVariableSegment,
+    A2aDetails, A2aSkill, AgentConfigSource, AgentHttpAuthDetails, AgentIdBinding,
+    AgentIdBindingDetails, AgentMode, CachePolicy, CachePolicyTtl, CorsOptions,
+    HttpEndpointDetails, HttpMethod, HttpMountDetails, PathSegment, ReadOnlyConfig, Snapshotting,
+    SnapshottingConfig, SnapshottingEveryNInvocation, SnapshottingPeriodic, SystemVariable,
+    SystemVariableSegment,
 };
 use crate::base_model::caller::{
     AccountAuthentication, AccountPrincipal, AgentPrincipal, Caller, Claims, GolemSubject, Pair,
@@ -216,6 +217,7 @@ pub fn encode_agent_type(ty: &AgentTypeSchema) -> Result<wire::AgentType, AgentW
         http_mount: ty.http_mount.clone().map(Into::into),
         snapshotting: ty.snapshotting.clone().into(),
         config,
+        a2a: ty.a2a.clone().map(Into::into),
     })
 }
 
@@ -257,6 +259,7 @@ pub fn decode_agent_type(w: &wire::AgentType) -> Result<AgentTypeSchema, AgentWi
         http_mount: w.http_mount.clone().map(Into::into),
         snapshotting: w.snapshotting.into(),
         config,
+        a2a: w.a2a.clone().map(Into::into),
     })
 }
 
@@ -602,6 +605,48 @@ impl From<CachePolicy> for wire::CachePolicy {
             CachePolicy::NoCache(_) => Self::NoCache,
             CachePolicy::UntilWrite(_) => Self::UntilWrite,
             CachePolicy::Ttl(ttl) => Self::Ttl(ttl.duration_nanos),
+        }
+    }
+}
+
+impl From<A2aDetails> for wire::A2aDetails {
+    fn from(value: A2aDetails) -> Self {
+        Self {
+            handler: value.handler,
+            accepts: value.accepts,
+            produces: value.produces,
+            skills: value
+                .skills
+                .into_iter()
+                .map(|skill| wire::A2aSkill {
+                    id: skill.id,
+                    name: skill.name,
+                    description: skill.description,
+                    tags: skill.tags,
+                    examples: skill.examples,
+                })
+                .collect(),
+        }
+    }
+}
+
+impl From<wire::A2aDetails> for A2aDetails {
+    fn from(value: wire::A2aDetails) -> Self {
+        Self {
+            handler: value.handler,
+            accepts: value.accepts,
+            produces: value.produces,
+            skills: value
+                .skills
+                .into_iter()
+                .map(|skill| A2aSkill {
+                    id: skill.id,
+                    name: skill.name,
+                    description: skill.description,
+                    tags: skill.tags,
+                    examples: skill.examples,
+                })
+                .collect(),
         }
     }
 }
@@ -1247,6 +1292,7 @@ mod tests {
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config,
+            a2a: None,
         }
     }
 
@@ -1256,6 +1302,71 @@ mod tests {
         let wire = encode_agent_type(&original).expect("encode");
         let decoded = decode_agent_type(&wire).expect("decode");
         assert_eq!(decoded, original);
+    }
+
+    #[test]
+    fn a2a_metadata_round_trips_and_its_absence_stays_absent() {
+        let mut with_a2a = sample_agent_type();
+        with_a2a.a2a = Some(A2aDetails {
+            handler: "on-message".to_string(),
+            accepts: vec!["text/plain".to_string(), "image/*".to_string()],
+            produces: vec!["application/json".to_string()],
+            skills: vec![
+                A2aSkill {
+                    id: "order-help".to_string(),
+                    name: "Order help".to_string(),
+                    description: None,
+                    tags: vec!["orders".to_string()],
+                    examples: vec![],
+                },
+                A2aSkill {
+                    id: "refunds".to_string(),
+                    name: "Refunds".to_string(),
+                    description: Some("Starts a refund".to_string()),
+                    tags: vec![],
+                    examples: vec!["Refund order 42".to_string()],
+                },
+            ],
+        });
+        let without_a2a = sample_agent_type();
+
+        for original in [with_a2a, without_a2a] {
+            let wire = encode_agent_type(&original).expect("encode");
+            assert_eq!(wire.a2a.is_some(), original.a2a.is_some());
+            assert_eq!(decode_agent_type(&wire).expect("decode"), original);
+
+            let proto =
+                golem_api_grpc::proto::golem::schema::AgentTypeSchema::from(original.clone());
+            assert_eq!(proto.a2a.is_some(), original.a2a.is_some());
+            assert_eq!(AgentTypeSchema::try_from(proto).unwrap(), original);
+
+            let json = serde_json::to_value(&original).unwrap();
+            assert_eq!(json.get("a2a").is_some(), original.a2a.is_some());
+            assert_eq!(
+                serde_json::from_value::<AgentTypeSchema>(json).unwrap(),
+                original
+            );
+
+            let bytes = desert_rust::serialize_to_byte_vec(&original).unwrap();
+            assert_eq!(
+                desert_rust::deserialize::<AgentTypeSchema>(&bytes).unwrap(),
+                original
+            );
+        }
+
+        // Undeclared options default to empty, and a missing `a2a` stays `None`.
+        let mut json = serde_json::to_value(sample_agent_type()).unwrap();
+        json["a2a"] = serde_json::json!({ "handler": "on-message" });
+        let decoded = serde_json::from_value::<AgentTypeSchema>(json).unwrap();
+        assert_eq!(
+            decoded.a2a,
+            Some(A2aDetails {
+                handler: "on-message".to_string(),
+                accepts: vec![],
+                produces: vec![],
+                skills: vec![],
+            })
+        );
     }
 
     #[test]

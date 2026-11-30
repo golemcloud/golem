@@ -2039,6 +2039,7 @@ fn route_harness(
             http_mount: None,
             snapshotting: golem_common::model::agent::Snapshotting::Disabled(Empty {}),
             config: vec![],
+            a2a: None,
         },
         component_id,
         EnvironmentId(uuid::Uuid::nil()),

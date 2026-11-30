@@ -795,6 +795,7 @@ fn get_agent_type_with_remote_client(
                 http_mount: #http_options,
                 snapshotting: #snapshotting_value,
                 config,
+                a2a: None,
                 schema: __golem_schema.finish(root),
             }
             }

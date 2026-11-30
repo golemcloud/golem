@@ -32,7 +32,7 @@
 //! the value tree.
 
 use crate::base_model::agent::{
-    AgentConfigSource, AgentMode, AgentTypeName, HttpEndpointDetails, HttpMountDetails,
+    A2aDetails, AgentConfigSource, AgentMode, AgentTypeName, HttpEndpointDetails, HttpMountDetails,
     ReadOnlyConfig, RegisteredAgentTypeImplementer, Snapshotting,
 };
 use crate::schema::graph::{SchemaGraph, TypedSchemaValue};
@@ -510,6 +510,9 @@ pub struct AgentTypeSchema {
     pub snapshotting: Snapshotting,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub config: Vec<AgentConfigDeclarationSchema>,
+    /// The A2A handler declaration, when the agent type has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a2a: Option<A2aDetails>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, IntoSchema, FromSchema)]

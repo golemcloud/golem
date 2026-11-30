@@ -2555,6 +2555,7 @@ fn minimal_agent_type(type_name: &str) -> AgentTypeSchema {
         http_mount: None,
         snapshotting: Snapshotting::Disabled(Empty {}),
         config: vec![],
+        a2a: None,
     }
 }
 

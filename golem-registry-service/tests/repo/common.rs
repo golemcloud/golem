@@ -10869,6 +10869,7 @@ fn make_test_agent_type(name: &str) -> AgentTypeSchema {
         http_mount: None,
         snapshotting: Snapshotting::Disabled(Empty {}),
         config: vec![],
+        a2a: None,
     }
 }
 
@@ -10953,6 +10954,7 @@ fn make_http_persistence_agent_types() -> Vec<AgentTypeSchema> {
         )),
         snapshotting: Snapshotting::Disabled(Empty {}),
         config: vec![],
+        a2a: None,
     };
     let mut regular = make_test_agent_type("PersistenceRegular");
     regular.methods.push(AgentMethodSchema {

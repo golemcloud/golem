@@ -639,6 +639,7 @@ mod tests {
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Default::default()),
             config: vec![],
+            a2a: None,
         };
         (agent, method)
     }

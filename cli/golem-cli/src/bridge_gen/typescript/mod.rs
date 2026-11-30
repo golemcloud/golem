@@ -4838,6 +4838,7 @@ mod streaming_tests {
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: vec![],
+            a2a: None,
         };
         let dir = TempDir::new().unwrap();
         let target = Utf8Path::from_path(dir.path()).unwrap();

@@ -1232,6 +1232,7 @@ impl InvocationHarness {
             http_mount: None,
             snapshotting: Snapshotting::Disabled(golem_schema::Empty {}),
             config: vec![],
+            a2a: None,
         };
         Self::with_agent_type(
             invocation_output,

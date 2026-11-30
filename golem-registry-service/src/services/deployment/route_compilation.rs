@@ -1411,6 +1411,7 @@ mod tests {
             }),
             snapshotting: Snapshotting::Disabled(Default::default()),
             config: vec![],
+            a2a: None,
         }
     }
 

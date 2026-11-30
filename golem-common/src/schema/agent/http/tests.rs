@@ -271,6 +271,7 @@ fn agent(input: &Value) -> AgentTypeSchema {
             file_response_headers: vec![],
             openapi_provider_method: input["provider"].as_str().map(str::to_string),
         }),
+        a2a: None,
     }
 }
 
