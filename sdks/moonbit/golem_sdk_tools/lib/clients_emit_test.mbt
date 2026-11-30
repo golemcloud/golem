@@ -35,6 +35,7 @@ test "generate_client_code - counter agent with no-arg methods" {
     fields: [],
     http_mount: None,
     config_type: None,
+    a2a: None,
   }
   let impls = @lib.generate_client_code([agent])
   let output = @formatter.impls_to_string(impls)
@@ -74,6 +75,7 @@ test "generate_client_code - agent with params" {
     fields: [],
     http_mount: None,
     config_type: None,
+    a2a: None,
   }
   let impls = @lib.generate_client_code([agent])
   let output = @formatter.impls_to_string(impls)
@@ -113,6 +115,7 @@ test "generate_client_code - all secret config generates no config override" {
     fields: [],
     http_mount: None,
     config_type: Some("AllSecretConfig"),
+    a2a: None,
   }
   let config_types : Array[@lib.ConfigTypeInfo] = [
     {
@@ -181,6 +184,7 @@ test "generate_client_code - mixed config passes overrides through create" {
     fields: [],
     http_mount: None,
     config_type: Some("MixedConfig"),
+    a2a: None,
   }
   let config_types : Array[@lib.ConfigTypeInfo] = [
     {
@@ -262,6 +266,7 @@ test "generate_client_code - ephemeral agent connects only through upsert" {
     fields: [],
     http_mount: None,
     config_type: Some("MixedConfig"),
+    a2a: None,
   }
   let config_types : Array[@lib.ConfigTypeInfo] = [
     {
@@ -588,6 +593,7 @@ test "generate_client_code - no _with_config for all-secret config" {
     fields: [],
     http_mount: None,
     config_type: Some("SecretsOnly"),
+    a2a: None,
   }
   let config_types : Array[@lib.ConfigTypeInfo] = [
     {
@@ -698,6 +704,7 @@ fn stream_client_test_agent(
     fields: [],
     http_mount: None,
     config_type: None,
+    a2a: None,
   }
 }
 
@@ -934,6 +941,7 @@ test "generate_client_code renames a positional scope_card parameter" {
     fields: [],
     http_mount: None,
     config_type: None,
+    a2a: None,
   }
   let output = @formatter.impls_to_string(@lib.generate_client_code([agent]))
     .replace_all(old=" ", new="")
@@ -981,6 +989,7 @@ fn scope_card_test_agent(
     fields: [],
     http_mount: None,
     config_type: None,
+    a2a: None,
   }
 }
 

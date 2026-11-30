@@ -75,6 +75,7 @@ pub(all) struct AgentTypeDef {
   http_mount : @common.HttpMountDetails?
   snapshotting : @common.Snapshotting
   config : Array[AgentConfigDef]
+  a2a : @common.A2aDetails?
 }
 
 ///|
@@ -203,5 +204,6 @@ pub fn AgentTypeDef::to_agent_type(
     http_mount: self.http_mount,
     snapshotting: self.snapshotting,
     config,
+    a2a: self.a2a,
   }
 }

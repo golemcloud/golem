@@ -347,6 +347,21 @@ list of `Variant(case_idx, Some(payload))`. Nesting a multimodal type inside
 `Option`/`Array`/`Result`/`Tuple`/derived fields is rejected by the code generator
 (`value_types.mbt` / `http_validation.mbt`).
 
+The same package holds the **standard multimodal value** `@multimodal.Standard` (an array of
+`Part`s: `Text`, `Binary` with `Inline(Bytes)` or `Url` content, and `Data(Json)`, each with
+`PartAnnotations` for the optional media type, filename and metadata) and `@multimodal.TaskUpdate`
+(`Progress` or `Artifact(id~, parts~, append~, last~)`). Their schema types are
+`@model.standard_multimodal_type()` and `@model.task_update_type()`, which match the host's
+`golem_schema::schema::multimodal`; `validate_graph` accepts the `standard-multimodal` and
+`task-update` roles only on a type with that shape, and reports them on a field, a case or a union
+branch as `MisplacedRole`. Unlike `Multimodal[T]`, both may be nested, for example in a stream.
+
+`#derive.a2a(handler="on_message", accepts("text/plain"), produces(...), skill(id="...",
+name="...", description="...", tags(...), examples(...)))` on an agent struct publishes the agent
+type's `a2a` details. Code generation fails when the handler is not a method or does not take
+exactly one `@multimodal.Standard` parameter; the host checks the rest of the handler's shape at
+deploy time.
+
 ### Unstructured text and binary (`schema/unstructured.mbt`)
 
 ```moonbit
