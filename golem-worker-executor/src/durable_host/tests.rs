@@ -461,6 +461,79 @@ fn ephemeral_restart_interrupts_become_invocation_failures() {
 }
 
 #[test]
+fn recovery_interrupt_selects_typed_session_failure() {
+    use super::invocation::stream_session_failure;
+    use golem_common::model::durable_stream::SessionFailure;
+
+    let timestamp: Timestamp = "2026-11-26T19:23:41.123456789Z".parse().unwrap();
+    let retry_from = OplogIndex::from_u64(37);
+    for trap in [
+        TrapType::Interrupt(InterruptKind::Interrupt(timestamp)),
+        TrapType::Interrupt(InterruptKind::Suspend(timestamp)),
+        TrapType::Interrupt(InterruptKind::Restart),
+        TrapType::Interrupt(InterruptKind::Jump),
+        TrapType::Interrupt(InterruptKind::ShardLost),
+        TrapType::Exit,
+        TrapType::Error {
+            error: AgentError::OutOfMemory,
+            retry_from,
+            semantic_trap_retry_override: None,
+            provenance: crate::model::FailureProvenance::Host,
+        },
+    ] {
+        for mode in [AgentMode::Durable, AgentMode::Ephemeral] {
+            let terminal = ephemeral_terminal_trap(mode, &trap, retry_from);
+            let final_trap = terminal.as_ref().unwrap_or(&trap);
+            let suspended = ephemeral_suspend_trap(mode, final_trap, retry_from);
+            let final_trap = suspended.as_ref().unwrap_or(final_trap);
+            for giving_up in [false, true] {
+                for authoritative in [false, true] {
+                    let expected = match &trap {
+                        TrapType::Interrupt(kind @ InterruptKind::Interrupt(_)) => {
+                            Some(SessionFailure::Interrupted(*kind))
+                        }
+                        TrapType::Interrupt(InterruptKind::ShardLost) => None,
+                        TrapType::Interrupt(
+                            InterruptKind::Suspend(_)
+                            | InterruptKind::Restart
+                            | InterruptKind::Jump,
+                        ) if mode == AgentMode::Durable => None,
+                        _ if giving_up && authoritative => Some(SessionFailure::Invocation),
+                        _ => None,
+                    };
+                    assert_eq!(
+                        stream_session_failure(final_trap, giving_up, authoritative),
+                        expected,
+                        "mode={mode:?}, trap={trap:?}, giving_up={giving_up}, authoritative={authoritative}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn ephemeral_suspend_selects_the_recorded_failure_not_the_original_interrupt() {
+    let trap = ephemeral_suspend_trap(
+        AgentMode::Ephemeral,
+        &TrapType::Interrupt(InterruptKind::Suspend(Timestamp::now_utc())),
+        OplogIndex::from_u64(37),
+    )
+    .unwrap();
+    assert!(matches!(
+        trap,
+        TrapType::Error {
+            error: AgentError::EphemeralCannotSuspend(_),
+            ..
+        }
+    ));
+    assert_eq!(
+        super::invocation::stream_session_failure(&trap, true, true),
+        Some(golem_common::model::durable_stream::SessionFailure::Invocation)
+    );
+}
+
+#[test]
 fn a_rejection_after_the_result_is_an_ordinary_trap_of_the_agent() {
     let current = Some(golem_common::model::InvocationId::new());
     let retry_from = OplogIndex::from_u64(11);
@@ -509,6 +582,7 @@ fn a_rejection_after_the_result_is_an_ordinary_trap_of_the_agent() {
                     accepted_at: Timestamp::from(0),
                     operation: None,
                 },
+                returned: None,
                 last_change: OplogIndex::INITIAL,
                 last_change_at: Timestamp::from(0),
             }),
@@ -655,9 +729,11 @@ fn a_give_up_after_the_result_records_an_exhausted_retry_state() {
                 OplogEntry::AgentInvocationFinished {
                     timestamp: Timestamp::now_utc(),
                     invocation_id: key,
-                    result: golem_common::model::oplog::OplogPayload::Inline(Box::new(
-                        golem_common::model::AgentInvocationResult::AgentInitialization,
-                    )),
+                    result: golem_common::model::oplog::FinishedResult::Payload(
+                        golem_common::model::oplog::OplogPayload::Inline(Box::new(
+                            golem_common::model::AgentInvocationResult::AgentInitialization,
+                        )),
+                    ),
                     method_name: None,
                     consumed_fuel: 0,
                     component_revision: golem_common::model::component::ComponentRevision::INITIAL,
@@ -2476,6 +2552,7 @@ fn shard_assignment_recovery_preserves_explicit_interrupt_with_pending_work() {
                 accepted_at: golem_common::model::Timestamp::from(0),
                 operation: None,
             },
+            returned: None,
             last_change: golem_common::model::OplogIndex::INITIAL,
             last_change_at: golem_common::model::Timestamp::from(0),
         }),

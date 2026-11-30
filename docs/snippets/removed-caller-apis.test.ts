@@ -15,7 +15,7 @@ const removed: [string, RegExp][] = [
   ["principal field of the init context", /\bInitContext\b[^{}\n]{0,8}\{[^}]*\bprincipal\b/],
   ["Go principal accessor", /\bPrincipal\(\)/],
   ["principal cache flag", /\buses[-_]?[Pp]rincipal\b/],
-  ["principal parameter", /\b\w+\s*:\s*&?(golem\.|@\w+\.|(\w+::)+)?Principal\b(?![.\w])/],
+  ["principal parameter", /(?<!\b(?:const|let|val|var|mut)\s+)\b(?:principal|caller)\s*:\s*(golem\.|@\w+\.|(\w+::)+)?Principal\b(?![.\w])/],
   ["Go principal field", /^\s*\w+\s+golem\.Principal\b/m],
   ["Go principal field in a one-line struct", /\bstruct\s*\{[^}]*\b\w+\s+golem\.Principal\b/],
   ["injected principal", /\binjected\s+`?(golem\.|@\w+\.)?Principal\b/i],
@@ -90,6 +90,11 @@ test("the removed-API patterns match the 1.6 shapes and spare the 2.0 ones", () 
     "case user: Principal.User => user.subject",
     "`init` receives an `InitContext` (`{ id, config, caller }`).",
     "func checkRateLimit(who golem.Principal) error {",
+    "function describe(p: Principal): string { return p.kind }",
+    "const who: Principal = ctx.caller.original",
+    "let original: &Principal = ctx.caller().original();",
+    "fn label(principal: &golem_rust::agentic::Principal) -> String {",
+    "private def label(p: Principal): String = p.kind.toString",
   ]) {
     expect({ line, matches: matches(line) }).toEqual({ line, matches: false })
   }
