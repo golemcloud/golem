@@ -16,9 +16,8 @@
 //! waits for unloading.
 
 use crate::{
-    LastUniqueId, OplogView, PrecompiledComponent, TestContext, TestExecutorOverrides,
-    TestWorkerExecutor, WorkerExecutorTestDependencies, start, start_with_overrides,
-    start_with_snapshot_policy,
+    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
+    WorkerExecutorTestDependencies, start, start_with_overrides, start_with_snapshot_policy,
 };
 use golem_common::model::agent::{OwnedAgentId, ParsedAgentKey};
 use golem_common::model::component::ComponentDto;
@@ -26,13 +25,15 @@ use golem_common::model::oplog::{OplogIndex, PublicOplogEntry, PublicOplogEntryW
 use golem_common::model::{AgentStatus, IdempotencyKey};
 use golem_common::schema::TypedSchemaValue;
 use golem_test_framework::dsl::{AgentResult, TestDsl, within};
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use std::fmt::Display;
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 use tracing::Instrument;
 
-/// How often [`TestWorkerExecutor::wait_for_oplog`] reads the oplog again, and
+/// How often [`TestWorkerExecutor::wait_for_committed_oplog`] and
+/// [`TestWorkerExecutor::wait_for_snapshot_after`] read the oplog again, and
 /// [`TestWorkerExecutor::wait_for_suspended_unload`] checks whether the agent is loaded.
 const OPLOG_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -151,21 +152,8 @@ impl TestWorkerExecutor {
         )
     }
 
-    /// Reads the agent's public oplog until `predicate` holds, and returns that oplog. Fails
-    /// after `timeout` with `what` and the last oplog read.
-    pub async fn wait_for_oplog(
-        &self,
-        agent_id: &OwnedAgentId,
-        timeout: Duration,
-        what: impl Display,
-        predicate: impl Fn(&[PublicOplogEntryWithIndex]) -> bool,
-    ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
-        self.poll_oplog(agent_id, false, timeout, what, predicate)
-            .await
-    }
-
-    /// As [`TestWorkerExecutor::wait_for_oplog`], but commits the agent's oplog before each
-    /// read, so that the `Start` of a call that is still running becomes visible.
+    /// As [`TestDsl::wait_for_oplog`], but commits the agent's oplog before each read, so that
+    /// the `Start` of a call that is still running becomes visible.
     pub async fn wait_for_committed_oplog(
         &self,
         agent_id: &OwnedAgentId,
@@ -173,8 +161,20 @@ impl TestWorkerExecutor {
         what: impl Display,
         predicate: impl Fn(&[PublicOplogEntryWithIndex]) -> bool,
     ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
-        self.poll_oplog(agent_id, true, timeout, what, predicate)
-            .await
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.commit_oplog(&agent_id.agent_id).await?;
+            let oplog = self.get_oplog(agent_id, OplogIndex::INITIAL).await?;
+            if predicate(&oplog) {
+                return Ok(oplog);
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "timed out after {timeout:?} waiting for {what}; the oplog: {}",
+                oplog.describe()
+            );
+            tokio::time::sleep(OPLOG_POLL_INTERVAL).await;
+        }
     }
 
     /// Waits for a `Snapshot` entry after `after` in the agent's oplog, and returns the index of
@@ -229,31 +229,5 @@ impl TestWorkerExecutor {
             },
         )
         .await?
-    }
-
-    async fn poll_oplog(
-        &self,
-        agent_id: &OwnedAgentId,
-        commit: bool,
-        timeout: Duration,
-        what: impl Display,
-        predicate: impl Fn(&[PublicOplogEntryWithIndex]) -> bool,
-    ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if commit {
-                self.commit_oplog(&agent_id.agent_id).await?;
-            }
-            let oplog = self.get_oplog(agent_id, OplogIndex::INITIAL).await?;
-            if predicate(&oplog) {
-                return Ok(oplog);
-            }
-            anyhow::ensure!(
-                Instant::now() < deadline,
-                "timed out after {timeout:?} waiting for {what}; the oplog: {}",
-                oplog.describe()
-            );
-            tokio::time::sleep(OPLOG_POLL_INTERVAL).await;
-        }
     }
 }

@@ -15,10 +15,10 @@ use golem_common::model::oplog::{
     PublicOplogEntryWithIndex,
 };
 use golem_service_base::error::worker_executor::InterruptKind;
+use golem_test_framework::oplog::{OplogShape, OplogView};
 use golem_worker_executor::services::{HasOplog, HasWebSocketConnectionPool, UsesAllDeps};
 use golem_worker_executor::worker::Worker;
 use golem_worker_executor_test_utils::callers;
-use golem_worker_executor_test_utils::{OplogShape, OplogView};
 use test_r::test;
 
 use crate::api::interruption::support::{FUEL_BUDGET, Resource, check_accounting};

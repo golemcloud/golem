@@ -1,6 +1,6 @@
 use super::reconnect_pool::{self, Path};
 use super::*;
-use golem_worker_executor_test_utils::OplogView;
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor_test_utils::callers;
 use test_r::test;
 

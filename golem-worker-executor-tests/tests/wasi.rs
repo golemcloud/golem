@@ -49,14 +49,15 @@ use golem_test_framework::dsl::{
     within,
 };
 use golem_test_framework::model::IFSEntry;
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::golem_config::{
     FilesystemStorageMode, GolemConfig, HttpClientConfig, HttpClientEnabledConfig, SnapshotPolicy,
 };
 use golem_worker_executor::worker::EvictionClass;
 use golem_worker_executor_test_utils::assert_worker_error;
 use golem_worker_executor_test_utils::{
-    ExecutorTest, LastUniqueId, LocalHttpServer, OplogView, PrecompiledComponent,
-    ReplayAdmissionStage, Teardown, TestContext, TestExecutorOverrides, TestWorkerExecutor,
+    ExecutorTest, LastUniqueId, LocalHttpServer, PrecompiledComponent, ReplayAdmissionStage,
+    Teardown, TestContext, TestExecutorOverrides, TestWorkerExecutor,
     WorkerExecutorTestDependencies, start, start_with_http_client_config, start_with_overrides,
 };
 use http::{HeaderMap, StatusCode};

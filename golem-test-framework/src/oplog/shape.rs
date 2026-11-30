@@ -30,7 +30,7 @@
 //! exception that does not occur fails the check too, so a stale exception cannot hide a
 //! regression.
 
-use crate::oplog_view::{OplogView, started_invocation_id};
+use super::view::{OplogView, started_invocation_id};
 use golem_common::model::InvocationId;
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry, PublicOplogEntryWithIndex};
 use std::collections::{HashMap, HashSet};

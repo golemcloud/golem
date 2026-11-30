@@ -65,6 +65,7 @@ use golem_service_base::model::auth::AuthCtx;
 use golem_test_framework::dsl::{
     AgentResult, CALL_TIMEOUT, GATE_TIMEOUT, OutputLedger, SETTLE_TIMEOUT, TestDsl, within,
 };
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::model::ExecutionStatus;
 use golem_worker_executor::services::direct_invocation_auth::{
     DirectInvocationAuthService, EnvironmentOwnerAccountId,
@@ -73,7 +74,7 @@ use golem_worker_executor::services::golem_config::{GolemConfig, SnapshotPolicy}
 use golem_worker_executor::services::rpc::RpcError;
 use golem_worker_executor::worker::EvictionClass;
 use golem_worker_executor_test_utils::{
-    DecoratedRpc, ExecutorTest, LastUniqueId, OplogView, PrecompiledComponent, RecordingRpc,
+    DecoratedRpc, ExecutorTest, LastUniqueId, PrecompiledComponent, RecordingRpc,
     RemoteRpcEvidence, RpcCheckpoint, RpcDecorator, StoredOplogView, Teardown, TestContext,
     TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies, start,
     start_with_concurrent_agent_limit_and_overrides, start_with_overrides,

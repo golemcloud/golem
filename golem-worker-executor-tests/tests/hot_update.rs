@@ -45,6 +45,7 @@ use golem_service_base::storage::blob::{
     BlobRefusal, BlobRefusedError, BlobStorageNamespace, NormalizedBlobPath,
 };
 use golem_test_framework::model::IFSEntry;
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::filesystem_snapshot_testing::{
     TestFilesystemSnapshotStore, with_snapshot_store,
 };
@@ -55,8 +56,8 @@ use golem_worker_executor::services::key_value::KeyValueService;
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
     BlobStorageDecorator, BlobStorageInner, ComponentServiceOutage, EmulatedWorkerService,
-    ExecutorTest, FetchGate, LastUniqueId, LocalHttpServer, OplogView, PrecompiledComponent,
-    TestContext, TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies,
+    ExecutorTest, FetchGate, LastUniqueId, LocalHttpServer, PrecompiledComponent, TestContext,
+    TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies,
     WorkerServiceOptions, WrappedBlobStorage, assert_snapshot_recovery_failed,
     assert_snapshot_recovery_loaded, start, start_customized, start_with_overrides,
     start_with_snapshot_policy,

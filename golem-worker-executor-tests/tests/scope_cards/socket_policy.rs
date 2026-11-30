@@ -21,11 +21,10 @@ use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{AgentError, OplogIndex};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor_test_utils::assert_snapshot_recovery_loaded;
-use golem_worker_executor_test_utils::{
-    OplogView, Teardown, TestExecutorOverrides, assert_worker_error,
-};
+use golem_worker_executor_test_utils::{Teardown, TestExecutorOverrides, assert_worker_error};
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicUsize;
 use test_r::{test, timeout};

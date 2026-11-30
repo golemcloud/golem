@@ -2,8 +2,8 @@ use super::*;
 use anyhow::{Context as _, ensure};
 use golem_common::model::oplog::HostResponseGolemApiPromiseId;
 use golem_common::model::oplog::host_functions::host_response_from_typed_schema_value;
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::worker::Worker;
-use golem_worker_executor_test_utils::OplogView;
 use golem_worker_executor_test_utils::callers;
 use test_r::test;
 

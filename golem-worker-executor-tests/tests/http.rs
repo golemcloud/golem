@@ -31,14 +31,15 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_test_framework::dsl::{
     AgentResult, CALL_TIMEOUT, GATE_TIMEOUT, SETTLE_TIMEOUT, TestDsl, within,
 };
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::golem_config::{
     HttpClientConfig, HttpClientEnabledConfig, OplogConfig,
 };
 use golem_worker_executor_test_utils::{
     ConsumeBodyChunkEndGateHandle, ConsumeBodyReplyDeferHandle, LastUniqueId, LocalHttpServer,
-    OplogView, PrecompiledComponent, RawHttpServer, ReplayAdmissionStage as Stage, Teardown,
-    TestContext, TestWorkerExecutor, WorkerExecutorTestDependencies, assert_worker_error,
-    read_request_headers, start, start_with_http_client_config, start_with_oplog_config,
+    PrecompiledComponent, RawHttpServer, ReplayAdmissionStage as Stage, Teardown, TestContext,
+    TestWorkerExecutor, WorkerExecutorTestDependencies, assert_worker_error, read_request_headers,
+    start, start_with_http_client_config, start_with_oplog_config,
 };
 use http::HeaderMap;
 use pretty_assertions::assert_eq;

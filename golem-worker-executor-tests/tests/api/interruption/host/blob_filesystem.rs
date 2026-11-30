@@ -3,8 +3,8 @@ use anyhow::{Context as _, ensure};
 use golem_common::model::agent::AgentMode;
 use golem_common::model::oplog::{AgentError, OplogEntry};
 use golem_service_base::error::worker_executor::InterruptKind;
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::{HasOplog, UsesAllDeps};
-use golem_worker_executor_test_utils::OplogView;
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
     BlobStoreExistsGate, FailingBlobStoreService, start_with_resource_limits_and_overrides,

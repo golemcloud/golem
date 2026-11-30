@@ -17,9 +17,9 @@
 
 use anyhow::{anyhow, ensure};
 use golem_common::model::InvocationId;
+use golem_common::model::durable_stream::{StreamSessionRecord, StreamTerminalRecord};
 use golem_common::model::oplog::{
-    CreateRequest, OplogEntry, OplogIndex, PublicAgentInvocation, PublicOplogEntry,
-    PublicOplogEntryWithIndex,
+    OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
 };
 use golem_common::schema::FromSchema;
 
@@ -102,6 +102,14 @@ pub trait OplogView {
     /// invocation. Snapshot and manual-update starts carry no invocation ID, so they are never
     /// in `started`.
     fn invocation(&self, invocation_id: &InvocationId) -> InvocationRecord<'_>;
+
+    /// The stream session records of the oplog with their oplog index, in oplog order. Fails
+    /// when a record does not decode.
+    fn stream_session_records(&self) -> anyhow::Result<Vec<(OplogIndex, StreamSessionRecord)>>;
+
+    /// The stream terminal records of the oplog with their oplog index, in oplog order. Fails
+    /// when a record does not decode.
+    fn stream_terminal_records(&self) -> anyhow::Result<Vec<(OplogIndex, StreamTerminalRecord)>>;
 
     /// One line per entry, such as `12: Start(golem:websocket/client::receive), 13: End(@12)`,
     /// for assertion messages.
@@ -237,6 +245,42 @@ impl OplogView for [PublicOplogEntryWithIndex] {
         record
     }
 
+    fn stream_session_records(&self) -> anyhow::Result<Vec<(OplogIndex, StreamSessionRecord)>> {
+        self.iter()
+            .filter_map(|entry| match &entry.entry {
+                PublicOplogEntry::StreamSession(params) => Some(
+                    StreamSessionRecord::from_value(params.record.value())
+                        .map(|record| (entry.oplog_index, record))
+                        .map_err(|error| {
+                            anyhow!(
+                                "the stream session record at {} does not decode: {error:?}",
+                                entry.oplog_index
+                            )
+                        }),
+                ),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn stream_terminal_records(&self) -> anyhow::Result<Vec<(OplogIndex, StreamTerminalRecord)>> {
+        self.iter()
+            .filter_map(|entry| match &entry.entry {
+                PublicOplogEntry::StreamTerminal(params) => Some(
+                    StreamTerminalRecord::from_value(params.record.value())
+                        .map(|record| (entry.oplog_index, record))
+                        .map_err(|error| {
+                            anyhow!(
+                                "the stream terminal record at {} does not decode: {error:?}",
+                                entry.oplog_index
+                            )
+                        }),
+                ),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn describe(&self) -> String {
         self.iter()
             .map(|entry| format!("{}: {}", entry.oplog_index, describe_entry(&entry.entry)))
@@ -280,84 +324,5 @@ fn describe_entry(entry: &PublicOplogEntry) -> String {
             params.method_name.as_deref().unwrap_or("?")
         ),
         other => other.entry_type().to_string(),
-    }
-}
-
-/// How many invocation entries of each kind a stored oplog has, of any invocation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InvocationCounts {
-    pub pending: usize,
-    pub started: usize,
-    pub finished: usize,
-}
-
-/// The positions in a stored oplog slice of the entries of one invocation.
-#[derive(Debug)]
-pub struct StoredInvocationRecord {
-    pub pending: Vec<usize>,
-    pub started: Vec<usize>,
-    pub finished: Vec<usize>,
-    pub settled: Vec<usize>,
-}
-
-/// Queries over a stored oplog, as `stored_oplog` returns it. Positions are indexes into the
-/// slice, because stored entries carry no oplog index.
-pub trait StoredOplogView {
-    /// The number of `PendingAgentInvocation`, `AgentInvocationStarted` and
-    /// `AgentInvocationFinished` entries.
-    fn invocation_counts(&self) -> InvocationCounts;
-
-    /// The pending, started, finished and settled entries of one invocation.
-    fn invocation(&self, invocation_id: &InvocationId) -> StoredInvocationRecord;
-
-    /// The requests of the `Create` entries, in oplog order.
-    fn create_requests(&self) -> Vec<&CreateRequest>;
-}
-
-impl StoredOplogView for [OplogEntry] {
-    fn invocation_counts(&self) -> InvocationCounts {
-        let count =
-            |predicate: fn(&OplogEntry) -> bool| self.iter().filter(|e| predicate(e)).count();
-        InvocationCounts {
-            pending: count(|entry| matches!(entry, OplogEntry::PendingAgentInvocation { .. })),
-            started: count(|entry| matches!(entry, OplogEntry::AgentInvocationStarted { .. })),
-            finished: count(|entry| matches!(entry, OplogEntry::AgentInvocationFinished { .. })),
-        }
-    }
-
-    fn invocation(&self, invocation_id: &InvocationId) -> StoredInvocationRecord {
-        let mut record = StoredInvocationRecord {
-            pending: Vec::new(),
-            started: Vec::new(),
-            finished: Vec::new(),
-            settled: Vec::new(),
-        };
-        for (position, entry) in self.iter().enumerate() {
-            match entry {
-                OplogEntry::PendingAgentInvocation {
-                    invocation_id: id, ..
-                } if id == invocation_id => record.pending.push(position),
-                OplogEntry::AgentInvocationStarted {
-                    invocation_id: id, ..
-                } if id == invocation_id => record.started.push(position),
-                OplogEntry::AgentInvocationFinished {
-                    invocation_id: id, ..
-                } if id == invocation_id => record.finished.push(position),
-                OplogEntry::AgentInvocationSettled {
-                    invocation_id: id, ..
-                } if id == invocation_id => record.settled.push(position),
-                _ => {}
-            }
-        }
-        record
-    }
-
-    fn create_requests(&self) -> Vec<&CreateRequest> {
-        self.iter()
-            .filter_map(|entry| match entry {
-                OplogEntry::Create { parameters, .. } => Some(&parameters.create_request),
-                _ => None,
-            })
-            .collect()
     }
 }

@@ -5,7 +5,7 @@ use golem_common::model::oplog::{
     PublicDurableFunctionType, PublicOplogEntryWithIndex,
 };
 use golem_common::schema::FromSchema;
-use golem_worker_executor_test_utils::{OplogShape, OplogView};
+use golem_test_framework::oplog::{OplogShape, OplogView};
 
 pub(super) const SEND: &str = "http::client::send";
 const BODY: &str = "http::types::response::consume-body";

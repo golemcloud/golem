@@ -29,10 +29,11 @@ use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::{
     GATE_TIMEOUT, SETTLE_TIMEOUT, TestDsl, WorkerLogEventStream, within,
 };
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor_test_utils::{
-    AgentInitializationEnqueueGateHandle, ExecutorTest, LastUniqueId, OplogView,
-    PrecompiledComponent, ReplayAdmissionStage, Teardown, TestContext, TestExecutorOverrides,
-    TestWorkerExecutor, WorkerExecutorTestDependencies, start_with_overrides,
+    AgentInitializationEnqueueGateHandle, ExecutorTest, LastUniqueId, PrecompiledComponent,
+    ReplayAdmissionStage, Teardown, TestContext, TestExecutorOverrides, TestWorkerExecutor,
+    WorkerExecutorTestDependencies, start_with_overrides,
 };
 use pretty_assertions::assert_eq;
 use std::collections::HashMap;

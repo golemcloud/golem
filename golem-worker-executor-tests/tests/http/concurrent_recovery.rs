@@ -36,9 +36,10 @@ use golem_common::model::oplog::{
 };
 use golem_common::schema::FromSchema;
 use golem_test_framework::dsl::{SETTLE_TIMEOUT, within};
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::golem_config::GolemConfig;
 use golem_worker_executor_test_utils::{
-    LocalHttpServer, OplogView, Teardown, TestExecutorOverrides, start_with_overrides,
+    LocalHttpServer, Teardown, TestExecutorOverrides, start_with_overrides,
 };
 use http_body_util::BodyExt;
 use pretty_assertions::assert_eq;

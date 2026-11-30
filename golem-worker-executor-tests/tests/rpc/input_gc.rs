@@ -1,6 +1,6 @@
 //! A real executor restart selects a different disposal schedule through snapshot load.
 use super::*;
-use golem_worker_executor_test_utils::OplogShape;
+use golem_test_framework::oplog::OplogShape;
 use pretty_assertions::assert_eq;
 use test_r::test;
 

@@ -94,6 +94,7 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::component::Component as ComponentMetadata;
 use golem_service_base::model::mcp_import::McpImportObservation;
 use golem_test_framework::dsl::{CALL_TIMEOUT, SETTLE_TIMEOUT, TestDsl};
+use golem_test_framework::oplog::OplogShape;
 use golem_worker_executor::durable_host::tool::{
     ToolAttachmentModeMetadata, ToolBodyAdmissionMetadata, ToolOperationLaneMetadata,
     ToolOperationMetadata, ToolOperationWinnerMetadata, ToolOwnerFailureMetadata,
@@ -109,7 +110,7 @@ use golem_worker_executor_test_utils::id_target;
 use golem_worker_executor_test_utils::standalone_tool::StandaloneToolCall;
 use golem_worker_executor_test_utils::{
     AgentInvocationSuccessGateHandle, CrashCheckpoint, CrashCheckpointServer, InvocationError,
-    InvocationErrorExt, LastUniqueId, OplogShape, PrecompiledComponent, PromiseCheckpoint,
+    InvocationErrorExt, LastUniqueId, PrecompiledComponent, PromiseCheckpoint,
     PromiseCheckpointServer, ReplayAdmissionStage, TestContext, TestExecutorOverrides,
     TestWorkerExecutor, ToolDeployment, WorkerExecutorTestDependencies,
     native_streaming_tool_metadata, native_test_tool_metadata, start_with_overrides,

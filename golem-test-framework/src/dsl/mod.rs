@@ -22,6 +22,7 @@ pub use output_ledger::OutputLedger;
 use self::debug_render::debug_render_oplog_entry;
 use crate::components::redis::Redis;
 use crate::model::IFSEntry;
+use crate::oplog::OplogView;
 use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use async_zip::tokio::write::ZipFileWriter;
@@ -47,7 +48,9 @@ use golem_common::model::component::{
     AgentTypeProvisionConfigUpdate, CanonicalFilePath, ComponentDto, ComponentId,
     ComponentRevision, PluginInstallation, PluginPriority,
 };
-use golem_common::schema::{FromSchema, SchemaValue, TypedSchemaValue};
+use golem_common::schema::{
+    FromSchema, IntoSchema, SchemaValue, TypedSchemaValue, try_into_typed_schema_value,
+};
 
 use golem_common::model::agent::{
     AgentConfigEntryDto, AgentFileSystemNode, AgentMetadataDto, FailedUpdate, RevertWorkerTarget,
@@ -97,6 +100,15 @@ pub struct PrecompiledComponent {
     pub wasm_name: String,
     /// The WIT package name used as the component name (passed to `.name()`)
     pub package_name: String,
+}
+
+/// The value tree of `value`, for comparing with a decoded `SchemaValue`. It compares the exact
+/// tree, so it accepts nothing that the literal it replaces would reject.
+pub fn schema_value<T: IntoSchema + ?Sized>(value: &T) -> SchemaValue {
+    try_into_typed_schema_value(value)
+        .unwrap_or_else(|error| panic!("the test value has no schema: {error:?}"))
+        .value()
+        .clone()
 }
 
 /// A deployment of the environment that `plan` describes, at the plan's current revision and
@@ -961,6 +973,30 @@ pub trait TestDsl {
         .await?
     }
 
+    /// Reads the agent's public oplog until `predicate` holds, and returns that oplog. Fails
+    /// after `timeout` with `what` and the last oplog read.
+    async fn wait_for_oplog(
+        &self,
+        agent_id: &OwnedAgentId,
+        timeout: Duration,
+        what: impl Display + Send + Sync,
+        predicate: impl for<'o> Fn(&'o [PublicOplogEntryWithIndex]) -> bool + Send + Sync,
+    ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let oplog = self.get_oplog(agent_id, OplogIndex::INITIAL).await?;
+            if predicate(&oplog) {
+                return Ok(oplog);
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "timed out after {timeout:?} waiting for {what}; the oplog: {}",
+                oplog.describe()
+            );
+            tokio::time::sleep(OPLOG_POLL_INTERVAL).await;
+        }
+    }
+
     /// Reads the agent's metadata until its update counts equal `expected`, and returns that
     /// metadata.
     async fn wait_for_update_counts(
@@ -1409,6 +1445,9 @@ pub const GATE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often [`TestDsl::wait_for_metadata`] reads the metadata again.
 const METADATA_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
+/// How often [`TestDsl::wait_for_oplog`] reads the oplog again.
+const OPLOG_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
 /// How long a test waits for one executor call, a status change or a gate entry that the
 /// executor reaches on its own.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(20);
@@ -1782,10 +1821,11 @@ pub trait WorkerLogEventStream: 'static + Send {
 mod tests {
     use test_r::test;
 
-    use super::default_test_agent_initial_permissions;
+    use super::{default_test_agent_initial_permissions, schema_value};
     use golem_common::model::card::PolymorphicPermissionPattern;
     use golem_common::model::card::recipient::RecipientPattern;
     use golem_common::model::component::AgentTypeInitialPermissions;
+    use golem_common::schema::SchemaValue;
 
     fn is_card_grant(grant: &PolymorphicPermissionPattern) -> bool {
         matches!(grant, PolymorphicPermissionPattern::Card(_))
@@ -1817,5 +1857,15 @@ mod tests {
                 "missing default grant {grant:?}"
             );
         }
+    }
+
+    #[test]
+    fn schema_value_is_the_value_tree() {
+        assert_eq!(
+            schema_value(&vec![1u32, 2]),
+            SchemaValue::List {
+                elements: vec![SchemaValue::U32(1), SchemaValue::U32(2)]
+            }
+        );
     }
 }

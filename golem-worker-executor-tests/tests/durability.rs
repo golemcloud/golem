@@ -34,12 +34,13 @@ use golem_common::model::{AgentEvent, AgentStatus, OwnedAgentId};
 use golem_common::{agent_key, data_value};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_test_framework::dsl::{AgentResult, CALL_TIMEOUT, SETTLE_TIMEOUT, TestDsl, within};
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
-    ExecutorTest, LastUniqueId, LocalHttpServer, OplogView, PrecompiledComponent, Teardown,
-    TestContext, TestWorkerExecutor, WorkerExecutorTestDependencies,
-    assert_snapshot_recovery_loaded, assert_worker_error, start, start_with_snapshot_policy,
+    ExecutorTest, LastUniqueId, LocalHttpServer, PrecompiledComponent, Teardown, TestContext,
+    TestWorkerExecutor, WorkerExecutorTestDependencies, assert_snapshot_recovery_loaded,
+    assert_worker_error, start, start_with_snapshot_policy,
 };
 use pretty_assertions::assert_eq;
 use prost::Message;

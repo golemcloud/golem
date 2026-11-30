@@ -1,6 +1,6 @@
 use crate::api::interruption::host::http_peer as peer;
+use golem_test_framework::oplog::{OplogShape, OplogView};
 use golem_worker_executor_test_utils::callers;
-use golem_worker_executor_test_utils::{OplogShape, OplogView};
 
 use super::*;
 use anyhow::{Context as _, ensure};
