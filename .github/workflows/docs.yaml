@@ -9,6 +9,7 @@ on:
       - "sdks/ts/**"
       - "sdks/effect/**"
       - "sdks/http-contract/**"
+      - "cli/golem-cli/templates/**"
       - ".github/workflows/docs.yaml"
   pull_request:
     paths:
@@ -16,6 +17,7 @@ on:
       - "sdks/ts/**"
       - "sdks/effect/**"
       - "sdks/http-contract/**"
+      - "cli/golem-cli/templates/**"
       - ".github/workflows/docs.yaml"
 
 concurrency:
