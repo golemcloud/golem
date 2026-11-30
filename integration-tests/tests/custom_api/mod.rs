@@ -25,8 +25,10 @@ mod openapi_generation;
 mod phantom_selection;
 mod raw_http_router;
 mod readonly_http;
+mod stream_requests;
 
 use golem_test_framework::config::EnvBasedTestDependencies;
+use std::fmt::Display;
 use test_r::inherit_test_dep;
 
 inherit_test_dep!(EnvBasedTestDependencies);
@@ -38,6 +40,56 @@ inherit_test_dep!(
     #[tagged_as("sqlite")]
     EnvBasedTestDependencies
 );
+
+/// A mount whose routes select an existing agent by its ID.
+pub struct SelectorRoute {
+    prefix: &'static str,
+    binding: SelectorBinding,
+}
+
+/// Where a [`SelectorRoute`] takes the agent ID from.
+pub enum SelectorBinding {
+    /// The `instance` query parameter.
+    Query,
+    /// The path segment after the prefix.
+    Path,
+}
+
+impl SelectorRoute {
+    /// A mount at `/{prefix}` that takes the agent ID from the `instance` query parameter.
+    pub fn query(prefix: &'static str) -> Self {
+        Self {
+            prefix,
+            binding: SelectorBinding::Query,
+        }
+    }
+
+    /// A mount at `/{prefix}` that takes the agent ID from the path segment after the prefix.
+    pub fn path(prefix: &'static str) -> Self {
+        Self {
+            prefix,
+            binding: SelectorBinding::Path,
+        }
+    }
+
+    /// The path of the route `suffix` of the agent `id`.
+    pub fn url(&self, id: impl Display, suffix: &str) -> String {
+        let prefix = self.prefix;
+        match self.binding {
+            SelectorBinding::Query => format!("/{prefix}/{suffix}?instance={id}"),
+            SelectorBinding::Path => format!("/{prefix}/{id}/{suffix}"),
+        }
+    }
+
+    /// The path of the mount root of the agent `id`.
+    pub fn root(&self, id: impl Display) -> String {
+        let prefix = self.prefix;
+        match self.binding {
+            SelectorBinding::Query => format!("/{prefix}?instance={id}"),
+            SelectorBinding::Path => format!("/{prefix}/{id}"),
+        }
+    }
+}
 
 fn assert_json_content_type(response: &reqwest::Response) {
     let content_type = response

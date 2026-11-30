@@ -8,11 +8,11 @@ use golem_common::base_model::environment::EnvironmentId;
 use golem_common::base_model::http_api_deployment::{
     HttpApiDeploymentAgentOptions, HttpApiDeploymentCreation,
 };
-use golem_common::model::agent::AgentMetadataDto;
+use golem_common::model::agent::{AgentMetadataDto, OwnedAgentId};
 use golem_common::model::application::Application;
 use golem_common::model::component::ComponentId;
 use golem_common::model::environment::Environment;
-use golem_common::model::{AgentFilter, FilterComparator, ScanCursor};
+use golem_common::model::{AgentFilter, AgentId, FilterComparator, ScanCursor};
 use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{EnvironmentOptions, TestDsl, TestDslExtended};
@@ -129,6 +129,15 @@ impl HttpTestContext {
             )
             .await?;
         Ok(agents)
+    }
+
+    /// Whether the environment has the agent `agent_id`.
+    pub async fn agent_exists(&self, agent_id: &AgentId) -> anyhow::Result<bool> {
+        Ok(self
+            .user
+            .get_worker_metadata_opt(&OwnedAgentId::new(self.env_id, agent_id))
+            .await?
+            .is_some())
     }
 }
 

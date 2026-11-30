@@ -4,6 +4,7 @@
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at http://license.golem.cloud/LICENSE
 
+use super::stream_requests::{fork_request, header};
 use super::{assert_invocation_receipt, assert_no_invocation_receipt};
 use crate::custom_api::http_test_context::{HttpTestContext, per_database_test_context};
 use base64::Engine;
@@ -203,15 +204,6 @@ fn native_input_stream(provisional_ref: Uuid) -> Value {
     })
 }
 
-fn header(headers: &HeaderMap, name: &str) -> String {
-    headers
-        .get(name)
-        .unwrap_or_else(|| panic!("missing {name} header"))
-        .to_str()
-        .unwrap()
-        .to_string()
-}
-
 async fn create(agent: &HttpTestContext, path: &str) -> anyhow::Result<Response> {
     Ok(agent.put(path).send().await?)
 }
@@ -248,51 +240,6 @@ async fn read_bytes(agent: &HttpTestContext, path: &str) -> anyhow::Result<Strea
         headers,
         value: response.bytes().await?.to_vec(),
     })
-}
-
-/// A `PUT` that creates the stream `fork` as a fork of `source`.
-struct ForkRequest {
-    request: RequestBuilder,
-}
-
-fn fork_request(agent: &HttpTestContext, fork: &str, source: &str) -> ForkRequest {
-    ForkRequest {
-        request: agent.put(fork).header("stream-forked-from", source),
-    }
-}
-
-impl ForkRequest {
-    fn offset(self, offset: &str) -> Self {
-        self.header("stream-fork-offset", offset)
-    }
-
-    fn sub_offset(self, sub_offset: &str) -> Self {
-        self.header("stream-fork-sub-offset", sub_offset)
-    }
-
-    fn closed(self) -> Self {
-        self.header("stream-closed", "true")
-    }
-
-    fn content_type(self, content_type: &str) -> Self {
-        self.header(CONTENT_TYPE.as_str(), content_type)
-    }
-
-    fn json(self, value: &Value) -> Self {
-        Self {
-            request: self.request.json(value),
-        }
-    }
-
-    async fn send(self) -> anyhow::Result<Response> {
-        Ok(self.request.send().await?)
-    }
-
-    fn header(self, name: &str, value: &str) -> Self {
-        Self {
-            request: self.request.header(name, value),
-        }
-    }
 }
 
 /// Closes the input stream at `path` with a bodiless `POST`.
