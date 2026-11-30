@@ -31,17 +31,17 @@ package: publish read de-publish restore deprecate attach-card
 domain: publish
 protocol: publish
 
-# Operations, in encoding order. A part is `class : verb [resource] @ targets`, with the allowed owner kinds in parentheses.
+# Operations, in encoding order. A part is `class : verb [resource] @ targets`, with the allowed owner kinds in parentheses. After the parts, `linked by` names what the parts must have in common, and `rows` names the operation that decides each row of a listing.
 create-agent: agent : create [none] @ agent
 invoke-agent: agent : invoke [method] @ agent
 invoke-tool: tool : invoke [command] @ tool
-hosted-exec: agent : exec [none] @ agent ; tool : invoke [command] @ tool
-retry-agent-invocation: invocation : read [none] @ invocation (agent) ; agent : invoke [method] @ agent
-retry-tool-invocation: invocation : read [none] @ invocation (tool) ; tool : invoke [command] @ tool
+hosted-exec: agent : exec [none] @ agent ; tool : invoke [command] @ tool ; linked by same-environment(0, 1)
+retry-agent-invocation: invocation : read [none] @ invocation (agent) ; agent : invoke [method] @ agent ; linked by owned-by(0, 1)
+retry-tool-invocation: invocation : read [none] @ invocation (tool) ; tool : invoke [command] @ tool ; linked by owned-by(0, 1)
 read-invocation: invocation : read [none] @ invocation
 cancel-invocation: invocation : cancel [none] @ invocation
 send-invocation-input: invocation : send [none] @ invocation
-list-invocations: invocation : read [none] @ agent | tool | environment
+list-invocations: invocation : read [none] @ agent | tool | environment ; rows read-invocation
 read-task: invocation : read [none] @ task
 cancel-task: invocation : cancel [none] @ task
 send-task-input: invocation : read [none] @ task ; promise : send [none] @ promise
@@ -54,7 +54,7 @@ read-tool-files: tool : invoke [all] @ tool
 view-agent: agent : view [none] @ agent
 read-agent-oplog: oplog : read [none] @ agent
 read-tool-invocation-oplog: oplog : read [none] @ invocation (tool)
-list-agents: agent : view [none] @ environment
+list-agents: agent : view [none] @ environment ; rows view-agent
 delete-agent: agent : delete [none] @ agent
 interrupt-agent: agent : interrupt [none] @ agent
 resume-agent: agent : resume [none] @ agent
@@ -118,7 +118,7 @@ create-api-tokens: account : create-api-tokens [none] @ account
 list-api-tokens: account : view-api-tokens [all] @ account
 view-api-token: account : view-api-tokens [api-token] @ account
 revoke-api-token: account : revoke-api-tokens [api-token] @ account
-set-override-expiry: account : set-override-expiry [none] @ account ; account-usage : update [none] @ account
+set-override-expiry: account : set-override-expiry [none] @ account ; account-usage : update [none] @ account ; linked by same-target(0, 1)
 set-spend-mode: account : set-spend-mode [name] @ account
 view-installation: account : view-installation [none] @ account
 create-application: application : create [none] @ account
@@ -141,8 +141,8 @@ revoke-card: card : revoke [card] @ environment | account | invocation | promise
 inspect-card: card : inspect [card] @ environment | account | invocation | promise | webhook | artifact
 list-card-tokens: card : revoke [card] @ environment | account | invocation | promise | webhook | artifact
 upsert-agent: agent : invoke [any-one-method] @ agent
-send-tool-input: invocation : send [none] @ invocation (tool) ; tool : invoke [command] @ tool
-send-hosted-exec-input: invocation : send [none] @ invocation (agent) ; agent : exec [none] @ agent ; tool : invoke [command] @ tool
+send-tool-input: invocation : send [none] @ invocation (tool) ; tool : invoke [command] @ tool ; linked by owned-by(0, 1)
+send-hosted-exec-input: invocation : send [none] @ invocation (agent) ; agent : exec [none] @ agent ; tool : invoke [command] @ tool ; linked by owned-by(0, 1), same-environment(1, 2)
 inspect-agent-config: agent : view [none] @ agent
 inspect-agent-env-vars: agent : view [none] @ agent
 inspect-tool-config: tool : view [none] @ tool

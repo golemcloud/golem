@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, expectTypeOf, test } from "bun:test"
 import { Deferred, Effect, Fiber } from "effect"
 import * as fs from "node:fs/promises"
 import { resolve } from "node:path"
+import { gunzipSync } from "node:zlib"
 import { array, atomicJson, object } from "../runtime.ts"
 import { observation, progress, run, scratch, summary } from "../test-helpers.ts"
 import { publicProgress, publicRun } from "./model.ts"
@@ -30,6 +31,64 @@ const request = (path: string, value?: unknown, credential = token) =>
   )
 const record = () => object(store.snapshot().runs[0])
 const firstRun = (data: unknown) => object(array(object(data).runs)[0])
+
+test("snapshot validators avoid unchanged downloads and change with progress independently of the observer clock", async () => {
+  const get = (etag?: string) =>
+    handle(
+      new Request("http://fixture.invalid/data.json", {
+        headers: etag ? { "If-None-Match": etag } : {}
+      })
+    )
+  await request("/api/progress", progress(), progressToken)
+  const first = await get()
+  const etag = first.headers.get("ETag")!
+  expect(etag).toBeTruthy()
+  expect(first.headers.get("Cache-Control")).toBe("no-cache")
+  expect(first.headers.get("Vary")).toBe("Accept-Encoding")
+  for (const validator of [etag, etag.slice(2), `"other", ${etag}`, "*"]) {
+    const unchanged = await get(validator)
+    expect(unchanged.status).toBe(304)
+    expect(await unchanged.text()).toBe("")
+    expect(unchanged.headers.get("ETag")).toBe(etag)
+  }
+  expect((await get("\"different\"")).status).toBe(200)
+  const value = progress()
+  value.progress.updated_at = "2026-11-17T08:06:00Z"
+  expect((await request("/api/progress", value, progressToken)).status).toBe(200)
+  const changed = await get(etag)
+  expect(changed.status).toBe(200)
+  expect(changed.headers.get("ETag")).not.toBe(etag)
+  const data = object(await changed.json())
+  expect(data.updated_at).toBeNull()
+  expect(object(firstRun(data).progress).updated_at).toBe(value.progress.updated_at)
+})
+
+test("snapshots negotiate gzip without changing their data or validators", async () => {
+  await request("/api/run", observation())
+  const plain = await request("/data.json")
+  const body = await plain.text()
+  for (const encoding of ["gzip, deflate, br", "gzip;q=0.5", "*"]) {
+    const response = await handle(
+      new Request("http://fixture.invalid/data.json", {
+        headers: { "Accept-Encoding": encoding }
+      })
+    )
+    expect(response.headers.get("Content-Encoding")).toBe("gzip")
+    expect(response.headers.get("ETag")).toBe(plain.headers.get("ETag"))
+    const compressed = Buffer.from(await response.arrayBuffer())
+    expect(compressed.length).toBeLessThan(Buffer.byteLength(body))
+    expect(gunzipSync(compressed).toString()).toBe(body)
+  }
+  for (const encoding of ["br", "gzip;q=0", "gzip;q=0, *;q=1", "*;q=0"]) {
+    const response = await handle(
+      new Request("http://fixture.invalid/data.json", {
+        headers: { "Accept-Encoding": encoding }
+      })
+    )
+    expect(response.headers.get("Content-Encoding")).toBeNull()
+    expect(await response.text()).toBe(body)
+  }
+})
 
 test("progress DTOs retain literal modes and status-specific fields", () => {
   type Task = Progress["progress"]["tasks"][number]

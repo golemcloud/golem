@@ -256,7 +256,9 @@ pub trait Authorizer: Send + Sync {
     async fn decide(&self, request: &AuthorizationRequest) -> Decision;
 
     /// Keeps the targets that the request may see and drops the rest silently. The request's
-    /// operation has one part, and each target is decided in that part's place.
+    /// operation is a listing, and each target is decided as its row operation
+    /// (`Operation::row`): `view-agent` for an agent listing, `read-invocation` for an invocation
+    /// listing. A target that the row operation refuses is dropped.
     async fn filter(&self, request: &AuthorizationRequest, targets: Vec<Target>) -> Vec<Target>;
 
     /// Before a listing: the owners that the request's class and verb grants cover. It may be
