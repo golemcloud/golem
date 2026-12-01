@@ -1590,7 +1590,6 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
         consumed_fuel: u64,
         output: &mut AgentInvocationOutput,
         recorded_at: ResultRecordedAt,
-        uses_streams: bool,
     ) -> Result<(), WorkerExecutorError> {
         // An invocation that records its result at the export's return disposes its producers,
         // checks its custom durable scopes and releases its retained `Start`s when its background
@@ -1727,14 +1726,17 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                 _ => None,
             };
 
-            let returned = self
-                .public_state
-                .worker()
-                .get_repaired_status()
-                .await?
+            let status = self.public_state.worker().get_repaired_status().await?;
+            let returned = status
                 .running
                 .get(&invocation_id)
                 .and_then(|running| running.returned());
+            // Only a prepared, unfinished stream session has finishing work for the
+            // maintenance loop once this invocation's result is committed.
+            let finishes_stream_session = status
+                .durable_stream_sessions
+                .get(&invocation_id)
+                .is_some_and(|session| session.prepared.is_some() && session.finished.is_none());
             let finished_index = self
                 .public_state
                 .worker()
@@ -1764,7 +1766,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                 .worker()
                 .commit_oplog_before_status_update(commit_level)
                 .await?;
-            if uses_streams {
+            if finishes_stream_session {
                 self.public_state.worker().notify_stream_invocation_result();
             }
             self.close_loop_invocation_at_settled_terminal(at_return);

@@ -787,6 +787,7 @@ async fn checkpoint_after_plugin_removal_uses_recorded_source_revision() {
         None,
         source_revision,
         ClaimVisibility::Hidden,
+        None,
     )
     .await
     .unwrap();
@@ -816,6 +817,7 @@ async fn checkpoint_after_plugin_removal_uses_recorded_source_revision() {
         None,
         updated_revision,
         ClaimVisibility::Hidden,
+        None,
     )
     .await
     .unwrap();
@@ -989,6 +991,7 @@ async fn public_oplog_enrichment_uses_authoritative_kind_without_rewriting_creat
             None,
             revision,
             ClaimVisibility::Hidden,
+            None,
         )
         .await
         .unwrap();
@@ -1022,6 +1025,7 @@ async fn public_oplog_enrichment_uses_authoritative_kind_without_rewriting_creat
             None,
             revision,
             ClaimVisibility::Hidden,
+            None,
         )
         .await;
         assert_eq!(
@@ -1063,6 +1067,7 @@ async fn public_oplog_enrichment_uses_authoritative_kind_without_rewriting_creat
         None,
         ComponentRevision::new(9).unwrap(),
         ClaimVisibility::Hidden,
+        None,
     )
     .await
     .unwrap();
@@ -2482,6 +2487,7 @@ async fn p3_payloads_render_through_public_oplog_api_and_wit() {
             None,
             ComponentRevision::new(1).unwrap(),
             ClaimVisibility::Hidden,
+            None,
         )
         .await
         .unwrap_or_else(|err| panic!("rendering oplog entry {index} failed: {err}"));
@@ -2862,6 +2868,7 @@ async fn referring_host_responses_resolve_the_journal_and_keep_the_public_shape(
                 None,
                 ComponentRevision::INITIAL,
                 ClaimVisibility::Hidden,
+                None,
             )
             .await;
             if invalid {
@@ -3055,6 +3062,7 @@ async fn remote_public_projection_matches_inline_for_nested_rpc_and_custom_error
                 None,
                 ComponentRevision::INITIAL,
                 ClaimVisibility::Hidden,
+                None,
             )
             .await
             .unwrap();
@@ -3127,6 +3135,7 @@ async fn pending_and_started_methods_expose_original_input_without_component_met
             None,
             ComponentRevision::INITIAL,
             ClaimVisibility::Hidden,
+            None,
         )
         .await
         .unwrap();
@@ -3820,43 +3829,274 @@ fn external_tool_activation(
         component_revision: ComponentRevision::INITIAL,
         component_name: "test:tool".try_into().unwrap(),
     };
-    golem_common::model::tool::ToolActivationSnapshot {
-        registered_tool: golem_common::model::tool::ToolRegistration {
-            deployment_revision: DeploymentRevision::INITIAL,
-            release_id: None,
-            definition: test_tool_definition(),
-            provision: Default::default(),
-            source: source.clone(),
-            owner_account_id: Default::default(),
-            owner_account_email: "owner@example.com".into(),
-            metadata_version: String::new(),
-            metadata_digest: Default::default(),
-            component_bindings: Default::default(),
+    let mut activation = crate::test_tools::tool_activation(
+        tool_name.clone(),
+        source,
+        golem_common::model::tool::ToolBindingOwner::AgentType {
+            agent_type_name: "Test".parse().unwrap(),
         },
-        binding: CompiledToolBinding {
-            deployment_revision: DeploymentRevision::INITIAL,
-            release_id: None,
-            owner: golem_common::model::tool::ToolBindingOwner::AgentType {
-                agent_type_name: "Test".parse().unwrap(),
+        Default::default(),
+    );
+    activation.registered_tool.owner_account_id = Default::default();
+    activation.binding.parameters = NormalizedJsonValue::new(serde_json::Value::Null);
+    activation
+}
+
+#[test]
+async fn standalone_create_and_confirmed_checkpoint_use_persisted_activation() {
+    use crate::preview2::golem_api_1_x::oplog as wit;
+    use golem_common::base_model::component_metadata::ComponentProvisionConfig;
+    use golem_common::model::component::PluginPriority;
+    use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
+    use golem_common::model::oplog::{
+        CreateParameters, OplogEnrichmentEntry, StandaloneToolInvocation,
+    };
+    use golem_common::model::plugin_registration::PluginRegistrationId;
+
+    let (oplog_service, owner, _) = open_test_oplog("standalone-pinned-plugins").await;
+    let plugin = InstalledPlugin {
+        environment_plugin_grant_id: EnvironmentPluginGrantId::new(),
+        priority: PluginPriority(7),
+        parameters: BTreeMap::from([("destination".to_string(), "recorded".to_string())]),
+        plugin_registration_id: PluginRegistrationId::new(),
+        plugin_name: "recorded-processor".to_string(),
+        plugin_version: "1.0".to_string(),
+        oplog_processor_component_id: Some(ComponentId::new()),
+        oplog_processor_component_revision: Some(ComponentRevision::INITIAL),
+        installed_by: AccountId::new(),
+    };
+    let tool_name = ToolName::try_from("grep").unwrap();
+    let mut activation = external_tool_activation(&tool_name);
+    activation.registered_tool.provision.plugins = vec![plugin.clone()];
+    activation.registered_tool.provision.config =
+        NormalizedJsonValue::new(serde_json::json!({"secret": "activation-config-marker"}));
+    activation.registered_tool.provision.env =
+        BTreeMap::from([("TOKEN".to_string(), "activation-secret-marker".to_string())]);
+    let standalone = StandaloneToolInvocation {
+        tool_name,
+        command_path: vec!["search".to_string()],
+        invocation_id: Uuid::new_v4().into(),
+        caller: crate::test_callers::sample_caller(),
+        activation,
+    };
+    let mut metadata = make_agent_metadata(owner.agent_id, AccountId::new(), owner.environment_id);
+    metadata.owner_kind = OwnerKind::StandaloneTool;
+    metadata.agent_mode = AgentMode::Ephemeral;
+    metadata.standalone_tool = Some(Box::new(standalone.clone()));
+    let create = OplogEntry::Create {
+        timestamp: Timestamp::from(1_000),
+        parameters: Box::new(CreateParameters {
+            component_id: test_component_id(),
+            agent_type_name: None,
+            canonical_key: None,
+            constructor_parameters: None,
+            agent_id: owner.agent_id,
+            owner_kind: OwnerKind::StandaloneTool,
+            agent_mode: AgentMode::Ephemeral,
+            component_revision: ComponentRevision::INITIAL,
+            env: Vec::new(),
+            environment_id: owner.environment_id,
+            created_by: metadata.created_by,
+            parent: None,
+            component_size: 100,
+            initial_total_linear_memory_size: 0,
+            initial_active_plugins: [plugin.environment_plugin_grant_id].into_iter().collect(),
+            local_agent_config: Vec::new(),
+            instance_id: metadata.fingerprint.0,
+            create_request: metadata.create_request.clone(),
+            standalone_tool: Some(Box::new(standalone.clone())),
+            never_live: false,
+        }),
+    };
+    let oplog = oplog_service
+        .create(
+            &mut oplog_service.lock_lifecycle(&owner.agent_id).await,
+            &owner,
+            AgentMode::Ephemeral,
+            create.clone(),
+            metadata,
+            default_last_known_status(),
+            default_execution_status(AgentMode::Ephemeral),
+            None,
+        )
+        .await
+        .unwrap();
+    let checkpoint = OplogEntry::OplogProcessorCheckpoint {
+        timestamp: Timestamp::from(2_000),
+        plugin_grant_id: plugin.environment_plugin_grant_id,
+        source_component_revision: ComponentRevision::INITIAL,
+        target_agent_id: AgentId::random_reserved(),
+        confirmed_up_to: OplogIndex::INITIAL,
+        sending_up_to: OplogIndex::INITIAL,
+        last_batch_start: OplogIndex::INITIAL,
+        delivery: None,
+    };
+    let checkpoint_index = oplog.add(checkpoint.clone()).await.unwrap();
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    let expected_plugin = PluginInstallationDescription {
+        environment_plugin_grant_id: plugin.environment_plugin_grant_id,
+        plugin_priority: plugin.priority,
+        plugin_name: plugin.plugin_name.clone(),
+        plugin_version: plugin.plugin_version.clone(),
+        parameters: plugin.parameters.clone(),
+    };
+
+    for changed_installation in [false, true] {
+        let mut component = metadata_component_service(&owner)
+            .get_metadata(test_component_id(), Some(ComponentRevision::INITIAL))
+            .await
+            .unwrap();
+        let mut replacement = plugin.clone();
+        replacement.plugin_name = "replacement-processor".to_string();
+        replacement.plugin_version = "2.0".to_string();
+        replacement.parameters.clear();
+        component.metadata = component.metadata.with_component_config(
+            Default::default(),
+            ComponentProvisionConfig {
+                plugins: if changed_installation {
+                    vec![replacement]
+                } else {
+                    Vec::new()
+                },
+                ..Default::default()
             },
-            tool_name: tool_name.clone(),
-            version: "1.0.0".to_string(),
-            metadata_version: String::new(),
-            metadata_digest: Default::default(),
-            account_id: Default::default(),
-            account_email: "owner@example.com".into(),
-            parameters: NormalizedJsonValue::new(serde_json::Value::Null),
-            config_keys_readable: Default::default(),
-            secret_keys_readable: Default::default(),
-            secret_keys_revealable: Default::default(),
-            filesystem_access: ToolFilesystemAccess::Denied,
-            shell: false,
-            source,
-        },
-        filesystem: FilesystemCapability::Incapable,
-        middleware_chain: None,
-        mcp_import: None,
+        );
+        let components = Arc::new(MetadataComponentService(component));
+        for claims in [ClaimVisibility::Hidden, ClaimVisibility::Shown] {
+            let page = get_public_oplog_page(
+                components.clone(),
+                oplog_service.clone(),
+                &owner,
+                AgentMode::Ephemeral,
+                test_component_id(),
+                OwnerKind::StandaloneTool,
+                None,
+                ComponentRevision::INITIAL,
+                OplogIndex::INITIAL,
+                PublicOplogPageLimits {
+                    count: 10,
+                    max_bytes: 1_000_000,
+                    max_entry_bytes: 1_000_000,
+                },
+                claims,
+            )
+            .await
+            .unwrap();
+            let entries = public_page_entries(&page.entries);
+            assert_eq!(entries.len(), 2);
+            let PublicOplogPageEntry::Included(created) = &entries[0] else {
+                panic!("expected Create");
+            };
+            let PublicOplogEntry::Create(params) = &created.entry else {
+                panic!("expected Create");
+            };
+            assert_eq!(
+                params.initial_active_plugins,
+                [expected_plugin.clone()].into_iter().collect()
+            );
+            assert_eq!(params.standalone_tool, Some(standalone.public(claims)));
+            let wire: wit::PublicOplogEntry = created.entry.clone().try_into().unwrap();
+            let wit::PublicOplogEntry::Create(wire) = wire else {
+                panic!("expected WIT Create");
+            };
+            let identity = wire.standalone_tool.unwrap();
+            assert_eq!(identity.tool_name, standalone.tool_name.to_string());
+            assert_eq!(identity.command_path, standalone.command_path);
+            let wit::PublicPrincipal::User(user) = identity.caller.original else {
+                panic!("expected the original user");
+            };
+            assert_eq!(user.pair.subject, "user-1");
+            assert_eq!(identity.caller.tokens.len(), 2);
+            assert_eq!(
+                params
+                    .standalone_tool
+                    .as_ref()
+                    .unwrap()
+                    .caller
+                    .original
+                    .claims()
+                    .is_some(),
+                claims.is_shown()
+            );
+            let json = serde_json::to_string(&created.entry).unwrap();
+            for forbidden in [
+                "activation-config-marker",
+                "activation-secret-marker",
+                "registeredTool",
+            ] {
+                assert!(
+                    !json.contains(forbidden),
+                    "public Create exposes {forbidden}"
+                );
+            }
+            let PublicOplogPageEntry::Included(confirmed) = &entries[1] else {
+                panic!("expected checkpoint");
+            };
+            let PublicOplogEntry::OplogProcessorCheckpoint(params) = &confirmed.entry else {
+                panic!("expected checkpoint");
+            };
+            assert_eq!(params.plugin, expected_plugin);
+
+            // A checkpoint read needs only the persisted activation, not component metadata.
+            let single = get_public_oplog_entry(
+                Arc::new(PanicComponentService),
+                oplog_service.clone(),
+                &owner,
+                AgentMode::Ephemeral,
+                test_component_id(),
+                OwnerKind::StandaloneTool,
+                None,
+                checkpoint_index,
+                Some(ComponentRevision::new(9).unwrap()),
+                claims,
+            )
+            .await
+            .unwrap();
+            assert_eq!(single.entry, confirmed.entry);
+            let wire: wit::PublicOplogEntry = single.entry.clone().try_into().unwrap();
+            let wit::PublicOplogEntry::OplogProcessorCheckpoint(wire) = wire else {
+                panic!("expected WIT checkpoint");
+            };
+            assert_eq!(wire.plugin.plugin_name, plugin.plugin_name);
+            let restored: OplogEnrichmentEntry = single.entry.try_into().unwrap();
+            assert_eq!(restored, checkpoint.clone().into());
+        }
     }
+
+    // Raw guest projections preserve the identity but cannot carry activation or caller claims.
+    let raw: wit::OplogEntry = create.try_into().unwrap();
+    let mut projection = OplogEnrichmentEntry::try_from(raw).unwrap();
+    let OplogEnrichmentEntry::CreateProjection { parameters, .. } = &mut projection else {
+        panic!("expected raw Create projection");
+    };
+    assert_eq!(
+        parameters.standalone_tool,
+        Some(standalone.public(ClaimVisibility::Hidden))
+    );
+    parameters.owner_kind = OwnerKind::ComponentAgent;
+    let enriched = PublicOplogEntry::from_enrichment_entry(
+        OplogIndex::INITIAL,
+        projection,
+        oplog_service,
+        metadata_component_service(&owner),
+        &owner,
+        AgentMode::Ephemeral,
+        test_component_id(),
+        OwnerKind::StandaloneTool,
+        None,
+        ComponentRevision::INITIAL,
+        ClaimVisibility::Hidden,
+        Some(&[plugin]),
+    )
+    .await
+    .unwrap();
+    let PublicOplogEntry::Create(params) = enriched else {
+        panic!("expected enriched Create");
+    };
+    assert_eq!(
+        params.initial_active_plugins,
+        [expected_plugin].into_iter().collect()
+    );
 }
 
 /// The recorded invocation kinds that carry a caller, each with `caller`.
@@ -4451,6 +4691,7 @@ async fn the_public_enrich_request_holds_no_raw_entries() {
             None,
             ComponentRevision::INITIAL,
             ClaimVisibility::Hidden,
+            None,
         )
         .await
         .unwrap();

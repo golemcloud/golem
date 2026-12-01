@@ -992,13 +992,9 @@ impl DurableStreamStore {
                     })
                 }
             },
-            // The outer native-tool client session has a `Local` key, but its result is the
-            // `RemoteResult` it writes after the native entity terminal.
-            OplogEntry::StreamSession {
-                entity_parent_start_index: None,
-                record,
-                ..
-            } => match self
+            // A session whose prepared target is not an agent method, such as an external tool,
+            // records its result as a session `RemoteResult` under its own `Local` key.
+            OplogEntry::StreamSession { record, .. } => match self
                 .oplog
                 .download_payload(record)
                 .await

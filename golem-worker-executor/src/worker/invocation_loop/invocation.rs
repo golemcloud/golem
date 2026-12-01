@@ -987,7 +987,6 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                 consumed_fuel,
                 &mut output,
                 ResultRecordedAt::Settlement,
-                self.uses_streams,
             )
             .await;
         self.agent_invocation_recorded(full_function_name, idempotency_key, kind, recorded)
