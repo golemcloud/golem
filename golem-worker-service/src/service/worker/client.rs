@@ -689,6 +689,7 @@ pub trait WorkerClient: Send + Sync {
         recover_immediately: bool,
         environment_id: EnvironmentId,
         expected_fingerprint: AgentFingerprint,
+        requester: Caller,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()>;
 
@@ -722,6 +723,7 @@ pub trait WorkerClient: Send + Sync {
         force: bool,
         environment_id: EnvironmentId,
         expected_fingerprint: AgentFingerprint,
+        requester: Caller,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()>;
 
@@ -813,6 +815,7 @@ pub trait WorkerClient: Send + Sync {
         plugin_priority: PluginPriority,
         environment_id: EnvironmentId,
         expected_fingerprint: AgentFingerprint,
+        requester: Caller,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()>;
 
@@ -822,6 +825,7 @@ pub trait WorkerClient: Send + Sync {
         plugin_priority: PluginPriority,
         environment_id: EnvironmentId,
         expected_fingerprint: AgentFingerprint,
+        requester: Caller,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()>;
 
@@ -845,6 +849,7 @@ pub trait WorkerClient: Send + Sync {
         resolved_revert: Option<ResolvedRevert>,
         environment_id: EnvironmentId,
         expected_fingerprint: AgentFingerprint,
+        requester: Caller,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()>;
 
@@ -861,6 +866,7 @@ pub trait WorkerClient: Send + Sync {
         agent_id: &AgentId,
         idempotency_key: &golem_common::model::InvocationId,
         environment_id: EnvironmentId,
+        requester: Caller,
         auth_ctx: AuthCtx,
         expected_fingerprint: Option<AgentFingerprint>,
     ) -> WorkerResult<bool>;
@@ -1545,6 +1551,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         recover_immediately: bool,
         environment_id: EnvironmentId,
         expected_fingerprint: AgentFingerprint,
+        requester: Caller,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()> {
         let agent_id = *agent_id;
@@ -1560,7 +1567,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                         environment_id: Some(environment_id.into()),
                         expected_fingerprint: Some(expected_fingerprint.0.into()),
                         auth_ctx: Some(auth_ctx.clone().into()),
-                        caller: Some(Caller::anonymous().into()),
+                        caller: Some(requester.clone().into()),
                     }),
                 )
             },
@@ -1688,6 +1695,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         force: bool,
         environment_id: EnvironmentId,
         expected_fingerprint: AgentFingerprint,
+        requester: Caller,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()> {
         let agent_id = *agent_id;
@@ -1702,7 +1710,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                     environment_id: Some(environment_id.into()),
                     expected_fingerprint: Some(expected_fingerprint.0.into()),
                     auth_ctx: Some(auth_ctx.clone().into()),
-                    caller: Some(Caller::anonymous().into()),
+                    caller: Some(requester.clone().into()),
                 }))
             },
             |response| match response.into_inner() {
@@ -2153,6 +2161,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         plugin_priority: PluginPriority,
         environment_id: EnvironmentId,
         expected_fingerprint: AgentFingerprint,
+        requester: Caller,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()> {
         let agent_id = *agent_id;
@@ -2168,7 +2177,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                         environment_id: Some(environment_id.into()),
                         expected_fingerprint: Some(expected_fingerprint.0.into()),
                         auth_ctx: Some(auth_ctx.clone().into()),
-                        caller: Some(Caller::anonymous().into()),
+                        caller: Some(requester.clone().into()),
                     }),
                 )
             },
@@ -2195,6 +2204,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         plugin_priority: PluginPriority,
         environment_id: EnvironmentId,
         expected_fingerprint: AgentFingerprint,
+        requester: Caller,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()> {
         let agent_id = *agent_id;
@@ -2210,7 +2220,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                         environment_id: Some(environment_id.into()),
                         expected_fingerprint: Some(expected_fingerprint.0.into()),
                         auth_ctx: Some(auth_ctx.clone().into()),
-                        caller: Some(Caller::anonymous().into()),
+                        caller: Some(requester.clone().into()),
                     }),
                 )
             },
@@ -2287,6 +2297,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         resolved_revert: Option<ResolvedRevert>,
         environment_id: EnvironmentId,
         expected_fingerprint: AgentFingerprint,
+        requester: Caller,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()> {
         let agent_id = *agent_id;
@@ -2303,7 +2314,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                     environment_id: Some(environment_id.into()),
                     expected_fingerprint: Some(expected_fingerprint.0.into()),
                     auth_ctx: Some(auth_ctx.clone().into()),
-                    caller: Some(Caller::anonymous().into()),
+                    caller: Some(requester.clone().into()),
                     resolved_revert: resolved_revert.map(|resolved| {
                         golem_api_grpc::proto::golem::common::ResolvedRevert {
                             last_oplog_index: resolved.last_oplog_index.as_u64(),
@@ -2381,6 +2392,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         agent_id: &AgentId,
         idempotency_key: &golem_common::model::InvocationId,
         environment_id: EnvironmentId,
+        requester: Caller,
         auth_ctx: AuthCtx,
         expected_fingerprint: Option<AgentFingerprint>,
     ) -> WorkerResult<bool> {
@@ -2397,7 +2409,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                     environment_id: Some(environment_id.into()),
                     expected_fingerprint: expected_fingerprint.map(|fingerprint| fingerprint.0.into()),
                     auth_ctx: Some(auth_ctx.clone().into()),
-                    caller: Some(Caller::anonymous().into()),
+                    caller: Some(requester.clone().into()),
                 }))
             },
             |response| match response.into_inner() {
@@ -5436,6 +5448,7 @@ mod rejection_mapping_tests {
                 &agent_id,
                 &golem_common::model::InvocationId(uuid::Uuid::new_v4()),
                 EnvironmentId::new(),
+                Caller::anonymous(),
                 AuthCtx::system(),
                 Some(golem_common::model::AgentFingerprint(uuid::Uuid::new_v4())),
             )

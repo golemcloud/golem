@@ -263,6 +263,7 @@ impl WorkerApi {
                     &agent_id,
                     false,
                     expected_fingerprint.0,
+                    None,
                     auth,
                     Surface::Rest,
                 )

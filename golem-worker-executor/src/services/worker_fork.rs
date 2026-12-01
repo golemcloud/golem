@@ -1178,7 +1178,7 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
         // Resume can fail after publication, so retries reconcile the immutable marker and
         // retry this operation without replacing the fork or appending a second synthetic result.
         self.worker_proxy
-            .resume(&target, true, auth_ctx)
+            .resume(&target, true, fork_request.caller.clone(), auth_ctx)
             .await
             .map_err(|error| {
                 WorkerExecutorError::failed_to_resume_worker(*target_agent_id, error.into())

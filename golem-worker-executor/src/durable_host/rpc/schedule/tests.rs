@@ -168,7 +168,13 @@ impl WorkerProxy for ScheduleSession {
     ) -> Result<(), WorkerProxyError> {
         unimplemented!()
     }
-    async fn resume(&self, _: &OwnedAgentId, _: bool, _: &AuthCtx) -> Result<(), WorkerProxyError> {
+    async fn resume(
+        &self,
+        _: &OwnedAgentId,
+        _: bool,
+        _: Caller,
+        _: &AuthCtx,
+    ) -> Result<(), WorkerProxyError> {
         unimplemented!()
     }
     async fn fork_worker(
@@ -186,6 +192,7 @@ impl WorkerProxy for ScheduleSession {
         _: &OwnedAgentId,
         _: RevertWorkerTarget,
         _: Option<ResolvedRevert>,
+        _: Caller,
         _: &AuthCtx,
     ) -> Result<(), WorkerProxyError> {
         unimplemented!()
@@ -203,6 +210,7 @@ impl WorkerProxy for ScheduleSession {
         &self,
         _: &OwnedAgentId,
         _: InvocationId,
+        _: Caller,
         _: &AuthCtx,
     ) -> Result<bool, WorkerProxyError> {
         unimplemented!()

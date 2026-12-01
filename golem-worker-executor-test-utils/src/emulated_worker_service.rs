@@ -386,7 +386,7 @@ impl Handler {
                 force: request.force,
                 environment_id: request.environment_id,
                 auth_ctx: request.auth_ctx,
-                caller: Some(crate::callers::anonymous().into()),
+                caller: request.caller,
                 expected_fingerprint: None,
             })
             .await
