@@ -225,15 +225,20 @@ impl FromStr for OwnerPattern {
 }
 
 impl OwnerPattern {
-    /// Reads an exact entity ID only in a class that governs such entities: a card ID in
-    /// `card`, a promise ID in `promise`, and an opaque ID in `webhook`, `artifact` and
-    /// `package`. Other owners use the shared selector grammar.
+    /// Reads an exact entity ID only in a class that governs such entities: an invocation ID in
+    /// `invocation`; a card ID, a promise ID or an invocation ID in `card`; a promise ID in
+    /// `promise`; and an opaque ID in `webhook`, `artifact` and `package`. `card` takes no opaque
+    /// ID, because it could not tell a webhook or an artifact from any other text. Other owners
+    /// use the shared selector grammar, which reads an issued agent ID first.
     pub fn parse_for_class(class: Class, text: &str) -> Result<Self, ParseError> {
         if let Ok(owner) = text.parse() {
             return Ok(owner);
         }
         let entity = match class {
-            Class::Card => text.parse::<CardId>().is_ok(),
+            Class::Invocation => is_invocation_id(text),
+            Class::Card => {
+                text.parse::<CardId>().is_ok() || is_promise_id(text) || is_invocation_id(text)
+            }
             Class::Promise => is_promise_id(text),
             Class::Webhook | Class::Artifact | Class::Package => {
                 !text.is_empty()
@@ -321,6 +326,11 @@ impl OwnerPattern {
             })
         }
     }
+}
+
+/// Accepts only the canonical text of an invocation ID: a lowercase hyphenated UUID.
+fn is_invocation_id(text: &str) -> bool {
+    Uuid::parse_str(text).is_ok_and(|id| id.hyphenated().to_string() == text)
 }
 
 /// Accepts only the canonical text of a promise ID: `<issued agent ID>/<fingerprint>/<oplog index>`.

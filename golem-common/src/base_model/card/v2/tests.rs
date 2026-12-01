@@ -782,6 +782,8 @@ fn owner_error(text: &str) -> bool {
 #[test]
 fn classes_take_only_their_owner_forms() {
     let agent = AgentId::from_parts(7, 19).to_string();
+    let promise = format!("{agent}/00000000-0000-0000-0000-000000000025/81");
+    let invocation = "01890a5d-ac96-774b-bcce-b302099a8057";
     for text in [
         "package(/acme) @ * : publish :".to_string(),
         "package(?account) @ * : publish :".into(),
@@ -790,8 +792,9 @@ fn classes_take_only_their_owner_forms() {
         "package(/acme/**) @ * : de-publish :".into(),
         "card(?env) @ * : install : *".into(),
         "card(/acme/**) @ * : inspect : *".into(),
-        "card(promise-123) @ * : install : *".into(),
-        "invocation(invocation-123) @ * : read :".into(),
+        format!("card({promise}) @ * : install : *"),
+        format!("card({invocation}) @ * : install : *"),
+        format!("invocation({invocation}) @ * : read :"),
         format!("invocation({agent}) @ * : cancel : *"),
         "invocation(?env/Support(*)) @ * : read : *".into(),
         "invocation(?env/pdf) @ * : read : *".into(),
@@ -834,6 +837,18 @@ fn classes_take_only_their_owner_forms() {
         "kv(?agent) @ * : read : *",
     ] {
         assert!(owner_error(text), "{text}");
+    }
+
+    for text in [
+        "card(hook-1) @ * : install : *",
+        "card(artifact-123) @ * : install : *",
+        "invocation(01890A5D-AC96-774B-BCCE-B302099A8057) @ * : read :",
+        "invocation({01890a5d-ac96-774b-bcce-b302099a8057}) @ * : read :",
+    ] {
+        assert!(
+            matches!(text.parse::<Grant>(), Err(ParseError::InvalidOwner(_))),
+            "{text}"
+        );
     }
 
     let installation = crate::base_model::authority::AccountVerb::ViewInstallation.into();
