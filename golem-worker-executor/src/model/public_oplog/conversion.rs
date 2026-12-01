@@ -241,7 +241,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 };
                 let initial_plugins = plugins
                     .iter()
-                    .filter(|&p| initial_active_plugins.contains(&p.environment_plugin_grant_id))
+                    .filter(|&p| initial_active_plugins.contains(&p.installation_id))
                     .cloned()
                     .map(make_plugin_installation_description)
                     .collect();
@@ -679,7 +679,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     .owner_plugins(owner_kind, agent_type_name)
                     .unwrap_or_default()
                     .iter()
-                    .filter(|&p| new_active_plugins.contains(&p.environment_plugin_grant_id))
+                    .filter(|&p| new_active_plugins.contains(&p.installation_id))
                     .cloned()
                     .map(make_plugin_installation_description)
                     .collect();
@@ -795,7 +795,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
             }
             OplogEntry::ActivatePlugin {
                 timestamp,
-                plugin_grant_id,
+                installation_id,
             } => {
                 let metadata = components
                     .get_metadata(owner_component_id, Some(component_revision))
@@ -808,7 +808,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     .and_then(|plugins| {
                         plugins
                             .iter()
-                            .find(|p| p.environment_plugin_grant_id == plugin_grant_id)
+                            .find(|p| p.installation_id == installation_id)
                     })
                     .cloned()
                     .ok_or("plugin not found in metadata".to_string())?;
@@ -821,7 +821,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
             }
             OplogEntry::DeactivatePlugin {
                 timestamp,
-                plugin_grant_id,
+                installation_id,
             } => {
                 let metadata = components
                     .get_metadata(owner_component_id, Some(component_revision))
@@ -834,7 +834,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     .and_then(|plugins| {
                         plugins
                             .iter()
-                            .find(|p| p.environment_plugin_grant_id == plugin_grant_id)
+                            .find(|p| p.installation_id == installation_id)
                     })
                     .cloned()
                     .ok_or("plugin not found in metadata".to_string())?;
@@ -952,7 +952,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
             })),
             OplogEntry::OplogProcessorCheckpoint {
                 timestamp,
-                plugin_grant_id,
+                installation_id,
                 source_component_revision,
                 target_agent_id,
                 confirmed_up_to,
@@ -964,7 +964,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     pinned_plugins
                         .ok_or("standalone owner has no activation")?
                         .iter()
-                        .find(|p| p.environment_plugin_grant_id == plugin_grant_id)
+                        .find(|p| p.installation_id == installation_id)
                         .cloned()
                 } else {
                     components
@@ -975,7 +975,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                         .owner_plugins(owner_kind, agent_type_name)
                         .unwrap_or_default()
                         .iter()
-                        .find(|p| p.environment_plugin_grant_id == plugin_grant_id)
+                        .find(|p| p.installation_id == installation_id)
                         .cloned()
                 }
                 .ok_or("plugin not found in metadata".to_string())?;
@@ -1248,7 +1248,8 @@ fn make_plugin_installation_description(
     installation: InstalledPlugin,
 ) -> PluginInstallationDescription {
     PluginInstallationDescription {
-        environment_plugin_grant_id: installation.environment_plugin_grant_id,
+        installation_id: installation.installation_id,
+        installation_name: installation.installation_name,
         plugin_priority: installation.priority,
         plugin_name: installation.plugin_name,
         plugin_version: installation.plugin_version,

@@ -970,8 +970,7 @@ mod tests {
 
         let checkpoint = golem_common::model::oplog::OplogEntry::OplogProcessorCheckpoint {
             timestamp: Timestamp::from(2_000),
-            plugin_grant_id:
-                golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId::new(),
+            installation_id: golem_common::model::component::PluginInstallationId::new(),
             source_component_revision: ComponentRevision::INITIAL,
             target_agent_id: AgentId::random_reserved(),
             confirmed_up_to: OplogIndex::from_u64(4),

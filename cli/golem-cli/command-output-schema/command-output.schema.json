@@ -6513,8 +6513,9 @@
     },
     "ManifestPluginInstallation": {
       "type": "object",
-      "required": ["name", "version"],
+      "required": ["installationName", "name", "version"],
       "properties": {
+        "installationName": { "type": "string" },
         "account": { "type": "string" },
         "name": { "type": "string" },
         "version": { "type": "string" },
@@ -7250,6 +7251,8 @@
     "InstalledPlugin": {
       "type": "object",
       "required": [
+        "installationId",
+        "installationName",
         "environmentPluginGrantId",
         "priority",
         "parameters",
@@ -7259,6 +7262,8 @@
         "installedBy"
       ],
       "properties": {
+        "installationId": { "type": "string", "format": "uuid" },
+        "installationName": { "type": "string" },
         "environmentPluginGrantId": { "type": "string" },
         "priority": { "type": "integer", "minimum": 0 },
         "parameters": { "type": "object", "additionalProperties": { "type": "string" } },
@@ -7790,9 +7795,10 @@
     },
     "PluginInstallationDescription": {
       "type": "object",
-      "required": ["environmentPluginGrantId", "pluginPriority", "pluginName", "pluginVersion", "parameters"],
+      "required": ["installationId", "installationName", "pluginPriority", "pluginName", "pluginVersion", "parameters"],
       "properties": {
-        "environmentPluginGrantId": { "type": "string" },
+        "installationId": { "type": "string", "format": "uuid" },
+        "installationName": { "type": "string" },
         "pluginPriority": { "type": "integer" },
         "pluginName": { "type": "string" },
         "pluginVersion": { "type": "string" },
@@ -8890,8 +8896,9 @@
     },
     "PluginInstallationDiffPayload": {
       "type": "object",
-      "required": ["priorityChanged", "parametersChanged"],
+      "required": ["grantChanged", "priorityChanged", "parametersChanged"],
       "properties": {
+        "grantChanged": { "type": "boolean" },
         "priorityChanged": { "type": "boolean" },
         "parametersChanged": { "type": "boolean" }
       },

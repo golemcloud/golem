@@ -30,7 +30,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
   private val sampleTyped: TypedSchemaValue = IntoSchema[String].toTyped("test")
 
   private val invocationUuid = new java.util.UUID(1L, 2L)
-  private val pluginDesc     = PluginInstallationDescription("plug", "1.0", Map("key" -> "val"))
+  private val pluginDesc     = PluginInstallationDescription(invocationUuid, "first", "plug", "1.0", Map("key" -> "val"))
   private val oplogRegion    = OplogRegion(BigInt(0), BigInt(10))
   private val walletPin      = PublicInvocationWalletPin(
     PermissionsApi.WalletVersionToken(Vector[Byte](1, 2, 3), BigInt(7)),

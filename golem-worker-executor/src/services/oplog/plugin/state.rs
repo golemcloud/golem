@@ -99,20 +99,33 @@ impl ForwardingOplogState {
             return;
         }
         let status = self.last_known_status.get();
-        let flush_set = self.reconcile_plugin_state(&status);
+        let mut flush_set = self.reconcile_plugin_state(&status);
 
         if flush_set.is_empty() {
             self.finish_empty_flush();
         } else {
             let component_metadata = self.get_component_metadata(&status).await;
+            if let Some(plugins) = component_metadata.as_ref().and_then(|component| {
+                component.metadata.owner_plugins(
+                    self.initial_worker_metadata.owner_kind,
+                    self.initial_worker_metadata.agent_type_name.as_ref(),
+                )
+            }) {
+                let positions: HashMap<_, _> = plugins
+                    .iter()
+                    .enumerate()
+                    .map(|(position, plugin)| (plugin.installation_id, position))
+                    .collect();
+                flush_set.sort_by_key(|id| (positions.get(id).copied().unwrap_or(usize::MAX), *id));
+            }
             let committed_tail = self.last_committed_idx;
 
-            for grant_id in flush_set {
+            for installation_id in flush_set {
                 if self.forwarding_retired.is_cancelled() {
                     return;
                 }
                 self.flush_one_plugin(
-                    grant_id,
+                    installation_id,
                     committed_tail,
                     &status,
                     component_metadata.as_ref(),
@@ -128,14 +141,12 @@ impl ForwardingOplogState {
     /// Sync plugin_state with the current status: add newly active plugins,
     /// keep existing local state for already-tracked plugins, remove stale
     /// entries that are neither active nor in-flight.
-    /// Returns the flush set (active ∪ in-flight plugin grant IDs).
-    fn reconcile_plugin_state(
-        &mut self,
-        status: &AgentStatusRecord,
-    ) -> Vec<EnvironmentPluginGrantId> {
-        for grant_id in &status.active_plugins {
-            if let Entry::Vacant(e) = self.plugin_state.entry(*grant_id) {
-                let live = if let Some(cp) = status.oplog_processor_checkpoints.get(grant_id) {
+    /// Returns the flush set (active ∪ in-flight plugin installation IDs).
+    fn reconcile_plugin_state(&mut self, status: &AgentStatusRecord) -> Vec<PluginInstallationId> {
+        for installation_id in &status.active_plugins {
+            if let Entry::Vacant(e) = self.plugin_state.entry(*installation_id) {
+                let live = if let Some(cp) = status.oplog_processor_checkpoints.get(installation_id)
+                {
                     LivePluginState {
                         target_agent_id: cp.target_agent_id,
                         confirmed_up_to: cp.confirmed_up_to,
@@ -158,8 +169,9 @@ impl ForwardingOplogState {
             }
         }
 
-        self.plugin_state.retain(|grant_id, state| {
-            status.active_plugins.contains(grant_id) || state.sending_up_to > state.confirmed_up_to
+        self.plugin_state.retain(|installation_id, state| {
+            status.active_plugins.contains(installation_id)
+                || state.sending_up_to > state.confirmed_up_to
         });
 
         let mut flush_set: Vec<_> = self
@@ -174,7 +186,7 @@ impl ForwardingOplogState {
             let mut ordered: Vec<_> = tool
                 .activation
                 .processor_plugins()
-                .map(|plugin| plugin.environment_plugin_grant_id)
+                .map(|plugin| plugin.installation_id)
                 .filter(|grant| flush_set.contains(grant))
                 .collect();
             flush_set.retain(|grant| !ordered.contains(grant));
@@ -187,13 +199,13 @@ impl ForwardingOplogState {
 
     fn installed_plugin(
         &self,
-        grant_id: EnvironmentPluginGrantId,
+        installation_id: PluginInstallationId,
         component_metadata: Option<&Component>,
     ) -> Option<InstalledPlugin> {
         if let Some(tool) = &self.initial_worker_metadata.standalone_tool {
             tool.activation
                 .processor_plugins()
-                .find(|plugin| plugin.environment_plugin_grant_id == grant_id)
+                .find(|plugin| plugin.installation_id == installation_id)
                 .cloned()
         } else {
             component_metadata?
@@ -203,7 +215,7 @@ impl ForwardingOplogState {
                     self.initial_worker_metadata.agent_type_name.as_ref(),
                 )?
                 .iter()
-                .find(|plugin| plugin.environment_plugin_grant_id == grant_id)
+                .find(|plugin| plugin.installation_id == installation_id)
                 .cloned()
         }
     }
@@ -238,12 +250,12 @@ impl ForwardingOplogState {
     /// monitoring task is spawned to observe errors and emit plugin_error events.
     async fn flush_one_plugin(
         &mut self,
-        grant_id: EnvironmentPluginGrantId,
+        installation_id: PluginInstallationId,
         committed_tail: OplogIndex,
         status: &AgentStatusRecord,
         component_metadata: Option<&Component>,
     ) {
-        let live = match self.plugin_state.get(&grant_id) {
+        let live = match self.plugin_state.get(&installation_id) {
             Some(s) if !s.send_in_progress => s.clone(),
             _ => return,
         };
@@ -256,7 +268,7 @@ impl ForwardingOplogState {
         let plugin = if let Some((plugin, _)) = &pinned_delivery {
             plugin.clone()
         } else {
-            let Some(plugin) = self.installed_plugin(grant_id, component_metadata) else {
+            let Some(plugin) = self.installed_plugin(installation_id, component_metadata) else {
                 return;
             };
             plugin
@@ -307,7 +319,7 @@ impl ForwardingOplogState {
                     );
                     if self
                         .write_checkpoint(
-                            grant_id,
+                            installation_id,
                             &id,
                             status.component_revision,
                             live.confirmed_up_to,
@@ -320,19 +332,19 @@ impl ForwardingOplogState {
                     {
                         return;
                     }
-                    if let Some(s) = self.plugin_state.get_mut(&grant_id) {
+                    if let Some(s) = self.plugin_state.get_mut(&installation_id) {
                         s.target_agent_id = Some(id);
                     }
                     id
                 }
                 Err(err) => {
-                    tracing::error!("Failed to resolve target for plugin {grant_id}: {err}");
+                    tracing::error!("Failed to resolve target for plugin {installation_id}: {err}");
                     return;
                 }
             }
         };
 
-        if let Some(s) = self.plugin_state.get_mut(&grant_id) {
+        if let Some(s) = self.plugin_state.get_mut(&installation_id) {
             s.send_in_progress = true;
         }
 
@@ -341,11 +353,11 @@ impl ForwardingOplogState {
             Ok(entries) => entries,
             Err(error) => {
                 tracing::error!(
-                    grant_id = %grant_id,
+                    installation_id = %installation_id,
                     error = %error,
                     "Oplog processor: failed to read the batch to deliver"
                 );
-                if let Some(s) = self.plugin_state.get_mut(&grant_id) {
+                if let Some(s) = self.plugin_state.get_mut(&installation_id) {
                     s.send_in_progress = false;
                 }
                 return;
@@ -361,7 +373,7 @@ impl ForwardingOplogState {
             .iter()
             .all(|e| matches!(e, OplogEntry::OplogProcessorCheckpoint { .. }))
         {
-            if let Some(s) = self.plugin_state.get_mut(&grant_id) {
+            if let Some(s) = self.plugin_state.get_mut(&installation_id) {
                 s.confirmed_up_to = batch_end;
                 s.sending_up_to = batch_end;
                 s.send_in_progress = false;
@@ -422,7 +434,7 @@ impl ForwardingOplogState {
         if !is_retry {
             if self
                 .write_checkpoint(
-                    grant_id,
+                    installation_id,
                     &target_agent_id,
                     source_component_revision,
                     live.confirmed_up_to,
@@ -435,7 +447,7 @@ impl ForwardingOplogState {
             {
                 return;
             }
-            if let Some(s) = self.plugin_state.get_mut(&grant_id) {
+            if let Some(s) = self.plugin_state.get_mut(&installation_id) {
                 s.sending_up_to = batch_end;
                 s.delivery = Some(delivery);
             }
@@ -466,7 +478,7 @@ impl ForwardingOplogState {
                 // Enqueue succeeded — immediately confirm
                 if self
                     .write_checkpoint(
-                        grant_id,
+                        installation_id,
                         &target_agent_id,
                         source_component_revision,
                         batch_end,
@@ -479,7 +491,7 @@ impl ForwardingOplogState {
                 {
                     return;
                 }
-                if let Some(s) = self.plugin_state.get_mut(&grant_id) {
+                if let Some(s) = self.plugin_state.get_mut(&installation_id) {
                     s.confirmed_up_to = batch_end;
                     s.sending_up_to = batch_end;
                     s.delivery = None;
@@ -493,7 +505,7 @@ impl ForwardingOplogState {
                 let idempotency_key = oplog_processor_idempotency_key(
                     self.initial_worker_metadata.environment_id,
                     &self.initial_worker_metadata.agent_id,
-                    &plugin.environment_plugin_grant_id,
+                    &plugin.installation_id,
                     batch_start,
                     batch_end,
                 );
@@ -510,7 +522,7 @@ impl ForwardingOplogState {
                     tracing::Level::INFO,
                     "oplog_plugin_batch_monitor",
                     agent_id = %self.initial_worker_metadata.agent_id,
-                    grant_id = %grant_id,
+                    installation_id = %installation_id,
                     batch_start = %batch_start,
                     batch_end = %batch_end
                 );
@@ -521,7 +533,7 @@ impl ForwardingOplogState {
                         loop {
                             if Instant::now() >= deadline {
                                 tracing::warn!(
-                                    "Plugin {grant_id}: monitoring timed out for batch [{batch_start}..{batch_end}]"
+                                    "Plugin {installation_id}: monitoring timed out for batch [{batch_start}..{batch_end}]"
                                 );
                                 break;
                             }
@@ -549,13 +561,13 @@ impl ForwardingOplogState {
                                 }
                                 Ok(InvocationStatus::Unknown) => {
                                     tracing::warn!(
-                                        "Plugin {grant_id}: invocation status unknown for batch [{batch_start}..{batch_end}]"
+                                        "Plugin {installation_id}: invocation status unknown for batch [{batch_start}..{batch_end}]"
                                     );
                                     break;
                                 }
                                 Ok(InvocationStatus::Cancelled) => {
                                     tracing::warn!(
-                                        "Plugin {grant_id}: invocation cancelled for batch [{batch_start}..{batch_end}]"
+                                        "Plugin {installation_id}: invocation cancelled for batch [{batch_start}..{batch_end}]"
                                     );
                                     break;
                                 }
@@ -564,12 +576,12 @@ impl ForwardingOplogState {
                                 }
                                 Err(err) => {
                                     tracing::error!(
-                                        "Plugin {grant_id} error monitoring batch [{batch_start}..{batch_end}]: {err}"
+                                        "Plugin {installation_id} error monitoring batch [{batch_start}..{batch_end}]: {err}"
                                     );
                                     if let Some(event_service) = &worker_event_service {
                                         event_service.emit_event(
                                             InternalWorkerEvent::plugin_error(
-                                                &format!("{grant_id}"),
+                                                &format!("{installation_id}"),
                                                 &format!("Error monitoring batch [{batch_start}..{batch_end}]: {err}"),
                                             ),
                                             true,
@@ -585,11 +597,13 @@ impl ForwardingOplogState {
                 self.monitor_tasks.push(monitor.into());
             }
             Err(err) => {
-                tracing::error!("Failed to enqueue oplog entries to plugin {grant_id}: {err}");
+                tracing::error!(
+                    "Failed to enqueue oplog entries to plugin {installation_id}: {err}"
+                );
                 if let Some(event_service) = &self.worker_event_service {
                     event_service.emit_event(
                         InternalWorkerEvent::plugin_error(
-                            &format!("{grant_id}"),
+                            &format!("{installation_id}"),
                             &format!("Failed to enqueue batch [{batch_start}..{batch_end}]: {err}"),
                         ),
                         true,
@@ -598,7 +612,7 @@ impl ForwardingOplogState {
 
                 // A failed response does not prove that acceptance failed, even locally.
                 // Retry the committed request against its recorded target.
-                if let Some(s) = self.plugin_state.get_mut(&grant_id) {
+                if let Some(s) = self.plugin_state.get_mut(&installation_id) {
                     s.send_in_progress = false;
                 }
             }
@@ -647,7 +661,7 @@ impl ForwardingOplogState {
     /// Any other storage failure keeps the fail-stop behaviour it has always had.
     async fn write_checkpoint(
         &mut self,
-        grant_id: EnvironmentPluginGrantId,
+        installation_id: PluginInstallationId,
         target_agent_id: &AgentId,
         source_component_revision: ComponentRevision,
         confirmed_up_to: OplogIndex,
@@ -670,7 +684,7 @@ impl ForwardingOplogState {
         }
         let checkpoint = OplogEntry::OplogProcessorCheckpoint {
             timestamp: golem_common::model::Timestamp::now_utc(),
-            plugin_grant_id: grant_id,
+            installation_id,
             source_component_revision,
             target_agent_id: *target_agent_id,
             confirmed_up_to,
@@ -786,7 +800,7 @@ impl ForwardingOplogState {
         let environment_id = self.initial_worker_metadata.environment_id;
 
         // Collect candidates: plugins with a target that might be non-local
-        let candidates: Vec<(EnvironmentPluginGrantId, AgentId)> = self
+        let candidates: Vec<(PluginInstallationId, AgentId)> = self
             .plugin_state
             .iter()
             .filter(|(_, state)| {
@@ -794,7 +808,7 @@ impl ForwardingOplogState {
                     && !state.send_in_progress
                     && state.sending_up_to <= state.confirmed_up_to
             })
-            .map(|(grant_id, state)| (*grant_id, state.target_agent_id.unwrap()))
+            .map(|(installation_id, state)| (*installation_id, state.target_agent_id.unwrap()))
             .collect();
 
         if candidates.is_empty() {
@@ -803,7 +817,7 @@ impl ForwardingOplogState {
 
         let component_metadata = self.get_component_metadata(&status).await;
 
-        for (grant_id, old_target) in candidates {
+        for (installation_id, old_target) in candidates {
             // Check if the target is already local
             let Some(result) = self
                 .while_forwarding(self.oplog_plugins.is_local(&old_target))
@@ -816,7 +830,7 @@ impl ForwardingOplogState {
                 Ok(false) => {}       // non-local, try recovery
                 Err(err) => {
                     tracing::warn!(
-                        plugin = %grant_id,
+                        plugin = %installation_id,
                         error = %err,
                         "Locality recovery: failed to check locality"
                     );
@@ -824,12 +838,12 @@ impl ForwardingOplogState {
                 }
             }
 
-            let plugin = match self.installed_plugin(grant_id, component_metadata.as_ref()) {
+            let plugin = match self.installed_plugin(installation_id, component_metadata.as_ref()) {
                 Some(plugin) => plugin,
                 None => continue,
             };
 
-            let (confirmed, last_batch_start) = match self.plugin_state.get(&grant_id) {
+            let (confirmed, last_batch_start) = match self.plugin_state.get(&installation_id) {
                 Some(s) => (s.confirmed_up_to, s.last_batch_start),
                 None => continue,
             };
@@ -838,7 +852,7 @@ impl ForwardingOplogState {
             if last_batch_start == confirmed {
                 // No batch has been confirmed yet (sentinel value), skip
                 tracing::debug!(
-                    plugin = %grant_id,
+                    plugin = %installation_id,
                     "Locality recovery: no confirmed batch yet, skipping"
                 );
                 continue;
@@ -847,7 +861,7 @@ impl ForwardingOplogState {
             let last_key = oplog_processor_idempotency_key(
                 self.initial_worker_metadata.environment_id,
                 &self.initial_worker_metadata.agent_id,
-                &grant_id,
+                &installation_id,
                 last_batch_start,
                 confirmed,
             );
@@ -869,7 +883,7 @@ impl ForwardingOplogState {
                 }
                 Ok(status) => {
                     tracing::debug!(
-                        plugin = %grant_id,
+                        plugin = %installation_id,
                         old_target = %old_target,
                         ?status,
                         "Locality recovery: old target has not received last batch yet, skipping"
@@ -878,7 +892,7 @@ impl ForwardingOplogState {
                 }
                 Err(err) => {
                     tracing::warn!(
-                        plugin = %grant_id,
+                        plugin = %installation_id,
                         old_target = %old_target,
                         error = %err,
                         "Locality recovery: failed to query old target status"
@@ -898,7 +912,7 @@ impl ForwardingOplogState {
                 Ok(t) => t,
                 Err(err) => {
                     tracing::warn!(
-                        plugin = %grant_id,
+                        plugin = %installation_id,
                         error = %err,
                         "Locality recovery: failed to resolve new local target"
                     );
@@ -909,7 +923,7 @@ impl ForwardingOplogState {
             // Don't persist a no-op migration or migrate to another non-local target
             if new_target == old_target {
                 tracing::debug!(
-                    plugin = %grant_id,
+                    plugin = %installation_id,
                     target = %old_target,
                     "Locality recovery: resolved target is unchanged, skipping"
                 );
@@ -925,7 +939,7 @@ impl ForwardingOplogState {
                 Ok(true) => {}
                 Ok(false) => {
                     tracing::debug!(
-                        plugin = %grant_id,
+                        plugin = %installation_id,
                         new_target = %new_target,
                         "Locality recovery: resolved target is still non-local, skipping"
                     );
@@ -933,7 +947,7 @@ impl ForwardingOplogState {
                 }
                 Err(err) => {
                     tracing::warn!(
-                        plugin = %grant_id,
+                        plugin = %installation_id,
                         new_target = %new_target,
                         error = %err,
                         "Locality recovery: failed to verify locality of new target"
@@ -944,7 +958,7 @@ impl ForwardingOplogState {
 
             if self
                 .write_checkpoint(
-                    grant_id,
+                    installation_id,
                     &new_target,
                     status.component_revision,
                     confirmed,
@@ -957,12 +971,12 @@ impl ForwardingOplogState {
             {
                 return;
             }
-            if let Some(s) = self.plugin_state.get_mut(&grant_id) {
+            if let Some(s) = self.plugin_state.get_mut(&installation_id) {
                 s.target_agent_id = Some(new_target);
             }
             tracing::info!(
                 source_worker = %self.initial_worker_metadata.agent_id,
-                plugin = %grant_id,
+                plugin = %installation_id,
                 old_target = %old_target,
                 new_target = %new_target,
                 confirmed_up_to = confirmed.as_u64(),

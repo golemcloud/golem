@@ -66,7 +66,7 @@ before (value) {}
             initial_active_plugins: params
                 .initial_active_plugins
                 .into_iter()
-                .map(|v| golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId(uuid::Uuid::from_u64_pair(v.uuid.high_bits, v.uuid.low_bits)))
+                .map(|v| golem_common::base_model::component::PluginInstallationId(uuid::Uuid::from_u64_pair(v.uuid.high_bits, v.uuid.low_bits)))
                 .collect(),
             local_agent_config: params.local_agent_config.into_iter().map(|entry| {
                 Ok(golem_common::model::agent::UntypedAgentConfigEntry {
@@ -251,7 +251,7 @@ before (value) {}
         new_active_plugins: params
         .new_active_plugins
         .into_iter()
-        .map(|v| golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId(uuid::Uuid::from_u64_pair(v.uuid.high_bits, v.uuid.low_bits)))
+        .map(|v| golem_common::base_model::component::PluginInstallationId(uuid::Uuid::from_u64_pair(v.uuid.high_bits, v.uuid.low_bits)))
         .collect(),
         snapshot_assisted_details: params
         .snapshot_assisted_details
@@ -349,14 +349,14 @@ before (value) {}
     } }
     ActivatePlugin { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
-        plugin_grant_id: golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId(
-            uuid::Uuid::from_u64_pair(params.plugin_grant_id.uuid.high_bits, params.plugin_grant_id.uuid.low_bits),
+        installation_id: golem_common::base_model::component::PluginInstallationId(
+            uuid::Uuid::from_u64_pair(params.installation_id.uuid.high_bits, params.installation_id.uuid.low_bits),
         ),
     } }
     DeactivatePlugin { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
-        plugin_grant_id: golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId(
-            uuid::Uuid::from_u64_pair(params.plugin_grant_id.uuid.high_bits, params.plugin_grant_id.uuid.low_bits),
+        installation_id: golem_common::base_model::component::PluginInstallationId(
+            uuid::Uuid::from_u64_pair(params.installation_id.uuid.high_bits, params.installation_id.uuid.low_bits),
         ),
     } }
     Revert { record (params) {
@@ -409,8 +409,8 @@ before (value) {}
     } }
     OplogProcessorCheckpoint { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
-        plugin_grant_id: golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId(
-            uuid::Uuid::from_u64_pair(params.plugin_grant_id.uuid.high_bits, params.plugin_grant_id.uuid.low_bits),
+        installation_id: golem_common::base_model::component::PluginInstallationId(
+            uuid::Uuid::from_u64_pair(params.installation_id.uuid.high_bits, params.installation_id.uuid.low_bits),
         ),
         source_component_revision: params.source_component_revision.try_into()?,
         target_agent_id: golem_common::model::AgentId::from(params.target_agent_id),
@@ -817,11 +817,11 @@ before (value) {}
     Resumed { override (M::Resumed { timestamp }) => Ok(Self::Resumed(timestamp.into())) }
     ActivatePlugin { record () => RawActivatePluginParameters {
         timestamp: timestamp.into(),
-        plugin_grant_id: plugin_grant_id.into(),
+        installation_id: installation_id.into(),
     } }
     DeactivatePlugin { record () => RawDeactivatePluginParameters {
         timestamp: timestamp.into(),
-        plugin_grant_id: plugin_grant_id.into(),
+        installation_id: installation_id.into(),
     } }
     Revert { record () => RevertParameters {
         timestamp: timestamp.into(),
@@ -869,7 +869,7 @@ before (value) {}
     } }
     OplogProcessorCheckpoint { record () => RawOplogProcessorCheckpointParameters {
         timestamp: timestamp.into(),
-        plugin_grant_id: plugin_grant_id.into(),
+        installation_id: installation_id.into(),
         source_component_revision: source_component_revision.into(),
         target_agent_id: target_agent_id.into(),
         confirmed_up_to: confirmed_up_to.into(),

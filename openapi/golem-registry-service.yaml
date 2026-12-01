@@ -14371,6 +14371,7 @@ components:
           type: string
         toolGuestNames:
           type: object
+          default: {}
           additionalProperties:
             type: string
     ComponentProvisionConfig:
@@ -17295,6 +17296,8 @@ components:
       type: object
       title: InstalledPlugin
       required:
+      - installationId
+      - installationName
       - environmentPluginGrantId
       - priority
       - parameters
@@ -17303,6 +17306,11 @@ components:
       - pluginVersion
       - installedBy
       properties:
+        installationId:
+          type: string
+          format: uuid
+        installationName:
+          type: string
         environmentPluginGrantId:
           type: string
           format: uuid
@@ -18888,10 +18896,13 @@ components:
       type: object
       title: PluginInstallation
       required:
+      - installationName
       - environmentPluginGrantId
       - priority
       - parameters
       properties:
+        installationName:
+          type: string
         environmentPluginGrantId:
           type: string
           format: uuid
@@ -18958,12 +18969,10 @@ components:
       type: object
       title: PluginInstallationUpdate
       required:
-      - environmentPluginGrantId
+      - installationName
       properties:
-        environmentPluginGrantId:
+        installationName:
           type: string
-          format: uuid
-          description: EnvironmentPluginGrantId to identify the plugin to update
         newPriority:
           type: integer
           format: int32
@@ -19054,12 +19063,10 @@ components:
       type: object
       title: PluginUninstallation
       required:
-      - environmentPluginGrantId
+      - installationName
       properties:
-        environmentPluginGrantId:
+        installationName:
           type: string
-          format: uuid
-          description: EnvironmentPluginGrantId to identify the plugin to update
     PolymorphicCard:
       type: object
       title: PolymorphicCard

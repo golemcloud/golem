@@ -263,7 +263,7 @@ pub(super) fn reserve<Ctx: WorkerCtx>(
                                 config
                                     .plugins
                                     .iter()
-                                    .map(|plugin| plugin.environment_plugin_grant_id)
+                                    .map(|plugin| plugin.installation_id)
                                     .collect()
                             })
                             .unwrap_or_default();

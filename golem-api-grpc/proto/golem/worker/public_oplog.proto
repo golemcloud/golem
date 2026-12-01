@@ -118,7 +118,8 @@ message PluginInstallationDescription {
   string plugin_version = 3;
   map<string, string> parameters = 4;
   bool registered = 5;
-  golem.component.EnvironmentPluginGrantId environment_plugin_grant_id = 6;
+  golem.component.PluginInstallationId installation_id = 6;
+  string installation_name = 7;
 }
 
 message PublicTypedAgentConfigEntry {

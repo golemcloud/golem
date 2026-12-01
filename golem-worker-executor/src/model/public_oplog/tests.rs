@@ -653,9 +653,9 @@ fn make_agent_metadata(
 #[test]
 async fn checkpoint_after_plugin_removal_uses_recorded_source_revision() {
     use golem_common::base_model::component_metadata::ComponentProvisionConfig;
+    use golem_common::model::component::PluginInstallationId;
     use golem_common::model::component::PluginPriority;
     use golem_common::model::component_metadata::ComponentMetadata;
-    use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
     use golem_common::model::plugin_registration::PluginRegistrationId;
 
     struct RevisionComponentService(Component);
@@ -710,7 +710,9 @@ async fn checkpoint_after_plugin_removal_uses_recorded_source_revision() {
     let source_revision = ComponentRevision::INITIAL;
     let updated_revision = ComponentRevision::new(2).unwrap();
     let plugin = InstalledPlugin {
-        environment_plugin_grant_id: EnvironmentPluginGrantId::new(),
+        installation_id: PluginInstallationId::new(),
+        installation_name: "test-installation".to_string(),
+        environment_plugin_grant_id: Default::default(),
         priority: PluginPriority(0),
         parameters: BTreeMap::new(),
         plugin_registration_id: PluginRegistrationId::new(),
@@ -796,7 +798,7 @@ async fn checkpoint_after_plugin_removal_uses_recorded_source_revision() {
 
     let checkpoint = OplogEntry::OplogProcessorCheckpoint {
         timestamp,
-        plugin_grant_id: plugin.environment_plugin_grant_id,
+        installation_id: plugin.installation_id,
         source_component_revision: source_revision,
         target_agent_id: AgentId::random_reserved(),
         confirmed_up_to: OplogIndex::from_u64(8),
@@ -824,10 +826,7 @@ async fn checkpoint_after_plugin_removal_uses_recorded_source_revision() {
         panic!("expected checkpoint")
     };
     assert_eq!(params.source_component_revision, source_revision);
-    assert_eq!(
-        params.plugin.environment_plugin_grant_id,
-        plugin.environment_plugin_grant_id
-    );
+    assert_eq!(params.plugin.installation_id, plugin.installation_id);
     assert_eq!(params.plugin.plugin_name, plugin.plugin_name);
 
     let proto: golem_api_grpc::proto::golem::worker::OplogEntry =
@@ -857,8 +856,8 @@ async fn checkpoint_after_plugin_removal_uses_recorded_source_revision() {
 #[test]
 async fn public_oplog_enrichment_uses_authoritative_kind_without_rewriting_create_projection() {
     use golem_common::base_model::component_metadata::{ComponentProvisionConfig, KnownExports};
+    use golem_common::model::component::PluginInstallationId;
     use golem_common::model::component_metadata::ComponentMetadata;
-    use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
     use golem_common::model::oplog::{CreateProjectionParameters, OplogEnrichmentEntry};
     use golem_common::model::plugin_registration::PluginRegistrationId;
 
@@ -904,7 +903,7 @@ async fn public_oplog_enrichment_uses_authoritative_kind_without_rewriting_creat
     }
 
     let component_id = ComponentId::new();
-    let grant_id = EnvironmentPluginGrantId::new();
+    let grant_id = PluginInstallationId::new();
     let revision = ComponentRevision::INITIAL;
     let environment_id = EnvironmentId::new();
     let owner = OwnedAgentId::new(environment_id, &AgentId::random_reserved());
@@ -935,7 +934,9 @@ async fn public_oplog_enrichment_uses_authoritative_kind_without_rewriting_creat
             Default::default(),
             ComponentProvisionConfig {
                 plugins: vec![InstalledPlugin {
-                    environment_plugin_grant_id: grant_id,
+                    installation_id: grant_id,
+                    installation_name: "test-installation".to_string(),
+                    environment_plugin_grant_id: Default::default(),
                     priority: golem_common::model::component::PluginPriority(0),
                     parameters: BTreeMap::new(),
                     plugin_registration_id: PluginRegistrationId::new(),
@@ -1013,7 +1014,7 @@ async fn public_oplog_enrichment_uses_authoritative_kind_without_rewriting_creat
             OplogIndex::INITIAL,
             OplogEntry::ActivatePlugin {
                 timestamp,
-                plugin_grant_id: grant_id,
+                installation_id: grant_id,
             },
             oplog_service.clone(),
             components.clone(),
@@ -2872,6 +2873,7 @@ async fn referring_host_responses_resolve_the_journal_and_keep_the_public_shape(
                 None,
                 ComponentRevision::INITIAL,
                 ClaimVisibility::Hidden,
+                None,
             )
             .await;
             if invalid {
@@ -3066,6 +3068,7 @@ async fn remote_public_projection_matches_inline_for_nested_rpc_and_custom_error
                 None,
                 ComponentRevision::INITIAL,
                 ClaimVisibility::Hidden,
+                None,
             )
             .await
             .unwrap();
@@ -3849,8 +3852,8 @@ fn external_tool_activation(
 async fn standalone_create_and_confirmed_checkpoint_use_persisted_activation() {
     use crate::preview2::golem_api_1_x::oplog as wit;
     use golem_common::base_model::component_metadata::ComponentProvisionConfig;
+    use golem_common::model::component::PluginInstallationId;
     use golem_common::model::component::PluginPriority;
-    use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
     use golem_common::model::oplog::{
         CreateParameters, OplogEnrichmentEntry, StandaloneToolInvocation,
     };
@@ -3858,7 +3861,9 @@ async fn standalone_create_and_confirmed_checkpoint_use_persisted_activation() {
 
     let (oplog_service, owner, _) = open_test_oplog("standalone-pinned-plugins").await;
     let plugin = InstalledPlugin {
-        environment_plugin_grant_id: EnvironmentPluginGrantId::new(),
+        installation_id: PluginInstallationId::new(),
+        installation_name: "test-installation".to_string(),
+        environment_plugin_grant_id: Default::default(),
         priority: PluginPriority(7),
         parameters: BTreeMap::from([("destination".to_string(), "recorded".to_string())]),
         plugin_registration_id: PluginRegistrationId::new(),
@@ -3903,7 +3908,7 @@ async fn standalone_create_and_confirmed_checkpoint_use_persisted_activation() {
             parent: None,
             component_size: 100,
             initial_total_linear_memory_size: 0,
-            initial_active_plugins: [plugin.environment_plugin_grant_id].into_iter().collect(),
+            initial_active_plugins: [plugin.installation_id].into_iter().collect(),
             local_agent_config: Vec::new(),
             instance_id: metadata.fingerprint.0,
             create_request: metadata.create_request.clone(),
@@ -3926,7 +3931,7 @@ async fn standalone_create_and_confirmed_checkpoint_use_persisted_activation() {
         .unwrap();
     let checkpoint = OplogEntry::OplogProcessorCheckpoint {
         timestamp: Timestamp::from(2_000),
-        plugin_grant_id: plugin.environment_plugin_grant_id,
+        installation_id: plugin.installation_id,
         source_component_revision: ComponentRevision::INITIAL,
         target_agent_id: AgentId::random_reserved(),
         confirmed_up_to: OplogIndex::INITIAL,
@@ -3937,7 +3942,8 @@ async fn standalone_create_and_confirmed_checkpoint_use_persisted_activation() {
     let checkpoint_index = oplog.add(checkpoint.clone()).await.unwrap();
     oplog.commit(CommitLevel::Always).await.unwrap();
     let expected_plugin = PluginInstallationDescription {
-        environment_plugin_grant_id: plugin.environment_plugin_grant_id,
+        installation_id: plugin.installation_id,
+        installation_name: plugin.installation_name.clone(),
         plugin_priority: plugin.priority,
         plugin_name: plugin.plugin_name.clone(),
         plugin_version: plugin.plugin_version.clone(),

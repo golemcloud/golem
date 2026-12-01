@@ -33,7 +33,7 @@ use crate::worker::status::{
 use crate::worker::status::{RegionFold, fold_regions_from};
 use async_trait::async_trait;
 use golem_common::base_model::OplogIndex;
-use golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
+use golem_common::base_model::component::PluginInstallationId;
 use golem_common::base_model::oplog::{CardInstallFailure, QueuedCardEvent};
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::{AgentMode, OwnerKind};
@@ -449,7 +449,7 @@ fn successful_update_resets_total_linear_memory_size() {
 #[test]
 fn empty_fold_is_not_the_identity() {
     let retry = RetryConfig::default();
-    let grant = EnvironmentPluginGrantId::new();
+    let grant = PluginInstallationId::new();
     let baseline = AgentStatusRecord {
         oplog_idx: OplogIndex::from_u64(10),
         active_plugins: HashSet::new(),
@@ -6481,7 +6481,7 @@ impl TestCaseBuilder {
         self,
         update_description: UpdateDescription,
         new_component_size: u64,
-        new_active_plugins: &HashSet<EnvironmentPluginGrantId>,
+        new_active_plugins: &HashSet<PluginInstallationId>,
     ) -> Self {
         let old_status = self.entries.first().unwrap().expected_status.clone();
         let entry = OplogEntry::successful_update(
@@ -7324,7 +7324,7 @@ async fn incremental_fold_does_not_download_payload_reverted_in_later_chunk() {
 
 #[test]
 fn checkpoint_latest_per_grant_id_wins() {
-    let grant_id = EnvironmentPluginGrantId::new();
+    let grant_id = PluginInstallationId::new();
     let target = AgentId::from_parts(7, 11);
     let active_plugins = HashSet::from([grant_id]);
     let deleted_regions = DeletedRegions::default();
@@ -7334,7 +7334,7 @@ fn checkpoint_latest_per_grant_id_wins() {
             OplogIndex::from_u64(1),
             OplogEntry::OplogProcessorCheckpoint {
                 timestamp: Timestamp::now_utc(),
-                plugin_grant_id: grant_id,
+                installation_id: grant_id,
                 target_agent_id: target,
                 confirmed_up_to: OplogIndex::from_u64(5),
                 sending_up_to: OplogIndex::from_u64(10),
@@ -7347,7 +7347,7 @@ fn checkpoint_latest_per_grant_id_wins() {
             OplogIndex::from_u64(2),
             OplogEntry::OplogProcessorCheckpoint {
                 timestamp: Timestamp::now_utc(),
-                plugin_grant_id: grant_id,
+                installation_id: grant_id,
                 target_agent_id: target,
                 confirmed_up_to: OplogIndex::from_u64(10),
                 sending_up_to: OplogIndex::from_u64(20),
@@ -7375,8 +7375,8 @@ fn checkpoint_latest_per_grant_id_wins() {
 
 #[test]
 fn checkpoint_different_plugins_tracked_independently() {
-    let grant_id_a = EnvironmentPluginGrantId::new();
-    let grant_id_b = EnvironmentPluginGrantId::new();
+    let grant_id_a = PluginInstallationId::new();
+    let grant_id_b = PluginInstallationId::new();
     let target_a = AgentId::from_parts(7, 12);
     let target_b = AgentId::from_parts(7, 13);
     let active_plugins = HashSet::from([grant_id_a, grant_id_b]);
@@ -7387,7 +7387,7 @@ fn checkpoint_different_plugins_tracked_independently() {
             OplogIndex::from_u64(1),
             OplogEntry::OplogProcessorCheckpoint {
                 timestamp: Timestamp::now_utc(),
-                plugin_grant_id: grant_id_a,
+                installation_id: grant_id_a,
                 target_agent_id: target_a,
                 confirmed_up_to: OplogIndex::from_u64(5),
                 sending_up_to: OplogIndex::from_u64(10),
@@ -7400,7 +7400,7 @@ fn checkpoint_different_plugins_tracked_independently() {
             OplogIndex::from_u64(2),
             OplogEntry::OplogProcessorCheckpoint {
                 timestamp: Timestamp::now_utc(),
-                plugin_grant_id: grant_id_b,
+                installation_id: grant_id_b,
                 target_agent_id: target_b,
                 confirmed_up_to: OplogIndex::from_u64(3),
                 sending_up_to: OplogIndex::from_u64(7),
@@ -7432,7 +7432,7 @@ fn checkpoint_different_plugins_tracked_independently() {
 
 #[test]
 fn checkpoint_target_agent_id_preserved() {
-    let grant_id = EnvironmentPluginGrantId::new();
+    let grant_id = PluginInstallationId::new();
     let target = AgentId::from_parts(7, 14);
     let active_plugins = HashSet::from([grant_id]);
     let deleted_regions = DeletedRegions::default();
@@ -7441,7 +7441,7 @@ fn checkpoint_target_agent_id_preserved() {
         OplogIndex::from_u64(1),
         OplogEntry::OplogProcessorCheckpoint {
             timestamp: Timestamp::now_utc(),
-            plugin_grant_id: grant_id,
+            installation_id: grant_id,
             target_agent_id: target,
             confirmed_up_to: OplogIndex::from_u64(5),
             sending_up_to: OplogIndex::from_u64(5),
@@ -7469,7 +7469,7 @@ fn checkpoint_target_agent_id_preserved() {
 
 #[test]
 fn deactivated_plugin_evicted_from_checkpoints() {
-    let grant_id = EnvironmentPluginGrantId::new();
+    let grant_id = PluginInstallationId::new();
     // Plugin is no longer active
     let active_plugins = HashSet::new();
     let deleted_regions = DeletedRegions::default();
@@ -7503,7 +7503,7 @@ fn deactivated_plugin_evicted_from_checkpoints() {
 
 #[test]
 fn deactivated_plugin_retained_when_in_flight() {
-    let grant_id = EnvironmentPluginGrantId::new();
+    let grant_id = PluginInstallationId::new();
     // Plugin is no longer active
     let active_plugins = HashSet::new();
     let deleted_regions = DeletedRegions::default();
@@ -7540,8 +7540,8 @@ fn deactivated_plugin_retained_when_in_flight() {
 
 #[test]
 fn successful_update_drops_old_grant_retains_new() {
-    let old_grant = EnvironmentPluginGrantId::new();
-    let new_grant = EnvironmentPluginGrantId::new();
+    let old_grant = PluginInstallationId::new();
+    let new_grant = PluginInstallationId::new();
     let deleted_regions = DeletedRegions::default();
     // After SuccessfulUpdate, only new_grant is active
     let active_plugins = HashSet::from([new_grant]);
@@ -7575,7 +7575,7 @@ fn successful_update_drops_old_grant_retains_new() {
             OplogIndex::from_u64(12),
             OplogEntry::OplogProcessorCheckpoint {
                 timestamp: Timestamp::now_utc(),
-                plugin_grant_id: new_grant,
+                installation_id: new_grant,
                 target_agent_id: AgentId::from_parts(7, 18),
                 confirmed_up_to: OplogIndex::from_u64(12),
                 sending_up_to: OplogIndex::from_u64(12),
@@ -7610,7 +7610,7 @@ fn successful_update_drops_old_grant_retains_new() {
 
 #[test]
 fn activate_plugin_initializes_checkpoint() {
-    let grant_id = EnvironmentPluginGrantId::new();
+    let grant_id = PluginInstallationId::new();
     let active_plugins = HashSet::from([grant_id]);
     let deleted_regions = DeletedRegions::default();
 
@@ -7619,7 +7619,7 @@ fn activate_plugin_initializes_checkpoint() {
         activation_index,
         OplogEntry::ActivatePlugin {
             timestamp: Timestamp::now_utc(),
-            plugin_grant_id: grant_id,
+            installation_id: grant_id,
         },
     )]);
 
@@ -7649,7 +7649,7 @@ fn activate_plugin_initializes_checkpoint() {
 
 #[test]
 fn activate_plugin_does_not_overwrite_existing_checkpoint() {
-    let grant_id = EnvironmentPluginGrantId::new();
+    let grant_id = PluginInstallationId::new();
     let target = AgentId::from_parts(7, 19);
     let active_plugins = HashSet::from([grant_id]);
     let deleted_regions = DeletedRegions::default();
@@ -7670,7 +7670,7 @@ fn activate_plugin_does_not_overwrite_existing_checkpoint() {
         OplogIndex::from_u64(10),
         OplogEntry::ActivatePlugin {
             timestamp: Timestamp::now_utc(),
-            plugin_grant_id: grant_id,
+            installation_id: grant_id,
         },
     )]);
 
@@ -7718,7 +7718,7 @@ fn oplog_processor_checkpoint_fold_is_chunk_composable() {
         status
     }
 
-    let grant_id = EnvironmentPluginGrantId::new();
+    let grant_id = PluginInstallationId::new();
     let target = AgentId::from_parts(7, 20);
     let test_case = TestCase::builder(0).build();
     let mut create = test_case.entries[0].oplog_entry.clone();
@@ -7733,7 +7733,7 @@ fn oplog_processor_checkpoint_fold_is_chunk_composable() {
             OplogIndex::from_u64(2),
             OplogEntry::OplogProcessorCheckpoint {
                 timestamp: Timestamp::now_utc(),
-                plugin_grant_id: grant_id,
+                installation_id: grant_id,
                 target_agent_id: target,
                 confirmed_up_to: OplogIndex::INITIAL,
                 sending_up_to: OplogIndex::from_u64(4),
@@ -7746,14 +7746,14 @@ fn oplog_processor_checkpoint_fold_is_chunk_composable() {
             OplogIndex::from_u64(3),
             OplogEntry::DeactivatePlugin {
                 timestamp: Timestamp::now_utc(),
-                plugin_grant_id: grant_id,
+                installation_id: grant_id,
             },
         ),
         (
             OplogIndex::from_u64(4),
             OplogEntry::OplogProcessorCheckpoint {
                 timestamp: Timestamp::now_utc(),
-                plugin_grant_id: grant_id,
+                installation_id: grant_id,
                 target_agent_id: target,
                 confirmed_up_to: OplogIndex::from_u64(4),
                 sending_up_to: OplogIndex::from_u64(4),
@@ -7766,7 +7766,7 @@ fn oplog_processor_checkpoint_fold_is_chunk_composable() {
             OplogIndex::from_u64(5),
             OplogEntry::ActivatePlugin {
                 timestamp: Timestamp::now_utc(),
-                plugin_grant_id: grant_id,
+                installation_id: grant_id,
             },
         ),
     ]);
@@ -7784,7 +7784,7 @@ fn oplog_processor_checkpoint_fold_is_chunk_composable() {
 
 #[test]
 fn deactivate_then_reactivate_seeds_new_checkpoint() {
-    let grant_id = EnvironmentPluginGrantId::new();
+    let grant_id = PluginInstallationId::new();
     let active_plugins = HashSet::from([grant_id]);
     let deleted_regions = DeletedRegions::default();
 
@@ -7793,21 +7793,21 @@ fn deactivate_then_reactivate_seeds_new_checkpoint() {
             OplogIndex::from_u64(3),
             OplogEntry::ActivatePlugin {
                 timestamp: Timestamp::now_utc(),
-                plugin_grant_id: grant_id,
+                installation_id: grant_id,
             },
         ),
         (
             OplogIndex::from_u64(7),
             OplogEntry::DeactivatePlugin {
                 timestamp: Timestamp::now_utc(),
-                plugin_grant_id: grant_id,
+                installation_id: grant_id,
             },
         ),
         (
             OplogIndex::from_u64(10),
             OplogEntry::ActivatePlugin {
                 timestamp: Timestamp::now_utc(),
-                plugin_grant_id: grant_id,
+                installation_id: grant_id,
             },
         ),
     ]);

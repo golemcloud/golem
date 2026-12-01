@@ -1031,10 +1031,10 @@ pub(super) fn collect_resources(
 }
 
 pub(super) fn calculate_active_plugins(
-    initial: HashSet<EnvironmentPluginGrantId>,
+    initial: HashSet<PluginInstallationId>,
     deleted_regions: &DeletedRegions,
     entries: &BTreeMap<OplogIndex, OplogEntry>,
-) -> HashSet<EnvironmentPluginGrantId> {
+) -> HashSet<PluginInstallationId> {
     let mut result = initial;
     for (idx, entry) in entries {
         // Skipping entries in deleted regions as they are not applied during replay
@@ -1047,14 +1047,14 @@ pub(super) fn calculate_active_plugins(
                 result = parameters.initial_active_plugins.clone();
             }
             OplogEntry::ActivatePlugin {
-                plugin_grant_id, ..
+                installation_id, ..
             } => {
-                result.insert(*plugin_grant_id);
+                result.insert(*installation_id);
             }
             OplogEntry::DeactivatePlugin {
-                plugin_grant_id, ..
+                installation_id, ..
             } => {
-                result.remove(plugin_grant_id);
+                result.remove(installation_id);
             }
             OplogEntry::SuccessfulUpdate {
                 new_active_plugins, ..
@@ -1068,12 +1068,12 @@ pub(super) fn calculate_active_plugins(
 }
 
 pub(super) fn calculate_oplog_processor_checkpoints(
-    mut result: HashMap<EnvironmentPluginGrantId, OplogProcessorCheckpointState>,
-    active_plugins: &HashSet<EnvironmentPluginGrantId>,
+    mut result: HashMap<PluginInstallationId, OplogProcessorCheckpointState>,
+    active_plugins: &HashSet<PluginInstallationId>,
     deleted_regions: &DeletedRegions,
     entries: &BTreeMap<OplogIndex, OplogEntry>,
     finalize: bool,
-) -> HashMap<EnvironmentPluginGrantId, OplogProcessorCheckpointState> {
+) -> HashMap<PluginInstallationId, OplogProcessorCheckpointState> {
     for (idx, entry) in entries {
         if deleted_regions.is_in_deleted_region(*idx) {
             continue;
@@ -1081,7 +1081,7 @@ pub(super) fn calculate_oplog_processor_checkpoints(
 
         match entry {
             OplogEntry::OplogProcessorCheckpoint {
-                plugin_grant_id,
+                installation_id,
                 target_agent_id,
                 confirmed_up_to,
                 sending_up_to,
@@ -1090,7 +1090,7 @@ pub(super) fn calculate_oplog_processor_checkpoints(
                 ..
             } => {
                 result.insert(
-                    *plugin_grant_id,
+                    *installation_id,
                     OplogProcessorCheckpointState {
                         target_agent_id: Some(*target_agent_id),
                         confirmed_up_to: *confirmed_up_to,
@@ -1101,10 +1101,10 @@ pub(super) fn calculate_oplog_processor_checkpoints(
                 );
             }
             OplogEntry::ActivatePlugin {
-                plugin_grant_id, ..
+                installation_id, ..
             } => {
                 result
-                    .entry(*plugin_grant_id)
+                    .entry(*installation_id)
                     .or_insert(OplogProcessorCheckpointState {
                         target_agent_id: None,
                         confirmed_up_to: *idx,
@@ -1114,15 +1114,15 @@ pub(super) fn calculate_oplog_processor_checkpoints(
                     });
             }
             OplogEntry::DeactivatePlugin {
-                plugin_grant_id, ..
+                installation_id, ..
             } => {
                 // Remove non-in-flight checkpoint so a later same-fold ActivatePlugin
                 // can seed a fresh checkpoint at the new activation index
                 let keep_in_flight = result
-                    .get(plugin_grant_id)
+                    .get(installation_id)
                     .is_some_and(|state| state.sending_up_to > state.confirmed_up_to);
                 if !keep_in_flight {
-                    result.remove(plugin_grant_id);
+                    result.remove(installation_id);
                 }
             }
             OplogEntry::SuccessfulUpdate {

@@ -1090,10 +1090,9 @@ fn display_plugins(
     provision_config: &diff::AgentTypeProvisionConfig,
 ) -> BTreeMap<String, DeploymentDisplayPlugin> {
     provision_config
-        .plugins_by_grant_id
-        .values()
-        .map(|plugin| {
-            let key = format!("{}@{}", plugin.name, plugin.version);
+        .plugins_by_installation_name
+        .iter()
+        .map(|(key, plugin)| {
             let parameters = plugin
                 .parameters
                 .iter()
@@ -1106,7 +1105,7 @@ fn display_plugins(
                 .collect();
 
             (
-                key,
+                key.clone(),
                 DeploymentDisplayPlugin {
                     priority: plugin.priority,
                     parameters,
