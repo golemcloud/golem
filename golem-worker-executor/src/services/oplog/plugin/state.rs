@@ -409,11 +409,11 @@ impl ForwardingOplogState {
             Ok(entries) => entries,
             Err(error) => {
                 tracing::error!(
-                    grant_id = %grant_id,
+                    installation_id = %installation_id,
                     error = %error,
                     "Oplog processor: failed to prepare the batch to deliver"
                 );
-                if let Some(s) = self.plugin_state.get_mut(&grant_id) {
+                if let Some(s) = self.plugin_state.get_mut(&installation_id) {
                     s.send_in_progress = false;
                 }
                 return;

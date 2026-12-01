@@ -14,7 +14,7 @@
 
 use crate::base_model::caller::test_support::{account_principal, sample_caller, user_principal};
 use crate::base_model::caller::{Caller, Claims, Principal, UserPrincipal};
-use crate::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
+use crate::base_model::component::PluginInstallationId;
 use crate::base_model::tool::ToolName;
 use crate::model::agent::{AgentMode, OwnerKind};
 use crate::model::card::{InvocationWalletPin, WalletVersionToken};
@@ -555,7 +555,7 @@ fn a_processor_never_receives_the_delivery_state_of_a_processor_installation() {
     let timestamp = Timestamp::now_utc().rounded();
     let checkpoint = |delivery| OplogEntry::OplogProcessorCheckpoint {
         timestamp,
-        plugin_grant_id: EnvironmentPluginGrantId(Uuid::from_u128(0x9)),
+        installation_id: PluginInstallationId(Uuid::from_u128(0x9)),
         source_component_revision: ComponentRevision::INITIAL,
         target_agent_id: AgentId::from_parts(7, 5),
         confirmed_up_to: OplogIndex::from_u64(3),
@@ -647,6 +647,8 @@ fn the_caller_of_a_standalone_tool_reaches_a_processor_without_the_users_claims(
 /// An oplog processor installation that a standalone tool pins, with `marker` in its parameters.
 fn pinned_processor(grant: u128, marker: &[u8]) -> InstalledPlugin {
     InstalledPlugin {
+        installation_id: Uuid::from_u128(grant).into(),
+        installation_name: format!("processor-{grant}"),
         environment_plugin_grant_id: Uuid::from_u128(grant).into(),
         priority: PluginPriority(0),
         parameters: BTreeMap::from([(
