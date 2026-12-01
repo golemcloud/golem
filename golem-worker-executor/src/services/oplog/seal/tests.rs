@@ -346,7 +346,7 @@ async fn record_listing_ignores_malformed_keys_and_decodes_the_selected_body() {
         .unwrap();
     assert_eq!(records.len(), 1);
     assert_eq!(
-        read_record(
+        read_sealed_record(
             &storage,
             &owned,
             AgentMode::Durable,
@@ -354,7 +354,7 @@ async fn record_listing_ignores_malformed_keys_and_decodes_the_selected_body() {
         )
         .await
         .unwrap(),
-        SealRecordBody::Sealed(Box::new(body.clone()))
+        Box::new(body.clone())
     );
     // The newer malformed body must fail rather than falling back to the old record.
     let newer = SealRecordKey { seq: 1, ..old };
@@ -367,7 +367,7 @@ async fn record_listing_ignores_malformed_keys_and_decodes_the_selected_body() {
         .await
         .unwrap();
     assert!(matches!(
-        read_record(
+        read_sealed_record(
             &storage,
             &owned,
             AgentMode::Durable,
@@ -396,7 +396,7 @@ async fn record_listing_ignores_malformed_keys_and_decodes_the_selected_body() {
         .await
         .unwrap();
     assert_eq!(
-        read_record(
+        read_deletion_record(
             &storage,
             &owned,
             AgentMode::Durable,
@@ -404,7 +404,7 @@ async fn record_listing_ignores_malformed_keys_and_decodes_the_selected_body() {
         )
         .await
         .unwrap(),
-        SealRecordBody::Deleted(tombstone)
+        tombstone
     );
     assert_eq!(
         storage
@@ -451,7 +451,7 @@ async fn record_body_identity_and_snapshot_must_match_the_key() {
             .await
             .unwrap();
         assert!(matches!(
-            read_record(
+            read_sealed_record(
                 &storage,
                 &owned,
                 AgentMode::Durable,
@@ -490,7 +490,7 @@ async fn deletion_body_identity_must_match_the_key() {
             .await
             .unwrap();
         assert!(matches!(
-            read_record(
+            read_deletion_record(
                 &storage,
                 &owned,
                 AgentMode::Durable,
@@ -601,7 +601,7 @@ async fn ephemeral_record_restores_status_mode_and_pending_promises() {
         .await
         .unwrap();
     assert_eq!(
-        read_record(
+        read_sealed_record(
             &storage,
             &owned,
             AgentMode::Ephemeral,
@@ -609,7 +609,7 @@ async fn ephemeral_record_restores_status_mode_and_pending_promises() {
         )
         .await
         .unwrap(),
-        SealRecordBody::Sealed(Box::new(body))
+        Box::new(body)
     );
 }
 
@@ -843,7 +843,7 @@ async fn ephemeral_pending_completed_promise_collision_is_rejected() {
         .await
         .unwrap();
     assert!(matches!(
-        read_record(
+        read_sealed_record(
             &storage,
             &owned,
             AgentMode::Ephemeral,

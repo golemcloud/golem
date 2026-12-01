@@ -493,11 +493,16 @@ async fn sealed_deletion_retains_only_the_owning_fence_and_isolates_chunk_paths(
                 records[0].key.kind,
                 SealRecordKind::Deleted { .. }
             ));
-            assert!(matches!(
-                read_record(f.blobs.as_ref(), &f.id(), f.metadata.agent_mode, &records[0]).await.unwrap(),
-                SealRecordBody::Deleted(body)
-                    if body.fingerprint == f.metadata.fingerprint && body.writer_epoch == ShardEpoch(6)
-            ));
+            let body = read_deletion_record(
+                f.blobs.as_ref(),
+                &f.id(),
+                f.metadata.agent_mode,
+                &records[0],
+            )
+            .await
+            .unwrap();
+            assert_eq!(body.fingerprint, f.metadata.fingerprint);
+            assert_eq!(body.writer_epoch, ShardEpoch(6));
             for (namespace, path, keep) in sentinels {
                 let bytes = f
                     .blobs
@@ -898,7 +903,7 @@ async fn lost_deletion_with_primary_create_preserves_same_incarnation_and_fence(
         assert_fence(&f, pending.state.fence_namespace(), Some(ShardEpoch(7))).await;
         assert_eq!(
             oplog
-                .read_source(&f.id(), AgentMode::Durable, OplogIndex::INITIAL, 1)
+                .read_source(&f.id(), AgentMode::Durable, OplogIndex::INITIAL, 1, None)
                 .await
                 .unwrap(),
             BTreeMap::from([(OplogIndex::INITIAL, entry)])
@@ -1100,7 +1105,7 @@ async fn unidentified_never_sealed_primary_gc_removes_only_the_tombstone() {
         assert_fence(&f, state.fence_namespace(), Some(ShardEpoch(7))).await;
         assert_eq!(
             oplog
-                .read_source(&f.id(), AgentMode::Durable, OplogIndex::INITIAL, 1)
+                .read_source(&f.id(), AgentMode::Durable, OplogIndex::INITIAL, 1, None)
                 .await
                 .unwrap(),
             BTreeMap::from([(OplogIndex::INITIAL, entry)])
@@ -1408,7 +1413,7 @@ async fn lost_deletion_does_not_hide_or_erase_moved_data_from_present_or_reseale
             assert_fence(&f, first.state.fence_namespace(), Some(ShardEpoch(7))).await;
             assert_eq!(
                 present
-                    .read_source(&f.id(), AgentMode::Durable, OplogIndex::INITIAL, 9)
+                    .read_source(&f.id(), AgentMode::Durable, OplogIndex::INITIAL, 9, None)
                     .await
                     .unwrap(),
                 f.original
@@ -1502,7 +1507,7 @@ async fn seal_modes_control_reading_production_and_collection() {
             let oplog = f.oplog_service().await;
             assert_eq!(
                 oplog
-                    .read_source(&f.id(), mode, OplogIndex::INITIAL, 9)
+                    .read_source(&f.id(), mode, OplogIndex::INITIAL, 9, None)
                     .await
                     .unwrap(),
                 f.original

@@ -491,14 +491,24 @@ impl IndexedStorage for InMemoryIndexedStorage {
             if !Self::belongs_to_agent(stored_key, &key) || entries.is_empty() {
                 continue;
             }
-            let family = stored_key.split('/').nth(1);
-            if family == Some("sealed-present") {
+            // Memory has no configured layer bound. Candidate levels are accepted only
+            // when a namespace constructor reproduces the complete composite key.
+            let levels = stored_key
+                .split('/')
+                .filter_map(|part| part.parse::<usize>().ok());
+            let kind = agent.classify_namespace(stored_key, levels, |namespace| {
+                Self::composite_key(namespace, &key)
+            });
+            if kind == super::AgentIndexedRowKind::SealMarker {
                 for value in entries.values() {
                     super::SealMarker::decode(value).map_err(IndexedStorageError::Other)?;
                 }
             }
-            if matches!(family, Some("oplog" | "compressed-oplog"))
-                || family == Some("blob-oplog") && expected.get(stored_key) != Some(entries)
+            if kind == super::AgentIndexedRowKind::History
+                || kind == super::AgentIndexedRowKind::Manifest
+                    && expected
+                        .get(stored_key)
+                        .is_none_or(|expected| !super::indexed_rows_equal(entries, expected))
             {
                 return Ok(ReleaseAgentResult::NotReleased);
             }
@@ -507,7 +517,7 @@ impl IndexedStorage for InMemoryIndexedStorage {
             if state
                 .data
                 .get(manifest_key)
-                .is_none_or(|stored| stored != entries)
+                .is_none_or(|stored| !super::indexed_rows_equal(stored, entries))
                 && !entries.is_empty()
             {
                 return Ok(ReleaseAgentResult::NotReleased);
@@ -601,11 +611,14 @@ impl IndexedStorage for InMemoryIndexedStorage {
                 let value = entries.get(&0).ok_or_else(|| {
                     IndexedStorageError::Other("Missing indexed seal marker generation".into())
                 })?;
-                let existing =
-                    super::SealMarker::decode(value).map_err(IndexedStorageError::Other)?;
-                if existing.fingerprint != fingerprint {
+                let Some(existing) = agent
+                    .matching_restoration_marker(&marker, 0, value, fingerprint, |namespace| {
+                        Self::composite_key(namespace, &key)
+                    })
+                    .map_err(IndexedStorageError::Other)?
+                else {
                     return Ok(UnsealAgentResult::AlreadyPresent);
-                }
+                };
                 existing
             }
             None => super::SealMarker::fresh(fingerprint),
@@ -619,15 +632,13 @@ impl IndexedStorage for InMemoryIndexedStorage {
             .keys()
             .any(|stored_key| Self::belongs_to_agent(stored_key, &key))
         {
-            let own_rows = state
-                .data
-                .iter()
-                .filter(|(stored_key, _)| Self::belongs_to_agent(stored_key, &key))
-                .count()
-                == restored.len()
-                && restored
+            let own_rows = super::indexed_rows_equal(
+                state
+                    .data
                     .iter()
-                    .all(|(stored_key, entries)| state.data.get(stored_key) == Some(entries));
+                    .filter(|(stored_key, _)| Self::belongs_to_agent(stored_key, &key)),
+                &restored,
+            );
             let own_epochs = state
                 .key_epochs
                 .iter()
@@ -636,10 +647,7 @@ impl IndexedStorage for InMemoryIndexedStorage {
                 && agent.epoch_namespaces().into_iter().all(|namespace| {
                     state.key_epochs.get(&Self::composite_key(namespace, &key)) == Some(&epoch)
                 });
-            if own_rows && own_epochs {
-                return Ok(UnsealAgentResult::Unsealed);
-            }
-            return Ok(UnsealAgentResult::AlreadyPresent);
+            return Ok(super::present_unseal_result(own_rows, own_epochs));
         }
         if SystemTime::now() > valid_until {
             return Ok(UnsealAgentResult::Expired);

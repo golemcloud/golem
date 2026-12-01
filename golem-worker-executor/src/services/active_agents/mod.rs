@@ -18,6 +18,7 @@ pub mod concurrent_agents_scheduler;
 pub mod concurrent_agents_semaphore;
 mod entity_execution;
 mod eviction;
+pub mod existing;
 mod invocation_loops;
 pub mod memory_probe;
 #[cfg(test)]
@@ -77,13 +78,15 @@ use crate::worker::instance::{
 use crate::worker::owner_lane::{EntityCallMode, OwnerInvocationId, OwnerInvocationRegistration};
 use crate::worker::status_flusher::AgentStatusFlushQueue;
 use crate::worker::{
-    AcquisitionAdmission, CreateIntent, ExistingWorkerAcquisitionError, NewOwner, RetirementReason,
-    Worker, WorkerCreationMode,
+    AcquisitionAdmission, CreateIntent, NewOwner, RetirementReason, Worker, WorkerCreationMode,
 };
 use crate::worker::{
     EvictionClass, EvictionStopOutcome, FilesystemPressureEligibility, UnloadRequest,
 };
 use crate::workerctx::WorkerCtx;
+use existing::{
+    ExistingWorkerCheck, ExistingWorkerReadiness, ExistingWorkerRetries, ExistingWorkerSelection,
+};
 use futures::FutureExt;
 use golem_common::cache::{
     BackgroundEvictionMode, Cache, FullCacheEvictionMode, PendingOrFinal, SimpleCache,
@@ -600,21 +603,17 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
         // This check precedes eviction, scheduling and every epoch claim.
         seal.check_deletion_epoch(id, record.metadata.agent_mode, epoch)
             .await?;
-        if let Some(agent) = self.agents.try_get(id).await
-            && !agent.primary.is_resolved()
+        if let Some(selection) = self
+            .agents
+            .try_get(id)
+            .await
+            .map(ExistingWorkerSelection::new)
+            && selection.readiness() == ExistingWorkerReadiness::Unresolved
         {
-            // An earlier initializer can need both guards. Join it without either, then
-            // restart from authority selection; no sealed preparation has mutated storage.
-            drop(gate);
-            drop(lifecycle);
-            match agent
-                .primary
-                .ensure_existing_with_purpose(Some(fingerprint), OplogOpenPurpose::Delete)
-                .await
-            {
-                Ok(()) | Err(ExistingWorkerAcquisitionError::RetiredForSeal) => return Ok(None),
-                Err(ExistingWorkerAcquisitionError::Executor(error)) => return Err(error),
-            }
+            selection
+                .join_for_deletion(fingerprint, lifecycle, gate)
+                .await?;
+            return Ok(None);
         }
         if let Some(cached) = self.try_get_cached(id).await {
             if cached.deletion_owns_retirement().await {
@@ -722,22 +721,18 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
     where
         T: HasAll<Ctx> + Clone + Send + Sync + 'static,
     {
-        for _ in 0..3 {
-            let active_agent = self.get_or_add_unresolved(deps, owned_agent_id).await?;
-            let worker = active_agent.primary.clone();
-            if matches!(purpose, OplogOpenPurpose::Activation)
-                && let Some(hook) = Ctx::existing_worker_acquisition_hook(&deps.extra_deps())
-            {
-                hook(owned_agent_id.clone()).await;
-            }
-            let result = match worker
-                .ensure_existing_with_purpose(expected_fingerprint, purpose)
-                .in_current_span()
-                .await
-            {
-                Ok(()) => Ok(()),
-                Err(ExistingWorkerAcquisitionError::Executor(error)) => Err(error),
-                Err(ExistingWorkerAcquisitionError::RetiredForSeal) => {
+        let mut retries = ExistingWorkerRetries::default();
+        loop {
+            retries.begin_attempt()?;
+            let selection = self
+                .select_existing_generation(deps, owned_agent_id)
+                .await?;
+            let active_agent = &selection.active_agent;
+            let worker = selection.worker();
+            let result = match selection.check(expected_fingerprint, purpose).await {
+                Ok(ExistingWorkerCheck::Ready) => Ok(()),
+                Err(error) => Err(error),
+                Ok(ExistingWorkerCheck::RetryAfterSeal) => {
                     // Retirement marks the old generation before eviction. Wait for its seal
                     // to finish, rather than selecting that same cached generation again.
                     let _lifecycle = deps
@@ -762,8 +757,8 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
                 }
             });
             if matches!(result, Err(WorkerExecutorError::AgentNotFound { .. }))
-                && Arc::strong_count(&active_agent) == 2
-                && Arc::strong_count(&worker) == 2
+                && Arc::strong_count(active_agent) == 2
+                && Arc::strong_count(worker) == 2
             {
                 let expected = active_agent.clone();
                 self.agents
@@ -776,9 +771,20 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
             }
             return result.map(|()| active_agent.primary());
         }
-        Err(WorkerExecutorError::OplogUnavailable {
-            details: "Worker generation was repeatedly evicted for oplog sealing".into(),
-        })
+    }
+
+    /// Selects a primary generation without resolving it or starting guest execution.
+    pub async fn select_existing_generation<T>(
+        &self,
+        deps: &T,
+        owned_agent_id: &OwnedAgentId,
+    ) -> Result<ExistingWorkerSelection<Ctx>, WorkerExecutorError>
+    where
+        T: HasAll<Ctx>,
+    {
+        self.get_or_add_unresolved(deps, owned_agent_id)
+            .await
+            .map(ExistingWorkerSelection::new)
     }
 
     async fn get_or_add_unresolved<T>(

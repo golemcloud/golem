@@ -39,6 +39,25 @@ use test_r::test;
 mod deletion_tests;
 mod scan_tests;
 
+trait SealServiceTestExt {
+    async fn unseal(&self, id: &OwnedAgentId, epoch: ShardEpoch)
+    -> Result<(), WorkerExecutorError>;
+}
+
+impl SealServiceTestExt for SealService {
+    async fn unseal(
+        &self,
+        id: &OwnedAgentId,
+        epoch: ShardEpoch,
+    ) -> Result<(), WorkerExecutorError> {
+        let Some(record) = self.record_in_mode(id, AgentMode::Durable).await? else {
+            return Err(WorkerExecutorError::worker_not_found(id.agent_id));
+        };
+        self.unseal_record(id, epoch, &record, OplogOpenPurpose::Activation)
+            .await
+    }
+}
+
 #[test]
 async fn id_only_absence_and_sealed_ephemeral_acquisition_make_no_claim() {
     use crate::services::oplog::tests::{
@@ -239,7 +258,7 @@ async fn stale_may_exist_create_cannot_replace_a_higher_epoch_seal() {
         );
         assert_eq!(
             higher
-                .read_source(&f.id(), mode, OplogIndex::INITIAL, 1)
+                .read_source(&f.id(), mode, OplogIndex::INITIAL, 1, None)
                 .await
                 .unwrap(),
             BTreeMap::from([(OplogIndex::INITIAL, initial)])
@@ -1283,6 +1302,7 @@ async fn sealing_preserves_source_ranges_without_weakening_exact_reads() {
                     AgentMode::Durable,
                     OplogIndex::from_u64(start),
                     count,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -1304,6 +1324,7 @@ async fn sealing_preserves_source_ranges_without_weakening_exact_reads() {
                     AgentMode::Durable,
                     OplogIndex::from_u64(start),
                     count,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -1311,7 +1332,7 @@ async fn sealing_preserves_source_ranges_without_weakening_exact_reads() {
         }
         assert!(matches!(
             service
-                .read_exact(&f.id(), AgentMode::Durable, OplogIndex::NONE, 10)
+                .read_exact(&f.id(), AgentMode::Durable, OplogIndex::NONE, 10, None)
                 .await,
             Err(crate::services::oplog::reader::UnreadableOplog {
                 error: crate::services::oplog::reader::OplogReadError::Gap { .. },
@@ -1408,30 +1429,35 @@ async fn release_during_indexed_reads_uses_the_frozen_history() {
             match operation {
                 Source => assert_eq!(
                     service
-                        .read_source(&id, AgentMode::Durable, OplogIndex::NONE, 10)
+                        .read_source(&id, AgentMode::Durable, OplogIndex::NONE, 10, None)
                         .await
                         .unwrap(),
                     expected
                 ),
                 Exact => assert_eq!(
                     service
-                        .read_exact(&id, AgentMode::Durable, OplogIndex::INITIAL, 9)
+                        .read_exact(&id, AgentMode::Durable, OplogIndex::INITIAL, 9, None)
                         .await
                         .unwrap(),
                     expected
                 ),
                 Exists => assert!(service.exists(&id, AgentMode::Durable).await.unwrap()),
-                TryExists => assert!(service.try_exists(&id, AgentMode::Durable).await.unwrap()),
+                TryExists => assert!(
+                    service
+                        .try_exists(&id, AgentMode::Durable, None)
+                        .await
+                        .unwrap()
+                ),
                 LastIndex => assert_eq!(
                     service
-                        .get_last_index(&id, AgentMode::Durable)
+                        .get_last_index(&id, AgentMode::Durable, None)
                         .await
                         .unwrap(),
                     OplogIndex::from_u64(9)
                 ),
                 TryLastIndex => assert_eq!(
                     service
-                        .try_get_last_index(&id, AgentMode::Durable)
+                        .try_get_last_index(&id, AgentMode::Durable, None)
                         .await
                         .unwrap(),
                     OplogIndex::from_u64(9)
@@ -1474,7 +1500,7 @@ async fn same_epoch_release_and_unseal_retries_gapped_reads_and_bounds_churn() {
             storage.pause_next_read(pending.state.primary_namespace(), false);
         let reader = tokio::spawn(async move {
             service
-                .read_exact(&id, AgentMode::Durable, OplogIndex::INITIAL, 9)
+                .read_exact(&id, AgentMode::Durable, OplogIndex::INITIAL, 9, None)
                 .await
         });
         let attempts = if exhaust_retries {
@@ -1525,7 +1551,9 @@ async fn record_lookup_revalidates_absence_before_using_the_frozen_last_index() 
         let id = f.id();
         let (waiting, resume) = f.blobs.pause_next_read();
         let reader =
-            tokio::spawn(async move { service.get_last_index(&id, AgentMode::Durable).await });
+            tokio::spawn(
+                async move { service.get_last_index(&id, AgentMode::Durable, None).await },
+            );
         waiting.await.unwrap();
         seal.unseal(&f.id(), ShardEpoch(6)).await.unwrap();
         f.indexed
@@ -1573,7 +1601,7 @@ async fn frozen_read_failure_retries_only_when_authority_changed() {
             });
         let reader = tokio::spawn(async move {
             service
-                .read_exact(&id, AgentMode::Durable, OplogIndex::INITIAL, 9)
+                .read_exact(&id, AgentMode::Durable, OplogIndex::INITIAL, 9, None)
                 .await
         });
         waiting.await.unwrap();
@@ -1954,20 +1982,20 @@ async fn sealed_oplog_reads_write_nothing_and_open_restores_before_appending() {
         assert!(service.exists(&f.id(), AgentMode::Durable).await.unwrap());
         assert!(
             !service
-                .try_exists(&f.id(), AgentMode::Ephemeral)
+                .try_exists(&f.id(), AgentMode::Ephemeral, None)
                 .await
                 .unwrap()
         );
         assert_eq!(
             service
-                .get_last_index(&f.id(), AgentMode::Durable)
+                .get_last_index(&f.id(), AgentMode::Durable, None)
                 .await
                 .unwrap(),
             OplogIndex::from_u64(9)
         );
         assert_eq!(
             service
-                .read_source(&f.id(), AgentMode::Durable, OplogIndex::INITIAL, 9)
+                .read_source(&f.id(), AgentMode::Durable, OplogIndex::INITIAL, 9, None)
                 .await
                 .unwrap(),
             f.original
@@ -2059,7 +2087,7 @@ async fn sealed_oplog_reads_write_nothing_and_open_restores_before_appending() {
         expected.insert(OplogIndex::from_u64(10), next);
         assert_eq!(
             service
-                .read_source(&f.id(), AgentMode::Durable, OplogIndex::INITIAL, 20)
+                .read_source(&f.id(), AgentMode::Durable, OplogIndex::INITIAL, 20, None)
                 .await
                 .unwrap(),
             expected
@@ -2109,6 +2137,7 @@ async fn trimmed_source_ranges_preserve_resident_suffix_semantics_after_sealing(
                         AgentMode::Durable,
                         OplogIndex::from_u64(start),
                         count,
+                        None,
                     )
                     .await
                     .unwrap();
@@ -2144,6 +2173,7 @@ async fn trimmed_source_ranges_preserve_resident_suffix_semantics_after_sealing(
                         AgentMode::Durable,
                         OplogIndex::from_u64(start),
                         count,
+                        None,
                     )
                     .await
                     .unwrap();
@@ -2160,7 +2190,8 @@ async fn trimmed_source_ranges_preserve_resident_suffix_semantics_after_sealing(
                             &f.id(),
                             AgentMode::Durable,
                             OplogIndex::from_u64(start),
-                            count
+                            count,
+                            None,
                         )
                         .await
                         .unwrap(),
@@ -2226,7 +2257,8 @@ async fn trimmed_source_ranges_preserve_resident_suffix_semantics_after_sealing(
                             &f.id(),
                             AgentMode::Durable,
                             OplogIndex::from_u64(start),
-                            count
+                            count,
+                            None,
                         )
                         .await
                         .unwrap(),
@@ -2268,7 +2300,7 @@ async fn staging_is_independent_of_present_and_sealed_targets() {
             }
             assert_eq!(
                 service
-                    .read_exact(&f.id(), AgentMode::Durable, OplogIndex::INITIAL, 9)
+                    .read_exact(&f.id(), AgentMode::Durable, OplogIndex::INITIAL, 9, None)
                     .await
                     .unwrap(),
                 f.original
@@ -2335,7 +2367,7 @@ async fn staging_is_independent_of_present_and_sealed_targets() {
 
             // A stage is hidden until publication; it cannot change the visible target history.
             let actual = service
-                .read_exact(&f.id(), AgentMode::Durable, OplogIndex::INITIAL, 9)
+                .read_exact(&f.id(), AgentMode::Durable, OplogIndex::INITIAL, 9, None)
                 .await;
             drop(stage);
             service
@@ -2344,7 +2376,7 @@ async fn staging_is_independent_of_present_and_sealed_targets() {
                 .unwrap();
             assert_eq!(
                 service
-                    .read_exact(&f.id(), AgentMode::Durable, OplogIndex::INITIAL, 9)
+                    .read_exact(&f.id(), AgentMode::Durable, OplogIndex::INITIAL, 9, None)
                     .await
                     .unwrap(),
                 f.original,
@@ -2441,7 +2473,7 @@ async fn release_preserves_independent_stage_and_publication_refuses_sealed_targ
         assert!(seal.release(&pending).await.unwrap());
         assert_eq!(
             service
-                .read_exact(&target, AgentMode::Durable, OplogIndex::INITIAL, 9)
+                .read_exact(&target, AgentMode::Durable, OplogIndex::INITIAL, 9, None)
                 .await
                 .unwrap(),
             f.original
@@ -2488,7 +2520,7 @@ async fn release_preserves_independent_stage_and_publication_refuses_sealed_targ
         f.assert_epoch(&pending.state, None).await;
         assert_eq!(
             service
-                .read_exact(&target, AgentMode::Durable, OplogIndex::INITIAL, 9)
+                .read_exact(&target, AgentMode::Durable, OplogIndex::INITIAL, 9, None)
                 .await
                 .unwrap(),
             f.original
@@ -2684,7 +2716,7 @@ async fn staging_does_not_probe_target_blobs_or_claim_an_epoch() {
         stage.stop_and_wait().await.unwrap();
         assert_eq!(
             service
-                .read_exact(&f.id(), AgentMode::Durable, OplogIndex::INITIAL, 9)
+                .read_exact(&f.id(), AgentMode::Durable, OplogIndex::INITIAL, 9, None)
                 .await
                 .unwrap(),
             f.original
@@ -2737,7 +2769,7 @@ async fn dropping_staged_writer_keeps_stage_usable_for_publication() {
         }
         assert_eq!(
             service
-                .read_exact(&target, AgentMode::Durable, OplogIndex::INITIAL, 1)
+                .read_exact(&target, AgentMode::Durable, OplogIndex::INITIAL, 1, None)
                 .await
                 .unwrap(),
             BTreeMap::from([(OplogIndex::INITIAL, initial)])
@@ -2950,7 +2982,7 @@ async fn crashed_stage_does_not_block_create_or_another_fork() {
             );
             assert_eq!(
                 service
-                    .read_exact(&target, AgentMode::Durable, OplogIndex::INITIAL, 1)
+                    .read_exact(&target, AgentMode::Durable, OplogIndex::INITIAL, 1, None)
                     .await
                     .unwrap()
                     .len(),

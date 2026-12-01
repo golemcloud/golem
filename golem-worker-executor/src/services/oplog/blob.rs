@@ -381,6 +381,156 @@ pub(crate) struct BlobChunkRef {
     pub(crate) count: u64,
 }
 
+pub(super) enum ChunkManifest<'a> {
+    Live {
+        stream: &'a FencedIndexedStream,
+        observation: Option<&'a AgentObservationSink>,
+    },
+    Frozen(&'a BTreeMap<OplogIndex, BlobChunkRef>),
+}
+
+/// The chunk read path shared by live archives and frozen sealed manifests. A frozen reader
+/// has no indexed stream and cannot record an epoch or an indexed observation.
+pub(super) struct BlobChunkReader<'a> {
+    pub(super) storage: &'a dyn BlobStorage,
+    pub(super) id: &'a OwnedAgentId,
+    pub(super) mode: AgentMode,
+    pub(super) level: usize,
+    pub(super) manifest: ChunkManifest<'a>,
+}
+
+impl BlobChunkReader<'_> {
+    async fn closest(
+        &self,
+        idx: OplogIndex,
+    ) -> Result<Option<(OplogIndex, BlobChunkRef)>, OplogReadError> {
+        match &self.manifest {
+            ChunkManifest::Frozen(manifest) => Ok(manifest
+                .range(idx..)
+                .next()
+                .map(|(&last, chunk)| (last, chunk.clone()))),
+            ChunkManifest::Live {
+                stream,
+                observation,
+            } => stream
+                .closest_with_observation::<BlobChunkRef>(idx, *observation)
+                .await
+                .map_err(|error| {
+                    OplogReadError::of_archive(
+                        OplogReadSource::Archive(self.level),
+                        error.map_details(|error| {
+                            format!(
+                                "failed to read the blob oplog manifest for worker {} in indexed storage: {error}",
+                                self.id
+                            )
+                        }),
+                    )
+                }),
+        }
+    }
+
+    async fn load_chunk(
+        &self,
+        last_idx: OplogIndex,
+        chunk_ref: &BlobChunkRef,
+    ) -> Result<Option<Vec<(OplogIndex, OplogEntry)>>, OplogReadError> {
+        let source = OplogReadSource::Archive(self.level);
+        let frozen = matches!(&self.manifest, ChunkManifest::Frozen(_));
+        let (svc, op) = if frozen {
+            ("oplog_seal", "read_chunk")
+        } else {
+            ("blob_oplog", "read")
+        };
+        // Storage failures retain their classification; invalid containers are corrupt data.
+        let Some(bytes) = self
+            .storage
+            .with(svc, op)
+            .get_raw(
+                BlobOplogArchive::blob_namespace(self.id, self.mode, self.level),
+                Path::new(&chunk_ref.object),
+            )
+            .await
+            .map_err(|error| {
+                let details = if frozen {
+                    format!("failed to read sealed chunk {}: {error}", chunk_ref.object)
+                } else {
+                    format!(
+                        "failed to read compressed oplog for worker {} in blob storage: {error}",
+                        self.id
+                    )
+                };
+                OplogReadError::of_archive(source, OplogArchiveError::of_blob(&error, details))
+            })?
+        else {
+            return Ok(None);
+        };
+        let chunk: CompressedOplogChunk = golem_common::serialization::decode(&bytes).map_err(|error| {
+            OplogReadError::corruption(
+                source,
+                if frozen {
+                    error.to_string()
+                } else {
+                    format!(
+                        "failed to decode the compressed oplog chunk ending at {last_idx} in blob storage: {error}"
+                    )
+                },
+            )
+        })?;
+        if chunk.count != chunk_ref.count {
+            return Err(OplogReadError::corruption(
+                source,
+                if frozen {
+                    "chunk count differs from sealed manifest".to_string()
+                } else {
+                    format!(
+                        "compressed oplog chunk ending at {last_idx} holds {} entries but the manifest lists {}",
+                        chunk.count, chunk_ref.count
+                    )
+                },
+            ));
+        }
+        chunk.decode(source, last_idx).map(Some)
+    }
+
+    pub(super) async fn fetch_range(
+        &self,
+        start: OplogIndex,
+        end: OplogIndex,
+        cache: impl FnOnce(&[(OplogIndex, OplogEntry)]) + Send,
+    ) -> Result<Option<Vec<(OplogIndex, OplogEntry)>>, OplogReadError> {
+        let Some((last_idx, chunk_ref)) = self.closest(end).await? else {
+            return Ok(None);
+        };
+        let Some(entries) = self.load_chunk(last_idx, &chunk_ref).await? else {
+            // A live prefix trim can remove the reference between the manifest query and GET.
+            // A frozen reference never disappears, so its missing object is always corruption.
+            let details = match &self.manifest {
+                ChunkManifest::Live { .. } => {
+                    let still_listed =
+                        self.closest(last_idx).await?.is_some_and(|(idx, listed)| {
+                            idx == last_idx && listed.object == chunk_ref.object
+                        });
+                    if !still_listed {
+                        return Ok(None);
+                    }
+                    format!("compressed chunk ending at {last_idx} is missing")
+                }
+                ChunkManifest::Frozen(_) => format!("sealed chunk {} is missing", chunk_ref.object),
+            };
+            return Err(OplogReadError::corruption(
+                OplogReadSource::Archive(self.level),
+                details,
+            ));
+        };
+        cache(&entries);
+        let collected: Vec<_> = entries
+            .into_iter()
+            .filter(|(idx, _)| *idx >= start && *idx <= end)
+            .collect();
+        Ok((!collected.is_empty()).then_some(collected))
+    }
+}
+
 #[derive(Debug)]
 struct BlobOplogArchive {
     owned_agent_id: OwnedAgentId,
@@ -541,47 +691,25 @@ impl BlobOplogArchive {
         last_idx: OplogIndex,
         chunk_ref: &BlobChunkRef,
     ) -> Result<Option<Vec<(OplogIndex, OplogEntry)>>, OplogReadError> {
-        let source = OplogReadSource::Archive(self.level);
-        // The bytes are fetched first and decoded apart, so that a failed storage call is
-        // classified by the storage and a container that does not decode is corrupt data.
-        let Some(bytes) = self
-            .blob_storage
-            .with("blob_oplog", "read")
-            .get_raw(self.namespace(), Path::new(&chunk_ref.object))
+        self.chunk_reader(None)
+            .load_chunk(last_idx, chunk_ref)
             .await
-            .map_err(|error| {
-                OplogReadError::of_archive(
-                    source,
-                    OplogArchiveError::of_blob(
-                        &error,
-                        format!(
-                            "failed to read compressed oplog for worker {} in blob storage: {error}",
-                            self.owned_agent_id
-                        ),
-                    ),
-                )
-            })?
-        else {
-            return Ok(None);
-        };
-        let chunk: CompressedOplogChunk = golem_common::serialization::decode(&bytes).map_err(|error| {
-            OplogReadError::corruption(
-                source,
-                format!(
-                    "failed to decode the compressed oplog chunk ending at {last_idx} in blob storage: {error}"
-                ),
-            )
-        })?;
-        if chunk.count != chunk_ref.count {
-            return Err(OplogReadError::corruption(
-                source,
-                format!(
-                    "compressed oplog chunk ending at {last_idx} holds {} entries but the manifest lists {}",
-                    chunk.count, chunk_ref.count
-                ),
-            ));
+    }
+
+    fn chunk_reader<'a>(
+        &'a self,
+        observation: Option<&'a AgentObservationSink>,
+    ) -> BlobChunkReader<'a> {
+        BlobChunkReader {
+            storage: self.blob_storage.as_ref(),
+            id: &self.owned_agent_id,
+            mode: self.agent_mode,
+            level: self.level,
+            manifest: ChunkManifest::Live {
+                stream: &self.manifest,
+                observation,
+            },
         }
-        chunk.decode(source, last_idx).map(Some)
     }
 
     // Fetch a range of entries from the storage. At most one chunk of data will be returned,
@@ -593,65 +721,14 @@ impl BlobOplogArchive {
         end_of_range: OplogIndex,
         observation: Option<&AgentObservationSink>,
     ) -> Result<Option<Vec<(OplogIndex, OplogEntry)>>, OplogReadError> {
-        let source = OplogReadSource::Archive(self.level);
-        let manifest_failure = |error: OplogArchiveError| {
-            OplogReadError::of_archive(
-                source,
-                error.map_details(|error| {
-                    format!(
-                        "failed to read the blob oplog manifest for worker {} in indexed storage: {error}",
-                        self.owned_agent_id
-                    )
-                }),
-            )
-        };
-        let Some((last_idx, chunk_ref)) = self
-            .manifest
-            .closest_with_observation::<BlobChunkRef>(end_of_range, observation)
+        self.chunk_reader(observation)
+            .fetch_range(beginning_of_range, end_of_range, |entries| {
+                let mut cache = self.cache.lock().unwrap();
+                for (idx, entry) in entries {
+                    cache.insert(*idx, entry.clone());
+                }
+            })
             .await
-            .map_err(manifest_failure)?
-        else {
-            return Ok(None);
-        };
-
-        let Some(entries) = self.load_chunk(last_idx, &chunk_ref).await? else {
-            // The chunk may have been dropped by a concurrent `drop_prefix` between reading its
-            // manifest entry and fetching it. If the entry is gone from the manifest, treat it
-            // as the layer boundary; otherwise the storage is inconsistent.
-            let still_listed = self
-                .manifest
-                .closest_with_observation::<BlobChunkRef>(last_idx, observation)
-                .await
-                .map_err(manifest_failure)?
-                .is_some_and(|(idx, listed)| idx == last_idx && listed.object == chunk_ref.object);
-            return if still_listed {
-                Err(OplogReadError::corruption(
-                    source,
-                    format!("compressed chunk ending at {last_idx} is missing"),
-                ))
-            } else {
-                Ok(None)
-            };
-        };
-
-        let mut cache = self.cache.lock().unwrap();
-
-        let mut collected = Vec::new();
-
-        for (oplog_index, entry) in entries {
-            cache.insert(oplog_index, entry.clone());
-
-            if oplog_index >= beginning_of_range && oplog_index <= end_of_range {
-                collected.push((oplog_index, entry));
-            }
-        }
-
-        if collected.is_empty() {
-            // The closest chunk did not include any of the data were looking for
-            return Ok(None);
-        }
-
-        Ok(Some(collected))
     }
 
     /// Checks that the chunk `listed` under `sub_chunk`'s last index holds the same oplog

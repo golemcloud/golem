@@ -12,17 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::blob::{BlobChunkReader, ChunkManifest};
 use super::reader::{OplogRead, OplogReadError, OplogReadSource, checked_range_end};
 use super::seal::SealRecord;
-use super::{CompressedOplogChunk, OplogArchiveError};
 use golem_common::model::OwnedAgentId;
 use golem_common::model::oplog::{OplogEntry, OplogIndex};
-use golem_common::serialization::decode;
-use golem_service_base::storage::blob::{
-    BlobStorage, BlobStorageLabelledApi, BlobStorageNamespace,
-};
+use golem_service_base::storage::blob::BlobStorage;
 use std::collections::BTreeMap;
-use std::path::Path;
 
 mod handle;
 pub(crate) use handle::SealedOplog;
@@ -88,53 +84,17 @@ pub(crate) async fn read_sealed(
     let mut read = OplogRead::new(start, count)?;
     for (&level, manifest) in &record.manifest {
         let source = OplogReadSource::Archive(level);
+        let chunks = BlobChunkReader {
+            storage,
+            id: owned_agent_id,
+            mode: record.metadata.agent_mode,
+            level,
+            manifest: ChunkManifest::Frozen(manifest),
+        };
         let mut entries = BTreeMap::new();
         if let Some((start, count)) = read.next_range() {
             let mut end = start.range_end(count);
-            while let Some((&last, chunk_ref)) = manifest.range(end..).next() {
-                let bytes = storage
-                    .with("oplog_seal", "read_chunk")
-                    .get_raw(
-                        BlobStorageNamespace::CompressedOplog {
-                            environment_id: owned_agent_id.environment_id(),
-                            type_tag: owned_agent_id.agent_id.type_tag(),
-                            agent_mode: record.metadata.agent_mode,
-                            level,
-                        },
-                        Path::new(&chunk_ref.object),
-                    )
-                    .await
-                    .map_err(|error| {
-                        OplogReadError::of_archive(
-                            source,
-                            OplogArchiveError::of_blob(
-                                &error,
-                                format!(
-                                    "failed to read sealed chunk {}: {error}",
-                                    chunk_ref.object
-                                ),
-                            ),
-                        )
-                    })?
-                    .ok_or_else(|| {
-                        OplogReadError::corruption(
-                            source,
-                            format!("sealed chunk {} is missing", chunk_ref.object),
-                        )
-                    })?;
-                let chunk: CompressedOplogChunk = decode(&bytes)
-                    .map_err(|error| OplogReadError::corruption(source, error.to_string()))?;
-                if chunk.count != chunk_ref.count {
-                    return Err(OplogReadError::corruption(
-                        source,
-                        "chunk count differs from sealed manifest",
-                    ));
-                }
-                let suffix: Vec<_> = chunk
-                    .decode(source, last)?
-                    .into_iter()
-                    .filter(|(idx, _)| *idx >= start && *idx <= end)
-                    .collect();
+            while let Some(suffix) = chunks.fetch_range(start, end, |_| {}).await? {
                 let Some((first, _)) = suffix.first() else {
                     break;
                 };

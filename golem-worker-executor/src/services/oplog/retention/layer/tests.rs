@@ -82,7 +82,7 @@ async fn the_length_counts_the_retained_entries_and_the_last_index_stays() {
     assert_eq!(
         oplog
             .service
-            .get_last_index(&oplog.owned_agent_id, AgentMode::Durable)
+            .get_last_index(&oplog.owned_agent_id, AgentMode::Durable, None)
             .await
             .unwrap(),
         idx(10)
@@ -177,7 +177,7 @@ async fn the_identity_read_through_the_service_gives_the_create_entry_at_a_start
     let read_source = |start: u64, n: u64| {
         oplog
             .service
-            .read_source(&oplog.owned_agent_id, AgentMode::Durable, idx(start), n)
+            .read_source(&oplog.owned_agent_id, AgentMode::Durable, idx(start), n, None)
     };
 
     let identity = read_source(1, 1).await.unwrap();
@@ -564,7 +564,7 @@ async fn the_retention_service_forwards_every_other_call_to_the_inner_service() 
         Err(format!("no stage {odd_stage}"))
     );
     assert_eq!(
-        service.try_get_last_index(&owner, durable).await,
+        service.try_get_last_index(&owner, durable, None).await,
         Ok(idx(13))
     );
     service
@@ -580,21 +580,21 @@ async fn the_retention_service_forwards_every_other_call_to_the_inner_service() 
     );
     assert_eq!(
         service
-            .read_source(&owner, durable, idx(5), 2)
+            .read_source(&owner, durable, idx(5), 2, None)
             .await
             .unwrap(),
         BTreeMap::from([(idx(5), dated_entry(5)), (idx(6), dated_entry(6))])
     );
     assert_eq!(
         service
-            .read_source(&owner, durable, idx(2), 3)
+            .read_source(&owner, durable, idx(2), 3, None)
             .await
             .unwrap_err()
             .error,
         expired(4)
     );
-    assert_eq!(service.try_exists(&owner, durable).await, Ok(true));
-    assert_eq!(service.try_exists(&owner, ephemeral).await, Ok(false));
+    assert_eq!(service.try_exists(&owner, durable, None).await, Ok(true));
+    assert_eq!(service.try_exists(&owner, ephemeral, None).await, Ok(false));
     assert_eq!(
         service
             .scan_for_type(
@@ -683,7 +683,7 @@ async fn the_retention_service_forwards_every_other_call_to_the_inner_service() 
         &recorded
     ));
     assert_eq!(
-        service.get_last_index(&other, durable).await.unwrap(),
+        service.get_last_index(&other, durable, None).await.unwrap(),
         idx(14)
     );
     assert!(service.exists(&owner, ephemeral).await.unwrap());

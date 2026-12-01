@@ -427,8 +427,8 @@ async fn pending_input(
         }).await??;
         let stored = worker.all().oplog_service();
         let read_stored = async || {
-            let last = stored.get_last_index(&owned, mode).await?;
-            stored.read_exact(&owned, mode, OplogIndex::INITIAL, last.as_u64()).await
+            let last = stored.get_last_index(&owned, mode, None).await?;
+            stored.read_exact(&owned, mode, OplogIndex::INITIAL, last.as_u64(), None).await
         };
         let prefix = if matches!(operation, Operation::FileSplice) {
             let prefix = read_stored().await?;

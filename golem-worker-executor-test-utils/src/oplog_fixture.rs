@@ -73,65 +73,6 @@ impl Debug for OplogFixtureService {
 
 #[async_trait]
 impl OplogService for OplogFixtureService {
-    async fn get_last_index_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        observation: &AgentObservationSink,
-    ) -> Result<OplogIndex, UnreadableOplog> {
-        self.inner
-            .get_last_index_present(id, mode, observation)
-            .await
-    }
-
-    async fn try_get_last_index_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        observation: &AgentObservationSink,
-    ) -> Result<OplogIndex, String> {
-        self.inner
-            .try_get_last_index_present(id, mode, observation)
-            .await
-    }
-
-    async fn read_source_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        index: OplogIndex,
-        count: u64,
-        observation: &AgentObservationSink,
-    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        self.inner
-            .read_source_present(id, mode, index, count, observation)
-            .await
-    }
-
-    async fn read_exact_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        index: OplogIndex,
-        count: u64,
-        observation: &AgentObservationSink,
-    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        self.deps.record_oplog_call(id, "service_read_exact");
-        self.inner
-            .read_exact_present(id, mode, index, count, observation)
-            .await
-    }
-
-    async fn try_exists_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        observation: &AgentObservationSink,
-    ) -> Result<bool, String> {
-        self.deps.record_oplog_call(id, "exists");
-        self.inner.try_exists_present(id, mode, observation).await
-    }
-
     async fn lock_lifecycle(&self, id: &AgentId) -> OplogLifecycleGuard {
         let gate = {
             let mut gates = self.deps.oplog_lifecycle_after_open_gates.lock().unwrap();
@@ -292,16 +233,18 @@ impl OplogService for OplogFixtureService {
         &self,
         id: &OwnedAgentId,
         mode: AgentMode,
+        observation: Option<&AgentObservationSink>,
     ) -> Result<OplogIndex, UnreadableOplog> {
-        self.inner.get_last_index(id, mode).await
+        self.inner.get_last_index(id, mode, observation).await
     }
 
     async fn try_get_last_index(
         &self,
         id: &OwnedAgentId,
         mode: AgentMode,
+        observation: Option<&AgentObservationSink>,
     ) -> Result<OplogIndex, UnreadableOplog> {
-        self.inner.try_get_last_index(id, mode).await
+        self.inner.try_get_last_index(id, mode, observation).await
     }
 
     async fn retention(
@@ -350,9 +293,12 @@ impl OplogService for OplogFixtureService {
         mode: AgentMode,
         index: OplogIndex,
         count: u64,
+        observation: Option<&AgentObservationSink>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         self.deps.record_oplog_call(id, "service_read_exact");
-        self.inner.read_exact(id, mode, index, count).await
+        self.inner
+            .read_exact(id, mode, index, count, observation)
+            .await
     }
 
     async fn read_source(
@@ -361,8 +307,11 @@ impl OplogService for OplogFixtureService {
         mode: AgentMode,
         index: OplogIndex,
         count: u64,
+        observation: Option<&AgentObservationSink>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        self.inner.read_source(id, mode, index, count).await
+        self.inner
+            .read_source(id, mode, index, count, observation)
+            .await
     }
 
     async fn exists(&self, id: &OwnedAgentId, mode: AgentMode) -> Result<bool, UnreadableOplog> {
@@ -370,9 +319,14 @@ impl OplogService for OplogFixtureService {
         self.inner.exists(id, mode).await
     }
 
-    async fn try_exists(&self, id: &OwnedAgentId, mode: AgentMode) -> Result<bool, String> {
+    async fn try_exists(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        observation: Option<&AgentObservationSink>,
+    ) -> Result<bool, String> {
         self.deps.record_oplog_call(id, "exists");
-        self.inner.try_exists(id, mode).await
+        self.inner.try_exists(id, mode, observation).await
     }
 
     async fn scan_for_type(

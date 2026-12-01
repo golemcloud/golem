@@ -109,7 +109,7 @@ async fn higher_epoch_gc_fences_a_published_delete_without_erasing_present_data(
             );
             assert_eq!(
                 collector
-                    .read_source(&f.id(), mode, OplogIndex::INITIAL, 9)
+                    .read_source(&f.id(), mode, OplogIndex::INITIAL, 9, None)
                     .await
                     .unwrap(),
                 f.original
@@ -133,7 +133,7 @@ async fn higher_epoch_gc_fences_a_published_delete_without_erasing_present_data(
                 ));
                 assert_eq!(
                     collector
-                        .read_source(&f.id(), mode, OplogIndex::INITIAL, 9)
+                        .read_source(&f.id(), mode, OplogIndex::INITIAL, 9, None)
                         .await
                         .unwrap(),
                     f.original
@@ -678,7 +678,7 @@ async fn gc_retry_after_recreation_preserves_new_incarnation() {
             assert_fence(&f, pending.state.fence_namespace(), Some(ShardEpoch(7))).await;
             assert_eq!(
                 restarted
-                    .read_source(&f.id(), AgentMode::Durable, OplogIndex::INITIAL, 1)
+                    .read_source(&f.id(), AgentMode::Durable, OplogIndex::INITIAL, 1, None)
                     .await
                     .unwrap(),
                 BTreeMap::from([(OplogIndex::INITIAL, create_entry(&f, b))])

@@ -716,6 +716,7 @@ impl IndexedStorage for PostgresIndexedStorage {
         let (env, agent) = Self::key(&mut fence, &key)?;
         let expected = Self::manifest_rows(state)?;
         let namespaces = self.namespaces.clone();
+        let state = state.clone();
         self.pool.with_tx_err::<ReleaseAgentResult, FencedTxError, _>(svc_name, api_name, |tx| {
             async move {
                 Self::lock_agent(tx, env, agent).await?;
@@ -732,24 +733,19 @@ impl IndexedStorage for PostgresIndexedStorage {
                 Self::check_agent_epochs(&epochs, &key, epoch)?;
                 let mut manifests = Vec::new();
                 for (namespace, id, value) in rows {
-                    if namespace == "durable-worker-sealed-present" || namespace == "ephemeral-worker-sealed-present" {
+                    let kind = state.classify_sql_namespace(&namespace, &namespaces);
+                    if kind == super::AgentIndexedRowKind::SealMarker {
                         super::SealMarker::decode(&value).map_err(FencedTxError::Corrupt)?;
                     }
                     // Presence rows and staged entries do not contain primary/compressed history.
-                    if namespace == "durable-worker-oplog" || namespace == "ephemeral-worker-oplog"
-                        || ((namespace.starts_with("durable-worker-c") || namespace.starts_with("ephemeral-worker-c"))
-                            && namespace.ends_with("-oplog"))
-                    {
+                    if kind == super::AgentIndexedRowKind::History {
                         return Ok(ReleaseAgentResult::NotReleased);
                     }
-                    if (namespace.starts_with("durable-worker-b") || namespace.starts_with("ephemeral-worker-b"))
-                        && namespace.ends_with("-oplog")
-                    {
+                    if kind == super::AgentIndexedRowKind::Manifest {
                         manifests.push((namespace, id, value));
                     }
                 }
-                manifests.sort();
-                if manifests != expected {
+                if !super::indexed_rows_equal(manifests, expected) {
                     return Ok(ReleaseAgentResult::NotReleased);
                 }
                 tx.execute(sqlx::query(Self::DELETE_AGENT_ROWS_QUERY)
@@ -813,7 +809,7 @@ impl IndexedStorage for PostgresIndexedStorage {
         let _permit = self.acquire_permit().await;
         let epoch_i64 = Self::to_i64(epoch.0, "epoch")?;
         Self::to_i64(record_epoch.0, "record_epoch")?;
-        let write_epoch = Self::to_i64(epoch.max(record_epoch).0, "epoch")?;
+        let write_epoch = epoch_i64;
         let key = state.owned_agent_id.storage_key();
         if epoch < record_epoch {
             return Err(IndexedStorageError::Fenced {
@@ -834,6 +830,7 @@ impl IndexedStorage for PostgresIndexedStorage {
             .collect();
         let deadline: time::OffsetDateTime = valid_until.into();
         let namespaces = self.namespaces.clone();
+        let state = state.clone();
         let result = self.pool.with_tx_err::<UnsealAgentResult, UnsealTxError, _>(svc_name, api_name, |tx| {
             async move {
                 tx.execute(sqlx::query("SET LOCAL statement_timeout = '1s';")).await?;
@@ -843,7 +840,7 @@ impl IndexedStorage for PostgresIndexedStorage {
                 let stored = epochs.iter().find(|(namespace, _)| namespace == &fence)
                     .map(|(_, stored)| *stored);
                 FencedTxError::check_record(&key, epoch, stored, Self::negative_epoch_message)?;
-                let mut rows: Vec<(String, i64, Vec<u8>)> = tx.fetch_all_as(
+                let rows: Vec<(String, i64, Vec<u8>)> = tx.fetch_all_as(
                     sqlx::query_as(Self::AGENT_ROWS_QUERY)
                         .bind(env).bind(agent).bind(&namespaces)).await?;
                 if !rows.is_empty() {
@@ -851,21 +848,16 @@ impl IndexedStorage for PostgresIndexedStorage {
                     expected_rows.push((format!("{primary}-present"), 0, Vec::new()));
                     expected_rows.push((marker.clone(), 0, Vec::new()));
                     for (namespace, id, value) in &rows {
-                        if namespace == "durable-worker-sealed-present" || namespace == "ephemeral-worker-sealed-present" {
-                            let decoded = super::SealMarker::decode(value).map_err(FencedTxError::Corrupt)?;
-                            if namespace == &marker && *id == 0 && decoded.fingerprint == fingerprint {
-                                expected_rows.last_mut().unwrap().2 = value.clone();
-                            }
+                        if state.matching_restoration_marker(namespace, *id as u64, value, fingerprint, Self::namespace)
+                            .map_err(FencedTxError::Corrupt)?.is_some()
+                        {
+                            expected_rows.last_mut().unwrap().2 = value.clone();
                         }
                     }
-                    rows.sort();
-                    expected_rows.sort();
-                    if rows == expected_rows && epochs.iter().all(|(_, stored)| *stored == epoch_i64)
-                        && configured.iter().all(|namespace| epochs.iter().any(|(stored, _)| stored == namespace))
-                    {
-                        return Ok(UnsealAgentResult::Unsealed);
-                    }
-                    return Ok(UnsealAgentResult::AlreadyPresent);
+                    let exact_rows = super::indexed_rows_equal(rows, expected_rows);
+                    let exact_epochs = epochs.iter().all(|(_, stored)| *stored == epoch_i64)
+                        && configured.iter().all(|namespace| epochs.iter().any(|(stored, _)| stored == namespace));
+                    return Ok(super::present_unseal_result(exact_rows, exact_epochs));
                 }
                 let existing: Vec<String> = epochs.into_iter().map(|(namespace, _)| namespace).collect();
                 let missing: Vec<String> = configured.into_iter().filter(|namespace| !existing.contains(namespace)).collect();

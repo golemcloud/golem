@@ -372,7 +372,7 @@ impl StreamAttachmentConsumerProbe for DbDirectStreamAttachmentConsumerProbe {
         }
         let current = self
             .oplog_service
-            .get_last_index(&consumer, agent_mode)
+            .get_last_index(&consumer, agent_mode, None)
             .await?;
         if !current.is_defined() {
             return Ok(None);
@@ -408,7 +408,7 @@ impl StreamAttachmentConsumerProbe for DbDirectStreamAttachmentConsumerProbe {
         let retained = match retention.range(OplogIndex::INITIAL, current) {
             Some(range) => {
                 self.oplog_service
-                    .read_exact(&consumer, agent_mode, range.start, range.count)
+                    .read_exact(&consumer, agent_mode, range.start, range.count, None)
                     .await?
             }
             None => BTreeMap::new(),
@@ -431,7 +431,7 @@ impl StreamAttachmentConsumerProbe for DbDirectStreamAttachmentConsumerProbe {
             if let Some(original_index) = record.reobserves() {
                 let original = self
                     .oplog_service
-                    .read_exact(&consumer, agent_mode, original_index, 1)
+                    .read_exact(&consumer, agent_mode, original_index, 1, None)
                     .await?;
                 let Some(OplogEntry::StreamSession {
                     record: original, ..
@@ -754,7 +754,7 @@ mod read_error_tests {
         oplog.commit(CommitLevel::Always).await.unwrap();
         let index = OplogIndex::from_u64(6);
         let Some(OplogEntry::StreamSession { record, .. }) = service
-            .read_exact(&consumer, AgentMode::Durable, index, 1)
+            .read_exact(&consumer, AgentMode::Durable, index, 1, None)
             .await
             .unwrap()
             .remove(&index)

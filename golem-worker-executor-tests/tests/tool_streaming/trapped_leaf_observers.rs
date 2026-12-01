@@ -205,9 +205,9 @@ async fn nested_leaf_trap_notifies_external_caller_while_primary_waits_on_silent
                     let operations = worker.owner_execution().tool_operation_metadata();
                     assert_eq!(operations.operations.len(), 2);
                     assert_eq!(operations.owner_failure, None);
-                    let tip = worker.oplog_service().get_last_index(&owned, AgentMode::Durable).await.unwrap();
+                    let tip = worker.oplog_service().get_last_index(&owned, AgentMode::Durable, None).await.unwrap();
                     let committed = worker.oplog_service().read_exact(
-                        &owned, AgentMode::Durable, OplogIndex::INITIAL, tip.as_u64(),
+                        &owned, AgentMode::Durable, OplogIndex::INITIAL, tip.as_u64(), None,
                     ).await.unwrap();
                     for start in [parent, child].into_iter().chain(primary_waits.iter().copied()) {
                         assert!(matches!(committed.get(&start), Some(OplogEntry::Start { .. })));

@@ -123,50 +123,25 @@ impl OplogService for IndexTestOplogService {
         self.seal.get().cloned()
     }
 
-    async fn get_last_index_present(
+    async fn try_get_last_index(
         &self,
         id: &OwnedAgentId,
         mode: AgentMode,
-        observation: &AgentObservationSink,
+        observation: Option<&AgentObservationSink>,
     ) -> Result<OplogIndex, UnreadableOplog> {
-        if let Some(archive) = self.archive.get() {
-            return archive
-                .get_last_index_observed(id, mode, observation)
-                .await
-                .map_err(|error| {
-                    UnreadableOplog::new(
-                        &id.agent_id,
-                        crate::services::oplog::OplogReadError::of_archive(
-                            crate::services::oplog::OplogReadSource::Archive(0),
-                            error,
-                        ),
-                    )
-                });
-        }
-        self.get_last_index(id, mode).await
+        self.get_last_index(id, mode, observation).await
     }
 
-    async fn try_get_last_index_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        observation: &AgentObservationSink,
-    ) -> Result<OplogIndex, String> {
-        self.get_last_index_present(id, mode, observation)
-            .await
-            .map_err(|error| error.to_string())
-    }
-
-    async fn read_source_present(
+    async fn read_source(
         &self,
         id: &OwnedAgentId,
         mode: AgentMode,
         idx: OplogIndex,
         n: u64,
-        observation: &AgentObservationSink,
+        observation: Option<&AgentObservationSink>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        let Some(archive) = self.archive.get() else {
-            return self.read_source(id, mode, idx, n).await;
+        let Some((archive, observation)) = self.archive.get().zip(observation) else {
+            return self.read_exact(id, mode, idx, n, None).await;
         };
         // Both sides of the fault gate read the actual manifest and chunks. In particular,
         // an empty manifest still contributes its atomic authority observation.
@@ -174,7 +149,7 @@ impl OplogService for IndexTestOplogService {
             .read_source_observed(id, mode, idx, n, observation)
             .await
             .map_err(|error| UnreadableOplog::new(&id.agent_id, error))?;
-        let injected = self.read_exact(id, mode, idx, n).await;
+        let injected = self.read_exact(id, mode, idx, n, None).await;
         let actual = archive
             .read_source_observed(id, mode, idx, n, observation)
             .await
@@ -187,36 +162,13 @@ impl OplogService for IndexTestOplogService {
         Ok(actual)
     }
 
-    async fn read_exact_present(
+    async fn try_exists(
         &self,
         id: &OwnedAgentId,
         mode: AgentMode,
-        idx: OplogIndex,
-        n: u64,
-        observation: &AgentObservationSink,
-    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        if self.archive.get().is_none() {
-            return self.read_exact(id, mode, idx, n).await;
-        }
-        let entries = self
-            .read_source_present(id, mode, idx, n, observation)
-            .await?;
-        crate::services::oplog::exact_from_source(
-            crate::services::oplog::OplogReadSource::Archive(0),
-            idx,
-            n,
-            entries,
-        )
-        .map_err(|error| UnreadableOplog::new(&id.agent_id, error))
-    }
-
-    async fn try_exists_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        observation: &AgentObservationSink,
+        observation: Option<&AgentObservationSink>,
     ) -> Result<bool, String> {
-        if let Some(archive) = self.archive.get() {
+        if let Some((archive, observation)) = self.archive.get().zip(observation) {
             return archive
                 .exists_observed(id, mode, observation)
                 .await
@@ -295,9 +247,24 @@ impl OplogService for IndexTestOplogService {
 
     async fn get_last_index(
         &self,
-        _owned_agent_id: &OwnedAgentId,
-        _agent_mode: AgentMode,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+        observation: Option<&AgentObservationSink>,
     ) -> Result<OplogIndex, UnreadableOplog> {
+        if let Some((archive, observation)) = self.archive.get().zip(observation) {
+            return archive
+                .get_last_index_observed(owned_agent_id, agent_mode, observation)
+                .await
+                .map_err(|error| {
+                    UnreadableOplog::new(
+                        &owned_agent_id.agent_id,
+                        crate::services::oplog::OplogReadError::of_archive(
+                            crate::services::oplog::OplogReadSource::Archive(0),
+                            error,
+                        ),
+                    )
+                });
+        }
         Ok(self
             .entries
             .keys()
@@ -341,7 +308,22 @@ impl OplogService for IndexTestOplogService {
         agent_mode: AgentMode,
         idx: OplogIndex,
         n: u64,
+        observation: Option<&AgentObservationSink>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
+        if let Some(observation) = observation
+            && self.archive.get().is_some()
+        {
+            let entries = self
+                .read_source(_owned_agent_id, agent_mode, idx, n, Some(observation))
+                .await?;
+            return crate::services::oplog::exact_from_source(
+                crate::services::oplog::OplogReadSource::Archive(0),
+                idx,
+                n,
+                entries,
+            )
+            .map_err(|error| UnreadableOplog::new(&_owned_agent_id.agent_id, error));
+        }
         if matches!(
             self.entries.get(&OplogIndex::INITIAL),
             Some(OplogEntry::Create { parameters, .. }) if parameters.agent_mode != agent_mode
@@ -3577,53 +3559,11 @@ impl OplogService for FakeOplogService {
         None
     }
 
-    async fn get_last_index_present(
+    async fn try_exists(
         &self,
         id: &OwnedAgentId,
         mode: AgentMode,
-        _observation: &AgentObservationSink,
-    ) -> Result<OplogIndex, UnreadableOplog> {
-        self.get_last_index(id, mode).await
-    }
-
-    async fn try_get_last_index_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        _observation: &AgentObservationSink,
-    ) -> Result<OplogIndex, String> {
-        self.get_last_index(id, mode)
-            .await
-            .map_err(|error| error.to_string())
-    }
-
-    async fn read_source_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        idx: OplogIndex,
-        n: u64,
-        _observation: &AgentObservationSink,
-    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        self.read_source(id, mode, idx, n).await
-    }
-
-    async fn read_exact_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        idx: OplogIndex,
-        n: u64,
-        _observation: &AgentObservationSink,
-    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        self.read_exact(id, mode, idx, n).await
-    }
-
-    async fn try_exists_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        _observation: &AgentObservationSink,
+        _observation: Option<&AgentObservationSink>,
     ) -> Result<bool, String> {
         self.exists(id, mode)
             .await
@@ -3698,6 +3638,7 @@ impl OplogService for FakeOplogService {
         &self,
         owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
+        _observation: Option<&AgentObservationSink>,
     ) -> Result<OplogIndex, UnreadableOplog> {
         assert!(self.corrupt_after_create.contains(owned_agent_id));
         Ok(OplogIndex::from_u64(2))
@@ -3744,6 +3685,7 @@ impl OplogService for FakeOplogService {
         _agent_mode: AgentMode,
         _idx: OplogIndex,
         _n: u64,
+        _observation: Option<&AgentObservationSink>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         if self.corrupt_after_create.contains(owned_agent_id) {
             return Err(UnreadableOplog {
@@ -3763,6 +3705,7 @@ impl OplogService for FakeOplogService {
         agent_mode: AgentMode,
         _idx: OplogIndex,
         _n: u64,
+        _observation: Option<&AgentObservationSink>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         if self.unreadable_after_first_read.contains(owned_agent_id)
             && self.reads.fetch_add(1, Ordering::Relaxed) > 0

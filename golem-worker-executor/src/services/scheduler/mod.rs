@@ -787,6 +787,7 @@ impl SchedulerService for SchedulerServiceDefault {
                         golem_common::model::agent::AgentMode::Durable,
                         OplogIndex::INITIAL,
                         1,
+                        None,
                     )
                     .await
                 {

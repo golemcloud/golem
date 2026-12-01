@@ -163,9 +163,15 @@ async fn stop_order(
         AgentMode::Ephemeral
     };
     let source = worker.all().oplog_service();
-    let original_last = source.get_last_index(&owned, mode).await?;
+    let original_last = source.get_last_index(&owned, mode, None).await?;
     let original_prefix = source
-        .read_exact(&owned, mode, OplogIndex::INITIAL, original_last.as_u64())
+        .read_exact(
+            &owned,
+            mode,
+            OplogIndex::INITIAL,
+            original_last.as_u64(),
+            None,
+        )
         .await?;
     assert!(
         !original_prefix.is_empty(),
@@ -282,9 +288,9 @@ async fn stop_order(
     worker.retained_cleanup_for_test().await?;
     // Deletion has closed the resident oplog by this storage boundary. Read its actual
     // mode through the service; the user-only case keeps its original resident read below.
-    let last = source.get_last_index(&owned, mode).await?;
+    let last = source.get_last_index(&owned, mode, None).await?;
     let stored = source
-        .read_exact(&owned, mode, OplogIndex::INITIAL, last.as_u64())
+        .read_exact(&owned, mode, OplogIndex::INITIAL, last.as_u64(), None)
         .await?;
     assert!(stored.len() >= original_prefix.len());
     assert_eq!(
@@ -315,7 +321,7 @@ async fn stop_order(
         tokio::time::timeout(Duration::from_secs(10), deleting).await???;
         assert!(
             !source
-                .try_exists(&owned, mode)
+                .try_exists(&owned, mode, None)
                 .await
                 .map_err(anyhow::Error::msg)?
         );

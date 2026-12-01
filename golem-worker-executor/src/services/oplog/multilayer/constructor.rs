@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::services::oplog::OpenContext;
+use crate::services::oplog::seal::ReadSelection;
 
 impl CreateOplogConstructor {
     #[allow(clippy::too_many_arguments)]
@@ -52,7 +53,7 @@ impl CreateOplogConstructor {
         agent_mode: AgentMode,
     ) -> Result<OplogIndex, UnreadableOplog> {
         self.service
-            .get_last_index(&self.owned_agent_id, agent_mode)
+            .get_last_index(&self.owned_agent_id, agent_mode, None)
             .await
     }
 }
@@ -104,10 +105,11 @@ impl OplogConstructor for CreateOplogConstructor {
                     && seal.enabled()
                 {
                     let record = match context.attempt.as_ref() {
-                        Some(attempt) => {
-                            attempt.assert_id(&self.owned_agent_id);
-                            attempt.record().cloned().map(Box::new)
-                        }
+                        Some(attempt) => match attempt.selected_source() {
+                            Ok(ReadSelection::Sealed(record)) => Some(record.clone()),
+                            Ok(ReadSelection::Present(_) | ReadSelection::Absent) => None,
+                            Err(error) => return failed(close, error),
+                        },
                         None => match seal.state(&self.owned_agent_id).await {
                             Ok(super::super::seal::AgentSealState::Sealed(record)) => Some(record),
                             Ok(_) => None,
@@ -214,7 +216,9 @@ impl OplogConstructor for CreateOplogConstructor {
                     .map(|attempt| attempt.observation.clone())
                     .unwrap_or_else(|| Arc::new(AgentObservationSink::new()));
                 if let Some(attempt) = context.attempt.as_ref() {
-                    if self.initial_entry.is_some() && !attempt.is_absent() {
+                    if self.initial_entry.is_some()
+                        && !matches!(attempt.selected_source(), Ok(ReadSelection::Absent))
+                    {
                         if let Some(claim) = attempt.take_claim().await
                             && let Some(seal) = self.service.seal_service()
                         {
@@ -235,27 +239,26 @@ impl OplogConstructor for CreateOplogConstructor {
                     && let Some(seal) = self.service.seal_service()
                     && seal.enabled()
                 {
-                    let state = match context.attempt.as_ref() {
-                        Some(attempt) => {
-                            attempt.assert_id(&self.owned_agent_id);
-                            if !attempt.is_selected() || !attempt.observation.is_stable() {
-                                return failed(
-                                    close,
-                                    super::super::OplogReadAttempt::invalidated(),
-                                );
-                            }
-                            Some(match attempt.record() {
-                                Some(record) => super::super::seal::AgentSealState::Sealed(
-                                    Box::new(record.clone()),
-                                ),
-                                None if attempt.is_absent() => {
-                                    super::super::seal::AgentSealState::Absent
-                                }
-                                None => super::super::seal::AgentSealState::Present,
-                            })
+                    let selected_source = context
+                        .attempt
+                        .as_ref()
+                        .map(|attempt| attempt.selected_source())
+                        .transpose();
+                    let selected_present =
+                        matches!(selected_source, Ok(Some(ReadSelection::Present(_))));
+                    let state = match selected_source {
+                        Ok(Some(ReadSelection::Sealed(record))) => {
+                            Some(super::super::seal::AgentSealState::Sealed(record.clone()))
                         }
-                        None if self.shard_epoch.is_some() => None,
-                        None => match seal.state(&self.owned_agent_id).await {
+                        Ok(Some(ReadSelection::Absent)) => {
+                            Some(super::super::seal::AgentSealState::Absent)
+                        }
+                        Ok(Some(ReadSelection::Present(_))) => {
+                            Some(super::super::seal::AgentSealState::Present)
+                        }
+                        Err(error) => return failed(close, error),
+                        Ok(None) if self.shard_epoch.is_some() => None,
+                        Ok(None) => match seal.state(&self.owned_agent_id).await {
                             Ok(state) => Some(state),
                             Err(error) => {
                                 return failed(close, error.into());
@@ -402,10 +405,7 @@ impl OplogConstructor for CreateOplogConstructor {
                             };
                         }
                         if !observations.is_stable()
-                            || context
-                                .attempt
-                                .as_ref()
-                                .is_some_and(|attempt| !attempt.is_present())
+                            || (context.attempt.is_some() && !selected_present)
                         {
                             if let Some(claim) = reconciled {
                                 seal.remove_inserted_claim(&self.owned_agent_id, claim)
@@ -475,10 +475,10 @@ impl OplogConstructor for CreateOplogConstructor {
                         std::mem::take(&mut layer_claims),
                         &self.owned_agent_id,
                         &post_claim,
-                        self.service.primary.get_last_index_present(
+                        self.service.primary.get_last_index(
                             &self.owned_agent_id,
                             agent_mode,
-                            &post_claim,
+                            Some(&post_claim),
                         ),
                     ).await;
                     reconciled_claims.extend(claims);
@@ -520,7 +520,7 @@ impl OplogConstructor for CreateOplogConstructor {
                         Ok(index)
                     } else {
                         self.service
-                            .get_last_index_present(&self.owned_agent_id, agent_mode, &observations)
+                            .get_last_index(&self.owned_agent_id, agent_mode, Some(&observations))
                             .await
                     }
                 };

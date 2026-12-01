@@ -367,7 +367,7 @@ impl RetainedOplog {
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, OplogReadError> {
         self.service
-            .read_exact(&self.owned_agent_id, AgentMode::Durable, idx(start), n)
+            .read_exact(&self.owned_agent_id, AgentMode::Durable, idx(start), n, None)
             .await
             .map_err(|unreadable| unreadable.error)
     }
@@ -646,46 +646,6 @@ impl OplogService for RecordingOplogService {
             .await
     }
 
-    async fn get_last_index_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        _observation: &crate::storage::indexed::AgentObservationSink,
-    ) -> Result<OplogIndex, UnreadableOplog> {
-        self.get_last_index(id, mode).await
-    }
-
-    async fn try_get_last_index_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        _observation: &crate::storage::indexed::AgentObservationSink,
-    ) -> Result<OplogIndex, String> {
-        self.try_get_last_index(id, mode)
-            .await
-            .map_err(|error| error.to_string())
-    }
-
-    async fn read_source_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        idx: OplogIndex,
-        n: u64,
-        _observation: &crate::storage::indexed::AgentObservationSink,
-    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        self.read_source(id, mode, idx, n).await
-    }
-
-    async fn try_exists_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        _observation: &crate::storage::indexed::AgentObservationSink,
-    ) -> Result<bool, String> {
-        self.try_exists(id, mode).await
-    }
-
     fn set_stream_session_index(&self, index: Arc<StreamSessionIndexService>) {
         self.record("set_stream_session_index".to_string());
         *self.stream_session_index.lock().unwrap() = Some(index);
@@ -820,6 +780,7 @@ impl OplogService for RecordingOplogService {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        _observation: Option<&crate::storage::indexed::AgentObservationSink>,
     ) -> Result<OplogIndex, UnreadableOplog> {
         self.record(format!("get_last_index({owned_agent_id}, {agent_mode:?})"));
         Ok(idx(14))
@@ -829,6 +790,7 @@ impl OplogService for RecordingOplogService {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        _observation: Option<&crate::storage::indexed::AgentObservationSink>,
     ) -> Result<OplogIndex, UnreadableOplog> {
         self.record(format!(
             "try_get_last_index({owned_agent_id}, {agent_mode:?})"
@@ -885,6 +847,7 @@ impl OplogService for RecordingOplogService {
         _agent_mode: AgentMode,
         _idx: OplogIndex,
         _n: u64,
+        _observation: Option<&crate::storage::indexed::AgentObservationSink>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         unreachable!()
     }
@@ -895,6 +858,7 @@ impl OplogService for RecordingOplogService {
         agent_mode: AgentMode,
         start: OplogIndex,
         n: u64,
+        _observation: Option<&crate::storage::indexed::AgentObservationSink>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         self.record(format!(
             "read_source({owned_agent_id}, {agent_mode:?}, {start}, {n})"
@@ -917,6 +881,7 @@ impl OplogService for RecordingOplogService {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        _observation: Option<&crate::storage::indexed::AgentObservationSink>,
     ) -> Result<bool, String> {
         self.record(format!("try_exists({owned_agent_id}, {agent_mode:?})"));
         Ok(agent_mode == AgentMode::Durable)

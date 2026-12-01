@@ -2472,7 +2472,7 @@ async fn p3_payloads_render_through_public_oplog_api_and_wit() {
     oplog.commit(CommitLevel::Always).await.unwrap();
 
     let last_index = oplog_service
-        .get_last_index(&owned_agent_id, AgentMode::Durable)
+        .get_last_index(&owned_agent_id, AgentMode::Durable, None)
         .await
         .unwrap();
     let raw_entries = oplog_service
@@ -2481,6 +2481,7 @@ async fn p3_payloads_render_through_public_oplog_api_and_wit() {
             AgentMode::Durable,
             OplogIndex::INITIAL,
             Into::<u64>::into(last_index),
+            None,
         )
         .await
         .unwrap();
@@ -4787,6 +4788,7 @@ async fn the_public_enrich_request_holds_no_raw_entries() {
             AgentMode::Durable,
             start_index,
             Into::<u64>::into(start_index),
+            None,
         )
         .await
         .unwrap();

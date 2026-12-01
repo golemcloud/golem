@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::super::reader::checked_range_end;
-use super::super::seal::SealRecord;
+use super::super::seal::{SealRecord, SealService};
 use super::*;
 use crate::services::oplog::retention::OplogRetention;
 use crate::services::oplog::{DeletionOutcome, OpenContext};
@@ -24,7 +24,7 @@ impl MultiLayerOplogService {
         id: &OwnedAgentId,
         agent_mode: AgentMode,
         mut present: R,
-        sealed: S,
+        mut sealed: S,
         absent: A,
         map_error: impl Fn(UnreadableOplog) -> E + Send,
     ) -> Result<T, E>
@@ -33,7 +33,7 @@ impl MultiLayerOplogService {
         E: Send,
         R: FnMut(Arc<AgentObservationSink>) -> RF + Send,
         RF: std::future::Future<Output = Result<T, E>> + Send,
-        S: FnMut(Box<SealRecord>) -> SF + Send,
+        S: FnMut(Arc<SealService>, Box<SealRecord>) -> SF + Send,
         SF: std::future::Future<Output = Result<T, E>> + Send,
         A: FnMut() -> Result<T, E> + Send,
     {
@@ -45,7 +45,7 @@ impl MultiLayerOplogService {
                 id,
                 Some(agent_mode),
                 present,
-                sealed,
+                |record| sealed(service.clone(), record),
                 absent,
                 move |error| {
                     map_error(UnreadableOplog::new(
@@ -506,36 +506,34 @@ impl OplogService for MultiLayerOplogService {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        observation: Option<&AgentObservationSink>,
     ) -> Result<OplogIndex, UnreadableOplog> {
-        self.read_with_authority(
-            owned_agent_id,
-            agent_mode,
-            |observation| async move {
-                self.get_last_index_present(owned_agent_id, agent_mode, &observation)
-                    .await
-            },
-            |record| async move {
-                Ok(if record.metadata.agent_mode == agent_mode {
-                    record.metadata.last_known_status.oplog_idx
-                } else {
-                    OplogIndex::NONE
-                })
-            },
-            || Ok(OplogIndex::NONE),
-            std::convert::identity,
-        )
-        .await
-    }
-
-    async fn get_last_index_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        observation: &AgentObservationSink,
-    ) -> Result<OplogIndex, UnreadableOplog> {
+        let Some(observation) = observation else {
+            return self
+                .read_with_authority(
+                    owned_agent_id,
+                    agent_mode,
+                    |observation| async move {
+                        self.get_last_index(owned_agent_id, agent_mode, Some(&observation))
+                            .await
+                    },
+                    |_, record| async move {
+                        Ok(if record.metadata.agent_mode == agent_mode {
+                            record.metadata.last_known_status.oplog_idx
+                        } else {
+                            OplogIndex::NONE
+                        })
+                    },
+                    || Ok(OplogIndex::NONE),
+                    std::convert::identity,
+                )
+                .await;
+        };
+        let id = owned_agent_id;
+        let mode = agent_mode;
         let mut result = self
             .primary
-            .get_last_index_present(id, mode, observation)
+            .get_last_index(id, mode, Some(observation))
             .await?;
         if result == OplogIndex::NONE {
             for (level, layer) in self.lower.iter().enumerate() {
@@ -556,43 +554,41 @@ impl OplogService for MultiLayerOplogService {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        observation: Option<&AgentObservationSink>,
     ) -> Result<OplogIndex, UnreadableOplog> {
-        self.read_with_authority(
-            owned_agent_id,
-            agent_mode,
-            |observation| async move {
-                self.get_last_index_present(owned_agent_id, agent_mode, &observation)
-                    .await
-            },
-            |record| async move {
-                Ok(if record.metadata.agent_mode == agent_mode {
-                    record.metadata.last_known_status.oplog_idx
-                } else {
-                    OplogIndex::NONE
-                })
-            },
-            || Ok(OplogIndex::NONE),
-            std::convert::identity,
-        )
-        .await
-    }
-
-    async fn try_get_last_index_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        observation: &AgentObservationSink,
-    ) -> Result<OplogIndex, String> {
+        let Some(observation) = observation else {
+            return self
+                .read_with_authority(
+                    owned_agent_id,
+                    agent_mode,
+                    |observation| async move {
+                        self.try_get_last_index(owned_agent_id, agent_mode, Some(&observation))
+                            .await
+                    },
+                    |_, record| async move {
+                        Ok(if record.metadata.agent_mode == agent_mode {
+                            record.metadata.last_known_status.oplog_idx
+                        } else {
+                            OplogIndex::NONE
+                        })
+                    },
+                    || Ok(OplogIndex::NONE),
+                    std::convert::identity,
+                )
+                .await;
+        };
+        let id = owned_agent_id;
+        let mode = agent_mode;
         let mut result = self
             .primary
-            .try_get_last_index_present(id, mode, observation)
+            .try_get_last_index(id, mode, Some(observation))
             .await?;
         if result == OplogIndex::NONE {
-            for layer in &self.lower {
+            for (level, layer) in self.lower.iter().enumerate() {
                 let idx = layer
                     .get_last_index_observed(id, mode, observation)
                     .await
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|error| unreadable_archive(id, level, error))?;
                 if idx != OplogIndex::NONE {
                     result = idx;
                     break;
@@ -726,56 +722,50 @@ impl OplogService for MultiLayerOplogService {
         agent_mode: AgentMode,
         idx: OplogIndex,
         n: u64,
+        observation: Option<&AgentObservationSink>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         let unreadable = |error| UnreadableOplog::new(&owned_agent_id.agent_id, error);
-        self.read_with_authority(
-            owned_agent_id,
-            agent_mode,
-            |observation| async move {
-                self.read_exact_present(owned_agent_id, agent_mode, idx, n, &observation)
-                    .await
-            },
-            |record| async move {
-                if record.metadata.agent_mode != agent_mode {
-                    return OplogRead::<OplogEntry>::new(idx, n)
-                        .and_then(OplogRead::finish)
-                        .map_err(unreadable);
-                }
-                let service = self.seal_service().expect("sealed state has a service");
-                super::super::sealed_reader::read_sealed(
-                    service.blobs.as_ref(),
+        let Some(observation) = observation else {
+            return self
+                .read_with_authority(
                     owned_agent_id,
-                    &record,
-                    idx,
-                    n,
+                    agent_mode,
+                    |observation| async move {
+                        self.read_exact(owned_agent_id, agent_mode, idx, n, Some(&observation))
+                            .await
+                    },
+                    |service, record| async move {
+                        if record.metadata.agent_mode != agent_mode {
+                            return OplogRead::<OplogEntry>::new(idx, n)
+                                .and_then(OplogRead::finish)
+                                .map_err(unreadable);
+                        }
+                        super::super::sealed_reader::read_sealed(
+                            service.blobs.as_ref(),
+                            owned_agent_id,
+                            &record,
+                            idx,
+                            n,
+                        )
+                        .await
+                        .map_err(unreadable)
+                    },
+                    || {
+                        OplogRead::<OplogEntry>::new(idx, n)
+                            .and_then(OplogRead::finish)
+                            .map_err(unreadable)
+                    },
+                    std::convert::identity,
                 )
-                .await
-                .map_err(unreadable)
-            },
-            || {
-                OplogRead::<OplogEntry>::new(idx, n)
-                    .and_then(OplogRead::finish)
-                    .map_err(unreadable)
-            },
-            std::convert::identity,
-        )
-        .await
-    }
-
-    async fn read_exact_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        idx: OplogIndex,
-        n: u64,
-        observation: &AgentObservationSink,
-    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        let unreadable = |error| UnreadableOplog::new(&id.agent_id, error);
+                .await;
+        };
+        let id = owned_agent_id;
+        let mode = agent_mode;
         let mut read = OplogRead::new(idx, n).map_err(unreadable)?;
         if let Some((start, count)) = read.next_range() {
             let entries = self
                 .primary
-                .read_source_present(id, mode, start, count, observation)
+                .read_source(id, mode, start, count, Some(observation))
                 .await?;
             read.add_source(OplogReadSource::Primary, entries)
                 .map_err(unreadable)?;
@@ -801,50 +791,43 @@ impl OplogService for MultiLayerOplogService {
         agent_mode: AgentMode,
         idx: OplogIndex,
         n: u64,
+        observation: Option<&AgentObservationSink>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         let unreadable = |error| UnreadableOplog::new(&owned_agent_id.agent_id, error);
         checked_range_end(idx, n).map_err(unreadable)?;
-        self.read_with_authority(
-            owned_agent_id,
-            agent_mode,
-            |observation| async move {
-                self.read_source_present(owned_agent_id, agent_mode, idx, n, &observation)
-                    .await
-            },
-            |record| async move {
-                if record.metadata.agent_mode != agent_mode {
-                    return Ok(BTreeMap::new());
-                }
-                let service = self.seal_service().expect("sealed state has a service");
-                super::super::sealed_reader::read_sealed_source(
-                    service.blobs.as_ref(),
+        let Some(observation) = observation else {
+            return self
+                .read_with_authority(
                     owned_agent_id,
-                    &record,
-                    idx,
-                    n,
+                    agent_mode,
+                    |observation| async move {
+                        self.read_source(owned_agent_id, agent_mode, idx, n, Some(&observation))
+                            .await
+                    },
+                    |service, record| async move {
+                        if record.metadata.agent_mode != agent_mode {
+                            return Ok(BTreeMap::new());
+                        }
+                        super::super::sealed_reader::read_sealed_source(
+                            service.blobs.as_ref(),
+                            owned_agent_id,
+                            &record,
+                            idx,
+                            n,
+                        )
+                        .await
+                        .map_err(unreadable)
+                    },
+                    || Ok(BTreeMap::new()),
+                    std::convert::identity,
                 )
-                .await
-                .map_err(unreadable)
-            },
-            || Ok(BTreeMap::new()),
-            std::convert::identity,
-        )
-        .await
-    }
-
-    async fn read_source_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        idx: OplogIndex,
-        n: u64,
-        observation: &AgentObservationSink,
-    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        let unreadable = |error| UnreadableOplog::new(&id.agent_id, error);
-        checked_range_end(idx, n).map_err(unreadable)?;
+                .await;
+        };
+        let id = owned_agent_id;
+        let mode = agent_mode;
         let mut result = self
             .primary
-            .read_source_present(id, mode, idx, n, observation)
+            .read_source(id, mode, idx, n, Some(observation))
             .await?;
         for layer in &self.lower {
             // Every layer stores an older suffix than the layer above it.
@@ -877,7 +860,7 @@ impl OplogService for MultiLayerOplogService {
             |observation| async move {
                 if self
                     .primary
-                    .try_exists_present(owned_agent_id, agent_mode, &observation)
+                    .try_exists(owned_agent_id, agent_mode, Some(&observation))
                     .await
                     .unwrap_or_else(|error| panic!("{error}"))
                 {
@@ -897,7 +880,7 @@ impl OplogService for MultiLayerOplogService {
                 }
                 Ok(false)
             },
-            |record| async move { Ok(record.metadata.agent_mode == agent_mode) },
+            |_, record| async move { Ok(record.metadata.agent_mode == agent_mode) },
             || Ok(false),
             std::convert::identity,
         )
@@ -908,32 +891,26 @@ impl OplogService for MultiLayerOplogService {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        observation: Option<&AgentObservationSink>,
     ) -> Result<bool, String> {
-        self.read_with_authority(
-            owned_agent_id,
-            agent_mode,
-            |observation| async move {
-                self.try_exists_present(owned_agent_id, agent_mode, &observation)
-                    .await
-            },
-            |record| async move { Ok(record.metadata.agent_mode == agent_mode) },
-            || Ok(false),
-            |error| error.to_string(),
-        )
-        .await
-    }
-
-    async fn try_exists_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        observation: &AgentObservationSink,
-    ) -> Result<bool, String> {
-        if self
-            .primary
-            .try_exists_present(id, mode, observation)
-            .await?
-        {
+        let Some(observation) = observation else {
+            return self
+                .read_with_authority(
+                    owned_agent_id,
+                    agent_mode,
+                    |observation| async move {
+                        self.try_exists(owned_agent_id, agent_mode, Some(&observation))
+                            .await
+                    },
+                    |_, record| async move { Ok(record.metadata.agent_mode == agent_mode) },
+                    || Ok(false),
+                    |error| error.to_string(),
+                )
+                .await;
+        };
+        let id = owned_agent_id;
+        let mode = agent_mode;
+        if self.primary.try_exists(id, mode, Some(observation)).await? {
             return Ok(true);
         }
         for layer in &self.lower {
@@ -968,6 +945,13 @@ impl OplogService for MultiLayerOplogService {
                 "Invalid oplog layer in scan cursor: {layer}"
             )));
         }
+        if layer > self.lower.len().get()
+            && let Some(service) = seal_service
+        {
+            return service
+                .scan_for_type(environment_id, type_id, modes, cursor, count)
+                .await;
+        }
         let active_mode = state.mode;
 
         match layer {
@@ -992,7 +976,7 @@ impl OplogService for MultiLayerOplogService {
                     examined_keys: page.examined_keys,
                 })
             }
-            layer if layer <= self.lower.len().get() => {
+            layer => {
                 let (new_cursor, unfiltered_ids) = self.lower[layer - 1]
                     .scan_for_type(environment_id, type_id, modes, cursor.clone(), count)
                     .await?;
@@ -1013,12 +997,6 @@ impl OplogService for MultiLayerOplogService {
                     agent_ids,
                     examined_keys,
                 })
-            }
-            _ => {
-                seal_service
-                    .expect("validated seal scan layer")
-                    .scan_for_type(environment_id, type_id, modes, cursor, count)
-                    .await
             }
         }
     }

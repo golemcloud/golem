@@ -379,7 +379,7 @@ impl<'a> PublicOplogAttributionResolver<'a> {
 
         let entry = self
             .oplog_service
-            .read_exact(self.owned_agent_id, self.agent_mode, index, 1)
+            .read_exact(self.owned_agent_id, self.agent_mode, index, 1, None)
             .await?
             .remove(&index);
         let start = entry

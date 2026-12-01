@@ -41,6 +41,90 @@ impl PendingAgent {
     }
 }
 
+struct FoldedSealPage {
+    agent_ids: Vec<OwnedAgentId>,
+    resume: Option<SealScanResume>,
+    examined_keys: u64,
+    malformed_keys: Vec<PathBuf>,
+}
+
+fn fold_seal_page(
+    environment_id: EnvironmentId,
+    type_id: TypeId,
+    page: Vec<BlobPageEntry>,
+    max_keys: u32,
+    resume: Option<SealScanResume>,
+) -> FoldedSealPage {
+    let examined_keys = page.len() as u64;
+    let full_after = page
+        .last()
+        .filter(|_| page.len() == max_keys as usize)
+        .map(|entry| entry.path.to_path_buf());
+    let mut previous = resume.as_ref().map(|resume| resume.after.clone());
+    let mut pending = resume.and_then(|resume| resume.pending);
+    let mut page_agent = None;
+    let mut rewind_after = None;
+    let mut agent_ids = Vec::new();
+    let mut malformed_keys = Vec::new();
+    for entry in page {
+        let path = entry.path.to_path_buf();
+        let before = previous.replace(path.clone());
+        let Some(key) = SealRecordKey::parse(&path) else {
+            malformed_keys.push(path);
+            continue;
+        };
+        if !key.agent_id.is_issued() || key.agent_id.type_id() != Some(type_id) {
+            continue;
+        }
+        if page_agent != Some(key.agent_id) {
+            if page_agent.is_some() {
+                rewind_after = before;
+            }
+            page_agent = Some(key.agent_id);
+        }
+        let mut agent = match pending.take() {
+            Some(agent) if agent.id == key.agent_id => agent,
+            previous_agent => {
+                if let Some(id) = previous_agent.and_then(|agent| agent.listed(environment_id)) {
+                    agent_ids.push(id);
+                }
+                PendingAgent {
+                    id: key.agent_id,
+                    head: None,
+                }
+            }
+        };
+        let listed = ListedSealRecord { key, entry };
+        let head = agent.head.as_deref().and_then(SealRecordKey::parse);
+        if listed.admissible() && head.is_none_or(|head| key > head) {
+            agent.head = Some(path);
+        }
+        pending = Some(agent);
+    }
+    let resume = if let Some(after) = full_after {
+        Some(match rewind_after {
+            // Revisit the last agent from its first key so a page never reports a prefix.
+            Some(after) => SealScanResume {
+                after,
+                pending: None,
+            },
+            // A single agent can occupy many pages. Carry only its highest admissible key.
+            None => SealScanResume { after, pending },
+        })
+    } else {
+        if let Some(id) = pending.and_then(|agent| agent.listed(environment_id)) {
+            agent_ids.push(id);
+        }
+        None
+    };
+    FoldedSealPage {
+        agent_ids,
+        resume,
+        examined_keys,
+        malformed_keys,
+    }
+}
+
 impl SealService {
     pub(crate) async fn is_marked(
         &self,
@@ -107,80 +191,22 @@ impl SealService {
             )
             .await
             .map_err(|error| OplogArchiveError::of_blob(&error, error.to_string()))?;
-        let full = page.len() == max_keys as usize;
-        let examined_keys = page.len() as u64;
-        let mut previous = after.map(Path::to_path_buf);
-        let mut pending = resume.and_then(|resume| resume.pending);
-        let mut page_agent = None;
-        let mut page_agents = 0;
-        let mut pending_start_after = previous.clone();
-        let mut agent_ids = Vec::new();
-        for entry in page {
-            let path = entry.path.to_path_buf();
-            let Some(key) = SealRecordKey::parse(&path) else {
-                warn!(path = %path.display(), "Ignoring malformed seal record key");
-                previous = Some(path);
-                continue;
-            };
-            if !key.agent_id.is_issued() || key.agent_id.type_id() != Some(type_id) {
-                previous = Some(path);
-                continue;
-            }
-            if page_agent != Some(key.agent_id) {
-                page_agents += 1;
-                page_agent = Some(key.agent_id);
-            }
-            if pending
-                .as_ref()
-                .is_none_or(|agent| agent.id != key.agent_id)
-            {
-                if let Some(id) = pending
-                    .take()
-                    .and_then(|agent| agent.listed(*environment_id))
-                {
-                    agent_ids.push(id);
-                }
-                pending = Some(PendingAgent {
-                    id: key.agent_id,
-                    head: None,
-                });
-                pending_start_after = previous.clone();
-            }
-            let listed = ListedSealRecord { key, entry };
-            let agent = pending.as_mut().expect("current agent was initialized");
-            let head = agent.head.as_deref().and_then(SealRecordKey::parse);
-            if listed.admissible() && head.is_none_or(|head| key > head) {
-                agent.head = Some(path.clone());
-            }
-            previous = Some(path);
+        let folded = fold_seal_page(*environment_id, type_id, page, max_keys, resume);
+        for path in folded.malformed_keys {
+            warn!(path = %path.display(), "Ignoring malformed seal record key");
         }
-        let next_resume = if full {
-            let resume = if page_agents > 1 {
-                // Revisit the last agent from its first key so a page never reports a prefix.
-                SealScanResume {
-                    after: pending_start_after.expect("a previous agent was examined"),
-                    pending: None,
-                }
-            } else {
-                // A single agent can occupy many pages. Carry only its highest admissible key.
-                SealScanResume {
-                    after: previous.expect("a full page has a last key"),
-                    pending,
-                }
-            };
-            Some(ScanResume::Marker(serde_json::to_string(&resume).map_err(
-                |error| WorkerExecutorError::runtime(error.to_string()),
-            )?))
-        } else {
-            if let Some(id) = pending.and_then(|agent| agent.listed(*environment_id)) {
-                agent_ids.push(id);
-            }
-            None
-        };
+        let next_resume = folded
+            .resume
+            .map(|resume| {
+                serde_json::to_string(&resume)
+                    .map(ScanResume::Marker)
+                    .map_err(|error| WorkerExecutorError::runtime(error.to_string()))
+            })
+            .transpose()?;
         Ok(ScanPage {
             cursor: next_scan_cursor(state, modes, next_resume)?,
-            agent_ids,
-            examined_keys,
+            agent_ids: folded.agent_ids,
+            examined_keys: folded.examined_keys,
         })
     }
 }

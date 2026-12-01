@@ -769,7 +769,7 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
             async move {
                 Ok::<_, UnreadableOplog>(
                     self.oplog_service
-                        .read_exact(source, agent_mode, index, 1)
+                        .read_exact(source, agent_mode, index, 1, None)
                         .await?
                         .remove(&index)
                         .expect("fork source oplog entry is missing"),
@@ -781,7 +781,7 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
         // terminal or delivery marker is absent. Atomic and transaction outcomes remain paired.
         let committed_end = self
             .oplog_service
-            .get_last_index(&owned_source_agent_id, agent_mode)
+            .get_last_index(&owned_source_agent_id, agent_mode, None)
             .await?;
         // Debug playback exposes only its target prefix, even when storage contains later entries.
         let readable_end = committed_end.min(source_oplog.current_oplog_index().await);

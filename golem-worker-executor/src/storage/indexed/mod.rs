@@ -592,7 +592,103 @@ pub struct AgentIndexedState {
     pub manifests: BTreeMap<usize, Arc<[(u64, Bytes)]>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AgentIndexedRowKind {
+    History,
+    Manifest,
+    SealMarker,
+    Other,
+}
+
+fn indexed_rows_equal<T: Ord>(
+    actual: impl IntoIterator<Item = T>,
+    expected: impl IntoIterator<Item = T>,
+) -> bool {
+    let mut actual: Vec<_> = actual.into_iter().collect();
+    let mut expected: Vec<_> = expected.into_iter().collect();
+    actual.sort();
+    expected.sort();
+    actual == expected
+}
+
+fn present_unseal_result(exact_rows: bool, exact_epochs: bool) -> UnsealAgentResult {
+    if exact_rows && exact_epochs {
+        UnsealAgentResult::Unsealed
+    } else {
+        UnsealAgentResult::AlreadyPresent
+    }
+}
+
 impl AgentIndexedState {
+    fn classify_sql_namespace(
+        &self,
+        name: &str,
+        configured_namespaces: &[String],
+    ) -> AgentIndexedRowKind {
+        // SQL queries restrict rows to this list. Configured levels are contiguous,
+        // so the list length bounds every configured compressed and manifest level.
+        self.classify_namespace(name, 0..configured_namespaces.len(), indexed_namespace_name)
+    }
+
+    fn classify_namespace(
+        &self,
+        name: &str,
+        levels: impl IntoIterator<Item = usize> + Clone,
+        encode: impl Fn(IndexedStorageNamespace) -> String,
+    ) -> AgentIndexedRowKind {
+        for agent_mode in [AgentMode::Durable, AgentMode::Ephemeral] {
+            let state = Self {
+                owned_agent_id: self.owned_agent_id.clone(),
+                agent_mode,
+                compressed_layers: self.compressed_layers,
+                manifests: BTreeMap::new(),
+            };
+            if name == encode(state.marker_namespace()) {
+                return AgentIndexedRowKind::SealMarker;
+            }
+            if name == encode(state.primary_namespace()) {
+                return AgentIndexedRowKind::History;
+            }
+            for level in levels.clone() {
+                if name
+                    == encode(IndexedStorageNamespace::CompressedOpLog {
+                        owned_agent_id: self.owned_agent_id.clone(),
+                        agent_mode,
+                        level,
+                    })
+                {
+                    return AgentIndexedRowKind::History;
+                }
+                if name == encode(state.manifest_namespace(level)) {
+                    return AgentIndexedRowKind::Manifest;
+                }
+            }
+        }
+        AgentIndexedRowKind::Other
+    }
+
+    fn matching_restoration_marker(
+        &self,
+        namespace: &str,
+        id: u64,
+        value: &[u8],
+        fingerprint: AgentFingerprint,
+        encode: impl Fn(IndexedStorageNamespace) -> String,
+    ) -> Result<Option<SealMarker>, String> {
+        if self.classify_namespace(namespace, std::iter::empty(), &encode)
+            == AgentIndexedRowKind::SealMarker
+        {
+            let marker = SealMarker::decode(value)?;
+            if namespace == encode(self.marker_namespace())
+                && id == 0
+                && marker.fingerprint == fingerprint
+            {
+                return Ok(Some(marker));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn primary_namespace(&self) -> IndexedStorageNamespace {
         IndexedStorageNamespace::OpLog {
             owned_agent_id: self.owned_agent_id.clone(),

@@ -324,6 +324,7 @@ impl OplogService for FrozenIndexSource {
         &self,
         id: &OwnedAgentId,
         mode: AgentMode,
+        _observation: Option<&crate::storage::indexed::AgentObservationSink>,
     ) -> Result<OplogIndex, UnreadableOplog> {
         self.validate(id, mode)?;
         Ok(self.horizon)
@@ -338,39 +339,11 @@ impl OplogService for FrozenIndexSource {
         Ok(self.oplog.retention())
     }
 
-    async fn get_last_index_present(
+    async fn try_exists(
         &self,
         id: &OwnedAgentId,
         mode: AgentMode,
-        _observation: &crate::storage::indexed::AgentObservationSink,
-    ) -> Result<OplogIndex, UnreadableOplog> {
-        self.get_last_index(id, mode).await
-    }
-    async fn try_get_last_index_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        _observation: &crate::storage::indexed::AgentObservationSink,
-    ) -> Result<OplogIndex, String> {
-        self.get_last_index(id, mode)
-            .await
-            .map_err(|error| error.to_string())
-    }
-    async fn read_source_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        start: OplogIndex,
-        count: u64,
-        _observation: &crate::storage::indexed::AgentObservationSink,
-    ) -> Result<std::collections::BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        self.read_exact(id, mode, start, count).await
-    }
-    async fn try_exists_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        _observation: &crate::storage::indexed::AgentObservationSink,
+        _observation: Option<&crate::storage::indexed::AgentObservationSink>,
     ) -> Result<bool, String> {
         self.exists(id, mode)
             .await
@@ -400,6 +373,7 @@ impl OplogService for FrozenIndexSource {
         mode: AgentMode,
         start: OplogIndex,
         count: u64,
+        _observation: Option<&crate::storage::indexed::AgentObservationSink>,
     ) -> Result<std::collections::BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         self.validate(id, mode)?;
         if count > 0
@@ -560,7 +534,7 @@ impl StreamSessionIndexService {
         fingerprint: AgentFingerprint,
     ) -> Result<ProducerIdentityLookup, SessionError> {
         let oplog = self.oplog.upgrade().ok_or("oplog service is unavailable")?;
-        let horizon = oplog.get_last_index(id, mode).await?;
+        let horizon = oplog.get_last_index(id, mode, None).await?;
         self.catch_up(id, mode, fingerprint, horizon).await?;
         let (_, metadata, ()) = self
             .cached_snapshot(
@@ -600,7 +574,7 @@ impl StreamSessionIndexService {
         let id = id.clone();
         join_or_park_at_runtime_shutdown(spawn_with_activity(async move {
             let oplog = this.oplog.upgrade().ok_or("oplog service is unavailable")?;
-            let horizon = oplog.get_last_index(&id, mode).await?;
+            let horizon = oplog.get_last_index(&id, mode, None).await?;
             this.catch_up_inner(&id, mode, fingerprint, horizon).await?;
             loop {
                 let mut fields = vec![METADATA_FIELD.to_string()];
@@ -683,7 +657,7 @@ impl StreamSessionIndexService {
         let key = key.clone();
         join_or_park_at_runtime_shutdown(spawn_with_activity(async move {
             let oplog = this.oplog.upgrade().ok_or("oplog service is unavailable")?;
-            let horizon = oplog.get_last_index(&id, mode).await?;
+            let horizon = oplog.get_last_index(&id, mode, None).await?;
             let resume_field = stream_resume_index_field(&key, attempt)?;
             loop {
                 this.catch_up_inner(&id, mode, fingerprint, horizon).await?;
@@ -718,7 +692,7 @@ impl StreamSessionIndexService {
         let id = id.clone();
         join_or_park_at_runtime_shutdown(spawn_with_activity(async move {
             let oplog = this.oplog.upgrade().ok_or("oplog service is unavailable")?;
-            let horizon = oplog.get_last_index(&id, mode).await?;
+            let horizon = oplog.get_last_index(&id, mode, None).await?;
             this.catch_up_inner(&id, mode, fingerprint, horizon).await?;
             'snapshot: loop {
                 let mut requested_pages = 0;
@@ -1013,7 +987,7 @@ impl StreamSessionIndexService {
                 .oplog
                 .upgrade()
                 .ok_or_else(|| "oplog service is unavailable".to_string())?;
-            let horizon = oplog.get_last_index(&id, mode).await?;
+            let horizon = oplog.get_last_index(&id, mode, None).await?;
             this.catch_up_inner(&id, mode, fingerprint, horizon).await?;
             let lock = this.index_lock(&id);
             let _guard = lock.inner.lock().await;
@@ -1169,7 +1143,7 @@ impl StreamSessionIndexService {
         public_session_id: &str,
     ) -> Result<Option<DurableStreamPublicBinding>, SessionError> {
         let oplog = self.oplog.upgrade().ok_or("oplog service is unavailable")?;
-        let horizon = oplog.get_last_index(id, mode).await?;
+        let horizon = oplog.get_last_index(id, mode, None).await?;
         self.catch_up(id, mode, fingerprint, horizon).await?;
         let lock = self.index_lock(id);
         let _guard = lock.inner.lock().await;
@@ -1375,7 +1349,9 @@ impl StreamSessionIndexService {
             else {
                 return Ok(());
             };
-            let mut entries = oplog.read_exact(id, mode, chunk.start, chunk.count).await?;
+            let mut entries = oplog
+                .read_exact(id, mode, chunk.start, chunk.count, None)
+                .await?;
             if entries.is_empty() {
                 return Err(
                     format!("empty oplog range while indexing stream sessions for {id}").into(),
@@ -1386,7 +1362,7 @@ impl StreamSessionIndexService {
                 let create = match retention.create_read() {
                     Some(create) => {
                         oplog
-                            .read_exact(id, mode, create.start, create.count)
+                            .read_exact(id, mode, create.start, create.count, None)
                             .await?
                     }
                     None => Default::default(),
@@ -1501,7 +1477,7 @@ impl StreamSessionIndexService {
                     break;
                 }
                 let next_index = physical_chunk_end.next();
-                let next = oplog.read_exact(id, mode, next_index, 1).await?;
+                let next = oplog.read_exact(id, mode, next_index, 1, None).await?;
                 if next.is_empty() {
                     return Err(
                         "missing enclosing item while extending producer metadata chunk".into(),
@@ -1841,6 +1817,7 @@ impl StreamSessionIndexService {
                                     mode,
                                     attached.pending_invocation_oplog_index,
                                     1,
+                                    None,
                                 )
                                 .await?;
                             persisted_referent.get(&attached.pending_invocation_oplog_index)
@@ -1983,7 +1960,7 @@ impl StreamSessionIndexService {
             RefoldTarget::Through(covered) => covered,
             RefoldTarget::CommittedTail { minimum } => {
                 let oplog = self.oplog.upgrade().ok_or("oplog service is unavailable")?;
-                minimum.max(oplog.get_last_index(id, mode).await?)
+                minimum.max(oplog.get_last_index(id, mode, None).await?)
             }
         };
         let scratch: Arc<dyn KeyValueStorage + Send + Sync> =
@@ -2093,7 +2070,7 @@ impl StreamSessionIndexService {
                 self.oplog
                     .upgrade()
                     .ok_or_else(|| "oplog service is unavailable".to_string())?
-                    .get_last_index(id, mode)
+                    .get_last_index(id, mode, None)
                     .await?
             }
         };

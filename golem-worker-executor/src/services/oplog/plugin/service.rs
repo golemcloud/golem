@@ -396,64 +396,10 @@ impl OplogService for ForwardingOplogService {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
-    ) -> Result<OplogIndex, UnreadableOplog> {
-        self.inner.get_last_index(owned_agent_id, agent_mode).await
-    }
-
-    async fn get_last_index_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        observation: &AgentObservationSink,
+        observation: Option<&AgentObservationSink>,
     ) -> Result<OplogIndex, UnreadableOplog> {
         self.inner
-            .get_last_index_present(id, mode, observation)
-            .await
-    }
-
-    async fn try_get_last_index_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        observation: &AgentObservationSink,
-    ) -> Result<OplogIndex, String> {
-        self.inner
-            .try_get_last_index_present(id, mode, observation)
-            .await
-    }
-
-    async fn try_exists_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        observation: &AgentObservationSink,
-    ) -> Result<bool, String> {
-        self.inner.try_exists_present(id, mode, observation).await
-    }
-
-    async fn read_source_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        idx: OplogIndex,
-        n: u64,
-        observation: &AgentObservationSink,
-    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        self.inner
-            .read_source_present(id, mode, idx, n, observation)
-            .await
-    }
-
-    async fn read_exact_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        idx: OplogIndex,
-        n: u64,
-        observation: &AgentObservationSink,
-    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        self.inner
-            .read_exact_present(id, mode, idx, n, observation)
+            .get_last_index(owned_agent_id, agent_mode, observation)
             .await
     }
 
@@ -461,9 +407,10 @@ impl OplogService for ForwardingOplogService {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        observation: Option<&AgentObservationSink>,
     ) -> Result<OplogIndex, UnreadableOplog> {
         self.inner
-            .try_get_last_index(owned_agent_id, agent_mode)
+            .try_get_last_index(owned_agent_id, agent_mode, observation)
             .await
     }
 
@@ -511,9 +458,10 @@ impl OplogService for ForwardingOplogService {
         agent_mode: AgentMode,
         idx: OplogIndex,
         n: u64,
+        observation: Option<&AgentObservationSink>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         self.inner
-            .read_exact(owned_agent_id, agent_mode, idx, n)
+            .read_exact(owned_agent_id, agent_mode, idx, n, observation)
             .await
     }
 
@@ -523,9 +471,10 @@ impl OplogService for ForwardingOplogService {
         agent_mode: AgentMode,
         idx: OplogIndex,
         n: u64,
+        observation: Option<&AgentObservationSink>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         self.inner
-            .read_source(owned_agent_id, agent_mode, idx, n)
+            .read_source(owned_agent_id, agent_mode, idx, n, observation)
             .await
     }
 
@@ -541,8 +490,11 @@ impl OplogService for ForwardingOplogService {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        observation: Option<&AgentObservationSink>,
     ) -> Result<bool, String> {
-        self.inner.try_exists(owned_agent_id, agent_mode).await
+        self.inner
+            .try_exists(owned_agent_id, agent_mode, observation)
+            .await
     }
 
     async fn scan_for_type(

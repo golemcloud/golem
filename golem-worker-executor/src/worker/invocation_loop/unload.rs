@@ -1,5 +1,4 @@
 use super::*;
-use crate::services::HasWorkerService;
 
 impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
     /// Finalizes a taken interrupt without a resident Store, retaining the caller's retry
@@ -268,16 +267,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                     // Seal takes the worker-service write gate before it retires the generation.
                     // The oplog lifecycle guard stays held across both retirement paths.
                     drop(cleanup);
-                    let sealed = async {
-                        let metadata = worker.try_get_latest_worker_metadata().await?;
-                        if !crate::services::worker::seal_status_is_eligible(&metadata.last_known_status) {
-                            return Ok(crate::services::worker::SealOutcome::WaitForIdle);
-                        }
-                        worker
-                            .worker_service()
-                            .seal_generation(metadata, epoch, worker.retire_for_seal().boxed())
-                            .await
-                    }.await;
+                    let sealed = worker.try_seal(&seal, epoch).await;
                     cleanup = worker.owner_cleanup.lock().await;
                     if let Err(error) = sealed {
                         tracing::warn!(agent_id = %worker.agent_id(), error = %error, "Failed to seal the retired ephemeral oplog; archived history remains available");

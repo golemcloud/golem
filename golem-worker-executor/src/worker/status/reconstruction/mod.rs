@@ -108,7 +108,7 @@ impl<'a> StatusOplogReader<'a> {
             }
             None => {
                 self.service
-                    .read_exact(self.owned_agent_id, self.agent_mode, first, count)
+                    .read_exact(self.owned_agent_id, self.agent_mode, first, count, None)
                     .await
             }
         }
@@ -240,7 +240,7 @@ where
         }
         None => {
             this.oplog_service()
-                .get_last_index(owned_agent_id, agent_mode)
+                .get_last_index(owned_agent_id, agent_mode, None)
                 .await?
         }
     };
@@ -476,7 +476,7 @@ where
 {
     let horizon = this
         .oplog_service()
-        .get_last_index(owned_agent_id, agent_mode)
+        .get_last_index(owned_agent_id, agent_mode, None)
         .await?;
     let reader = StatusOplogReader::new(this, owned_agent_id, agent_mode, None, horizon);
     try_fold_status_from_reader(this, &reader, baseline).await

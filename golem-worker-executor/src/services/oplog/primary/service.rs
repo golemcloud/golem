@@ -16,7 +16,9 @@ use super::storage::retry_storage_op_result;
 use super::*;
 use crate::services::oplog::retention::OplogRetention;
 use crate::services::oplog::{OpenContext, OplogArchiveError};
-use crate::storage::indexed::{AgentObservationSink, DeleteFence, WriteFence};
+use crate::storage::indexed::{
+    AgentDataObservation, AgentObservationSink, DeleteFence, WriteFence,
+};
 
 impl Debug for PrimaryOplogService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -689,6 +691,18 @@ impl OplogService for PrimaryOplogService {
                     shard_epoch,
                 )
                 .await;
+            if fence_at_create.is_none() && context.attempt.is_some() {
+                // The validated absence has no seal marker. Our committed Create changes
+                // presence, so subsequent layer reads must validate against that new state.
+                // A fenced handle does not prove that our Create committed.
+                let created = Arc::new(AgentObservationSink::new());
+                created.observe(AgentDataObservation {
+                    has_data: true,
+                    durable_marker: None,
+                    ephemeral_marker: None,
+                });
+                context.construction_observation = Some(created);
+            }
         }
 
         // The claim came before the initial entry, so `INITIAL` is exact and needs no re-read.
@@ -801,108 +815,18 @@ impl OplogService for PrimaryOplogService {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        observation: Option<&AgentObservationSink>,
     ) -> Result<OplogIndex, UnreadableOplog> {
         record_oplog_call("get_last_index");
-        Self::get_last_index_from_storage(
+        Self::try_get_last_index_from_storage_with_observation(
             &*self.indexed_storage,
             owned_agent_id,
             agent_mode,
             &self.retry_config,
-        )
-        .await
-        .map_err(|error| UnreadableOplog::new(&owned_agent_id.agent_id, error))
-    }
-
-    async fn get_last_index_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        observation: &AgentObservationSink,
-    ) -> Result<OplogIndex, UnreadableOplog> {
-        record_oplog_call("get_last_index");
-        Self::try_get_last_index_from_storage_with_observation(
-            self.indexed_storage.as_ref(),
-            id,
-            mode,
-            &self.retry_config,
-            Some(observation),
-        )
-        .await
-        .map_err(|error| UnreadableOplog::new(&id.agent_id, error))
-    }
-
-    async fn try_get_last_index_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        observation: &AgentObservationSink,
-    ) -> Result<OplogIndex, String> {
-        self.get_last_index_present(id, mode, observation)
-            .await
-            .map_err(UnreadableOplog::into_tail_maintenance_error)
-    }
-
-    async fn read_source_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        idx: OplogIndex,
-        n: u64,
-        observation: &AgentObservationSink,
-    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        record_oplog_call("read");
-        let Some(end) =
-            checked_range_end(idx, n).map_err(|error| UnreadableOplog::new(&id.agent_id, error))?
-        else {
-            return Ok(BTreeMap::new());
-        };
-        let key = Self::oplog_key(id);
-        Ok(super::reader::read_persisted_oplog_entries_observed(
-            self.indexed_storage.clone(),
-            &self.retry_config,
-            Self::namespace(id, mode),
-            key,
-            idx.into(),
-            end.into(),
             observation,
         )
         .await
-        .map_err(|error| UnreadableOplog::new(&id.agent_id, error))?
-        .into_iter()
-        .map(|(idx, entry)| (OplogIndex::from_u64(idx), entry))
-        .collect())
-    }
-
-    async fn read_exact_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        idx: OplogIndex,
-        n: u64,
-        observation: &AgentObservationSink,
-    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        let entries = self
-            .read_source_present(id, mode, idx, n, observation)
-            .await?;
-        exact_from_source(OplogReadSource::Primary, idx, n, entries)
-            .map_err(|error| UnreadableOplog::new(&id.agent_id, error))
-    }
-
-    async fn try_exists_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        observation: &AgentObservationSink,
-    ) -> Result<bool, String> {
-        record_oplog_call("exists");
-        let key = Self::oplog_key(id);
-        retry_storage_op_result(&self.retry_config, "exists", &key, || async {
-            self.indexed_storage
-                .with("oplog", "exists")
-                .exists_observed(Self::namespace(id, mode), &key, observation)
-                .await
-        })
-        .await
+        .map_err(|error| UnreadableOplog::new(&owned_agent_id.agent_id, error))
     }
 
     async fn assert_owning_epoch(
@@ -996,11 +920,14 @@ impl OplogService for PrimaryOplogService {
         agent_mode: AgentMode,
         idx: OplogIndex,
         n: u64,
+        observation: Option<&AgentObservationSink>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        if n == 0 {
+        if n == 0 && observation.is_none() {
             return Ok(BTreeMap::new());
         }
-        let entries = self.read_source(owned_agent_id, agent_mode, idx, n).await?;
+        let entries = self
+            .read_source(owned_agent_id, agent_mode, idx, n, observation)
+            .await?;
         exact_from_source(OplogReadSource::Primary, idx, n, entries)
             .map_err(|error| UnreadableOplog::new(&owned_agent_id.agent_id, error))
     }
@@ -1011,6 +938,7 @@ impl OplogService for PrimaryOplogService {
         agent_mode: AgentMode,
         idx: OplogIndex,
         n: u64,
+        observation: Option<&AgentObservationSink>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         record_oplog_call("read");
         let Some(end) = checked_range_end(idx, n)
@@ -1018,6 +946,24 @@ impl OplogService for PrimaryOplogService {
         else {
             return Ok(BTreeMap::new());
         };
+
+        if let Some(observation) = observation {
+            let key = Self::oplog_key(owned_agent_id);
+            return Ok(super::reader::read_persisted_oplog_entries_observed(
+                self.indexed_storage.clone(),
+                &self.retry_config,
+                Self::namespace(owned_agent_id, agent_mode),
+                key,
+                idx.into(),
+                end.into(),
+                observation,
+            )
+            .await
+            .map_err(|error| UnreadableOplog::new(&owned_agent_id.agent_id, error))?
+            .into_iter()
+            .map(|(idx, entry)| (OplogIndex::from_u64(idx), entry))
+            .collect());
+        }
 
         Ok(read_persisted_oplog_entries(
             self.indexed_storage.clone(),
@@ -1043,6 +989,46 @@ impl OplogService for PrimaryOplogService {
         record_oplog_call("exists");
         self.read_exists(owned_agent_id, agent_mode, "exists", "exists")
             .await
+    }
+
+    async fn try_exists(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+        observation: Option<&AgentObservationSink>,
+    ) -> Result<bool, String> {
+        record_oplog_call("exists");
+
+        if let Some(observation) = observation {
+            let key = Self::oplog_key(owned_agent_id);
+            return retry_storage_op_result(&self.retry_config, "exists", &key, || async {
+                self.indexed_storage
+                    .with("oplog", "exists")
+                    .exists_observed(
+                        Self::namespace(owned_agent_id, agent_mode),
+                        &key,
+                        observation,
+                    )
+                    .await
+            })
+            .await;
+        }
+
+        Ok({
+            let is = self.indexed_storage.clone();
+            let ns_owner = owned_agent_id.clone();
+            let key = Self::oplog_key(owned_agent_id);
+            retry_storage_op_result(&self.retry_config, "exists", &key, || {
+                let is = is.clone();
+                let ns = IndexedStorageNamespace::OpLog {
+                    owned_agent_id: ns_owner.clone(),
+                    agent_mode,
+                };
+                let key = key.clone();
+                async move { is.with("oplog", "exists").exists(ns, &key).await }
+            })
+            .await?
+        })
     }
 
     async fn scan_for_type(

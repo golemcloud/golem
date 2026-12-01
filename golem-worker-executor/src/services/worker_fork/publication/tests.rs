@@ -293,7 +293,13 @@ async fn published_fork_reconciles_after_advancing_but_never_matches_another_req
     );
     assert_eq!(live_instance(&service, &target).await, Some(live));
     let result = service
-        .read_exact(&target, AgentMode::Durable, OplogIndex::from_u64(5), 1)
+        .read_exact(
+            &target,
+            AgentMode::Durable,
+            OplogIndex::from_u64(5),
+            1,
+            None,
+        )
         .await
         .unwrap();
     let OplogEntry::End {

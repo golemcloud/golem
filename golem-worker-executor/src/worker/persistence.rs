@@ -38,7 +38,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         drop(instance);
         let current_oplog_index = self
             .oplog_service()
-            .try_get_last_index(&self.owned_agent_id, self.agent_mode())
+            .try_get_last_index(&self.owned_agent_id, self.agent_mode(), None)
             .await
             .map_err(|error| WorkerExecutorError::runtime(error.into_tail_maintenance_error()))?;
         if !scheduled_archive_is_current(current_oplog_index, last_oplog_index) {
@@ -75,19 +75,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 // lease and cancels its waiter. The task retains both lifecycle boundaries.
                 return tokio::spawn(async move {
                     let _lifecycle = _lifecycle;
-                    let metadata = worker.try_get_latest_worker_metadata().await?;
-                    if !crate::services::worker::seal_status_is_eligible(
-                        &metadata.last_known_status,
-                    ) {
-                        return Ok(Some(false));
-                    }
-                    if seal.deadline(&worker.owned_agent_id, epoch).is_none() {
-                        return Ok(Some(true));
-                    }
-                    let sealed = worker
-                        .worker_service()
-                        .seal_generation(metadata, epoch, worker.retire_for_seal().boxed())
-                        .await?;
+                    let sealed = worker.try_seal(&seal, epoch).await?;
                     Ok(Some(sealed == SealOutcome::RetryArchive))
                 })
                 .await
@@ -104,6 +92,25 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
         Ok(result)
     }
+
+    /// The caller holds the oplog lifecycle guard through retirement and release.
+    pub(in crate::worker) async fn try_seal(
+        self: &Arc<Self>,
+        seal: &crate::services::oplog::SealService,
+        epoch: ShardEpoch,
+    ) -> Result<SealOutcome, WorkerExecutorError> {
+        let metadata = self.try_get_latest_worker_metadata().await?;
+        if !crate::services::worker::seal_status_is_eligible(&metadata.last_known_status) {
+            return Ok(SealOutcome::WaitForIdle);
+        }
+        if seal.deadline(&self.owned_agent_id, epoch).is_none() {
+            return Ok(SealOutcome::RetryArchive);
+        }
+        self.worker_service()
+            .seal_generation(metadata, epoch, self.retire_for_seal().boxed())
+            .await
+    }
+
     pub async fn get_latest_worker_metadata(&self) -> AgentMetadata {
         let updated_status = self.state_actor.status().await.as_ref().clone();
         let result = self.get_initial_worker_metadata();

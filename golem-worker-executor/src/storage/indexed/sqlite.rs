@@ -684,6 +684,7 @@ impl IndexedStorage for SqliteIndexedStorage {
                 }
             }
         }
+        let state = state.clone();
         self.pool
             .with_tx_err::<_, FencedTxError, _>(svc_name, api_name, |tx| {
                 Box::pin(async move {
@@ -706,14 +707,11 @@ impl IndexedStorage for SqliteIndexedStorage {
                         .fetch_all_as(sqlx::query_as(AGENT_ROWS_QUERY).bind(&key).bind(&agent_namespaces))
                         .await?;
                     for (namespace, row_key, id, value) in rows {
-                        if namespace == "durable-worker-sealed-present"
-                            || namespace == "ephemeral-worker-sealed-present"
-                        {
+                        let kind = state.classify_sql_namespace(&namespace, &agent_namespaces.0);
+                        if kind == super::AgentIndexedRowKind::SealMarker {
                             super::SealMarker::decode(&value).map_err(FencedTxError::Corrupt)?;
                         }
-                        if namespace.ends_with("-worker-staged-oplog")
-                            || namespace.ends_with("-present")
-                        {
+                        if matches!(kind, super::AgentIndexedRowKind::Other | super::AgentIndexedRowKind::SealMarker) {
                             continue;
                         }
                         if row_key != key
@@ -802,7 +800,7 @@ impl IndexedStorage for SqliteIndexedStorage {
             });
         }
         let epoch_value = Self::to_i64(epoch.0, "epoch")?;
-        let write_epoch = Self::to_i64(epoch.max(record_epoch).0, "epoch")?;
+        let write_epoch = epoch_value;
         let agent_namespaces = self.agent_namespaces.clone();
         let deadline = valid_until
             .duration_since(UNIX_EPOCH)
@@ -826,6 +824,7 @@ impl IndexedStorage for SqliteIndexedStorage {
                 ));
             }
         }
+        let state = state.clone();
         let result = self.pool.with_tx_err::<_, UnsealTxError, _>(svc_name, api_name, |tx| {
             Box::pin(async move {
                 Self::agent_epochs(tx, &key, epoch, &agent_namespaces).await?;
@@ -845,16 +844,19 @@ impl IndexedStorage for SqliteIndexedStorage {
                     expected.insert((format!("{primary}-present"), 0), Vec::new());
                     expected.insert((marker.clone(), 0), Vec::new());
                     for (namespace, row_key, id, value) in &rows {
-                        if namespace == "durable-worker-sealed-present" || namespace == "ephemeral-worker-sealed-present" {
-                            let decoded = super::SealMarker::decode(value).map_err(FencedTxError::Corrupt)?;
-                            if namespace == &marker && row_key == &key && *id == 0 && decoded.fingerprint == fingerprint {
+                        if state.matching_restoration_marker(namespace, *id as u64, value, fingerprint, Self::namespace)
+                            .map_err(FencedTxError::Corrupt)?.is_some()
+                        {
+                            if row_key == &key {
                                 expected.insert((marker.clone(), 0), value.clone());
                             }
                         }
                     }
-                    let exact_rows = rows.len() == expected.len() && rows.into_iter().all(|(namespace, row_key, id, value)| {
-                        row_key == key && expected.get(&(namespace, id)) == Some(&value)
-                    });
+                    let exact_rows = rows.iter().all(|(_, row_key, _, _)| row_key == &key)
+                        && super::indexed_rows_equal(
+                            rows.into_iter().map(|(namespace, _, id, value)| ((namespace, id), value)),
+                            expected,
+                        );
                     if exact_rows {
                         let mut required: BTreeSet<_> = namespaces.iter().cloned().collect();
                         required.insert(fence.clone());
@@ -864,11 +866,9 @@ impl IndexedStorage for SqliteIndexedStorage {
                             }
                             stored == epoch_value
                         });
-                        if exact_epochs && required.is_empty() {
-                            return Ok(UnsealAgentResult::Unsealed);
-                        }
+                        return Ok(super::present_unseal_result(true, exact_epochs && required.is_empty()));
                     }
-                    return Ok(UnsealAgentResult::AlreadyPresent);
+                    return Ok(super::present_unseal_result(false, false));
                 }
                 let Some(deadline) = deadline else {
                     return Ok(UnsealAgentResult::Expired);

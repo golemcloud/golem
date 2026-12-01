@@ -177,8 +177,8 @@ use golem_worker_executor::worker::{
 };
 pub use golem_worker_executor::workerctx::ReplayAdmissionStage;
 use golem_worker_executor::workerctx::{
-    CallCountManagement, EntityInvocationBodyHook, EntityInvocationManagement,
-    ExistingWorkerAcquisitionHook, ExternalOperations, FuelManagement, InvocationContextManagement,
+    CallCountManagement, EntityInvocationBodyHook, EntityInvocationManagement, ExternalOperations,
+    FuelManagement, InvocationContextManagement,
     InvocationHooks, InvocationManagement, LogEventEmitBehaviour, P3HttpBodyProducerHook,
     PreparedInstance, ResultRecordedAt, StatusManagement, UpdateManagement, WorkerCtx,
     WorkerFilesystemContext,
@@ -794,7 +794,13 @@ impl TestWorkerExecutor {
             .as_ref()
             .expect("test service graph is captured")
             .oplog_service()
-            .read_exact(&owned_agent_id, AgentMode::Durable, OplogIndex::INITIAL, 1)
+            .read_exact(
+                &owned_agent_id,
+                AgentMode::Durable,
+                OplogIndex::INITIAL,
+                1,
+                None,
+            )
             .await?
             .remove(&OplogIndex::INITIAL)
             .ok_or_else(|| anyhow!("agent create entry is missing: {owned_agent_id}"))?;
@@ -953,7 +959,7 @@ impl TestWorkerExecutor {
             (None, None) => panic!("the executor has no captured oplog service"),
         };
         let last = oplog
-            .get_last_index(&owned_agent_id, AgentMode::Durable)
+            .get_last_index(&owned_agent_id, AgentMode::Durable, None)
             .await
             .expect("the oplog of the test agent reads");
         oplog
@@ -962,6 +968,7 @@ impl TestWorkerExecutor {
                 AgentMode::Durable,
                 OplogIndex::INITIAL,
                 last.as_u64(),
+                None,
             )
             .await
             .expect("the oplog of the test agent reads")
@@ -1028,9 +1035,10 @@ impl TestWorkerExecutor {
                 AgentMode::Durable,
                 OplogIndex::INITIAL,
                 oplog
-                    .get_last_index(&owned_agent_id, AgentMode::Durable)
+                    .get_last_index(&owned_agent_id, AgentMode::Durable, None)
                     .await?
                     .as_u64(),
+                None,
             )
             .await?;
         let mut records = Vec::new();
@@ -1607,7 +1615,13 @@ impl TestWorkerExecutor {
         let owned_agent_id = OwnedAgentId::new(self.context.default_environment_id, agent_id);
         let create = services
             .oplog_service()
-            .read_exact(&owned_agent_id, AgentMode::Durable, OplogIndex::INITIAL, 1)
+            .read_exact(
+                &owned_agent_id,
+                AgentMode::Durable,
+                OplogIndex::INITIAL,
+                1,
+                None,
+            )
             .await?
             .remove(&OplogIndex::INITIAL)
             .ok_or_else(|| anyhow!("agent create entry is missing: {owned_agent_id}"))?;
@@ -1654,7 +1668,7 @@ impl TestWorkerExecutor {
             .expect("test service graph is captured")
             .oplog_service();
         let entries = oplog
-            .read_exact(&owned_agent_id, AgentMode::Durable, end_index, 1)
+            .read_exact(&owned_agent_id, AgentMode::Durable, end_index, 1, None)
             .await?;
         match entries.get(&end_index) {
             Some(OplogEntry::End {
@@ -1674,14 +1688,6 @@ impl TestWorkerExecutor {
 
     pub fn set_worker_deletion_hook(&self, hook: Arc<dyn WorkerDeletionHook>) {
         self.additional_test_deps.set_worker_deletion_hook(hook);
-    }
-
-    pub fn set_existing_worker_acquisition_hook(&self, hook: Arc<ExistingWorkerAcquisitionHook>) {
-        *self
-            .additional_test_deps
-            .existing_worker_acquisition_hook
-            .lock()
-            .unwrap() = Some(hook);
     }
 
     /// Rejects one linear-memory growth after the next RPC creation completes.
@@ -2166,6 +2172,13 @@ impl TestWorkerExecutor {
             ))
             .await?;
         Ok(())
+    }
+
+    /// Returns the captured service graph for direct service operations.
+    pub fn services(&self) -> &golem_worker_executor::services::All<TestWorkerCtx> {
+        self.services
+            .as_ref()
+            .expect("test service graph is captured")
     }
 
     /// Returns the real interest-routing service for executor instance-layer tests.
@@ -4536,16 +4549,6 @@ impl WorkerCtx for TestWorkerCtx {
 
     fn worker_deletion_hook(extra_deps: &Self::ExtraDeps) -> Option<Arc<dyn WorkerDeletionHook>> {
         extra_deps.worker_deletion_hook()
-    }
-
-    fn existing_worker_acquisition_hook(
-        extra_deps: &Self::ExtraDeps,
-    ) -> Option<Arc<ExistingWorkerAcquisitionHook>> {
-        extra_deps
-            .existing_worker_acquisition_hook
-            .lock()
-            .unwrap()
-            .clone()
     }
 
     async fn create(
@@ -7499,7 +7502,6 @@ pub struct AdditionalTestDeps {
     agent_invocation_success_gates:
         Arc<std::sync::Mutex<HashMap<AgentId, Arc<AgentInvocationSuccessGate>>>>,
     worker_deletion_hook: Arc<Mutex<Option<Arc<dyn WorkerDeletionHook>>>>,
-    existing_worker_acquisition_hook: Arc<Mutex<Option<Arc<ExistingWorkerAcquisitionHook>>>>,
     /// Captured once on first call to [`TestWorkerCtx::create`]. Used by the
     /// read-only test helpers (`worker_is_loaded`,
     /// `worker_eviction_class`, `worker_memory_requirement`) to observe
@@ -7577,7 +7579,6 @@ impl AdditionalTestDeps {
             http_contents_write_ready_signals: Arc::default(),
             agent_invocation_success_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             worker_deletion_hook: Arc::new(Mutex::new(None)),
-            existing_worker_acquisition_hook: Arc::new(Mutex::new(None)),
             active_agents: Arc::new(std::sync::OnceLock::new()),
             websocket_connection_pool: Arc::new(std::sync::OnceLock::new()),
         }

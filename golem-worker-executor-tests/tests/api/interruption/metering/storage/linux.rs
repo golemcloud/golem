@@ -190,9 +190,9 @@ async fn pending_managed_xfs_storage(
         .context("usage dependency was not flushed")?;
     let oplog = worker.all().oplog_service();
     let read_stored = async || {
-        let last = oplog.get_last_index(&owned, mode).await?;
+        let last = oplog.get_last_index(&owned, mode, None).await?;
         oplog
-            .read_exact(&owned, mode, OplogIndex::INITIAL, last.as_u64())
+            .read_exact(&owned, mode, OplogIndex::INITIAL, last.as_u64(), None)
             .await
     };
     let prefix = read_stored().await?;

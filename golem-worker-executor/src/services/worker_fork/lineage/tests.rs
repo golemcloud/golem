@@ -36,7 +36,7 @@ use golem_common::model::{
 };
 use golem_common::read_only_lock;
 use golem_schema::schema::SchemaFingerprintV1;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 use test_r::test;
 
@@ -973,46 +973,6 @@ impl OplogService for ScriptedReadService {
         None
     }
 
-    async fn get_last_index_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        _observation: &crate::storage::indexed::AgentObservationSink,
-    ) -> Result<OplogIndex, UnreadableOplog> {
-        self.get_last_index(id, mode).await
-    }
-
-    async fn try_get_last_index_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        _observation: &crate::storage::indexed::AgentObservationSink,
-    ) -> Result<OplogIndex, String> {
-        self.try_get_last_index(id, mode)
-            .await
-            .map_err(|error| error.to_string())
-    }
-
-    async fn read_source_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        idx: OplogIndex,
-        n: u64,
-        _observation: &crate::storage::indexed::AgentObservationSink,
-    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        self.read_source(id, mode, idx, n).await
-    }
-
-    async fn try_exists_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        _observation: &crate::storage::indexed::AgentObservationSink,
-    ) -> Result<bool, String> {
-        self.try_exists(id, mode).await
-    }
-
     fn set_stream_session_index(
         &self,
         _index: Arc<crate::services::stream_session_index::StreamSessionIndexService>,
@@ -1087,6 +1047,7 @@ impl OplogService for ScriptedReadService {
         &self,
         _owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
+        _observation: Option<&crate::storage::indexed::AgentObservationSink>,
     ) -> Result<OplogIndex, UnreadableOplog> {
         unreachable!()
     }
@@ -1125,6 +1086,7 @@ impl OplogService for ScriptedReadService {
         _agent_mode: AgentMode,
         _idx: OplogIndex,
         _n: u64,
+        _observation: Option<&crate::storage::indexed::AgentObservationSink>,
     ) -> Result<std::collections::BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         use crate::services::oplog::retention::test_oplog::{dated_entry, idx};
 
@@ -1142,6 +1104,15 @@ impl OplogService for ScriptedReadService {
         _owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
     ) -> Result<bool, UnreadableOplog> {
+        unreachable!()
+    }
+
+    async fn try_exists(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _agent_mode: AgentMode,
+        _observation: Option<&crate::storage::indexed::AgentObservationSink>,
+    ) -> Result<bool, String> {
         unreachable!()
     }
 

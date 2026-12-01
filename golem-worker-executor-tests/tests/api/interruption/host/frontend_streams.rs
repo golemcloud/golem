@@ -367,13 +367,16 @@ async fn durable_native_stdin_memory_quota_preserves_accepted_session(
     );
     let owned = id.clone();
     let service = worker.oplog_service();
-    let tip = service.get_last_index(&owned, AgentMode::Durable).await?;
+    let tip = service
+        .get_last_index(&owned, AgentMode::Durable, None)
+        .await?;
     let committed = service
         .read_exact(
             &owned,
             AgentMode::Durable,
             OplogIndex::INITIAL,
             tip.as_u64(),
+            None,
         )
         .await?;
     let oplog = worker.oplog();

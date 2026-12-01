@@ -223,7 +223,7 @@ impl Oplog for RetentionOplog {
         // An archive layer can count chunks, not entries. Use the committed tail for the count.
         let last = self
             .service
-            .try_get_last_index(&self.owner, self.mode)
+            .try_get_last_index(&self.owner, self.mode, None)
             .await?;
         Ok(self.retention.retained_length(last))
     }
@@ -235,7 +235,7 @@ impl Oplog for RetentionOplog {
         }
         let last = self
             .service
-            .try_get_last_index(&self.owner, self.mode)
+            .try_get_last_index(&self.owner, self.mode, None)
             .await
             .map_err(UnreadableOplog::into_tail_maintenance_error)?;
         Ok(self.retention.retained_length(last))
@@ -550,86 +550,20 @@ impl OplogService for RetentionOplogService {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        observation: Option<&AgentObservationSink>,
     ) -> Result<OplogIndex, UnreadableOplog> {
-        self.inner.get_last_index(owned_agent_id, agent_mode).await
+        self.inner.get_last_index(owned_agent_id, agent_mode, observation).await
     }
 
     async fn try_get_last_index(
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        observation: Option<&AgentObservationSink>,
     ) -> Result<OplogIndex, UnreadableOplog> {
         self.inner
-            .try_get_last_index(owned_agent_id, agent_mode)
+            .try_get_last_index(owned_agent_id, agent_mode, observation)
             .await
-    }
-
-    async fn get_last_index_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        observation: &AgentObservationSink,
-    ) -> Result<OplogIndex, UnreadableOplog> {
-        self.inner
-            .get_last_index_present(id, mode, observation)
-            .await
-    }
-
-    async fn try_get_last_index_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        observation: &AgentObservationSink,
-    ) -> Result<OplogIndex, String> {
-        self.inner
-            .try_get_last_index_present(id, mode, observation)
-            .await
-    }
-
-    async fn try_exists_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        observation: &AgentObservationSink,
-    ) -> Result<bool, String> {
-        self.inner.try_exists_present(id, mode, observation).await
-    }
-
-    async fn read_source_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        idx: OplogIndex,
-        n: u64,
-        observation: &AgentObservationSink,
-    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        self.read_with_retention(
-            id,
-            mode,
-            idx,
-            n,
-            self.inner
-                .read_source_present(id, mode, idx, n, observation),
-        )
-        .await
-    }
-
-    async fn read_exact_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        idx: OplogIndex,
-        n: u64,
-        observation: &AgentObservationSink,
-    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        self.read_with_retention(
-            id,
-            mode,
-            idx,
-            n,
-            self.inner.read_exact_present(id, mode, idx, n, observation),
-        )
-        .await
     }
 
     async fn retention(
@@ -679,13 +613,14 @@ impl OplogService for RetentionOplogService {
         agent_mode: AgentMode,
         idx: OplogIndex,
         n: u64,
+        observation: Option<&AgentObservationSink>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         self.read_with_retention(
             owned_agent_id,
             agent_mode,
             idx,
             n,
-            self.inner.read_exact(owned_agent_id, agent_mode, idx, n),
+            self.inner.read_exact(owned_agent_id, agent_mode, idx, n, observation),
         )
         .await
     }
@@ -696,13 +631,14 @@ impl OplogService for RetentionOplogService {
         agent_mode: AgentMode,
         idx: OplogIndex,
         n: u64,
+        observation: Option<&AgentObservationSink>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         self.read_with_retention(
             owned_agent_id,
             agent_mode,
             idx,
             n,
-            self.inner.read_source(owned_agent_id, agent_mode, idx, n),
+            self.inner.read_source(owned_agent_id, agent_mode, idx, n, observation),
         )
         .await
     }
@@ -719,8 +655,9 @@ impl OplogService for RetentionOplogService {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        observation: Option<&AgentObservationSink>,
     ) -> Result<bool, String> {
-        self.inner.try_exists(owned_agent_id, agent_mode).await
+        self.inner.try_exists(owned_agent_id, agent_mode, observation).await
     }
 
     async fn scan_for_type(

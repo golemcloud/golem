@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::services::oplog::seal::ReadSelection;
 use crate::services::oplog::{OpenContext, OplogArchiveError};
 use crate::storage::indexed::AgentObservationSink;
 
@@ -90,16 +91,15 @@ impl OplogConstructor for CreateOplogConstructor {
         // Recorded before the oplog is usable, so an executor whose shard has moved is refused
         // at its very first write rather than after replaying the new owner's entries.
         let mut post_claim_last_index = None;
-        let fence = match (&self.epoch_record, self.shard_epoch) {
-            (EpochRecord::Recorded(fence), _) => fence.clone(),
-            (EpochRecord::Pending, Some(shard_epoch))
-                if self.agent_mode == AgentMode::Durable
-                    && self
-                        .seal_service
-                        .as_ref()
-                        .is_some_and(|service| service.enabled()) =>
+        let fence = match (
+            &self.epoch_record,
+            self.shard_epoch,
+            self.seal_service.as_ref(),
+        ) {
+            (EpochRecord::Recorded(fence), _, _) => fence.clone(),
+            (EpochRecord::Pending, Some(shard_epoch), Some(service))
+                if self.agent_mode == AgentMode::Durable && service.enabled() =>
             {
-                let service = self.seal_service.as_ref().unwrap();
                 let mut held_claim = None;
                 let result = async {
                     let prepared = match context.attempt.as_ref() {
@@ -149,17 +149,23 @@ impl OplogConstructor for CreateOplogConstructor {
                         .first()
                         .ok_or_else(super::super::OplogReadAttempt::invalidated)?
                         .has_data;
-                    if let Some(attempt) = context.attempt.as_ref() {
-                        attempt.assert_id(&self.owned_agent_id);
-                        if present != attempt.is_present()
-                            || attempt.is_absent()
-                            || !service
+                    let selected_record = match context.attempt.as_ref() {
+                        Some(attempt) => {
+                            let record = match (present, attempt.selected_source()?) {
+                                (true, ReadSelection::Present(_)) => None,
+                                (false, ReadSelection::Sealed(record)) => Some(record),
+                                _ => return Err(super::super::OplogReadAttempt::invalidated()),
+                            };
+                            if !service
                                 .validate_read_attempt(&self.owned_agent_id, attempt)
                                 .await?
-                        {
-                            return Err(super::super::OplogReadAttempt::invalidated());
+                            {
+                                return Err(super::super::OplogReadAttempt::invalidated());
+                            }
+                            record
                         }
-                    }
+                        None => None,
+                    };
                     if !present {
                         if context.purpose == super::super::OplogOpenPurpose::Archive {
                             return Err(WorkerExecutorError::worker_not_found(
@@ -167,12 +173,7 @@ impl OplogConstructor for CreateOplogConstructor {
                             ));
                         }
                         let record = if already_claimed {
-                            context
-                                .attempt
-                                .as_ref()
-                                .and_then(|attempt| attempt.record())
-                                .cloned()
-                                .map(Box::new)
+                            selected_record.cloned()
                         } else {
                             service
                                 .record_in_mode(&self.owned_agent_id, self.agent_mode)
@@ -185,11 +186,7 @@ impl OplogConstructor for CreateOplogConstructor {
                                 WorkerExecutorError::worker_not_found(self.owned_agent_id.agent_id)
                             }
                         })?;
-                        if let Some(attempt) = context.attempt.as_ref()
-                            && attempt
-                                .record()
-                                .is_none_or(|selected| selected != record.as_ref())
-                        {
+                        if selected_record.is_some_and(|selected| selected != &record) {
                             return Err(super::super::OplogReadAttempt::invalidated());
                         }
                         service
@@ -242,7 +239,7 @@ impl OplogConstructor for CreateOplogConstructor {
                 }
                 None
             }
-            (EpochRecord::Pending, Some(shard_epoch)) => record_owning_epoch(
+            (EpochRecord::Pending, Some(shard_epoch), _) => record_owning_epoch(
                 &*self.indexed_storage,
                 &self.retry_config,
                 PrimaryOplogService::namespace(&self.owned_agent_id, self.agent_mode),
@@ -252,18 +249,21 @@ impl OplogConstructor for CreateOplogConstructor {
             )
             .await
             .err(),
-            (EpochRecord::Pending, None) => {
+            (EpochRecord::Pending, None, seal_service) => {
                 if self.agent_mode == AgentMode::Durable
-                    && let Some(service) = &self.seal_service
+                    && let Some(service) = seal_service
                 {
                     if let Some(attempt) = context.attempt.as_ref() {
-                        attempt.assert_id(&self.owned_agent_id);
-                        if !attempt.is_present() {
-                            close();
-                            return Err(WorkerExecutorError::OplogUnavailable {
-                                details: "Oplog authority changed before opening without ownership"
-                                    .into(),
-                            });
+                        match attempt.selected_source() {
+                            Ok(ReadSelection::Present(_)) => {}
+                            _ => {
+                                close();
+                                return Err(WorkerExecutorError::OplogUnavailable {
+                                    details:
+                                        "Oplog authority changed before opening without ownership"
+                                            .into(),
+                                });
+                            }
                         }
                     } else {
                         match service.state(&self.owned_agent_id).await {

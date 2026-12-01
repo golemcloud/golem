@@ -167,8 +167,8 @@ async fn periodic_refresh_stops_overage_tcp(
         ensure!(count_agent_invocation_pair_since(&initial, OplogIndex::INITIAL) == (2, 1));
         let stored = worker.all().oplog_service();
         let read_stored = async || {
-            let last = stored.get_last_index(&owned, mode).await?;
-            stored.read_exact(&owned, mode, OplogIndex::INITIAL, last.as_u64()).await
+            let last = stored.get_last_index(&owned, mode, None).await?;
+            stored.read_exact(&owned, mode, OplogIndex::INITIAL, last.as_u64(), None).await
         };
         let prefix = read_stored().await?;
         let last = *prefix.last_key_value().context("committed invocation prefix")?.0;

@@ -58,7 +58,7 @@ impl InvocationResultReader for Arc<dyn Oplog> {
 impl InvocationResultReader for (&dyn OplogService, &OwnedAgentId, AgentMode) {
     async fn read(&self, index: OplogIndex) -> anyhow::Result<OplogEntry> {
         self.0
-            .read_exact(self.1, self.2, index, 1)
+            .read_exact(self.1, self.2, index, 1, None)
             .await?
             .remove(&index)
             .ok_or_else(|| anyhow::anyhow!("missing invocation return {index}"))

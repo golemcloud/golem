@@ -5862,7 +5862,7 @@ async fn raw_attachment_authority_fences_before_commit_and_survives_buffer_drain
     let resumed = append_session(oplog.as_ref(), resume).await;
     assert_eq!(
         oplog_service
-            .get_last_index(&id, AgentMode::Durable)
+            .get_last_index(&id, AgentMode::Durable, None)
             .await
             .unwrap(),
         attached
@@ -5885,7 +5885,7 @@ async fn raw_attachment_authority_fences_before_commit_and_survives_buffer_drain
         .expect("oplog write");
     assert_eq!(
         oplog_service
-            .get_last_index(&id, AgentMode::Durable)
+            .get_last_index(&id, AgentMode::Durable, None)
             .await
             .unwrap(),
         resumed

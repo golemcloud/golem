@@ -128,7 +128,7 @@ async fn delayed_tombstone_before_send_or_server_commit_never_deletes_indexed_st
         );
         assert_eq!(
             service
-                .read_source(&f.id(), AgentMode::Durable, OplogIndex::INITIAL, 9)
+                .read_source(&f.id(), AgentMode::Durable, OplogIndex::INITIAL, 9, None)
                 .await
                 .unwrap(),
             f.original
@@ -182,7 +182,7 @@ async fn unknown_tombstone_put_outcome_keeps_indexed_authority_and_collection_ob
     );
     assert_eq!(
         service
-            .read_source(&f.id(), AgentMode::Durable, OplogIndex::INITIAL, 9)
+            .read_source(&f.id(), AgentMode::Durable, OplogIndex::INITIAL, 9, None)
             .await
             .unwrap(),
         f.original

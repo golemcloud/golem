@@ -56,12 +56,17 @@ use golem_service_base::storage::blob::{
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor::derive_disjoint_sqlite_config;
+use golem_worker_executor::services::active_agents::existing::{
+    ExistingWorkerCheck, ExistingWorkerReadiness, ExistingWorkerRetries, OplogOpenPurpose,
+};
 use golem_worker_executor::services::golem_config::{
     IndexedStorageConfig, IndexedStoragePostgresConfig,
 };
 use golem_worker_executor::services::oplog::{ArchiveWait, CommitLevel, DurableStreamOplogRecord};
 use golem_worker_executor::services::shard::ShardService;
-use golem_worker_executor::services::{HasOplog, HasOplogService, HasWorkerActivator};
+use golem_worker_executor::services::{
+    HasOplog, HasOplogService, HasWorkerActivator, HasWorkerService,
+};
 use golem_worker_executor::storage::indexed::postgres::PostgresIndexedStorage;
 use golem_worker_executor::storage::indexed::sqlite::SqliteIndexedStorage;
 use golem_worker_executor::storage::indexed::{IndexedStorage, IndexedStorageNamespace};
@@ -182,17 +187,30 @@ async fn ephemeral_invocations_schedule_no_oplog_archive(
     Ok(())
 }
 
-/// Ephemeral retirement must leave frozen results, not an owner that a duplicate can restart.
+/// A creating duplicate restores durable authority but only observes an ephemeral result.
 #[test]
 #[timeout("4m")]
 #[tracing::instrument]
-async fn sealed_ephemeral_duplicate_returns_original_result_without_indexed_writes(
+async fn sealed_creating_duplicate_preserves_response_and_mode_authority(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    sealed_ephemeral_duplicate(last_unique_id, deps, agent_sdk_rust, "instance", false).await
+    for mode in [AgentMode::Durable, AgentMode::Ephemeral] {
+        sealed_duplicate(
+            last_unique_id,
+            deps,
+            agent_sdk_rust,
+            "instance",
+            false,
+            mode,
+            None,
+            true,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -251,6 +269,7 @@ async fn sealed_ephemeral_duplicate(
         leave_prepared_attachment,
         AgentMode::Ephemeral,
         None,
+        false,
     )
     .await
 }
@@ -271,6 +290,7 @@ async fn sealed_stream_deletion_replaces_frozen_duplicates_and_fences_activation
         true,
         AgentMode::Ephemeral,
         Some(SealedDeletionCheck::Delete),
+        false,
     )
     .await
 }
@@ -291,6 +311,7 @@ async fn sealed_durable_stream_deletion_from_uncached_source_fences_activation(
         true,
         AgentMode::Durable,
         Some(SealedDeletionCheck::Delete),
+        false,
     )
     .await
 }
@@ -312,6 +333,7 @@ async fn sealed_deletion_without_stream_history_never_restores_indexed_authority
             false,
             mode,
             Some(SealedDeletionCheck::Delete),
+            false,
         )
         .await?;
     }
@@ -336,6 +358,7 @@ async fn sealed_deletion_at_a_lower_epoch_refuses_without_indexed_writes(
                 method == "identity",
                 mode,
                 Some(SealedDeletionCheck::StaleEpoch),
+                false,
             )
             .await?;
         }
@@ -370,6 +393,7 @@ async fn sealed_no_history_deletion_overlap_shares_failure_then_explicit_retry_s
             false,
             mode,
             Some(SealedDeletionCheck::NoHistoryOverlap),
+            false,
         )
         .await?;
     }
@@ -393,6 +417,7 @@ async fn sealed_no_history_deletion_retries_cleanup_after_tombstone_publication(
             false,
             mode,
             Some(SealedDeletionCheck::NoHistoryTombstoneRetry),
+            false,
         )
         .await?;
     }
@@ -416,6 +441,7 @@ async fn sealed_deletion_joins_unresolved_admission_without_starting_its_replace
             true,
             mode,
             Some(SealedDeletionCheck::UnresolvedAdmission),
+            false,
         )
         .await?;
     }
@@ -439,6 +465,7 @@ async fn postgres_sealed_stream_deletion_prefix_recovers_after_executor_reconstr
             true,
             mode,
             Some(SealedDeletionCheck::PostgresDelete),
+            false,
         )
         .await?;
     }
@@ -771,6 +798,7 @@ async fn sealed_open_producer_deletion_preserves_ordinary_attached_consumer_fail
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn sealed_duplicate(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
@@ -779,6 +807,7 @@ async fn sealed_duplicate(
     leave_prepared_attachment: bool,
     mode: AgentMode,
     deletion: Option<SealedDeletionCheck>,
+    creating_duplicate: bool,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let postgres = if deletion == Some(SealedDeletionCheck::PostgresDelete) {
@@ -1084,7 +1113,10 @@ async fn sealed_duplicate(
             if collect_stream_deletion {
                 install_sealable_lease(shard.as_ref())?;
             }
-            let last = worker.oplog_service().get_last_index(&owned, mode).await?;
+            let last = worker
+                .oplog_service()
+                .get_last_index(&owned, mode, None)
+                .await?;
             loop {
                 match worker
                     .worker_activator()
@@ -1325,15 +1357,117 @@ async fn sealed_duplicate(
     // metadata read starts caching observation-only shells in the future.
     executor.retire_unloaded_worker(&owned).await?;
     assert!(!executor.worker_is_cached(&owned).await);
+    if creating_duplicate {
+        let writes: Vec<String> = sqlx::query_scalar("SELECT source FROM sealed_duplicate_writes")
+            .fetch_all(&pool)
+            .await?;
+        assert!(
+            writes.is_empty(),
+            "cold observation wrote indexed storage: {writes:?}"
+        );
+        let loads = executor.instance_load_count(&owned.agent_id);
+        assert_eq!(
+            ephemeral_duplicate_result(&executor, &component, &invocation_key, None, durable)
+                .await?,
+            original
+        );
+        assert_eq!(executor.instance_load_count(&owned.agent_id), loads);
+        assert!(!executor.worker_is_loaded(&owned).await);
+        assert_eq!(
+            executor.get_worker_metadata(&owned).await?.fingerprint,
+            fingerprint
+        );
+        assert_eq!(
+            executor.get_oplog(&owned, OplogIndex::INITIAL).await?,
+            history
+        );
+        let observation = indexed
+            .observe_agent("test", "creating_duplicate", &owned)
+            .await?;
+        let worker = executor.active_agents().try_get(&owned).await.unwrap();
+        let writes: Vec<String> = sqlx::query_scalar("SELECT source FROM sealed_duplicate_writes")
+            .fetch_all(&pool)
+            .await?;
+        if durable {
+            let shard_id = golem_common::model::ShardId::from_agent_id(
+                &owned.agent_id,
+                assignment.number_of_shards,
+            );
+            let epoch = assignment.shard_epochs[&shard_id];
+            assert!(observation.has_data);
+            assert!(observation.durable_marker.is_some());
+            assert_eq!(worker.oplog().shard_epoch(), Some(epoch));
+            let stored_epoch: i64 = sqlx::query_scalar(
+                "SELECT epoch FROM indexed_key_epoch WHERE namespace = 'durable-worker-oplog' AND key = ?",
+            ).bind(&key).fetch_one(&pool).await?;
+            assert_eq!(stored_epoch, i64::try_from(epoch.0)?);
+            assert!(writes.iter().any(|write| write == "index_storage:INSERT"));
+        } else {
+            assert!(!observation.has_data);
+            assert_eq!(worker.oplog().shard_epoch(), None);
+            assert_eq!(
+                writes,
+                ["indexed_key_epoch:INSERT", "indexed_key_epoch:DELETE"]
+            );
+            for table in ["index_storage", "indexed_key_epoch"] {
+                let count: i64 = sqlx::query_scalar(&format!(
+                    "SELECT COUNT(*) FROM {table} WHERE key = ? OR (key >= ? || '#' AND key < ? || '$')"
+                )).bind(&key).bind(&key).bind(&key).fetch_one(&pool).await?;
+                assert_eq!(
+                    count, 0,
+                    "creating duplicate must release every row in {table}"
+                );
+            }
+            assert_sealed_derived_kv_absent(kv.get().unwrap().as_ref(), &owned, fingerprint)
+                .await?;
+            let kv_writes: Vec<String> =
+                sqlx::query_scalar("SELECT source FROM sealed_duplicate_kv_writes")
+                    .fetch_all(&kv_pool)
+                    .await?;
+            assert!(
+                kv_writes.is_empty(),
+                "ephemeral creating duplicate wrote derived KV: {kv_writes:?}"
+            );
+        }
+        kv_pool.close().await;
+        pool.close().await;
+        return Ok(());
+    }
     if !durable {
-        let duplicate = ephemeral_duplicate_result(
-            &executor,
-            &component,
-            &invocation_key,
-            stream_request.as_ref(),
-            durable,
-        )
-        .await
+        // An ID-only retry observes the existing incarnation. Keeping its constructor would
+        // authorize creation and require a claim before the sealed authority lookup.
+        let mut existing_request = stream_request.clone();
+        if let Some(InvocationRequest {
+            request: Some(invocation_request::Request::Start(start)),
+        }) = &mut existing_request
+        {
+            start.constructor = None;
+        }
+        let duplicate = if let Some(request) = existing_request.as_ref() {
+            ephemeral_duplicate_result(
+                &executor,
+                &component,
+                &invocation_key,
+                Some(request),
+                durable,
+            )
+            .await
+        } else {
+            executor
+                .invoke_and_await_agent_by_id(
+                    &component,
+                    &owned,
+                    Some(&invocation_key),
+                    "instance",
+                    data_value!(),
+                )
+                .await
+                .and_then(|result| {
+                    Ok(EphemeralResponse::Items(vec![
+                        result.into_typed::<String>()?,
+                    ]))
+                })
+        }
         .map_err(|error| {
             let sessions: Vec<_> = history
                 .iter()
@@ -2020,38 +2154,42 @@ async fn delete_with_unresolved_admission(
     executor.retire_unloaded_worker(owned).await?;
     assert!(!executor.worker_is_cached(owned).await);
     let loads = executor.instance_load_count(&owned.agent_id);
-    let selected = Arc::new(tokio::sync::Semaphore::new(0));
-    let resolve = Arc::new(tokio::sync::Semaphore::new(0));
-    let acquisitions = Arc::new(AtomicUsize::new(0));
-    executor.set_existing_worker_acquisition_hook(Arc::new({
-        let owned = owned.clone();
-        let selected = selected.clone();
-        let resolve = resolve.clone();
-        let acquisitions = acquisitions.clone();
-        move |id| {
-            let pause = id == owned && acquisitions.fetch_add(1, Ordering::SeqCst) == 0;
-            let selected = selected.clone();
-            let resolve = resolve.clone();
-            async move {
-                if pause {
-                    selected.add_permits(1);
-                    resolve.acquire().await.unwrap().forget();
-                }
-            }
-            .boxed()
-        }
-    }));
-    let admission = tokio::spawn({
-        let executor = executor.clone();
-        let owned = owned.clone();
-        async move { executor.resume(&owned, false).await }
-    });
-    // This hook runs after cold unresolved insertion and before ensure_existing initializes it.
-    tokio::time::timeout(Duration::from_secs(30), selected.acquire())
-        .await??
-        .forget();
+    let fingerprint = executor.get_worker_metadata(owned).await?.fingerprint;
+    let selected = executor
+        .active_agents()
+        .select_existing_generation(executor.services(), owned)
+        .await?;
+    assert_eq!(selected.readiness(), ExistingWorkerReadiness::Unresolved);
     assert!(executor.active_agents().try_get(owned).await.is_none());
     assert_eq!(executor.instance_load_count(&owned.agent_id), loads);
+
+    // The real deletion join must release both preparation guards before it resolves
+    // the selected admission. Retaining either would deadlock construction.
+    let lifecycle = executor
+        .services()
+        .oplog_service()
+        .lock_lifecycle(&owned.agent_id)
+        .await;
+    let gate = executor
+        .services()
+        .worker_service()
+        .lock_deletion_preparation(&owned.agent_id)
+        .await?;
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        selected.join_for_deletion(fingerprint, lifecycle, gate),
+    )
+    .await??;
+    assert_eq!(selected.readiness(), ExistingWorkerReadiness::Ready);
+    assert!(Arc::ptr_eq(
+        selected.worker(),
+        &executor.active_agents().try_get(owned).await.unwrap()
+    ));
+    assert_eq!(executor.instance_load_count(&owned.agent_id), loads);
+    assert_eq!(
+        executor.get_oplog(owned, OplogIndex::INITIAL).await?,
+        history
+    );
     let gate = Arc::new(SealedDeletionGate {
         target: owned.clone(),
         fail_preparation: false,
@@ -2077,9 +2215,24 @@ async fn delete_with_unresolved_admission(
         executor.get_oplog(owned, OplogIndex::INITIAL).await?,
         history
     );
-    resolve.add_permits(1);
-    let refusal = tokio::time::timeout(Duration::from_secs(30), admission)
-        .await??
+    assert_eq!(
+        selected.check(None, OplogOpenPurpose::Activation).await?,
+        ExistingWorkerCheck::RetryAfterSeal,
+        "deletion must retire the frozen generation selected by admission"
+    );
+    let replacement = executor
+        .active_agents()
+        .select_existing_generation(executor.services(), owned)
+        .await?;
+    assert!(Arc::ptr_eq(replacement.worker(), &reserved));
+    assert_eq!(
+        replacement
+            .check(None, OplogOpenPurpose::Activation)
+            .await?,
+        ExistingWorkerCheck::Ready
+    );
+    let refusal = tokio::time::timeout(Duration::from_secs(30), executor.resume(owned, false))
+        .await?
         .unwrap_err();
     let message = refusal.to_string().to_lowercase();
     assert!(
@@ -2526,12 +2679,11 @@ fn ephemeral_duplicate_stream_request(
     })
 }
 
-/// The first invocation has no metadata or indexed authority to reuse. Its known mode must
-/// survive session ingress and acquisition, without repeating the seal selection at startup.
+/// A create checks both mode namespaces once, without repeating selection at startup.
 #[test]
 #[timeout("4m")]
 #[tracing::instrument]
-async fn new_ephemeral_may_exist_session_lists_seal_once_in_its_known_mode(
+async fn new_ephemeral_may_exist_session_lists_seal_once_per_mode(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
@@ -2612,22 +2764,21 @@ async fn new_ephemeral_may_exist_session_lists_seal_once_in_its_known_mode(
                 && path == &prefix
         })
         .collect();
-    assert_eq!(seal_lists.len(), 1, "startup LISTs: {lists:#?}");
-    let (operation, svc, api, namespace, _) = seal_lists[0];
-    assert_eq!(
-        (*operation, *svc, *api),
-        ("list_page", "oplog_seal", "read_record")
-    );
-    assert!(
-        matches!(
-            namespace,
-            BlobStorageNamespace::SealRecords {
-                agent_mode: AgentMode::Ephemeral,
-                ..
-            }
-        ),
-        "startup LISTs: {lists:#?}"
-    );
+    assert_eq!(seal_lists.len(), 2, "startup LISTs: {lists:#?}");
+    for mode in [AgentMode::Durable, AgentMode::Ephemeral] {
+        assert_eq!(
+            seal_lists
+                .iter()
+                .filter(|(operation, svc, api, namespace, _)| {
+                    (*operation, *svc, *api) == ("list_page", "oplog_seal", "read_record")
+                        && matches!(namespace, BlobStorageNamespace::SealRecords { agent_mode, .. }
+                            if *agent_mode == mode)
+                })
+                .count(),
+            1,
+            "startup LISTs: {lists:#?}"
+        );
+    }
     assert!(
         lists.iter().all(|(_, _, api, _, _)| *api != "moved_data"),
         "startup must reuse its authority selection: {lists:#?}"
@@ -2701,11 +2852,21 @@ async fn may_exist_session_refuses_lost_shard_before_failing_cold_storage(
         KeyValueStorageError::other("injected cold storage lookup failure"),
     );
     fault.fail_lists.store(true, Ordering::Release);
-    // A healthy-shard control proves this exact cold request would encounter the outage.
+    // A healthy-shard control reaches failing seal storage before later KV reads.
     let error = rejected_session(&executor, request.clone()).await?;
+    assert!(error.contains("OplogUnavailable"), "{error}");
     assert!(
-        error.contains("injected cold storage lookup failure"),
-        "{error}"
+        fault
+            .lists
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(operation, svc, api, namespace, _)| {
+                (*operation, *svc, *api) == ("list_page", "oplog_seal", "read_record")
+                    && matches!(namespace, BlobStorageNamespace::SealRecords { environment_id, .. }
+                    if *environment_id == component.environment_id)
+            }),
+        "the healthy-shard request must reach the failing LIST"
     );
 
     // Without an invocation key, creation must validate caller and local config eagerly,
@@ -3205,7 +3366,7 @@ async fn fenced_cold_ephemeral_archive_does_not_publish_a_seal_record(
     executor.retire_unloaded_worker(&owned).await?;
     assert_no_seal_records(blobs.get().unwrap().as_ref(), &owned).await?;
     let last = oplog_service
-        .get_last_index(&owned, AgentMode::Ephemeral)
+        .get_last_index(&owned, AgentMode::Ephemeral, None)
         .await?;
     let history = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
     assert_eq!(
@@ -3771,7 +3932,9 @@ async fn fully_archived_running_agent_stops_scheduling_and_seals_when_idle(
     let activator = worker.worker_activator();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let last = service.get_last_index(&id, AgentMode::Durable).await?;
+            let last = service
+                .get_last_index(&id, AgentMode::Durable, None)
+                .await?;
             if activator
                 .archive_oplog(&id, last, ArchiveWait::Finished)
                 .await?
@@ -3982,7 +4145,7 @@ async fn seal_declines_starting_generation(
     );
     let last = worker
         .oplog_service()
-        .get_last_index(&id, AgentMode::Durable)
+        .get_last_index(&id, AgentMode::Durable, None)
         .await?;
     assert_eq!(
         worker
@@ -4431,11 +4594,15 @@ async fn deletion_race(
                 .await?;
             return Ok(());
         }
-        let frozen = executor.active_agents().try_get(&owned).await.unwrap();
+        let frozen = Arc::downgrade(&executor.active_agents().try_get(&owned).await.unwrap());
+        let loads = executor.instance_load_count(&owned.agent_id);
         executor.retire_unloaded_worker(&owned).await?;
         executor.attached_agent_status(&owned.agent_id).await?;
         let replacement = executor.active_agents().try_get(&owned).await.unwrap();
-        assert!(!Arc::ptr_eq(&frozen, &replacement));
+        assert!(!std::sync::Weak::ptr_eq(
+            &frozen,
+            &Arc::downgrade(&replacement)
+        ));
         assert_eq!(
             replacement.get_initial_worker_metadata().fingerprint,
             fingerprint
@@ -4445,6 +4612,11 @@ async fn deletion_race(
                 .observe_agent("test", "activated_delete", &owned)
                 .await?
                 .has_data
+        );
+        assert_eq!(executor.instance_load_count(&owned.agent_id), loads);
+        assert_eq!(
+            executor.get_oplog(&owned, OplogIndex::INITIAL).await?,
+            history
         );
         activated = Some(replacement);
         release.send(()).unwrap();
@@ -4781,39 +4953,17 @@ async fn sealed_cached_worker(
     let history = executor.stored_oplog(&owned.agent_id).await;
     let oplog_service = old.oplog_service();
     let last = oplog_service
-        .get_last_index(&owned, AgentMode::Durable)
+        .get_last_index(&owned, AgentMode::Durable, None)
         .await?;
     let activator = old.worker_activator();
-    let selected = Arc::new(tokio::sync::Notify::new());
-    let resolve = Arc::new(tokio::sync::Notify::new());
-    let acquisitions = Arc::new(AtomicUsize::new(0));
-    let hook: Arc<golem_worker_executor::workerctx::ExistingWorkerAcquisitionHook> = Arc::new({
-        let owned = owned.clone();
-        let selected = selected.clone();
-        let resolve = resolve.clone();
-        let acquisitions = acquisitions.clone();
-        move |id| {
-            let pause = id == owned
-                && (acquisitions.fetch_add(1, Ordering::SeqCst) == 0
-                    || race == CachedWorkerRace::RepeatedSeals);
-            let selected = selected.clone();
-            let resolve = resolve.clone();
-            async move {
-                if pause {
-                    selected.notify_one();
-                    resolve.notified().await;
-                }
-            }
-            .boxed()
-        }
-    });
-    executor.set_existing_worker_acquisition_hook(hook.clone());
-    let acquisition = tokio::spawn({
-        let executor = executor.clone();
-        let id = owned.agent_id;
-        async move { executor.attached_agent_status(&id).await }
-    });
-    selected.notified().await;
+    let mut retries = ExistingWorkerRetries::default();
+    retries.begin_attempt()?;
+    let selected = executor
+        .active_agents()
+        .select_existing_generation(executor.services(), &owned)
+        .await?;
+    assert_eq!(selected.readiness(), ExistingWorkerReadiness::Ready);
+    assert!(Arc::ptr_eq(&old, selected.worker()));
     assert!(Arc::ptr_eq(
         &old,
         &executor.active_agents().try_get(&owned).await.unwrap()
@@ -4898,13 +5048,32 @@ async fn sealed_cached_worker(
     if race == CachedWorkerRace::LostShard {
         shard.clear_assignment();
     }
-    resolve.notify_one();
+    assert_eq!(
+        selected.readiness(),
+        ExistingWorkerReadiness::RetiredForSeal
+    );
+    assert_eq!(
+        selected.check(None, OplogOpenPurpose::Activation).await?,
+        ExistingWorkerCheck::RetryAfterSeal,
+        "checking the generation selected before sealing must request reselection"
+    );
     if race == CachedWorkerRace::RepeatedSeals {
+        let mut previous = selected;
         for _ in 1..3 {
-            selected.notified().await;
-            executor.set_existing_worker_acquisition_hook(Arc::new(|_| async {}.boxed()));
+            retries.begin_attempt()?;
+            let selected = executor
+                .active_agents()
+                .select_existing_generation(executor.services(), &owned)
+                .await?;
+            assert_eq!(selected.readiness(), ExistingWorkerReadiness::Unresolved);
+            assert!(!Arc::ptr_eq(previous.worker(), selected.worker()));
+            // A separate acquisition resolves the selected placeholder before its seal.
             executor.attached_agent_status(&owned.agent_id).await?;
-            executor.set_existing_worker_acquisition_hook(hook.clone());
+            assert_eq!(selected.readiness(), ExistingWorkerReadiness::Ready);
+            assert!(Arc::ptr_eq(
+                selected.worker(),
+                &executor.active_agents().try_get(&owned).await.unwrap()
+            ));
             tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
                     match activator
@@ -4919,14 +5088,24 @@ async fn sealed_cached_worker(
                 anyhow::Ok(())
             })
             .await??;
-            resolve.notify_one();
+            assert_eq!(
+                selected.readiness(),
+                ExistingWorkerReadiness::RetiredForSeal
+            );
+            assert_eq!(
+                selected.check(None, OplogOpenPurpose::Activation).await?,
+                ExistingWorkerCheck::RetryAfterSeal
+            );
+            assert!(!executor.worker_is_cached(&owned).await);
+            assert!(selected.worker().oplog().is_retired());
+            assert_eq!(executor.stored_oplog(&owned.agent_id).await, history);
+            previous = selected;
         }
-        let error = acquisition.await?.unwrap_err().to_string();
-        assert!(error.contains("OplogUnavailable"), "{error}");
-        assert!(!error.contains("ShardingNotReady"), "{error}");
-        assert_eq!(acquisitions.load(Ordering::SeqCst), 3);
+        assert!(matches!(
+            retries.begin_attempt(),
+            Err(WorkerExecutorError::OplogUnavailable { .. })
+        ));
         shard.check_admission(&owned.agent_id)?;
-        executor.set_existing_worker_acquisition_hook(Arc::new(|_| async {}.boxed()));
         assert_eq!(
             executor
                 .attached_agent_status(&owned.agent_id)
@@ -4938,15 +5117,25 @@ async fn sealed_cached_worker(
         executor.shutdown_and_wait_for_invocation_loops().await?;
         return Ok(());
     }
-    let acquired = acquisition.await?;
-    assert_eq!(acquisitions.load(Ordering::SeqCst), 2);
+    retries.begin_attempt()?;
+    let replacement = executor
+        .active_agents()
+        .select_existing_generation(executor.services(), &owned)
+        .await?;
+    assert!(!Arc::ptr_eq(selected.worker(), replacement.worker()));
+    let checked = replacement.check(None, OplogOpenPurpose::Activation).await;
     if race == CachedWorkerRace::LostShard {
         assert!(
-            acquired
-                .unwrap_err()
-                .to_string()
-                .contains("ShardingNotReady"),
+            matches!(checked, Err(WorkerExecutorError::ShardingNotReady)),
             "the genuine shard refusal must propagate without reacquisition"
+        );
+        let refusal = executor
+            .attached_agent_status(&owned.agent_id)
+            .await
+            .unwrap_err();
+        assert!(
+            refusal.to_string().contains("ShardingNotReady"),
+            "ordinary acquisition must also propagate the shard refusal: {refusal}"
         );
         assert!(
             !indexed
@@ -4957,7 +5146,12 @@ async fn sealed_cached_worker(
         executor.shutdown_and_wait_for_invocation_loops().await?;
         return Ok(());
     }
-    let acquired = acquired?;
+    assert_eq!(checked?, ExistingWorkerCheck::Ready);
+    assert!(Arc::ptr_eq(
+        replacement.worker(),
+        &executor.active_agents().try_get(&owned).await.unwrap()
+    ));
+    let acquired = executor.attached_agent_status(&owned.agent_id).await?;
     assert_eq!(acquired.status, AgentStatus::Idle);
     assert_eq!(acquired.oplog_idx, last);
     assert!(!Arc::ptr_eq(

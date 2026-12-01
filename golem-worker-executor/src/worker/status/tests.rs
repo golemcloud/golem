@@ -6861,53 +6861,11 @@ impl OplogService for TestCase {
         None
     }
 
-    async fn get_last_index_present(
+    async fn try_exists(
         &self,
         id: &OwnedAgentId,
         mode: AgentMode,
-        _observation: &crate::storage::indexed::AgentObservationSink,
-    ) -> Result<OplogIndex, UnreadableOplog> {
-        self.get_last_index(id, mode).await
-    }
-
-    async fn try_get_last_index_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        _observation: &crate::storage::indexed::AgentObservationSink,
-    ) -> Result<OplogIndex, String> {
-        self.get_last_index(id, mode)
-            .await
-            .map_err(|error| error.to_string())
-    }
-
-    async fn read_source_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        idx: OplogIndex,
-        n: u64,
-        _observation: &crate::storage::indexed::AgentObservationSink,
-    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        self.read_source(id, mode, idx, n).await
-    }
-
-    async fn read_exact_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        idx: OplogIndex,
-        n: u64,
-        _observation: &crate::storage::indexed::AgentObservationSink,
-    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        self.read_exact(id, mode, idx, n).await
-    }
-
-    async fn try_exists_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        _observation: &crate::storage::indexed::AgentObservationSink,
+        _observation: Option<&crate::storage::indexed::AgentObservationSink>,
     ) -> Result<bool, String> {
         self.exists(id, mode)
             .await
@@ -6989,6 +6947,7 @@ impl OplogService for TestCase {
         &self,
         _owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
+        _observation: Option<&crate::storage::indexed::AgentObservationSink>,
     ) -> Result<OplogIndex, UnreadableOplog> {
         Ok(OplogIndex::from_u64(self.entries.len() as u64))
     }
@@ -7027,6 +6986,7 @@ impl OplogService for TestCase {
         _agent_mode: AgentMode,
         idx: OplogIndex,
         n: u64,
+        _observation: Option<&crate::storage::indexed::AgentObservationSink>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         let mut result = BTreeMap::new();
         let idx_u64: u64 = idx.into();

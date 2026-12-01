@@ -375,6 +375,7 @@ async fn try_advance_oplog_retention(
                         agent_mode,
                         OplogIndex::from_u64(start),
                         (to.as_u64() - start).min(256),
+                        None,
                     )
                     .await?;
                 Ok(entries

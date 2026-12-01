@@ -34,6 +34,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 initial_worker_metadata: record.metadata.clone(),
                 last_known_status: Some(record.metadata.last_known_status.clone()),
             },
+            None,
             Some(epoch),
         )
         .await?;

@@ -136,7 +136,7 @@ async fn public_remote_result(
         )));
     }
     let entry = oplog_service
-        .read_exact(owned_agent_id, agent_mode, index, 1)
+        .read_exact(owned_agent_id, agent_mode, index, 1, None)
         .await?
         .remove(&index)
         .ok_or_else(|| corrupt(format!("referenced entry {index} is missing")))?;
@@ -199,7 +199,7 @@ async fn public_host_response(
         HostResponse::GolemRpcInvokeAndAwait(response) => {
             if let RecordedRpcResult::Remote(reference) = &response.result {
                 let entry = oplog_service
-                    .read_exact(owned_agent_id, agent_mode, start, 1)
+                    .read_exact(owned_agent_id, agent_mode, start, 1, None)
                     .await?
                     .remove(&start);
                 let Some(OplogEntry::Start {
@@ -1470,7 +1470,7 @@ pub(crate) async fn with_expected_request(
     }
     let index = divergence.oplog_index;
     let request = match oplog_service
-        .read_exact(owned_agent_id, agent_mode, index, 1)
+        .read_exact(owned_agent_id, agent_mode, index, 1, None)
         .await
         .map(|mut entries| entries.remove(&index))
     {

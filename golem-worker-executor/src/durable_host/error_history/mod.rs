@@ -70,7 +70,7 @@ pub(crate) async fn last_error_with_reader<T: HasOplogService + HasConfig>(
                 .get_last_index(service.as_ref(), owned_agent_id, agent_mode)
                 .await
         }
-        None => service.get_last_index(owned_agent_id, agent_mode).await,
+        None => service.get_last_index(owned_agent_id, agent_mode, None).await,
     }?;
     if last_index == OplogIndex::NONE {
         return Ok(None);
@@ -209,7 +209,7 @@ async fn read_error_range<T: HasOplogService>(
                 .read_exact(service.as_ref(), id, mode, idx, count)
                 .await
         }
-        None => service.read_exact(id, mode, idx, count).await,
+        None => service.read_exact(id, mode, idx, count, None).await,
     }
 }
 

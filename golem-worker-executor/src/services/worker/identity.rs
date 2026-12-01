@@ -20,7 +20,6 @@ impl DefaultWorkerService {
         id: &OwnedAgentId,
         attempt: &crate::services::oplog::OplogReadAttempt,
     ) -> Result<Option<ResolvedAgentIdentity>, WorkerExecutorError> {
-        attempt.assert_id(id);
         let first = match attempt.mode() {
             Some(mode) => mode,
             None => self
@@ -325,18 +324,18 @@ impl DefaultWorkerService {
         let entry = match observation {
             Some(observation) => {
                 self.oplog_service
-                    .read_source_present(
+                    .read_source(
                         owned_agent_id,
                         agent_mode,
                         OplogIndex::INITIAL,
                         1,
-                        observation,
+                        Some(observation),
                     )
                     .await?
             }
             None => {
                 self.oplog_service
-                    .read_source(owned_agent_id, agent_mode, OplogIndex::INITIAL, 1)
+                    .read_source(owned_agent_id, agent_mode, OplogIndex::INITIAL, 1, None)
                     .await?
             }
         }

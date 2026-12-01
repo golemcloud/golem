@@ -111,20 +111,22 @@ pub(crate) async fn existing_fork(
         return Ok(ExistingFork::Absent);
     }
     let initial = service
-        .read_source(target, mode, OplogIndex::INITIAL, 1)
+        .read_source(target, mode, OplogIndex::INITIAL, 1, None)
         .await?;
     let Some(OplogEntry::Create { parameters, .. }) = initial.get(&OplogIndex::INITIAL) else {
         return Err(conflict());
     };
     let other = ExistingFork::Other(AgentFingerprint(parameters.instance_id));
-    if service.get_last_index(target, mode).await? < cut.next() {
+    if service.get_last_index(target, mode, None).await? < cut.next() {
         return Ok(other);
     }
     if parameters.agent_id != target.agent_id || parameters.environment_id != target.environment_id
     {
         return Ok(other);
     }
-    let entries = service.read_source(target, mode, cut.next(), 1).await?;
+    let entries = service
+        .read_source(target, mode, cut.next(), 1, None)
+        .await?;
     let Some(OplogEntry::StreamSession { record, .. }) = entries.get(&cut.next()) else {
         return Ok(other);
     };
@@ -161,7 +163,7 @@ pub(crate) async fn live_instance(
             return Ok::<_, UnreadableOplog>(None);
         }
         service
-            .read_source(target, mode, OplogIndex::INITIAL, 1)
+            .read_source(target, mode, OplogIndex::INITIAL, 1, None)
             .await
             .map(Some)
     }

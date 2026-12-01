@@ -789,7 +789,9 @@ pub(crate) async fn project_producer_metadata(
                             "consumer re-observation must reference an earlier record".into()
                         );
                     }
-                    let original = oplog.read_exact(owner, mode, original_index, 1).await?;
+                    let original = oplog
+                        .read_exact(owner, mode, original_index, 1, None)
+                        .await?;
                     let Some(OplogEntry::StreamSession {
                         record: original, ..
                     }) = original.get(&original_index)

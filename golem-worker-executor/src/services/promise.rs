@@ -895,6 +895,13 @@ fn promise_result_key(environment_id: EnvironmentId, promise_id: &PromiseId) -> 
     format!("{}:completed", promise_id.storage_key(environment_id))
 }
 
+pub fn promise_index_from_key(key: &str) -> Option<OplogIndex> {
+    key.rsplit(':')
+        .next()
+        .and_then(|index| index.parse::<u64>().ok())
+        .map(OplogIndex::from_u64)
+}
+
 #[derive(Debug, Eq, PartialEq, BinaryCodec)]
 #[desert(evolution())]
 pub enum RedisPromiseState {

@@ -96,14 +96,6 @@ impl WorkerService for DefaultWorkerService {
         self.get_with_attempt(owned_agent_id, None).await
     }
 
-    async fn get_for_acquisition(
-        &self,
-        id: &OwnedAgentId,
-        attempt: &crate::services::oplog::OplogReadAttempt,
-    ) -> Result<Option<GetWorkerMetadataResult>, WorkerExecutorError> {
-        self.get_with_attempt(id, Some(attempt)).await
-    }
-
     #[tracing::instrument(name = "worker_metadata.get", level = "debug", skip_all)]
     async fn get_with_attempt(
         &self,
@@ -333,7 +325,6 @@ impl WorkerService for DefaultWorkerService {
                 }
             };
         if let Some(attempt) = attempt {
-            attempt.assert_id(owned_agent_id);
             let identity = self
                 .resolve_attempt_agent_identity(owned_agent_id, attempt)
                 .await?;
@@ -900,7 +891,7 @@ impl WorkerService for DefaultWorkerService {
                     let start = chunk.start;
                     let entries = self
                         .oplog_service
-                        .read_exact(owned_agent_id, agent_mode, start, chunk.count)
+                        .read_exact(owned_agent_id, agent_mode, start, chunk.count, None)
                         .await?;
                     if entries.is_empty() {
                         return Err(WorkerExecutorError::runtime(format!(

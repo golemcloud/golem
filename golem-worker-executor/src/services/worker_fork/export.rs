@@ -956,12 +956,12 @@ async fn creation_receipt(
     target: &OwnedAgentId,
 ) -> Result<Option<CreationReceipt>, WorkerExecutorError> {
     let mode = AgentMode::Durable;
-    let horizon = service.get_last_index(target, mode).await?;
+    let horizon = service.get_last_index(target, mode, None).await?;
     if horizon == OplogIndex::NONE {
         return Ok(None);
     }
     let initial = service
-        .read_source(target, mode, OplogIndex::INITIAL, 1)
+        .read_source(target, mode, OplogIndex::INITIAL, 1, None)
         .await?;
     let Some(OplogEntry::Create { parameters, .. }) = initial.get(&OplogIndex::INITIAL) else {
         return Ok(None);
@@ -974,7 +974,7 @@ async fn creation_receipt(
     while covered < horizon {
         let count = (horizon.as_u64() - covered.as_u64()).min(1024);
         let entries = service
-            .read_source(target, mode, covered.next(), count)
+            .read_source(target, mode, covered.next(), count, None)
             .await?;
         if entries.len() as u64 != count {
             return Err(WorkerExecutorError::runtime(

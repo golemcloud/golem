@@ -3674,6 +3674,7 @@ async fn completion_receipt_precedes_fifo_status_fold(
             AgentMode::Durable,
             finished_index,
             1,
+            None,
         )
         .await
         .unwrap();
@@ -3994,7 +3995,7 @@ async fn revert_projection_finishes_without_its_producer(
         assert_eq!(
             worker
                 .oplog_service()
-                .get_last_index(&owned, AgentMode::Durable)
+                .get_last_index(&owned, AgentMode::Durable, None)
                 .await
                 .unwrap(),
             revert_index
@@ -4011,7 +4012,7 @@ async fn revert_projection_finishes_without_its_producer(
         assert_eq!(
             worker
                 .oplog_service()
-                .get_last_index(&owned, AgentMode::Durable)
+                .get_last_index(&owned, AgentMode::Durable, None)
                 .await
                 .unwrap(),
             sentinel
@@ -4217,15 +4218,23 @@ async fn reciprocal_cold_topologies_recover_without_initialization_cycle(
         .await
         .map_err(anyhow::Error::msg)?;
     let oplogs = seed.oplog_service();
-    let a_stopped_at = oplogs.get_last_index(&a_id, AgentMode::Durable).await?;
-    let b_stopped_at = oplogs.get_last_index(&b_id, AgentMode::Durable).await?;
+    let a_stopped_at = oplogs
+        .get_last_index(&a_id, AgentMode::Durable, None)
+        .await?;
+    let b_stopped_at = oplogs
+        .get_last_index(&b_id, AgentMode::Durable, None)
+        .await?;
     tokio::time::sleep(CACHE_TTL * 3).await;
     assert_eq!(
-        oplogs.get_last_index(&a_id, AgentMode::Durable).await?,
+        oplogs
+            .get_last_index(&a_id, AgentMode::Durable, None)
+            .await?,
         a_stopped_at
     );
     assert_eq!(
-        oplogs.get_last_index(&b_id, AgentMode::Durable).await?,
+        oplogs
+            .get_last_index(&b_id, AgentMode::Durable, None)
+            .await?,
         b_stopped_at
     );
     Ok(())

@@ -116,7 +116,7 @@ impl OplogReadContext<'_> {
         match self {
             Self::Attempt(attempt) => attempt.get_last_index(service, id, mode).await,
             Self::Observed(observation) => {
-                service.get_last_index_present(id, mode, observation).await
+                service.get_last_index(id, mode, Some(observation)).await
             }
             Self::Opened(oplog) => Ok(oplog.current_oplog_index().await),
         }
@@ -134,7 +134,7 @@ impl OplogReadContext<'_> {
             Self::Attempt(attempt) => attempt.read_exact(service, id, mode, idx, n).await,
             Self::Observed(observation) => {
                 service
-                    .read_exact_present(id, mode, idx, n, observation)
+                    .read_exact(id, mode, idx, n, Some(observation))
                     .await
             }
             Self::Opened(oplog) => oplog.read_exact(idx, n).await,
@@ -149,10 +149,9 @@ pub(crate) use epoch::{
 pub use extensions::{
     OplogOps, OplogPayloadDownloadError, OplogServiceOps, RawOplogPayloadDownloadError,
 };
-pub(crate) use open::OplogOpenPurpose;
 pub use open::{
     OpenContext, OpenOplogs, OplogCloseCompletion, OplogConstructor, OplogLifecycleGuard,
-    OplogShutdownHandle, PinnedReusableOplog,
+    OplogOpenPurpose, OplogShutdownHandle, PinnedReusableOplog,
 };
 pub use payload::{
     DurableStreamBatchBuilder, DurableStreamOplogRecord, IndexedReservedStartBuilder,
@@ -273,6 +272,10 @@ impl From<WorkerExecutorError> for CreateStagedError {
 /// - `MultiLayerOplogService` - a service that can be used to stack multiple oplog services on each
 ///    other. Old entries are moved down the stack based on configurable conditions.
 ///
+/// Read operations take an explicit observation context. `Some(observation)` reads the
+/// caller-selected indexed/archive source and observes every storage query without selecting
+/// authority again. `None` keeps the service's ordinary authority selection. Acquisition and
+/// opened-handle reads use [`OplogReadContext`] to choose that context or the opened handle.
 #[async_trait]
 pub trait OplogService: Debug + Send + Sync {
     /// Locks cold lifecycle operations for the entire logical oplog stack.
@@ -427,6 +430,7 @@ pub trait OplogService: Debug + Send + Sync {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        observation: Option<&AgentObservationSink>,
     ) -> Result<OplogIndex, UnreadableOplog>;
 
     /// The last index without panicking on a primary storage failure.
@@ -434,8 +438,9 @@ pub trait OplogService: Debug + Send + Sync {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        observation: Option<&AgentObservationSink>,
     ) -> Result<OplogIndex, UnreadableOplog> {
-        self.get_last_index(owned_agent_id, agent_mode).await
+        self.get_last_index(owned_agent_id, agent_mode, observation).await
     }
 
     /// The retention of the oplog of the agent: where its retained entries start; see
@@ -474,52 +479,6 @@ pub trait OplogService: Debug + Send + Sync {
         expected_epoch: ShardEpoch,
     ) -> Result<(), OplogError>;
 
-    /// Reads indexed/archive data under an authority selected by the caller, without selection.
-    async fn get_last_index_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        observation: &AgentObservationSink,
-    ) -> Result<OplogIndex, UnreadableOplog>;
-
-    async fn try_get_last_index_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        observation: &AgentObservationSink,
-    ) -> Result<OplogIndex, String>;
-
-    async fn read_source_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        idx: OplogIndex,
-        n: u64,
-        observation: &AgentObservationSink,
-    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog>;
-
-    async fn try_exists_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        observation: &AgentObservationSink,
-    ) -> Result<bool, String>;
-
-    async fn read_exact_present(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        idx: OplogIndex,
-        n: u64,
-        observation: &AgentObservationSink,
-    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        let entries = self
-            .read_source_present(id, mode, idx, n, observation)
-            .await?;
-        reader::exact_from_source(OplogReadSource::Other("selected present"), idx, n, entries)
-            .map_err(|error| UnreadableOplog::new(&id.agent_id, error))
-    }
-
     /// Reads exactly `n` contiguous entries starting at `idx`.
     async fn read_exact(
         &self,
@@ -527,6 +486,7 @@ pub trait OplogService: Debug + Send + Sync {
         agent_mode: AgentMode,
         idx: OplogIndex,
         n: u64,
+        observation: Option<&AgentObservationSink>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog>;
 
     /// Reads the part of the requested range physically present in this service.
@@ -539,8 +499,10 @@ pub trait OplogService: Debug + Send + Sync {
         agent_mode: AgentMode,
         idx: OplogIndex,
         n: u64,
+        observation: Option<&AgentObservationSink>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        self.read_exact(owned_agent_id, agent_mode, idx, n).await
+        self.read_exact(owned_agent_id, agent_mode, idx, n, observation)
+            .await
     }
 
     /// Checks whether the oplog exists in the oplog, without opening it
@@ -556,12 +518,8 @@ pub trait OplogService: Debug + Send + Sync {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
-    ) -> Result<bool, String> {
-        Ok(self
-            .exists(owned_agent_id, agent_mode)
-            .await
-            .map_err(|error| error.to_string())?)
-    }
+        observation: Option<&AgentObservationSink>,
+    ) -> Result<bool, String>;
 
     /// Scans the oplog for all workers belonging to the given component, in a paginated way.
     ///

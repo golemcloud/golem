@@ -237,24 +237,12 @@ pub trait WorkerService: Send + Sync {
         owned_agent_id: &OwnedAgentId,
     ) -> Result<Option<GetWorkerMetadataResult>, WorkerExecutorError>;
 
-    async fn get_for_acquisition(
-        &self,
-        id: &OwnedAgentId,
-        _attempt: &crate::services::oplog::OplogReadAttempt,
-    ) -> Result<Option<GetWorkerMetadataResult>, WorkerExecutorError> {
-        self.get(id).await
-    }
-
-    #[doc(hidden)]
     async fn get_with_attempt(
         &self,
         id: &OwnedAgentId,
-        attempt: Option<&crate::services::oplog::OplogReadAttempt>,
+        _attempt: Option<&crate::services::oplog::OplogReadAttempt>,
     ) -> Result<Option<GetWorkerMetadataResult>, WorkerExecutorError> {
-        match attempt {
-            Some(attempt) => self.get_for_acquisition(id, attempt).await,
-            None => self.get(id).await,
-        }
+        self.get(id).await
     }
 
     /// Enumerates the workers this executor must recover, per assigned shard.

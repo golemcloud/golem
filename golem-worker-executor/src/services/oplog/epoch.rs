@@ -91,15 +91,10 @@ pub(crate) async fn record_owning_epoch(
     .await;
     match outcome {
         Ok(claim) => {
-            epoch_record_verdict(&namespace, agent_id, Ok(()))
-                .expect("accepted epoch has no storage error");
+            record_oplog_epoch_fence(epoch_record_operation(&namespace), false);
             Ok(claim)
         }
-        Err(error) => match epoch_record_verdict(&namespace, agent_id, Err(error)) {
-            Ok(Some(fence)) => Err(fence),
-            Ok(None) => unreachable!("a refused epoch has no fence"),
-            Err(error) => unreachable!("a fenceable storage write failed without a fence: {error}"),
-        },
+        Err(refusal) => Err(record_refused_epoch(&namespace, agent_id, refusal)),
     }
 }
 
@@ -119,21 +114,32 @@ pub(crate) fn epoch_record_verdict(
     agent_id: &AgentId,
     outcome: Result<(), IndexedStorageError>,
 ) -> Result<Option<OplogFence>, IndexedStorageError> {
-    let svc_name = epoch_record_service(namespace);
-    let metric_op = match namespace {
-        IndexedStorageNamespace::CompressedOpLog { .. }
-        | IndexedStorageNamespace::BlobOplogManifest { .. } => "archive_record",
-        _ => "record",
-    };
     let refusal = match outcome {
         Ok(()) => {
-            record_oplog_epoch_fence(metric_op, false);
+            record_oplog_epoch_fence(epoch_record_operation(namespace), false);
             return Ok(None);
         }
         Err(refusal @ IndexedStorageError::Fenced { .. }) => refusal,
         Err(error) => return Err(error),
     };
-    record_oplog_epoch_fence(metric_op, true);
+    Ok(Some(record_refused_epoch(namespace, agent_id, refusal)))
+}
+
+fn epoch_record_operation(namespace: &IndexedStorageNamespace) -> &'static str {
+    match namespace {
+        IndexedStorageNamespace::CompressedOpLog { .. }
+        | IndexedStorageNamespace::BlobOplogManifest { .. } => "archive_record",
+        _ => "record",
+    }
+}
+
+fn record_refused_epoch(
+    namespace: &IndexedStorageNamespace,
+    agent_id: &AgentId,
+    refusal: IndexedStorageError,
+) -> OplogFence {
+    let svc_name = epoch_record_service(namespace);
+    record_oplog_epoch_fence(epoch_record_operation(namespace), true);
     let fence = OplogFence::refused(*agent_id, refusal);
     tracing::warn!(
         agent_id = %agent_id,
@@ -142,7 +148,7 @@ pub(crate) fn epoch_record_verdict(
         actual_epoch = ?fence.actual_epoch.map(|epoch| epoch.0),
         "Oplog opened at a stale shard epoch: the shard has a new owner"
     );
-    Ok(Some(fence))
+    fence
 }
 
 /// Records the verdict of an epoch-checked storage write: accepted, or refused because a newer

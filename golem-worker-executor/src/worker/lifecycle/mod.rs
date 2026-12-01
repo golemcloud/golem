@@ -562,14 +562,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
         let oplog_service = deps.oplog_service();
         let last_index = oplog_service
-            .get_last_index(owned_agent_id, agent_mode)
+            .get_last_index(owned_agent_id, agent_mode, None)
             .await?;
         let retention = oplog_service.retention(owned_agent_id, agent_mode).await?;
         let read = |index: OplogIndex| {
             let oplog_service = oplog_service.clone();
             async move {
                 oplog_service
-                    .read_exact(owned_agent_id, agent_mode, index, 1)
+                    .read_exact(owned_agent_id, agent_mode, index, 1, None)
                     .await?
                     .remove(&index)
                     .ok_or_else(|| {

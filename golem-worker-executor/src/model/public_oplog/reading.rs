@@ -207,7 +207,7 @@ pub async fn get_public_oplog_entry(
     claims: ClaimVisibility,
 ) -> Result<PublicOplogEntryWithIndex, WorkerExecutorError> {
     let last_index = oplog_service
-        .get_last_index(owned_agent_id, agent_mode)
+        .get_last_index(owned_agent_id, agent_mode, None)
         .await?;
     if oplog_index < OplogIndex::INITIAL || oplog_index > last_index {
         return Err(WorkerExecutorError::invalid_request(format!(
@@ -280,7 +280,7 @@ async fn read_public_oplog_chunk<B: ChunkBuilder>(
 ) -> Result<(PublicOplogChunk<B::Entry>, bool), WorkerExecutorError> {
     let initial_oplog_index = initial_oplog_index.max(OplogIndex::INITIAL);
     let last_index = oplog_service
-        .get_last_index(owned_agent_id, agent_mode)
+        .get_last_index(owned_agent_id, agent_mode, None)
         .await?;
     let page = retention.page(
         &owned_agent_id.agent_id,
@@ -335,7 +335,7 @@ async fn read_public_oplog_range<B: ChunkBuilder>(
     let raw_entries = match range {
         Some(range) => {
             oplog_service
-                .read_exact(owned_agent_id, agent_mode, range.start, range.count)
+                .read_exact(owned_agent_id, agent_mode, range.start, range.count, None)
                 .await?
         }
         None => BTreeMap::new(),
@@ -355,7 +355,7 @@ async fn read_public_oplog_range<B: ChunkBuilder>(
             entry
         } else {
             create = oplog_service
-                .read_exact(owned_agent_id, agent_mode, OplogIndex::INITIAL, 1)
+                .read_exact(owned_agent_id, agent_mode, OplogIndex::INITIAL, 1, None)
                 .await?;
             create.get(&OplogIndex::INITIAL).ok_or_else(|| {
                 WorkerExecutorError::unknown("standalone owner has no Create entry")
@@ -656,7 +656,7 @@ async fn scan_component_revision(
 ) -> Result<Option<ComponentRevision>, WorkerExecutorError> {
     let mut revision = retention.revision_before_start();
     let last_oplog_index = oplog_service
-        .get_last_index(owned_agent_id, agent_mode)
+        .get_last_index(owned_agent_id, agent_mode, None)
         .await?;
     // No entry is before `start`, or the oplog is empty.
     if start <= OplogIndex::INITIAL || !last_oplog_index.is_defined() {
@@ -671,7 +671,7 @@ async fn scan_component_revision(
         }
         let count = chunk.count.min(scan.remaining_entries());
         let entries = oplog_service
-            .read_exact(owned_agent_id, agent_mode, chunk.start, count)
+            .read_exact(owned_agent_id, agent_mode, chunk.start, count, None)
             .await?;
         revision = entries
             .values()
@@ -874,7 +874,7 @@ pub async fn get_public_oplog_range_page(
         }
     };
     let last_index = oplog_service
-        .get_last_index(owned_agent_id, agent_mode)
+        .get_last_index(owned_agent_id, agent_mode, None)
         .await?;
     let end = to.min(last_index);
     let empty = |next: Option<OplogCursor>, scan: OplogScan| PublicOplogRangePage {
@@ -1110,7 +1110,7 @@ pub async fn search_guest_oplog(
             let last_index = match last_oplog_index {
                 Some(last_index) => last_index,
                 None => oplog_service
-                    .get_last_index(owned_agent_id, agent_mode)
+                    .get_last_index(owned_agent_id, agent_mode, None)
                     .await
                     .map_err(|error| error.to_string())?,
             };
@@ -1220,7 +1220,7 @@ pub async fn oplog_page_start(
     match cursor {
         Some(cursor) => {
             let last_index = oplog_service
-                .get_last_index(owned_agent_id, agent_mode)
+                .get_last_index(owned_agent_id, agent_mode, None)
                 .await?;
             if cursor.next_oplog_index > last_index.as_u64() {
                 return Err(WorkerExecutorError::StaleCursor {

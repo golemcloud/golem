@@ -249,16 +249,8 @@ impl SealService {
                     "Deletion lease expired before tombstone publication".into(),
                 ));
             }
-            let seq = records
-                .iter()
-                .map(|record| record.key.seq)
-                .max()
-                .map(|seq| {
-                    seq.checked_add(1)
-                        .ok_or_else(|| maintenance("Deletion sequence exhausted"))
-                })
-                .transpose()?
-                .unwrap_or(0);
+            let seq = next_sequence(records.iter().map(|record| record.key.seq))
+                .ok_or_else(|| maintenance("Deletion sequence exhausted"))?;
             let tombstone = SealRecordKey {
                 agent_id: id.agent_id,
                 epoch,
@@ -300,10 +292,11 @@ impl SealService {
                 ));
             }
             if outcome == PutIfAbsent::Written
-                || matches!(
-                    read_record(self.blobs.as_ref(), id, mode, listed).await.map_err(maintenance)?,
-                    SealRecordBody::Deleted(ref stored) if stored.writer_nonce == body.writer_nonce
-                )
+                || read_deletion_record(self.blobs.as_ref(), id, mode, listed)
+                    .await
+                    .map_err(maintenance)?
+                    .writer_nonce
+                    == body.writer_nonce
             {
                 let timestamp: prost_types::Timestamp = listed.entry.last_modified_at.into();
                 let modified = UNIX_EPOCH

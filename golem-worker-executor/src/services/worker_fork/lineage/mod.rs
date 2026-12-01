@@ -71,7 +71,7 @@ impl LineageSource<'_> {
                 service,
                 owner,
                 mode,
-            } => service.read_exact(owner, *mode, index, count).await,
+            } => service.read_exact(owner, *mode, index, count, None).await,
         }
         .map_err(|error| error.error)
     }

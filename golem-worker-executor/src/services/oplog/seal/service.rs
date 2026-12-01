@@ -19,7 +19,7 @@ use crate::services::oplog::{
     CreateStagedError, DeletionOutcome, OplogError, OplogFence, OplogLifecycleGuard,
     OplogOpenPurpose,
 };
-use crate::services::promise::{RedisPromiseState, promise_namespace_of};
+use crate::services::promise::{RedisPromiseState, promise_index_from_key, promise_namespace_of};
 use crate::services::scheduler::SchedulerService;
 use crate::services::shard::ShardService;
 use crate::storage::indexed::{
@@ -176,10 +176,9 @@ impl SealService {
         let records = list_records(self.blobs.as_ref(), id, mode, "read_record").await?;
         match valid_record(&records) {
             Some(head) if matches!(head.key.kind, SealRecordKind::Sealed { .. }) => {
-                match read_record(self.blobs.as_ref(), id, mode, head).await? {
-                    SealRecordBody::Sealed(record) => Ok(Some(record)),
-                    SealRecordBody::Deleted(_) => unreachable!(),
-                }
+                read_sealed_record(self.blobs.as_ref(), id, mode, head)
+                    .await
+                    .map(Some)
             }
             _ => Ok(None),
         }
@@ -216,10 +215,9 @@ impl SealService {
         let Some(listed) = newest_seal_for_fingerprint(records, fingerprint) else {
             return Ok(None);
         };
-        match read_record(self.blobs.as_ref(), id, mode, listed).await? {
-            SealRecordBody::Sealed(record) => Ok(Some(record)),
-            SealRecordBody::Deleted(_) => unreachable!(),
-        }
+        read_sealed_record(self.blobs.as_ref(), id, mode, listed)
+            .await
+            .map(Some)
     }
 
     async fn record_for_moved_data(
@@ -326,6 +324,7 @@ impl SealService {
             creation,
             ownership,
             claim: Default::default(),
+            blobs: self.blobs.clone(),
         }
     }
 
@@ -355,7 +354,6 @@ impl SealService {
         id: &OwnedAgentId,
         attempt: &OplogReadAttempt,
     ) -> Result<bool, OplogArchiveError> {
-        assert_eq!(id, &attempt.id);
         if !attempt.reusable_is_live() {
             return Ok(false);
         }
@@ -377,7 +375,6 @@ impl SealService {
         fingerprint: AgentFingerprint,
         attempt: &OplogReadAttempt,
     ) -> Result<BTreeSet<OplogIndex>, WorkerExecutorError> {
-        assert_eq!(id, &attempt.id);
         let Some(ReadSelection::Present(present)) = attempt.source.get() else {
             return Ok(attempt
                 .record()
@@ -483,49 +480,27 @@ impl SealService {
             return present(Arc::new(AgentObservationSink::new())).await;
         }
         for _ in 0..self.indexed_retry.max_attempts.max(1) {
-            let observation = Arc::new(AgentObservationSink::new());
-            let result = present(observation.clone()).await;
-            let Some(before) = observation.first() else {
-                return result;
-            };
-            if !observation.is_stable() {
-                continue;
-            }
-            if before.has_data {
+            let attempt = self.read_attempt(id, mode, false, ReadOwnership::ReadOnly);
+            let result = present(attempt.observation.clone()).await;
+            if attempt.observation.first().is_none() {
                 return result;
             }
-            let record = match mode {
-                Some(mode) => self.record_in_mode(id, mode).await,
-                None => self.record(id).await,
-            };
-            if self.observe(id).await.map_err(&map_error)? != before {
-                continue;
-            }
-            let Some(record) = record.map_err(&map_error)? else {
-                return absent();
+            let record = match attempt.select_after_read(Some(self), false).await {
+                Ok(ReadSelection::Present(_)) => return result,
+                Ok(ReadSelection::Absent) => return absent(),
+                Ok(ReadSelection::Sealed(record)) => record,
+                Err(AuthoritySelectionError::Changed(_)) => continue,
+                Err(AuthoritySelectionError::Storage(error)) => return Err(map_error(error)),
             };
             let nonce = record.writer_nonce;
             let result = sealed(record).await;
-            if result.is_err() {
-                // Deletion or a new owner can retire the selected record and its chunks while
-                // a frozen reader is in flight. A failure belongs to that read only if the
-                // same record remains authoritative.
-                if self.observe(id).await.map_err(&map_error)? != before {
-                    continue;
-                }
-                let current = match mode {
-                    Some(mode) => self.record_in_mode(id, mode).await,
-                    None => self.record(id).await,
-                };
-                if self.observe(id).await.map_err(&map_error)? != before {
-                    continue;
-                }
-                if current
+            if result.is_err()
+                && !attempt
+                    .confirm_frozen_record(self, nonce)
+                    .await
                     .map_err(&map_error)?
-                    .is_none_or(|record| record.writer_nonce != nonce)
-                {
-                    continue;
-                }
+            {
+                continue;
             }
             return result;
         }
@@ -642,11 +617,14 @@ impl SealService {
             .into_iter()
             .flat_map(|mode| {
                 let manifests = (0..self.config.blob_storage_layers)
-                    .map(|level| (level, BTreeMap::new()))
+                    .map(|level| (level, Arc::from([])))
                     .collect();
-                let state = self
-                    .indexed_state(id, mode, &manifests)
-                    .expect("empty manifests serialize");
+                let state = AgentIndexedState {
+                    owned_agent_id: id.clone(),
+                    agent_mode: mode,
+                    compressed_layers: self.config.indexed_storage_layers.saturating_sub(1),
+                    manifests,
+                };
                 let mut namespaces = state.epoch_namespaces();
                 namespaces.push(state.marker_namespace());
                 namespaces
@@ -740,19 +718,6 @@ impl SealService {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) async fn unseal(
-        &self,
-        id: &OwnedAgentId,
-        epoch: ShardEpoch,
-    ) -> Result<(), WorkerExecutorError> {
-        let Some(record) = self.record_in_mode(id, AgentMode::Durable).await? else {
-            return Err(WorkerExecutorError::worker_not_found(id.agent_id));
-        };
-        self.unseal_record(id, epoch, &record, OplogOpenPurpose::Activation)
-            .await
-    }
-
     pub async fn unseal_record(
         &self,
         id: &OwnedAgentId,
@@ -840,25 +805,11 @@ impl SealService {
         }
     }
 
-    pub(crate) async fn prepare(
+    async fn snapshot_manifest(
         &self,
-        metadata: AgentMetadata,
-        epoch: ShardEpoch,
-    ) -> Result<Option<PendingSeal>, WorkerExecutorError> {
-        if !self.can_seal_mode(metadata.agent_mode) {
-            return Ok(None);
-        }
+        metadata: &AgentMetadata,
+    ) -> Result<Option<(SealManifest, AgentIndexedState)>, WorkerExecutorError> {
         let id = metadata.owned_agent_id();
-        let Some(deadline) = self.deadline(&id, epoch) else {
-            return Ok(None);
-        };
-        let valid_until_ms = u64::try_from(
-            deadline
-                .duration_since(UNIX_EPOCH)
-                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
-                .as_millis(),
-        )
-        .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
         let mut manifest = SealManifest::new();
         for level in 0..self.config.blob_storage_layers {
             let rows = self
@@ -907,6 +858,31 @@ impl SealService {
                 return Ok(None);
             }
         }
+        Ok(Some((manifest, state)))
+    }
+
+    pub(crate) async fn prepare(
+        &self,
+        metadata: AgentMetadata,
+        epoch: ShardEpoch,
+    ) -> Result<Option<PendingSeal>, WorkerExecutorError> {
+        if !self.can_seal_mode(metadata.agent_mode) {
+            return Ok(None);
+        }
+        let id = metadata.owned_agent_id();
+        let Some(deadline) = self.deadline(&id, epoch) else {
+            return Ok(None);
+        };
+        let valid_until_ms = u64::try_from(
+            deadline
+                .duration_since(UNIX_EPOCH)
+                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
+                .as_millis(),
+        )
+        .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+        let Some((manifest, state)) = self.snapshot_manifest(&metadata).await? else {
+            return Ok(None);
+        };
         let identity = self.indexed_identity(&id).await?;
         let observation = self.observe(&id).await?;
         let pinned = Self::pinned_fingerprint(identity, &observation)
@@ -917,7 +893,7 @@ impl SealService {
                 "Retired worker fingerprint differs from indexed authority",
             ));
         }
-        let mut records =
+        let records =
             list_records(self.blobs.as_ref(), &id, metadata.agent_mode, "prepare").await?;
         let previous = match pinned {
             Some(fingerprint) => {
@@ -952,54 +928,7 @@ impl SealService {
             .get_all_raw(promise_namespace_of(&id, record.metadata.fingerprint))
             .await
             .map_err(WorkerExecutorError::runtime)?;
-        let keys: BTreeSet<_> = fields.iter().map(|(key, _)| key.as_str()).collect();
-        for (key, bytes) in &fields {
-            let Some(base) = key.strip_suffix(":completed") else {
-                continue;
-            };
-            let Some(index) = base
-                .rsplit(':')
-                .next()
-                .and_then(|index| index.parse::<u64>().ok())
-            else {
-                continue;
-            };
-            if !keys.contains(base)
-                && !record
-                    .pending_promises
-                    .contains(&OplogIndex::from_u64(index))
-            {
-                continue;
-            }
-            if let RedisPromiseState::Complete(payload) =
-                decode(bytes).map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
-            {
-                record
-                    .completed_promises
-                    .entry(OplogIndex::from_u64(index))
-                    .or_insert(payload);
-            }
-        }
-        if record.metadata.agent_mode == AgentMode::Ephemeral {
-            for (key, _) in &fields {
-                if key.ends_with(":completed") {
-                    continue;
-                }
-                if let Some(index) = key
-                    .rsplit(':')
-                    .next()
-                    .and_then(|index| index.parse::<u64>().ok())
-                {
-                    let index = OplogIndex::from_u64(index);
-                    if !record.completed_promises.contains_key(&index) {
-                        record.pending_promises.insert(index);
-                    }
-                }
-            }
-            record
-                .pending_promises
-                .retain(|index| !record.completed_promises.contains_key(index));
-        }
+        Self::merge_moved_promises(&mut record, &fields)?;
         let rejected_snapshot_copy = self
             .kv
             .with_entity("oplog_seal", "snapshot_rejections", "rejected_snapshots")
@@ -1011,8 +940,67 @@ impl SealService {
             )
             .await
             .map_err(WorkerExecutorError::runtime)?;
+        Self::merge_moved_rejections(&mut record, rejected_snapshot_copy.as_deref())?;
+        let Some((key, listed_records)) = self
+            .publish_record(&record, records, deadline, valid_until_ms)
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.mark(&state, &record, superseded_marker).await?;
+        Ok(Some(PendingSeal {
+            record,
+            state,
+            key,
+            listed_records,
+            rejected_snapshot_copy,
+        }))
+    }
+
+    fn merge_moved_promises(
+        record: &mut SealRecord,
+        fields: &[(String, Bytes)],
+    ) -> Result<(), WorkerExecutorError> {
+        let keys: BTreeSet<_> = fields.iter().map(|(key, _)| key.as_str()).collect();
+        for (key, bytes) in fields {
+            let Some(base) = key.strip_suffix(":completed") else {
+                continue;
+            };
+            let Some(index) = promise_index_from_key(base) else {
+                continue;
+            };
+            if !keys.contains(base) && !record.pending_promises.contains(&index) {
+                continue;
+            }
+            if let RedisPromiseState::Complete(payload) =
+                decode(bytes).map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
+            {
+                record.completed_promises.entry(index).or_insert(payload);
+            }
+        }
+        if record.metadata.agent_mode == AgentMode::Ephemeral {
+            for (key, _) in fields {
+                if key.ends_with(":completed") {
+                    continue;
+                }
+                if let Some(index) = promise_index_from_key(key) {
+                    if !record.completed_promises.contains_key(&index) {
+                        record.pending_promises.insert(index);
+                    }
+                }
+            }
+            record
+                .pending_promises
+                .retain(|index| !record.completed_promises.contains_key(index));
+        }
+        Ok(())
+    }
+
+    fn merge_moved_rejections(
+        record: &mut SealRecord,
+        rejected_snapshot_copy: Option<&[u8]>,
+    ) -> Result<(), WorkerExecutorError> {
         let rejected = rejected_snapshot_copy
-            .as_deref()
             .map(deserialize::<Vec<OplogIndex>>)
             .transpose()
             .map_err(WorkerExecutorError::runtime)?;
@@ -1023,17 +1011,25 @@ impl SealService {
             &record.metadata.last_known_status,
             record.rejected_periodic_snapshots.iter().copied(),
         );
-        let mut seq = records
-            .iter()
-            .filter(|record| record.key.epoch == epoch)
-            .map(|record| record.key.seq)
-            .max()
-            .map(|seq| {
-                seq.checked_add(1)
-                    .ok_or_else(|| WorkerExecutorError::runtime("Seal sequence exhausted"))
-            })
-            .transpose()?
-            .unwrap_or(0);
+        Ok(())
+    }
+
+    async fn publish_record(
+        &self,
+        record: &SealRecord,
+        mut records: Vec<ListedSealRecord>,
+        deadline: SystemTime,
+        valid_until_ms: u64,
+    ) -> Result<Option<(SealRecordKey, Vec<ListedSealRecord>)>, WorkerExecutorError> {
+        let id = record.metadata.owned_agent_id();
+        let epoch = record.writer_epoch;
+        let mut seq = next_sequence(
+            records
+                .iter()
+                .filter(|record| record.key.epoch == epoch)
+                .map(|record| record.key.seq),
+        )
+        .ok_or_else(|| WorkerExecutorError::runtime("Seal sequence exhausted"))?;
         // A competing writer can only add a finite prefix under this lease. Every collision
         // consumes a sequence; an expired lease stops retries rather than extending the deadline.
         loop {
@@ -1047,7 +1043,7 @@ impl SealService {
                 kind: SealRecordKind::Sealed { valid_until_ms },
                 fingerprint: record.metadata.fingerprint,
             };
-            let bytes = serialize(&record).map_err(WorkerExecutorError::runtime)?;
+            let bytes = serialize(record).map_err(WorkerExecutorError::runtime)?;
             let outcome = self
                 .blobs
                 .with("oplog_seal", "write_record")
@@ -1075,47 +1071,53 @@ impl SealService {
                 return Ok(None);
             }
             if outcome == PutIfAbsent::AlreadyExists {
-                let stored =
-                    read_record(self.blobs.as_ref(), &id, record.metadata.agent_mode, listed)
-                        .await?;
-                if !matches!(stored, SealRecordBody::Sealed(ref stored) if stored.writer_nonce == record.writer_nonce)
-                {
-                    seq = records
-                        .iter()
-                        .filter(|record| record.key.epoch == epoch)
-                        .map(|record| record.key.seq)
-                        .max()
-                        .unwrap_or(seq)
-                        .checked_add(1)
-                        .ok_or_else(|| WorkerExecutorError::runtime("Seal sequence exhausted"))?;
+                let stored = read_sealed_record(
+                    self.blobs.as_ref(),
+                    &id,
+                    record.metadata.agent_mode,
+                    listed,
+                )
+                .await?;
+                if stored.writer_nonce != record.writer_nonce {
+                    seq = next_sequence(
+                        records
+                            .iter()
+                            .filter(|record| record.key.epoch == epoch)
+                            .map(|record| record.key.seq)
+                            .chain(std::iter::once(seq)),
+                    )
+                    .ok_or_else(|| WorkerExecutorError::runtime("Seal sequence exhausted"))?;
                     continue;
                 }
             }
-            retry_storage_op_fenceable(
-                &self.indexed_retry,
-                "mark_sealed",
-                &id.storage_key(),
-                || {
-                    self.indexed.mark_sealed(
-                        "oplog_seal",
-                        "mark",
-                        &state,
-                        epoch,
-                        record.metadata.fingerprint,
-                        superseded_marker,
-                    )
-                },
-            )
-            .await
-            .map_err(|error| Self::indexed_error(&id, error))?;
-            return Ok(Some(PendingSeal {
-                record,
-                state,
-                key,
-                listed_records: records,
-                rejected_snapshot_copy,
-            }));
+            return Ok(Some((key, records)));
         }
+    }
+
+    async fn mark(
+        &self,
+        state: &AgentIndexedState,
+        record: &SealRecord,
+        superseded_marker: Option<crate::storage::indexed::SealMarker>,
+    ) -> Result<(), WorkerExecutorError> {
+        let id = &state.owned_agent_id;
+        retry_storage_op_fenceable(
+            &self.indexed_retry,
+            "mark_sealed",
+            &id.storage_key(),
+            || {
+                self.indexed.mark_sealed(
+                    "oplog_seal",
+                    "mark",
+                    state,
+                    record.writer_epoch,
+                    record.metadata.fingerprint,
+                    superseded_marker,
+                )
+            },
+        )
+        .await
+        .map_err(|error| Self::indexed_error(id, error))
     }
 
     pub(crate) async fn remove_moved_copies(
@@ -1159,15 +1161,8 @@ impl SealService {
         for (key, _) in &fields {
             if let Some(base) = key.strip_suffix(":completed")
                 && !keys.contains(base)
-                && !base
-                    .rsplit(':')
-                    .next()
-                    .and_then(|index| index.parse::<u64>().ok())
-                    .is_some_and(|index| {
-                        record
-                            .pending_promises
-                            .contains(&OplogIndex::from_u64(index))
-                    })
+                && !promise_index_from_key(base)
+                    .is_some_and(|index| record.pending_promises.contains(&index))
             {
                 self.kv
                     .with("oplog_seal", "remove_orphan_promise")

@@ -28,6 +28,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let mut cleanup = self.owner_cleanup.lock().await;
         let instance = self.instance.lock().await;
         instance.ensure_not_deleting()?;
+        self.finish_seal_retirement(instance, &mut cleanup).await
+    }
+
+    async fn finish_seal_retirement(
+        self: &Arc<Self>,
+        instance: tokio::sync::MutexGuard<'_, WorkerLifecycle>,
+        cleanup: &mut OwnerCleanupState,
+    ) -> Result<(), WorkerExecutorError> {
         self.state_actor.retire_for_seal();
         self.owner_retirement_requested.cancel();
         self.durable_stream_producer.fence();
@@ -77,26 +85,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             self.state_actor.wait_for_seal_idle();
             return Ok(SealAdmission::WaitForIdle);
         }
-        self.state_actor.retire_for_seal();
-        self.owner_retirement_requested.cancel();
-        self.durable_stream_producer.fence();
-        drop(instance);
-
-        let forwarding = downcast_oplog::<ForwardingOplog>(&self.oplog);
-        let quiesced = self
-            .quiesce_for_owner_retirement(None, forwarding.as_deref())
-            .await;
-        self.remove_from_active_agents().await;
-        // Capture only after the actors have completed their FIFO drain. Stop every oplog layer
-        // even if quiescence failed, so this generation cannot be reacquired on the next attempt.
-        let stopped = self
-            .oplog
-            .stop_and_wait()
-            .await
-            .map_err(WorkerExecutorError::runtime);
-        *cleanup = OwnerCleanupState::Retired;
-        quiesced?;
-        stopped?;
+        self.finish_seal_retirement(instance, &mut cleanup).await?;
         if self.oplog.fence().is_some() {
             return Err(WorkerExecutorError::ShardingNotReady);
         }

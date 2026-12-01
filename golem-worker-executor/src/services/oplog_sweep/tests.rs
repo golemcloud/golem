@@ -1433,6 +1433,7 @@ async fn a_quiet_ephemeral_layer_is_archived_on_the_second_tick() {
             AgentMode::Ephemeral,
             OplogIndex::INITIAL,
             3,
+            None,
         )
         .await
         .unwrap();
