@@ -879,6 +879,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             )
             .await
         {
+            // `ensure_not_failed` gives `RecoveryRequired` only for a read of the owner's error
+            // history that failed for a time. That read is no outcome.
+            if matches!(error, WorkerExecutorError::RecoveryRequired { .. }) {
+                return Err(error);
+            }
             return Ok(LookupResult::Complete(Err(error)));
         }
         Ok(result)

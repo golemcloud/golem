@@ -302,7 +302,7 @@ async fn a_guest_read_of_an_unreadable_foreign_oplog_is_the_error_of_the_call(
 
     let executor = start_with_overrides(deps, &context, overrides()).await?;
     let assert_names_the_entry = |error: &str| {
-        let target_text = as_debug_text(&format!("The oplog of {} failed", target_id.agent_id));
+        let target_text = as_debug_text(&format!("oplog of {} is unreadable", target_id.agent_id));
         assert!(
             error.contains(&target_text)
                 && error.contains(&format!(
