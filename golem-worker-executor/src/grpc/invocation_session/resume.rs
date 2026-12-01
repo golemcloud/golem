@@ -173,7 +173,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     .invocation
                     .target_component_revision;
                 let (input_schema, input_element_types) =
-                    resumed_input_schema(&acceptance.prepared)?;
+                    resumed_input_schema(&acceptance.prepared)
+                        .map_err(|error| error.at(acceptance.prepared_index))?;
                 acceptance.streams = acceptance.streams.clone().with_input_schema(
                     Arc::new(input_schema),
                     component_revision,

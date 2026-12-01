@@ -242,11 +242,11 @@ executor took over, and no record at all refuses too. An append only buffers, so
 `commit_oplog_and_update_state` and `add_and_commit_oplog` surface the refusal rather than
 swallowing it, so a refused `PendingAgentInvocation` commit is not acknowledged as accepted and a
 refused `AgentInvocationFinished` commit is not published to waiters. The first refusal latches:
-every later add or commit on that handle is refused locally, without reaching storage, and the
-agent is retired for its lost shard instead of retried. The refusal travels as a typed error
-(`OplogError::Fenced`, `StreamStoreError::Fenced`, `SessionError::Fenced`,
-`WorkerExecutorError::OplogFenced`) to whoever acts on it; nothing re-reads the latch to
-reinterpret a failure that already happened.
+every later add, commit and flush on that handle is refused locally, without reaching storage, a
+later prefix drop does nothing, and the agent is retired for its lost shard instead of retried.
+The refusal travels as a typed error (`OplogError::Fenced`, `StreamStoreError::Fenced`,
+`SessionError::Fenced`, `WorkerExecutorError::OplogFenced`) to whoever acts on it; nothing
+re-reads the latch to reinterpret a failure that already happened.
 
 The shared direct and accessor durable-call start paths commit `WriteRemote` with
 `CommitLevel::DurableOnly` after appending the actual `Start` and before returning the session
@@ -264,7 +264,24 @@ which writes only through the compressed archive levels. The blob archive layer 
 through its manifest in indexed storage, since blob storage has no conditional write. One write
 stays outside the fence: blob uploads of large payloads.
 
-`worker/state_actor.rs::commit_and_update_state` samples the appended tip before its explicit
+A primary oplog read returns a decode error as `UnreadableOplog`, as an archive read does. A missing, unknown or unsupported codec version never means that an entry is absent. The diagnostic gives the agent ID, the entry index and the decode cause. It does not show the payload. A permanent failure of the agent's own history becomes `OplogFailed`. It fails only the agent of the oplog: the agent records its `Recovery` error and gets the `Failed` status. The stored entries stay as they are. A permanent failure of another agent's history is the error of the call that made the read. A temporary storage failure becomes `RecoveryRequired`, and the agent tries again later. `OplogReadError::is_transient()` is the only rule that separates the two kinds. This is also true during stream-index lineage discovery and scratch refolding. A suffix payload read failure returns typed `UnreadableOplog` instead of triggering full lineage discovery. When a commit report cannot read its missing prefix, it keeps the report watermark and clears the retained batches. The next report reads the whole unreported range, including the explicit commit. When a stream-index cache row does not decode, the reader rebuilds it from the oplog. When another writer wins the publication, the reader takes another snapshot and repairs it if necessary. Status reconstruction discards a cached baseline whose processor delivery snapshot does not decode. An unreadable delivery snapshot in retained oplog history gives `UnreadableOplog` with the index of its checkpoint.
+
+A commit report can fail after storage or ordered writer handoff succeeded. Then the status actor answers the receipt as committed and returns `Unreadable` to the full transaction. Before it returns, it detaches the status and waits until the flusher invalidates its baseline. Admission repairs that status before it checks a key, so a retry cannot append a second `PendingAgentInvocation` for stored work that the failed report did not include. `Fenced` and `ArchiveWrite` refuse the receipt.
+
+On the durable primary oplog, `ReportOnly` reports the earlier commits and does not store the buffered tail. On an ephemeral oplog it returns an empty report.
+
+`AppendInvocationIfVersion` keeps a refusal before storage apart from
+`InvocationAppendOutcome::Appended(StoredAppend::Unreported)`, which follows the append and
+commit of the job itself. After it releases its guards, the immediate admission owner requests a
+normal startup for the stored work and reports the read error. A scheduled admission registers
+the wake at the stored deadline instead. Scheduled delivery repairs a detached status before it
+decides whether the key is still pending. If the repair fails, the wake stays retryable.
+
+Lazy hydration of a `Finished` result keeps a backend error apart from a corrupt payload, names the requested agent and the terminal index, and leaves the result lazy when it fails. Revert preflight computes its deletion mask before it hydrates retained payloads, including processor delivery snapshots. A corrupt nested delivery in the deleted suffix does not reject a warm revert, but corruption in retained history does. An unreadable outer entry can fail the revert before preflight has a decoded history.
+
+An older invocation result can need the persisted result index to catch up from the oplog. A permanent read failure returns `OplogFailed`. A temporary failure, or an index that is still unavailable, returns `RecoveryRequired`. These are lookup errors, not a recorded failure of the invocation. The invocation loop takes the recovery path of the agent and does not withdraw the queued key as a duplicate. A permanent failure records the `Recovery` error that fails the agent. An unreadable execution configuration in a retained attachment or preparation reports its oplog index and version, not an idempotency conflict. A failed read of a local session ends that stream maintenance pass.
+
+`worker/state_actor/mod.rs::commit_and_update_state` samples the appended tip before its explicit
 commit and ignores receipt entries already folded into the published status. Primary/ephemeral
 threshold flushes and replica waits commit outside an explicit commit. After such a commit the
 primary oplog calls its auto-commit listener (`Oplog::set_auto_commit_listener`, held weakly),
@@ -1694,10 +1711,10 @@ owner leaves by:
   reopened on this executor at the new epoch: by that recovery if it was in the running-workers
   index, otherwise by its next invocation. The recovery waits for a live lease.
 - **Oplog epoch fence.** A durable agent's primary oplog asserts the epoch it was opened at
-  whenever it appends or deletes entries, inside the storage transaction, on every indexed-storage backend (a Lua
-  script on Redis, `FOR UPDATE` on Postgres, the single-connection write pool on SQLite, a held
-  entry lock in memory; `storage/indexed/*.rs`, surfaced through `services/oplog/primary.rs`). The
-  shard manager mints a new, higher epoch for each new owner, including a restarted executor
+  whenever it appends or deletes entries. Each indexed-storage backend checks the epoch together
+  with the write. PostgreSQL uses `FOR UPDATE`, SQLite uses `BEGIN IMMEDIATE` write transactions,
+  and memory storage holds an entry lock. See `storage/indexed/` and `services/oplog/primary/`.
+  The shard manager mints a new, higher epoch for each new owner, including a restarted executor
   process at registration, so a write from an executor that has lost the shard is refused rather
   than written (`OplogError::Fenced` / `OplogFence`, carrying the asserted and, when known, the
   stored epoch). This protects an assignment change this executor has not yet heard about, and a
@@ -1747,8 +1764,8 @@ owner leaves by:
   includes a held index reported to a repeated attempt, since the attempt before it may have
   been sent. Such an append is checked against the manifest: if this attempt's entry landed, or
   another attempt listed a chunk holding the same entries, it counts as stored, and otherwise it
-  is a maintenance failure to retry. On Redis a manifest append is sent once, as a primary oplog
-  insert is, so that a lost reply is reported as a failure and not answered by a second run.
+  is a maintenance failure to retry. PostgreSQL and SQLite store oplogs and their epoch records. Redis holds only cache namespaces and cannot hold indexed storage or persistent key-value data. Losing Redis does not remove agent state.
+  Do not use a SQLite cache with `KVStoreSqlite` blob storage. This combination can store durable blobs in the cache database.
   Reads, lengths and scans go through the manifest, never a directory listing. A trim removes
   the manifest entries first and deletes their objects after, and never deletes the agent's
   directory, which is recursive and unfenced. An object no manifest lists is left behind by a

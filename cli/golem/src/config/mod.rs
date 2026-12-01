@@ -62,9 +62,10 @@ use golem_shard_manager::config::ShardManagerConfig;
 use golem_worker_executor::services::golem_config::{
     AgentWebhooksServiceConfig, EnvironmentStateServiceConfig, FilesystemStorageConfig,
     FilesystemStorageMode, GolemConfig as WorkerExecutorConfig, IndexedStorageConfig,
-    IndexedStorageKVStoreMultiSqliteConfig, IndexedStoragePostgresConfig, KeyValueStorageConfig,
-    KeyValueStorageInnerConfig, KeyValueStorageMultiSqliteConfig, KeyValueStoragePostgresConfig,
-    SchedulerStorageConfig, SchedulerStoragePostgresConfig,
+    IndexedStorageKVStoreMultiSqliteConfig, IndexedStoragePostgresConfig,
+    KeyValueStorageCacheConfig, KeyValueStorageConfig, KeyValueStorageInnerConfig,
+    KeyValueStorageMultiSqliteConfig, KeyValueStoragePostgresConfig, SchedulerStorageConfig,
+    SchedulerStoragePostgresConfig,
 };
 use golem_worker_service::config::{
     DEFAULT_POSTGRES_SESSION_STORE_SCHEMA, PostgresSessionStoreConfig, RouteResolverConfig,
@@ -493,7 +494,7 @@ impl GolemServerConfig {
             KeyValueStorageInnerConfig::Sqlite(sqlite) => sqlite_inside(sqlite),
             KeyValueStorageInnerConfig::MultiSqlite(config) => inside(&config.root_dir),
             KeyValueStorageInnerConfig::InMemory(_) => true,
-            KeyValueStorageInnerConfig::Redis(_) | KeyValueStorageInnerConfig::Postgres(_) => false,
+            KeyValueStorageInnerConfig::Postgres(_) => false,
         };
         let blob_storage_inside = |blob_storage: &BlobStorageConfig| match blob_storage {
             BlobStorageConfig::LocalFileSystem(config) => inside(&config.root),
@@ -541,9 +542,15 @@ impl GolemServerConfig {
                     KeyValueStorageConfig::MultiSqlite(config) => inside(&config.root_dir),
                     KeyValueStorageConfig::InMemory(_) => true,
                     KeyValueStorageConfig::NamespaceRouted(config) => {
-                        key_value_inside(&config.cache) && key_value_inside(&config.persistent)
+                        let cache_inside = match &config.cache {
+                            KeyValueStorageCacheConfig::Redis(_) => false,
+                            KeyValueStorageCacheConfig::Storage(storage) => {
+                                key_value_inside(storage)
+                            }
+                        };
+                        cache_inside && key_value_inside(&config.persistent)
                     }
-                    KeyValueStorageConfig::Redis(_) | KeyValueStorageConfig::Postgres(_) => false,
+                    KeyValueStorageConfig::Postgres(_) => false,
                 },
             ),
             (
@@ -842,18 +849,19 @@ pub fn check_litestream_config(args: &RunArgs) -> anyhow::Result<()> {
         KeyValueStorageConfig::Postgres(_) => Some("worker_executor.key_value_storage"),
         KeyValueStorageConfig::NamespaceRouted(stores) => [
             (
-                &stores.cache,
+                matches!(
+                    stores.cache,
+                    KeyValueStorageCacheConfig::Storage(KeyValueStorageInnerConfig::Postgres(_))
+                ),
                 "worker_executor.key_value_storage.config.cache",
             ),
             (
-                &stores.persistent,
+                matches!(stores.persistent, KeyValueStorageInnerConfig::Postgres(_)),
                 "worker_executor.key_value_storage.config.persistent",
             ),
         ]
         .into_iter()
-        .find_map(|(store, path)| {
-            matches!(store, KeyValueStorageInnerConfig::Postgres(_)).then_some(path)
-        }),
+        .find_map(|(postgres, path)| postgres.then_some(path)),
         _ => None,
     };
     let postgres = [

@@ -26,7 +26,12 @@ import { parseUuid, uuidToString } from "golem:core/types@2.0.0"
 import { parseJsonValue, stringifyJsonValue } from "../schema-model/json.js"
 
 export type JsonValue =
-  null | boolean | number | string | JsonValue[] | { readonly [key: string]: JsonValue }
+  | null
+  | boolean
+  | number
+  | string
+  | JsonValue[]
+  | { readonly [key: string]: JsonValue }
 export interface RenderIssue {
   readonly path: ReadonlyArray<string | number>
   readonly message: string

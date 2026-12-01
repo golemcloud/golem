@@ -1734,7 +1734,7 @@ async fn session_value_maps_canonical_indices_to_binding_local_transport_ids() {
         .encode_to_vec(),
         stream_mappings: mappings.iter().map(StreamBindingRecord::foreign).collect(),
     };
-    let value = SessionValue::from_persisted(&producer, record.clone())
+    let value = SessionValue::from_persisted(&producer, OplogIndex::from_u64(29), record.clone())
         .await
         .unwrap();
     assert_eq!(
@@ -1767,10 +1767,20 @@ async fn session_value_maps_canonical_indices_to_binding_local_transport_ids() {
         result: reference(2).encode_to_vec(),
         ..record
     };
+    let error = SessionValue::from_persisted(&producer, OplogIndex::from_u64(29), invalid)
+        .await
+        .expect_err("a result that names an unmapped handle is corrupt history");
+    let SessionError::Unreadable(unreadable) = error else {
+        panic!("a corrupt stored result must fail its agent, got {error:?}");
+    };
+    assert_eq!(unreadable.agent_id, identity.agent_id);
+    assert!(!unreadable.is_transient());
     assert!(
-        SessionValue::from_persisted(&producer, invalid)
-            .await
-            .is_err()
+        unreadable
+            .error
+            .to_string()
+            .contains("invalid durable invocation result at oplog index 29: "),
+        "{unreadable}"
     );
 }
 
@@ -1842,7 +1852,7 @@ async fn unattributed_native_tool_client_result_stays_in_its_session_journal() {
     ));
     let reloaded = StreamSession::new(
         producer,
-        oplog,
+        oplog.clone(),
         StreamRegistrationInvocation::Local(identity.invocation.idempotency_key),
         [],
     );
@@ -1850,6 +1860,18 @@ async fn unattributed_native_tool_client_result_stays_in_its_session_journal() {
         reloaded.resolve_remote_result(&reference).await.unwrap(),
         value
     );
+    // Session completion reads the result through the session's result position.
+    let OplogEntry::StreamSession { record, .. } = oplog.read(reference.index).await.unwrap()
+    else {
+        panic!("the remote result reference must name a session record");
+    };
+    let StreamSessionRecord::RemoteResult(recorded) = oplog.download_payload(record).await.unwrap()
+    else {
+        panic!("the remote result reference must name a RemoteResult record");
+    };
+    let result = local_result(&reloaded).await.unwrap().unwrap();
+    assert_eq!(result.value, recorded.result);
+    assert_eq!(result.stream_bindings, recorded.stream_mappings);
 }
 
 #[async_trait::async_trait]

@@ -417,7 +417,7 @@ password = ""
 port = 5432
 username = "golem"
 
-## Generated from example config: with redis indexed_storage and s3 blob storage
+## Generated from example config: with s3 blob storage
 # [advanced.worker_executor]
 # bind_address = "0.0.0.0"
 # http_port = 8082
@@ -560,23 +560,12 @@ username = "golem"
 # max_total_connections = 200
 #
 # [advanced.worker_executor.indexed_storage]
-# type = "Redis"
+# type = "Sqlite"
 #
 # [advanced.worker_executor.indexed_storage.config]
-# database = 0
-# host = "localhost"
-# key_prefix = ""
-# pool_size = 8
-# port = 6380
-# tls = false
-# tracing = false
-#
-# [advanced.worker_executor.indexed_storage.config.retries]
-# max_attempts = 5
-# max_delay = "2s"
-# max_jitter_factor = 0.15
-# min_delay = "100ms"
-# multiplier = 2.0
+# database = "../data/worker-executor-indexed-storage.db"
+# foreign_keys = false
+# max_connections = 10
 #
 # [advanced.worker_executor.indexed_storage_retry]
 # max_attempts = 3
@@ -593,9 +582,34 @@ username = "golem"
 # recent_capacity = 1024
 #
 # [advanced.worker_executor.key_value_storage]
-# type = "InMemory"
+# type = "NamespaceRouted"
 #
-# [advanced.worker_executor.key_value_storage.config]
+# [advanced.worker_executor.key_value_storage.config.cache]
+# type = "Redis"
+#
+# [advanced.worker_executor.key_value_storage.config.cache.config]
+# database = 0
+# host = "localhost"
+# key_prefix = ""
+# pool_size = 8
+# port = 6380
+# tls = false
+# tracing = false
+#
+# [advanced.worker_executor.key_value_storage.config.cache.config.retries]
+# max_attempts = 5
+# max_delay = "2s"
+# max_jitter_factor = 0.15
+# min_delay = "100ms"
+# multiplier = 2.0
+#
+# [advanced.worker_executor.key_value_storage.config.persistent]
+# type = "Sqlite"
+#
+# [advanced.worker_executor.key_value_storage.config.persistent.config]
+# database = "../data/worker-executor-key-value-storage.db"
+# foreign_keys = false
+# max_connections = 10
 #
 # [advanced.worker_executor.key_value_storage_retry]
 # max_attempts = 15

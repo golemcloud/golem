@@ -14371,6 +14371,7 @@ components:
           type: string
         toolGuestNames:
           type: object
+          default: {}
           additionalProperties:
             type: string
     ComponentProvisionConfig:

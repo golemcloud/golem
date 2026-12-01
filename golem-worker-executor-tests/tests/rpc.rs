@@ -5969,10 +5969,10 @@ async fn session_failure_causes_survive_executor_restart(
                 assert!(
                     matches!(
                         &lookup,
-                        LookupResult::Complete(Err(WorkerExecutorError::InvocationFailed {
+                        Ok(LookupResult::Complete(Err(WorkerExecutorError::InvocationFailed {
                             error: golem_common::model::oplog::AgentError::EphemeralCannotSuspend(error),
                             ..
-                        })) if error.reason == "suspended while an invocation was active"
+                        }))) if error.reason == "suspended while an invocation was active"
                     ),
                     "{lookup:?}"
                 );
