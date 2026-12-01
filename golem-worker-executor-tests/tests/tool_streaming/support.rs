@@ -48,15 +48,18 @@ use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::environment_state::{
     EnvironmentStateService, ToolDiscoveryError,
 };
+use golem_worker_executor::services::golem_config::GolemConfig;
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, PromiseCheckpoint, PromiseCheckpointServer, TestContext,
-    TestExecutorOverrides, TestWorkerExecutor, ToolDeployment, WorkerExecutorTestDependencies,
-    native_streaming_tool_metadata, start_with_overrides,
+    CrashCheckpointServer, LastUniqueId, PrecompiledComponent, PromiseCheckpoint,
+    PromiseCheckpointServer, TestContext, TestExecutorOverrides, TestWorkerExecutor,
+    ToolDeployment, WorkerExecutorTestDependencies, native_streaming_tool_metadata,
+    start_with_overrides,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 /// Starts an executor with agent sockets enabled. The Rust tool streaming fixtures park at crash
 /// checkpoints and count trap attempts over raw TCP connections to the test.
@@ -965,6 +968,61 @@ pub(super) const ENTITY_INVOKE_FN: &str = "golem::entity::invoke";
 
 /// The host function that writes one chunk of a tool's output stream.
 pub(super) const TOOL_OUTPUT_WRITE_FN: &str = "golem::tool::streams::tool-output-writer::write";
+
+/// The host function that generates a durable idempotency key.
+pub(super) const IDEMPOTENCY_KEY_FN: &str = "golem::api::generate_idempotency-key";
+
+/// How long a held failure election or reconstruction validation must keep the future that
+/// waits for it pending.
+pub(super) const ELECTION_PENDING_WINDOW: Duration = Duration::from_millis(250);
+
+/// How long the executor waits before it retries a memory acquisition in the attachment-pressure
+/// tests.
+pub(super) const ATTACHMENT_ACQUIRE_RETRY_DELAY: Duration = Duration::from_millis(25);
+
+/// Limits tool attachments to `max_attachment_bytes` and gives the executor a memory pool of
+/// exactly `pool_bytes`, which only the agents' memory requirements fill, with a retry delay of
+/// [`ATTACHMENT_ACQUIRE_RETRY_DELAY`].
+pub(super) fn configure_attachment_pool(
+    config: &mut GolemConfig,
+    max_attachment_bytes: usize,
+    pool_bytes: u64,
+) {
+    config.limits.max_tool_attachment_bytes = max_attachment_bytes;
+    config.memory.system_memory_override = Some(pool_bytes);
+    config.memory.worker_memory_ratio = 1.0;
+    config.memory.component_size_coefficient = 0.0;
+    config.memory.acquire_retry_delay = ATTACHMENT_ACQUIRE_RETRY_DELAY;
+}
+
+/// The agent environment that connects the provider to `provider` (prefix `PROVIDER`) and the
+/// caller to `caller` (prefix `CALLER`).
+pub(super) fn provider_and_caller_env(
+    provider: &CrashCheckpointServer,
+    caller: &CrashCheckpointServer,
+) -> HashMap<String, String> {
+    provider
+        .agent_env("PROVIDER")
+        .into_iter()
+        .chain(caller.agent_env("CALLER"))
+        .collect()
+}
+
+/// Asserts that no transient stream identity (attachment, endpoint or resource key) appears in
+/// the serialized oplog. `context` names the oplog in the failure message.
+pub(super) fn assert_no_transient_stream_identity(
+    oplog: &[PublicOplogEntryWithIndex],
+    context: &str,
+) -> anyhow::Result<()> {
+    let serialized = serde_json::to_string(oplog)?;
+    for forbidden in ["attachment-id", "endpoint-id", "resource-key"] {
+        assert!(
+            !serialized.contains(forbidden),
+            "transient stream identity `{forbidden}` must not be durable: {context}"
+        );
+    }
+    Ok(())
+}
 
 /// A retry policy of `max_attempts` attempts with a delay of 1 ms and no jitter.
 pub(super) fn fast_retry(max_attempts: u32) -> RetryConfig {

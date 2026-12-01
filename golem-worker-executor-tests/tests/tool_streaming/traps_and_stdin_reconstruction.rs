@@ -16,10 +16,10 @@
 //! large and retained tool output across crashes, restarts and forks.
 
 use super::support::{
-    CALLER_AGENT_TYPE, ENTITY_INVOKE_FN, RustProviderFixture, StreamEvidence, TOOL_OUTPUT_WRITE_FN,
-    assert_evidence, assert_no_active_tool_work, extracted_metadata, fast_retry, is_start_of,
-    reach_awaiting_promise, rust_provider_deployment, wait_for_active_tool_operations,
-    wait_for_promise_checkpoint_to_await,
+    CALLER_AGENT_TYPE, ELECTION_PENDING_WINDOW, ENTITY_INVOKE_FN, RustProviderFixture,
+    StreamEvidence, TOOL_OUTPUT_WRITE_FN, assert_evidence, assert_no_active_tool_work,
+    extracted_metadata, fast_retry, is_start_of, reach_awaiting_promise, rust_provider_deployment,
+    wait_for_active_tool_operations, wait_for_promise_checkpoint_to_await,
 };
 use super::*;
 use crate::agent::invoke_and_await_agent_by_id;
@@ -56,8 +56,6 @@ const DIAGNOSTIC_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const VICTIM_GROWTH_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a large stream may take to finish after its last crash.
 const RECOVERED_STREAM_TIMEOUT: Duration = Duration::from_secs(120);
-/// How long a failed stdin receipt must stay pending while the owner's failure election is held.
-const ELECTION_PENDING_WINDOW: Duration = Duration::from_millis(250);
 /// How often a sleeping oplog or load-count wait reads again.
 const OPLOG_POLL_INTERVAL: Duration = Duration::from_millis(10);
 

@@ -16,9 +16,9 @@
 //! the Rust provider and caller fixtures, live and across crashes and restarts.
 
 use super::support::{
-    ATTACHMENT_PRESSURE_TEST_PERMIT, CALLER_AGENT_TYPE, ENTITY_INVOKE_FN,
-    RUST_MIDDLEWARE_RECORDED_NAME, ReorderedToolActivationService, RustProviderFixture,
-    StreamEvidence, TOOL_OUTPUT_WRITE_FN, assert_cancelled_open_call_history,
+    ATTACHMENT_ACQUIRE_RETRY_DELAY, ATTACHMENT_PRESSURE_TEST_PERMIT, CALLER_AGENT_TYPE,
+    ENTITY_INVOKE_FN, RUST_MIDDLEWARE_RECORDED_NAME, ReorderedToolActivationService,
+    RustProviderFixture, StreamEvidence, TOOL_OUTPUT_WRITE_FN, assert_cancelled_open_call_history,
     assert_each_invocation_finished_once, assert_evidence, describe_public_entry,
     empty_middleware_parameters, extracted_metadata, install_middleware_chain, is_start_of,
     native_deployment_state, native_streaming_definition, nearest_entity_body,
@@ -84,7 +84,6 @@ const NATIVE_TIMER_TIMEOUT: Duration = Duration::from_secs(45);
 const ATTACHMENT_POOL_BYTES: u64 = 128 * 1024 * 1024;
 /// The size of each output of the native attachment-upgrade test.
 const NATIVE_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
-const ATTACHMENT_ACQUIRE_RETRY_DELAY: Duration = Duration::from_millis(25);
 
 /// The values the MCP upstream receives in a cancelled-MCP-body run, in order.
 const CANCELLED_MCP_REQUESTS: [&str; 3] = [

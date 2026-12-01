@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use super::support::{
-    ENTITY_INVOKE_FN, describe_public_entry, incomplete_starts_before, is_start_of,
-    start_with_agent_sockets,
+    ENTITY_INVOKE_FN, IDEMPOTENCY_KEY_FN, describe_public_entry, incomplete_starts_before,
+    is_start_of, start_with_agent_sockets,
 };
 use super::*;
 use anyhow::anyhow;
@@ -27,8 +27,6 @@ use tokio::sync::Semaphore;
 
 static SINGLE_STORE_PROBE_PERMIT: Semaphore = Semaphore::const_new(2);
 
-/// The direct, Store-holding guest durable call of the probe.
-const IDEMPOTENCY_KEY_FN: &str = "golem::api::generate_idempotency-key";
 /// The host-side response body read of the probe.
 const CONSUME_BODY_FN: &str = "http::types::response::consume-body";
 /// The outgoing HTTP request that each probe checkpoint makes.
