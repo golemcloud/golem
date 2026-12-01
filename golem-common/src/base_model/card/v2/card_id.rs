@@ -16,6 +16,7 @@ use super::{EntityRef, InvocationRef, TypeOrTool};
 use crate::base_model::authority::EntityIdText;
 use crate::base_model::caller::Pair;
 use crate::base_model::environment::EnvironmentId;
+use crate::base_model::tool::ToolName;
 use crate::base_model::{AgentFingerprint, AgentId, InvocationId, OplogIndex};
 use data_encoding::BASE32_NOPAD;
 use std::fmt::{Display, Formatter};
@@ -166,6 +167,9 @@ impl CardId {
     }
 }
 
+/// The text prefix of each kind, indexed by the kind byte.
+const PREFIXES: [&str; 4] = ["card_s_", "card_c_", "card_i_", "card_n_"];
+
 fn write_text(out: &mut Vec<u8>, text: &str) {
     out.extend((text.len() as u64).to_be_bytes());
     out.extend(text.as_bytes());
@@ -173,7 +177,7 @@ fn write_text(out: &mut Vec<u8>, text: &str) {
 
 impl Display for CardId {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        let prefix = ["card_s_", "card_c_", "card_i_", "card_n_"][self.kind() as usize];
+        let prefix = PREFIXES[self.kind() as usize];
         write!(
             f,
             "{prefix}{}",
@@ -185,7 +189,7 @@ impl Display for CardId {
 impl FromStr for CardId {
     type Err = CardIdError;
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let (kind, text) = ["card_s_", "card_c_", "card_i_", "card_n_"]
+        let (kind, text) = PREFIXES
             .iter()
             .enumerate()
             .find_map(|(kind, prefix)| text.strip_prefix(prefix).map(|text| (kind as u8, text)))
@@ -222,11 +226,7 @@ impl FromStr for CardId {
                         },
                         1 => InvocationRef::Tool {
                             environment_id: EnvironmentId(input.uuid()?),
-                            tool_name: input
-                                .text()?
-                                .as_str()
-                                .try_into()
-                                .map_err(|_| CardIdError::Payload)?,
+                            tool_name: input.tool_name()?,
                             invocation_id: InvocationId(input.uuid()?),
                         },
                         _ => return Err(CardIdError::Payload),
@@ -257,11 +257,7 @@ impl FromStr for CardId {
                     },
                     1 => TypeOrTool::Tool {
                         environment_id: EnvironmentId(input.uuid()?),
-                        tool_name: input
-                            .text()?
-                            .as_str()
-                            .try_into()
-                            .map_err(|_| CardIdError::Payload)?,
+                        tool_name: input.tool_name()?,
                     },
                     _ => return Err(CardIdError::Payload),
                 };
@@ -286,11 +282,14 @@ impl FromStr for CardId {
 
 struct IdReader<'a>(&'a [u8]);
 
-impl IdReader<'_> {
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], CardIdError> {
-        let (head, tail) = self.0.split_at_checked(N).ok_or(CardIdError::Payload)?;
+impl<'a> IdReader<'a> {
+    fn take(&mut self, size: usize) -> Result<&'a [u8], CardIdError> {
+        let (head, tail) = self.0.split_at_checked(size).ok_or(CardIdError::Payload)?;
         self.0 = tail;
-        head.try_into().map_err(|_| CardIdError::Payload)
+        Ok(head)
+    }
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], CardIdError> {
+        self.take(N)?.try_into().map_err(|_| CardIdError::Payload)
     }
     fn uuid(&mut self) -> Result<Uuid, CardIdError> {
         Ok(Uuid::from_bytes(self.array()?))
@@ -306,9 +305,13 @@ impl IdReader<'_> {
     fn text(&mut self) -> Result<String, CardIdError> {
         let size =
             usize::try_from(u64::from_be_bytes(self.array()?)).map_err(|_| CardIdError::Payload)?;
-        let (head, tail) = self.0.split_at_checked(size).ok_or(CardIdError::Payload)?;
-        self.0 = tail;
-        String::from_utf8(head.to_vec()).map_err(|_| CardIdError::Payload)
+        String::from_utf8(self.take(size)?.to_vec()).map_err(|_| CardIdError::Payload)
+    }
+    fn tool_name(&mut self) -> Result<ToolName, CardIdError> {
+        self.text()?
+            .as_str()
+            .try_into()
+            .map_err(|_| CardIdError::Payload)
     }
 }
 
