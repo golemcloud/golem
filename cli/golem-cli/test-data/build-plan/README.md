@@ -18,10 +18,11 @@ The CLI checks the original manifest bytes again after confirmation, before its
 first conversion write. An authorized migration remains persisted if a later
 check or build fails.
 
-After loading, `build --step check` inspects loading and dependency repairs
-without applying them. It resolves declared host requirements, but does not
-generate common files, install dependencies or create the Claude skills symlink,
-even with `--yes`. Repeated checks preserve stale task markers too. If repairs
+Startup prepares common files on disk before loading their declarations, under
+the application operation lock. Warm task markers avoid rewriting unchanged files.
+After preparation, `build --step check` inspects dependency repairs without
+applying them. It resolves declared host requirements, but does not install
+dependencies or create the Claude skills symlink, even with `--yes`. If repairs
 remain, check reports that it did not construct an executable plan. Otherwise it
 describes the same immutable inventory that execution consumes. Check does not
 run recipes or extract future component metadata.
@@ -109,13 +110,14 @@ outputs using task markers. Clean does not inspect or unpack package archives.
 It validates explicit targets before deleting anything and preserves the stable
 operation lock so waiters cannot acquire a replaced file.
 
-Read-only build inspection does not create the application lock. Execution acquires
-it, reloads and checks requirements again before applying repairs. A confirmed
-startup migration acquires protection before writing and loading the converted
+Startup acquires the application lock before migration and common preparation.
+Build planning is read-only after these preparations. Execution acquires the lock,
+reloads and checks requirements again before applying repairs. A confirmed
+startup migration keeps protection while writing and loading the converted
 manifests. Declining migration writes nothing. REPL preparation and reload hold
 local sections, not a session-long lock. Each operation owns a local guard; Context
-does not retain one. Startup common-file generation acquires only when its inspected
-load plan needs changes, then refreshes and applies the plan under the guard.
+does not retain one. Reload inside an owned operation uses that operation's guard;
+it does not acquire a nested lock.
 It does not authorize manifest migration; MCP calls reject a newly outdated manifest.
 Reload preserves the original invocation directory and component selection.
 Deploy takes ownership and refreshes requirements before planning or applying grants.
@@ -142,6 +144,9 @@ operation without running component recipes. Installed metadata does not execute
 the component to rediscover declarations already verified in the package. Install
 uses the shared output policy, including structured success and quiet diagnostics;
 project-relative persisted package locators use Unix separators.
+Install reads the root manifest under its own application lock, without loading
+the effective application. This lets a repeated install repair a mismatch between
+the manifest and lockfile instead of rejecting that mismatch during preload.
 
 Managed Go inspection accepts either the installed toolchain or the pinned
 download on a supported platform. Check does not download or install it. A cold
@@ -155,6 +160,9 @@ metadata or generated bridges and exercise both asymmetric bootstrap orders,
 late duplicates, blocked chains, completed missing searches and explicit scopes.
 Separate host recipes exercise shared preparations, command order, failed
 producers and deterministic plans despite reversed manifest insertion order.
+Existing template-build and incremental-build tests cover real component builds
+and their observable behavior; placeholder components only isolate scheduling,
+rejection and recovery.
 
 Native metadata extraction and preinitialization are identified as actions that
 execute user components. This host fixture does not qualify fuel, memory or

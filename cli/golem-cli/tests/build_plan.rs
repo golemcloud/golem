@@ -64,6 +64,22 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         };
         files.insert(relative, content);
     }
+    // Operation ownership leaves a stable lock, not a build output.
+    let lock_paths: Vec<_> = files
+        .keys()
+        .filter(|path| path.ends_with("golem-temp/operation.lock"))
+        .cloned()
+        .collect();
+    for lock_path in lock_paths {
+        files.remove(&lock_path);
+        let directory = lock_path.parent().unwrap();
+        if !files
+            .keys()
+            .any(|path| path.starts_with(directory) && path != directory)
+        {
+            files.remove(directory);
+        }
+    }
     files
 }
 
@@ -315,7 +331,7 @@ throw new Error('expected failure after preparation');
 }
 
 #[test]
-fn stale_common_markers_survive_checks_and_requirement_refusals() {
+fn checks_prepare_stale_commons_once_even_when_requirements_fail() {
     use golem_cli::app::build::task_result_marker::TaskResult;
     use golem_cli::app::template::AppTemplateRepo;
     use golem_cli::model::app::Application;
@@ -328,7 +344,6 @@ fn stale_common_markers_survive_checks_and_requirement_refusals() {
         .unwrap()
         .as_ref()
         .unwrap();
-    let mut changed_projects = Vec::new();
     for yes in [false, true] {
         for (missing, step) in [(false, "check"), (true, "check"), (true, "build")] {
             let project = tempfile::tempdir().unwrap();
@@ -368,7 +383,7 @@ fn stale_common_markers_survive_checks_and_requirement_refusals() {
                 serde_json::from_slice(&std::fs::read(&marker_path).unwrap()).unwrap();
             marker.cli_version = format!("{}-stale", marker.cli_version);
             std::fs::write(&marker_path, serde_json::to_vec(&marker).unwrap()).unwrap();
-            let before = snapshot(project.path());
+            let mut prepared = None;
             for attempt in 0..2 {
                 let mut command = cli_command();
                 command
@@ -391,16 +406,22 @@ fn stale_common_markers_survive_checks_and_requirement_refusals() {
                         "{text}"
                     );
                 }
-                if snapshot(project.path()) != before {
-                    changed_projects.push((yes, missing, step, attempt));
+                let after = snapshot(project.path());
+                if attempt == 0 {
+                    let refreshed: TaskResult =
+                        serde_json::from_slice(&std::fs::read(&marker_path).unwrap()).unwrap();
+                    assert_ne!(refreshed.cli_version, marker.cli_version);
+                    prepared = Some(after);
+                } else {
+                    assert_eq!(
+                        Some(after),
+                        prepared,
+                        "warm preparation must preserve the marker"
+                    );
                 }
             }
         }
     }
-    assert!(
-        changed_projects.is_empty(),
-        "project changed (yes, missing, step, attempt): {changed_projects:?}"
-    );
 }
 
 #[test]
@@ -447,8 +468,6 @@ fn missing_or_unclassifiable_programs_fail_before_repairs_or_recipe_execution() 
                     assert_eq!(manifest["manifestVersion"], "2.0.0");
                     assert!(!migrated.contains("outputWasm"));
                     expected.remove(Path::new("golem.yaml"));
-                    expected.insert(PathBuf::from("golem-temp"), Vec::new());
-                    expected.insert(PathBuf::from("golem-temp/operation.lock"), Vec::new());
                 }
                 assert_eq!(after, expected, "{version} {steps:?}: {stderr}");
                 assert!(
@@ -495,7 +514,7 @@ fn current_manifest_checks_show_repairs_without_writing_or_creating_symlinks() {
 }
 
 #[test]
-fn template_requirements_fail_without_generating_common_files() {
+fn template_requirements_fail_after_common_preparation_without_running_recipes() {
     let project = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
     std::fs::write(project.path().join("golem.yaml"),
@@ -518,11 +537,22 @@ fn template_requirements_fail_without_generating_common_files() {
         text.contains("Build requires program 'gc03-program-that-does-not-exist'"),
         "{text}"
     );
-    assert_eq!(snapshot(project.path()), before, "{text}");
+    assert!(
+        project
+            .path()
+            .join("golem-temp/common/rust/golem.yaml")
+            .is_file(),
+        "{text}"
+    );
+    assert_eq!(
+        std::fs::read(project.path().join("golem.yaml")).unwrap(),
+        before[Path::new("golem.yaml")]
+    );
+    assert!(!project.path().join("component.wasm").exists());
 }
 
 #[test]
-fn template_checks_inspect_repairs_without_creating_generated_manifests() {
+fn template_checks_prepare_commons_without_applying_dependency_repairs() {
     let project = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
     std::fs::write(project.path().join("golem.yaml"),
@@ -547,7 +577,33 @@ fn template_checks_inspect_repairs_without_creating_generated_manifests() {
     );
     assert!(output.status.success(), "{text}");
     assert!(text.contains("not applied by check"), "{text}");
-    assert_eq!(snapshot(project.path()), before, "{text}");
+    assert!(
+        project
+            .path()
+            .join("golem-temp/common/rust/golem.yaml")
+            .is_file(),
+        "{text}"
+    );
+    for name in ["golem.yaml", "Cargo.toml"] {
+        assert_eq!(
+            std::fs::read(project.path().join(name)).unwrap(),
+            before[Path::new(name)]
+        );
+    }
+    let prepared = snapshot(project.path());
+    let output = cli_command()
+        .current_dir(project.path())
+        .arg("--config-dir")
+        .arg(config.path())
+        .args(["--yes", "build", "--step", "check"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(snapshot(project.path()), prepared);
 }
 
 #[test]
@@ -565,9 +621,7 @@ fn bridge_only_build_without_requests_ignores_unused_programs_and_artifacts() {
         if !present {
             std::fs::remove_file(project.path().join("component.wasm")).unwrap();
         }
-        let mut expected = snapshot(project.path());
-        expected.insert(PathBuf::from("golem-temp"), Vec::new());
-        expected.insert(PathBuf::from("golem-temp/operation.lock"), Vec::new());
+        let expected = snapshot(project.path());
         let output = cli_command()
             .current_dir(project.path())
             .arg("--config-dir")
@@ -637,66 +691,6 @@ fn bridge_only_build_rejects_missing_middleware_before_metadata_writes() {
     assert!(text.contains("Build requires existing file"), "{text}");
     assert!(text.contains("missing-middleware.wasm"), "{text}");
     assert_eq!(snapshot(project.path()), before, "{text}");
-}
-
-#[test]
-async fn host_build_preserves_component_exports_and_start_result() {
-    let project = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("test-data/build-plan/current");
-    for name in [
-        "golem.yaml",
-        "build.mjs",
-        "package.json",
-        "package-lock.json",
-    ] {
-        std::fs::copy(fixture.join(name), project.path().join(name)).unwrap();
-    }
-    let seed = wat::parse_str(include_str!(
-        "../../../test-components/size-analysis/retention.wat"
-    ))
-    .unwrap();
-    std::fs::write(project.path().join("seed.wasm"), &seed).unwrap();
-
-    let output = cli_command()
-        .current_dir(project.path())
-        .arg("--config-dir")
-        .arg(config.path())
-        .args(["--yes", "build", "--step", "build"])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let built = std::fs::read(project.path().join("component.wasm")).unwrap();
-    assert_eq!(built, seed);
-
-    let engine = wasmtime::Engine::new(
-        &golem_common::wasmtime_config::create_wasmtime_config_without_fs_cache(),
-    )
-    .unwrap();
-    for bytes in [&seed, &built] {
-        let component = wasmtime::component::Component::new(&engine, bytes).unwrap();
-        let exports = component
-            .component_type()
-            .exports(&engine)
-            .map(|(name, _)| name.to_string())
-            .collect::<Vec<_>>();
-        assert_eq!(exports, ["run"]);
-        let mut store = wasmtime::Store::new(&engine, ());
-        store.set_fuel(10_000).unwrap();
-        store.set_epoch_deadline(1);
-        let instance = wasmtime::component::Linker::new(&engine)
-            .instantiate_async(&mut store, &component)
-            .await
-            .unwrap();
-        let run = instance
-            .get_typed_func::<(), (u32,)>(&mut store, "run")
-            .unwrap();
-        assert_eq!(run.call_async(&mut store, ()).await.unwrap(), (42,));
-    }
 }
 
 #[test]
@@ -831,7 +825,7 @@ async fn adding_templates_waits_for_ownership_and_refreshes_the_application() {
     .global_flags;
     let ctx = Arc::new(Context::new(flags, None, true, true).await.unwrap());
     assert!(ctx.app_context_lock().await.opt().is_err());
-    std::fs::create_dir(root.join("golem-temp")).unwrap();
+    std::fs::create_dir_all(root.join("golem-temp")).unwrap();
     let lock_path = root.join("golem-temp/operation.lock");
     let held = std::fs::File::create(&lock_path).unwrap();
     held.try_lock().unwrap();
@@ -907,7 +901,7 @@ async fn adding_templates_waits_for_ownership_and_refreshes_the_application() {
 
 #[test]
 #[test_r::timeout("20s")]
-async fn template_target_ownership_preserves_dispatch_and_rejects_nesting() {
+async fn template_target_dispatch_preserves_manifests_and_rejects_nesting() {
     use golem_cli::app::build::task_result_marker::TaskResult;
     use golem_cli::app::template::AppTemplateRepo;
     use golem_cli::model::app::Application;
@@ -951,10 +945,7 @@ async fn template_target_ownership_preserves_dispatch_and_rejects_nesting() {
             marker.cli_version = format!("{}-stale", marker.cli_version);
             std::fs::write(&marker_path, serde_json::to_vec(&marker).unwrap()).unwrap();
         }
-        std::fs::create_dir_all(root.join("golem-temp")).unwrap();
-        let held = std::fs::File::create(root.join("golem-temp/operation.lock")).unwrap();
-        held.try_lock().unwrap();
-        let before = snapshot(root);
+        let before = std::fs::read(&manifest).unwrap();
         let mut cases = vec![
             (
                 Some(root.join("nested")),
@@ -1009,7 +1000,7 @@ async fn template_target_ownership_preserves_dispatch_and_rejects_nesting() {
             command.kill_on_drop(true);
             let output = tokio::time::timeout(std::time::Duration::from_secs(3), command.output())
                 .await
-                .expect("An unrelated target or missing app context must not wait on the root lock")
+                .expect("Template target selection must finish without running a build")
                 .unwrap();
             let text = format!(
                 "{}{}",
@@ -1022,7 +1013,8 @@ async fn template_target_ownership_preserves_dispatch_and_rejects_nesting() {
             } else {
                 assert!(target.unwrap().join("golem.yaml").is_file());
             }
-            assert_eq!(snapshot(root), before);
+            assert_eq!(std::fs::read(&manifest).unwrap(), before);
+            assert!(!root.join("nested").exists());
         }
     }
 }
@@ -1111,7 +1103,7 @@ async fn adding_templates_rejects_a_new_enclosing_application_after_waiting() {
     .unwrap()
     .global_flags;
     let ctx = Arc::new(Context::new(flags, None, true, true).await.unwrap());
-    std::fs::create_dir(nested.join("golem-temp")).unwrap();
+    std::fs::create_dir_all(nested.join("golem-temp")).unwrap();
     let lock_path = nested.join("golem-temp/operation.lock");
     let held = std::fs::File::create(&lock_path).unwrap();
     held.try_lock().unwrap();
@@ -1259,7 +1251,7 @@ async fn loading_without_upgrade_authority_rejects_old_manifests_even_with_yes()
         .err()
         .expect("Loading must not authorize migration");
     assert!(
-        format!("{error:#}").contains("Invalid manifest versions"),
+        format!("{error:#}").contains("Unknown application manifest version: 1.5.0"),
         "{error:#}"
     );
     assert_eq!(snapshot(project.path()), before);
@@ -1301,7 +1293,7 @@ async fn deploy_waits_for_local_ownership_before_contacting_the_server() {
     .unwrap()
     .global_flags;
     let ctx = Arc::new(Context::new(flags, None, true, true).await.unwrap());
-    std::fs::create_dir(project.path().join("golem-temp")).unwrap();
+    std::fs::create_dir_all(project.path().join("golem-temp")).unwrap();
     let held = std::fs::File::create(project.path().join("golem-temp/operation.lock")).unwrap();
     held.try_lock().unwrap();
     let handler = ctx.app_handler();

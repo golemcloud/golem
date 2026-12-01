@@ -2587,7 +2587,9 @@
       "enum": [
         "multimodal",
         "unstructuredText",
-        "unstructuredBinary"
+        "unstructuredBinary",
+        "standardMultimodal",
+        "taskUpdate"
       ]
     },
     "ReportNode": {
@@ -3015,6 +3017,7 @@
             "f64",
             "char",
             "string",
+            "json",
             "record",
             "variant",
             "enum",
@@ -7754,6 +7757,7 @@
         { "$ref": "#/definitions/PublicOplogEntryAgentInvocationFinished" },
         { "$ref": "#/definitions/PublicOplogEntryAgentInvocationFailed" },
         { "$ref": "#/definitions/PublicOplogEntryAgentInvocationSettled" },
+        { "$ref": "#/definitions/PublicOplogEntryFilesystemOrderingPoint" },
         { "$ref": "#/definitions/PublicOplogEntrySuspend" },
         { "$ref": "#/definitions/PublicOplogEntryError" },
         { "$ref": "#/definitions/PublicOplogEntryRecoverySucceeded" },
@@ -7870,7 +7874,7 @@
     },
     "PublicOplogEntryStart": {
       "type": "object",
-      "required": ["type", "timestamp", "parentStartIndex", "functionName", "invocationId", "observationalOwner", "driver", "request", "durableFunctionType", "spanStarted", "denial"],
+      "required": ["type", "timestamp", "parentStartIndex", "functionName", "invocationId", "observationalOwner", "request", "durableFunctionType", "spanStarted", "denial"],
       "properties": {
         "type": { "const": "Start" },
         "timestamp": { "type": "string" },
@@ -7878,7 +7882,6 @@
         "functionName": { "type": "string" },
         "invocationId": { "oneOf": [{ "$ref": "#/definitions/DurableInvocationId" }, { "type": "null" }] },
         "observationalOwner": { "type": ["integer", "null"], "minimum": 0 },
-        "driver": { "type": ["integer", "null"], "minimum": 0 },
         "request": { "oneOf": [{ "$ref": "#/definitions/TypedSchemaValue" }, { "type": "null" }] },
         "durableFunctionType": { "$ref": "#/definitions/PublicDurableFunctionType" },
         "spanStarted": { "oneOf": [{ "$ref": "#/definitions/PublicSpanStarted" }, { "type": "null" }] },
@@ -7957,6 +7960,17 @@
         "timestamp": { "type": "string" },
         "invocationId": { "type": "string" },
         "consumedFuel": { "type": "integer" }
+      },
+      "additionalProperties": false
+    },
+    "PublicOplogEntryFilesystemOrderingPoint": {
+      "type": "object",
+      "required": ["type", "timestamp", "anchor", "point"],
+      "properties": {
+        "type": { "const": "FilesystemOrderingPoint" },
+        "timestamp": { "type": "string" },
+        "anchor": { "type": "integer", "minimum": 0 },
+        "point": { "type": "integer", "minimum": 0 }
       },
       "additionalProperties": false
     },
@@ -8047,7 +8061,7 @@
       "oneOf": [
         {
           "type": "object",
-          "required": ["type", "functionName", "durableFunctionType", "parentStartIndex", "invocationId", "observationalOwner", "driver", "carriesRequest", "request"],
+          "required": ["type", "functionName", "durableFunctionType", "parentStartIndex", "invocationId", "observationalOwner", "carriesRequest", "request"],
           "properties": {
             "type": { "const": "HostCall" },
             "functionName": { "type": "string" },
@@ -8055,7 +8069,6 @@
             "parentStartIndex": { "type": ["integer", "null"], "minimum": 0 },
             "invocationId": { "anyOf": [{ "$ref": "#/definitions/DurableInvocationId" }, { "type": "null" }] },
             "observationalOwner": { "type": ["integer", "null"], "minimum": 0 },
-            "driver": { "type": ["integer", "null"], "minimum": 0 },
             "carriesRequest": { "type": "boolean" },
             "request": { "anyOf": [{ "$ref": "#/definitions/TypedSchemaValue" }, { "type": "null" }] }
           },
@@ -8068,7 +8081,7 @@
     },
     "StartIdentityField": {
       "type": "string",
-      "enum": ["function-name", "function-type", "invocation-id", "observational-owner", "request-presence", "parent", "driver"]
+      "enum": ["function-name", "function-type", "invocation-id", "observational-owner", "request-presence", "parent"]
     },
     "PublicOplogEntryGrowMemory": {
       "type": "object",
@@ -8214,14 +8227,14 @@
     },
     "PublicOplogEntrySetRetryPolicy": {
       "type": "object",
-      "required": ["type", "timestamp", "policy"],
-      "properties": { "type": { "const": "SetRetryPolicy" }, "timestamp": { "type": "string" }, "policy": { "$ref": "#/definitions/PublicNamedRetryPolicy" } },
+      "required": ["type", "timestamp", "invocationId", "policy"],
+      "properties": { "type": { "const": "SetRetryPolicy" }, "timestamp": { "type": "string" }, "invocationId": { "oneOf": [{ "$ref": "#/definitions/DurableInvocationId" }, { "type": "null" }] }, "policy": { "$ref": "#/definitions/PublicNamedRetryPolicy" } },
       "additionalProperties": false
     },
     "PublicOplogEntryRemoveRetryPolicy": {
       "type": "object",
-      "required": ["type", "timestamp", "name"],
-      "properties": { "type": { "const": "RemoveRetryPolicy" }, "timestamp": { "type": "string" }, "name": { "type": "string" } },
+      "required": ["type", "timestamp", "invocationId", "name"],
+      "properties": { "type": { "const": "RemoveRetryPolicy" }, "timestamp": { "type": "string" }, "invocationId": { "oneOf": [{ "$ref": "#/definitions/DurableInvocationId" }, { "type": "null" }] }, "name": { "type": "string" } },
       "additionalProperties": false
     },
     "CardHolder": {
@@ -9149,7 +9162,7 @@
     },
     "AgentType": {
       "type": "object",
-      "required": ["type_name", "kind", "description", "source_language", "schema", "constructor", "methods", "dependencies", "mode", "snapshotting", "config"],
+      "required": ["type_name", "kind", "description", "source_language", "schema", "constructor", "methods", "dependencies", "mode", "serial", "snapshotting", "config"],
       "properties": {
         "type_name": { "type": "string" },
         "kind": { "type": "string", "enum": ["regular", "http-router"] },
@@ -9160,6 +9173,7 @@
         "methods": { "type": "array", "items": { "$ref": "#/definitions/AgentMethod" } },
         "dependencies": { "type": "array", "items": { "$ref": "#/definitions/AgentDependency" } },
         "mode": { "$ref": "#/definitions/AgentMode" },
+        "serial": { "type": "boolean" },
         "http_mount": { "oneOf": [{ "$ref": "#/definitions/HttpMountDetails" }, { "type": "null" }] },
         "snapshotting": { "$ref": "#/definitions/Snapshotting" },
         "config": { "type": "array", "items": { "$ref": "#/definitions/AgentConfigDeclaration" } }
@@ -10992,7 +11006,7 @@
           "required": ["kind", "value"],
           "properties": {
             "kind": {
-              "enum": ["bool", "s8", "s16", "s32", "s64", "u8", "u16", "u32", "u64", "f32", "f64", "char", "string", "uuid", "datetime", "duration"]
+              "enum": ["bool", "s8", "s16", "s32", "s64", "u8", "u16", "u32", "u64", "f32", "f64", "char", "string", "json", "uuid", "datetime", "duration"]
             },
             "value": {
               "type": "object",
@@ -11497,6 +11511,8 @@
         { "type": "object", "required": ["tag"], "properties": { "tag": { "const": "multimodal" } }, "additionalProperties": false },
         { "type": "object", "required": ["tag"], "properties": { "tag": { "const": "unstructured-text" } }, "additionalProperties": false },
         { "type": "object", "required": ["tag"], "properties": { "tag": { "const": "unstructured-binary" } }, "additionalProperties": false },
+        { "type": "object", "required": ["tag"], "properties": { "tag": { "const": "standard-multimodal" } }, "additionalProperties": false },
+        { "type": "object", "required": ["tag"], "properties": { "tag": { "const": "task-update" } }, "additionalProperties": false },
         { "type": "object", "required": ["tag", "value"], "properties": { "tag": { "const": "other" }, "value": { "type": "string" } }, "additionalProperties": false }
       ]
     },
@@ -11511,7 +11527,7 @@
         {
           "type": "object",
           "required": ["kind", "value"],
-          "properties": { "kind": { "enum": ["string", "char", "uuid"] }, "value": { "type": "string" } },
+          "properties": { "kind": { "enum": ["string", "json", "char", "uuid"] }, "value": { "type": "string" } },
           "additionalProperties": false
         },
         {

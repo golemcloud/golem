@@ -1664,6 +1664,7 @@ fn agent_type_with_secret_config(
         methods: Vec::new(),
         dependencies: Vec::new(),
         mode: AgentMode::Durable,
+        serial: true,
         http_mount: None,
         snapshotting: Snapshotting::Disabled(Default::default()),
         config: vec![AgentConfigDeclarationSchema {
@@ -1681,6 +1682,8 @@ fn stored_agent_secret(
 ) -> AgentSecret {
     AgentSecret {
         id: AgentSecretId::new(),
+        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+        destinations: vec![],
         environment_id: EnvironmentId::new(),
         path: CanonicalAgentSecretPath::from_path_in_unknown_casing(path),
         revision: AgentSecretRevision::INITIAL,

@@ -56,6 +56,7 @@ pub async fn execute_build_command(
                 external_command,
                 go_component,
                 Some(preparations),
+                ctx.application().component_build_root(component_name),
             )
             .await
         }
@@ -69,7 +70,7 @@ pub async fn execute_build_command(
             execute_inject_to_prebuilt_quick_js(ctx, &base_build_dir, command)
         }
         app_raw::BuildCommand::PreinitializeJs(command) => {
-            execute_preinitialize_js(ctx, &base_build_dir, command).await
+            execute_preinitialize_js(ctx, component_name, &base_build_dir, command).await
         }
     }
 }
@@ -123,6 +124,7 @@ fn execute_inject_to_prebuilt_quick_js(
 
 async fn execute_preinitialize_js(
     ctx: &BuildContext<'_>,
+    component_name: &ComponentName,
     base_build_dir: &Path,
     command: &PreinitializeJs,
 ) -> anyhow::Result<()> {
@@ -154,6 +156,7 @@ async fn execute_preinitialize_js(
                     .with_context(|| format!("Failed to read JS module from {js_module}"))?;
                 fs::create_dir_all(fs::parent_or_err(output.as_std_path())?)?;
                 let result = golem_common::javascript::preinitialize_js(
+                    component_name,
                     &input,
                     &output,
                     source,
@@ -206,8 +209,15 @@ pub async fn execute_custom_command(
         let _indent = LogIndent::new();
 
         for step in &command.value {
-            if let Err(error) =
-                execute_external_command(ctx, &command.source, step, false, None).await
+            if let Err(error) = execute_external_command(
+                ctx,
+                &command.source,
+                step,
+                false,
+                None,
+                ctx.application().app_root_dir(),
+            )
+            .await
             {
                 return Err(CustomCommandError::CommandError { error });
             }
@@ -235,6 +245,7 @@ pub async fn execute_custom_command(
                     step,
                     go_component,
                     None,
+                    ctx.application().component_build_root(component_name),
                 )
                 .await
                 {
@@ -357,6 +368,7 @@ async fn execute_external_command(
     command: &app_raw::ExternalCommand,
     go_component: bool,
     preparations: Option<&[CommonDependencies]>,
+    build_root: &Path,
 ) -> anyhow::Result<()> {
     let app_root_dir = ctx.application().app_root_dir();
     let mut custom_operation = if preparations.is_none() {
@@ -380,7 +392,7 @@ async fn execute_external_command(
     let command_tokens = shlex::split(&command.command)
         .ok_or_else(|| anyhow!("Failed to parse external command: {}", command.command))?;
     let program = command_tokens.first().context("Empty command!")?;
-    let preparation = common_dependencies_for_tool(ctx, program, &build_dir, go_component)?;
+    let preparation = common_dependencies_for_tool(program, &build_dir, go_component, build_root)?;
     if let Some(preparation) = &preparation {
         if let Some(checked) = preparations {
             anyhow::ensure!(
@@ -553,18 +565,16 @@ fn external_command_display_name(command: &str) -> &str {
 }
 
 pub(super) fn possible_common_dependencies_for_tool(
-    ctx: &BuildContext<'_>,
     tool: &str,
     build_dir: &Path,
     go_component: bool,
+    build_root: &Path,
 ) -> anyhow::Result<Vec<CommonDependencies>> {
     let normalized = normalized_program_name(tool);
     Ok(match normalized.as_str() {
-        "node" | "npx" => vec![CommonDependencies::Npm(
-            ctx.application().app_root_dir().to_path_buf(),
-        )],
+        "node" | "npx" => vec![CommonDependencies::Npm(build_root.to_path_buf())],
         "moon" | "moonx" => {
-            let app_root_dir = fs::absolute_lexical_path(ctx.application().app_root_dir())?;
+            let app_root_dir = fs::absolute_lexical_path(build_root)?;
             let build_dir = fs::absolute_lexical_path(build_dir)?;
             build_dir
                 .ancestors()
@@ -578,13 +588,13 @@ pub(super) fn possible_common_dependencies_for_tool(
 }
 
 fn common_dependencies_for_tool(
-    ctx: &BuildContext<'_>,
     tool: &str,
     build_dir: &Path,
     go_component: bool,
+    build_root: &Path,
 ) -> anyhow::Result<Option<CommonDependencies>> {
     Ok(
-        possible_common_dependencies_for_tool(ctx, tool, build_dir, go_component)?
+        possible_common_dependencies_for_tool(tool, build_dir, go_component, build_root)?
             .into_iter()
             .find(|preparation| preparation.manifest().exists()),
     )
@@ -595,8 +605,9 @@ pub async fn ensure_common_deps_for_tool(
     tool: &str,
     build_dir: &Path,
     go_component: bool,
+    build_root: &Path,
 ) -> anyhow::Result<()> {
-    match common_dependencies_for_tool(ctx, tool, build_dir, go_component)? {
+    match common_dependencies_for_tool(tool, build_dir, go_component, build_root)? {
         Some(preparation) => ensure_common_dependencies(ctx, &preparation)
             .await
             .map(|_| ()),
@@ -610,8 +621,9 @@ async fn ensure_common_dependencies(
 ) -> anyhow::Result<bool> {
     match preparation {
         CommonDependencies::Npm(root) => {
+            let ensure_key = format!("node:{}", root.display());
             ctx.tools_with_ensured_common_deps()
-                .ensure_common_deps_for_tool_once("node", || async {
+                .ensure_common_deps_for_tool_once(&ensure_key, || async {
                     ensure_npm_dependencies(ctx, root).await
                 })
                 .await
@@ -646,7 +658,7 @@ async fn ensure_npm_dependencies(
     let (package_json_hash, package_lock_hash) = npm_dependency_inputs(app_root_dir)?;
 
     let marker = TaskResultMarker::new(
-        &ctx.application().task_result_marker_dir(),
+        &app_root_dir.join(ctx.application().task_result_marker_dir()),
         NpmInstallDepsMarkerHash {
             package_json_hash: &package_json_hash,
             package_lock_hash: package_lock_hash.as_deref(),
@@ -682,7 +694,7 @@ async fn ensure_npm_dependencies(
             || {
                 let (package_json_hash, package_lock_hash) = npm_dependency_inputs(app_root_dir)?;
                 TaskResultMarker::new(
-                    &ctx.application().task_result_marker_dir(),
+                    &app_root_dir.join(ctx.application().task_result_marker_dir()),
                     NpmInstallDepsMarkerHash {
                         package_json_hash: &package_json_hash,
                         package_lock_hash: package_lock_hash.as_deref(),

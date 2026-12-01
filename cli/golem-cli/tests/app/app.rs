@@ -50,7 +50,7 @@ async fn local_server_lease_renewals_without_otlp_do_not_warn(_tracing: &Tracing
     let server_log = ctx.cwd_path_join("lease-renewals-server.log");
     ctx.server_log = Some(server_log.clone());
     ctx.add_env_var(
-        "GOLEM_LOG_FILTER",
+        "RUST_LOG",
         "info,golem_shard_manager::sharding::shard_management=debug",
     );
     ctx.start_server().await;
@@ -97,7 +97,7 @@ async fn local_server_exports_tokio_runtime_metrics_once(_tracing: &Tracing) {
     let mut ctx = TestContext::new();
     let server_log = ctx.cwd_path_join("runtime-metrics-server.log");
     ctx.server_log = Some(server_log.clone());
-    ctx.add_env_var("GOLEM_LOG_FILTER", "info");
+    ctx.add_env_var("RUST_LOG", "info");
     ctx.start_server().await;
 
     let metrics_url = format!("http://localhost:{}/metrics", ctx.router_port());
@@ -112,7 +112,7 @@ async fn local_server_exports_tokio_runtime_metrics_once(_tracing: &Tracing) {
             .await
             .unwrap();
         if metrics.lines().any(|line| {
-            line.strip_prefix("tokio_workers_count ")
+            line.strip_prefix("golem_tokio_workers_count ")
                 .and_then(|value| value.parse::<f64>().ok())
                 .is_some_and(|value| value > 0.0)
         }) {
@@ -120,7 +120,7 @@ async fn local_server_exports_tokio_runtime_metrics_once(_tracing: &Tracing) {
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "local server metrics did not contain tokio_workers_count"
+            "local server metrics did not contain golem_tokio_workers_count"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -7326,11 +7326,19 @@ async fn app_build_with_rust_component(_tracing: &Tracing) {
         ctx.cwd_path_join("target/wasm32-wasip2/debug/test_app_name_rust_main.wasm")
             .is_file()
     );
+    let wasm_path = ctx.cwd_path_join("target/wasm32-wasip2/debug/test_app_name_rust_main.wasm");
+    let wasm = fs::read(&wasm_path).unwrap();
+    let wasm_modified = std::fs::metadata(&wasm_path).unwrap().modified().unwrap();
 
     // Rebuild - 1
     let outputs = ctx.cli([cmd::BUILD]).await;
     assert!(outputs.success_or_dump());
     assert!(!outputs.stdout_contains("Compiling test_app_name_rust_main v0.0.1"));
+    assert_eq!(fs::read(&wasm_path).unwrap(), wasm);
+    assert_eq!(
+        std::fs::metadata(&wasm_path).unwrap().modified().unwrap(),
+        wasm_modified
+    );
 
     // Rebuild - 2
     let outputs = ctx.cli([cmd::BUILD]).await;

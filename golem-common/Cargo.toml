@@ -194,12 +194,12 @@ harness = false
 anyhow = { workspace = true }
 assert2 = { workspace = true }
 criterion = { workspace = true }
+figment = { workspace = true, features = ["test"] }
 futures = { workspace = true }
 golem-schema = { workspace = true, features = ["proptest"] }
 goldenfile = { workspace = true }
 indoc = { workspace = true }
 jsonschema = { workspace = true }
-opentelemetry-prometheus-text-exporter = { workspace = true }
 pretty_assertions = { workspace = true, features = ["unstable"] }
 proptest = { workspace = true }
 tempfile = { workspace = true }

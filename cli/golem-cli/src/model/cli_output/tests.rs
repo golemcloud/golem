@@ -988,7 +988,6 @@ fn agent_get_renders_the_failure_class_and_divergence_of_a_failed_update() {
                     parent_start_index: None,
                     invocation_id: None,
                     observational_owner: None,
-                    driver: None,
                     carries_request: true,
                     request: None,
                 }),
@@ -1504,6 +1503,7 @@ fn sample_agent_type_schema(
         }],
         dependencies: vec![],
         mode: golem_common::model::agent::AgentMode::Durable,
+        serial: true,
         http_mount: None,
         snapshotting: golem_common::model::agent::Snapshotting::Disabled(golem_schema::Empty {}),
         config: vec![golem_common::schema::agent::AgentConfigDeclarationSchema {
@@ -1828,7 +1828,6 @@ fn agent_oplog_structured_output_exposes_secret_metadata_without_stdout_bytes() 
             function_name: "golem::entity::invoke".to_string(),
             invocation_id: None,
             observational_owner: None,
-            driver: None,
             request: Some(request),
             durable_function_type: PublicDurableFunctionType::WriteLocal(Empty {}),
             span_started: None,
@@ -3168,6 +3167,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
         logical_invocation: InvocationId(Uuid::from_u128(4)),
         observation: StreamConsumerObservation::Guest {
             parent_start_index: Some(OplogIndex::from_u64(4)),
+            invocation: None,
         },
         ordinal: 0,
         read_attempt_ordinal: 2,
@@ -3181,6 +3181,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
     let attachment_reobservation = ToolAttachmentReadObservation {
         observation: StreamConsumerObservation::Guest {
             parent_start_index: Some(OplogIndex::from_u64(6)),
+            invocation: None,
         },
         read_attempt_ordinal: 1,
         reobserves: Some(OplogIndex::from_u64(5)),
@@ -3239,7 +3240,6 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             function_name: "wasi:keyvalue/store.{get}".to_string(),
             invocation_id: Some(DurableInvocationId::new(OplogIndex::from_u64(1), 3)),
             observational_owner: Some(OplogIndex::from_u64(2)),
-            driver: None,
             request: Some(typed_string_value("request")),
             durable_function_type: PublicDurableFunctionType::WriteRemote(Empty {}),
             span_started: Some(PublicSpanStarted {
@@ -3327,6 +3327,11 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             timestamp: timestamp(),
             invocation_id: InvocationId(Uuid::from_u128(7)),
             consumed_fuel: 23,
+        }),
+        PublicOplogEntry::FilesystemOrderingPoint(FilesystemOrderingPointParams {
+            timestamp: timestamp(),
+            anchor: OplogIndex::from_u64(3),
+            point: 1,
         }),
         PublicOplogEntry::RecoverySucceeded(RecoverySucceededParams {
             timestamp: timestamp(),
@@ -3434,7 +3439,6 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
                         parent_start_index: None,
                         invocation_id: None,
                         observational_owner: None,
-                        driver: None,
                         carries_request: false,
                         request: None,
                     },
@@ -3452,7 +3456,6 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
                             ordinal: 1,
                         }),
                         observational_owner: Some(OplogIndex::from_u64(20)),
-                        driver: None,
                         carries_request: true,
                         request: None,
                     },
@@ -3608,10 +3611,12 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
         }),
         PublicOplogEntry::SetRetryPolicy(SetRetryPolicyParams {
             timestamp: timestamp(),
+            invocation_id: Some(DurableInvocationId::new(OplogIndex::from_u64(1), 2)),
             policy: retry_policy,
         }),
         PublicOplogEntry::RemoveRetryPolicy(RemoveRetryPolicyParams {
             timestamp: timestamp(),
+            invocation_id: None,
             name: "generated-retry".to_string(),
         }),
         PublicOplogEntry::AgentInvocationFinished(AgentInvocationFinishedParams {
@@ -3856,6 +3861,7 @@ fn arb_agent_type() -> BoxedStrategy<golem_common::schema::agent::AgentTypeSchem
                     methods,
                     dependencies,
                     mode,
+                    serial: true,
                     http_mount,
                     snapshotting,
                     config,
@@ -7512,6 +7518,7 @@ fn arb_deployment_diff() -> BoxedStrategy<golem_common::model::diff::DeploymentD
                         source: "./fixture.tar".into(),
                         package_digest: format!("sha256:{}", "12".repeat(32)),
                         layer_digest: format!("sha256:{}", "34".repeat(32)),
+                        tool_guest_names: BTreeMap::new(),
                     }),
                     agent_types: BTreeMap::from_iter([
                         (

@@ -989,22 +989,21 @@ async fn retained_upload_reader_reconstructs_after_delivery_in_later_invocation(
     Ok(())
 }
 
-/// The `Start`s that a store task of one invocation records while a later invocation drives it.
-/// They carry the invocation id of the spawning invocation, and their `driver` names the
-/// driving one.
-fn driven_starts(
+/// The `Start`s that a store task of one invocation records after a later invocation started.
+/// They carry the invocation id of the spawning invocation.
+fn resumed_starts(
     oplog: &[PublicOplogEntryWithIndex],
     spawner: OplogIndex,
-    driver_started: OplogIndex,
-) -> Vec<(OplogIndex, Option<OplogIndex>)> {
+    later_started: OplogIndex,
+) -> Vec<OplogIndex> {
     oplog
         .iter()
-        .filter(|entry| entry.oplog_index > driver_started)
+        .filter(|entry| entry.oplog_index > later_started)
         .filter_map(|entry| match &entry.entry {
             PublicOplogEntry::Start(start)
                 if start.invocation_id.is_some_and(|id| id.anchor == spawner) =>
             {
-                Some((entry.oplog_index, start.driver))
+                Some(entry.oplog_index)
             }
             _ => None,
         })
@@ -1013,7 +1012,7 @@ fn driven_starts(
 
 #[test]
 #[test_r::timeout("3m")]
-async fn retained_upload_reader_records_the_consuming_invocation_as_driver(
+async fn retained_upload_reader_resumes_in_the_consuming_invocation_and_replays(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     _tracing: &Tracing,
@@ -1085,14 +1084,10 @@ async fn retained_upload_reader_records_the_consuming_invocation_as_driver(
         .map(|entry| entry.oplog_index)
         .collect();
     let (retaining, releasing) = (started[started.len() - 2], started[started.len() - 1]);
-    let driven = driven_starts(&oplog, retaining, releasing);
+    let resumed = resumed_starts(&oplog, retaining, releasing);
     assert!(
-        !driven.is_empty(),
-        "a store task of the retaining invocation records a Start while the releasing one drives it"
-    );
-    assert!(
-        driven.iter().all(|(_, driver)| *driver == Some(releasing)),
-        "every Start a resumed store task records names its driving invocation: {driven:?}"
+        !resumed.is_empty(),
+        "a store task of the retaining invocation records a Start after the releasing one started"
     );
     executor.check_oplog_is_queryable(&worker_id).await?;
     let recorded_end = oplog.last().expect("the oplog is not empty").oplog_index;
@@ -1118,9 +1113,8 @@ async fn retained_upload_reader_records_the_consuming_invocation_as_driver(
         1,
         "reconstruction must not resend the completed upload"
     );
-    // Replay claims every driven `Start` for the invocation that drives the replayed task and
-    // fails on another recorded driver (`a_claim_driven_by_another_invocation_is_a_divergence`),
-    // so the fresh invocation runs only after the recorded drivers validated.
+    // Replay claims every `Start` the resumed store task recorded under its spawning invocation,
+    // so the fresh invocation runs only after those claims validated.
     let replayed = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     let appended: Vec<_> = replayed
         .iter()
@@ -1130,7 +1124,7 @@ async fn retained_upload_reader_records_the_consuming_invocation_as_driver(
         appended
             .iter()
             .any(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_))),
-        "the fresh invocation finishes after the replay of the driven Starts"
+        "the fresh invocation finishes after the replay of the resumed Starts"
     );
     assert!(
         appended
@@ -1139,9 +1133,9 @@ async fn retained_upload_reader_records_the_consuming_invocation_as_driver(
         "replay records no failure: {appended:?}"
     );
     assert_eq!(
-        driven_starts(&replayed, retaining, recorded_end),
-        vec![],
-        "replay records no driven Start again"
+        resumed_starts(&replayed, retaining, recorded_end),
+        Vec::<OplogIndex>::new(),
+        "replay records no resumed Start again"
     );
     executor.check_oplog_is_queryable(&worker_id).await?;
     Ok(())

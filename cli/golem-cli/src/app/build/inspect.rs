@@ -254,9 +254,12 @@ fn inspect_stage(
                     .requirements
                     .insert(BuildRequirement::ManagedGoToolchain);
             }
-            for preparation in
-                possible_common_dependencies_for_tool(ctx, program, directory, go_component)?
-            {
+            for preparation in possible_common_dependencies_for_tool(
+                program,
+                directory,
+                go_component,
+                ctx.application().component_build_root(component_name),
+            )? {
                 let (directory, inputs, outputs) = match &preparation {
                     CommonDependencies::Npm(root) => (
                         root,

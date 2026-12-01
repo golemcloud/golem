@@ -34,7 +34,6 @@ use crate::app::context::{BuildContext, validated_to_anyhow};
 use crate::app::edit::golem_yaml;
 use crate::fs;
 use crate::log::LogColorize;
-use crate::model::app::ApplicationConfig;
 use crate::model::language::GuestLanguage;
 use crate::process::which;
 use crate::sdk_overrides::sdk_overrides;
@@ -140,7 +139,7 @@ pub async fn check_build_tool_requirements<'a>(
     let mut validation = ValidationBuilder::new();
 
     for requirement in requirements.into_values() {
-        let result = check_tool_requirement(app_root_dir, requirement, ctx.application_config());
+        let result = check_tool_requirement(ctx, app_root_dir, requirement);
         validation.with_context(vec![("tool", requirement.name.to_string())], |validation| {
             if let Err(error) = result {
                 match requirement.severity {
@@ -176,14 +175,24 @@ pub(crate) fn plan_dependency_fixes(
     if selected_languages.contains(&GuestLanguage::TypeScript)
         || selected_languages.contains(&GuestLanguage::Effect)
     {
-        let package_step = ts::plan_package_json_fix_step(
-            ctx,
-            overrides,
-            &selected_languages,
-            &mut plan.warnings,
-        )?;
-        if let Some(step) = package_step {
-            plan.steps.push(step);
+        let mut npm_roots = BTreeMap::<&Path, BTreeSet<GuestLanguage>>::new();
+        for name in ctx.application_context().selected_component_names() {
+            let app = ctx.application();
+            if let Some(language @ (GuestLanguage::TypeScript | GuestLanguage::Effect)) =
+                app.component(name).guest_language()
+            {
+                npm_roots
+                    .entry(app.component_build_root(name))
+                    .or_default()
+                    .insert(language);
+            }
+        }
+        for (root, languages) in npm_roots {
+            if let Some(step) =
+                ts::plan_package_json_fix_step(root, overrides, &languages, &mut plan.warnings)?
+            {
+                plan.steps.push(step);
+            }
         }
         let tsconfig_steps = ts::plan_tsconfig_fix_steps(ctx)?;
         plan.steps.extend(tsconfig_steps);
@@ -215,14 +224,17 @@ pub(crate) fn plan_dependency_fixes(
 fn plan_manifest_schema_reference_fix_steps(
     ctx: &BuildContext<'_>,
 ) -> anyhow::Result<Vec<DependencyFixStep>> {
+    let root = ctx.application().app_root_dir();
+    let common_dir = fs::absolute_lexical_path_from_base_dir(
+        &crate::model::app::Application::on_demand_common_dir(),
+        root,
+    );
     ctx.application()
         .all_sources()
         .iter()
-        // New common manifests already use the current schema and can exist
-        // only in memory until the checked load plan is applied.
+        // Generated common manifests use the schema supplied by their template.
         .filter(|path| {
-            path.exists()
-                || !path.starts_with(crate::model::app::Application::on_demand_common_dir())
+            !fs::absolute_lexical_path_from_base_dir(path, root).starts_with(&common_dir)
         })
         .map(|path| {
             let current = fs::read_to_string(path)?;
@@ -253,9 +265,9 @@ fn selected_component_languages(ctx: &BuildContext<'_>) -> BTreeSet<GuestLanguag
 }
 
 fn check_tool_requirement(
+    ctx: &BuildContext<'_>,
     project_dir: &Path,
     requirement: ToolRequirement,
-    config: &ApplicationConfig,
 ) -> anyhow::Result<()> {
     match requirement.check {
         ToolRequirementCheck::CommandVersion { command, args } => {
@@ -265,7 +277,7 @@ fn check_tool_requirement(
             check_rust_target(project_dir, requirement, target)
         }
         ToolRequirementCheck::GolemGoToolchain => {
-            let toolchain = inspect_go_toolchain(config).map_err(|err| {
+            let toolchain = inspect_go_toolchain(ctx.application_config()).map_err(|err| {
                 anyhow!(
                     "{} is not available: {}\nHint: {}",
                     requirement.name.log_color_error_highlight(),

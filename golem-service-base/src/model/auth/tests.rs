@@ -327,3 +327,15 @@ fn user_with_empty_effective_surface_cannot_authorize_account_permission() {
 
     assert!(ctx.authorize_permission(&permission).is_err());
 }
+
+/// `Authorizer` can be shared between tasks as `Arc<dyn Authorizer>`. This module stops compiling
+/// when the trait is no longer dyn-compatible or loses `Send + Sync`. The behavior of `decide`,
+/// `filter` and `scope` is tested with each implementation.
+mod authorizer {
+    use super::super::Authorizer;
+    use std::sync::Arc;
+
+    fn _shared(authorizer: Arc<dyn Authorizer>) -> impl Send + Sync + Clone {
+        authorizer
+    }
+}

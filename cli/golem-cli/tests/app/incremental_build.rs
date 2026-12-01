@@ -177,6 +177,12 @@ async fn typescript_and_effect_builds_refresh_lock_only_dependencies_and_bundles
                 );
             }
             let modified = std::fs::metadata(&bundle).unwrap().modified().unwrap();
+            let component_path = root.join("golem-temp/agents/app_main.dynamic.wasm");
+            let component = fs::read(&component_path).unwrap();
+            let component_modified = std::fs::metadata(&component_path)
+                .unwrap()
+                .modified()
+                .unwrap();
             let typecheck_modified = declarations.exists().then(|| {
                 std::fs::metadata(&declarations)
                     .unwrap()
@@ -189,6 +195,14 @@ async fn typescript_and_effect_builds_refresh_lock_only_dependencies_and_bundles
                     .success_or_dump()
             );
             assert_eq!(fs::read_to_string(&bundle).unwrap(), bytes);
+            assert_eq!(fs::read(&component_path).unwrap(), component);
+            assert_eq!(
+                std::fs::metadata(&component_path)
+                    .unwrap()
+                    .modified()
+                    .unwrap(),
+                component_modified
+            );
             assert_eq!(
                 std::fs::metadata(&bundle).unwrap().modified().unwrap(),
                 modified

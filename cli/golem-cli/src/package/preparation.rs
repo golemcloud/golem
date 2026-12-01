@@ -45,9 +45,10 @@ impl PackagePreparation {
         manifest: &Path,
         pins: &super::Pins,
         lock: &super::Pins,
+        selected_tools: &std::collections::BTreeMap<String, Vec<golem_package::ToolSelection>>,
     ) -> anyhow::Result<Self> {
         let mut effects = LocalEffects::new(app_root, cache_root.clone());
-        let inspection = golem_package::inspect(pins, lock, &mut effects).await?;
+        let inspection = golem_package::inspect(pins, lock, selected_tools, &mut effects).await?;
         let identity = inspection.identity()?;
         let manifest_digest = format!(
             "sha256:{:x}",
@@ -171,7 +172,13 @@ impl PackagePreparation {
         );
         let lock = super::load_lock(&self.app_root)?;
         let mut effects = LocalEffects::new(&self.app_root, self.cache_root.clone());
-        let current = golem_package::inspect(self.inspection.pins(), &lock, &mut effects).await?;
+        let current = golem_package::inspect(
+            self.inspection.pins(),
+            &lock,
+            self.inspection.selected_tools(),
+            &mut effects,
+        )
+        .await?;
         ensure!(
             current.identity()? == self.identity,
             "Package preparation inputs changed"

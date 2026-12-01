@@ -36,7 +36,7 @@ use golem_common::model::environment_tool_middleware_grant::EnvironmentToolMiddl
 use golem_common::model::json::NormalizedJsonValue;
 use golem_common::model::tool::{RemoteToolDeployment, ToolName};
 use golem_common::model::tool_middleware::ToolMiddlewareName;
-use golem_common::model::tool_release::{ToolReleaseById, ToolReleaseReference};
+use golem_common::model::tool_release::{ToolRelease, ToolReleaseById, ToolReleaseReference};
 use golem_common::schema::SchemaGraph;
 use golem_common::schema::tool::{
     CommandBody, CommandNode, CommandTree, Doc, Globals, Positionals, Tool, ToolMiddleware,
@@ -204,11 +204,16 @@ fn wasm_files_under(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
     Ok(wasm_files)
 }
 
-#[test]
-#[timeout("8m")]
-async fn remote_release_bridge_automatically_reconciles_its_environment_grant(
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
+struct RemoteReleaseBridgeProject {
+    ctx: TestContext,
+    consumer: RegistryUser,
+    application: Application,
+    environment: Environment,
+    release: ToolRelease,
+    manifest: String,
+}
+
+async fn remote_release_bridge_project() -> anyhow::Result<RemoteReleaseBridgeProject> {
     let mut ctx = TestContext::new();
     ctx.enable_native_conformance_tool();
     ctx.start_server().await;
@@ -361,6 +366,32 @@ bridge:
         publisher_account = yaml_string(publisher.account_email.as_str()),
     );
     fs::write_str(ctx.cwd_path_join("golem.yaml"), &consumer_manifest)?;
+
+    Ok(RemoteReleaseBridgeProject {
+        ctx,
+        consumer,
+        application: consumer_application,
+        environment: consumer_environment,
+        release,
+        manifest: consumer_manifest,
+    })
+}
+
+#[test]
+#[timeout("2m")]
+async fn remote_release_bridge_automatically_reconciles_its_environment_grant(
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let RemoteReleaseBridgeProject {
+        ctx,
+        consumer,
+        application: consumer_application,
+        environment: consumer_environment,
+        release,
+        manifest: consumer_manifest,
+    } = remote_release_bridge_project().await?;
+    let base_url = Url::parse(&format!("http://localhost:{}", ctx.router_port()))?;
+    let yaml_string = |value: &str| serde_json::to_string(value).unwrap();
 
     let checked_build = ctx.cli([cmd::BUILD, flag::STEP, "check"]).await;
     assert!(checked_build.success_or_dump());
@@ -577,144 +608,6 @@ bridge:
         );
     }
 
-    let seeds = tempfile::tempdir()?;
-    let fixture = workspace_path().join("cli/golem-cli/test-data/build-plan/middleware-bootstrap");
-    std::fs::create_dir(seeds.path().join("src"))?;
-    std::fs::copy(fixture.join("src/lib.rs"), seeds.path().join("src/lib.rs"))?;
-    fs::write_str(
-        seeds.path().join("Cargo.toml"),
-        fs::read_to_string(fixture.join("Cargo.toml"))?.replace(
-            "__GOLEM_RUST_PATH__",
-            workspace_path()
-                .join("sdks/rust/golem-rust")
-                .to_str()
-                .unwrap(),
-        ),
-    )?;
-    for (name, feature) in [("owner", "provider"), ("late", "x")] {
-        let output = std::process::Command::new("cargo")
-            .current_dir(seeds.path())
-            .args(["build", "--target", "wasm32-wasip2", "--features", feature])
-            .env("CARGO_INCREMENTAL", "0")
-            .env("CARGO_BUILD_JOBS", "2")
-            .env("CARGO_TARGET_DIR", seeds.path().join("target"))
-            .output()?;
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        std::fs::create_dir(ctx.cwd_path_join(name))?;
-        std::fs::copy(
-            seeds.path().join("Cargo.toml"),
-            ctx.cwd_path_join(format!("{name}/Cargo.toml")),
-        )?;
-        std::fs::create_dir(ctx.cwd_path_join(format!("{name}/src")))?;
-        std::fs::copy(
-            seeds.path().join("src/lib.rs"),
-            ctx.cwd_path_join(format!("{name}/src/lib.rs")),
-        )?;
-        std::fs::copy(
-            seeds
-                .path()
-                .join("target/wasm32-wasip2/debug/middleware_bootstrap.wasm"),
-            ctx.cwd_path_join(format!("{name}/seed.wasm")),
-        )?;
-    }
-    let listings = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let port = listener.local_addr()?.port();
-    let trace = ctx.cwd_path_join("trace");
-    let handler = axum::routing::post({
-        let listings = listings.clone();
-        move |axum::Json(body): axum::Json<serde_json::Value>| {
-            let listings = listings.clone();
-            let trace = trace.clone();
-            async move {
-                assert_eq!(body["method"], "tools/list");
-                listings
-                    .lock()
-                    .unwrap()
-                    .push(std::fs::read_to_string(trace).unwrap_or_default());
-                axum::Json(
-                    serde_json::json!({"jsonrpc":"2.0", "id":body["id"], "result":{"tools":[{"name":"lookup", "inputSchema":{"type":"object","properties":{},"additionalProperties":false}}]}}),
-                )
-            }
-        }
-    });
-    let mut upstream = tokio::task::JoinSet::new();
-    upstream.spawn(async move {
-        axum::serve(listener, axum::Router::new().fallback(handler))
-            .await
-            .unwrap();
-    });
-    let mut late_manifest: serde_json::Value = serde_yaml::from_str(&consumer_manifest)?;
-    late_manifest["componentTemplates"] = serde_json::json!({"seed": {"guestLanguage": "rust"}});
-    late_manifest["mcp"] = serde_json::json!({"imports": {consumer_environment.name.0.as_str(): [{"url": format!("http://127.0.0.1:{port}/mcp"), "prefix": "acme"}]}});
-    late_manifest["tools"]["middleware"]["layer-x"] = serde_json::json!({"component": "app:late"});
-    late_manifest["components"] = serde_json::json!({
-        "app:owner": {"dir": "owner", "templates": "seed", "componentWasm": "component.wasm", "dependencies": {"tools": ["search"]}, "tools": {"search": {"middleware": ["layer-x"]}}, "build": [{"command": "node ../build.cjs owner"}]},
-        "app:late": {"dir": "late", "templates": "seed", "componentWasm": "component.wasm", "dependencies": {"tools": ["native-conformance", "acme-lookup"]}, "build": [{"command": "node ../build.cjs late"}]}
-    });
-    fs::write_str(
-        ctx.cwd_path_join("build.cjs"),
-        r#"const fs = require('node:fs');
-const name = process.argv[2];
-if (name === 'late') for (const tool of ['native-conformance', 'acme-lookup']) {
-  if (!fs.existsSync(`../golem-temp/bridge-sdk/rust/internal/${tool}-tool-guest-client/Cargo.toml`)) throw new Error(`missing ${tool} bridge`);
-}
-fs.appendFileSync('../trace', `${name}\n`);
-fs.copyFileSync('seed.wasm', 'component.wasm');
-"#,
-    )?;
-    fs::write_str(
-        ctx.cwd_path_join("golem.yaml"),
-        serde_yaml::to_string(&late_manifest)?,
-    )?;
-    let inventory = ctx
-        .cli([cmd::BUILD, "app:owner", flag::STEP, "check"])
-        .await;
-    assert!(inventory.success_or_dump());
-    assert!(inventory.stdout_contains("no executable build plan was constructed"));
-    assert!(listings.lock().unwrap().is_empty());
-    assert!(!ctx.cwd_path_join("trace").exists());
-    let late_build = ctx
-        .cli([
-            flag::YES,
-            cmd::BUILD,
-            "app:owner",
-            flag::STEP,
-            "build",
-            flag::STEP,
-            "gen-bridge",
-        ])
-        .await;
-    assert!(late_build.success_or_dump());
-    assert!(
-        late_build.stdout_contains("EnvironmentTools")
-            && late_build.stdout_contains("ResolveMcpImports")
-            && late_build.stdout_contains("acme-lookup")
-            && late_build.stdout_contains_ordered([
-                "preparation EnvironmentTools",
-                "MCP import metadata for generated tool clients",
-            ])
-    );
-    assert_eq!(
-        fs::read_to_string(ctx.cwd_path_join("trace"))?,
-        "owner\nlate\n"
-    );
-    assert_eq!(listings.lock().unwrap().as_slice(), &["owner\n"]);
-    let bridge_only = ctx
-        .cli([flag::YES, cmd::BUILD, "app:owner", flag::STEP, "gen-bridge"])
-        .await;
-    assert!(bridge_only.success_or_dump());
-    assert_eq!(
-        fs::read_to_string(ctx.cwd_path_join("trace"))?,
-        "owner\nlate\n"
-    );
-    fs::write_str(ctx.cwd_path_join("golem.yaml"), &consumer_manifest)?;
-    upstream.abort_all();
-
     consumer
         .client
         .delete_environment_tool_grant(
@@ -867,6 +760,154 @@ environments:
         )
         .await?;
 
+    Ok(())
+}
+
+#[test]
+#[timeout("5m")]
+async fn late_middleware_metadata_prepares_native_and_mcp_bridges(
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let RemoteReleaseBridgeProject {
+        ctx,
+        environment,
+        manifest,
+        ..
+    } = remote_release_bridge_project().await?;
+    let seeds = tempfile::tempdir()?;
+    let fixture = workspace_path().join("cli/golem-cli/test-data/build-plan/middleware-bootstrap");
+    std::fs::create_dir(seeds.path().join("src"))?;
+    std::fs::copy(fixture.join("src/lib.rs"), seeds.path().join("src/lib.rs"))?;
+    fs::write_str(
+        seeds.path().join("Cargo.toml"),
+        fs::read_to_string(fixture.join("Cargo.toml"))?.replace(
+            "__GOLEM_RUST_PATH__",
+            workspace_path()
+                .join("sdks/rust/golem-rust")
+                .to_str()
+                .unwrap(),
+        ),
+    )?;
+    for (name, feature) in [("owner", "provider"), ("late", "x")] {
+        let output = tokio::process::Command::new("cargo")
+            .current_dir(seeds.path())
+            .args(["build", "--target", "wasm32-wasip2", "--features", feature])
+            .env("CARGO_INCREMENTAL", "0")
+            .env("CARGO_TARGET_DIR", seeds.path().join("target"))
+            .output()
+            .await?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        std::fs::create_dir_all(ctx.cwd_path_join(format!("{name}/src")))?;
+        std::fs::copy(
+            seeds.path().join("Cargo.toml"),
+            ctx.cwd_path_join(format!("{name}/Cargo.toml")),
+        )?;
+        std::fs::copy(
+            seeds.path().join("src/lib.rs"),
+            ctx.cwd_path_join(format!("{name}/src/lib.rs")),
+        )?;
+        std::fs::copy(
+            seeds
+                .path()
+                .join("target/wasm32-wasip2/debug/middleware_bootstrap.wasm"),
+            ctx.cwd_path_join(format!("{name}/seed.wasm")),
+        )?;
+    }
+    let listings = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let trace = ctx.cwd_path_join("trace");
+    let handler = axum::routing::post({
+        let listings = listings.clone();
+        move |axum::Json(body): axum::Json<serde_json::Value>| {
+            let listings = listings.clone();
+            let trace = trace.clone();
+            async move {
+                assert_eq!(body["method"], "tools/list");
+                listings
+                    .lock()
+                    .unwrap()
+                    .push(std::fs::read_to_string(trace).unwrap_or_default());
+                axum::Json(
+                    serde_json::json!({"jsonrpc":"2.0", "id":body["id"], "result":{"tools":[{"name":"lookup", "inputSchema":{"type":"object","properties":{},"additionalProperties":false}}]}}),
+                )
+            }
+        }
+    });
+    let mut upstream = tokio::task::JoinSet::new();
+    upstream.spawn(async move {
+        axum::serve(listener, axum::Router::new().fallback(handler))
+            .await
+            .unwrap();
+    });
+    let mut late_manifest: serde_json::Value = serde_yaml::from_str(&manifest)?;
+    late_manifest["componentTemplates"] = serde_json::json!({"seed": {"guestLanguage": "rust"}});
+    late_manifest["mcp"] = serde_json::json!({"imports": {environment.name.0.as_str(): [{"url": format!("http://127.0.0.1:{port}/mcp"), "prefix": "acme"}]}});
+    late_manifest["tools"]["middleware"]["layer-x"] = serde_json::json!({"component": "app:late"});
+    late_manifest["components"] = serde_json::json!({
+        "app:owner": {"dir": "owner", "templates": "seed", "componentWasm": "component.wasm", "dependencies": {"tools": ["search"]}, "tools": {"search": {"middleware": ["layer-x"]}}, "build": [{"command": "node ../build.cjs owner"}]},
+        "app:late": {"dir": "late", "templates": "seed", "componentWasm": "component.wasm", "dependencies": {"tools": ["native-conformance", "acme-lookup"]}, "build": [{"command": "node ../build.cjs late"}]}
+    });
+    fs::write_str(
+        ctx.cwd_path_join("build.cjs"),
+        r#"const fs = require('node:fs');
+const name = process.argv[2];
+if (name === 'late') for (const tool of ['native-conformance', 'acme-lookup']) {
+  if (!fs.existsSync(`../golem-temp/bridge-sdk/rust/internal/${tool}-tool-guest-client/Cargo.toml`)) throw new Error(`missing ${tool} bridge`);
+}
+fs.appendFileSync('../trace', `${name}\n`);
+fs.copyFileSync('seed.wasm', 'component.wasm');
+"#,
+    )?;
+    fs::write_str(
+        ctx.cwd_path_join("golem.yaml"),
+        serde_yaml::to_string(&late_manifest)?,
+    )?;
+    let inventory = ctx
+        .cli([cmd::BUILD, "app:owner", flag::STEP, "check"])
+        .await;
+    assert!(inventory.success_or_dump());
+    assert!(inventory.stdout_contains("no executable build plan was constructed"));
+    assert!(listings.lock().unwrap().is_empty());
+    assert!(!ctx.cwd_path_join("trace").exists());
+    let late_build = ctx
+        .cli([
+            flag::YES,
+            cmd::BUILD,
+            "app:owner",
+            flag::STEP,
+            "build",
+            flag::STEP,
+            "gen-bridge",
+        ])
+        .await;
+    assert!(late_build.success_or_dump());
+    assert!(
+        late_build.stdout_contains("EnvironmentTools")
+            && late_build.stdout_contains("ResolveMcpImports")
+            && late_build.stdout_contains("acme-lookup")
+            && late_build.stdout_contains_ordered([
+                "preparation EnvironmentTools",
+                "MCP import metadata for generated tool clients",
+            ])
+    );
+    assert_eq!(
+        fs::read_to_string(ctx.cwd_path_join("trace"))?,
+        "owner\nlate\n"
+    );
+    assert_eq!(listings.lock().unwrap().as_slice(), &["owner\n"]);
+    let bridge_only = ctx
+        .cli([flag::YES, cmd::BUILD, "app:owner", flag::STEP, "gen-bridge"])
+        .await;
+    assert!(bridge_only.success_or_dump());
+    assert_eq!(
+        fs::read_to_string(ctx.cwd_path_join("trace"))?,
+        "owner\nlate\n"
+    );
     Ok(())
 }
 

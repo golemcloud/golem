@@ -211,29 +211,33 @@ impl Context {
             ApplicationContextConfig::app_source_mode_from_global_flags(&global_flags);
 
         let cancellation = Cancellation::default();
-        let application_root_manifest = if log_output_for_help.is_none() {
-            application_root_manifest(&app_source_mode, &crate::fs::current_dir_lexical()?)
-        } else {
-            None
-        };
-        if allow_manifest_upgrades && log_output_for_help.is_none() {
-            ApplicationContext::plan_and_apply_manifest_upgrades_before_load(
-                app_source_mode.clone(),
-                global_flags.yes,
-                cancellation.token(),
-            )
-            .await?;
-        }
-
+        let application_root_manifest =
+            application_root_manifest(&app_source_mode, &crate::fs::current_dir_lexical()?);
         let manifest_discovery = app_source_mode.clone();
-        let preloaded_app = Self::preload_application(
-            app_source_mode,
-            &crate::fs::current_dir_lexical()?,
-            global_flags.dev_mode,
-            defer_application_writes || log_output_for_help.is_some(),
-            cancellation.token(),
-        )
-        .await?;
+        let preloaded_app = {
+            let _operation = match application_root_manifest.as_deref().and_then(Path::parent) {
+                Some(root) => Some(
+                    crate::fs::lock_file(
+                        &crate::model::app::Application::operation_lock_path(root),
+                        cancellation.token(),
+                    )
+                    .await?,
+                ),
+                None => None,
+            };
+            if allow_manifest_upgrades && log_output_for_help.is_none() {
+                ApplicationContext::plan_and_apply_manifest_upgrades_before_load(
+                    app_source_mode.clone(),
+                    global_flags.yes,
+                )?;
+            }
+            ApplicationContext::preload_application(
+                app_source_mode,
+                &crate::fs::current_dir_lexical()?,
+                global_flags.dev_mode,
+                defer_application_writes || log_output_for_help.is_some(),
+            )?
+        };
 
         if preloaded_app.loaded_with_warnings
             && log_output_for_help.is_none()
@@ -500,7 +504,6 @@ impl Context {
                     self.manifest_discovery.clone(),
                     search_dir,
                     self.dev_mode,
-                    false,
                     cancellation.token(),
                 )
                 .await?
@@ -580,32 +583,19 @@ impl Context {
         source_mode: ApplicationSourceMode,
         search_dir: &Path,
         dev_mode: bool,
-        defer_writes: bool,
         cancellation: &tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<ApplicationPreloadResult> {
-        let preloaded = ApplicationContext::preload_application(
-            source_mode.clone(),
-            search_dir,
-            dev_mode,
-            true,
-        )?;
-        if defer_writes || preloaded.load_plan.is_empty() {
-            return Ok(preloaded);
-        }
-        preloaded.load_plan.validate_manifest_versions()?;
-        let manifest = application_root_manifest(&source_mode, search_dir)
-            .ok_or_else(|| anyhow!("Cannot lock application for manifest preparation"))?;
-        let root = crate::fs::parent_or_err(&manifest)?;
-        let path = crate::model::app::Application::operation_lock_path(root);
-        let _operation = crate::fs::lock_file(&path, cancellation).await?;
-        let preloaded = ApplicationContext::preload_application(
-            source_mode.clone(),
-            search_dir,
-            dev_mode,
-            true,
-        )?;
-        preloaded.load_plan.validate_manifest_versions()?;
-        preloaded.load_plan.apply(false)?;
+        let manifest = application_root_manifest(&source_mode, search_dir);
+        let _operation = match manifest.as_deref().and_then(Path::parent) {
+            Some(root) => Some(
+                crate::fs::lock_file(
+                    &crate::model::app::Application::operation_lock_path(root),
+                    cancellation,
+                )
+                .await?,
+            ),
+            None => None,
+        };
         ApplicationContext::preload_application(source_mode, search_dir, dev_mode, false)
     }
 

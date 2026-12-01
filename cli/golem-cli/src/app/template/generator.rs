@@ -147,7 +147,7 @@ pub fn generate_on_demand_commons_by_template<T: TemplateGeneratorTargetFs>(
     application_name: &ApplicationName,
     application_dir: &Path,
     target_path: &Path,
-    target: T,
+    mut target: T,
 ) -> anyhow::Result<T::Output> {
     if !template.metadata.is_common_on_demand() {
         bail!(
@@ -163,13 +163,18 @@ pub fn generate_on_demand_commons_by_template<T: TemplateGeneratorTargetFs>(
 
     let generate = || {
         fs::remove(target_path)?;
-        render_on_demand_commons_by_template(
-            template,
-            application_name,
-            application_dir,
-            target_path,
-            target,
-        )
+        generate_root_directory(
+            &mut target,
+            &GeneratorContext {
+                template,
+                application_name: Some(application_name),
+                application_dir,
+                component_name: None,
+                component_dir: None,
+                target_path,
+            },
+        )?;
+        Ok(target.finish())
     };
     match marker {
         Some(marker) => marker.run(generate),
@@ -198,33 +203,6 @@ pub(super) fn on_demand_common_marker(
             )
         })
         .transpose()
-}
-
-pub fn render_on_demand_commons_by_template<T: TemplateGeneratorTargetFs>(
-    template: &AppTemplate,
-    application_name: &ApplicationName,
-    application_dir: &Path,
-    target_path: &Path,
-    mut target: T,
-) -> anyhow::Result<T::Output> {
-    if !template.metadata.is_common_on_demand() {
-        bail!(
-            "Template {} is not a common on demand template",
-            template.name
-        );
-    }
-    generate_root_directory(
-        &mut target,
-        &GeneratorContext {
-            template,
-            application_name: Some(application_name),
-            application_dir,
-            component_name: None,
-            component_dir: None,
-            target_path,
-        },
-    )?;
-    Ok(target.finish())
 }
 
 pub fn generate_component_by_template<T: TemplateGeneratorTargetFs>(
@@ -836,18 +814,17 @@ mod tests {
             .unwrap()
         };
         let name = golem_common::base_model::application::ApplicationName("generated-app".into());
-        let rendered = template.render(&name, dir.path(), &target).unwrap();
-        assert!(
-            !target.exists(),
-            "rendering must not create the common directory or its marker"
-        );
-        assert!(!template.is_up_to_date(&name, &target).unwrap());
+        let up_to_date = || {
+            super::on_demand_common_marker(&template.0, &name, &target)
+                .unwrap()
+                .is_some_and(|marker| marker.is_up_to_date())
+        };
+        assert!(!up_to_date());
         generate("generated-app");
         let manifest = target.join("golem.yaml");
         let generated = std::fs::read_to_string(&manifest).unwrap();
-        assert_eq!(rendered.get(&manifest), Some(generated.as_str()));
-        assert!(template.is_up_to_date(&name, &target).unwrap());
-        assert!(generated.contains("/build/generated-app/"));
+        assert!(up_to_date());
+        assert!(generated.contains("/build/{{ moonbitProducerName | default('generated-app') }}/"));
         std::fs::write(&manifest, "cached output").unwrap();
         generate("generated-app");
         assert_eq!(std::fs::read_to_string(&manifest).unwrap(), "cached output");
@@ -863,15 +840,15 @@ mod tests {
         marker.cli_version = format!("{}-other", crate::version());
         let stale_marker = serde_json::to_string(&marker).unwrap();
         std::fs::write(&marker_path, &stale_marker).unwrap();
-        assert!(!template.is_up_to_date(&name, &target).unwrap());
+        assert!(!up_to_date());
         assert_eq!(std::fs::read_to_string(&marker_path).unwrap(), stale_marker);
         generate("generated-app");
         assert_eq!(std::fs::read_to_string(&manifest).unwrap(), generated);
-        assert!(template.is_up_to_date(&name, &target).unwrap());
+        assert!(up_to_date());
         generate("renamed-app");
         let renamed = std::fs::read_to_string(&manifest).unwrap();
-        assert!(renamed.contains("/build/renamed-app/"));
-        assert!(!renamed.contains("/build/generated-app/"));
+        assert!(renamed.contains("/build/{{ moonbitProducerName | default('renamed-app') }}/"));
+        assert!(!renamed.contains("generated-app"));
     }
 
     #[test]

@@ -20,9 +20,9 @@ use crate::model::{
     AgentCreatedAtFilter, AgentEnvFilter, AgentEvent, AgentFilePermissions, AgentFilter,
     AgentFingerprint, AgentIdFilter, AgentKeyFilter, AgentModeFilter, AgentNotFilter,
     AgentRevisionFilter, AgentStatus, AgentStatusFilter, FilterComparator, IdempotencyKey,
-    IdempotencyScope, InvocationId, InvocationRequestKey, LogLevel, NumberOfShards, Pod, PromiseId,
-    RoutingTable, RoutingTableEntry, ScanCursor, ShardEpoch, ShardId, StringFilterComparator,
-    Timestamp,
+    IdempotencyScope, InvocationId, InvocationRequestKey, LogLevel, NumberOfShards, PageScanGrant,
+    PageScanRequest, Pod, PromiseId, RoutingTable, RoutingTableEntry, ScanCursor, ShardEpoch,
+    ShardId, StringFilterComparator, Timestamp,
 };
 use applying::Apply;
 use golem_api_grpc::proto::golem;
@@ -33,6 +33,7 @@ use golem_api_grpc::proto::golem::shardmanager::{
 use golem_api_grpc::proto::golem::worker::Cursor;
 use jiff::{SignedDuration, Timestamp as JiffTimestamp};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::num::NonZeroUsize;
 use std::ops::Add;
 use std::time::{Duration, Instant};
 
@@ -147,6 +148,19 @@ pub fn shard_epochs_from_proto<C: FromIterator<(ShardId, ShardEpoch)>>(
             ))
         })
         .collect()
+}
+
+pub fn executor_count_to_proto(count: usize, field: &str) -> Result<u32, String> {
+    if count == 0 {
+        return Err(format!("{field} must not be 0"));
+    }
+    u32::try_from(count).map_err(|_| format!("{field} {count} does not fit a u32"))
+}
+
+pub fn executor_count_from_proto(count: u32, field: &str) -> Result<NonZeroUsize, String> {
+    let count =
+        usize::try_from(count).map_err(|_| format!("{field} {count} does not fit a usize"))?;
+    NonZeroUsize::new(count).ok_or_else(|| format!("{field} must not be 0"))
 }
 
 /// Decodes a lease TTL off the wire into an expiry on the receiver's own
@@ -653,6 +667,44 @@ impl From<ScanCursor> for Cursor {
     fn from(value: ScanCursor) -> Self {
         Self {
             value: value.into_inner(),
+        }
+    }
+}
+
+impl From<golem::workerexecutor::v1::PageScanRequest> for PageScanRequest {
+    fn from(value: golem::workerexecutor::v1::PageScanRequest) -> Self {
+        Self {
+            keys: value.keys,
+            millis: value.millis,
+        }
+    }
+}
+
+impl From<PageScanRequest> for golem::workerexecutor::v1::PageScanRequest {
+    fn from(value: PageScanRequest) -> Self {
+        Self {
+            keys: value.keys,
+            millis: value.millis,
+        }
+    }
+}
+
+impl From<golem::workerexecutor::v1::PageScanGrant> for PageScanGrant {
+    fn from(value: golem::workerexecutor::v1::PageScanGrant) -> Self {
+        Self {
+            calls: value.calls,
+            keys: value.keys,
+            millis: value.millis,
+        }
+    }
+}
+
+impl From<PageScanGrant> for golem::workerexecutor::v1::PageScanGrant {
+    fn from(value: PageScanGrant) -> Self {
+        Self {
+            calls: value.calls,
+            keys: value.keys,
+            millis: value.millis,
         }
     }
 }
@@ -1182,6 +1234,7 @@ mod tests {
                 incarnation: manager,
                 number: 1,
             },
+            NonZeroUsize::MIN,
         );
 
         assert_eq!(assignment.epoch_of(&ShardId::new(0)), Some(ShardEpoch(1)));

@@ -43,6 +43,8 @@ pub async fn build_components(ctx: &BuildContext<'_>, stage: &BuildStage) -> any
         );
         let _indent = LogIndent::new();
 
+        ctx.application_context()
+            .ensure_component_npm_common(component_name)?;
         let mut preparations = Vec::new();
         let mut command_index = 0;
         for action in &stage.actions {

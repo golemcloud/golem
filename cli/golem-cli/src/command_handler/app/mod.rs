@@ -117,7 +117,7 @@ use golem_common::schema::graph::SchemaGraph;
 use golem_common::schema::schema_type::SchemaType;
 use itertools::Itertools;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use strum::IntoEnumIterator;
 use tracing::debug;
@@ -466,9 +466,11 @@ impl AppCommandHandler {
         &self,
         flags: &crate::command::GolemCliGlobalFlags,
         source: &str,
+        trust_store: Option<&Path>,
     ) -> anyhow::Result<()> {
-        let _operation = self.ctx.start_application_operation().await?;
-        let installed = crate::package::install(flags, source).await?;
+        let installed =
+            crate::package::install(flags, source, trust_store, self.ctx.cancellation().token())
+                .await?;
         self.ctx.log_handler().log_output(installed)
     }
 

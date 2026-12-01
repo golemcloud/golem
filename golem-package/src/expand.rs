@@ -3,6 +3,7 @@
 
 use super::*;
 use golem_common::model::component::ComponentName;
+use golem_common::model::tool::ToolName;
 use serde_json::Map;
 use std::path::{Path, PathBuf};
 
@@ -169,6 +170,20 @@ pub struct Declarations {
     components: Map<String, Value>,
     agents: Map<String, Value>,
     tools: Map<String, Value>,
+    #[serde(skip)]
+    tool_packages: BTreeMap<String, String>,
+}
+
+impl Declarations {
+    pub fn tool_package(&self, name: &str) -> Option<&str> {
+        self.tool_packages.get(name).map(String::as_str)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolSelection {
+    pub published: Option<ToolName>,
+    pub local: ToolName,
 }
 
 /// An asset is relative to the root supplied by the materialization producer.
@@ -190,6 +205,7 @@ pub enum PackageAsset {
 #[derive(Clone, Debug, Default)]
 pub struct PackageInspection {
     pins: Pins,
+    selected_tools: BTreeMap<String, Vec<ToolSelection>>,
     projected: ExpandedPackages,
     assets: BTreeMap<PathBuf, PackageAsset>,
 }
@@ -197,6 +213,10 @@ pub struct PackageInspection {
 impl PackageInspection {
     pub fn pins(&self) -> &Pins {
         &self.pins
+    }
+
+    pub fn selected_tools(&self) -> &BTreeMap<String, Vec<ToolSelection>> {
+        &self.selected_tools
     }
 
     pub fn assets(&self) -> &BTreeMap<PathBuf, PackageAsset> {
@@ -224,10 +244,11 @@ impl PackageInspection {
 pub async fn expand(
     manifest: &Pins,
     lock: &Pins,
+    selected_tools: &BTreeMap<String, Vec<ToolSelection>>,
     unpack_root: &Path,
     effects: &mut impl PackageEffects,
 ) -> Result<ExpandedPackages, ExpandError> {
-    let inspection = inspect(manifest, lock, effects).await?;
+    let inspection = inspect(manifest, lock, selected_tools, effects).await?;
     materialize(&inspection, unpack_root, effects).await?;
     Ok(inspection.bind(unpack_root))
 }
@@ -235,6 +256,7 @@ pub async fn expand(
 pub async fn inspect(
     manifest: &Pins,
     lock: &Pins,
+    selected_tools: &BTreeMap<String, Vec<ToolSelection>>,
     reader: &mut impl PackageReader,
 ) -> Result<PackageInspection, ExpandError> {
     check_lock(manifest, lock)?;
@@ -249,14 +271,21 @@ pub async fn inspect(
 
     let mut inspection = PackageInspection {
         pins: lock.clone(),
+        selected_tools: selected_tools.clone(),
         ..Default::default()
     };
     for (name, pin) in lock {
         let (package, _) = verified_source(name, pin, reader)
             .await
             .map_err(|cause| entry_error(name, pin, cause))?;
-        project_one(&mut inspection, name, pin, &package)
-            .map_err(|cause| entry_error(name, pin, cause))?;
+        project_one(
+            &mut inspection,
+            name,
+            pin,
+            &package,
+            selected_tools.get(name).map(Vec::as_slice),
+        )
+        .map_err(|cause| entry_error(name, pin, cause))?;
     }
     Ok(inspection)
 }
@@ -268,7 +297,13 @@ pub async fn materialize(
 ) -> Result<(), ExpandError> {
     // Revalidate every input before the first cache or asset write. Payloads are
     // read again per package so inspection does not retain all package bytes.
-    inspect(&inspection.pins, &inspection.pins, effects).await?;
+    inspect(
+        &inspection.pins,
+        &inspection.pins,
+        &inspection.selected_tools,
+        effects,
+    )
+    .await?;
     for (name, pin) in &inspection.pins {
         let result = async {
             let (package, uncached) = verified_source(name, pin, effects).await?;
@@ -362,8 +397,52 @@ fn project_one(
     name: &str,
     pin: &FilePin,
     package: &ValidatedPackage,
+    selections: Option<&[ToolSelection]>,
 ) -> anyhow::Result<()> {
     let output = &mut inspection.projected;
+    let mut selected = BTreeMap::new();
+    if let Some(selections) = selections {
+        let available = package
+            .config()
+            .components
+            .values()
+            .flat_map(|component| component.tools.keys())
+            .collect::<BTreeSet<_>>();
+        let list = || {
+            available
+                .iter()
+                .map(|tool| tool.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        for selection in selections {
+            let published = if let Some(published) = &selection.published {
+                published
+            } else {
+                ensure!(
+                    available.len() == 1,
+                    "Set tools.{}.tool to select a member; available tools: {}",
+                    selection.local,
+                    list()
+                );
+                available.first().copied().expect("one published tool")
+            };
+            ensure!(
+                available.contains(published),
+                "Unknown tool {published:?}; available tools: {}",
+                list()
+            );
+            if let Some((_, previous)) =
+                selected.insert(published.as_str(), (published, &selection.local))
+            {
+                bail!(
+                    "Package {name:?} tool {published:?} is selected by both tools.{previous} and tools.{}",
+                    selection.local
+                );
+            }
+        }
+    }
+
     let config = package.config();
     for agent in config
         .components
@@ -395,6 +474,24 @@ fn project_one(
     };
     let mut middleware = Map::new();
     for (component, spec) in &package.config().components {
+        let mut metadata = spec.metadata.clone();
+        let mut tool_guest_names = BTreeMap::new();
+        if selections.is_some() {
+            metadata.tools.retain_mut(|tool| {
+                let Some(&(published, local)) = tool.name().and_then(|name| selected.get(name))
+                else {
+                    return false;
+                };
+                if !spec.tools.contains_key(published) {
+                    return false;
+                }
+                if local != published {
+                    tool_guest_names.insert(local.clone(), published.clone());
+                    tool.commands.nodes[0].name = local.to_string();
+                }
+                true
+            });
+        }
         let component = component.as_str();
         let wasm = unpack.blob(&spec.wasm, "wasm", false)?;
         let mut declaration = unpack.provision(&spec.provision)?;
@@ -408,11 +505,12 @@ fn project_one(
             ComponentName(component.into()),
             InstalledComponent {
                 wasm_path: wasm,
-                metadata: spec.metadata.clone(),
+                metadata,
                 package_metadata: golem_common::model::component::ComponentPackageMetadata {
                     source: pin.source.clone(),
                     package_digest: pin.digest.clone(),
                     layer_digest: spec.wasm.clone(),
+                    tool_guest_names,
                 },
             },
         );
@@ -423,14 +521,31 @@ fn project_one(
                 unpack.provision(provision)?,
             )?;
         }
-        for (name, provision) in &spec.tools {
+        for (tool, provision) in &spec.tools {
+            let tool = if selections.is_some() {
+                let Some(&(_, local)) = selected.get(tool.as_str()) else {
+                    continue;
+                };
+                local
+            } else {
+                tool
+            };
             let mut declaration = unpack.provision(provision)?;
             declaration.insert("component".into(), json!(component));
             ensure!(
-                name.as_str() != "middleware",
+                tool.as_str() != "middleware",
                 "Installed tool name 'middleware' is reserved"
             );
-            insert(&mut output.declarations.tools, name.as_str(), declaration)?;
+            if let Some(previous) = output.declarations.tool_package(tool.as_str()) {
+                bail!(
+                    "Tool {tool:?} is declared by both package {previous:?} and package {name:?}"
+                );
+            }
+            insert(&mut output.declarations.tools, tool.as_str(), declaration)?;
+            output
+                .declarations
+                .tool_packages
+                .insert(tool.to_string(), name.to_owned());
         }
         for (name, provision) in &spec.tool_middlewares {
             let mut declaration = unpack.provision(provision)?;

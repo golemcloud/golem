@@ -1897,14 +1897,27 @@ bridge:
     }
 
     fn bar_agent_type() -> golem_common::schema::AgentTypeSchema {
-        let agent_types =
-            serde_json::from_str::<Vec<golem_common::schema::AgentTypeSchema>>(include_str!(
-                "../../../test-data/goldenfiles/extracted-agent-types/code_first_snippets_ts.json"
-            ))
-            .unwrap();
-        agent_types
-            .into_iter()
-            .find(|agent_type| agent_type.type_name.as_str() == "BarAgent")
-            .unwrap()
+        use golem_common::model::agent::{AgentMode, Snapshotting};
+        use golem_common::schema::agent::{AgentConstructorSchema, AgentTypeKind, InputSchema};
+        golem_common::schema::AgentTypeSchema {
+            kind: AgentTypeKind::Regular,
+            type_name: golem_common::model::agent::AgentTypeName("BarAgent".to_string()),
+            description: String::new(),
+            source_language: String::new(),
+            schema: golem_common::schema::SchemaGraph::empty(),
+            constructor: AgentConstructorSchema {
+                name: None,
+                description: String::new(),
+                prompt_hint: None,
+                input_schema: InputSchema::parameters(vec![]),
+            },
+            methods: vec![],
+            dependencies: vec![],
+            mode: AgentMode::Ephemeral,
+            serial: true,
+            http_mount: None,
+            snapshotting: Snapshotting::Disabled(golem_schema::Empty {}),
+            config: vec![],
+        }
     }
 }

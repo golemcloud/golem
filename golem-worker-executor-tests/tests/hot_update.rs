@@ -1290,6 +1290,12 @@ async fn gol838_save_hook_mutations_publish_owner_wallet_before_snapshot(
                 grants.push(
                     parse_polymorphic_permission("config(?agent) @ * : read : control").unwrap(),
                 );
+                // The save hook revokes the queued card, or installs it into the target.
+                let card_verb = if revoke { "revoke" } else { "install" };
+                grants.push(
+                    parse_polymorphic_permission(&format!("card(*) @ * : {card_verb} : *"))
+                        .unwrap(),
+                );
             })
             .store()
             .await?;
@@ -5470,7 +5476,7 @@ async fn an_interrupted_snapshot_load_keeps_a_manual_update_pending_and_the_next
     executor
         .interrupt_loaded_worker(
             &worker_id.agent_id,
-            golem_service_base::error::worker_executor::InterruptKind::Interrupt(
+            golem_common::model::InterruptKind::Interrupt(
                 golem_common::model::Timestamp::now_utc(),
             ),
         )
@@ -6316,7 +6322,7 @@ async fn restart_target_get_retries_update_without_resume(
         deps,
         agent_update_v1,
         Some(WorkerExecutorError::Interrupted {
-            kind: golem_service_base::error::worker_executor::InterruptKind::Restart,
+            kind: golem_common::model::InterruptKind::Restart,
         }),
     )
     .await
@@ -9064,7 +9070,6 @@ async fn a_divergent_bootstrap_block_fails_the_snapshot_based_update(
                 function_name: HostFunctionName::WallClockNow,
                 invocation_id: None,
                 observational_owner: None,
-                driver: None,
                 request: None,
                 durable_function_type: DurableFunctionType::ReadLocal,
                 span_started: None,

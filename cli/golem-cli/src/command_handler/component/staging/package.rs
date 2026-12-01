@@ -42,11 +42,21 @@ impl ComponentCommandHandler {
         &self,
         app_ctx: &ApplicationContext,
     ) -> anyhow::Result<(PackageDigest, Vec<u8>)> {
+        let app = app_ctx.application();
+        ensure!(
+            !app_ctx.has_development_packages(),
+            "Cannot pack an application with development path packages"
+        );
+        ensure!(
+            app.component_names()
+                .filter_map(|name| app_ctx.installed_component(name))
+                .all(|component| component.package_metadata.tool_guest_names.is_empty()),
+            "Cannot pack a component with renamed installed tools"
+        );
         let publisher = app_ctx
             .publisher_package()
             .cloned()
             .context("Declare package: { name, version } in the root golem.yaml before packing")?;
-        let app = app_ctx.application();
         let mut config = PackageConfig {
             application: app.application_name().to_string(),
             package: publisher,
@@ -561,6 +571,7 @@ mod tests {
                         source: "fixture.tar".into(),
                         package_digest: "unused".into(),
                         layer_digest: "unused".into(),
+                        tool_guest_names: Default::default(),
                     },
                 },
             )]);
