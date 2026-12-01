@@ -248,7 +248,7 @@ The target revision must be able to decode the snapshots of the agents you updat
 
         This schema can load an earlier snapshot containing only `value`. The restored `label` is `''`; `lastUpdated` may be absent, so agent methods must handle that case.
 
-        When the state schema contains an SDK marker, such as `s.principalRef()`, the SDK saves and loads the state through its own schema codec instead of Zod. Zod defaults, transforms and refinements do not run, and `z.bigint()` holds only values in the signed 64-bit range. In such a schema, make a new field `.optional()` or wrap it in `s.option(...)`; a `.default(...)` value does not fill a missing field.
+        When the state schema contains an SDK marker, such as `s.principalRef()`, the SDK saves and loads the state through its own schema codec instead of Zod. Zod defaults, transforms and refinements do not run, and `z.bigint()` holds only values in the signed 64-bit range. In such a schema, make a new field `.optional()` or wrap it in `s.option(...)`; a `.default(...)` value does not fill a missing field. The agent definition fails when such a schema holds a field type that the SDK cannot snapshot, such as `z.date()`, or an object that keeps unknown keys, such as `z.looseObject(...)`. An absent optional field of a nested object restores as a key whose value is `undefined`.
     </Tabs.Tab>
     <Tabs.Tab>
         The schema passed to `Snapshot.define(...)` decodes the saved state before the restoration strategy runs. Make new fields optional in that schema, or give them a decoding default. A default supplied only by `init` does not apply.

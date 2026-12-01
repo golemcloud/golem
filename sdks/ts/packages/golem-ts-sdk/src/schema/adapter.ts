@@ -56,15 +56,26 @@ export function compileSchema(schema: unknown): SchemaCodec {
 }
 
 let markersCompiled = 0;
+let objectsKeepingUnknownKeysCompiled = 0;
+
+/**
+ * Walkers call this for an object schema that keeps unknown keys (a loose,
+ * passthrough or catchall object). Its codec holds only the declared keys.
+ */
+export function noteObjectKeepingUnknownKeys(): void {
+  objectsKeepingUnknownKeysCompiled++;
+}
 
 /**
  * Compile `schema` when it contains an SDK marker at any depth, else `undefined`.
  * A vendor validator cannot run a nested marker, so such a schema needs the codec.
  * A schema without a marker that the walkers cannot compile also yields
- * `undefined`. A schema with a marker must compile.
+ * `undefined`. A schema with a marker must compile, and must not hold an object
+ * that keeps unknown keys, because the codec would drop those keys.
  */
 export function compileSchemaWithMarkers(schema: unknown): SchemaCodec | undefined {
   const markersBefore = markersCompiled;
+  const objectsBefore = objectsKeepingUnknownKeysCompiled;
   let codec: SchemaCodec;
   try {
     codec = compileSchema(schema);
@@ -72,7 +83,15 @@ export function compileSchemaWithMarkers(schema: unknown): SchemaCodec | undefin
     if (containsMarker(schema)) throw error;
     return undefined;
   }
-  return markersCompiled > markersBefore ? codec : undefined;
+  if (markersCompiled === markersBefore) return undefined;
+  if (objectsKeepingUnknownKeysCompiled > objectsBefore) {
+    throw new Error(
+      'A snapshot state schema that contains an SDK marker holds an object that keeps unknown ' +
+        'keys (a loose, passthrough or catchall object). The snapshot cannot save those keys; ' +
+        'declare every key of the object.',
+    );
+  }
+  return codec;
 }
 
 /**

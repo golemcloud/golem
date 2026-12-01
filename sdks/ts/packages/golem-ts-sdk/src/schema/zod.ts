@@ -71,7 +71,7 @@ function numberRestrictions(schema: any): NumericRestrictions | undefined {
     unit: undefined,
   };
 }
-import { registerSchemaWalker } from './adapter';
+import { noteObjectKeepingUnknownKeys, registerSchemaWalker } from './adapter';
 
 interface NormalizedDef {
   kind: string;
@@ -180,6 +180,17 @@ function normalize(schema: any): NormalizedDef {
     };
   }
   throw new Error('Unrecognised Zod schema shape (expected Zod v3 or v4 internals)');
+}
+
+/** Whether a Zod (v3 or v4) object schema keeps keys that its shape does not declare. */
+function keepsUnknownKeys(schema: any): boolean {
+  const v4Catchall = schema?._zod?.def?.catchall;
+  if (v4Catchall !== undefined) return v4Catchall?._zod?.def?.type !== 'never';
+  const v3 = schema?._def;
+  return (
+    v3?.unknownKeys === 'passthrough' ||
+    (v3?.catchall !== undefined && v3.catchall?._def?.typeName !== 'ZodNever')
+  );
 }
 
 /** Wrappers that pass through their inner schema unchanged. */
@@ -300,6 +311,7 @@ const zodWalker: SchemaWalker = (schema, recurse): SchemaCodec => {
     }
     case 'object': {
       if (!shape) throw new Error('Zod object schema has no shape');
+      if (keepsUnknownKeys(schema)) noteObjectKeepingUnknownKeys();
       const keys = Object.keys(shape); // declaration order = authoritative field order
       const fieldCodecs = keys.map((k) => ({ name: k, codec: recurse(shape[k]) }));
       const fields: NamedFieldType[] = fieldCodecs.map((f) => field(f.name, f.codec.graph.root));

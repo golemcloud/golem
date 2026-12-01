@@ -381,6 +381,27 @@ describe('snapshot — typed state', () => {
     ]);
   });
 
+  it('refuses at registration a state with a PrincipalRef and an object that keeps unknown keys', () => {
+    for (const [label, meta] of [
+      ['loose', z.looseObject({ a: z.string() })],
+      ['passthrough', z.object({ a: z.string() }).passthrough()],
+      ['catchall', z.object({ a: z.string() }).catchall(z.number())],
+    ] as const) {
+      const name = `PrincipalSnapshotWith${label}`;
+      defineAgent({
+        name,
+        id: { name: z.string() },
+        snapshotting: {
+          state: z.object({ creator: s.principalRef(), nested: z.object({ meta }) }),
+        },
+        methods: { check: method({ input: {}, returns: z.void() }) },
+      });
+      expect(AgentTypeRegistry.getRegistrationError(name)).toEqual([
+        expect.stringContaining('keeps unknown keys'),
+      ]);
+    }
+  });
+
   it.each(['config', 'getId'])(
     'rejects the reserved top-level state field %s during initialization and restoration',
     async (key) => {
