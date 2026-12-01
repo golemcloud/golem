@@ -56,8 +56,8 @@ use crate::workerctx::{
 use anyhow::Error;
 use async_trait::async_trait;
 use golem_common::base_model::OplogIndex;
+use golem_common::base_model::component::PluginInstallationId;
 use golem_common::base_model::component_metadata::AgentTypeProvisionConfig;
-use golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
 use golem_common::model::InterruptKind;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::account_usage::AccountUsagePeriod;
@@ -887,7 +887,7 @@ impl UpdateManagement for Context {
         &self,
         target_revision: ComponentRevision,
         new_component_size: u64,
-        new_active_plugins: HashSet<EnvironmentPluginGrantId>,
+        new_active_plugins: HashSet<PluginInstallationId>,
         snapshot_assisted_details: Option<SnapshotAssistedUpdateDetails>,
         bootstrap: Option<OplogRegion>,
     ) -> Result<(), WorkerExecutorError> {

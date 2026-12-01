@@ -88,7 +88,7 @@ Fingerprints that Golem writes are Golem metadata and are shown in clear as `tex
 
 The report keeps the metadata that Golem itself creates:
 
-- entry kinds and indices; `start_index`, `parent_start_index`, invocation IDs and delivery markers; the other oplog indices of entries, for example the target of a jump, a revert or an error retry;
+- entry kinds and indices; `start_index`, `parent_start_index`, invocation IDs and delivery markers; the other oplog indices of entries, for example the target of a revert or an error retry;
 - host function names and durable function types. A durable function that the agent code defines itself keeps its name too: that name is a name from customer code (B3);
 - the owner kind and agent mode of `Create`, and the span kind of a started span;
 - component revisions in the entry structure, retry state, log levels and `OplogErrorKind`;

@@ -11888,10 +11888,10 @@ enum Deletion {
     TerminalOnly,
 }
 
-/// Seam 1, deleted/jump regions: a randomized generator that records a run of contiguous
+/// Seam 1, deleted regions: a randomized generator that records a run of contiguous
 /// call pairs — each terminating in an `End` or a `Cancelled` — and then marks, per pair,
 /// either the whole pair, only its `Start`, or only its terminal as belonging to deleted
-/// oplog regions (as a `Jump`/revert cutting at an arbitrary point would leave behind).
+/// oplog regions. These deliberately include incomplete pairs to exercise cursor selection.
 /// Deleted entries must be skipped by the replay cursor entirely — never claimed, never
 /// read; orphan terminals (Start deleted, terminal kept) must be consumed transparently;
 /// kept `Start`s whose terminal was deleted must report `Incomplete`; and fully kept calls

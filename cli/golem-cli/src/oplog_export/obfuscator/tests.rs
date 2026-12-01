@@ -3980,8 +3980,8 @@ fn span() -> golem_common::model::invocation_context::SpanId {
 
 fn marker_plugin() -> golem_common::model::oplog::PluginInstallationDescription {
     golem_common::model::oplog::PluginInstallationDescription {
-        environment_plugin_grant_id:
-            golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId(secret_uuid(1)),
+        installation_name: "marker-installation".to_string(),
+        installation_id: golem_common::model::component::PluginInstallationId(secret_uuid(1)),
         plugin_priority: golem_common::model::component::PluginPriority(0),
         plugin_name: "MARKER".into(),
         plugin_version: "MARKER".into(),
@@ -4245,13 +4245,6 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
             invocation_id: Some(invocation_id()),
         }),
         PublicOplogEntry::RecoverySucceeded(RecoverySucceededParams { timestamp: ts() }),
-        PublicOplogEntry::Jump(JumpParams {
-            timestamp: ts(),
-            jump: golem_common::model::regions::OplogRegion {
-                start: OplogIndex::from_u64(1),
-                end: OplogIndex::from_u64(2),
-            },
-        }),
         PublicOplogEntry::Interrupted(InterruptedParams { timestamp: ts() }),
         PublicOplogEntry::Exited(ExitedParams { timestamp: ts() }),
         PublicOplogEntry::SuccessfulUpdate(SuccessfulUpdateParams {
@@ -4656,7 +4649,7 @@ fn every_entry_kind_has_no_marker() {
         .iter()
         .map(|e| e.entry.entry_type().to_string())
         .collect();
-    assert_eq!(kinds.len(), 58, "{kinds:?}");
+    assert_eq!(kinds.len(), 57, "{kinds:?}");
     let secrets = every_entry_kind_secrets();
     // An agent ID is in clear only in an `agent` node.
     let agent_nodes =

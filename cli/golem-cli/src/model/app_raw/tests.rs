@@ -467,6 +467,7 @@ fn arb_plugin_installation_model() -> BoxedStrategy<PluginInstallation> {
         arb_string_index_map_model(),
     )
         .prop_map(|(account, name, version, parameters)| PluginInstallation {
+            installation_name: "test-installation".to_string(),
             account,
             name,
             version,

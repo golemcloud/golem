@@ -185,7 +185,7 @@ Each invocation entry shows its caller in three lines: `original caller:` is the
 
 ### Viewing the oplog in a browser
 
-The oplog can be explored in an **interactive HTML viewer** instead of the terminal. The viewer groups the entries by invocation, merges each durable host call's **start** and **end** entries into one foldable row with its duration, nests the entries executed by tool entities under the tool invocation, and marks the regions skipped by a **jump** or a **revert**. It can filter by entry category, log level or index range, search the content of the entries, decode typed payloads, binary and snapshot data, and it shows per-invocation and per-type statistics.
+The oplog can be explored in an **interactive HTML viewer** instead of the terminal. The viewer groups the entries by invocation, merges each durable host call's **start** and **end** entries into one foldable row with its duration, nests the entries executed by tool entities under the tool invocation, and marks dropped or skipped oplog regions. It can filter by entry category, log level or index range, search the content of the entries, decode typed payloads, binary and snapshot data, and it shows per-invocation and per-type statistics.
 
 The `--serve` parameter starts a local server that hosts the viewer and opens it in the default browser:
 
@@ -255,7 +255,6 @@ The terms and fields are interpreted in the following way:
 | `Suspend`                                                    | `suspend`                                                                                                                                                     |
 | `Error`                                                      | `error`, match on error message                                                                                                                               |
 | `RecoverySucceeded`                                          | `recovery-succeeded`                                                                                                                                          |
-| `Jump`                                                       | `jump`                                                                                                                                                        |
 | `Interrupted`                                                | `interrupted`                                                                                                                                                 |
 | `Exited`                                                     | `exited`                                                                                                                                                      |
 | `PendingUpdate`                                              | `pending-update`, `update`, match on target revision, match on the requester (see below)                                                                      |

@@ -606,21 +606,6 @@ impl TextOutput for PublicOplogEntry {
                     format_id(&params.timestamp)
                 ));
             }
-            PublicOplogEntry::Jump(params) => {
-                logln(format_message_highlight("JUMP"));
-                logln(format!(
-                    "{pad}at:                {}",
-                    format_id(&params.timestamp)
-                ));
-                logln(format!(
-                    "{pad}from:              {}",
-                    format_id(&params.jump.start)
-                ));
-                logln(format!(
-                    "{pad}to:                {}",
-                    format_id(&params.jump.end)
-                ));
-            }
             PublicOplogEntry::Interrupted(params) => {
                 logln(format_message_highlight("INTERRUPTED"));
                 logln(format!(
@@ -905,6 +890,11 @@ impl TextOutput for PublicOplogEntry {
                 logln(format!(
                     "{pad}at:                {}",
                     format_id(&params.timestamp)
+                ));
+                logln(format!(
+                    "{pad}installation:      {} ({})",
+                    format_id(&params.plugin.installation_name),
+                    format_id(&params.plugin.installation_id)
                 ));
                 logln(format!(
                     "{pad}plugin:            {} v{}",
@@ -1252,6 +1242,11 @@ impl TextOutput for PublicOplogEntry {
 }
 
 fn log_plugin_description(pad: &str, value: &PluginInstallationDescription) {
+    logln(format!(
+        "{pad}installation:      {} ({})",
+        format_id(&value.installation_name),
+        format_id(&value.installation_id)
+    ));
     logln(format!(
         "{pad}plugin name:       {}",
         format_id(&value.plugin_name)

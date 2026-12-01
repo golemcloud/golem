@@ -26,8 +26,8 @@ use crate::model::account::{AccountEmail, AccountId};
 use crate::model::agent::TypedAgentConfigEntry;
 use crate::model::card::{CardId, ReceivedCardTransferIndex, SourceCardTransferIndex};
 use crate::model::component::ComponentRevision;
+use crate::model::component::PluginInstallationId;
 use crate::model::environment::EnvironmentId;
-use crate::model::environment_plugin_grant::EnvironmentPluginGrantId;
 use crate::model::oplog::{
     self, AgentResourceId, FilesystemSnapshotName, OplogEntry, OplogIndex, QueuedCardEvent,
 };
@@ -515,8 +515,7 @@ impl RunningInvocations {
     }
 
     /// Records that the entry at `index`, written at `changed_at`, changed the state of every
-    /// executing invocation: a trap of the agent, an interruption, a suspension, a resumption or
-    /// a jump.
+    /// executing invocation: a trap of the agent, an interruption, a suspension or a resumption.
     pub fn record_change_of_all(&mut self, index: OplogIndex, changed_at: Timestamp) {
         for running in self.by_start.values_mut() {
             running.record_change(index, changed_at);
@@ -997,9 +996,8 @@ pub struct AgentStatusRecord {
     /// the end of the background work that follows a recorded result, so the agent state that the
     /// result describes stays at this index. Read-only HTTP validators name it.
     pub state_oplog_idx: OplogIndex,
-    pub active_plugins: HashSet<EnvironmentPluginGrantId>,
-    pub oplog_processor_checkpoints:
-        HashMap<EnvironmentPluginGrantId, OplogProcessorCheckpointState>,
+    pub active_plugins: HashSet<PluginInstallationId>,
+    pub oplog_processor_checkpoints: HashMap<PluginInstallationId, OplogProcessorCheckpointState>,
     pub revoked_cards: HashSet<CardId>,
     pub deleted_regions: DeletedRegions,
     /// Historical component revision used for replay metadata at the recovery baseline.

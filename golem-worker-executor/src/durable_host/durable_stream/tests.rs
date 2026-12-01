@@ -3716,17 +3716,6 @@ async fn reobserved_input_allows_source_loss_overlay() {
         .await
         .unwrap();
     let original_index = consumer.oplog.current_oplog_index().await;
-    consumer
-        .oplog
-        .add(OplogEntry::Jump {
-            timestamp: golem_common::model::Timestamp::now_utc(),
-            entity_parent_start_index: None,
-            jump: golem_common::model::regions::OplogRegion::from_range(
-                original_index.as_u64()..=original_index.as_u64(),
-            ),
-        })
-        .await
-        .unwrap();
     let StreamSessionRecord::ConsumerItemValue(item) = &mut record else {
         unreachable!()
     };
