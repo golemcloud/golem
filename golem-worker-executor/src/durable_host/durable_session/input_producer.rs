@@ -773,7 +773,7 @@ impl DurableInputProducer {
                     runtime: runtime.clone(),
                     activity,
                     grace: ctx.state.config.suspend.wait_suspend_grace,
-                    recheck: ctx.state.config.suspend.rpc_resume_after,
+                    recheck: ctx.state.config.suspend.rpc_poll_after,
                     interrupt: ctx.create_interrupt_signal(),
                 }
             });

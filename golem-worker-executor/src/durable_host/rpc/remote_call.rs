@@ -204,7 +204,7 @@ where
                 runtime.rpc_wait(
                     activity,
                     ctx.state.config.suspend.rpc_suspend_after,
-                    ctx.state.config.suspend.rpc_resume_after,
+                    ctx.state.config.suspend.rpc_poll_after,
                 )
             })
         });

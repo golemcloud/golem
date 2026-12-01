@@ -216,7 +216,7 @@ async fn unobserved_async_rpc_suspends_with_timer_and_resumes(
         TestExecutorOverrides {
             configure: Some(Arc::new(|config| {
                 config.suspend.rpc_suspend_after = Duration::from_secs(1);
-                config.suspend.rpc_resume_after = Duration::from_secs(3);
+                config.suspend.rpc_poll_after = Duration::from_secs(3);
                 config.suspend.wait_suspend_check_interval = Duration::from_millis(100);
             })),
             ..Default::default()
@@ -774,7 +774,7 @@ async fn raw_rpc_suspension_case(
     let overrides = TestExecutorOverrides {
         configure: Some(Arc::new(|config| {
             config.suspend.rpc_suspend_after = Duration::from_secs(2);
-            config.suspend.rpc_resume_after = Duration::from_secs(1);
+            config.suspend.rpc_poll_after = Duration::from_secs(1);
         })),
         wrap_rpc: Some(Arc::new(move |rpc| {
             Arc::new(RecordingRpc::new(
@@ -7169,7 +7169,7 @@ async fn generated_input_source_timer_suspends_in_flight_transfer(
             configure: Some(Arc::new(|config| {
                 config.suspend.suspend_after = Duration::from_secs(1);
                 config.suspend.rpc_suspend_after = Duration::from_secs(1);
-                config.suspend.rpc_resume_after = Duration::from_secs(3);
+                config.suspend.rpc_poll_after = Duration::from_secs(3);
                 config.suspend.wait_suspend_check_interval = Duration::from_millis(100);
             })),
             ..Default::default()
@@ -11758,7 +11758,7 @@ async fn durable_rpc_stream_reads_unload_and_recheck_both_owners(
                 configure: Some(Arc::new(|config| {
                     config.suspend.wait_suspend_grace = Duration::from_millis(100);
                     config.suspend.wait_suspend_check_interval = Duration::from_millis(100);
-                    config.suspend.rpc_resume_after = Duration::from_secs(2);
+                    config.suspend.rpc_poll_after = Duration::from_secs(2);
                 })),
                 ..Default::default()
             },

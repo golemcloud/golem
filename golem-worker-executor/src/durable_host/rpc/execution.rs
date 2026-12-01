@@ -444,7 +444,7 @@ pub fn spawn_invoke_and_await_task<Ctx: WorkerCtx>(
     let activity = ctx.runtime_suspension.as_ref().map(|runtime| {
         runtime.rpc_activity(
             ctx.state.config.suspend.rpc_suspend_after,
-            ctx.state.config.suspend.rpc_resume_after,
+            ctx.state.config.suspend.rpc_poll_after,
         )
     });
     spawn_rpc_task_with_retry(
@@ -548,7 +548,7 @@ pub fn spawn_streaming_invoke_and_await_task<Ctx: WorkerCtx>(
     let activity = ctx.runtime_suspension.as_ref().map(|runtime| {
         runtime.rpc_activity(
             ctx.state.config.suspend.rpc_suspend_after,
-            ctx.state.config.suspend.rpc_resume_after,
+            ctx.state.config.suspend.rpc_poll_after,
         )
     });
     let revoker = activity.as_ref().map(|activity| activity.revoker());

@@ -12,7 +12,7 @@ waits are tied to the current blocked owning Store, not treated as general idle 
 The owner policy in `RuntimeStore::drive` rechecks after `wait_suspend_check_interval`
 (default 10s), following its initial `wait_suspend_grace`.
 
-Once eligible, the executor first persists a scheduler wakeup `rpc_resume_after` later (default
+Once eligible, the executor first persists a scheduler wakeup `rpc_poll_after` later (default
 5s). Mixed waits choose the earliest wakeup. After persistence, the same activity revision and
 eligibility are revalidated; readiness or new work invalidates stale evidence. Owned P2 timer-only
 `poll`/`block` dispatch (`durable_host/io/poll.rs`) releases the Store borrow and preserves timer
