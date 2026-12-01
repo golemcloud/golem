@@ -2715,7 +2715,7 @@ async fn oplog_processor_deactivation(deps: &EnvBasedTestDependencies) -> anyhow
                 golem_common::model::component::AgentTypeProvisionConfigUpdate {
                     plugin_updates: vec![PluginInstallationAction::Uninstall(
                         PluginUninstallation {
-                            installation_name: "processor".to_string(),
+                            installation_name: "processor-0".to_string(),
                         },
                     )],
                     ..Default::default()

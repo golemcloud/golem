@@ -594,6 +594,9 @@ pub struct DeploymentDisplayAgentFile {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeploymentDisplayPlugin {
+    pub name: String,
+    pub version: String,
+    pub grant_id: uuid::Uuid,
     pub priority: i32,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub parameters: BTreeMap<String, String>,
@@ -1107,6 +1110,9 @@ fn display_plugins(
             (
                 key.clone(),
                 DeploymentDisplayPlugin {
+                    name: plugin.name.clone(),
+                    version: plugin.version.clone(),
+                    grant_id: plugin.grant_id,
                     priority: plugin.priority,
                     parameters,
                 },
@@ -2084,11 +2090,15 @@ fn log_provision_config_diff(diff: &AgentTypeProvisionConfigDiff) {
         }
     }
     if !diff.plugin_changes.is_empty() {
-        // TODO: show plugin name/version once grant ID → name mapping is available
-        logln(format!(
-            "        - plugins ({} change(s))",
-            diff.plugin_changes.len()
-        ));
+        logln("        - plugins:");
+        for (name, change) in &diff.plugin_changes {
+            let action = match change {
+                BTreeMapDiffValue::Create => "create",
+                BTreeMapDiffValue::Delete => "delete",
+                BTreeMapDiffValue::Update(_) => "update",
+            };
+            logln(format!("          - {name} ({action})"));
+        }
     }
     if diff.initial_permission_changed {
         logln("        - initial permissions");
