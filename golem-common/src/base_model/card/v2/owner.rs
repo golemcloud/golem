@@ -37,24 +37,14 @@ impl FromStr for AccountPattern {
     type Err = ParseError;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        if text == "?account" {
-            return Ok(Self::Holder);
+        let invalid = || ParseError::InvalidOwner(text.into());
+        match text.strip_suffix("/**") {
+            None if text == "?account" => Ok(Self::Holder),
+            None => text.parse().map(Self::Exact).map_err(|_| invalid()),
+            Some("") => Ok(Self::Subtree(AccountPath::root())),
+            Some("/") => Err(invalid()),
+            Some(path) => path.parse().map(Self::Subtree).map_err(|_| invalid()),
         }
-        if text == "/**" {
-            return Ok(Self::Subtree(AccountPath::root()));
-        }
-        if let Some(path) = text.strip_suffix("/**") {
-            if path == "/" {
-                return Err(ParseError::InvalidOwner(text.into()));
-            }
-            return path
-                .parse()
-                .map(Self::Subtree)
-                .map_err(|_| ParseError::InvalidOwner(text.into()));
-        }
-        text.parse()
-            .map(Self::Exact)
-            .map_err(|_| ParseError::InvalidOwner(text.into()))
     }
 }
 
