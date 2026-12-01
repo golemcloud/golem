@@ -22,6 +22,7 @@ use super::{
 use crate::model::public_oplog::with_expected_request;
 use crate::services::{HasAgentTypesService, HasComponentService, HasOplogService};
 use golem_common::model::agent::{AgentKey, ParsedAgentKey};
+use golem_common::model::oplog::OplogIndex;
 use golem_common::model::type_id::TypeId;
 
 impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 'static>
@@ -30,7 +31,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
     pub(super) async fn get_agent_metadata_internal(
         &self,
         request: golem::workerexecutor::v1::GetAgentMetadataRequest,
-    ) -> Result<golem::worker::AgentMetadata, WorkerExecutorError> {
+    ) -> Result<(golem::worker::AgentMetadata, Option<OplogIndex>), WorkerExecutorError> {
         let owned_agent_id =
             extract_owned_agent_id(&request, |r| &r.agent_id, |r| &r.environment_id)?;
         self.ensure_worker_belongs_to_this_executor(&owned_agent_id)?;
@@ -41,6 +42,16 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 owned_agent_id.agent_id(),
             ))?;
 
+        let retained_start = if request.include_retained_start {
+            Some(
+                self.oplog_service()
+                    .retention(&owned_agent_id, metadata.agent_mode)
+                    .await?
+                    .start(),
+            )
+        } else {
+            None
+        };
         let last_error_and_retry_count = Ctx::get_last_error_and_retry_count(
             self,
             &owned_agent_id,
@@ -50,7 +61,10 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         .await;
 
         let metadata = self.with_expected_requests(metadata).await;
-        Self::create_proto_metadata(metadata, last_error_and_retry_count)
+        Ok((
+            Self::create_proto_metadata(metadata, last_error_and_retry_count)?,
+            retained_start,
+        ))
     }
 
     /// Resolves a key to the current agent that owns it. It never creates an agent. An agent at

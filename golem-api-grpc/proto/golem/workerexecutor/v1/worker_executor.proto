@@ -262,6 +262,7 @@ message GetAgentMetadataRequest {
   golem.worker.AgentId agent_id = 1;
   golem.common.EnvironmentId environment_id = 2;
   golem.auth.AuthCtx auth_ctx = 3;
+  bool include_retained_start = 4;
 }
 
 message GetAgentMetadataResponse {
@@ -269,6 +270,8 @@ message GetAgentMetadataResponse {
     golem.worker.AgentMetadata success = 1;
     golem.worker.v1.WorkerExecutionError failure = 2;
   }
+  // Present only on success when requested.
+  optional uint64 retained_start = 3;
 }
 
 message LookupAgentRequest {
@@ -409,7 +412,8 @@ enum ClaimVisibility {
 
 message GetOplogRequest {
   golem.worker.AgentId agent_id = 1;
-  uint64 from_oplog_index = 3;
+  // Without a value, the read starts at the retained start of the oplog.
+  optional uint64 from_oplog_index = 3;
   optional golem.worker.OplogCursor cursor = 4;
   uint64 count = 5;
   golem.common.EnvironmentId environment_id = 6;
