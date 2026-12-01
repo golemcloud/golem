@@ -11928,12 +11928,22 @@ mod tests {
                     RestDenials.unknown(&UnknownId::new(DesignatedKind::Invocation, &invocation)),
                 );
                 let read = service
-                    .get_invocation(agent.environment_id, &invocation, auth.clone())
+                    .get_invocation(
+                        agent.environment_id,
+                        &invocation,
+                        auth.clone(),
+                        Surface::Rest,
+                    )
                     .await
                     .unwrap_err();
                 assert_eq!(answer(read.into()), unknown_invocation, "read, {case}");
                 let cancel = service
-                    .cancel_invocation_by_id(agent.environment_id, &invocation, auth.clone())
+                    .cancel_invocation_by_id(
+                        agent.environment_id,
+                        &invocation,
+                        auth.clone(),
+                        Surface::Rest,
+                    )
                     .await
                     .unwrap_err();
                 assert_eq!(answer(cancel.into()), unknown_invocation, "cancel, {case}");
@@ -11943,6 +11953,7 @@ mod tests {
                         promise.clone(),
                         Vec::new(),
                         auth.clone(),
+                        Surface::Rest,
                     )
                     .await
                     .unwrap_err();
@@ -11951,7 +11962,10 @@ mod tests {
                     answer(RestDenials.unknown(&UnknownId::new(DesignatedKind::Promise, &promise))),
                     "complete, {case}"
                 );
-                let delete = service.delete(&agent, None, auth).await.unwrap_err();
+                let delete = service
+                    .delete(&agent, None, auth, Surface::Rest)
+                    .await
+                    .unwrap_err();
                 assert_eq!(
                     answer(delete.into()),
                     answer(
