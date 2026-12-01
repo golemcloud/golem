@@ -33,6 +33,9 @@ pub struct EnvironmentVolumeName(pub String);
 
 impl EnvironmentVolumeName {
     pub fn parse(value: &str) -> Option<Self> {
+        if value.len() > 255 {
+            return None;
+        }
         let mut chars = value.bytes();
         (chars
             .next()

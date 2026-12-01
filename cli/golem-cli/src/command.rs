@@ -2843,7 +2843,7 @@ pub enum VolumeSubcommand {
         #[clap(flatten)]
         target: VolumeTargetArgs,
     },
-    /// Replace the storage target or secret reference
+    /// Replace the full storage target. Omit --prefix for the bucket root and --endpoint to remove the custom endpoint.
     Update {
         name: String,
         #[clap(flatten)]

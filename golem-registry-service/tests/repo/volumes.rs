@@ -12,6 +12,7 @@
 
 use super::TestDb;
 use futures::{StreamExt, stream};
+use golem_common::base_model::card::{EnvironmentVolumeResourcePattern, ResourcePattern};
 use golem_common::base_model::error::ErrorsBody;
 use golem_common::base_model::volume::VolumeConfigInput;
 use golem_common::config::DbConfig;
@@ -932,6 +933,119 @@ pub(super) async fn volume_catalog_rest_config_boundaries(db: DbConfig) {
     assert_eq!(updated["id"], first["id"]);
     assert_eq!(updated["config"]["prefix"], prefix);
     assert_eq!(updated["revision"], first["revision"].as_u64().unwrap() + 1);
+}
+
+pub(super) async fn volume_catalog_rest_name_length(db: DbConfig, rows: TestDb) {
+    let config = RegistryServiceConfig {
+        db,
+        login: LoginConfig::Disabled(Empty {}),
+        blob_storage: BlobStorageConfig::default_in_memory(),
+        component_compilation: ComponentCompilationConfig::Disabled(Empty {}),
+        ..Default::default()
+    };
+    let mut tasks = JoinSet::new();
+    let services = Services::new_without_component_builtins(&config, &mut tasks)
+        .await
+        .unwrap();
+    let owner = &config.initial_accounts["root"];
+    let token = owner.token.as_ref().unwrap().secret();
+    let system = AuthCtx::system();
+    let app = services
+        .application_service
+        .create(
+            owner.id,
+            ApplicationCreation {
+                name: ApplicationName("volume-name-length-app".into()),
+            },
+            &system,
+        )
+        .await
+        .unwrap();
+    let env = services
+        .environment_service
+        .create(
+            app.id,
+            EnvironmentCreation {
+                name: EnvironmentName("volume-name-length-env".into()),
+                compatibility_check: true,
+                tool_compatibility_mode: Default::default(),
+                version_check: false,
+                security_overrides: false,
+            },
+            &system,
+        )
+        .await
+        .unwrap();
+    let endpoint = make_open_api_service(&services).into_endpoint();
+    let catalog = format!("/v1/envs/{}/volumes", env.id);
+    let post = async |name: &str| {
+        request(
+            &endpoint,
+            Method::POST,
+            &catalog,
+            token,
+            json!({"name": name, "config": {"kind": "s3", "bucket": "first-bucket", "prefix": "corpus/", "region": "us-east-1", "auth": ["aws", "reader"]}}),
+        )
+        .await
+    };
+
+    let boundary = "v".repeat(255);
+    assert_eq!(
+        value_free_body(post(&boundary).await, StatusCode::OK).await["name"],
+        boundary
+    );
+    assert!(matches!(
+        EnvironmentVolumeResourcePattern::parse_resource(&boundary).unwrap(),
+        EnvironmentVolumeResourcePattern::Name(name) if name.0 == boundary
+    ));
+    assert_eq!(
+        EnvironmentVolumeResourcePattern::parse_resource("*").unwrap(),
+        EnvironmentVolumeResourcePattern::Any
+    );
+
+    let long_name = format!(
+        "v{}",
+        (0..250)
+            .map(|_| Uuid::new_v4().simple().to_string())
+            .collect::<String>()
+    );
+    for name in ["v".repeat(256), long_name] {
+        let response = post(&name).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "POST with a {}-byte volume name",
+            name.len()
+        );
+        for (_, value) in response.headers() {
+            assert!(
+                !value
+                    .as_bytes()
+                    .windows(name.len())
+                    .any(|part| part == name.as_bytes())
+            );
+        }
+        assert_eq!(
+            value_free_body(response, StatusCode::BAD_REQUEST).await,
+            json!({"code": "INVALID_VOLUME", "errors": ["A volume name must be at most 255 ASCII bytes, start with a letter or underscore, and contain only letters, digits, hyphens or underscores"]})
+        );
+        assert!(EnvironmentVolumeResourcePattern::parse_resource(&name).is_err());
+    }
+
+    let sql = "SELECT name FROM volumes WHERE environment_id = $1";
+    let names: Vec<(String,)> = match rows {
+        TestDb::Postgres(pool) => pool
+            .with_ro("volume-test", "names")
+            .fetch_all_as(sqlx::query_as(sql).bind(env.id.0))
+            .await
+            .unwrap(),
+        TestDb::Sqlite(pool) => pool
+            .with_ro("volume-test", "names")
+            .fetch_all_as(sqlx::query_as(sql).bind(env.id.0))
+            .await
+            .unwrap(),
+    };
+    assert_eq!(names, [(boundary,)]);
 }
 
 async fn volume_history(db: &TestDb, id: Uuid) -> Vec<(i64, String, String, Uuid)> {

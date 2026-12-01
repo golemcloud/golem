@@ -33,7 +33,6 @@ use poem_openapi::{
     error::{ContentTypeError, ParseParamError, ParsePathError, ParseRequestPayloadError},
     param::{Path, Query},
     payload::Json,
-    types::Example,
 };
 use std::sync::Arc;
 
@@ -99,24 +98,6 @@ fn with_safe_volume_query(
     endpoint.catch_error(move |_: ParseParamError| async move {
         ApiError::bad_request("INVALID_VOLUME", message.to_string()).into_response()
     })
-}
-
-#[derive(poem_openapi::NewType)]
-#[oai(
-    example,
-    from_parameter = false,
-    from_multipart = false,
-    to_header = false
-)]
-struct UpdatedVolume(Volume);
-
-impl Example for UpdatedVolume {
-    fn example() -> Self {
-        let mut volume = Volume::example();
-        volume.revision = VolumeRevision::new(1).unwrap();
-        volume.config.bucket = VolumeUpdate::example().config.bucket;
-        Self(volume)
-    }
 }
 
 #[OpenApi(prefix_path = "/v1", tag = ApiTags::RegistryService, tag = ApiTags::Environment)]
@@ -189,15 +170,15 @@ impl VolumesApi {
         id: Query<VolumeId>,
         data: Json<VolumeUpdate>,
         token: GolemSecurityScheme,
-    ) -> ApiResult<Json<UpdatedVolume>> {
+    ) -> ApiResult<Json<Volume>> {
         let auth = self.auth.authenticate_token(token.secret()).await?;
         let mut data = data.0;
         data.current_revision = checked_revision(data.current_revision)?;
-        Ok(Json(UpdatedVolume(
+        Ok(Json(
             self.volumes
                 .update(environment_id.0, &name.0, id.0, data, &auth)
                 .await?,
-        )))
+        ))
     }
 
     /// Delete a volume name. This keeps the stored revisions and does not delete files.

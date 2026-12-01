@@ -30,7 +30,7 @@ use std::sync::Arc;
 #[derive(Debug, thiserror::Error)]
 pub enum VolumeError {
     #[error(
-        "A volume name must start with a letter or underscore and contain only letters, digits, hyphens or underscores"
+        "A volume name must be at most 255 ASCII bytes, start with a letter or underscore, and contain only letters, digits, hyphens or underscores"
     )]
     InvalidName,
     #[error("Bucket and region must not be empty")]

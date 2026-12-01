@@ -45,3 +45,12 @@ async fn volume_catalog_rest_tls(db: &PostgresTlsDb) {
 async fn volume_catalog_rest_config_boundaries(db: &PostgresDb) {
     volumes::volume_catalog_rest_config_boundaries(DbConfig::Postgres(db.config.clone())).await;
 }
+
+#[test]
+async fn volume_catalog_rest_name_length(db: &PostgresDb) {
+    volumes::volume_catalog_rest_name_length(
+        DbConfig::Postgres(db.config.clone()),
+        TestDb::Postgres(db.pool.clone()),
+    )
+    .await;
+}

@@ -24,7 +24,7 @@ The qualified reference identifies the environment, not the installation. For ex
 
 ## Know what changes independently
 
-Secrets and volume catalog entries are environment state. Use `golem volume` or the REST API to change the catalog without a deploy. `golem volume update` creates an entry revision only when the configuration changes. It can change the bucket, prefix, credential reference or storage provider.
+Secrets and volume catalog entries are environment state. Use `golem volume` or the REST API to change the catalog without a deploy. `golem volume update` replaces the full storage target. If you omit `--prefix`, the target uses the bucket root. If you omit `--endpoint`, the update removes the custom endpoint. The command creates an entry revision only when the configuration changes.
 
 The `auth` field names an environment secret. Use an array of path segments in REST, such as `["aws", "corpus-reader"]`, or use `--auth aws.corpus-reader` in the CLI. The catalog stores and returns the segments exactly as submitted. Changing the spelling to `aws.corpus_reader` changes the reference and creates a revision. Putting back the unchanged configuration from GET leaves the revision unchanged. You can save a reference before the secret exists. Do not supply credentials in this field.
 

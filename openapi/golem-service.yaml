@@ -14334,7 +14334,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -14408,7 +14408,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -14485,7 +14485,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -14558,36 +14558,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                example:
-                  config:
-                    auth:
-                    - aws
-                    - corpus-reader
-                    bucket: archive-bucket
-                    endpoint: null
-                    kind: s3
-                    prefix: corpus/
-                    region: us-east-1
-                  environmentId: 00000000-0000-0000-0000-000000000002
-                  id: 00000000-0000-0000-0000-000000000001
-                  name: corpus
-                  revision: 1
-                allOf:
-                - $ref: '#/components/schemas/Volume'
-                - example:
-                    config:
-                      auth:
-                      - aws
-                      - corpus-reader
-                      bucket: archive-bucket
-                      endpoint: null
-                      kind: s3
-                      prefix: corpus/
-                      region: us-east-1
-                    environmentId: 00000000-0000-0000-0000-000000000002
-                    id: 00000000-0000-0000-0000-000000000001
-                    name: corpus
-                    revision: 1
+                $ref: '#/components/schemas/Volume'
         '400':
           description: Invalid request, returning with a list of issues detected in the request
           content:
@@ -14605,7 +14576,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -14696,7 +14667,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:

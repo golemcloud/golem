@@ -45,3 +45,16 @@ async fn volume_catalog_rest_config_boundaries(db: &SqliteDb) {
     }))
     .await;
 }
+
+#[test]
+async fn volume_catalog_rest_name_length(db: &SqliteDb) {
+    volumes::volume_catalog_rest_name_length(
+        DbConfig::Sqlite(DbSqliteConfig {
+            database: db.db_path.clone(),
+            max_connections: 3,
+            foreign_keys: true,
+        }),
+        TestDb::Sqlite(db.pool.clone()),
+    )
+    .await;
+}

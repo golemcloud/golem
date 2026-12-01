@@ -516,32 +516,11 @@ fn response_type(response: &ReferenceOr<Response>, ref_cache: &mut RefCache) -> 
                         Some(schema) => Ok(schema),
                     };
 
-                    let schema = schema?;
-                    // Poem wraps a response reference in allOf to attach an example.
-                    // The example adds no constraints to the referenced type.
-                    let schema = match schema {
-                        ReferenceOr::Item(Schema {
-                            schema_kind: SchemaKind::AllOf { all_of },
-                            ..
-                        }) => match all_of.as_slice() {
-                            [
-                                reference @ ReferenceOr::Reference { .. },
-                                ReferenceOr::Item(example),
-                            ] if example.schema_kind == SchemaKind::Any(Default::default())
-                                && example.schema_data.example.is_some()
-                                && example.schema_data
-                                    == openapiv3::SchemaData {
-                                        example: example.schema_data.example.clone(),
-                                        ..Default::default()
-                                    } =>
-                            {
-                                reference
-                            }
-                            _ => schema,
-                        },
-                        _ => schema,
-                    };
-                    ref_or_schema_type(schema, ref_cache, Some(content_type.clone()))
+                    Ok(ref_or_schema_type(
+                        schema?,
+                        ref_cache,
+                        Some(content_type.clone()),
+                    )?)
                 } else if content_type == "application/octet-stream" {
                     Ok(DataType::Binary)
                 } else {
