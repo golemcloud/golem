@@ -520,9 +520,9 @@ pub fn stream_cells(
 
 /// Post-fault p50 as a percentage of the baseline p50, on the faulted executor.
 ///
-/// `None` when either window produced no confirmed operation there, or when the
-/// baseline p50 was zero — a percentage of nothing is not a recovery reading,
-/// and reporting one would be worse than reporting none.
+/// Returns `None` if either faulted-group cell is missing or the baseline p50
+/// is zero. If both cells exist and the baseline p50 is positive, a post-fault
+/// cell with no latency samples gives `Some(0.0)`.
 pub fn recovery_percent(cells: &[StreamCell]) -> Option<f64> {
     let at = |window: Window| {
         cells

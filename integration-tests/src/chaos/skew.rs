@@ -693,8 +693,8 @@ mod tests {
         );
     }
 
-    /// A run whose fault never landed looks exactly like a run whose fault
-    /// landed and did no harm. This is the only thing that tells them apart.
+    /// The measured difference is outside the tolerance for the configured
+    /// offset. The report contains a `ClockNeverMoved` finding.
     #[test]
     fn a_clock_that_never_moved_fails_the_run() {
         let report = build_with(
