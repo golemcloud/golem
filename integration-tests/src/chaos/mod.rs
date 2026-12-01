@@ -186,9 +186,8 @@ pub enum ScenarioCode {
     /// One executor's wall clock moved half a minute behind the rest of the
     /// cluster.
     ///
-    /// The holder checks lease expiry and periodic renewal eligibility with
-    /// its monotonic clock. Waiter credit uses the executor's wall clock.
-    /// The shard manager uses its own wall clock to reclaim expired grants.
+    /// Quota lease expiry and renewal eligibility use the executor's monotonic
+    /// clock. The wall clock can still affect waiter credit and scheduled work.
     S19,
 }
 
@@ -735,33 +734,46 @@ pub struct RelayConfig {
     pub expectation: relay::RelayExpectation,
 }
 
-/// Settings for the clock-offset comparison and quota latency report.
+/// Shape of the clock-skew scenario.
+///
+/// Three numbers and a count, and every one of them exists to stop the run
+/// passing for the wrong reason. A clock skew is the least self-evident fault in
+/// the suite: it changes nothing a pod can see about itself, so a run whose
+/// injection silently failed looks exactly like a run whose injection landed and
+/// did no harm. The tolerance and the probe count are what separate those two.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkewConfig {
-    /// Expected backward step of the faulted executor's wall clock, in
-    /// milliseconds. The report compares the measurement with this configured
-    /// value. The driver does not check it against the Chaos Mesh manifest.
-    pub injected_offset_ms: i64,
-    /// Maximum absolute difference, in milliseconds, between the measured and
-    /// configured offsets. Allows for variation in the timing of the first
-    /// returned oplog entry. Must be positive and less than the magnitude of
-    /// the configured offset.
+    /// What the workflow asks Chaos Mesh to do to the pod's clock, in
+    /// milliseconds. A negative value moves the target clock backward from
+    /// its prior reading.
     ///
-    /// Without a faulted median, the report marks the offset unconfirmed without
-    /// comparing offsets. Otherwise it measures the faulted median minus the
-    /// control median, using zero if the control median is missing.
+    /// Mirrored here rather than read from the manifest because the driver never
+    /// touches Kubernetes. It is what the report is judged against, so a value
+    /// that disagrees with the manifest fails the run on
+    /// [`skew::SkewViolation::ClockNeverMoved`] rather than passing quietly.
+    pub injected_offset_ms: i64,
+    /// How far the measured offset may sit from the injected one before the run
+    /// is treated as having failed to inject anything.
+    ///
+    /// Absorbs the probe's own round trip and the ordinary difference between a
+    /// GitHub runner's clock and an EC2 node's. It has to stay well under the
+    /// offset itself: a tolerance at or above it is met by a run where the clock
+    /// never moved at all, which is the one thing this number exists to catch.
     pub tolerance_ms: i64,
-    /// Threshold for the faulted group's post-fault quota p50 as a percentage
-    /// of its baseline p50. When the ratio is available and meets or exceeds
-    /// this threshold, the report records [`skew::SkewViolation::QuotaDidNotRecover`]
-    /// without failing the run. The ratio does not track individual leases.
+    /// Percentage of its own baseline the quota stream's post-fault p50 may
+    /// reach before the run reports
+    /// [`skew::SkewViolation::QuotaDidNotRecover`].
+    ///
+    /// Losing a lease under skew is a legitimate response and is only recorded.
+    /// Never getting it back is not.
     #[serde(default = "default_recovery_floor_percent")]
     pub recovery_floor_percent: f64,
-    /// Maximum clock probes per group in each round.
+    /// Clock readings to take per group, per round.
     ///
-    /// Each readable probe gives one offset. The report pools readable
-    /// fault-window offsets across rounds and takes one median per group.
+    /// A round is a handful rather than one, because the reading is a median and
+    /// a single probe that caught a slow invocation would decide the run on its
+    /// own.
     pub probes_per_round: u32,
 }
 
@@ -1934,9 +1946,7 @@ impl ScenarioConfig {
                 self.code
             )
         })?;
-        // S19 uses a backward wall-clock step, which can delay scheduled work.
-        // The holder checks expiry and periodic renewal eligibility against its
-        // monotonic clock for both bounded and unlimited leases.
+        // S19 requires a backward wall clock step.
         if config.injected_offset_ms >= 0 {
             anyhow::bail!(
                 "chaos scenario {}: skew.injectedOffsetMs is {}, and a clock set forward (or not \
@@ -1945,8 +1955,10 @@ impl ScenarioConfig {
                 config.injected_offset_ms
             );
         }
-        // Require a positive tolerance below the configured offset's magnitude
-        // so a measured offset of zero cannot pass the comparison.
+        // The same hole `slowdownFloor <= 1.0` leaves, in this scenario's units:
+        // a tolerance at or above the offset is satisfied by a measured offset
+        // of zero, so the one check that proves the fault landed would pass on a
+        // run where nothing was injected.
         if config.tolerance_ms <= 0 || config.tolerance_ms >= config.injected_offset_ms.abs() {
             anyhow::bail!(
                 "chaos scenario {}: skew.toleranceMs is {} against an offset of {}ms, and a \
@@ -1973,8 +1985,8 @@ impl ScenarioConfig {
                 self.code
             );
         }
-        // The scenario uses quota agents to select the faulted executor, take
-        // clock probes and measure quota latency.
+        // S19 uses quota agents to place the fault, take clock readings, and
+        // report quota latency.
         if !self.drives_stream(Stream::Quota) {
             anyhow::bail!(
                 "chaos scenario {}: a `skew` block with no quota agents in the workload, and the \

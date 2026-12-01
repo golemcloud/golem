@@ -305,6 +305,7 @@ async fn quota_lease_wire_replies_include_configured_ttl() {
         .acquire_lease(env, ResourceName("tokens".into()), test_pod())
         .await
         .unwrap();
+    let bounded_record = (bounded.id(), bounded.epoch());
     let unlimited = svc
         .acquire_lease(env, ResourceName("unmetered".into()), test_pod())
         .await
@@ -318,6 +319,21 @@ async fn quota_lease_wire_replies_include_configured_ttl() {
     };
     assert_eq!(bounded.lease_ttl, expected);
     assert_eq!(unlimited.lease_ttl, expected);
+
+    let renewed = svc
+        .renew_lease(
+            bounded_record.0,
+            test_pod(),
+            bounded_record.1,
+            bounded.allocation,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    let Some(Kind::Bounded(renewed)) = WireQuotaLease::from(renewed).kind else {
+        panic!("expected a bounded wire renewal");
+    };
+    assert_eq!(renewed.lease_ttl, expected);
 }
 
 #[test]

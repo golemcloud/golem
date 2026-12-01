@@ -1222,6 +1222,17 @@ impl<'a, Dsl: TestDsl + ?Sized> StoreComponentBuilder<'a, Dsl> {
             )
             .await
     }
+
+    /// Stores the component and starts the keyed agent on it.
+    pub async fn store_and_start_agent(self, key: ParsedAgentKey) -> anyhow::Result<ComponentDto>
+    where
+        Dsl: Sync,
+    {
+        let dsl = self.dsl;
+        let component = self.store().await?;
+        dsl.start_agent(&component.id, key).await?;
+        Ok(component)
+    }
 }
 
 pub fn update_counts(metadata: &AgentMetadataDto) -> (usize, usize, usize) {

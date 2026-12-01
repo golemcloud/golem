@@ -269,7 +269,7 @@ impl PodSplit {
     }
 }
 
-/// An agent's placement relative to the executor selected for the fault.
+/// Which side of the kill an agent was on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Group {
@@ -426,7 +426,12 @@ pub async fn verify_ownership(
     Ok(())
 }
 
-/// A tally of operations for one stream, placement group, and time window.
+/// The counters component's schedule targets, as S10 aims at them.
+/// One (stream, group, window) cell of a per-executor stream account.
+///
+/// Serialised into archived results as `skew.cells`, so the field names are
+/// load-bearing across runs that were written before this type had a second
+/// caller.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StreamCell {
@@ -520,9 +525,9 @@ pub fn stream_cells(
 
 /// Post-fault p50 as a percentage of the baseline p50, on the faulted executor.
 ///
-/// Returns `None` if either faulted-group cell is missing or the baseline p50
-/// is zero. If both cells exist and the baseline p50 is positive, a post-fault
-/// cell with no latency samples gives `Some(0.0)`.
+/// `None` when either window produced no confirmed operation there, or when the
+/// baseline p50 was zero — a percentage of nothing is not a recovery reading,
+/// and reporting one would be worse than reporting none.
 pub fn recovery_percent(cells: &[StreamCell]) -> Option<f64> {
     let at = |window: Window| {
         cells
@@ -580,8 +585,8 @@ pub fn delete_subject<'a>(ctx: &'a WorkloadContext) -> Subject<'a> {
 
 /// The counters component's quota agents, as S19 aims at them.
 ///
-/// Use these agents to select the faulted executor and compare quota latency
-/// for its agents with the control group.
+/// S19 uses quota agents to select the faulted executor, probe the clocks,
+/// and compare quota latency between placement groups.
 pub fn quota_subject<'a>(ctx: &'a WorkloadContext) -> Subject<'a> {
     Subject {
         scenario: "S19",

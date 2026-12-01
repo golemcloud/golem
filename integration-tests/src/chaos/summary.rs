@@ -885,9 +885,15 @@ impl ChaosSummary {
         self
     }
 
-    /// Attaches the clock-skew report, lists its findings in [`Self::attention`],
-    /// and adds offset context or missing-reading context to [`Self::notes`]
-    /// even if there are no findings.
+    /// Attaches the clock-skew account and hoists everything it wants a human
+    /// to see into [`Self::attention`].
+    ///
+    /// Same split as [`Self::with_relay`], for a sharper version of the same
+    /// reason. A skew changes nothing a pod can see about itself, so a run whose
+    /// injection silently failed produces the same clean report as one whose
+    /// injection landed and did no harm. The measured offset therefore goes into
+    /// the notes on every run, findings or not: it is the only line that says
+    /// the experiment happened.
     pub fn with_skew(mut self, report: SkewReport) -> Self {
         self.attention.extend(report.attention_lines());
         self.notes.extend(report.note_lines());

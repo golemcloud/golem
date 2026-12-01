@@ -928,33 +928,47 @@ scenarios:
 
     signalTimeoutSecs: 1800
 
-  # S19 moves one executor's wall clock back by 30 seconds.
+  # S19 — one executor's wall clock moved half a minute behind.
   #
-  # The holder counts the grant duration from the successful RPC attempt's
-  # local monotonic send time. It checks lease expiry and periodic renewal
-  # eligibility with its monotonic clock. Waiter credit uses the executor's
-  # wall clock and can affect dispatch and renewal allocation. The shard
-  # manager uses its own wall clock to reclaim expired grants.
+  # The executor uses its monotonic clock to check quota lease expiry and
+  # renewal eligibility. The wall clock can still affect waiter credit.
   #
-  # Each executor claims due actions for its assigned shards using its wall
-  # clock. The backward step can delay actions on the faulted executor. Fires
-  # stamped after clock correction can expose this delay. See `skew.rs`.
+  # The scheduler is deliberately *not* the target, though the ticket names it.
+  # An executor claims due actions `WHERE shardId = ANY(...) AND availableAtMs <=
+  # now`, and shard sets are disjoint, so two executors can never contend for one
+  # action however far apart their clocks are. There is no lease to lose and no
+  # double fire to produce: the owner fires late, by exactly the skew. It is
+  # still driven here, because the *recovery edge* is where that lateness becomes
+  # visible — see `skew.rs`.
   #
-  # The driver checks the measured offset against `skew.toleranceMs`. It also
-  # requires quota agents on both executors for the faulted and control groups.
+  # ── Why a skew run needs more guards than a normal scenario ──────────────────
+  #
+  # This is the S2 problem in a sharper form. A run whose injection silently
+  # failed produces exactly the report a run whose injection landed and did no
+  # harm produces, and neither has anything missing from it. Two guards close
+  # that: `skew.toleranceMs` fails a run whose measured offset does not match the
+  # one asked for, and the driver refuses to inject at all if every quota agent
+  # landed on one executor, because the report needs a control group.
   - code: S19
     name: executor-clock-skew
-    # Keep this disabled until TimeChaos can shift the executor clock without
-    # stopping the executor and can remove the fault cleanly.
-    # A full suite run skips this scenario. Explicit selection by code can run
-    # it. See docs/runbooks/cloud-chaos-s19.md in golem-cloud.
+    # Parked, and it must stay parked until TimeChaos is understood here. The
+    # skew is applied by ptrace, and every attempt so far left the executor
+    # *stopped* rather than running on a moved clock, so the scenario has never
+    # measured the thing it exists to measure. The first attempt also left a
+    # chaos resource whose finalizer would not clear, which held Flux suspended
+    # for three hours.
+    #
+    # Disabled rather than deleted because the switch is exactly what it is for:
+    # a full suite pass skips this, and naming `S19` explicitly still runs it,
+    # which is what working on it needs. See docs/runbooks/cloud-chaos-s19.md in
+    # golem-cloud.
     enabled: false
 
     fault:
       kind: clock-skew
       target: worker-executor
-      # The workflow limits the fault to the pod the driver names. The other
-      # executor is the control.
+      # One executor, and the workflow narrows the selector to the pod the
+      # driver named. Moving every clock would leave no untreated control group.
       mode: one
       # Must equal phases.faultSecs, for S16's reason: Chaos Mesh recovers a
       # TimeChaos on its own `duration` while the workflow holds the phase for
@@ -967,16 +981,18 @@ scenarios:
       # lease renewals to have gone round undisturbed, so the baseline is a
       # steady state rather than a warm-up.
       baselineSecs: 300
-      # Drive quota work and schedule registrations during the fault. Take
-      # three clock probe rounds and check shard assignment late in the window.
+      # The report uses probe readings requested during the fault. The wall
+      # clock step does not change the executor's lease renewal eligibility.
       faultSecs: 420
-      # Compare quota latency with its baseline after the clock is corrected.
-      # This window also lets the scheduled backlog drain under a corrected
-      # clock, which is where the skew's cost to scheduled work shows.
+      # Two things have to finish in here: the quota stream returning to its own
+      # baseline once the clock is corrected, and the scheduled backlog draining
+      # under a corrected clock, which
+      # is where the skew's cost to scheduled work actually shows.
       recoverySecs: 300
 
     workload:
-      # Split by shard ownership across both executors for a quota control.
+      # Use shard ownership to split quota agents into the faulted group and
+      # the control group.
       quotaAgents: 120
       # Along for the exactly-once oracle. A duplicate execution is the headline
       # guarantee the ticket asks about, and the durable stream is the only one
@@ -992,8 +1008,7 @@ scenarios:
       promiseAgents: 0
       rpcAgents: 0
       # Split evenly between the two active streams, so ~50 quota reservations a
-      # second. This is below the `chaos-quota` rate limit to avoid ordinary
-      # exhaustion from the workload itself.
+      # second. Far below the `chaos-quota` rate limit, deliberately.
       ratePerSec: 100
 
     scheduled:
@@ -1007,40 +1022,48 @@ scenarios:
       # log here is read after a 420s fault and a 300s recovery, and every fire
       # is an entry the target has to hand back in one invocation.
       intervalMillis: 3000
-      # The registration lead time equals the configured skew magnitude. An
-      # action still pending at clock correction can fire with a corrected
-      # stamp, which can expose delay that a skewed stamp would hide.
+      # Comfortably longer than the skew, so an action registered during the
+      # fault is still pending when the clock is corrected. That is the whole
+      # scheduled measurement: the backlog fires with a *corrected* stamp and
+      # shows a real delay of about the skew, where during the fault the same
+      # fires read as perfectly punctual because the pod stamps its own late
+      # fire with its own late clock.
       leadSecs: 30
-      # Delay budget for the fire report. It allows for the configured skew
-      # and the scheduler's polling delay, without allowing for reassignment.
+      # What a late fire may cost, and the number the delay percentiles are
+      # reported against. Sized to the skew rather than to a reassignment: no
+      # shard moves here, so the only thing an action can be late by is the
+      # offset plus the scheduler's own poll interval.
       leaseBudgetSecs: 60
 
     skew:
-      # A negative offset puts the faulted executor's wall clock behind the
-      # driver's clock and can delay scheduled actions.
+      # Move the target's wall clock back by half a minute relative to its prior
+      # reading. Positive steps are refused at load time.
       injectedOffsetMs: -30000
-      # Allow the measured offset to differ from the configured offset by this
-      # many milliseconds. Probe readings vary with the timing of the first
-      # returned oplog entry, whose stamp can precede the driver's sample if it
-      # came from concurrent quota work. The tolerance is smaller than the
-      # magnitude of the configured offset, so a measured offset of zero is
-      # outside it.
+      # What the measured offset may be out by before the run is called one that
+      # injected nothing. Generous against the number it guards — the probe
+      # carries its own invocation round trip, which is milliseconds — and far
+      # enough below 30000 that a clock which never moved cannot pass.
       toleranceMs: 5000
       # How far above its own baseline the quota stream's p50 may still sit once
       # the clock is corrected. 150 rather than the 110 the relay scenario uses,
       # because this p50 is a plain invocation of tens of milliseconds and a
       # tenth of that is inside ordinary run-to-run spread.
       #
-      # A recovery finding is report-only.
+      # Reported, not failed: losing a lease under skew is a legitimate response
+      # and how long getting it back may take is a judgement.
       recoveryFloorPercent: 150
-      # Maximum readings per group in each round. The driver takes one baseline
-      # round and three fault-window rounds. The report uses the median of
-      # readable fault-window offsets for each group.
+      # Readings per group per round, and there are four rounds — one on the
+      # undisturbed baseline and three through the fault. A median rather than a
+      # single reading, so one probe that caught a slow invocation cannot decide
+      # the run.
       probesPerRound: 3
 
     retryPolicy:
-      # A reservation waiting for a grant increases latency without counting
-      # as a transport failure. The quota report measures latency.
+      # Identical to the others. The consequence specific to this scenario is
+      # that a reservation parked behind a lost lease looks like a slow call
+      # rather than a failed one, so the retry rarely fires — which is itself
+      # worth knowing, and why the latency cells are the measurement rather than
+      # the acceptance counts.
       transportOnly: true
       maxRetries: 1
       delaySecs: 5
@@ -1088,10 +1111,11 @@ scenarios:
   #
   # Nothing in this file, and nothing the driver can see. The whole scenario
   # expects flat numbers, so an unapplied fault and a correctly applied one
-  # produce the same result. The workflow proves it separately before the
-  # baseline: it puts a busybox pod under the same DNSChaos with the same
-  # patterns. The poisoned name must fail and an external name must resolve.
-  # See docs/runbooks/cloud-chaos-s4.md in golem-cloud.
+  # produce the same result — the shape that cost a window on S2 and again on
+  # S19. The workflow proves it separately, before the baseline: it puts a
+  # busybox pod under the same DNSChaos with the same patterns and requires the
+  # poisoned name to fail and an external name to still resolve. See
+  # docs/runbooks/cloud-chaos-s4.md in golem-cloud.
   #
   # ── Infrastructure this needs, which no other scenario does ──────────────────
   #

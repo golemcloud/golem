@@ -14,12 +14,8 @@
 
 use crate::Tracing;
 use anyhow::anyhow;
-use futures::TryStreamExt;
 use golem_client::api::RegistryServiceClient;
 use golem_common::model::AgentStatus;
-use golem_common::model::agent::ParsedAgentKey;
-use golem_common::model::component::ComponentDto;
-use golem_common::model::environment::EnvironmentId;
 use golem_common::model::quota::{
     EnforcementAction, ResourceCapacityLimit, ResourceDefinitionCreation, ResourceLimit,
     ResourceName, ResourceRateLimit, TimePeriod,
@@ -38,7 +34,7 @@ inherit_test_dep!(Tracing);
 inherit_test_dep!(EnvBasedTestDependencies);
 
 use golem_common::model::quota::ResourceDefinition;
-use golem_common::schema::{IntoTypedSchemaValue, SchemaValue};
+use golem_common::schema::SchemaValue;
 
 async fn provision_capacity_resource(
     client: &impl RegistryServiceClient,
@@ -113,38 +109,6 @@ pub(crate) async fn wait_for_http_request_count(
     }
 }
 
-async fn start_quota_agent(
-    user: &(impl TestDsl + Sync),
-    env_id: &EnvironmentId,
-    agent_id: &ParsedAgentKey,
-) -> anyhow::Result<ComponentDto> {
-    let component = user
-        .component(env_id, "golem_it_host_api_tests_release")
-        .name("golem-it:host-api-tests")
-        .store()
-        .await?;
-    user.start_agent(&component.id, agent_id.clone()).await?;
-    Ok(component)
-}
-
-async fn reserve_and_commit_tokens(
-    user: &(impl TestDsl + Sync),
-    component: &ComponentDto,
-    agent_id: &ParsedAgentKey,
-    reserve: u64,
-    commit: u64,
-) -> anyhow::Result<SchemaValue> {
-    user.invoke_and_await_agent(
-        component,
-        agent_id,
-        "reserve_and_commit",
-        data_value!("tokens".to_string(), 100u64, reserve, commit),
-    )
-    .await?
-    .into_return_value()
-    .ok_or_else(|| anyhow!("expected return value"))
-}
-
 macro_rules! quota_reservation_test {
     ($($case:item)*) => {
         $(
@@ -177,9 +141,22 @@ async fn reserve_and_commit_succeeds(
     .await?;
 
     let agent_id = agent_key!("QuotaApi", "reserve-and-commit-1");
-    let component = start_quota_agent(&user, &env.id, &agent_id).await?;
+    let component = user
+        .component(&env.id, "golem_it_host_api_tests_release")
+        .name("golem-it:host-api-tests")
+        .store_and_start_agent(agent_id.clone())
+        .await?;
 
-    let result = reserve_and_commit_tokens(&user, &component, &agent_id, 50, 50).await?;
+    let result = user
+        .invoke_and_await_agent(
+            &component,
+            &agent_id,
+            "reserve_and_commit",
+            data_value!("tokens".to_string(), 100u64, 50u64, 50u64),
+        )
+        .await?
+        .into_return_value()
+        .ok_or_else(|| anyhow!("expected return value"))?;
 
     assert_eq!(
         result,
@@ -200,43 +177,30 @@ async fn metered_agent_keeps_capacity_across_bounded_batch_renewals(
     provision_capacity_resource(&client, &env.id.0, "tokens", 100, EnforcementAction::Reject)
         .await?;
     let agent_id = agent_key!("QuotaApi", "bounded-batch-renewal");
-    let component = start_quota_agent(&user, &env.id, &agent_id).await?;
+    let component = user
+        .component(&env.id, "golem_it_host_api_tests_release")
+        .name("golem-it:host-api-tests")
+        .store_and_start_agent(agent_id.clone())
+        .await?;
 
     // The shard manager grants a baseline of 50. After the executor spends 40,
     // it must renew to reserve 35. The shard manager grants 52 on that renewal.
     // The executor has 17 units left after commit.
     // The final reservation of 22 also needs a renewal. Reacquisition alone
     // cannot recover unused capacity from a prior grant.
-    futures::stream::iter([Ok(40u64), Ok(35), Ok(22)])
-        .try_for_each(|amount| {
-            let (user, component, agent_id) = (&user, &component, &agent_id);
-            async move {
-                let result =
-                    reserve_and_commit_tokens(user, component, agent_id, amount, amount).await?;
-                assert_eq!(
-                    &result,
-                    data_value!(amount, amount).value(),
-                    "the metered agent must reserve and commit {amount} units"
-                );
-                Ok::<(), anyhow::Error>(())
-            }
-        })
-        .await?;
-
-    let over_cap = user
+    let committed = user
         .invoke_and_await_agent(
             &component,
             &agent_id,
-            "try_reserve",
-            data_value!("tokens".to_string(), 100u64, 4u64),
+            "try_reserve_and_commit_sequence",
+            data_value!("tokens".to_string(), 100u64, vec![40u64, 35, 22, 4]),
         )
         .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
+        .into_typed::<Vec<u64>>()?;
     assert_eq!(
-        &over_cap,
-        false.into_typed_schema_value()?.value(),
-        "after committing 97 units, the metered agent cannot reserve 4 more"
+        committed,
+        [40, 35, 22, 0],
+        "the metered agent must commit 97 units across renewals, then refuse 4 more"
     );
     Ok(())
 }

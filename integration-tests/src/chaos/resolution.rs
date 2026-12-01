@@ -27,18 +27,22 @@
 //! resolving therefore reaches nothing: no re-resolution is attempted, so the
 //! SERVFAIL is never asked for.
 //!
-//! The DNS and S19 drivers require quota agents outside the target executor
-//! so they have a control group. That placement check does not verify the fault.
-//! The S4 suite describes a separate DNS fault preflight on a throwaway pod.
-//! S19 checks the measured clock offset against the configured offset and
-//! tolerance. This module reports the DNS comparison even when it finds no
-//! measured effect.
+//! That makes S4 the second scenario in the suite — after S19 — where a clean
+//! report and a report of nothing are the same document. The suite answers that
+//! in two places and neither is here: the workflow proves the mechanism on a
+//! throwaway pod before the run, and [`crate::chaos::split`] refuses a run whose
+//! quota population landed entirely on one executor. What this module owes the
+//! reader is the third part: it states the comparison it made on every run,
+//! including the ones with no findings, so a result that says nothing happened
+//! also says what it looked at.
 //!
 //! ### Why the comparison is across executors, not across time
 //!
-//! S19 compares the faulted pod's post-fault quota latency with its own
-//! baseline. The DNS account also measures the cost during the fault, when
-//! the executor can fail to rebuild a connection.
+//! S19 compares the faulted pod's post-fault latency against its own baseline,
+//! because a clock skew's cost arrives and leaves with the fault. A DNS failure
+//! that reaches anything would not: the executor would be trying and failing to
+//! rebuild a connection, so the cost would be concurrent with the fault and
+//! nothing else in the run would move.
 //!
 //! So the headline is the target group against the **control group in the same
 //! window**. Both halves are running the same workload against the same shard
@@ -67,9 +71,8 @@
 //! says the steady state is back. So the recovery reading stays on p50, and the
 //! post-fault p99 is reported as context rather than judged.
 //!
-//! [`crate::chaos::skew`] reports quota p50 during and after the fault. The
-//! executor uses monotonic time for quota renewal, so this comparison reports
-//! quota latency, not the timing of renewals.
+//! [`crate::chaos::skew`] compares p50 for both. The wall clock step does not
+//! shift every quota renewal because renewal eligibility uses monotonic time.
 //!
 //! Both are recorded rather than failed. What fails an S4 run lives elsewhere:
 //! the exactly-once oracle, and a shard assignment that moved.

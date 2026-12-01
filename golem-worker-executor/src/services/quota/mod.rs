@@ -424,7 +424,6 @@ struct BoundedLease {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 struct UnlimitedLease {
     expires_at: Instant,
 }
@@ -610,12 +609,13 @@ impl GrpcQuotaService {
         let total_available = lease.total_available_amount;
         let resource_limit = lease.resource_limit.clone();
         let resource_definition_id = lease.resource_definition_id;
+        let live_at_selection = can_grant_reservation(Instant::now(), lease.expires_at);
 
         // sort by descending priority, computed fresh at dispatch time so
         // that time spent waiting is correctly reflected in ordering.
         let waiters: Vec<Waiter> = std::mem::take(&mut slot.waiters)
             .into_iter()
-            .filter(|w| !w.tx.is_closed())
+            .filter(|w| !live_at_selection || !w.tx.is_closed())
             .map(|w| (w.priority(), w))
             .sorted_unstable_by(|(a, _), (b, _)| b.total_cmp(a))
             .map(|(_, w)| w)
@@ -946,6 +946,12 @@ impl GrpcQuotaService {
                         Ok(new_lease) => {
                             slot.lease = Self::from_quota_lease(&new_lease);
                             self.process_waiters(&mut slot, key);
+                            if !slot.waiters.is_empty()
+                                && matches!(&slot.lease, TrackedLease::Bounded(lease)
+                                    if can_grant_reservation(Instant::now(), lease.expires_at))
+                            {
+                                self.demand_renewal(key, &mut slot).await;
+                            }
                         }
                         Err(err) => {
                             tracing::error!(error = %err, "Failed to renew unlimited quota lease");
