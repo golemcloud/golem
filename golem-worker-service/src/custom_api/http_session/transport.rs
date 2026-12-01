@@ -58,8 +58,14 @@ impl SessionTransport for WorkerService {
 
     async fn cleanup(&self, agent: OwnedAgentId, key: InvocationId) -> CleanupOutcome {
         let key = IdempotencyKey::new(key.to_string());
-        let cancel =
-            self.cancel_invocation(&agent, &key, None, AuthCtx::System, Surface::HttpRoute);
+        let cancel = self.cancel_invocation(
+            &agent,
+            &key,
+            None,
+            None,
+            AuthCtx::System,
+            Surface::HttpRoute,
+        );
         let interrupt = self.interrupt(&agent, false, None, AuthCtx::System, Surface::HttpRoute);
         let (cancel, interrupt) = tokio::join!(cancel, interrupt);
         if cancel.is_ok() && interrupt.is_ok() {

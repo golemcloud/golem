@@ -264,6 +264,7 @@ impl WorkerApi {
                     false,
                     false,
                     expected_fingerprint.0,
+                    None,
                     auth,
                     Surface::Rest,
                 )

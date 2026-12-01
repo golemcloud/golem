@@ -386,7 +386,13 @@ impl Handler {
                 force: request.force,
                 environment_id: request.environment_id,
                 auth_ctx: request.auth_ctx,
-                caller: Some(crate::callers::anonymous().into()),
+                // A wake carries no caller; the worker service names one, as it does for any
+                // request without one.
+                caller: if request.wake {
+                    Some(crate::callers::anonymous().into())
+                } else {
+                    request.caller
+                },
                 expected_fingerprint: request.expected_fingerprint,
                 wake: request.wake,
             })

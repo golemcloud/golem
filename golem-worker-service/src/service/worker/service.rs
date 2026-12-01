@@ -539,6 +539,14 @@ impl AgentAccess {
         Self { caller, ..self }
     }
 
+    /// The caller that the decision of this access names: the caller that the request names,
+    /// else the acting account of `auth`. A control records it as its requester.
+    fn requester(&self, auth: &AuthCtx, issuer: &str) -> Caller {
+        self.caller
+            .clone()
+            .unwrap_or_else(|| auth.acting_caller(issuer))
+    }
+
     /// The decision request of `operation`: the caller that the request names asks on its own
     /// authority, else `entry` gives the request of the account of the request's token.
     fn decision_request(
@@ -953,6 +961,8 @@ pub struct ManagedAgent {
     pub metadata: AgentMetadataDto,
     /// The index of the latest oplog entry other than an invocation settlement.
     pub state_oplog_index: OplogIndex,
+    /// The caller that the decision on this agent named. A control records it as its requester.
+    pub requester: Caller,
 }
 
 impl ManagedAgent {
@@ -1003,10 +1013,10 @@ pub struct WorkerService {
     agent_types: Arc<AgentTypeResolver>,
     golem_issuer: GolemIssuer,
     audit: DecisionAudit,
-    /// The decision requests that this service made. Only its unit tests count them; production
+    /// The decision requests that this service made. Only its unit tests read them; production
     /// builds do not compile this field.
     #[cfg(test)]
-    decisions: Arc<std::sync::atomic::AtomicUsize>,
+    decisions: Arc<std::sync::Mutex<Vec<AuthorizationRequest>>>,
 }
 
 pub struct PublicAgentSessionStart {
@@ -1241,8 +1251,7 @@ impl WorkerService {
         surface: Surface,
     ) -> Result<Grantors, AuthorizationError> {
         #[cfg(test)]
-        self.decisions
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.decisions.lock().unwrap().push(request.clone());
         decide_with_todays_checks(auth, request, checks, audit, surface).await
     }
 
@@ -1457,11 +1466,13 @@ impl WorkerService {
                     .component_service
                     .get_revision(existing.component_id, existing.metadata.component_revision)
                     .await?;
+                let access = access(retained_start);
                 let agent = ManagedAgent {
                     agent_id: agent_id.clone(),
                     component,
                     metadata: existing.metadata,
                     state_oplog_index: existing.state_oplog_index,
+                    requester: access.requester(auth_ctx, &self.golem_issuer.to_string()),
                 };
                 if expected_fingerprint
                     .is_some_and(|expected| expected != agent.metadata.fingerprint)
@@ -1473,7 +1484,7 @@ impl WorkerService {
                         &self.audit.denials_only(),
                         &agent,
                         auth_ctx,
-                        &access(retained_start),
+                        &access,
                         surface,
                     )
                     .await?;
@@ -2069,6 +2080,7 @@ impl WorkerService {
                 recover_immediately,
                 agent_id.environment_id,
                 agent.metadata.fingerprint,
+                agent.requester,
                 auth_ctx,
             )
             .await?;
@@ -2267,12 +2279,15 @@ impl WorkerService {
         })
     }
 
+    /// `caller` is who asked for the resume when the request names one, as an agent's request
+    /// does; `None` names the acting account of `auth_ctx`. The agent records it.
     pub async fn resume(
         &self,
         agent_id: &OwnedAgentId,
         force: bool,
         wake: bool,
         expected_fingerprint: Option<AgentFingerprint>,
+        caller: Option<Caller>,
         auth_ctx: AuthCtx,
         surface: Surface,
     ) -> WorkerResult<()> {
@@ -2285,7 +2300,8 @@ impl WorkerService {
                     CatalogOperation::ResumeAgent,
                     AgentVerb::Resume,
                     AgentResourcePattern::Empty,
-                ),
+                )
+                .called_by(caller),
                 surface,
             )
             .await?;
@@ -2297,6 +2313,7 @@ impl WorkerService {
                 wake,
                 agent_id.environment_id,
                 agent.metadata.fingerprint,
+                agent.requester,
                 auth_ctx,
             )
             .await?;
@@ -2305,7 +2322,7 @@ impl WorkerService {
     }
 
     /// `requester` is who asked for the update, which the agent records; `None` records the
-    /// account of `auth_ctx`.
+    /// acting account of `auth_ctx`.
     #[allow(clippy::too_many_arguments)]
     pub async fn update(
         &self,
@@ -2336,14 +2353,13 @@ impl WorkerService {
             )
             .await?;
 
-        let requester = requester.unwrap_or_else(|| self.rest_caller(&auth_ctx));
         self.worker_client
             .update(
                 &agent_id.agent_id,
                 update_mode,
                 target_revision,
                 disable_wakeup,
-                requester,
+                agent.requester,
                 agent_id.environment_id,
                 agent.metadata.fingerprint,
                 auth_ctx,
@@ -2754,7 +2770,7 @@ impl WorkerService {
         expected_fingerprint: Option<AgentFingerprint>,
         auth_ctx: &AuthCtx,
         surface: Surface,
-    ) -> WorkerResult<AgentFingerprint> {
+    ) -> WorkerResult<ManagedAgent> {
         let operation = if verb == AgentVerb::DeactivatePlugin {
             CatalogOperation::DeactivateProcessor
         } else {
@@ -2793,7 +2809,7 @@ impl WorkerService {
             surface,
         )
         .await?;
-        Ok(agent.metadata.fingerprint)
+        Ok(agent)
     }
 
     pub async fn activate_plugin(
@@ -2804,7 +2820,7 @@ impl WorkerService {
         auth_ctx: AuthCtx,
         surface: Surface,
     ) -> WorkerResult<()> {
-        let fingerprint = self
+        let agent = self
             .plugin_agent(
                 agent_id,
                 plugin_priority,
@@ -2820,7 +2836,8 @@ impl WorkerService {
                 &agent_id.agent_id,
                 plugin_priority,
                 agent_id.environment_id,
-                fingerprint,
+                agent.metadata.fingerprint,
+                agent.requester,
                 auth_ctx,
             )
             .await
@@ -2834,7 +2851,7 @@ impl WorkerService {
         auth_ctx: AuthCtx,
         surface: Surface,
     ) -> WorkerResult<()> {
-        let fingerprint = self
+        let agent = self
             .plugin_agent(
                 agent_id,
                 plugin_priority,
@@ -2850,7 +2867,8 @@ impl WorkerService {
                 &agent_id.agent_id,
                 plugin_priority,
                 agent_id.environment_id,
-                fingerprint,
+                agent.metadata.fingerprint,
+                agent.requester,
                 auth_ctx,
             )
             .await
@@ -2929,18 +2947,22 @@ impl WorkerService {
             target,
             None,
             expected_fingerprint,
+            None,
             auth_ctx,
             surface,
         )
         .await
     }
 
+    /// `caller` is who asked for the revert when the request names one, as an agent's request
+    /// does; `None` names the acting account of `auth_ctx`. The agent records it.
     pub async fn revert_worker_prepared(
         &self,
         agent_id: &OwnedAgentId,
         target: RevertWorkerTarget,
         prepared_revert: Option<ResolvedRevert>,
         expected_fingerprint: Option<AgentFingerprint>,
+        caller: Option<Caller>,
         auth_ctx: AuthCtx,
         surface: Surface,
     ) -> WorkerResult<()> {
@@ -2952,16 +2974,16 @@ impl WorkerService {
             surface,
         )
         .await?;
+        let access = |resource| {
+            AgentAccess::agent(CatalogOperation::RevertAgent, AgentVerb::Revert, resource)
+                .called_by(caller.clone())
+        };
         let agent = self
             .read_agent(
                 agent_id,
                 expected_fingerprint,
                 &auth_ctx,
-                &AgentAccess::agent(
-                    CatalogOperation::RevertAgent,
-                    AgentVerb::Revert,
-                    AgentResourcePattern::Any,
-                ),
+                &access(AgentResourcePattern::Any),
                 surface,
             )
             .await?;
@@ -2995,11 +3017,7 @@ impl WorkerService {
                         self.authorize_managed(
                             &agent,
                             &auth_ctx,
-                            &AgentAccess::agent(
-                                CatalogOperation::RevertAgent,
-                                AgentVerb::Revert,
-                                AgentResourcePattern::Any,
-                            ),
+                            &access(AgentResourcePattern::Any),
                             surface,
                         )
                         .await?;
@@ -3018,11 +3036,7 @@ impl WorkerService {
         self.authorize_managed(
             &agent,
             &auth_ctx,
-            &AgentAccess::agent(
-                CatalogOperation::RevertAgent,
-                AgentVerb::Revert,
-                AgentResourcePattern::OplogIndex(last_oplog_index.into()),
-            ),
+            &access(AgentResourcePattern::OplogIndex(last_oplog_index.into())),
             surface,
         )
         .await?;
@@ -3034,6 +3048,7 @@ impl WorkerService {
                 resolved_revert,
                 agent_id.environment_id,
                 agent.metadata.fingerprint,
+                agent.requester,
                 auth_ctx,
             )
             .await?;
@@ -3041,11 +3056,14 @@ impl WorkerService {
         Ok(())
     }
 
+    /// `caller` is who asked for the cancel when the request names one, as an agent's request
+    /// does; `None` names the acting account of `auth_ctx`. The agent records it.
     pub async fn cancel_invocation(
         &self,
         agent_id: &OwnedAgentId,
         idempotency_key: &IdempotencyKey,
         expected_fingerprint: Option<AgentFingerprint>,
+        caller: Option<Caller>,
         auth_ctx: AuthCtx,
         surface: Surface,
     ) -> WorkerResult<bool> {
@@ -3063,7 +3081,8 @@ impl WorkerService {
                         AgentVerb::CancelInvocation,
                         AgentResourcePattern::InvocationId(invocation_id),
                     ),
-                ),
+                )
+                .called_by(caller),
                 surface,
             )
             .await?;
@@ -3073,6 +3092,7 @@ impl WorkerService {
                 &agent_id.agent_id,
                 &accepted_id,
                 agent_id.environment_id,
+                agent.requester,
                 auth_ctx,
                 Some(agent.metadata.fingerprint),
             )
@@ -5423,6 +5443,7 @@ impl WorkerService {
                     component,
                     metadata: existing.metadata,
                     state_oplog_index: existing.state_oplog_index,
+                    requester: access.requester(auth, &self.golem_issuer.to_string()),
                 };
                 self.authorize_managed(&agent, auth, &access, surface)
                     .await?;
@@ -5554,6 +5575,7 @@ impl WorkerService {
                         component,
                         metadata: existing.metadata,
                         state_oplog_index: existing.state_oplog_index,
+                        requester: access.requester(auth, &self.golem_issuer.to_string()),
                     };
                     if agent.metadata.owner_kind != OwnerKind::StandaloneTool
                         || agent.component.id != component_id
@@ -6683,6 +6705,8 @@ mod tests {
         created_callers: Mutex<Vec<Caller>>,
         forked_callers: Mutex<Vec<Caller>>,
         updated_callers: Mutex<Vec<Caller>>,
+        /// Each control that reached the executor, with the requester that it carried.
+        control_requesters: Mutex<Vec<(&'static str, Caller)>>,
         creating_idempotency_keys: Mutex<Vec<Option<IdempotencyKey>>>,
         creating_ignore_already_existing: Mutex<Vec<bool>>,
         metadata_environment_id: Mutex<Option<EnvironmentId>>,
@@ -6733,6 +6757,7 @@ mod tests {
                 created_callers: Mutex::new(Vec::new()),
                 forked_callers: Mutex::new(Vec::new()),
                 updated_callers: Mutex::new(Vec::new()),
+                control_requesters: Mutex::new(Vec::new()),
                 creating_idempotency_keys: Mutex::new(Vec::new()),
                 creating_ignore_already_existing: Mutex::new(Vec::new()),
                 metadata_environment_id: Mutex::new(None),
@@ -6988,10 +7013,15 @@ mod tests {
             _: bool,
             _: EnvironmentId,
             expected_fingerprint: AgentFingerprint,
+            requester: Caller,
             _: AuthCtx,
         ) -> WorkerResult<()> {
             assert_eq!(expected_fingerprint, self.fingerprint);
             self.effects.lock().unwrap().push("interrupt");
+            self.control_requesters
+                .lock()
+                .unwrap()
+                .push(("interrupt", requester));
             Ok(())
         }
 
@@ -7112,10 +7142,15 @@ mod tests {
             _: bool,
             _: EnvironmentId,
             expected_fingerprint: AgentFingerprint,
+            requester: Caller,
             _: AuthCtx,
         ) -> WorkerResult<()> {
             assert_eq!(expected_fingerprint, self.fingerprint);
             self.effects.lock().unwrap().push("resume");
+            self.control_requesters
+                .lock()
+                .unwrap()
+                .push(("resume", requester));
             Ok(())
         }
 
@@ -7132,6 +7167,10 @@ mod tests {
         ) -> WorkerResult<OplogIndex> {
             assert_eq!(expected_fingerprint, self.fingerprint);
             self.effects.lock().unwrap().push("update");
+            self.control_requesters
+                .lock()
+                .unwrap()
+                .push(("update", requester.clone()));
             self.updated_callers.lock().unwrap().push(requester);
             Ok(OplogIndex::INITIAL)
         }
@@ -7275,10 +7314,15 @@ mod tests {
             _: PluginPriority,
             _: EnvironmentId,
             expected_fingerprint: AgentFingerprint,
+            requester: Caller,
             _: AuthCtx,
         ) -> WorkerResult<()> {
             assert_eq!(expected_fingerprint, self.fingerprint);
             self.effects.lock().unwrap().push("activate-plugin");
+            self.control_requesters
+                .lock()
+                .unwrap()
+                .push(("activate-plugin", requester));
             Ok(())
         }
 
@@ -7288,10 +7332,15 @@ mod tests {
             _: PluginPriority,
             _: EnvironmentId,
             expected_fingerprint: AgentFingerprint,
+            requester: Caller,
             _: AuthCtx,
         ) -> WorkerResult<()> {
             assert_eq!(expected_fingerprint, self.fingerprint);
             self.effects.lock().unwrap().push("deactivate-plugin");
+            self.control_requesters
+                .lock()
+                .unwrap()
+                .push(("deactivate-plugin", requester));
             Ok(())
         }
 
@@ -7320,10 +7369,15 @@ mod tests {
             _: Option<ResolvedRevert>,
             _: EnvironmentId,
             expected_fingerprint: AgentFingerprint,
+            requester: Caller,
             _: AuthCtx,
         ) -> WorkerResult<()> {
             assert_eq!(expected_fingerprint, self.fingerprint);
             self.effects.lock().unwrap().push("revert");
+            self.control_requesters
+                .lock()
+                .unwrap()
+                .push(("revert", requester));
             Ok(())
         }
 
@@ -7347,11 +7401,16 @@ mod tests {
             _: &AgentId,
             _: &golem_common::model::InvocationId,
             _: EnvironmentId,
+            requester: Caller,
             _: AuthCtx,
             expected_fingerprint: Option<AgentFingerprint>,
         ) -> WorkerResult<bool> {
             assert_eq!(expected_fingerprint, Some(self.fingerprint));
             self.effects.lock().unwrap().push("cancel-invocation");
+            self.control_requesters
+                .lock()
+                .unwrap()
+                .push(("cancel-invocation", requester));
             Ok(true)
         }
 
@@ -8839,6 +8898,7 @@ mod tests {
                 &harness.owned(&agent_id),
                 &IdempotencyKey::from("raw-request-key"),
                 None,
+                None,
                 AuthCtx::System,
                 Surface::Rest,
             )
@@ -8895,7 +8955,15 @@ mod tests {
             .unwrap();
         harness
             .worker_service
-            .resume(&owned, false, false, None, auth_ctx.clone(), Surface::Rest)
+            .resume(
+                &owned,
+                false,
+                false,
+                None,
+                None,
+                auth_ctx.clone(),
+                Surface::Rest,
+            )
             .await
             .unwrap();
         harness
@@ -8960,6 +9028,7 @@ mod tests {
                 .cancel_invocation(
                     &owned,
                     &IdempotencyKey::new(invocation_id.to_string()),
+                    None,
                     None,
                     auth_ctx,
                     Surface::Rest,
@@ -9905,6 +9974,506 @@ mod tests {
                 .unwrap()
                 .clone(),
             vec![requester]
+        );
+    }
+
+    /// The surface of `positive` for an account, as `auth_ctx_with_permissions` builds it.
+    fn surface(positive: Vec<PermissionTarget>) -> EffectiveSurface {
+        EffectiveSurface {
+            source_card_ids: Vec::new(),
+            lower: vec![GrantSurface {
+                positive,
+                negative: Vec::new(),
+            }],
+            upper: Vec::new(),
+        }
+    }
+
+    /// Every permission on every agent, and the view of every environment.
+    fn every_agent_permission() -> Vec<PermissionTarget> {
+        vec![
+            PermissionTarget::Agent(ClassPermissionTarget {
+                owner: AgentOwnerPattern::AnyAgents,
+                verb: None,
+                resource: AgentResourcePattern::Any,
+            }),
+            PermissionTarget::Environment(ClassPermissionTarget {
+                owner: golem_common::model::card::owner::EnvironmentOwnerPattern::AnyEnvironments,
+                verb: Some(golem_common::model::card::EnvironmentVerb::View),
+                resource: golem_common::model::card::EnvironmentResourcePattern::Any,
+            }),
+        ]
+    }
+
+    /// `admin` acting as `target`, with `target`'s surface.
+    fn impersonating(
+        admin: AccountId,
+        target: AccountId,
+        positive: Vec<PermissionTarget>,
+    ) -> AuthCtx {
+        AuthCtx::admin_impersonation(
+            admin,
+            target,
+            AccountEmail::new("target@golem"),
+            BTreeSet::new(),
+            golem_common::model::plan::PlanId::new(),
+            surface(positive),
+        )
+    }
+
+    /// The caller that an account token of `account_id` names, written out field by field.
+    fn account_caller(harness: &RestHarness, account_id: AccountId) -> Caller {
+        let principal = Principal::Account(golem_common::model::caller::AccountPrincipal {
+            issuer: harness.worker_service.golem_issuer.to_string(),
+            account_id,
+            authentication: golem_common::model::caller::AccountAuthentication::ApiToken,
+        });
+        Caller {
+            original: principal.clone(),
+            immediate: principal,
+            tokens: Vec::new(),
+        }
+    }
+
+    /// The controls, in this order: interrupt, simulate-crash, resume, update, activate and
+    /// deactivate a plugin, revert, cancel by key, and cancel by invocation ID.
+    const CONTROLS: [&str; 9] = [
+        "interrupt",
+        "interrupt",
+        "resume",
+        "update",
+        "activate-plugin",
+        "deactivate-plugin",
+        "revert",
+        "cancel-invocation",
+        "cancel-invocation",
+    ];
+
+    /// Sends every control of `CONTROLS` on the harness's agent with `auth`, and returns the
+    /// decision requests that each control made.
+    async fn send_every_control(
+        harness: &RestHarness,
+        auth: AuthCtx,
+    ) -> Vec<Vec<golem_common::model::authority::AuthorizationRequest>> {
+        use golem_api_grpc::proto::golem::workerexecutor::v1::{
+            InvocationKind, InvocationLifecycleState,
+        };
+        let agent_id = harness.keyed_agent_id();
+        let owned = harness.owned(&agent_id);
+        let service = &harness.worker_service;
+        let mut decisions = Vec::new();
+        let mut decided = |service: &WorkerService| {
+            let made = std::mem::take(&mut *service.decisions.lock().unwrap());
+            assert!(!made.is_empty(), "a control made no decision");
+            decisions.push(made);
+        };
+        service.decisions.lock().unwrap().clear();
+
+        service
+            .interrupt(&owned, false, None, auth.clone(), Surface::Rest)
+            .await
+            .unwrap();
+        decided(service);
+        service
+            .interrupt(&owned, true, None, auth.clone(), Surface::Rest)
+            .await
+            .unwrap();
+        decided(service);
+        service
+            .resume(
+                &owned,
+                false,
+                false,
+                None,
+                None,
+                auth.clone(),
+                Surface::Rest,
+            )
+            .await
+            .unwrap();
+        decided(service);
+        service
+            .update(
+                &owned,
+                AgentUpdateMode::Automatic,
+                ComponentRevision::new(1).unwrap(),
+                false,
+                None,
+                None,
+                auth.clone(),
+                Surface::Rest,
+            )
+            .await
+            .unwrap();
+        decided(service);
+        service
+            .activate_plugin(&owned, PluginPriority(7), None, auth.clone(), Surface::Rest)
+            .await
+            .unwrap();
+        decided(service);
+        service
+            .deactivate_plugin(&owned, PluginPriority(7), None, auth.clone(), Surface::Rest)
+            .await
+            .unwrap();
+        decided(service);
+        service
+            .revert_worker(
+                &owned,
+                RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                    last_oplog_index: OplogIndex::from_u64(42),
+                }),
+                None,
+                auth.clone(),
+                Surface::Rest,
+            )
+            .await
+            .unwrap();
+        decided(service);
+        let by_key = golem_common::model::InvocationId(Uuid::new_v4());
+        service
+            .cancel_invocation(
+                &owned,
+                &IdempotencyKey::new(by_key.0.to_string()),
+                None,
+                None,
+                auth.clone(),
+                Surface::Rest,
+            )
+            .await
+            .unwrap();
+        decided(service);
+        let by_id = golem_common::model::InvocationId(Uuid::new_v4());
+        *harness.worker_client.invocation_summary.lock().unwrap() = Some(invocation_summary_proto(
+            by_id,
+            InvocationLifecycleState::Pending,
+            InvocationKind::Method,
+            None,
+        ));
+        service
+            .cancel_invocation_by_id(
+                harness.environment_id,
+                &golem_common::model::OwnedInvocationId::new(agent_id, by_id),
+                auth,
+                Surface::Rest,
+            )
+            .await
+            .unwrap();
+        decided(service);
+        decisions
+    }
+
+    /// The controls that reached the executor since the last call, with their requesters.
+    fn take_control_requesters(harness: &RestHarness) -> Vec<(&'static str, Caller)> {
+        std::mem::take(&mut *harness.worker_client.control_requesters.lock().unwrap())
+    }
+
+    /// Every control carries the acting account to the executor: the user's own account, and
+    /// under admin impersonation the admin's account, not the impersonated one. The requester is
+    /// the caller of each decision of the control, and the impersonated account's authority
+    /// still decides.
+    #[test]
+    async fn every_control_sends_the_acting_account_as_its_requester() {
+        let harness = RestHarness::new(AgentMode::Durable);
+        harness
+            .worker_client
+            .set_metadata_component_revision(harness.component_revision);
+        let user = AccountId::new();
+        let admin = AccountId::new();
+        let target = AccountId::new();
+        for (name, auth, actor, authority) in [
+            (
+                "user",
+                AuthCtx::agent_with_effective_surface(
+                    user,
+                    AccountEmail::new("user@golem"),
+                    surface(every_agent_permission()),
+                ),
+                user,
+                user,
+            ),
+            (
+                "admin impersonation",
+                impersonating(admin, target, every_agent_permission()),
+                admin,
+                target,
+            ),
+        ] {
+            let decisions = send_every_control(&harness, auth).await;
+            let requesters = take_control_requesters(&harness);
+            let expected = account_caller(&harness, actor);
+
+            assert_eq!(
+                requesters
+                    .iter()
+                    .map(|(control, _)| *control)
+                    .collect::<Vec<_>>(),
+                CONTROLS,
+                "{name}: a control did not reach the executor"
+            );
+            for (control, requester) in &requesters {
+                assert_eq!(
+                    requester, &expected,
+                    "{name}: {control} sent another requester"
+                );
+            }
+            let authority = account_caller(&harness, authority).immediate;
+            for ((control, requester), decisions) in requesters.iter().zip(&decisions) {
+                for decision in decisions {
+                    assert_eq!(
+                        &decision.caller, requester,
+                        "{name}: {control} recorded a caller that its decision did not name"
+                    );
+                    assert!(
+                        decision.principal.same_record(&authority),
+                        "{name}: {control} was decided on the authority of {:?}",
+                        decision.principal
+                    );
+                }
+            }
+        }
+    }
+
+    /// Under admin impersonation, the impersonated account's cards decide: without the
+    /// permission the control is denied and nothing reaches the executor.
+    #[test]
+    async fn an_impersonated_control_is_decided_by_the_target_account() {
+        let harness = RestHarness::new(AgentMode::Durable);
+        harness
+            .worker_client
+            .set_metadata_component_revision(harness.component_revision);
+        let owned = harness.owned(&harness.keyed_agent_id());
+        let without_interrupt = vec![
+            agent_target(
+                &harness.keyed_agent_id(),
+                AgentVerb::View,
+                AgentResourcePattern::Empty,
+            ),
+            every_agent_permission().remove(1),
+        ];
+
+        let denied = harness
+            .worker_service
+            .interrupt(
+                &owned,
+                false,
+                None,
+                impersonating(AccountId::new(), AccountId::new(), without_interrupt),
+                Surface::Rest,
+            )
+            .await;
+
+        assert!(
+            denied.is_err(),
+            "the admin's impersonation was not decided by the target"
+        );
+        assert!(take_control_requesters(&harness).is_empty());
+    }
+
+    /// A request that names its caller, as an agent's resume, revert or cancel does, records that
+    /// caller and is decided for it.
+    #[test]
+    async fn a_control_that_names_its_caller_records_that_caller() {
+        let harness = RestHarness::new(AgentMode::Durable);
+        harness
+            .worker_client
+            .set_metadata_component_revision(harness.component_revision);
+        let owned = harness.owned(&harness.keyed_agent_id());
+        let named = Caller {
+            original: account_caller(&harness, AccountId::new()).original,
+            immediate: Principal::Anonymous,
+            tokens: Vec::new(),
+        };
+        let service = &harness.worker_service;
+        service.decisions.lock().unwrap().clear();
+
+        service
+            .resume(
+                &owned,
+                false,
+                false,
+                None,
+                Some(named.clone()),
+                AuthCtx::system(),
+                Surface::Rest,
+            )
+            .await
+            .unwrap();
+        service
+            .revert_worker_prepared(
+                &owned,
+                RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                    last_oplog_index: OplogIndex::from_u64(42),
+                }),
+                None,
+                None,
+                Some(named.clone()),
+                AuthCtx::system(),
+                Surface::Rest,
+            )
+            .await
+            .unwrap();
+        service
+            .cancel_invocation(
+                &owned,
+                &IdempotencyKey::new(Uuid::new_v4().to_string()),
+                None,
+                Some(named.clone()),
+                AuthCtx::system(),
+                Surface::Rest,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            take_control_requesters(&harness),
+            vec![
+                ("resume", named.clone()),
+                ("revert", named.clone()),
+                ("cancel-invocation", named.clone()),
+            ]
+        );
+        let decisions = std::mem::take(&mut *service.decisions.lock().unwrap());
+        assert!(!decisions.is_empty());
+        for decision in decisions {
+            assert_eq!(decision.caller, named, "a decision named another caller");
+        }
+    }
+
+    /// An agent's resume, revert and cancel through the internal gRPC API must carry their
+    /// caller: without one they are refused, and with one the service receives exactly it. A
+    /// wake needs no caller: the service names the account of its auth context.
+    #[test]
+    async fn an_agents_control_records_the_caller_that_it_carries() {
+        use crate::grpcapi::worker::WorkerGrpcApi;
+        use golem_api_grpc::proto::golem::worker::v1::worker_service_server::WorkerService as _;
+        use golem_api_grpc::proto::golem::worker::v1::{
+            AgentError, CancelInvocationRequest, ResumeWorkerRequest, RevertWorkerRequest,
+            agent_error, cancel_invocation_response, resume_worker_response,
+            revert_worker_response,
+        };
+
+        let harness = RestHarness::new(AgentMode::Durable);
+        harness
+            .worker_client
+            .set_metadata_component_revision(harness.component_revision);
+        let agent_id = harness.keyed_agent_id();
+        let environment_id = harness.environment_id;
+        let system_caller = harness.worker_service.rest_caller(&AuthCtx::system());
+        let named = Caller {
+            original: account_caller(&harness, AccountId::new()).original,
+            immediate: Principal::Anonymous,
+            tokens: Vec::new(),
+        };
+        let RestHarness {
+            worker_service,
+            worker_client,
+            ..
+        } = harness;
+        let api = WorkerGrpcApi::new(Arc::new(worker_service));
+        let take_control_requesters =
+            || std::mem::take(&mut *worker_client.control_requesters.lock().unwrap());
+        let refused = |error: Option<AgentError>| {
+            matches!(
+                error.and_then(|error| error.error),
+                Some(agent_error::Error::BadRequest(body)) if body.errors == vec!["caller is missing".to_string()]
+            )
+        };
+        let resume = |caller: Option<Caller>| ResumeWorkerRequest {
+            agent_id: Some(agent_id.into()),
+            force: Some(false),
+            auth_ctx: Some(AuthCtx::system().into()),
+            environment_id: Some(environment_id.into()),
+            expected_fingerprint: None,
+            wake: false,
+            caller: caller.map(Into::into),
+        };
+        let revert = |caller: Option<Caller>| RevertWorkerRequest {
+            agent_id: Some(agent_id.into()),
+            target: Some(
+                RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                    last_oplog_index: OplogIndex::from_u64(42),
+                })
+                .into(),
+            ),
+            auth_ctx: Some(AuthCtx::system().into()),
+            resolved_revert: None,
+            environment_id: Some(environment_id.into()),
+            caller: caller.map(Into::into),
+        };
+        let cancel = |caller: Option<Caller>| CancelInvocationRequest {
+            agent_id: Some(agent_id.into()),
+            idempotency_key: Some(Uuid::new_v4().into()),
+            auth_ctx: Some(AuthCtx::system().into()),
+            environment_id: Some(environment_id.into()),
+            caller: caller.map(Into::into),
+        };
+
+        let resume_response = api
+            .resume_worker(tonic::Request::new(resume(None)))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(refused(match resume_response.result {
+            Some(resume_worker_response::Result::Error(error)) => Some(error),
+            _ => None,
+        }));
+        let revert_response = api
+            .revert_worker(tonic::Request::new(revert(None)))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(refused(match revert_response.result {
+            Some(revert_worker_response::Result::Error(error)) => Some(error),
+            _ => None,
+        }));
+        let cancel_response = api
+            .cancel_invocation(tonic::Request::new(cancel(None)))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(refused(match cancel_response.result {
+            Some(cancel_invocation_response::Result::Error(error)) => Some(error),
+            _ => None,
+        }));
+        assert!(
+            take_control_requesters().is_empty(),
+            "a control without a caller reached the executor"
+        );
+
+        let wake_response = api
+            .resume_worker(tonic::Request::new(ResumeWorkerRequest {
+                wake: true,
+                ..resume(None)
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            matches!(
+                wake_response.result,
+                Some(resume_worker_response::Result::Success(_))
+            ),
+            "a wake without a caller was refused: {:?}",
+            wake_response.result
+        );
+        assert_eq!(take_control_requesters(), vec![("resume", system_caller)]);
+
+        api.resume_worker(tonic::Request::new(resume(Some(named.clone()))))
+            .await
+            .unwrap();
+        api.revert_worker(tonic::Request::new(revert(Some(named.clone()))))
+            .await
+            .unwrap();
+        api.cancel_invocation(tonic::Request::new(cancel(Some(named.clone()))))
+            .await
+            .unwrap();
+        assert_eq!(
+            take_control_requesters(),
+            vec![
+                ("resume", named.clone()),
+                ("revert", named.clone()),
+                ("cancel-invocation", named),
+            ]
         );
     }
 
@@ -15576,8 +16145,6 @@ mod tests {
     /// A public session decides `invoke-agent` once, by agent ID as by key.
     #[test]
     async fn a_public_session_decides_once_by_agent_id_and_by_key() {
-        use std::sync::atomic::Ordering;
-
         let harness = RestHarness::new_with_output(
             AgentMode::Durable,
             OutputSchema::Single(Box::new(SchemaType::stream(Some(SchemaType::u32())))),
@@ -15585,7 +16152,7 @@ mod tests {
         harness
             .worker_client
             .set_metadata_component_revision(harness.component_revision);
-        let decisions = || harness.worker_service.decisions.load(Ordering::SeqCst);
+        let decisions = || harness.worker_service.decisions.lock().unwrap().len();
 
         let mut by_id = harness.public_invocation_start(IdempotencyKey::fresh());
         by_id.selector.target = PublicAgentTarget::Id {

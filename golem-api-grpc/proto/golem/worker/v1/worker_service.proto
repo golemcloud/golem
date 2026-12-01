@@ -134,6 +134,9 @@ message ResumeWorkerRequest {
   // A wake of an RPC waiter: the executor resumes the agent only when it is suspended or on its
   // way to a suspension, and leaves it alone in any other state. It never creates an agent.
   bool wake = 6;
+  // Who requested the resume. Required unless `wake` is set: a request without it is refused.
+  // A wake records no requester.
+  golem.component.Caller caller = 7;
 }
 
 message ResumeWorkerResponse {
@@ -171,6 +174,8 @@ message RevertWorkerRequest {
   golem.auth.AuthCtx auth_ctx = 3;
   optional golem.common.ResolvedRevert resolved_revert = 4;
   golem.common.EnvironmentId environment_id = 5;
+  // Who requested the revert. Required: a request without it is refused.
+  golem.component.Caller caller = 6;
 }
 
 message RevertWorkerResponse {
@@ -250,6 +255,8 @@ message CancelInvocationRequest {
   reserved 4;
   reserved "scheduled";
   golem.common.EnvironmentId environment_id = 5;
+  // Who requested the cancel. Required: a request without it is refused.
+  golem.component.Caller caller = 6;
 }
 
 message CancelInvocationResponse {
