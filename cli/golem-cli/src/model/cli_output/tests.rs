@@ -1322,6 +1322,8 @@ fn sample_component_view() -> crate::model::component::ComponentView {
                     value: typed_schema_string("component-config-secret"),
                 }],
                 plugins: vec![golem_common::model::component::InstalledPlugin {
+                    installation_id: Default::default(),
+                    installation_name: "test-installation".to_string(),
                     environment_plugin_grant_id:
                         golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId(
                             uuid::Uuid::nil(),
@@ -1588,6 +1590,7 @@ fn sample_component_layer_properties() -> crate::model::app::ComponentLayerPrope
         (
             crate::model::cascade::property::vec::VecMergeMode::Append,
             vec![crate::model::app_raw::PluginInstallation {
+                installation_name: "test-installation".to_string(),
                 account: None,
                 name: "plugin".to_string(),
                 version: "1.0.0".to_string(),
@@ -1682,7 +1685,7 @@ fn sample_diff_provision_config(
             golem_common::base_model::json::NormalizedJsonValue(json!(config_secret)),
         )]),
         files_by_path: BTreeMap::new(),
-        plugins_by_grant_id: BTreeMap::new(),
+        plugins_by_installation_name: BTreeMap::new(),
         initial_permissions: golem_common::model::diff::AgentTypeInitialPermission {
             lower_positive: Vec::new(),
             lower_negative: Vec::new(),
@@ -2936,9 +2939,9 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
     use golem_common::base_model::retry_policy::{
         ApiImmediatePolicy, ApiPredicate, ApiPredicateTrue, ApiRetryPolicy,
     };
+    use golem_common::model::component::PluginInstallationId;
     use golem_common::model::component::{ComponentRevision, PluginPriority};
     use golem_common::model::environment::EnvironmentId;
-    use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
     use golem_common::model::invocation_context::{SpanId, TraceId};
     use golem_common::model::oplog::public_oplog_entry::*;
     use golem_common::model::oplog::*;
@@ -2978,7 +2981,8 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
 
     fn plugin(priority: i32) -> PluginInstallationDescription {
         PluginInstallationDescription {
-            environment_plugin_grant_id: EnvironmentPluginGrantId::new(),
+            installation_id: PluginInstallationId::new(),
+            installation_name: format!("generated-installation-{priority}"),
             plugin_priority: PluginPriority(priority),
             plugin_name: "generated-plugin".to_string(),
             plugin_version: "1.0.0".to_string(),
@@ -7155,6 +7159,7 @@ fn arb_manifest_plugin_installation() -> BoxedStrategy<crate::model::app_raw::Pl
     )
         .prop_map(|(account, name, version, parameters)| {
             crate::model::app_raw::PluginInstallation {
+                installation_name: "test-installation".to_string(),
                 account,
                 name,
                 version,
@@ -7313,6 +7318,8 @@ fn arb_installed_plugin() -> BoxedStrategy<golem_common::model::component::Insta
                 oplog_processor_component_revision,
             )| {
                 golem_common::model::component::InstalledPlugin {
+                    installation_id: Default::default(),
+                    installation_name: "test-installation".to_string(),
                     environment_plugin_grant_id:
                         golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId(
                             environment_plugin_grant_id,
@@ -7475,7 +7482,7 @@ fn arb_deployment_diff() -> BoxedStrategy<golem_common::model::diff::DeploymentD
                                         },
                                     ),
                                 )]),
-                                plugins_by_grant_id: BTreeMap::new(),
+                                plugins_by_installation_name: BTreeMap::new(),
                                 initial_permissions: golem_common::model::diff::AgentTypeInitialPermission {
                                     lower_negative: Vec::new(),
                                     lower_positive: Vec::new(),
@@ -7539,7 +7546,7 @@ fn arb_deployment_diff() -> BoxedStrategy<golem_common::model::diff::DeploymentD
                                         },
                                     ),
                                 )]),
-                                plugins_by_grant_id: BTreeMap::new(),
+                                plugins_by_installation_name: BTreeMap::new(),
                                 initial_permissions: golem_common::model::diff::AgentTypeInitialPermission {
                                     lower_negative: Vec::new(),
                                     lower_positive: Vec::new(),

@@ -613,7 +613,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 Some(metadata.last_known_status.component_revision),
             )
             .await?;
-        let grant_id = component_metadata
+        let installation_id = component_metadata
             .metadata
             .owner_plugins(metadata.owner_kind, metadata.agent_type_name.as_ref())
             .and_then(|plugins| {
@@ -621,7 +621,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     .iter()
                     .find(|installation| installation.priority == plugin_priority)
             })
-            .map(|installation| installation.environment_plugin_grant_id)
+            .map(|installation| installation.installation_id)
             .ok_or_else(|| {
                 WorkerExecutorError::invalid_request(
                     "Plugin installation does not belong to this worker's component",
@@ -631,7 +631,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let is_active = metadata
             .last_known_status
             .active_plugins
-            .contains(&grant_id);
+            .contains(&installation_id);
         if activate == is_active {
             if activate {
                 warn!("Plugin is already activated");
@@ -642,9 +642,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
 
         if activate {
-            worker.activate_plugin_internal(grant_id).await
+            worker.activate_plugin_internal(installation_id).await
         } else {
-            worker.deactivate_plugin_internal(grant_id).await
+            worker.deactivate_plugin_internal(installation_id).await
         }
     }
 }
@@ -935,7 +935,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         linear_memory: &LinearMemoryTracker,
         target_revision: ComponentRevision,
         new_component_size: u64,
-        new_active_plugins: HashSet<EnvironmentPluginGrantId>,
+        new_active_plugins: HashSet<PluginInstallationId>,
         snapshot_assisted_details: Option<SnapshotAssistedUpdateDetails>,
         bootstrap: Option<OplogRegion>,
     ) -> Result<(), WorkerExecutorError> {
@@ -958,7 +958,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         linear_memory: &LinearMemoryTracker,
         target_revision: ComponentRevision,
         new_component_size: u64,
-        new_active_plugins: HashSet<EnvironmentPluginGrantId>,
+        new_active_plugins: HashSet<PluginInstallationId>,
         snapshot_assisted_details: Option<SnapshotAssistedUpdateDetails>,
         bootstrap: Option<OplogRegion>,
         wallet: Arc<owner_wallet::OwnerWallet>,
@@ -991,7 +991,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
     pub(in crate::worker) async fn activate_plugin_internal(
         &self,
-        plugin_grant_id: EnvironmentPluginGrantId,
+        installation_id: PluginInstallationId,
     ) -> Result<(), WorkerExecutorError> {
         let instance_guard = self.lock_non_stopping_worker().await;
 
@@ -1005,7 +1005,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         // the read-only cache epoch.
         self.add_and_commit_oplog_internal(
             &instance_guard,
-            OplogEntry::activate_plugin(plugin_grant_id),
+            OplogEntry::activate_plugin(installation_id),
             Some(WorkerCommand::WorkAvailable),
         )
         .await?;
@@ -1015,7 +1015,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
     pub(in crate::worker) async fn deactivate_plugin_internal(
         &self,
-        plugin_grant_id: EnvironmentPluginGrantId,
+        installation_id: PluginInstallationId,
     ) -> Result<(), WorkerExecutorError> {
         let instance_guard = self.lock_non_stopping_worker().await;
 
@@ -1029,7 +1029,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         // the read-only cache epoch.
         self.add_and_commit_oplog_internal(
             &instance_guard,
-            OplogEntry::deactivate_plugin(plugin_grant_id),
+            OplogEntry::deactivate_plugin(installation_id),
             Some(WorkerCommand::WorkAvailable),
         )
         .await?;

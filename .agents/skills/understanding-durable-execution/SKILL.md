@@ -2586,10 +2586,13 @@ A request carries an `InvocationRequestKey`, and admission finalizes it with
 
 | Variant | Source | Unique part |
 |---|---|---|
-| `External { scope, key }` | an authenticated caller's key; `IdempotencyScope` is `user:`, `agent:` or `admin:…:as:` (`AuthCtx::idempotency_scope`) | UUIDv5 of (fingerprint, scope, operation, key) |
+| `External { scope, key }` | a key from a caller with a scope. `IdempotencyScope` is the pair of the original caller (`Pair`), an admin that acts as another account (`AdminImpersonation`), or the token IDs of an anonymous caller (`Tokens`). Entry points build it with `IdempotencyScope::of(caller)` or `AuthCtx::idempotency_scope(caller)`; the HTTP create and call routes use the session caller. The IDs hash `IdempotencyScope::encoded`: a tag byte, then length-prefixed fields | UUIDv5 of (fingerprint, scope, operation, key) |
 | `Internal(key)` | a key Golem derived, such as `derive_idempotency_key` of the parent ID and the call's `Start` index | the same, with the fixed scope `internal` |
 | `RouteSession { scope, key }` | a Durable Streams session, scoped to the route for every caller | the same, with `route:<scope>` |
-| `Unkeyed(uuid)` | no key, or a caller without a scope: `AuthCtx::System`, and the HTTP route (`custom_api`) and MCP paths, which pass no scope | the retained random UUID |
+| `Unkeyed(uuid)` | no key, or a caller without a scope: an anonymous caller without a token, and the raw HTTP router, the OpenAPI handler and MCP, which pass no scope | the retained random UUID |
+
+A lookup by key carries the scope that the worker service builds from the verified authority of the
+request. The executor uses that scope, and a lookup without a scope finds no invocation.
 
 `InvocationRequestKey::external` turns a key from a caller without a scope into `Unkeyed`: such a
 key is ignored, never rejected or deduped. The operation is the method name, or
@@ -4627,7 +4630,7 @@ Detailed mechanics, including scheduling and memory admission: `reference/tools.
 |---|---|---|
 | Durable Golem agent (RPC) | Exactly-once logical invocation and result | Target's durable queue + shared key |
 | Ephemeral Golem agent (RPC) | At-most-once per accepted invocation; no resumption after target loss | Fail-stop target, deterministic target ID (`AgentId::ephemeral_invocation`) |
-| Oplog-processor plugin | Exactly-once delivery of each oplog batch | `services/oplog/plugin.rs`: deterministic batch key (`oplog_processor_idempotency_key`: source agent, grant id, first/last index → UUIDv5) and per-plugin `confirmed_up_to`/`sending_up_to` checkpoints persisted in `AgentStatusRecord.oplog_processor_checkpoints` |
+| Oplog processor installation | Exactly-once delivery of each oplog batch | `services/oplog/plugin/`: deterministic batch key (`oplog_processor_idempotency_key`: environment, source agent, installation ID, first/last index → UUIDv5) and per-installation `confirmed_up_to`/`sending_up_to` checkpoints persisted in `AgentStatusRecord.oplog_processor_checkpoints` |
 | External HTTP/TCP/DB/etc. | Exactly-once only if the peer honours an idempotency key; otherwise retries in the ambiguous crash window are visible | Outgoing HTTP reserves an `IdempotencyKeyPosition` before asynchronous admission, then calls its `derive(start_index)` through `p3/http/send/headers.rs` and `http/policy.rs`, unless the guest set a key. Retries reuse the prepared header. Golem also offers `golem:api/host.generate-idempotency-key`; the peer must deduplicate. |
 
 Four exactly-once contracts coexist and must not be conflated: RPC exactly-once (one logical
@@ -4668,7 +4671,7 @@ target: a missing response does not prove that admission failed. Confirmation cl
 but retains `source_component_revision`; public rendering resolves an agent's installation at that
 revision even after an update removes it. Standalone owners instead select installations from the
 full activation pinned in `Create.standalone_tool`: tool list then middleware occurrence lists,
-distinct grants with the first descriptor and parameters winning. New batches and locality recovery
+with distinct installation IDs even when installations share a grant. New batches and locality recovery
 use that pin without component-plugin lookup; status sets record membership only. Pending execution
 also derives from the returned owner's winning Create pin, so Create-before-Pending recovery never
 rediscovers activation. Public standalone Create and confirmed checkpoints use the pin internally

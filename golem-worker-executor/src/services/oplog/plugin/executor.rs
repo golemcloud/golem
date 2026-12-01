@@ -31,7 +31,7 @@ pub struct PerExecutorOplogProcessorPlugin<Ctx: WorkerCtx> {
 // use the component's canonical environment_id rather than the caller-provided one.
 // Currently all plugin workers live in the same environment as their callers so
 // the inconsistency is harmless — a cache miss just triggers a component lookup.
-type WorkerKey = (EnvironmentId, PluginRegistrationId);
+type WorkerKey = (EnvironmentId, PluginInstallationId);
 
 #[derive(Debug, Clone)]
 struct RunningPlugin {
@@ -64,7 +64,7 @@ impl<Ctx: WorkerCtx> PerExecutorOplogProcessorPlugin<Ctx> {
         plugin: &InstalledPlugin,
     ) -> Result<RunningPlugin, WorkerExecutorError> {
         let workers = self.workers.upgradable_read().await;
-        let key = (environment_id, plugin.plugin_registration_id);
+        let key = (environment_id, plugin.installation_id);
         match workers.get(&key) {
             Some(running_plugin) => Ok(running_plugin.clone()),
             None => {
@@ -161,7 +161,7 @@ impl<Ctx: WorkerCtx> OplogProcessorPlugin for PerExecutorOplogProcessorPlugin<Ct
         let idempotency_key = oplog_processor_idempotency_key(
             worker_metadata.environment_id,
             &worker_metadata.agent_id,
-            &plugin.environment_plugin_grant_id,
+            &plugin.installation_id,
             initial_oplog_index,
             batch_last_index,
         );
@@ -329,7 +329,7 @@ impl<Ctx: WorkerCtx> OplogProcessorPlugin for PerExecutorOplogProcessorPlugin<Ct
 
     async fn invalidate_target(&self, environment_id: EnvironmentId, plugin: &InstalledPlugin) {
         let mut workers = self.workers.write().await;
-        workers.remove(&(environment_id, plugin.plugin_registration_id));
+        workers.remove(&(environment_id, plugin.installation_id));
     }
 
     async fn is_local(&self, agent_id: &AgentId) -> Result<bool, WorkerExecutorError> {

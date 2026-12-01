@@ -136,6 +136,7 @@ crossbeam-channel = "0.5.15"
 crossterm = "0.29"
 darling = "0.20.11"
 dashmap = "7.0.0-rc2"
+data-encoding = "2.11.1"
 derive_more = { version = "2.0.1", features = ["display", "into", "from_str"] }
 desert_rust = { version = "0.2.0", features = ["bigdecimal", "uuid", "jiff", "nonempty-collections", "serde-json", "bit-vec", "url", "mac_address", "im"] }
 dir-diff = "0.3.3"

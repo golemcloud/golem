@@ -175,7 +175,7 @@ type RetryPolicyState struct {
 	Nodes []StateNode
 }
 
-type EnvironmentPluginGrantId struct {
+type PluginInstallationId struct {
 	Uuid golem_core_types.Uuid
 }
 
@@ -214,11 +214,12 @@ func MakeWrappedFunctionTypeWriteRemote() WrappedFunctionType {
 }
 
 type PluginInstallationDescription struct {
-	EnvironmentPluginGrantId EnvironmentPluginGrantId
-	PluginPriority           int32
-	PluginName               string
-	PluginVersion            string
-	Parameters               []witTypes.Tuple2[string, string]
+	InstallationId   PluginInstallationId
+	InstallationName string
+	PluginPriority   int32
+	PluginName       string
+	PluginVersion    string
+	Parameters       []witTypes.Tuple2[string, string]
 }
 
 type RawLocalAgentConfigEntry struct {
@@ -1643,7 +1644,7 @@ type RawCreateParameters struct {
 	Parent                       witTypes.Option[golem_core_types.AgentId]
 	ComponentSize                uint64
 	InitialTotalLinearMemorySize uint64
-	InitialActivePlugins         []EnvironmentPluginGrantId
+	InitialActivePlugins         []PluginInstallationId
 	LocalAgentConfig             []RawLocalAgentConfigEntry
 	InstanceId                   golem_core_types.Uuid
 	// Whether the agent is a never-live sandbox. A marked agent reports the
@@ -2064,7 +2065,8 @@ type RawPendingUpdateParameters struct {
 	Description        RawUpdateDescription
 	UpdateAttemptIndex witTypes.Option[uint64]
 	// Who requested the update, in the oplog's binary encoding, as an `oplog-payload` holds the
-	// caller of an invocation. `enrich-oplog-entries` gives it as a `public-caller`.
+	// caller of an invocation, without a user's verified claims. `enrich-oplog-entries` gives
+	// it as a `public-caller`.
 	Requester []uint8
 }
 
@@ -2072,7 +2074,7 @@ type RawSuccessfulUpdateParameters struct {
 	Timestamp               wasi_clocks_0_3_0_system_clock.Instant
 	TargetRevision          uint64
 	NewComponentSize        uint64
-	NewActivePlugins        []EnvironmentPluginGrantId
+	NewActivePlugins        []PluginInstallationId
 	SnapshotAssistedDetails witTypes.Option[SnapshotAssistedUpdateDetails]
 	// The entries of the durable calls that the target revision's initializer made, if any
 	Bootstrap witTypes.Option[OplogRegion]
@@ -2096,13 +2098,13 @@ type RawDropResourceParameters struct {
 }
 
 type RawActivatePluginParameters struct {
-	Timestamp     wasi_clocks_0_3_0_system_clock.Instant
-	PluginGrantId EnvironmentPluginGrantId
+	Timestamp      wasi_clocks_0_3_0_system_clock.Instant
+	InstallationId PluginInstallationId
 }
 
 type RawDeactivatePluginParameters struct {
-	Timestamp     wasi_clocks_0_3_0_system_clock.Instant
-	PluginGrantId EnvironmentPluginGrantId
+	Timestamp      wasi_clocks_0_3_0_system_clock.Instant
+	InstallationId PluginInstallationId
 }
 
 type RawBeginRemoteTransactionParameters struct {
@@ -2124,7 +2126,7 @@ type RawSnapshotParameters struct {
 
 type RawOplogProcessorCheckpointParameters struct {
 	Timestamp               wasi_clocks_0_3_0_system_clock.Instant
-	PluginGrantId           EnvironmentPluginGrantId
+	InstallationId          PluginInstallationId
 	SourceComponentRevision uint64
 	TargetAgentId           golem_core_types.AgentId
 	ConfirmedUpTo           uint64
@@ -4978,14 +4980,14 @@ func wasm_lower_1_t369(pinner *runtime.Pinner, value LogParameters, dst unsafe.P
 //go:noinline
 func wasm_lower_1_t438(pinner *runtime.Pinner, value RawActivatePluginParameters, dst unsafe.Pointer) {
 	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
-	wasm_lower_1_t245(nil, (value).PluginGrantId, unsafe.Add(unsafe.Pointer(dst), 16))
+	wasm_lower_1_t245(nil, (value).InstallationId, unsafe.Add(unsafe.Pointer(dst), 16))
 
 }
 
 //go:noinline
 func wasm_lower_1_t439(pinner *runtime.Pinner, value RawDeactivatePluginParameters, dst unsafe.Pointer) {
 	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
-	wasm_lower_1_t245(nil, (value).PluginGrantId, unsafe.Add(unsafe.Pointer(dst), 16))
+	wasm_lower_1_t245(nil, (value).InstallationId, unsafe.Add(unsafe.Pointer(dst), 16))
 
 }
 
@@ -5079,7 +5081,7 @@ func wasm_lower_1_t442(pinner *runtime.Pinner, value RawSnapshotParameters, dst 
 //go:noinline
 func wasm_lower_1_t443(pinner *runtime.Pinner, value RawOplogProcessorCheckpointParameters, dst unsafe.Pointer) {
 	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
-	wasm_lower_1_t245(nil, (value).PluginGrantId, unsafe.Add(unsafe.Pointer(dst), 16))
+	wasm_lower_1_t245(nil, (value).InstallationId, unsafe.Add(unsafe.Pointer(dst), 16))
 	*(*int64)(unsafe.Add(unsafe.Pointer(dst), 32)) = int64((value).SourceComponentRevision)
 	wasm_lower_1_t8(nil, (value).TargetAgentId, unsafe.Add(unsafe.Pointer(dst), 40))
 	*(*int64)(unsafe.Add(unsafe.Pointer(dst), 56)) = int64((value).ConfirmedUpTo)
@@ -5393,7 +5395,7 @@ func wasm_lift_1_t326(src unsafe.Pointer) CreateParameters {
 	}
 	result10 := make([]PluginInstallationDescription, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (112 + 7*4))))
 	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (112 + 7*4)))); index++ {
-		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (112 + 6*4))))), index*(24+6*4))
+		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (112 + 6*4))))), index*(24+8*4))
 		result9 := wasm_lift_1_t247(unsafe.Add(unsafe.Pointer(base), 0))
 
 		result10 = append(result10, result9)
@@ -5749,7 +5751,7 @@ func wasm_lift_1_t346(src unsafe.Pointer) SuccessfulUpdateParameters {
 	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
 	result1 := make([]PluginInstallationDescription, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 1*4))))
 	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 1*4)))); index++ {
-		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 32)))), index*(24+6*4))
+		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 32)))), index*(24+8*4))
 		result0 := wasm_lift_1_t247(unsafe.Add(unsafe.Pointer(base), 0))
 
 		result1 = append(result1, result0)
@@ -5973,9 +5975,9 @@ func wasm_lift_1_t384(src unsafe.Pointer) SnapshotParameters {
 func wasm_lift_1_t387(src unsafe.Pointer) OplogProcessorCheckpointParameters {
 	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
 	result0 := wasm_lift_1_t247(unsafe.Add(unsafe.Pointer(src), 16))
-	result1 := wasm_lift_1_t8(unsafe.Add(unsafe.Pointer(src), (48 + 6*4)))
+	result1 := wasm_lift_1_t8(unsafe.Add(unsafe.Pointer(src), (48 + 8*4)))
 
-	return OplogProcessorCheckpointParameters{Timestamp: result, Plugin: result0, SourceComponentRevision: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (40 + 6*4)))), TargetAgentId: result1, ConfirmedUpTo: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (64 + 6*4)))), SendingUpTo: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (72 + 6*4)))), LastBatchStart: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (80 + 6*4))))}
+	return OplogProcessorCheckpointParameters{Timestamp: result, Plugin: result0, SourceComponentRevision: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (40 + 8*4)))), TargetAgentId: result1, ConfirmedUpTo: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (64 + 8*4)))), SendingUpTo: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (72 + 8*4)))), LastBatchStart: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (80 + 8*4))))}
 }
 
 //go:noinline
@@ -6188,7 +6190,7 @@ func wasm_lower_1_t11(pinner *runtime.Pinner, value golem_core_types.AccountId, 
 }
 
 //go:noinline
-func wasm_lower_1_t245(pinner *runtime.Pinner, value EnvironmentPluginGrantId, dst unsafe.Pointer) {
+func wasm_lower_1_t245(pinner *runtime.Pinner, value PluginInstallationId, dst unsafe.Pointer) {
 	wasm_lower_1_t4(nil, (value).Uuid, unsafe.Add(unsafe.Pointer(dst), 0))
 
 }
@@ -6863,18 +6865,19 @@ func wasm_lift_1_t141(src unsafe.Pointer) golem_api_host.EnvironmentId {
 //go:noinline
 func wasm_lift_1_t247(src unsafe.Pointer) PluginInstallationDescription {
 	result := wasm_lift_1_t245(unsafe.Add(unsafe.Pointer(src), 0))
-	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 1*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 2*4))))
+	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 16))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 1*4))))
 	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 3*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 4*4))))
-	result4 := make([]witTypes.Tuple2[string, string], 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 6*4))))
-	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 6*4)))); index++ {
-		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 5*4))))), index*(4*4))
-		value2 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
-		value3 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (3 * 4))))
+	value2 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 5*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 6*4))))
+	result5 := make([]witTypes.Tuple2[string, string], 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 8*4))))
+	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 8*4)))); index++ {
+		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 7*4))))), index*(4*4))
+		value3 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
+		value4 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (3 * 4))))
 
-		result4 = append(result4, witTypes.Tuple2[string, string]{F0: value2, F1: value3})
+		result5 = append(result5, witTypes.Tuple2[string, string]{F0: value3, F1: value4})
 	}
 
-	return PluginInstallationDescription{EnvironmentPluginGrantId: result, PluginPriority: *(*int32)(unsafe.Add(unsafe.Pointer(src), 16)), PluginName: value0, PluginVersion: value1, Parameters: result4}
+	return PluginInstallationDescription{InstallationId: result, InstallationName: value0, PluginPriority: *(*int32)(unsafe.Add(unsafe.Pointer(src), (16 + 2*4))), PluginName: value1, PluginVersion: value2, Parameters: result5}
 }
 
 //go:noinline
@@ -7736,10 +7739,10 @@ func wasm_lower_1_t416(pinner *runtime.Pinner, value DurableStreamTerminalSummar
 }
 
 //go:noinline
-func wasm_lift_1_t245(src unsafe.Pointer) EnvironmentPluginGrantId {
+func wasm_lift_1_t245(src unsafe.Pointer) PluginInstallationId {
 	result := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 0))
 
-	return EnvironmentPluginGrantId{Uuid: result}
+	return PluginInstallationId{Uuid: result}
 }
 
 //go:noinline

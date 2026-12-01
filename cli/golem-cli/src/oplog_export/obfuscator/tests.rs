@@ -4076,8 +4076,8 @@ fn span() -> golem_common::model::invocation_context::SpanId {
 
 fn marker_plugin() -> golem_common::model::oplog::PluginInstallationDescription {
     golem_common::model::oplog::PluginInstallationDescription {
-        environment_plugin_grant_id:
-            golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId(secret_uuid(1)),
+        installation_name: "marker-installation".to_string(),
+        installation_id: golem_common::model::component::PluginInstallationId(secret_uuid(1)),
         plugin_priority: golem_common::model::component::PluginPriority(0),
         plugin_name: "MARKER".into(),
         plugin_version: "MARKER".into(),

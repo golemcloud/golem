@@ -17,6 +17,42 @@ use test_r::test;
 use uuid::Uuid;
 
 #[test]
+fn deploy_preview_shows_processor_replacement_under_the_same_name() {
+    let provision = |version: &str, grant_id| diff::AgentTypeProvisionConfig {
+        plugins_by_installation_name: BTreeMap::from([(
+            "audit".into(),
+            diff::PluginInstallation {
+                installation_name: "audit".into(),
+                name: "processor".into(),
+                version: version.into(),
+                grant_id,
+                priority: 0,
+                parameters: BTreeMap::new(),
+            },
+        )]),
+        env: BTreeMap::new(),
+        config: BTreeMap::new(),
+        files_by_path: BTreeMap::new(),
+        initial_permissions: Default::default(),
+    };
+    for (version, grant_id) in [
+        ("v1", Uuid::nil()),
+        ("v2", Uuid::nil()),
+        ("v2", Uuid::from_u128(1)),
+    ] {
+        let preview = serde_json::to_value(display_plugins(
+            MaskingConfig::hide_secrets(),
+            &provision(version, grant_id),
+        ))
+        .unwrap();
+        assert_eq!(
+            preview,
+            serde_json::json!({"audit": {"name": "processor", "version": version, "grantId": grant_id, "priority": 0}})
+        );
+    }
+}
+
+#[test]
 fn deploy_display_preserves_agent_id_binding_and_create_route() {
     use golem_common::model::agent::{
         AgentIdBinding, AgentIdBindingDetails, SystemVariableSegment,

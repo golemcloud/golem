@@ -36,7 +36,6 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::worker_executor_client::Wo
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     GetRunningWorkersMetadataRequest, get_running_workers_metadata_response,
 };
-use golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
 use golem_common::config::{DbSqliteConfig, RedisConfig};
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::{AgentMode, AgentTypeName, ParsedAgentKey, ResolvedOwnerContext};
@@ -47,8 +46,7 @@ use golem_common::model::card::recipient::RecipientPattern;
 use golem_common::model::card::{
     Card, CardId, CardManagedByRuntimeDerived, StoredCard, parse_permission_fields,
 };
-use golem_common::model::component::ComponentId;
-use golem_common::model::component::ComponentRevision;
+use golem_common::model::component::{ComponentId, ComponentRevision, PluginInstallationId};
 use golem_common::model::durable_stream::{StreamExportForkAdmittedRecord, StreamSessionRecord};
 use golem_common::model::entity::{
     EntityInvocationScope, FilesystemCapability, InvocationExecutionMode, OwnerRuntime,
@@ -1142,6 +1140,17 @@ impl TestWorkerExecutor {
         })
     }
 
+    /// The caller scope of the idempotency keys of this executor's DSL requests: the scope that
+    /// the worker service gives a REST request with this authority, which is the scope of the
+    /// account's pair. A system request has no scope.
+    pub fn idempotency_scope(&self) -> Option<golem_common::model::IdempotencyScope> {
+        let auth = self.auth_ctx();
+        match &auth {
+            AuthCtx::System => None,
+            _ => auth.idempotency_scope(&callers::account(auth.account_id())),
+        }
+    }
+
     /// The ID of the keyed agent of `key` in `environment_id`, as the executor issues it. Worker
     /// executor tests run without a registry, so the type ID is the executor's local one. The
     /// agent need not exist.
@@ -1176,7 +1185,7 @@ impl TestWorkerExecutor {
         operation: &str,
     ) -> OwnedAgentId {
         let request_key = golem_common::model::InvocationRequestKey::external(
-            self.auth_ctx().idempotency_scope(),
+            self.idempotency_scope(),
             Some(idempotency_key),
         );
         let agent_id = AgentId::ephemeral_invocation(
@@ -1196,7 +1205,7 @@ impl TestWorkerExecutor {
         operation: &str,
     ) -> anyhow::Result<golem_common::model::InvocationId> {
         let request_key = golem_common::model::InvocationRequestKey::external(
-            self.auth_ctx().idempotency_scope(),
+            self.idempotency_scope(),
             Some(key),
         );
         self.finalized_invocation_key(agent_id, &request_key, operation)
@@ -4264,7 +4273,7 @@ impl UpdateManagement for TestWorkerCtx {
         &self,
         target_revision: ComponentRevision,
         new_component_size: u64,
-        new_active_plugins: HashSet<EnvironmentPluginGrantId>,
+        new_active_plugins: HashSet<PluginInstallationId>,
         snapshot_assisted_details: Option<SnapshotAssistedUpdateDetails>,
         bootstrap: Option<OplogRegion>,
     ) -> Result<(), WorkerExecutorError> {

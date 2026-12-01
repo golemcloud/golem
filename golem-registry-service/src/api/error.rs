@@ -707,8 +707,8 @@ impl From<ComponentError> for ApiError {
             ComponentError::ConflictingPluginPriority(_) => {
                 Self::conflict(api::error_code::PLUGIN_PRIORITY_CONFLICT, error)
             }
-            ComponentError::ConflictingEnvironmentPluginGrantId(_) => {
-                Self::conflict(api::error_code::ENVIRONMENT_PLUGIN_GRANT_CONFLICT, error)
+            ComponentError::ConflictingPluginInstallationName(_) => {
+                Self::conflict(api::error_code::PLUGIN_INSTALLATION_NAME_CONFLICT, error)
             }
             ComponentError::AgentConfigNotDeclared { .. } => {
                 Self::conflict(api::error_code::AGENT_CONFIG_NOT_DECLARED, error)
@@ -1196,6 +1196,7 @@ impl From<DeploymentWriteError> for ApiError {
             }
             DeploymentWriteError::AmbientToolConflict(_)
             | DeploymentWriteError::DuplicateRouterFileTarget
+            | DeploymentWriteError::InvalidProcessorInstallations { .. }
             | DeploymentWriteError::DuplicateRemoteToolName(_) => {
                 Self::BadRequest(Json(ErrorsBody {
                     errors: vec![error],

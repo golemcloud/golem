@@ -234,7 +234,7 @@ stages do not.
 
 | Crash window | Recovery |
 |---|---|
-| Batch sent, plugin not confirmed | `sending_up_to` is not persisted as confirmed; the batch is re-sent with the same deterministic key (`oplog_processor_idempotency_key`: source agent, grant id, first/last index → UUIDv5), so the processor deduplicates |
+| Batch sent, plugin not confirmed | `sending_up_to` is not persisted as confirmed; the batch is re-sent with the same deterministic key (`oplog_processor_idempotency_key`: environment, source agent, installation ID, first/last index → UUIDv5), so the processor deduplicates |
 | Plugin confirmed, checkpoint not persisted | Same re-send with the same key; `confirmed_up_to` is seeded from `AgentStatusRecord.oplog_processor_checkpoints` on reload |
 
 ## External effects (not covered by Golem guarantees)

@@ -107,7 +107,7 @@ declare module 'golem:api/oplog@1.5.0' {
   export type RetryPolicyState = {
     nodes: StateNode[];
   };
-  export type EnvironmentPluginGrantId = {
+  export type PluginInstallationId = {
     uuid: Uuid;
   };
   export type WrappedFunctionType =
@@ -131,7 +131,8 @@ declare module 'golem:api/oplog@1.5.0' {
     tag: 'write-remote'
   };
   export type PluginInstallationDescription = {
-    environmentPluginGrantId: EnvironmentPluginGrantId;
+    installationId: PluginInstallationId;
+    installationName: string;
     pluginPriority: number;
     pluginName: string;
     pluginVersion: string;
@@ -1087,7 +1088,7 @@ declare module 'golem:api/oplog@1.5.0' {
     parent?: AgentId;
     componentSize: bigint;
     initialTotalLinearMemorySize: bigint;
-    initialActivePlugins: EnvironmentPluginGrantId[];
+    initialActivePlugins: PluginInstallationId[];
     localAgentConfig: RawLocalAgentConfigEntry[];
     instanceId: Uuid;
     /**
@@ -1359,7 +1360,8 @@ declare module 'golem:api/oplog@1.5.0' {
     updateAttemptIndex?: OplogIndex;
     /**
      * Who requested the update, in the oplog's binary encoding, as an `oplog-payload` holds the
-     * caller of an invocation. `enrich-oplog-entries` gives it as a `public-caller`.
+     * caller of an invocation, without a user's verified claims. `enrich-oplog-entries` gives
+     * it as a `public-caller`.
      */
     requester: Uint8Array;
   };
@@ -1367,7 +1369,7 @@ declare module 'golem:api/oplog@1.5.0' {
     timestamp: Datetime;
     targetRevision: ComponentRevision;
     newComponentSize: bigint;
-    newActivePlugins: EnvironmentPluginGrantId[];
+    newActivePlugins: PluginInstallationId[];
     snapshotAssistedDetails?: SnapshotAssistedUpdateDetails;
     /** The entries of the durable calls that the target revision's initializer made, if any */
     bootstrap?: OplogRegion;
@@ -1388,11 +1390,11 @@ declare module 'golem:api/oplog@1.5.0' {
   };
   export type RawActivatePluginParameters = {
     timestamp: Datetime;
-    pluginGrantId: EnvironmentPluginGrantId;
+    installationId: PluginInstallationId;
   };
   export type RawDeactivatePluginParameters = {
     timestamp: Datetime;
-    pluginGrantId: EnvironmentPluginGrantId;
+    installationId: PluginInstallationId;
   };
   export type RawBeginRemoteTransactionParameters = {
     timestamp: Datetime;
@@ -1411,7 +1413,7 @@ declare module 'golem:api/oplog@1.5.0' {
   };
   export type RawOplogProcessorCheckpointParameters = {
     timestamp: Datetime;
-    pluginGrantId: EnvironmentPluginGrantId;
+    installationId: PluginInstallationId;
     sourceComponentRevision: ComponentRevision;
     targetAgentId: AgentId;
     confirmedUpTo: OplogIndex;

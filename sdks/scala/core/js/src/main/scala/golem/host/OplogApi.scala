@@ -42,6 +42,8 @@ object OplogApi {
   // ---------------------------------------------------------------------------
 
   final case class PluginInstallationDescription(
+    installationId: java.util.UUID,
+    installationName: String,
     name: String,
     version: String,
     parameters: Map[String, String]
@@ -825,6 +827,8 @@ object OplogApi {
 
   private def parsePluginInstallationDescription(raw: JsPluginInstallationDescription): PluginInstallationDescription =
     PluginInstallationDescription(
+      installationId = JsUuid.toUuid(raw.installationId.uuid),
+      installationName = raw.installationName,
       name = raw.pluginName,
       version = raw.pluginVersion,
       parameters = raw.parameters.toSeq.map(t => t._1 -> t._2).toMap

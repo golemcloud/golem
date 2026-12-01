@@ -59,7 +59,7 @@ interface oplog {
         right: state-node-index,
     }
 
-    record environment-plugin-grant-id {
+    record plugin-installation-id {
         uuid: uuid,
     }
 
@@ -76,7 +76,8 @@ interface oplog {
     }
 
     record plugin-installation-description {
-        environment-plugin-grant-id: environment-plugin-grant-id,
+        installation-id: plugin-installation-id,
+        installation-name: string,
         plugin-priority: s32,
         plugin-name: string,
         plugin-version: string,
@@ -982,7 +983,7 @@ interface oplog {
         parent: option<agent-id>,
         component-size: u64,
         initial-total-linear-memory-size: u64,
-        initial-active-plugins: list<environment-plugin-grant-id>,
+        initial-active-plugins: list<plugin-installation-id>,
         local-agent-config: list<raw-local-agent-config-entry>,
         instance-id: uuid,
         /// Whether the agent is a never-live sandbox. A marked agent reports the
@@ -1237,7 +1238,8 @@ interface oplog {
         description: raw-update-description,
         update-attempt-index: option<oplog-index>,
         /// Who requested the update, in the oplog's binary encoding, as an `oplog-payload` holds the
-        /// caller of an invocation. `enrich-oplog-entries` gives it as a `public-caller`.
+        /// caller of an invocation, without a user's verified claims. `enrich-oplog-entries` gives
+        /// it as a `public-caller`.
         requester: list<u8>,
     }
 
@@ -1245,7 +1247,7 @@ interface oplog {
         timestamp: datetime,
         target-revision: component-revision,
         new-component-size: u64,
-        new-active-plugins: list<environment-plugin-grant-id>,
+        new-active-plugins: list<plugin-installation-id>,
         snapshot-assisted-details: option<snapshot-assisted-update-details>,
         /// The entries of the durable calls that the target revision's initializer made, if any
         bootstrap: option<oplog-region>,
@@ -1270,12 +1272,12 @@ interface oplog {
 
     record raw-activate-plugin-parameters {
         timestamp: datetime,
-        plugin-grant-id: environment-plugin-grant-id
+        installation-id: plugin-installation-id
     }
 
     record raw-deactivate-plugin-parameters {
         timestamp: datetime,
-        plugin-grant-id: environment-plugin-grant-id
+        installation-id: plugin-installation-id
     }
 
     record raw-begin-remote-transaction-parameters {
@@ -1297,7 +1299,7 @@ interface oplog {
 
     record raw-oplog-processor-checkpoint-parameters {
         timestamp: datetime,
-        plugin-grant-id: environment-plugin-grant-id,
+        installation-id: plugin-installation-id,
         source-component-revision: component-revision,
         target-agent-id: agent-id,
         confirmed-up-to: oplog-index,
