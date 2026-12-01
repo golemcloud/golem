@@ -12789,12 +12789,12 @@ async fn ts_invocation_handles(
     Ok(())
 }
 
-/// The TypeScript SDK reports a typed `cannot-cancel-running` error when a triggered invocation
-/// is cancelled after it started, and the invocation still completes.
+/// The TypeScript SDK answers `true` when a triggered invocation is cancelled after it started:
+/// its cancel request is recorded. The invocation ignores the request and completes.
 #[test]
 #[timeout("2 minutes")]
 #[tracing::instrument]
-async fn ts_invocation_handle_cannot_cancel_running(
+async fn ts_invocation_handle_requests_the_cancel_of_a_running_invocation(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc")] agent_rpc: &PrecompiledComponent,
@@ -12808,7 +12808,7 @@ async fn ts_invocation_handle_cannot_cancel_running(
         .store()
         .await?;
 
-    let agent_id = agent_key!("TsCancelTester", "ts_cannot_cancel_running");
+    let agent_id = agent_key!("TsCancelTester", "ts_cancel_running");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -12818,7 +12818,7 @@ async fn ts_invocation_handle_cannot_cancel_running(
             &component,
             &agent_id,
             "testCancelRunning",
-            data_value!("ts_cannot_cancel_running_blocker"),
+            data_value!("ts_cancel_running_blocker"),
         )
         .await?;
     executor.check_oplog_is_queryable(&worker_id).await?;
@@ -12828,7 +12828,7 @@ async fn ts_invocation_handle_cannot_cancel_running(
     };
     let [
         SchemaValue::String(running_status),
-        SchemaValue::String(cancel_error),
+        SchemaValue::String(cancel_answer),
         SchemaValue::Bool(completed),
         SchemaValue::F64(value),
         SchemaValue::String(final_status),
@@ -12840,7 +12840,7 @@ async fn ts_invocation_handle_cannot_cancel_running(
         running_status == "running" || running_status == "waiting",
         "runningStatus: {running_status}"
     );
-    assert_eq!(cancel_error, "cannot-cancel-running");
+    assert_eq!(cancel_answer, "requested");
     assert!(*completed);
     assert_eq!(*value, 1.0);
     assert_eq!(final_status, "completed");

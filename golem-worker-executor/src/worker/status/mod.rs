@@ -580,6 +580,7 @@ fn update_status_with_precomputed_regions(
         finished_targets: webhooks_and_promises.finished,
         latest_promise_send: webhooks_and_promises.latest_promise_send,
         next_webhook_or_promise_number: webhooks_and_promises.next_number,
+        cancel_requests: requests.cancel_requests,
         withdrawn_again: requests.withdrawn_again,
         component_revision,
         component_size,
