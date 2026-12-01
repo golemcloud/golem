@@ -441,7 +441,7 @@ pub(super) async fn volume_catalog_rest(db: DbConfig, history_db: TestDb) {
                 .await;
                 assert_eq!(
                     body,
-                    json!({"code":"AUTH_FORBIDDEN","error":"Volume permission denied"})
+                    json!({"code":"AUTH_FORBIDDEN","error":"Access denied"})
                 );
             }
         }),
@@ -998,10 +998,10 @@ pub(super) async fn volume_catalog_rest_name_length(db: DbConfig, rows: TestDb) 
         EnvironmentVolumeResourcePattern::parse_resource(&boundary).unwrap(),
         EnvironmentVolumeResourcePattern::Name(name) if name.0 == boundary
     ));
-    assert_eq!(
-        EnvironmentVolumeResourcePattern::parse_resource("*").unwrap(),
-        EnvironmentVolumeResourcePattern::Any
-    );
+    assert!(matches!(
+        EnvironmentVolumeResourcePattern::parse_resource("*"),
+        Ok(EnvironmentVolumeResourcePattern::Any)
+    ));
 
     let long_name = format!(
         "v{}",
@@ -1009,7 +1009,7 @@ pub(super) async fn volume_catalog_rest_name_length(db: DbConfig, rows: TestDb) 
             .map(|_| Uuid::new_v4().simple().to_string())
             .collect::<String>()
     );
-    for name in ["v".repeat(256), long_name] {
+    stream::iter(["v".repeat(256), long_name]).for_each(async |name| {
         let response = post(&name).await;
         assert_eq!(
             response.status(),
@@ -1017,20 +1017,18 @@ pub(super) async fn volume_catalog_rest_name_length(db: DbConfig, rows: TestDb) 
             "POST with a {}-byte volume name",
             name.len()
         );
-        for (_, value) in response.headers() {
-            assert!(
-                !value
-                    .as_bytes()
-                    .windows(name.len())
-                    .any(|part| part == name.as_bytes())
-            );
-        }
+        assert!(response.headers().values().all(|value| {
+            !value
+                .as_bytes()
+                .windows(name.len())
+                .any(|part| part == name.as_bytes())
+        }));
         assert_eq!(
             value_free_body(response, StatusCode::BAD_REQUEST).await,
             json!({"code": "INVALID_VOLUME", "errors": ["A volume name must be at most 255 ASCII bytes, start with a letter or underscore, and contain only letters, digits, hyphens or underscores"]})
         );
         assert!(EnvironmentVolumeResourcePattern::parse_resource(&name).is_err());
-    }
+    }).await;
 
     let sql = "SELECT name FROM volumes WHERE environment_id = $1";
     let names: Vec<(String,)> = match rows {

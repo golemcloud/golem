@@ -22,10 +22,7 @@ use golem_common::base_model::volume::{
 };
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::poem::NoContentResponse;
-use golem_service_base::{
-    api_tags::ApiTags,
-    model::auth::{AuthorizationError, GolemSecurityScheme},
-};
+use golem_service_base::{api_tags::ApiTags, model::auth::GolemSecurityScheme};
 use poem::http::StatusCode;
 use poem::{Endpoint, EndpointExt, IntoEndpoint, IntoResponse, Response};
 use poem_openapi::{
@@ -222,12 +219,6 @@ impl From<VolumeError> for ApiError {
             | VolumeError::InvalidEndpoint => Self::bad_request("INVALID_VOLUME", message),
             VolumeError::NotFound => Self::not_found("VOLUME_NOT_FOUND", message),
             VolumeError::Environment(error) => error.into(),
-            VolumeError::Unauthorized(AuthorizationError::PermissionNotAllowed(_)) => {
-                Self::forbidden(
-                    golem_common::base_model::api::error_code::AUTH_FORBIDDEN,
-                    "Volume permission denied".to_string(),
-                )
-            }
             VolumeError::Unauthorized(error) => error.into(),
             VolumeError::Repository(VolumeRepoError::NameConflict) => {
                 Self::conflict("VOLUME_ALREADY_EXISTS", message)
