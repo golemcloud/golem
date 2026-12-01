@@ -515,8 +515,7 @@ impl RunningInvocations {
     }
 
     /// Records that the entry at `index`, written at `changed_at`, changed the state of every
-    /// executing invocation: a trap of the agent, an interruption, a suspension, a resumption or
-    /// a jump.
+    /// executing invocation: a trap of the agent, an interruption, a suspension or a resumption.
     pub fn record_change_of_all(&mut self, index: OplogIndex, changed_at: Timestamp) {
         for running in self.by_start.values_mut() {
             running.record_change(index, changed_at);
