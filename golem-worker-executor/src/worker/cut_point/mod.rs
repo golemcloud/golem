@@ -261,6 +261,8 @@ where
             | OplogEntry::CompletionDiscarded { .. }
             | OplogEntry::CompletionDelivered { .. }
             | OplogEntry::FilesystemOrderingPoint { .. }
+            | OplogEntry::InvocationCancelRequested { .. }
+            | OplogEntry::InvocationCancelDelivered { .. }
             | OplogEntry::AgentInvocationStarted { .. }
             | OplogEntry::AgentInvocationReturned { .. }
             | OplogEntry::AgentInvocationFinished { .. }

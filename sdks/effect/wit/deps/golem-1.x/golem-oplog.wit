@@ -265,6 +265,22 @@ interface oplog {
         point: u64,
     }
 
+    /// Parameters of an `invocation-cancel-requested` entry: a request to cancel the running
+    /// invocation `invocation-id` cooperatively was recorded. The request is a flag on the
+    /// invocation; the invocation keeps running until its code ends it.
+    record invocation-cancel-requested-parameters {
+        timestamp: datetime,
+        invocation-id: uuid,
+    }
+
+    /// Parameters of an `invocation-cancel-delivered` entry: the cancel request of the
+    /// invocation `invocation-id` was delivered to the agent at this point in the recorded
+    /// execution.
+    record invocation-cancel-delivered-parameters {
+        timestamp: datetime,
+        invocation-id: uuid,
+    }
+
     record local-span-data {
         span-id: span-id,
         start: datetime,
@@ -1119,6 +1135,12 @@ interface oplog {
         point: u64,
     }
 
+    record raw-invocation-cancel-delivered-parameters {
+        timestamp: datetime,
+        invocation-id: uuid,
+        entity-parent-start-index: option<oplog-index>,
+    }
+
     /// Parameters for a host-stream-frame oplog entry, with the frame payload in raw
     /// (possibly externally stored) form.
     record raw-host-stream-frame-parameters {
@@ -1597,7 +1619,11 @@ interface oplog {
         /// An accepted simulated crash and who requested it
         simulated-crash(raw-simulated-crash-parameters),
         /// An accepted management resume that continues no interrupted invocation, and who requested it
-        resume-requested(raw-resume-requested-parameters)
+        resume-requested(raw-resume-requested-parameters),
+        /// A request to cancel a running invocation was recorded
+        invocation-cancel-requested(invocation-cancel-requested-parameters),
+        /// The cancel request of an invocation was delivered to the agent at this point in the recorded execution
+        invocation-cancel-delivered(raw-invocation-cancel-delivered-parameters)
     }
 
     variant public-oplog-entry {
@@ -1721,7 +1747,11 @@ interface oplog {
         /// An accepted simulated crash and who requested it
         simulated-crash(simulated-crash-parameters),
         /// An accepted management resume that continues no interrupted invocation, and who requested it
-        resume-requested(resume-requested-parameters)
+        resume-requested(resume-requested-parameters),
+        /// A request to cancel a running invocation was recorded
+        invocation-cancel-requested(invocation-cancel-requested-parameters),
+        /// The cancel request of an invocation was delivered to the agent at this point in the recorded execution
+        invocation-cancel-delivered(invocation-cancel-delivered-parameters)
     }
 
     /// The kind of an entity that runs inside an agent

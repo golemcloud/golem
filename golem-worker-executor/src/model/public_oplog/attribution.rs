@@ -397,6 +397,10 @@ impl<'a> PublicOplogAttributionResolver<'a> {
                 entity_parent_start_index,
                 ..
             }
+            | OplogEntry::InvocationCancelDelivered {
+                entity_parent_start_index,
+                ..
+            }
             | OplogEntry::StreamRegistered {
                 entity_parent_start_index,
                 ..
@@ -456,6 +460,7 @@ impl<'a> PublicOplogAttributionResolver<'a> {
             | OplogEntry::SimulatedCrash { .. }
             | OplogEntry::ResumeRequested { .. }
             | OplogEntry::CancelPendingInvocation { .. }
+            | OplogEntry::InvocationCancelRequested { .. }
             | OplogEntry::Snapshot { .. }
             | OplogEntry::SnapshotConfirmed { .. }
             | OplogEntry::PeriodicSnapshotRejections { .. }

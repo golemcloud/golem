@@ -125,6 +125,8 @@ where
         | OplogEntry::CompletionDiscarded { .. }
         | OplogEntry::CompletionDelivered { .. }
         | OplogEntry::FilesystemOrderingPoint { .. }
+        | OplogEntry::InvocationCancelRequested { .. }
+        | OplogEntry::InvocationCancelDelivered { .. }
         | OplogEntry::ToolAttachmentControl { .. }
         | OplogEntry::SnapshotConfirmed { .. }
         | OplogEntry::PeriodicSnapshotRejections { .. }

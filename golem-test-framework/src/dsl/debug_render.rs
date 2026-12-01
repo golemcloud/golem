@@ -446,6 +446,16 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
                 write_requester(&mut result, pad, requester);
             }
         }
+        PublicOplogEntry::InvocationCancelRequested(params) => {
+            let _ = writeln!(result, "INVOCATION CANCEL REQUESTED");
+            let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
+            let _ = writeln!(result, "{pad}invocation id:     {}", params.invocation_id);
+        }
+        PublicOplogEntry::InvocationCancelDelivered(params) => {
+            let _ = writeln!(result, "INVOCATION CANCEL DELIVERED");
+            let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
+            let _ = writeln!(result, "{pad}invocation id:     {}", params.invocation_id);
+        }
         PublicOplogEntry::BeginRemoteTransaction(params) => {
             let _ = writeln!(result, "BEGIN REMOTE TRANSACTION");
             let _ = writeln!(result, "{pad}at:                {}", params.timestamp);

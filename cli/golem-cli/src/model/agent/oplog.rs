@@ -857,6 +857,28 @@ impl TextOutput for PublicOplogEntry {
                     logln(line);
                 }
             }
+            PublicOplogEntry::InvocationCancelRequested(params) => {
+                logln(format_message_highlight("INVOCATION CANCEL REQUESTED"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                logln(format!(
+                    "{pad}invocation id:     {}",
+                    format_id(&params.invocation_id),
+                ));
+            }
+            PublicOplogEntry::InvocationCancelDelivered(params) => {
+                logln(format_message_highlight("INVOCATION CANCEL DELIVERED"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                logln(format!(
+                    "{pad}invocation id:     {}",
+                    format_id(&params.invocation_id),
+                ));
+            }
             PublicOplogEntry::BeginRemoteTransaction(params) => {
                 logln(format_message_highlight("BEGIN REMOTE TRANSACTION"));
                 logln(format!(

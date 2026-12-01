@@ -918,6 +918,20 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 invocation_id: Some(invocation_id.into()),
                 requester: requester.map(|requester| (*requester).into()),
             }),
+            OplogEntry::InvocationCancelRequested { invocation_id, .. } => {
+                Entry::InvocationCancelRequested(
+                    golem_api_grpc::proto::golem::worker::RawInvocationCancelRequestedParameters {
+                        invocation_id: Some(invocation_id.into()),
+                    },
+                )
+            }
+            OplogEntry::InvocationCancelDelivered { invocation_id, .. } => {
+                Entry::InvocationCancelDelivered(
+                    golem_api_grpc::proto::golem::worker::RawInvocationCancelDeliveredParameters {
+                        invocation_id: Some(invocation_id.into()),
+                    },
+                )
+            }
             OplogEntry::BeginRemoteTransaction {
                 transaction_id,
                 original_begin_index,
@@ -1799,6 +1813,15 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                 entry.check_well_formed()?;
                 Ok(entry)
             }
+            Entry::InvocationCancelRequested(p) => Ok(OplogEntry::InvocationCancelRequested {
+                timestamp,
+                invocation_id: p.invocation_id.ok_or("Missing invocation_id")?.into(),
+            }),
+            Entry::InvocationCancelDelivered(p) => Ok(OplogEntry::InvocationCancelDelivered {
+                timestamp,
+                invocation_id: p.invocation_id.ok_or("Missing invocation_id")?.into(),
+                entity_parent_start_index,
+            }),
             Entry::SpanClosed(p) => Ok(OplogEntry::SpanClosed {
                 timestamp,
                 entity_parent_start_index,

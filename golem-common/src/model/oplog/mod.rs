@@ -183,6 +183,10 @@ impl OplogEntry {
             | OplogEntry::SpanClosed {
                 entity_parent_start_index,
                 ..
+            }
+            | OplogEntry::InvocationCancelDelivered {
+                entity_parent_start_index,
+                ..
             } => EntityAttribution::of_store(*entity_parent_start_index),
             OplogEntry::SecretStandInCreated { .. }
             | OplogEntry::Create { .. }
@@ -215,6 +219,7 @@ impl OplogEntry {
             | OplogEntry::SimulatedCrash { .. }
             | OplogEntry::ResumeRequested { .. }
             | OplogEntry::CancelPendingInvocation { .. }
+            | OplogEntry::InvocationCancelRequested { .. }
             | OplogEntry::BeginRemoteTransaction { .. }
             | OplogEntry::PreCommitRemoteTransaction { .. }
             | OplogEntry::PreRollbackRemoteTransaction { .. }
@@ -307,6 +312,8 @@ impl OplogEntry {
             | OplogEntry::SimulatedCrash { .. }
             | OplogEntry::ResumeRequested { .. }
             | OplogEntry::CancelPendingInvocation { .. }
+            | OplogEntry::InvocationCancelRequested { .. }
+            | OplogEntry::InvocationCancelDelivered { .. }
             | OplogEntry::BeginRemoteTransaction { .. }
             | OplogEntry::PreCommitRemoteTransaction { .. }
             | OplogEntry::PreRollbackRemoteTransaction { .. }
@@ -411,7 +418,8 @@ impl OplogScopeProjection {
             | OplogEntry::StreamSession { .. }
             | OplogEntry::ToolAttachmentControl { .. }
             | OplogEntry::ToolAttachmentRead { .. }
-            | OplogEntry::SpanClosed { .. } => entry
+            | OplogEntry::SpanClosed { .. }
+            | OplogEntry::InvocationCancelDelivered { .. } => entry
                 .entity_parent_start_index()
                 .is_some_and(|parent| self.starts.contains(&parent)),
             OplogEntry::BeginRemoteTransaction {
@@ -453,6 +461,7 @@ impl OplogScopeProjection {
             | OplogEntry::SimulatedCrash { .. }
             | OplogEntry::ResumeRequested { .. }
             | OplogEntry::CancelPendingInvocation { .. }
+            | OplogEntry::InvocationCancelRequested { .. }
             | OplogEntry::Snapshot { .. }
             | OplogEntry::SnapshotConfirmed { .. }
             | OplogEntry::PeriodicSnapshotRejections { .. }

@@ -8565,6 +8565,8 @@
         { "$ref": "#/definitions/PublicOplogEntryAgentInvocationFailed" },
         { "$ref": "#/definitions/PublicOplogEntryAgentInvocationSettled" },
         { "$ref": "#/definitions/PublicOplogEntryFilesystemOrderingPoint" },
+        { "$ref": "#/definitions/PublicOplogEntryInvocationCancelRequested" },
+        { "$ref": "#/definitions/PublicOplogEntryInvocationCancelDelivered" },
         { "$ref": "#/definitions/PublicOplogEntrySuspend" },
         { "$ref": "#/definitions/PublicOplogEntryError" },
         { "$ref": "#/definitions/PublicOplogEntryRecoverySucceeded" },
@@ -8972,6 +8974,18 @@
       "type": "object",
       "required": ["type", "timestamp", "invocationId", "requester"],
       "properties": { "type": { "const": "CancelPendingInvocation" }, "timestamp": { "type": "string" }, "invocationId": { "type": "string" }, "requester": { "oneOf": [{ "$ref": "#/definitions/PublicCaller" }, { "type": "null" }] } },
+      "additionalProperties": false
+    },
+    "PublicOplogEntryInvocationCancelRequested": {
+      "type": "object",
+      "required": ["type", "timestamp", "invocationId"],
+      "properties": { "type": { "const": "InvocationCancelRequested" }, "timestamp": { "type": "string" }, "invocationId": { "type": "string" } },
+      "additionalProperties": false
+    },
+    "PublicOplogEntryInvocationCancelDelivered": {
+      "type": "object",
+      "required": ["type", "timestamp", "invocationId"],
+      "properties": { "type": { "const": "InvocationCancelDelivered" }, "timestamp": { "type": "string" }, "invocationId": { "type": "string" } },
       "additionalProperties": false
     },
     "PublicOplogEntryBeginRemoteTransaction": {
