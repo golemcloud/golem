@@ -3,7 +3,7 @@ import { Effect } from "effect"
 import * as fs from "node:fs/promises"
 import { resolve } from "node:path"
 import { serve } from "./dashboard/server.ts"
-import { changesSincePreviousRun, preparePublication, publish } from "./publish-dashboard.ts"
+import { blockedTests, changesSincePreviousRun, preparePublication, publish } from "./publish-dashboard.ts"
 import { array, checkedCommand, io, object } from "./runtime.ts"
 import { observation, run, scratch, summary, write } from "./test-helpers.ts"
 
@@ -164,4 +164,19 @@ test("invalid publication boundaries fail normally and never retry an unconfirme
   }
   await fs.writeFile(resolve(state, "seen/broken.json"), "not JSON")
   expect(await run(changesSincePreviousRun(facts(), state, directory))).toMatchObject({ available: false, commits: [] })
+})
+
+test("blocked tests use each task's newest earlier passing count and leave tasks without one unknown", async () => {
+  const facts = async (id: number, created_at: string, evidence: unknown) => {
+    await fs.mkdir(resolve(state, "runs", `${id}-a1`), { recursive: true })
+    await write(resolve(state, "runs", `${id}-a1`, "facts.json"), { run_id: id, created_at, evidence })
+  }
+  await facts(1, "2026-11-17T08:00:00Z", { task_tests: { worker: 7, openapi: 0 } })
+  await facts(2, "2026-11-18T08:00:00Z", { task_tests: { worker: 5 } })
+  await facts(3, "2026-11-20T08:00:00Z", { task_tests: { worker: 100, cli: 40 } })
+  await fs.mkdir(resolve(state, "runs", "9-a1"), { recursive: true })
+  await fs.writeFile(resolve(state, "runs", "9-a1", "facts.json"), "unreadable")
+  const current = { run_id: 4, created_at: "2026-11-19T08:00:00Z", evidence: { not_run: ["worker", "openapi", "cli"] } }
+  expect(await run(blockedTests(current, state))).toEqual({ tests: 5, tasks: 3, unknown: 1 })
+  expect(await run(blockedTests({ ...current, evidence: {} }, state))).toBeNull()
 })

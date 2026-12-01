@@ -528,3 +528,46 @@ test("bundled Box release runs without source or node_modules and serves its own
     await child.exited
   }
 })
+test("history backfills from stored runs and keeps finished selected runs after their records are trimmed", async () => {
+  const stored = { ...publicRun(observation()), run_id: 50 } as Record<string, unknown>
+  stored.tests = { ...object(stored.tests) }
+  delete object(stored.tests).blocked
+  await fs.writeFile(store.path, JSON.stringify({ updated_at: null, runs: [stored] }))
+  store = await run(Store.open(directory))
+  expect(store.snapshot().history).toEqual([{
+    run_id: 50,
+    attempt: 1,
+    context: "Main validation",
+    started_at: "2026-11-17T08:00:00.000Z",
+    completed_at: "2026-11-17T09:00:00.000Z",
+    classification: "failure",
+    failed_tests: 2,
+    failed_tasks: 0,
+    blocked: null
+  }])
+  const jobs = [
+    { name: "select", conclusion: "success", started_at: "2026-11-17T08:03:00Z", completed_at: "2026-11-17T08:04:00Z" },
+    { name: "linux", conclusion: "failure", started_at: "2026-11-17T08:05:00Z", completed_at: "2026-11-17T11:30:00Z" }
+  ]
+  for (let id = 100; id < 305; id++) {
+    const value = {
+      ...observation(),
+      run_id: id,
+      jobs,
+      tests: { ...observation().tests, blocked: { tests: 12, tasks: 2, unknown: 0 } }
+    }
+    await run(store.update({ _tag: "Observation", run: publicRun(id === 104 ? { ...value, selected: false } : value) }))
+  }
+  const snapshot = store.snapshot()
+  expect(snapshot.runs.length).toBeLessThanOrEqual(200)
+  expect(snapshot.history.length).toBe(205)
+  expect(snapshot.history.some((item) => item.run_id === 104)).toBe(false)
+  expect(snapshot.history.at(-2)).toMatchObject({
+    run_id: 100,
+    started_at: "2026-11-17T08:03:00.000Z",
+    completed_at: "2026-11-17T11:30:00.000Z",
+    blocked: { tests: 12, tasks: 2, unknown: 0 }
+  })
+  const reopened = await run(Store.open(directory))
+  expect(reopened.snapshot().history).toEqual(snapshot.history)
+})
