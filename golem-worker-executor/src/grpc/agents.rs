@@ -481,6 +481,20 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
 
         let force_resume = request.force.unwrap_or(false);
 
+        if request.wake {
+            let fingerprint = request.expected_fingerprint.ok_or_else(|| {
+                WorkerExecutorError::invalid_request("a wake names the waiter's incarnation")
+            })?;
+            return crate::services::rpc_waiters::wake_locally(
+                self,
+                &crate::services::rpc_waiters::RpcWaiter {
+                    owned_agent_id,
+                    fingerprint: AgentFingerprint(fingerprint.into()),
+                },
+            )
+            .await;
+        }
+
         Worker::<Ctx>::resume(
             self,
             &owned_agent_id,

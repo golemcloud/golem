@@ -9779,6 +9779,13 @@ impl FailingRpc {
 
 #[async_trait]
 impl Rpc for RecordingRpc {
+    async fn wake_waiter(
+        &self,
+        waiter: &golem_worker_executor::services::rpc_waiters::RpcWaiter,
+    ) -> Result<(), golem_service_base::error::worker_executor::WorkerExecutorError> {
+        self.inner.wake_waiter(waiter).await
+    }
+
     async fn invocation_handle(
         &self,
         invocation_id: &golem_common::model::OwnedInvocationId,
@@ -9962,6 +9969,13 @@ impl Rpc for RecordingRpc {
 
 #[async_trait]
 impl Rpc for FailingRpc {
+    async fn wake_waiter(
+        &self,
+        waiter: &golem_worker_executor::services::rpc_waiters::RpcWaiter,
+    ) -> Result<(), golem_service_base::error::worker_executor::WorkerExecutorError> {
+        self.inner.wake_waiter(waiter).await
+    }
+
     async fn invocation_handle(
         &self,
         invocation_id: &golem_common::model::OwnedInvocationId,

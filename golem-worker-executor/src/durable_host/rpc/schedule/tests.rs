@@ -53,6 +53,14 @@ struct ScheduleSession(SessionAnswer);
 
 #[async_trait]
 impl WorkerProxy for ScheduleSession {
+    async fn wake_rpc_waiter(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _fingerprint: golem_common::model::AgentFingerprint,
+    ) -> Result<(), WorkerProxyError> {
+        Ok(())
+    }
+
     async fn invocation_handle(
         &self,
         _: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleRequest,

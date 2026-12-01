@@ -287,6 +287,13 @@ struct StreamingRemoteRpc {
 
 #[async_trait]
 impl Rpc for StreamingRemoteRpc {
+    async fn wake_waiter(
+        &self,
+        waiter: &golem_worker_executor::services::rpc_waiters::RpcWaiter,
+    ) -> Result<(), golem_service_base::error::worker_executor::WorkerExecutorError> {
+        self.inner.wake_waiter(waiter).await
+    }
+
     async fn invocation_handle(
         &self,
         invocation_id: &golem_common::model::OwnedInvocationId,
@@ -560,6 +567,16 @@ pub(crate) fn remote_rpc_preparing_on(
 
 #[async_trait]
 impl WorkerProxy for LocalResumeProxy {
+    async fn wake_rpc_waiter(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: golem_common::model::AgentFingerprint,
+    ) -> Result<(), WorkerProxyError> {
+        self.inner
+            .wake_rpc_waiter(owned_agent_id, fingerprint)
+            .await
+    }
+
     async fn invocation_handle(
         &self,
         request: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleRequest,
@@ -693,6 +710,7 @@ impl WorkerProxy for LocalResumeProxy {
                 auth_ctx: Some(auth_ctx.clone().into()),
                 caller: Some(callers::anonymous().into()),
                 expected_fingerprint: None,
+                wake: false,
             })
             .await?
             .into_inner();

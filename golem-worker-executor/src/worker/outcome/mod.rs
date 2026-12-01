@@ -508,10 +508,50 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         key: &InvocationId,
         result: Result<AgentInvocationOutput, WorkerExecutorError>,
     ) {
+        // A lost shard is not the invocation's outcome: its waiters stay registered for the new
+        // owner. Any other publish wakes them; a waiter that still waits registers again.
+        if !matches!(result, Err(WorkerExecutorError::ShardingNotReady)) {
+            self.wake_rpc_waiters(*key);
+        }
         self.events().publish(Event::InvocationCompleted {
             agent_id: self.owned_agent_id.agent_id(),
             idempotency_key: *key,
             result: Box::new(result),
+        });
+    }
+    /// Whether this owner accepts RPC waiters and wakes them. Only a durable component agent
+    /// does; a waiter on another owner polls.
+    pub(crate) fn wakes_rpc_waiters(&self) -> bool {
+        self.agent_mode() == AgentMode::Durable
+            && self.get_initial_worker_metadata().owner_kind
+                == golem_common::model::agent::OwnerKind::ComponentAgent
+    }
+
+    /// Wakes, in the background, the agents that registered to wait on `key`.
+    fn wake_rpc_waiters(&self, key: InvocationId) {
+        if !self.wakes_rpc_waiters() {
+            return;
+        }
+        let owned_agent_id = self.owned_agent_id.clone();
+        let fingerprint = self.get_initial_worker_metadata().fingerprint;
+        let worker_service = self.worker_service();
+        let rpc = self.rpc();
+        tokio::spawn(async move {
+            let waiters = match worker_service
+                .take_rpc_waiters(&owned_agent_id, fingerprint, &key)
+                .await
+            {
+                Ok(waiters) => waiters,
+                Err(error) => {
+                    warn!(agent_id = %owned_agent_id, invocation_id = %key, error = %error, "Failed to read the RPC waiters of an invocation");
+                    return;
+                }
+            };
+            for waiter in waiters {
+                if let Err(error) = rpc.wake_waiter(&waiter).await {
+                    warn!(agent_id = %owned_agent_id, invocation_id = %key, waiter = %waiter.owned_agent_id, error = %error, "Failed to wake an RPC waiter");
+                }
+            }
         });
     }
     // Called by the invocation loop, or by the retiring owner after the loop has stopped.

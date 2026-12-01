@@ -310,6 +310,8 @@ message ResumeWorkerRequest {
   reserved "principal";
   golem.component.Caller caller = 7;
   golem.common.UUID expected_fingerprint = 6;
+  // A wake of an RPC waiter; see the worker service's ResumeWorkerRequest.
+  bool wake = 8;
 }
 
 message ResumeWorkerResponse {

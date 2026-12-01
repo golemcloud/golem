@@ -18,11 +18,14 @@
 //! lives outside the oplog: a lost registration or wake delays a waiter until its fallback
 //! timer, and never changes what it reads.
 
+use crate::services::HasAll;
+use crate::services::promise::DefaultPromiseWorkerAccess;
 use crate::storage::keyvalue::{
     KeyValueStorage, KeyValueStorageLabelledApi, KeyValueStorageNamespace,
 };
+use crate::workerctx::WorkerCtx;
 use desert_rust::BinaryCodec;
-use golem_common::model::{AgentFingerprint, InvocationId, OwnedAgentId};
+use golem_common::model::{AgentFingerprint, AgentStatus, InvocationId, OwnedAgentId};
 use golem_common::serialization::{deserialize, serialize};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 
@@ -146,6 +149,28 @@ pub async fn take(
             return Ok(taken);
         }
     }
+}
+
+/// Wakes a waiter whose incarnation this executor owns: activates it when it is suspended, or
+/// still running on the way to a suspension, and leaves every other agent alone. Never creates
+/// an agent and never activates another incarnation. The waiter reconstructs through the
+/// ordinary invocation loop and reads the result itself.
+pub async fn wake_locally<Ctx: WorkerCtx, T: HasAll<Ctx>>(
+    deps: &T,
+    waiter: &RpcWaiter,
+) -> Result<(), WorkerExecutorError> {
+    DefaultPromiseWorkerAccess::new(
+        deps.component_service(),
+        deps.worker_service(),
+        deps.active_agents(),
+        deps.oplog_service(),
+        deps.config(),
+        deps.worker_activator(),
+    )
+    .activate_exact_existing(&waiter.owned_agent_id, waiter.fingerprint, |status| {
+        matches!(status, AgentStatus::Suspended | AgentStatus::Running)
+    })
+    .await
 }
 
 async fn read(

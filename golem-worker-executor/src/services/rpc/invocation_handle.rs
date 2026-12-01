@@ -305,6 +305,11 @@ async fn registered_waiter<Ctx: WorkerCtx>(
             "only an agent waits on an invocation",
         ));
     };
+    if !worker.wakes_rpc_waiters() {
+        return Err(WorkerExecutorError::invalid_request(
+            "the invocation's owner does not wake waiters",
+        ));
+    }
     let waiter = RpcWaiter {
         owned_agent_id: OwnedAgentId::new(agent.environment_id, &agent.address),
         fingerprint: agent.fingerprint,

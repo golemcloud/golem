@@ -325,6 +325,13 @@ impl PermissionCardHandleDropper for TableCapabilityDropper {
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl Rpc for ActivatingRpc {
+    async fn wake_waiter(
+        &self,
+        _waiter: &crate::services::rpc_waiters::RpcWaiter,
+    ) -> Result<(), golem_service_base::error::worker_executor::WorkerExecutorError> {
+        Ok(())
+    }
+
     async fn invocation_handle(
         &self,
         _invocation_id: &golem_common::model::OwnedInvocationId,
@@ -438,6 +445,13 @@ impl Rpc for ActivatingRpc {
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl Rpc for RecordingScopeCardRpc {
+    async fn wake_waiter(
+        &self,
+        _waiter: &crate::services::rpc_waiters::RpcWaiter,
+    ) -> Result<(), golem_service_base::error::worker_executor::WorkerExecutorError> {
+        Ok(())
+    }
+
     async fn invocation_handle(
         &self,
         _invocation_id: &golem_common::model::OwnedInvocationId,

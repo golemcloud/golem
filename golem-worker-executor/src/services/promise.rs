@@ -618,6 +618,75 @@ impl<Ctx: WorkerCtx> DefaultPromiseWorkerAccess<Ctx> {
     }
 }
 
+impl<Ctx: WorkerCtx> DefaultPromiseWorkerAccess<Ctx> {
+    /// Activates the incarnation `fingerprint` of the agent when `activates` accepts its latest
+    /// status. Never creates an agent: a missing agent or another incarnation is left alone.
+    pub async fn activate_exact_existing(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+        activates: impl Fn(&AgentStatus) -> bool + Send,
+    ) -> Result<(), WorkerExecutorError> {
+        // Check if worker is active first, otherwise fall back to stored metadata. Only the
+        // expected incarnation is activated; a deleted or re-created agent is not.
+        let metadata = if let Some(worker) = self.active_agents.try_get(owned_agent_id).await {
+            if worker.get_initial_worker_metadata().fingerprint != fingerprint {
+                return Ok(());
+            }
+            match crate::worker::Worker::get_latest_metadata(worker.all(), owned_agent_id).await? {
+                Some(metadata) => metadata,
+                None => return Ok(()),
+            }
+        } else if let Some(worker::GetWorkerMetadataResult {
+            mut initial_worker_metadata,
+            last_known_status,
+        }) = self.worker_service.get(owned_agent_id).await?
+        {
+            if initial_worker_metadata.fingerprint != fingerprint {
+                return Ok(());
+            }
+            let status_deps = StatusDeps {
+                oplog_service: self.oplog_service.clone(),
+                config: self.config.clone(),
+                component_service: self.component_service.clone(),
+                worker_service: self.worker_service.clone(),
+            };
+            let agent_mode = initial_worker_metadata.agent_mode;
+            let Some(last_known_status) = calculate_last_known_status_with_checkpoint(
+                &status_deps,
+                owned_agent_id,
+                initial_worker_metadata.fingerprint,
+                agent_mode,
+                last_known_status,
+            )
+            .await
+            .map_err(WorkerExecutorError::from)?
+            else {
+                return Ok(());
+            };
+            initial_worker_metadata.last_known_status = last_known_status;
+            initial_worker_metadata
+        } else {
+            return Ok(());
+        };
+
+        if metadata.fingerprint != fingerprint {
+            return Ok(());
+        }
+
+        let should_activate = activates(&metadata.last_known_status.status);
+
+        if should_activate {
+            // Never creates: an agent deleted or re-created since the check above is left alone.
+            self.worker_activator
+                .enqueue_exact_existing(owned_agent_id, fingerprint, ExactExistingDelivery::Resume)
+                .await?;
+        }
+
+        Ok(())
+    }
+}
+
 /// Adapter to satisfy the `HasOplogService + HasConfig + HasComponentService + HasWorkerService`
 /// bounds required by `calculate_last_known_status_with_checkpoint` without pulling in the
 /// full `All<Ctx>`.
@@ -659,78 +728,20 @@ impl<Ctx: WorkerCtx> PromiseWorkerAccess for DefaultPromiseWorkerAccess<Ctx> {
         environment_id: EnvironmentId,
         promise_id: &PromiseId,
     ) -> Result<(), WorkerExecutorError> {
-        let owned_agent_id = OwnedAgentId::new(environment_id, &promise_id.agent_id);
-
-        // Check if worker is active first, otherwise fall back to stored metadata. Only the
-        // incarnation that created the promise is activated; a deleted or re-created agent is not.
-        let metadata = if let Some(worker) = self.active_agents.try_get(&owned_agent_id).await {
-            if worker.get_initial_worker_metadata().fingerprint != promise_id.fingerprint {
-                return Ok(());
-            }
-            match crate::worker::Worker::get_latest_metadata(worker.all(), &owned_agent_id).await? {
-                Some(metadata) => metadata,
-                None => return Ok(()),
-            }
-        } else if let Some(worker::GetWorkerMetadataResult {
-            mut initial_worker_metadata,
-            last_known_status,
-        }) = self.worker_service.get(&owned_agent_id).await?
-        {
-            if initial_worker_metadata.fingerprint != promise_id.fingerprint {
-                return Ok(());
-            }
-            let status_deps = StatusDeps {
-                oplog_service: self.oplog_service.clone(),
-                config: self.config.clone(),
-                component_service: self.component_service.clone(),
-                worker_service: self.worker_service.clone(),
-            };
-            let agent_mode = initial_worker_metadata.agent_mode;
-            let Some(last_known_status) = calculate_last_known_status_with_checkpoint(
-                &status_deps,
-                &owned_agent_id,
-                initial_worker_metadata.fingerprint,
-                agent_mode,
-                last_known_status,
-            )
-            .await
-            .map_err(WorkerExecutorError::from)?
-            else {
-                return Ok(());
-            };
-            initial_worker_metadata.last_known_status = last_known_status;
-            initial_worker_metadata
-        } else {
-            return Ok(());
-        };
-
-        if metadata.fingerprint != promise_id.fingerprint {
-            return Ok(());
-        }
-
-        let should_activate = match &metadata.last_known_status.status {
-            AgentStatus::Interrupted
-            | AgentStatus::Running
-            | AgentStatus::Suspended
-            | AgentStatus::Retrying => true,
-            AgentStatus::Exited
-            | AgentStatus::Failed
-            | AgentStatus::Idle
-            | AgentStatus::Sandboxed => false,
-        };
-
-        if should_activate {
-            // Never creates: an agent deleted or re-created since the check above is left alone.
-            self.worker_activator
-                .enqueue_exact_existing(
-                    &owned_agent_id,
-                    promise_id.fingerprint,
-                    ExactExistingDelivery::Resume,
+        self.activate_exact_existing(
+            &OwnedAgentId::new(environment_id, &promise_id.agent_id),
+            promise_id.fingerprint,
+            |status| {
+                matches!(
+                    status,
+                    AgentStatus::Interrupted
+                        | AgentStatus::Running
+                        | AgentStatus::Suspended
+                        | AgentStatus::Retrying
                 )
-                .await?;
-        }
-
-        Ok(())
+            },
+        )
+        .await
     }
 
     async fn run_excluding_removal<'a>(

@@ -1563,6 +1563,16 @@ pub(crate) fn recording_accepting_card_transfer_proxy(
 
 #[async_trait]
 impl WorkerProxy for RecordingWorkerProxy {
+    async fn wake_rpc_waiter(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: golem_common::model::AgentFingerprint,
+    ) -> Result<(), WorkerProxyError> {
+        self.inner
+            .wake_rpc_waiter(owned_agent_id, fingerprint)
+            .await
+    }
+
     async fn invocation_handle(
         &self,
         request: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleRequest,
@@ -5674,6 +5684,7 @@ async fn fork_source_lifecycle_blocks_deletion_until_history_copy_finishes(
                         auth_ctx: Some(auth_ctx.into()),
                         caller: Some(callers::anonymous().into()),
                         expected_fingerprint: None,
+                        wake: false,
                     })
                     .await?
                     .into_inner();

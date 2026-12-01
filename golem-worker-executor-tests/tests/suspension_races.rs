@@ -545,6 +545,7 @@ async fn run_insert_race(
                 auth_ctx: Some(executor.auth_ctx().into()),
                 caller: Some(callers::anonymous().into()),
                 expected_fingerprint: None,
+                wake: false,
             })
             .await?
             .into_inner();
