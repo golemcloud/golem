@@ -18,8 +18,9 @@
 use super::support::{
     CALLER_AGENT_TYPE, ELECTION_PENDING_WINDOW, ENTITY_INVOKE_FN, RustProviderFixture,
     StreamEvidence, TOOL_OUTPUT_WRITE_FN, assert_evidence, assert_no_active_tool_work,
-    extracted_metadata, fast_retry, is_start_of, reach_awaiting_promise, rust_provider_deployment,
-    wait_for_active_tool_operations, wait_for_promise_checkpoint_to_await,
+    extracted_metadata, fast_retry, is_start_of, reach_awaiting_promise, report_active_on_timeout,
+    rust_provider_deployment, wait_for_active_tool_operations,
+    wait_for_promise_checkpoint_to_await,
 };
 use super::*;
 use crate::agent::invoke_and_await_agent_by_id;
@@ -37,7 +38,6 @@ use golem_test_framework::local_http::LocalHttpServer;
 use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor_test_utils::{ReplayAdmissionGateHandle, Teardown, assert_worker_error};
-use std::future::Future;
 use test_r::{test, timeout};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Barrier, mpsc};
@@ -180,23 +180,6 @@ impl TrapAttemptServer {
         Self {
             port,
             _task: AbortOnDropHandle::new(task),
-        }
-    }
-}
-
-/// Awaits `call` for at most [`SETTLE_TIMEOUT`]. On a timeout, fails with `what` and the active
-/// entity metadata of `owner`.
-async fn report_active_on_timeout<T>(
-    executor: &TestWorkerExecutor,
-    owner: &OwnedAgentId,
-    what: &str,
-    call: impl Future<Output = anyhow::Result<T>>,
-) -> anyhow::Result<T> {
-    match tokio::time::timeout(SETTLE_TIMEOUT, call).await {
-        Ok(result) => result,
-        Err(_) => {
-            let active = executor.active_entity_metadata(owner).await;
-            anyhow::bail!("{what} timed out; active metadata: {active:#?}")
         }
     }
 }

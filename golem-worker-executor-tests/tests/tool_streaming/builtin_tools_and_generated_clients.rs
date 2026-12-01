@@ -15,8 +15,20 @@
 //! Generated TypeScript, Scala and MoonBit tool clients, the native external tool session, and
 //! the built-in filesystem, node, npm, npx and tsc tools.
 
+use super::support::{
+    CALLER_AGENT_TYPE, ToolCallerFixture, bool_input, merge_deployment, report_active_on_timeout,
+    set_filesystem_access, string_input,
+};
 use super::*;
+use golem_common::model::AgentId;
+use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::component::ComponentDto;
+use golem_common::schema::tool::Tool;
+use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_test_framework::oplog::OplogView;
+use golem_worker_executor_test_utils::Teardown;
 use test_r::{test, timeout};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 #[derive(Debug, FromSchema)]
 struct TsStreamEvidence {
@@ -66,48 +78,26 @@ struct ScalaDualOutputEvidence {
 }
 
 async fn invoke_cli_tool_version(
-    executor: &TestWorkerExecutor,
+    fixture: &ToolCallerFixture,
     deps: &WorkerExecutorTestDependencies,
-    context: &TestContext,
-    environment_state: &TestEnvironmentStateService,
-    caller_component: &golem_common::model::component::ComponentDto,
     provider: &PrecompiledComponent,
     tool_name: &str,
     expected_version: &str,
     expected_stdout: &str,
 ) -> anyhow::Result<()> {
-    let provider_component = executor
-        .component_dep(&context.default_environment_id, provider)
-        .store()
-        .await?;
-    let metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", provider.wasm_name)),
-        false,
-        true,
-    )
-    .await?;
-    let mut deployment = ToolDeployment::new(context.account_id, &provider_component)
-        .tools(metadata.tools)
+    let provider = fixture.store_provider(deps, provider).await?;
+    let mut deployment = ToolDeployment::new(fixture.context.account_id, &provider.component)
+        .tools(provider.metadata.tools)
         .filesystem_access("capable-streaming", ToolFilesystemAccess::Allowed)
-        .bound_to("ToolStreamingCaller")
+        .bound_to(CALLER_AGENT_TYPE)
         .build();
-    for bindings in deployment.tool_bindings.values_mut() {
-        for binding in bindings.values_mut() {
-            binding.filesystem_access = ToolFilesystemAccess::Allowed;
-        }
-    }
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(deployment),
-    );
+    set_filesystem_access(&mut deployment, ToolFilesystemAccess::Allowed);
+    fixture.deploy(deployment);
 
-    let evidence: CliToolEvidence = executor
+    let evidence: CliToolEvidence = fixture
+        .executor
         .invoke_and_await_agent(
-            caller_component,
+            &fixture.caller,
             &agent_key!("ToolStreamingCaller", format!("{tool_name}-version")),
             "builtin_cli",
             data_value!(tool_name, "/workspace", vec!["--version"]),
@@ -128,7 +118,7 @@ async fn invoke_cli_tool_version(
 
 async fn exercise_npm_lifecycle_completion(
     executor: &TestWorkerExecutor,
-    caller_component: &golem_common::model::component::ComponentDto,
+    caller_component: &ComponentDto,
 ) -> anyhow::Result<()> {
     for (name, extension, source, expected_code, expected_stdout, expected_stderr) in [
         (
@@ -623,8 +613,10 @@ async fn moonbit_generated_client_streams_live(
             mime_type: None,
         }),
     );
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
+    let bytes_read: u64 = report_active_on_timeout(
+        &executor,
+        &owned_agent_id,
+        "MoonBit streaming call",
         executor.invoke_and_await_agent(
             &stored_component,
             &agent_id,
@@ -632,14 +624,8 @@ async fn moonbit_generated_client_streams_live(
             build_input_record(vec![payload_value])?,
         ),
     )
-    .await;
-    let bytes_read: u64 = match result {
-        Ok(result) => result?.into_typed()?,
-        Err(_) => {
-            let active = executor.active_entity_metadata(&owned_agent_id).await;
-            anyhow::bail!("MoonBit streaming call timed out; active metadata: {active:#?}")
-        }
-    };
+    .await?
+    .into_typed()?;
     assert_eq!(bytes_read, payload.len() as u64);
 
     let explicit_failure: String = executor
@@ -780,27 +766,33 @@ async fn native_external_tool_session_delivers_stdout_before_input_eof(
     let stdin_stream_id = stdin_mapping.handle.as_ref().unwrap().stream_id;
     let mut output = Vec::new();
     let mut stdout_cursor = None;
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        while output.len() < b"marker:".len() {
-            match responses
-                .message()
-                .await?
-                .expect("stdout before EOF")
-                .response
-            {
-                Some(invocation_response::Response::OutputItem(item)) => {
-                    assert_eq!(item.transport_stream_id, stdout_id);
-                    stdout_cursor = Some(StreamCursor {
-                        stream_id: item.durable_stream_id,
-                        last_observed_offset: Some(item.durable_offset),
-                    });
-                    output.extend(item.packed_u8);
+    within(
+        SETTLE_TIMEOUT,
+        "the stdout marker to reach the native session before input EOF",
+        async {
+            while output.len() < b"marker:".len() {
+                match responses
+                    .message()
+                    .await?
+                    .expect("stdout before EOF")
+                    .response
+                {
+                    Some(invocation_response::Response::OutputItem(item)) => {
+                        assert_eq!(item.transport_stream_id, stdout_id);
+                        stdout_cursor = Some(StreamCursor {
+                            stream_id: item.durable_stream_id,
+                            last_observed_offset: Some(item.durable_offset),
+                        });
+                        output.extend(item.packed_u8);
+                    }
+                    other => {
+                        anyhow::bail!("expected stdout before submitting stdin, got {other:?}")
+                    }
                 }
-                other => anyhow::bail!("expected stdout before submitting stdin, got {other:?}"),
             }
-        }
-        Ok::<_, anyhow::Error>(())
-    })
+            Ok::<_, anyhow::Error>(())
+        },
+    )
     .await??;
     assert_eq!(output, b"marker:");
     let mut changed = start_request.clone();
@@ -819,14 +811,13 @@ async fn native_external_tool_session_delivers_stdout_before_input_eof(
         .await?
         .expect("changed declaration response");
     assert!(
-        matches!(rejected.response, Some(invocation_response::Response::Rejected(ref error)) if error.reason == golem_api_grpc::proto::golem::worker::InvocationRejectionReason::IdempotencyConflict as i32),
+        matches!(rejected.response, Some(invocation_response::Response::Rejected(ref error)) if error.reason == InvocationRejectionReason::IdempotencyConflict as i32),
         "{rejected:?}"
     );
 
     // Lose the Store and the transport after the committed marker. Reattach by its offset,
     // not by replaying the already-observed bytes into the client.
-    drop(executor);
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let Some(invocation_request::Request::Start(start)) = start_request.request else {
         unreachable!()
     };
@@ -935,10 +926,9 @@ async fn native_external_tool_session_delivers_stdout_before_input_eof(
                 else {
                     anyhow::bail!("native session returned a non-tool result");
                 };
-                let result: golem_common::model::oplog::PublicExternalToolResult =
+                let result: PublicExternalToolResult =
                     result.try_into().map_err(anyhow::Error::msg)?;
-                let golem_common::model::oplog::PublicExternalToolResult::Success(result) = result
-                else {
+                let PublicExternalToolResult::Success(result) = result else {
                     anyhow::bail!("tool failed: {result:?}");
                 };
                 let value = result.result.expect("stream summary");
@@ -1055,43 +1045,24 @@ async fn native_external_tool_session_delivers_stdout_before_input_eof(
     );
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     assert_eq!(
-        oplog
-            .iter()
-            .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
-            .count(),
+        oplog.count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationStarted(_))),
         1
     );
     assert_eq!(
-        oplog
-            .iter()
-            .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
-            .count(),
+        oplog.count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_))),
         1
     );
     Ok(())
 }
 
 async fn exercise_filesystem_tools(
-    executor: &TestWorkerExecutor,
+    fixture: &ToolCallerFixture,
     deps: &WorkerExecutorTestDependencies,
-    context: &TestContext,
-    environment_state: &TestEnvironmentStateService,
-    caller_component: &golem_common::model::component::ComponentDto,
     provider: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let provider_component = executor
-        .component_dep(&context.default_environment_id, provider)
-        .store()
-        .await?;
-    let metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", provider.wasm_name)),
-        false,
-        true,
-    )
-    .await?;
-    let definitions = metadata
+    let provider = fixture.store_provider(deps, provider).await?;
+    let definitions = provider
+        .metadata
         .tools
         .iter()
         .map(|definition| {
@@ -1102,59 +1073,78 @@ async fn exercise_filesystem_tools(
             (ToolName::try_from(name).unwrap(), definition.clone())
         })
         .collect::<BTreeMap<_, _>>();
-    let mut deployment = ToolDeployment::new(context.account_id, &provider_component)
-        .tools(metadata.tools)
-        .bound_to("ToolStreamingCaller")
-        .build();
-    for bindings in deployment.tool_bindings.values_mut() {
-        for binding in bindings.values_mut() {
-            binding.filesystem_access = ToolFilesystemAccess::Allowed;
-        }
-    }
+    let mut deployment = provider.deployment(fixture.context.account_id, CALLER_AGENT_TYPE);
+    set_filesystem_access(&mut deployment, ToolFilesystemAccess::Allowed);
     let mut denied_deployment = deployment.clone();
-    for bindings in denied_deployment.tool_bindings.values_mut() {
-        for binding in bindings.values_mut() {
-            binding.filesystem_access = ToolFilesystemAccess::Denied;
-        }
-    }
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(deployment),
-    );
+    set_filesystem_access(&mut denied_deployment, ToolFilesystemAccess::Denied);
+    fixture.deploy(deployment);
 
     let agent_id = agent_key!("ToolStreamingCaller", "filesystem-tools");
-    let worker_id = executor
-        .start_agent(&caller_component.id, agent_id.clone())
+    let worker_id = fixture
+        .executor
+        .start_agent(&fixture.caller.id, agent_id.clone())
         .await?;
-    let fingerprint = executor.get_worker_metadata(&worker_id).await?.fingerprint;
-    let caller = callers::account(context.account_id);
+    let fingerprint = fixture
+        .executor
+        .get_worker_metadata(&worker_id)
+        .await?
+        .fingerprint;
+    let caller = callers::account(fixture.context.account_id);
     let path = "workspace/filesystem-tools/notes.txt".to_string();
+    let owner = FilesystemToolOwner {
+        fixture,
+        agent_id,
+        worker_id,
+        fingerprint,
+        caller,
+        definitions,
+        path,
+    };
 
+    check_write_read_edit(&owner).await?;
+    check_discovery(&owner).await?;
+    check_bounded_reads(&owner).await?;
+    check_edit_conflicts(&owner).await?;
+    check_traversal(&owner).await?;
+    check_denied_access(&owner, denied_deployment).await?;
+    Ok(())
+}
+
+/// The agent that [`exercise_filesystem_tools`] calls the filesystem tools as, and the notes
+/// file that its phases share.
+struct FilesystemToolOwner<'a> {
+    fixture: &'a ToolCallerFixture,
+    agent_id: ParsedAgentKey,
+    worker_id: OwnedAgentId,
+    fingerprint: AgentFingerprint,
+    caller: Caller,
+    definitions: BTreeMap<ToolName, Tool>,
+    path: String,
+}
+
+/// Writes, reads and edits the notes file.
+async fn check_write_read_edit(owner: &FilesystemToolOwner<'_>) -> anyhow::Result<()> {
+    let FilesystemToolOwner {
+        fixture,
+        worker_id,
+        caller,
+        definitions,
+        path,
+        ..
+    } = owner;
+    let executor = &fixture.executor;
+    let fingerprint = owner.fingerprint;
     let write = invoke_filesystem_tool_success(
         executor,
         &worker_id.agent_id,
         fingerprint,
         caller.clone(),
-        &definitions,
+        definitions,
         "write-file",
         filesystem_tool_input(vec![
-            (
-                "path",
-                SchemaType::string(),
-                SchemaValue::String(path.clone()),
-            ),
-            (
-                "content",
-                SchemaType::string(),
-                SchemaValue::String("one\r\ntwo\nthree".to_string()),
-            ),
-            (
-                "create-parent-directories",
-                SchemaType::bool(),
-                SchemaValue::Bool(true),
-            ),
+            string_input("path", path),
+            string_input("content", "one\r\ntwo\nthree"),
+            bool_input("create-parent-directories", true),
         ]),
     )
     .await?;
@@ -1170,14 +1160,10 @@ async fn exercise_filesystem_tools(
         &worker_id.agent_id,
         fingerprint,
         caller.clone(),
-        &definitions,
+        definitions,
         "read-file",
         filesystem_tool_input(vec![
-            (
-                "path",
-                SchemaType::string(),
-                SchemaValue::String(path.clone()),
-            ),
+            string_input("path", path),
             {
                 let (schema, value) = filesystem_optional_line(Some(2));
                 ("start-line", schema, value)
@@ -1214,24 +1200,12 @@ async fn exercise_filesystem_tools(
         &worker_id.agent_id,
         fingerprint,
         caller.clone(),
-        &definitions,
+        definitions,
         "edit-file",
         filesystem_tool_input(vec![
-            (
-                "path",
-                SchemaType::string(),
-                SchemaValue::String(path.clone()),
-            ),
-            (
-                "old-text",
-                SchemaType::string(),
-                SchemaValue::String("two\n".to_string()),
-            ),
-            (
-                "new-text",
-                SchemaType::string(),
-                SchemaValue::String("TWO\r\n".to_string()),
-            ),
+            string_input("path", path),
+            string_input("old-text", "two\n"),
+            string_input("new-text", "TWO\r\n"),
         ]),
     )
     .await?;
@@ -1251,14 +1225,10 @@ async fn exercise_filesystem_tools(
         &worker_id.agent_id,
         fingerprint,
         caller.clone(),
-        &definitions,
+        definitions,
         "read-file",
         filesystem_tool_input(vec![
-            (
-                "path",
-                SchemaType::string(),
-                SchemaValue::String(path.clone()),
-            ),
+            string_input("path", path),
             {
                 let (schema, value) = filesystem_optional_line(None);
                 ("start-line", schema, value)
@@ -1289,21 +1259,31 @@ async fn exercise_filesystem_tools(
             ]
         }
     );
+    Ok(())
+}
 
+/// Lists and searches the directory of the notes file.
+async fn check_discovery(owner: &FilesystemToolOwner<'_>) -> anyhow::Result<()> {
+    let FilesystemToolOwner {
+        fixture,
+        worker_id,
+        caller,
+        definitions,
+        path,
+        ..
+    } = owner;
+    let executor = &fixture.executor;
+    let fingerprint = owner.fingerprint;
     let root = "workspace/filesystem-tools".to_string();
     let ls = invoke_filesystem_tool_success(
         executor,
         &worker_id.agent_id,
         fingerprint,
         caller.clone(),
-        &definitions,
+        definitions,
         "ls",
         filesystem_tool_input(vec![
-            (
-                "path",
-                SchemaType::string(),
-                SchemaValue::String(root.clone()),
-            ),
+            string_input("path", &root),
             (
                 "max-depth",
                 SchemaType::option(SchemaType::u32()),
@@ -1357,15 +1337,11 @@ async fn exercise_filesystem_tools(
         &worker_id.agent_id,
         fingerprint,
         caller.clone(),
-        &definitions,
+        definitions,
         "grep",
         filesystem_tool_input(vec![
-            ("path", SchemaType::string(), SchemaValue::String(root)),
-            (
-                "pattern",
-                SchemaType::string(),
-                SchemaValue::String("T.O".to_string()),
-            ),
+            string_input("path", &root),
+            string_input("pattern", "T.O"),
             (
                 "mode",
                 SchemaType::option(SchemaType::string()),
@@ -1402,11 +1378,7 @@ async fn exercise_filesystem_tools(
                     elements: Vec::new(),
                 },
             ),
-            (
-                "case-insensitive",
-                SchemaType::bool(),
-                SchemaValue::Bool(false),
-            ),
+            bool_input("case-insensitive", false),
         ]),
     )
     .await?;
@@ -1431,11 +1403,26 @@ async fn exercise_filesystem_tools(
             ],
         }
     );
+    Ok(())
+}
 
+/// Checks the bounded WASI stream, the oversized directory and the bounded read and grep pages.
+async fn check_bounded_reads(owner: &FilesystemToolOwner<'_>) -> anyhow::Result<()> {
+    let FilesystemToolOwner {
+        fixture,
+        agent_id,
+        worker_id,
+        caller,
+        definitions,
+        ..
+    } = owner;
+    let executor = &fixture.executor;
+    let caller_component = &fixture.caller;
+    let fingerprint = owner.fingerprint;
     let bounded_stream_probe: Vec<u64> = executor
         .invoke_and_await_agent(
             caller_component,
-            &agent_id,
+            agent_id,
             "probe_bounded_wasi_stream",
             data_value!(),
         )
@@ -1446,7 +1433,7 @@ async fn exercise_filesystem_tools(
     executor
         .invoke_and_await_agent(
             caller_component,
-            &agent_id,
+            agent_id,
             "prepare_filesystem_limit_fixtures",
             data_value!(),
         )
@@ -1456,14 +1443,10 @@ async fn exercise_filesystem_tools(
         &worker_id.agent_id,
         fingerprint,
         caller.clone(),
-        &definitions,
+        definitions,
         "ls",
         filesystem_tool_input(vec![
-            (
-                "path",
-                SchemaType::string(),
-                SchemaValue::String("workspace/filesystem-tools/oversized-directory".to_string()),
-            ),
+            string_input("path", "workspace/filesystem-tools/oversized-directory"),
             (
                 "max-depth",
                 SchemaType::option(SchemaType::u32()),
@@ -1512,19 +1495,11 @@ async fn exercise_filesystem_tools(
         &worker_id.agent_id,
         fingerprint,
         caller.clone(),
-        &definitions,
+        definitions,
         "grep",
         filesystem_tool_input(vec![
-            (
-                "path",
-                SchemaType::string(),
-                SchemaValue::String("workspace/filesystem-tools/bounded-read.txt".to_string()),
-            ),
-            (
-                "pattern",
-                SchemaType::string(),
-                SchemaValue::String("not-present".to_string()),
-            ),
+            string_input("path", "workspace/filesystem-tools/bounded-read.txt"),
+            string_input("pattern", "not-present"),
             (
                 "mode",
                 SchemaType::option(SchemaType::string()),
@@ -1559,11 +1534,7 @@ async fn exercise_filesystem_tools(
                     elements: Vec::new(),
                 },
             ),
-            (
-                "case-insensitive",
-                SchemaType::bool(),
-                SchemaValue::Bool(false),
-            ),
+            bool_input("case-insensitive", false),
         ]),
     )
     .await?;
@@ -1579,37 +1550,39 @@ async fn exercise_filesystem_tools(
     let bounded_grep_pages: Vec<u64> = executor
         .invoke_and_await_agent(
             caller_component,
-            &agent_id,
+            agent_id,
             "filesystem_limit_roundtrip",
             data_value!(),
         )
         .await?
         .into_typed()?;
     assert_eq!(bounded_grep_pages, vec![262_144, 4_097, 4, 0]);
+    Ok(())
+}
 
+/// Rejects a stale edit and ambiguous edits, and replaces a unique text.
+async fn check_edit_conflicts(owner: &FilesystemToolOwner<'_>) -> anyhow::Result<()> {
+    let FilesystemToolOwner {
+        fixture,
+        worker_id,
+        caller,
+        definitions,
+        path,
+        ..
+    } = owner;
+    let executor = &fixture.executor;
+    let fingerprint = owner.fingerprint;
     let stale = invoke_filesystem_tool(
         executor,
         &worker_id.agent_id,
         fingerprint,
         caller.clone(),
-        &definitions,
+        definitions,
         "edit-file",
         filesystem_tool_input(vec![
-            (
-                "path",
-                SchemaType::string(),
-                SchemaValue::String(path.clone()),
-            ),
-            (
-                "old-text",
-                SchemaType::string(),
-                SchemaValue::String("outdated".to_string()),
-            ),
-            (
-                "new-text",
-                SchemaType::string(),
-                SchemaValue::String("replacement".to_string()),
-            ),
+            string_input("path", path),
+            string_input("old-text", "outdated"),
+            string_input("new-text", "replacement"),
         ]),
     )
     .await?;
@@ -1620,24 +1593,12 @@ async fn exercise_filesystem_tools(
         &worker_id.agent_id,
         fingerprint,
         caller.clone(),
-        &definitions,
+        definitions,
         "write-file",
         filesystem_tool_input(vec![
-            (
-                "path",
-                SchemaType::string(),
-                SchemaValue::String(path.clone()),
-            ),
-            (
-                "content",
-                SchemaType::string(),
-                SchemaValue::String("same same".to_string()),
-            ),
-            (
-                "create-parent-directories",
-                SchemaType::bool(),
-                SchemaValue::Bool(false),
-            ),
+            string_input("path", path),
+            string_input("content", "same same"),
+            bool_input("create-parent-directories", false),
         ]),
     )
     .await?;
@@ -1653,20 +1614,12 @@ async fn exercise_filesystem_tools(
         &worker_id.agent_id,
         fingerprint,
         caller.clone(),
-        &definitions,
+        definitions,
         "edit-file",
         filesystem_tool_input(vec![
-            ("path", SchemaType::string(), SchemaValue::String(path)),
-            (
-                "old-text",
-                SchemaType::string(),
-                SchemaValue::String("same".to_string()),
-            ),
-            (
-                "new-text",
-                SchemaType::string(),
-                SchemaValue::String("different".to_string()),
-            ),
+            string_input("path", path),
+            string_input("old-text", "same"),
+            string_input("new-text", "different"),
         ]),
     )
     .await?;
@@ -1680,24 +1633,12 @@ async fn exercise_filesystem_tools(
         &worker_id.agent_id,
         fingerprint,
         caller.clone(),
-        &definitions,
+        definitions,
         "write-file",
         filesystem_tool_input(vec![
-            (
-                "path",
-                SchemaType::string(),
-                SchemaValue::String(overlap_path.clone()),
-            ),
-            (
-                "content",
-                SchemaType::string(),
-                SchemaValue::String("aaa".to_string()),
-            ),
-            (
-                "create-parent-directories",
-                SchemaType::bool(),
-                SchemaValue::Bool(true),
-            ),
+            string_input("path", &overlap_path),
+            string_input("content", "aaa"),
+            bool_input("create-parent-directories", true),
         ]),
     )
     .await?;
@@ -1706,42 +1647,39 @@ async fn exercise_filesystem_tools(
         &worker_id.agent_id,
         fingerprint,
         caller.clone(),
-        &definitions,
+        definitions,
         "edit-file",
         filesystem_tool_input(vec![
-            (
-                "path",
-                SchemaType::string(),
-                SchemaValue::String(overlap_path),
-            ),
-            (
-                "old-text",
-                SchemaType::string(),
-                SchemaValue::String("aa".to_string()),
-            ),
-            (
-                "new-text",
-                SchemaType::string(),
-                SchemaValue::String("x".to_string()),
-            ),
+            string_input("path", &overlap_path),
+            string_input("old-text", "aa"),
+            string_input("new-text", "x"),
         ]),
     )
     .await?;
     assert_tool_error(overlapping, "ambiguous-edit", "filesystem tool")?;
+    Ok(())
+}
 
+/// Rejects a path that leaves the workspace.
+async fn check_traversal(owner: &FilesystemToolOwner<'_>) -> anyhow::Result<()> {
+    let FilesystemToolOwner {
+        fixture,
+        worker_id,
+        caller,
+        definitions,
+        ..
+    } = owner;
+    let executor = &fixture.executor;
+    let fingerprint = owner.fingerprint;
     let traversal = invoke_filesystem_tool(
         executor,
         &worker_id.agent_id,
         fingerprint,
         caller.clone(),
-        &definitions,
+        definitions,
         "read-file",
         filesystem_tool_input(vec![
-            (
-                "path",
-                SchemaType::string(),
-                SchemaValue::String("../outside.txt".to_string()),
-            ),
+            string_input("path", "../outside.txt"),
             {
                 let (schema, value) = filesystem_optional_line(None);
                 ("start-line", schema, value)
@@ -1758,13 +1696,24 @@ async fn exercise_filesystem_tools(
     )
     .await?;
     assert_tool_error(traversal, "unsafe-path", "filesystem tool")?;
+    Ok(())
+}
 
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(denied_deployment),
-    );
+/// Replaces the deployment with `denied_deployment` and checks that a new agent cannot activate
+/// `ls` or `grep`.
+async fn check_denied_access(
+    owner: &FilesystemToolOwner<'_>,
+    denied_deployment: ToolDeploymentState,
+) -> anyhow::Result<()> {
+    let FilesystemToolOwner {
+        fixture,
+        caller,
+        definitions,
+        ..
+    } = owner;
+    let executor = &fixture.executor;
+    let caller_component = &fixture.caller;
+    fixture.deploy(denied_deployment);
     let denied_worker = executor
         .start_agent(
             &caller_component.id,
@@ -1778,11 +1727,7 @@ async fn exercise_filesystem_tools(
     for tool_name in ["ls", "grep"] {
         let input = if tool_name == "ls" {
             filesystem_tool_input(vec![
-                (
-                    "path",
-                    SchemaType::string(),
-                    SchemaValue::String("workspace".to_string()),
-                ),
+                string_input("path", "workspace"),
                 (
                     "max-depth",
                     SchemaType::option(SchemaType::u32()),
@@ -1806,16 +1751,8 @@ async fn exercise_filesystem_tools(
             ])
         } else {
             filesystem_tool_input(vec![
-                (
-                    "path",
-                    SchemaType::string(),
-                    SchemaValue::String("workspace".to_string()),
-                ),
-                (
-                    "pattern",
-                    SchemaType::string(),
-                    SchemaValue::String("text".to_string()),
-                ),
+                string_input("path", "workspace"),
+                string_input("pattern", "text"),
                 (
                     "mode",
                     SchemaType::option(SchemaType::string()),
@@ -1850,11 +1787,7 @@ async fn exercise_filesystem_tools(
                         elements: Vec::new(),
                     },
                 ),
-                (
-                    "case-insensitive",
-                    SchemaType::bool(),
-                    SchemaValue::Bool(false),
-                ),
+                bool_input("case-insensitive", false),
             ])
         };
         let denied = invoke_filesystem_tool(
@@ -1862,59 +1795,38 @@ async fn exercise_filesystem_tools(
             &denied_worker.agent_id,
             denied_fingerprint,
             caller.clone(),
-            &definitions,
+            definitions,
             tool_name,
             input,
         )
         .await
         .expect_err("filesystem-disabled tool activation must fail");
         assert!(
-            denied.to_string().contains("filesystemAccess is denied"),
-            "filesystem-disabled '{tool_name}' failed for the wrong reason: {denied:?}"
+            matches!(
+                denied.downcast_ref::<WorkerExecutorError>(),
+                Some(WorkerExecutorError::Runtime { details })
+                    if details.contains("filesystemAccess is denied")
+            ),
+            "filesystem-disabled '{tool_name}' must fail because its filesystem access is denied: {denied:?}"
         );
     }
     Ok(())
 }
 
 async fn exercise_guest_invoked_filesystem_tools(
-    executor: &TestWorkerExecutor,
+    fixture: &ToolCallerFixture,
     deps: &WorkerExecutorTestDependencies,
-    context: &TestContext,
-    environment_state: &TestEnvironmentStateService,
-    caller_component: &golem_common::model::component::ComponentDto,
     provider: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let provider_component = executor
-        .component_dep(&context.default_environment_id, provider)
-        .store()
-        .await?;
-    let metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", provider.wasm_name)),
-        false,
-        true,
-    )
-    .await?;
-    let mut deployment = ToolDeployment::new(context.account_id, &provider_component)
-        .tools(metadata.tools)
-        .bound_to("ToolStreamingCaller")
-        .build();
-    for bindings in deployment.tool_bindings.values_mut() {
-        for binding in bindings.values_mut() {
-            binding.filesystem_access = ToolFilesystemAccess::Allowed;
-        }
-    }
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(deployment),
-    );
+    let provider = fixture.store_provider(deps, provider).await?;
+    let mut deployment = provider.deployment(fixture.context.account_id, CALLER_AGENT_TYPE);
+    set_filesystem_access(&mut deployment, ToolFilesystemAccess::Allowed);
+    fixture.deploy(deployment);
 
-    let evidence: Vec<String> = executor
+    let evidence: Vec<String> = fixture
+        .executor
         .invoke_and_await_agent(
-            caller_component,
+            &fixture.caller,
             &agent_key!("ToolStreamingCaller", "filesystem-tools-guest"),
             "filesystem_tool_roundtrip",
             data_value!(),
@@ -1950,31 +1862,15 @@ async fn builtin_filesystem_tools_have_expected_behavior(
     #[tagged_as("filesystem_tools")] filesystem_tools: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    let executor = start_with_overrides(
+    let fixture = ToolCallerFixture::start(
         deps,
-        &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            ..Default::default()
-        },
+        last_unique_id,
+        caller,
+        TestExecutorOverrides::default(),
     )
     .await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
 
-    exercise_filesystem_tools(
-        &executor,
-        deps,
-        &context,
-        &environment_state,
-        &caller_component,
-        filesystem_tools,
-    )
-    .await?;
+    exercise_filesystem_tools(&fixture, deps, filesystem_tools).await?;
     Ok(())
 }
 
@@ -1988,34 +1884,16 @@ async fn builtin_filesystem_discovery_reads_each_directory_once(
     #[tagged_as("filesystem_tools")] filesystem_tools: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    let executor = start_with_overrides(
+    let fixture = ToolCallerFixture::start(
         deps,
-        &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            ..Default::default()
-        },
+        last_unique_id,
+        caller,
+        TestExecutorOverrides::default(),
     )
     .await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
-    let provider_component = executor
-        .component_dep(&context.default_environment_id, filesystem_tools)
-        .store()
-        .await?;
-    let metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", filesystem_tools.wasm_name)),
-        false,
-        true,
-    )
-    .await?;
-    let definitions = metadata
+    let provider = fixture.store_provider(deps, filesystem_tools).await?;
+    let definitions = provider
+        .metadata
         .tools
         .iter()
         .map(|definition| {
@@ -2025,21 +1903,15 @@ async fn builtin_filesystem_discovery_reads_each_directory_once(
             (ToolName::try_from(name).unwrap(), definition.clone())
         })
         .collect::<BTreeMap<_, _>>();
-    let mut deployment = ToolDeployment::new(context.account_id, &provider_component)
-        .tools(metadata.tools)
-        .bound_to("ToolStreamingCaller")
-        .build();
-    for bindings in deployment.tool_bindings.values_mut() {
-        for binding in bindings.values_mut() {
-            binding.filesystem_access = ToolFilesystemAccess::Allowed;
-        }
-    }
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(deployment),
-    );
+    let mut deployment = provider.deployment(fixture.context.account_id, CALLER_AGENT_TYPE);
+    set_filesystem_access(&mut deployment, ToolFilesystemAccess::Allowed);
+    fixture.deploy(deployment);
+    let ToolCallerFixture {
+        context,
+        executor,
+        caller: caller_component,
+        ..
+    } = fixture;
     let agent_id = agent_key!("ToolStreamingCaller", "filesystem-discovery");
     let worker_id = executor
         .start_agent(&caller_component.id, agent_id.clone())
@@ -2268,16 +2140,7 @@ async fn builtin_filesystem_discovery_reads_each_directory_once(
 
     // A replay runs each completed tool body again, and the body must claim the same durable
     // calls as when it was recorded.
-    drop(executor);
-    let executor = start_with_overrides(
-        deps,
-        &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            ..Default::default()
-        },
-    )
-    .await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let replayed_tree = invoke_filesystem_tool_success(
         &executor,
         &worker_id.agent_id,
@@ -2294,9 +2157,9 @@ async fn builtin_filesystem_discovery_reads_each_directory_once(
 
 async fn write_filesystem_tool_file(
     executor: &TestWorkerExecutor,
-    worker_id: &golem_common::model::AgentId,
-    fingerprint: golem_common::model::AgentFingerprint,
-    caller: golem_common::model::caller::Caller,
+    worker_id: &AgentId,
+    fingerprint: AgentFingerprint,
+    caller: Caller,
     definitions: &BTreeMap<ToolName, golem_common::schema::tool::Tool>,
     path: String,
 ) -> anyhow::Result<()> {
@@ -2308,17 +2171,9 @@ async fn write_filesystem_tool_file(
         definitions,
         "write-file",
         filesystem_tool_input(vec![
-            ("path", SchemaType::string(), SchemaValue::String(path)),
-            (
-                "content",
-                SchemaType::string(),
-                SchemaValue::String("x".to_string()),
-            ),
-            (
-                "create-parent-directories",
-                SchemaType::bool(),
-                SchemaValue::Bool(true),
-            ),
+            string_input("path", &path),
+            string_input("content", "x"),
+            bool_input("create-parent-directories", true),
         ]),
     )
     .await?;
@@ -2332,11 +2187,7 @@ fn ls_tool_input(
     limit: Option<u32>,
 ) -> TypedSchemaValue {
     filesystem_tool_input(vec![
-        (
-            "path",
-            SchemaType::string(),
-            SchemaValue::String(path.to_string()),
-        ),
+        string_input("path", path),
         {
             let (schema, value) = optional_u32(max_depth);
             ("max-depth", schema, value)
@@ -2367,16 +2218,8 @@ fn grep_tool_input(
     include_globs: &[&str],
 ) -> TypedSchemaValue {
     filesystem_tool_input(vec![
-        (
-            "path",
-            SchemaType::string(),
-            SchemaValue::String(path.to_string()),
-        ),
-        (
-            "pattern",
-            SchemaType::string(),
-            SchemaValue::String(pattern.to_string()),
-        ),
+        string_input("path", path),
+        string_input("pattern", pattern),
         (
             "mode",
             SchemaType::option(SchemaType::string()),
@@ -2412,11 +2255,7 @@ fn grep_tool_input(
                 elements: Vec::new(),
             },
         ),
-        (
-            "case-insensitive",
-            SchemaType::bool(),
-            SchemaValue::Bool(false),
-        ),
+        bool_input("case-insensitive", false),
     ])
 }
 
@@ -2451,9 +2290,9 @@ fn is_only_directory_too_large(diagnostics: &[SchemaValue], path: &str) -> bool 
 
 async fn invoke_filesystem_tool_measuring_oplog(
     executor: &TestWorkerExecutor,
-    worker_id: &golem_common::model::AgentId,
-    fingerprint: golem_common::model::AgentFingerprint,
-    caller: golem_common::model::caller::Caller,
+    worker_id: &AgentId,
+    fingerprint: AgentFingerprint,
+    caller: Caller,
     definitions: &BTreeMap<ToolName, golem_common::schema::tool::Tool>,
     tool_name: &str,
     input: TypedSchemaValue,
@@ -2499,67 +2338,36 @@ async fn builtin_node_recursive_rm_removes_typescript_output(
     #[tagged_as("typescript_tools")] typescript_tools: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    let executor = start_with_overrides(
+    let fixture = ToolCallerFixture::start(
         deps,
-        &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            ..Default::default()
-        },
+        last_unique_id,
+        caller,
+        TestExecutorOverrides::default(),
     )
     .await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
     let mut deployment: Option<ToolDeploymentState> = None;
     for provider in [javascript_tools, typescript_tools] {
-        let component = executor
-            .component_dep(&context.default_environment_id, provider)
-            .store()
-            .await?;
-        let metadata = extract_component_metadata(
-            &deps
-                .component_directory
-                .join(format!("{}.wasm", provider.wasm_name)),
-            false,
-            true,
-        )
-        .await?;
-        let provider_deployment = ToolDeployment::new(context.account_id, &component)
-            .tools(metadata.tools)
-            .filesystem_access("capable-streaming", ToolFilesystemAccess::Allowed)
-            .bound_to("ToolStreamingCaller")
-            .build();
+        let provider = fixture.store_provider(deps, provider).await?;
+        let provider_deployment =
+            ToolDeployment::new(fixture.context.account_id, &provider.component)
+                .tools(provider.metadata.tools)
+                .filesystem_access("capable-streaming", ToolFilesystemAccess::Allowed)
+                .bound_to(CALLER_AGENT_TYPE)
+                .build();
         if let Some(deployment) = &mut deployment {
-            deployment
-                .registered_tools
-                .extend(provider_deployment.registered_tools);
-            for (owner, bindings) in provider_deployment.tool_bindings {
-                deployment
-                    .tool_bindings
-                    .entry(owner)
-                    .or_default()
-                    .extend(bindings);
-            }
+            merge_deployment(deployment, provider_deployment);
         } else {
             deployment = Some(provider_deployment);
         }
     }
     let mut deployment = deployment.unwrap();
-    for bindings in deployment.tool_bindings.values_mut() {
-        for binding in bindings.values_mut() {
-            binding.filesystem_access = ToolFilesystemAccess::Allowed;
-        }
-    }
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(deployment),
-    );
+    set_filesystem_access(&mut deployment, ToolFilesystemAccess::Allowed);
+    fixture.deploy(deployment);
+    let ToolCallerFixture {
+        executor,
+        caller: caller_component,
+        ..
+    } = fixture;
 
     let mut failures = Vec::new();
     for (agent_name, remove) in [
@@ -2643,12 +2451,7 @@ function verify() {{
             || removal.stdout != b"compiled-output-readable\ncandidate-removed-source-preserved\n"
             || !removal.stderr.is_empty()
         {
-            failures.push(format!(
-                "{agent_name}: exit {}; stdout: {}; stderr: {}",
-                removal.exit_code,
-                String::from_utf8_lossy(&removal.stdout),
-                String::from_utf8_lossy(&removal.stderr),
-            ));
+            failures.push(format!("{agent_name}: {}", removal.describe()));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -2665,48 +2468,22 @@ async fn builtin_node_eval_resolves_modules_from_working_directory(
     #[tagged_as("javascript_tools")] javascript_tools: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    let executor = start_with_overrides(
+    let fixture = ToolCallerFixture::start(
         deps,
-        &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            ..Default::default()
-        },
+        last_unique_id,
+        caller,
+        TestExecutorOverrides::default(),
     )
     .await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
-    let javascript_component = executor
-        .component_dep(&context.default_environment_id, javascript_tools)
-        .store()
-        .await?;
-    let metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", javascript_tools.wasm_name)),
-        false,
-        true,
-    )
-    .await?;
-    let mut deployment = ToolDeployment::new(context.account_id, &javascript_component)
-        .tools(metadata.tools)
-        .bound_to("ToolStreamingCaller")
-        .build();
-    for bindings in deployment.tool_bindings.values_mut() {
-        for binding in bindings.values_mut() {
-            binding.filesystem_access = ToolFilesystemAccess::Allowed;
-        }
-    }
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(deployment),
-    );
+    let provider = fixture.store_provider(deps, javascript_tools).await?;
+    let mut deployment = provider.deployment(fixture.context.account_id, CALLER_AGENT_TYPE);
+    set_filesystem_access(&mut deployment, ToolFilesystemAccess::Allowed);
+    fixture.deploy(deployment);
+    let ToolCallerFixture {
+        executor,
+        caller: caller_component,
+        ..
+    } = fixture;
 
     let agent_name = "node-eval-resolution";
     let fixture_source = r#"
@@ -2756,12 +2533,7 @@ fs.writeFileSync('/workspace/project/entry.js', "console.log([require('probe-pac
                 || result.stdout != expected.as_bytes()
                 || !result.stderr.is_empty()
             {
-                failures.push(format!(
-                    "{flag} in {cwd}: exit {}; stdout: {}; stderr: {}",
-                    result.exit_code,
-                    String::from_utf8_lossy(&result.stdout),
-                    String::from_utf8_lossy(&result.stderr),
-                ));
+                failures.push(format!("{flag} in {cwd}: {}", result.describe()));
             }
         }
     }
@@ -2795,12 +2567,7 @@ fs.writeFileSync('/workspace/project/entry.js', "console.log([require('probe-pac
             || result.stdout != expected.as_bytes()
             || !result.stderr.is_empty()
         {
-            failures.push(format!(
-                "{source:?} in {cwd}: exit {}; stdout: {}; stderr: {}",
-                result.exit_code,
-                String::from_utf8_lossy(&result.stdout),
-                String::from_utf8_lossy(&result.stderr),
-            ));
+            failures.push(format!("{source:?} in {cwd}: {}", result.describe()));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -2829,48 +2596,22 @@ async fn builtin_node_and_npx_run_typescript(
     #[tagged_as("javascript_tools")] javascript_tools: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    let executor = start_with_overrides(
+    let fixture = ToolCallerFixture::start(
         deps,
-        &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            ..Default::default()
-        },
+        last_unique_id,
+        caller,
+        TestExecutorOverrides::default(),
     )
     .await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
-    let javascript_component = executor
-        .component_dep(&context.default_environment_id, javascript_tools)
-        .store()
-        .await?;
-    let metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", javascript_tools.wasm_name)),
-        false,
-        true,
-    )
-    .await?;
-    let mut deployment = ToolDeployment::new(context.account_id, &javascript_component)
-        .tools(metadata.tools)
-        .bound_to("ToolStreamingCaller")
-        .build();
-    for bindings in deployment.tool_bindings.values_mut() {
-        for binding in bindings.values_mut() {
-            binding.filesystem_access = ToolFilesystemAccess::Allowed;
-        }
-    }
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(deployment),
-    );
+    let provider = fixture.store_provider(deps, javascript_tools).await?;
+    let mut deployment = provider.deployment(fixture.context.account_id, CALLER_AGENT_TYPE);
+    set_filesystem_access(&mut deployment, ToolFilesystemAccess::Allowed);
+    fixture.deploy(deployment);
+    let ToolCallerFixture {
+        executor,
+        caller: caller_component,
+        ..
+    } = fixture;
 
     let agent_name = "node-typescript";
     let fixture_source = r##"
@@ -3033,12 +2774,7 @@ fs.writeFileSync(
             || result.stdout != stdout.as_bytes()
             || result.stderr != stderr.as_bytes()
         {
-            failures.push(format!(
-                "{tool} {args:?} in {cwd}: exit {}; stdout: {}; stderr: {}",
-                result.exit_code,
-                String::from_utf8_lossy(&result.stdout),
-                String::from_utf8_lossy(&result.stderr),
-            ));
+            failures.push(format!("{tool} {args:?} in {cwd}: {}", result.describe()));
         }
     }
 
@@ -3112,48 +2848,22 @@ async fn typescript_guest_recursive_rm_removes_tool_created_output(
     #[tagged_as("typescript_tools")] typescript_tools: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    let executor = start_with_overrides(
+    let fixture = ToolCallerFixture::start(
         deps,
-        &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            ..Default::default()
-        },
+        last_unique_id,
+        caller,
+        TestExecutorOverrides::default(),
     )
     .await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
-    let provider = executor
-        .component_dep(&context.default_environment_id, typescript_tools)
-        .store()
-        .await?;
-    let metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", typescript_tools.wasm_name)),
-        false,
-        true,
-    )
-    .await?;
-    let mut deployment = ToolDeployment::new(context.account_id, &provider)
-        .tools(metadata.tools)
-        .bound_to("TsToolStreamingCaller")
-        .build();
-    for bindings in deployment.tool_bindings.values_mut() {
-        for binding in bindings.values_mut() {
-            binding.filesystem_access = ToolFilesystemAccess::Allowed;
-        }
-    }
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(deployment),
-    );
+    let provider = fixture.store_provider(deps, typescript_tools).await?;
+    let mut deployment = provider.deployment(fixture.context.account_id, "TsToolStreamingCaller");
+    set_filesystem_access(&mut deployment, ToolFilesystemAccess::Allowed);
+    fixture.deploy(deployment);
+    let ToolCallerFixture {
+        executor,
+        caller: caller_component,
+        ..
+    } = fixture;
     let mut failures = Vec::new();
     for promises in [false, true] {
         let result = executor
@@ -3186,44 +2896,22 @@ async fn builtin_node_unreferenced_timer_is_replayed_after_restart(
     #[tagged_as("javascript_tools")] javascript_tools: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    let overrides = || TestExecutorOverrides {
-        environment_state_service: Some(environment_state.clone()),
-        ..Default::default()
-    };
-    let executor = start_with_overrides(deps, &context, overrides()).await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
-    let javascript_component = executor
-        .component_dep(&context.default_environment_id, javascript_tools)
-        .store()
-        .await?;
-    let metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", javascript_tools.wasm_name)),
-        false,
-        true,
+    let fixture = ToolCallerFixture::start(
+        deps,
+        last_unique_id,
+        caller,
+        TestExecutorOverrides::default(),
     )
     .await?;
-    let mut deployment = ToolDeployment::new(context.account_id, &javascript_component)
-        .tools(metadata.tools)
-        .bound_to("ToolStreamingCaller")
-        .build();
-    for bindings in deployment.tool_bindings.values_mut() {
-        for binding in bindings.values_mut() {
-            binding.filesystem_access = ToolFilesystemAccess::Allowed;
-        }
-    }
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(deployment),
-    );
+    let provider = fixture.store_provider(deps, javascript_tools).await?;
+    let mut deployment = provider.deployment(fixture.context.account_id, CALLER_AGENT_TYPE);
+    set_filesystem_access(&mut deployment, ToolFilesystemAccess::Allowed);
+    fixture.deploy(deployment);
+    let ToolCallerFixture {
+        executor,
+        caller: caller_component,
+        ..
+    } = fixture;
     let agent_name = "node-unreferenced-timer";
     let worker_id = executor
         .start_agent(
@@ -3238,8 +2926,6 @@ async fn builtin_node_unreferenced_timer_is_replayed_after_restart(
         "setInterval(() => {{}}, 60_000).unref(); await fetch('http://{address}/'); console.log('done')"
     );
     let release_after_clock_read = async {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
         let (connection, _) = listener.accept().await?;
         let mut connection = BufReader::new(connection);
         loop {
@@ -3252,29 +2938,30 @@ async fn builtin_node_unreferenced_timer_is_replayed_after_restart(
                 break;
             }
         }
-        loop {
-            executor.commit_oplog(&worker_id.agent_id).await?;
-            let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-            let completed_clock_read = entries.iter().any(|read| {
-                let PublicOplogEntry::Start(start) = &read.entry else {
-                    return false;
-                };
-                start.function_name.ends_with("monotonic-clock::now")
-                    && entries.iter().any(|wait| {
-                        Some(wait.oplog_index) == start.parent_start_index
-                            && matches!(&wait.entry, PublicOplogEntry::Start(start)
+        executor
+            .wait_for_committed_oplog(
+                &worker_id,
+                SETTLE_TIMEOUT,
+                "the interval's clock read to complete",
+                |entries| {
+                    entries.iter().any(|read| {
+                        let PublicOplogEntry::Start(start) = &read.entry else {
+                            return false;
+                        };
+                        start.function_name.ends_with("monotonic-clock::now")
+                            && entries.iter().any(|wait| {
+                                Some(wait.oplog_index) == start.parent_start_index
+                                    && matches!(&wait.entry, PublicOplogEntry::Start(start)
                                 if start.function_name.ends_with("monotonic-clock::wait-for"))
-                    })
-                    && entries.iter().any(|entry| {
-                        matches!(&entry.entry, PublicOplogEntry::End(end)
+                            })
+                            && entries.iter().any(|entry| {
+                                matches!(&entry.entry, PublicOplogEntry::End(end)
                             if end.start_index == read.oplog_index)
+                            })
                     })
-            });
-            if completed_clock_read {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+                },
+            )
+            .await?;
         connection
             .get_mut()
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -3290,17 +2977,19 @@ async fn builtin_node_unreferenced_timer_is_replayed_after_restart(
         vec!["-e", &script],
     );
     let (unreferenced, ()) = tokio::try_join!(invocation, async {
-        tokio::time::timeout(Duration::from_secs(30), release_after_clock_read)
-            .await
-            .map_err(|_| anyhow::anyhow!("the interval's clock read did not complete"))?
+        within(
+            SETTLE_TIMEOUT,
+            "the interval's clock read to complete",
+            release_after_clock_read,
+        )
+        .await?
     })?;
     drop(listener);
     assert_eq!(unreferenced.exit_code, 0, "{unreferenced:?}");
     assert_eq!(unreferenced.stdout, b"done\n");
     assert!(unreferenced.stderr.is_empty());
 
-    executor.commit_oplog(&worker_id.agent_id).await?;
-    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let oplog = executor.committed_oplog(&worker_id).await?;
     let terminal_of = |start: OplogIndex| {
         oplog.iter().find_map(|entry| match &entry.entry {
             PublicOplogEntry::End(end) if end.start_index == start => Some("End"),
@@ -3333,8 +3022,7 @@ async fn builtin_node_unreferenced_timer_is_replayed_after_restart(
         "the body must cancel the wait of its unreferenced interval after the wait's clock read: {waits:?}"
     );
 
-    drop(executor);
-    let executor = start_with_overrides(deps, &context, overrides()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let next = tokio::time::timeout(
         Duration::from_secs(120),
         invoke_cli_tool(
@@ -3379,67 +3067,54 @@ async fn builtin_javascript_and_typescript_tools_run_in_sidecars_and_reconstruct
     #[tagged_as("typescript_tools")] typescript_tools: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    let overrides = TestExecutorOverrides {
-        environment_state_service: Some(environment_state.clone()),
-        ..Default::default()
-    };
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
+    let fixture = ToolCallerFixture::start(
+        deps,
+        last_unique_id,
+        caller,
+        TestExecutorOverrides::default(),
+    )
+    .await?;
+    check_cli_versions(&fixture, deps, javascript_tools, typescript_tools).await?;
+    check_js_ts_behaviour(&fixture, deps, javascript_tools, typescript_tools).await?;
+    let executor = fixture.executor.restart(Teardown::Drop).await?;
+    check_reconstruction_after_restart(&executor, &fixture.caller).await?;
+    Ok(())
+}
 
+/// Deploys each JavaScript and TypeScript tool alone and checks its `--version` output.
+async fn check_cli_versions(
+    fixture: &ToolCallerFixture,
+    deps: &WorkerExecutorTestDependencies,
+    javascript_tools: &PrecompiledComponent,
+    typescript_tools: &PrecompiledComponent,
+) -> anyhow::Result<()> {
     for (provider, tool, version, stdout) in [
         (javascript_tools, "node", "", ""),
         (javascript_tools, "npm", "10.9.9", "10.9.9\n"),
         (javascript_tools, "npx", "10.9.9", "10.9.9\n"),
         (typescript_tools, "tsc", "5.9.2", "Version 5.9.2\n"),
     ] {
-        invoke_cli_tool_version(
-            &executor,
-            deps,
-            &context,
-            &environment_state,
-            &caller_component,
-            provider,
-            tool,
-            version,
-            stdout,
-        )
-        .await?;
+        invoke_cli_tool_version(fixture, deps, provider, tool, version, stdout).await?;
     }
+    Ok(())
+}
 
-    let javascript_component = executor
-        .component_dep(&context.default_environment_id, javascript_tools)
-        .store()
-        .await?;
-    let javascript_metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", javascript_tools.wasm_name)),
-        false,
-        true,
-    )
-    .await?;
-    let typescript_component = executor
-        .component_dep(&context.default_environment_id, typescript_tools)
-        .store()
-        .await?;
-    let typescript_metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", typescript_tools.wasm_name)),
-        false,
-        true,
-    )
-    .await?;
+/// Deploys the JavaScript and TypeScript tools together and runs node, npm, npx and tsc as the
+/// `js-ts-behavior` agent and others.
+async fn check_js_ts_behaviour(
+    fixture: &ToolCallerFixture,
+    deps: &WorkerExecutorTestDependencies,
+    javascript_tools: &PrecompiledComponent,
+    typescript_tools: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let javascript = fixture.store_provider(deps, javascript_tools).await?;
+    let typescript = fixture.store_provider(deps, typescript_tools).await?;
     // A shell passes its current directory through PWD, so every tool starts where a script is.
-    for tool in javascript_metadata
+    for tool in javascript
+        .metadata
         .tools
         .iter()
-        .chain(&typescript_metadata.tools)
+        .chain(&typescript.metadata.tools)
     {
         let cwd = tool.commands.nodes[0]
             .body
@@ -3452,39 +3127,19 @@ async fn builtin_javascript_and_typescript_tools_run_in_sidecars_and_reconstruct
             tool.name()
         );
     }
-    let mut deployment = ToolDeployment::new(context.account_id, &javascript_component)
-        .tools(javascript_metadata.tools)
-        .bound_to("ToolStreamingCaller")
-        .build();
-    let typescript_deployment = ToolDeployment::new(context.account_id, &typescript_component)
-        .tools(typescript_metadata.tools)
-        .bound_to("ToolStreamingCaller")
-        .build();
-    deployment
-        .registered_tools
-        .extend(typescript_deployment.registered_tools);
-    for (owner, bindings) in typescript_deployment.tool_bindings {
-        deployment
-            .tool_bindings
-            .entry(owner)
-            .or_default()
-            .extend(bindings);
-    }
-    for bindings in deployment.tool_bindings.values_mut() {
-        for binding in bindings.values_mut() {
-            binding.filesystem_access = ToolFilesystemAccess::Allowed;
-        }
-    }
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(deployment),
+    let mut deployment = javascript.deployment(fixture.context.account_id, CALLER_AGENT_TYPE);
+    merge_deployment(
+        &mut deployment,
+        typescript.deployment(fixture.context.account_id, CALLER_AGENT_TYPE),
     );
+    set_filesystem_access(&mut deployment, ToolFilesystemAccess::Allowed);
+    fixture.deploy(deployment);
+    let executor = &fixture.executor;
+    let caller_component = &fixture.caller;
 
     let delayed_output = invoke_cli_tool(
-        &executor,
-        &caller_component,
+        executor,
+        caller_component,
         "node-delayed-output",
         "node",
         "/workspace",
@@ -3496,8 +3151,8 @@ async fn builtin_javascript_and_typescript_tools_run_in_sidecars_and_reconstruct
     assert!(delayed_output.stderr.is_empty());
 
     let immediate_exit = invoke_cli_tool(
-        &executor,
-        &caller_component,
+        executor,
+        caller_component,
         "node-immediate-exit",
         "node",
         "/workspace",
@@ -3510,8 +3165,8 @@ async fn builtin_javascript_and_typescript_tools_run_in_sidecars_and_reconstruct
 
     let behavior_agent = "js-ts-behavior";
     let npm_init = invoke_cli_tool(
-        &executor,
-        &caller_component,
+        executor,
+        caller_component,
         behavior_agent,
         "npm",
         "/workspace",
@@ -3525,8 +3180,8 @@ async fn builtin_javascript_and_typescript_tools_run_in_sidecars_and_reconstruct
         String::from_utf8_lossy(&npm_init.stderr)
     );
     let initialized = invoke_cli_tool(
-        &executor,
-        &caller_component,
+        executor,
+        caller_component,
         behavior_agent,
         "node",
         "/workspace",
@@ -3562,8 +3217,8 @@ fs.writeFileSync('valid.ts', 'const value: number = 42;\nconsole.log(value);\n')
 fs.writeFileSync('invalid.ts', 'const value: number = "wrong";\n');
 "##;
     let fixture = invoke_cli_tool(
-        &executor,
-        &caller_component,
+        executor,
+        caller_component,
         behavior_agent,
         "node",
         "/workspace",
@@ -3581,8 +3236,8 @@ fs.writeFileSync('invalid.ts', 'const value: number = "wrong";\n');
     assert!(fixture.stderr.is_empty());
 
     let npm_install = invoke_cli_tool(
-        &executor,
-        &caller_component,
+        executor,
+        caller_component,
         behavior_agent,
         "npm",
         "/workspace",
@@ -3605,8 +3260,8 @@ fs.writeFileSync('invalid.ts', 'const value: number = "wrong";\n');
     );
 
     let npm_script = invoke_cli_tool(
-        &executor,
-        &caller_component,
+        executor,
+        caller_component,
         behavior_agent,
         "npm",
         "/workspace",
@@ -3618,8 +3273,8 @@ fs.writeFileSync('invalid.ts', 'const value: number = "wrong";\n');
     assert!(npm_script.stderr.is_empty());
 
     let npm_invalid = invoke_cli_tool(
-        &executor,
-        &caller_component,
+        executor,
+        caller_component,
         behavior_agent,
         "npm",
         "/workspace",
@@ -3642,8 +3297,8 @@ fs.writeFileSync('invalid.ts', 'const value: number = "wrong";\n');
         .await
     });
     let npm_ping = invoke_cli_tool(
-        &executor,
-        &caller_component,
+        executor,
+        caller_component,
         "js-ts-npm-registry",
         "npm",
         "/workspace",
@@ -3658,11 +3313,11 @@ fs.writeFileSync('invalid.ts', 'const value: number = "wrong";\n');
         "{npm_ping_stderr}"
     );
 
-    exercise_npm_lifecycle_completion(&executor, &caller_component).await?;
+    exercise_npm_lifecycle_completion(executor, caller_component).await?;
 
     let npx = invoke_cli_tool(
-        &executor,
-        &caller_component,
+        executor,
+        caller_component,
         behavior_agent,
         "npx",
         "/workspace",
@@ -3674,8 +3329,8 @@ fs.writeFileSync('invalid.ts', 'const value: number = "wrong";\n');
     assert!(npx.stderr.is_empty());
 
     let tsc_success = invoke_cli_tool(
-        &executor,
-        &caller_component,
+        executor,
+        caller_component,
         behavior_agent,
         "tsc",
         "/workspace",
@@ -3694,8 +3349,8 @@ fs.writeFileSync('invalid.ts', 'const value: number = "wrong";\n');
     assert!(tsc_success.stdout.is_empty());
 
     let tsc_failure = invoke_cli_tool(
-        &executor,
-        &caller_component,
+        executor,
+        caller_component,
         behavior_agent,
         "tsc",
         "/workspace",
@@ -3708,8 +3363,8 @@ fs.writeFileSync('invalid.ts', 'const value: number = "wrong";\n');
     // The inspector facade completes synchronously. The compiler must stop at
     // its first exit instead of falling through to parse build flags again.
     let tsc_build_config = invoke_cli_tool(
-        &executor,
-        &caller_component,
+        executor,
+        caller_component,
         behavior_agent,
         "node",
         "/workspace",
@@ -3721,8 +3376,8 @@ fs.writeFileSync('invalid.ts', 'const value: number = "wrong";\n');
     .await?;
     assert_eq!(tsc_build_config.exit_code, 0);
     let tsc_build = invoke_cli_tool(
-        &executor,
-        &caller_component,
+        executor,
+        caller_component,
         behavior_agent,
         "tsc",
         "/workspace",
@@ -3742,8 +3397,8 @@ fs.writeFileSync('invalid.ts', 'const value: number = "wrong";\n');
     // Each invocation evaluates a fresh compiler, so incremental builds rely only on the build
     // information and output timestamps persisted by earlier invocations.
     let tsc_build_unchanged = invoke_cli_tool(
-        &executor,
-        &caller_component,
+        executor,
+        caller_component,
         behavior_agent,
         "tsc",
         "/workspace",
@@ -3767,8 +3422,8 @@ fs.writeFileSync('invalid.ts', 'const value: number = "wrong";\n');
         "{tsc_build_unchanged_stdout}"
     );
     let tsc_source_change = invoke_cli_tool(
-        &executor,
-        &caller_component,
+        executor,
+        caller_component,
         behavior_agent,
         "node",
         "/workspace",
@@ -3780,8 +3435,8 @@ fs.writeFileSync('invalid.ts', 'const value: number = "wrong";\n');
     .await?;
     assert_eq!(tsc_source_change.exit_code, 0);
     let tsc_build_changed = invoke_cli_tool(
-        &executor,
-        &caller_component,
+        executor,
+        caller_component,
         behavior_agent,
         "tsc",
         "/workspace",
@@ -3805,11 +3460,18 @@ fs.writeFileSync('invalid.ts', 'const value: number = "wrong";\n');
         "{tsc_build_changed_stdout}"
     );
 
-    drop(executor);
-    let executor = start_with_overrides(deps, &context, overrides).await?;
+    Ok(())
+}
+
+/// Reconstructs `js-ts-behavior` on a restarted executor and reads the compiled output.
+async fn check_reconstruction_after_restart(
+    executor: &TestWorkerExecutor,
+    caller_component: &ComponentDto,
+) -> anyhow::Result<()> {
+    let behavior_agent = "js-ts-behavior";
     let reconstructed = invoke_cli_tool(
-        &executor,
-        &caller_component,
+        executor,
+        caller_component,
         behavior_agent,
         "node",
         "/workspace",
@@ -3835,30 +3497,14 @@ async fn filesystem_tools_work_through_guest_invocation(
     #[tagged_as("filesystem_tools")] filesystem_tools: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    let executor = start_with_overrides(
+    let fixture = ToolCallerFixture::start(
         deps,
-        &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            ..Default::default()
-        },
+        last_unique_id,
+        caller,
+        TestExecutorOverrides::default(),
     )
     .await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
 
-    exercise_guest_invoked_filesystem_tools(
-        &executor,
-        deps,
-        &context,
-        &environment_state,
-        &caller_component,
-        filesystem_tools,
-    )
-    .await?;
+    exercise_guest_invoked_filesystem_tools(&fixture, deps, filesystem_tools).await?;
     Ok(())
 }

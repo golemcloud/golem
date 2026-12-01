@@ -153,6 +153,18 @@ pub(super) struct CliToolEvidence {
     pub(super) stderr: Vec<u8>,
 }
 
+impl CliToolEvidence {
+    /// `exit {exit_code}; stdout: {stdout}; stderr: {stderr}`, with both streams decoded lossily.
+    pub(super) fn describe(&self) -> String {
+        format!(
+            "exit {}; stdout: {}; stderr: {}",
+            self.exit_code,
+            String::from_utf8_lossy(&self.stdout),
+            String::from_utf8_lossy(&self.stderr),
+        )
+    }
+}
+
 #[derive(Debug, FromSchema)]
 pub(super) struct MoonBitDualOutputEvidence {
     pub(super) stdout: Vec<u8>,
@@ -204,6 +216,20 @@ pub(super) fn filesystem_tool_input(
             fields: fields.into_iter().map(|(_, _, value)| value).collect(),
         },
     )
+}
+
+/// A `string` field of [`filesystem_tool_input`].
+pub(super) fn string_input<'a>(name: &'a str, value: &str) -> (&'a str, SchemaType, SchemaValue) {
+    (
+        name,
+        SchemaType::string(),
+        SchemaValue::String(value.to_string()),
+    )
+}
+
+/// A `bool` field of [`filesystem_tool_input`].
+pub(super) fn bool_input(name: &str, value: bool) -> (&str, SchemaType, SchemaValue) {
+    (name, SchemaType::bool(), SchemaValue::Bool(value))
 }
 
 pub(super) fn filesystem_optional_line(line: Option<u64>) -> (SchemaType, SchemaValue) {
@@ -1489,5 +1515,133 @@ impl RustMiddleware {
             &self.metadata.tool_middlewares,
             occurrences,
         );
+    }
+}
+
+/// An executor over a fresh [`TestEnvironmentStateService`] and the stored caller component. It
+/// deploys nothing.
+pub(super) struct ToolCallerFixture {
+    pub(super) context: TestContext,
+    pub(super) environment_state: Arc<TestEnvironmentStateService>,
+    pub(super) executor: TestWorkerExecutor,
+    pub(super) caller: ComponentDto,
+}
+
+impl ToolCallerFixture {
+    /// Starts the executor with `overrides` and the fixture's environment state service, then
+    /// stores `caller`.
+    pub(super) async fn start(
+        deps: &WorkerExecutorTestDependencies,
+        last_unique_id: &LastUniqueId,
+        caller: &PrecompiledComponent,
+        overrides: TestExecutorOverrides,
+    ) -> anyhow::Result<Self> {
+        let context = TestContext::new(last_unique_id);
+        let environment_state = Arc::new(TestEnvironmentStateService::default());
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            overrides.with_environment_state(&environment_state),
+        )
+        .await?;
+        let caller = executor
+            .component_dep(&context.default_environment_id, caller)
+            .store()
+            .await?;
+        Ok(Self {
+            context,
+            environment_state,
+            executor,
+            caller,
+        })
+    }
+
+    /// Stores `provider`, then extracts its metadata.
+    pub(super) async fn store_provider(
+        &self,
+        deps: &WorkerExecutorTestDependencies,
+        provider: &PrecompiledComponent,
+    ) -> anyhow::Result<StoredToolProvider> {
+        let component = self
+            .executor
+            .component_dep(&self.context.default_environment_id, provider)
+            .store()
+            .await?;
+        let metadata = extracted_metadata(deps, &provider.wasm_name).await?;
+        Ok(StoredToolProvider {
+            component,
+            metadata,
+        })
+    }
+
+    /// Makes `deployment` the tool deployment of the caller component.
+    pub(super) fn deploy(&self, deployment: ToolDeploymentState) {
+        self.environment_state.set_tool_deployment(
+            self.context.default_environment_id,
+            self.caller.id,
+            self.caller.revision,
+            Some(deployment),
+        );
+    }
+}
+
+/// A stored tool provider component and its extracted metadata.
+pub(super) struct StoredToolProvider {
+    pub(super) component: ComponentDto,
+    pub(super) metadata: ExtractedComponentMetadata,
+}
+
+impl StoredToolProvider {
+    /// All tools of the provider, bound to `agent_type`.
+    pub(super) fn deployment(
+        &self,
+        account_id: AccountId,
+        agent_type: &str,
+    ) -> ToolDeploymentState {
+        ToolDeployment::new(account_id, &self.component)
+            .tools(self.metadata.tools.clone())
+            .bound_to(agent_type)
+            .build()
+    }
+}
+
+/// Sets the filesystem access of every tool binding of `deployment` to `access`.
+pub(super) fn set_filesystem_access(
+    deployment: &mut ToolDeploymentState,
+    access: ToolFilesystemAccess,
+) {
+    for bindings in deployment.tool_bindings.values_mut() {
+        for binding in bindings.values_mut() {
+            binding.filesystem_access = access;
+        }
+    }
+}
+
+/// Adds the registered tools and the tool bindings of `other` to `into`. An entry of `other`
+/// replaces an entry of `into` with the same key.
+pub(super) fn merge_deployment(into: &mut ToolDeploymentState, other: ToolDeploymentState) {
+    into.registered_tools.extend(other.registered_tools);
+    for (owner, bindings) in other.tool_bindings {
+        into.tool_bindings
+            .entry(owner)
+            .or_default()
+            .extend(bindings);
+    }
+}
+
+/// Awaits `call` for at most [`SETTLE_TIMEOUT`]. On a timeout, fails with `what` and the active
+/// entity metadata of `owner`.
+pub(super) async fn report_active_on_timeout<T>(
+    executor: &TestWorkerExecutor,
+    owner: &OwnedAgentId,
+    what: &str,
+    call: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    match tokio::time::timeout(SETTLE_TIMEOUT, call).await {
+        Ok(result) => result,
+        Err(_) => {
+            let active = executor.active_entity_metadata(owner).await;
+            anyhow::bail!("{what} timed out; active metadata: {active:#?}")
+        }
     }
 }
