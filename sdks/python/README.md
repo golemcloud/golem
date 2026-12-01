@@ -152,7 +152,7 @@ bytes in any directory and at any time.
 that names the file or the version, when:
 
 - a file does not match the wheel's `RECORD`, `RECORD` lists a missing file or
-  misses a file, or a path is not a plain relative path inside the wheel;
+  misses a file, or a path is not a portable relative path inside the wheel;
 - the wheel's version is not the assembler's version;
 - the prepared assets fail their own checks: a blob does not match its
   digest or the manifest, or the assets were prepared for another manifest

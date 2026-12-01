@@ -211,9 +211,9 @@ async fn read_files(wheel: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
             .await
             .with_context(|| format!("cannot read `{name}`"))?;
         // Names that differ only in case extract to one file on
-        // case-insensitive file systems.
+        // case-insensitive file systems; `is_safe` admits only ASCII names.
         ensure!(
-            folded.insert(name.to_lowercase()),
+            folded.insert(name.to_ascii_lowercase()),
             "the wheel contains `{name}` twice, ignoring case"
         );
         files.insert(name, bytes);
@@ -221,14 +221,26 @@ async fn read_files(wheel: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
     Ok(files)
 }
 
-/// A plain relative path on every host: names such as `golem/./x.py` or
-/// `golem//x.py` would bypass the duplicate check and extract to the same
-/// file, and a segment such as `C:` is a drive on Windows.
+/// A relative path of portable file names, so that no two names extract to
+/// one file and no name leaves the directory on Linux, macOS or Windows.
+/// Every segment uses ASCII letters, digits and `._+-`, starts with a letter,
+/// a digit or `_`, does not end in `.` and is not a Windows device name. This
+/// excludes `.`, `..`, empty segments, drives such as `C:`, 8.3 short names
+/// such as `x~1.py` and names that Windows trims, such as `x.py.`.
 fn is_safe(name: &str) -> bool {
-    !name.contains(['\\', ':'])
-        && name
-            .split('/')
-            .all(|part| !part.is_empty() && part != "." && part != "..")
+    name.split('/').all(|part| {
+        let stem = part.split('.').next().unwrap_or(part).to_ascii_uppercase();
+        let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || (stem.len() == 4
+                && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                && stem.as_bytes()[3].is_ascii_digit());
+        part.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c))
+            && !part.ends_with('.')
+            && !device
+    })
 }
 
 fn dist_info(files: &BTreeMap<String, Vec<u8>>) -> Result<String> {
@@ -341,7 +353,14 @@ mod tests {
 
     #[test]
     fn unsafe_paths() {
-        for safe in ["golem/__init__.py", "golem_py_sdk-0.0.0.dist-info/RECORD"] {
+        for safe in [
+            "golem/__init__.py",
+            "golem/py.typed",
+            "golem_py_sdk-0.0.0.dist-info/RECORD",
+            "golem_py_sdk-1.6.4rc2+build.1.dist-info/METADATA",
+            "golem/_prepared/blobs/0a1b2c",
+            "golem/console.py",
+        ] {
             assert!(is_safe(safe), "{safe}");
         }
         for unsafe_ in [
@@ -354,6 +373,15 @@ mod tests {
             "golem//x.py",
             "golem/_prepared/C:/x",
             "golem/_prepared/C:x",
+            "golem/x.py.",
+            "golem/x.py ",
+            "golem/_regist~1.py",
+            "golem/NUL",
+            "golem/con.txt",
+            "golem/COM1.py",
+            "golem/lpt9",
+            "golem/é.py",
+            ".dist-info/RECORD",
         ] {
             assert!(!is_safe(unsafe_), "{unsafe_}");
         }
