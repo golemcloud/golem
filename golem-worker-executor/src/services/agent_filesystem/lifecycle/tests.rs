@@ -2230,6 +2230,54 @@ async fn terminal_file_read_failure_invalidates_generation_handle() {
     delete(seal(filesystem)).await.unwrap();
 }
 
+/// An external listing runs beside invocations, so an entry can be removed between the read of
+/// the directory and the read of its attributes: the listing leaves the entry out instead of
+/// failing.
+#[test]
+#[timeout("5s")]
+async fn a_listing_leaves_out_an_entry_removed_while_it_lists() {
+    let (filesystem, control, _) = resident(Err(unsupported_allocation())).await;
+    let generation_handle = resident_generation_handle(&filesystem);
+    control.push_get_attributes(Ok(sandbox_attributes(SandboxObjectKind::Directory)));
+    control.push_open(Ok(SandboxHandle::scripted_directory(22)));
+    control.push_read_directory(Ok(vec![
+        crate::filesystem::sandbox::SandboxDirectoryEntry {
+            name: "removed".into(),
+            kind: SandboxObjectKind::File,
+        },
+        crate::filesystem::sandbox::SandboxDirectoryEntry {
+            name: "kept".into(),
+            kind: SandboxObjectKind::File,
+        },
+    ]));
+    control.push_get_attributes(Err(sandbox_error(
+        "get attributes",
+        std::io::ErrorKind::NotFound,
+    )));
+    control.push_get_attributes(Ok(sandbox_attributes(SandboxObjectKind::File)));
+    control.push_close(Ok(()));
+
+    let listed = crate::durable_host::get_file_system_node(
+        &generation_handle,
+        &golem_common::model::component::CanonicalFilePath::from_abs_str("/").unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let golem_service_base::model::GetFileSystemNodeResult::Ok(nodes) = listed else {
+        panic!("the listing of a directory lists its entries: {listed:?}");
+    };
+    assert_eq!(
+        nodes
+            .iter()
+            .map(|node| node.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["kept"]
+    );
+    control.push_delete_and_verify(Ok(()));
+    delete(seal(filesystem)).await.unwrap();
+}
+
 #[test]
 #[timeout("5s")]
 async fn terminal_attribute_query_failure_invalidates_generation_handle() {
@@ -10237,9 +10285,8 @@ async fn interrupted_guest_observation_retains_started_call_and_drain() {
         call,
     ));
     gate.wait_started().await;
-    let kind = golem_service_base::error::worker_executor::InterruptKind::Suspend(
-        golem_common::model::Timestamp::now_utc(),
-    );
+    let kind =
+        golem_common::model::InterruptKind::Suspend(golem_common::model::Timestamp::now_utc());
     stop.send(kind).unwrap();
     assert_eq!(observer.await.unwrap().unwrap_err(), kind);
     drop(node);

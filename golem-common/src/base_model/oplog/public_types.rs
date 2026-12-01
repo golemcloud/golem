@@ -14,8 +14,8 @@
 
 use crate::base_model::caller::PublicCaller;
 use crate::base_model::card::{CardHolder, CardId, PublicCardHolder, StoredCard};
+use crate::base_model::component::PluginInstallationId;
 use crate::base_model::component::{ComponentRevision, PluginPriority};
-use crate::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
 use crate::base_model::invocation_context::{SpanId, TraceId};
 use crate::base_model::oplog::PublicOplogEntry;
 use crate::base_model::oplog::public_oplog_entry::{Deserialize, Serialize};
@@ -623,7 +623,8 @@ impl PublicOplogEntryAttribution {
 #[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
 #[serde(rename_all = "camelCase")]
 pub struct PluginInstallationDescription {
-    pub environment_plugin_grant_id: EnvironmentPluginGrantId,
+    pub installation_id: PluginInstallationId,
+    pub installation_name: String,
     pub plugin_priority: PluginPriority,
     pub plugin_name: String,
     pub plugin_version: String,

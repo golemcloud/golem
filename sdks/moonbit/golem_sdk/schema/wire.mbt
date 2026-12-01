@@ -855,6 +855,25 @@ pub impl IntoWire for Uuid with fn append_wire(self, encoder) {
 }
 
 ///|
+pub impl IntoWire for Json with fn append_wire(self, encoder) {
+  validate_json_depth(self) catch {
+    error => raise WireError::Invalid(repr(error))
+  }
+  encoder.push(@types.SchemaValueNode::JsonValue(self.stringify()))
+}
+
+///|
+pub impl FromWire for Json with fn read_wire(tree, index) {
+  match wire_node(tree, index) {
+    @types.SchemaValueNode::JsonValue(text) =>
+      parse_json_value(text) catch {
+        error => raise WireError::Invalid(repr(error))
+      }
+    _ => raise WireError::Invalid("expected JSON value")
+  }
+}
+
+///|
 pub impl FromWire for Uuid with fn read_wire(tree, index) {
   match wire_node(tree, index) {
     @types.SchemaValueNode::UuidValue(value) => Uuid::from_wit(value)

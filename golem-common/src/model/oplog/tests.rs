@@ -19,7 +19,7 @@ use crate::base_model::caller::{
     Caller, ClaimVisibility, Claims, Pair, Principal, PublicCaller, PublicClaims, PublicPrincipal,
     PublicUserPrincipal, UserPrincipal,
 };
-use crate::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
+use crate::base_model::component::PluginInstallationId;
 use crate::model::card::{
     AccountCardHolder, AgentCardHolder, ApplicationCardHolder, Card, CardHolder, CardId,
     InvocationWalletPin, PublicInvocationWalletPin, WalletVersionToken,
@@ -38,11 +38,12 @@ use crate::model::oplog::public_oplog_entry::{
     CardInstalledParams, CardRevokedCascadeParams, CardRevokedParams, CardTransferConfirmedParams,
     CardTransferStartedParams, CardTransferredParams, CommittedRemoteTransactionParams,
     CreateParams, CreateResourceParams, DeactivatePluginParams, DropResourceParams, EndParams,
-    ErrorParams, ExitedParams, FailedUpdateParams, GrowMemoryParams, InterruptedParams, JumpParams,
-    LogParams, PendingAgentInvocationParams, PendingUpdateParams, PreCommitRemoteTransactionParams,
-    PreRollbackRemoteTransactionParams, RemoveRetryPolicyParams, RestartParams, ResumedParams,
-    RevertParams, RolledBackRemoteTransactionParams, SetRetryPolicyParams, SnapshotConfirmedParams,
-    SnapshotParams, SpanClosedParams, StartParams, SuccessfulUpdateParams, SuspendParams,
+    ErrorParams, ExitedParams, FailedUpdateParams, FilesystemOrderingPointParams, GrowMemoryParams,
+    InterruptedParams, LogParams, PendingAgentInvocationParams, PendingUpdateParams,
+    PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams, RemoveRetryPolicyParams,
+    RestartParams, ResumedParams, RevertParams, RolledBackRemoteTransactionParams,
+    SetRetryPolicyParams, SnapshotConfirmedParams, SnapshotParams, SpanClosedParams, StartParams,
+    SuccessfulUpdateParams, SuspendParams,
 };
 use crate::model::oplog::{
     AgentInitializationParameters, AgentInvocationOutputParameters,
@@ -127,7 +128,6 @@ fn durable_function_type_contract() {
             function_name: HostFunctionName::Custom("operation".to_string()),
             invocation_id: None,
             observational_owner: None,
-            driver: None,
             request: None,
             durable_function_type: function_type,
             span_started: None,
@@ -179,7 +179,6 @@ fn start_desert_roundtrip() {
         function_name: HostFunctionName::Custom("operation".to_string()),
         invocation_id: Some(DurableInvocationId::new(OplogIndex::from_u64(300_000), 129)),
         observational_owner: Some(OplogIndex::from_u64(6)),
-        driver: Some(OplogIndex::from_u64(5)),
         request: None,
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: Some(Box::new(SpanStarted {
@@ -276,9 +275,9 @@ fn log_trace_context_binary_and_raw_protobuf_roundtrip() {
 fn durable_stream_summaries_binary_and_raw_protobuf_roundtrip_without_cached_payloads() {
     use crate::model::durable_stream::{
         LocalStreamId, StreamItemsPayload, StreamItemsRecord, StreamOffset,
-        StreamRegistrationInvocation, StreamSessionFinishedRecord,
-        StreamSessionInvocationResultRecord, StreamSessionRecord, StreamTerminal,
-        StreamTerminalAuthor, StreamTerminalOrigin, StreamTerminalRecord,
+        StreamRegistrationInvocation, StreamSessionFinishedRecord, StreamSessionRecord,
+        StreamSessionRemoteResultRecord, StreamTerminal, StreamTerminalAuthor,
+        StreamTerminalOrigin, StreamTerminalRecord,
     };
     use crate::model::oplog::PayloadId;
     use crate::model::oplog::raw_types::{
@@ -321,15 +320,14 @@ fn durable_stream_summaries_binary_and_raw_protobuf_roundtrip_without_cached_pay
     let failed_session = StreamSessionRecord::Finished(StreamSessionFinishedRecord {
         format_version: 1,
         session_key: session_key.clone(),
-        result: Err(vec![8]),
+        result: Err(crate::model::durable_stream::SessionFailure::Invocation),
     });
-    let session_result =
-        StreamSessionRecord::InvocationResult(StreamSessionInvocationResultRecord {
-            format_version: 1,
-            session_key: session_key.clone(),
-            result: vec![7],
-            stream_mappings: vec![],
-        });
+    let session_result = StreamSessionRecord::RemoteResult(StreamSessionRemoteResultRecord {
+        format_version: 1,
+        session_key: session_key.clone(),
+        result: vec![7],
+        stream_mappings: vec![],
+    });
     let session_cancellation = StreamSessionRecord::CancelRequested(
         crate::model::durable_stream::StreamSessionCancelRequestedRecord {
             format_version: 1,
@@ -470,6 +468,101 @@ fn durable_stream_summaries_binary_and_raw_protobuf_roundtrip_without_cached_pay
                 entry.clone().try_into().unwrap();
             assert_eq!(OplogEntry::try_from(proto).unwrap(), entry);
         }
+    }
+}
+
+#[test]
+fn session_failure_binary_schema_and_raw_public_protobuf_roundtrip() {
+    use crate::model::InterruptKind;
+    use crate::model::durable_stream::{
+        SessionFailure, StreamRegistrationInvocation, StreamSessionFinishedRecord,
+        StreamSessionRecord,
+    };
+    use crate::model::oplog::public_oplog_entry::StreamSessionParams;
+    use crate::model::oplog::raw_types::DurableStreamEventSummary;
+    use crate::schema::wit::{decode_typed, encode_typed};
+    use crate::schema::{FromSchema, IntoSchema};
+
+    let timestamp: Timestamp = "2026-11-26T19:23:41.123Z".parse().unwrap();
+    let causes = [
+        SessionFailure::Invocation,
+        SessionFailure::Interrupted(InterruptKind::Interrupt(timestamp)),
+        SessionFailure::Interrupted(InterruptKind::Restart),
+        SessionFailure::Interrupted(InterruptKind::Suspend(timestamp)),
+        SessionFailure::Interrupted(InterruptKind::Jump),
+        SessionFailure::Interrupted(InterruptKind::EntityCancellation),
+        SessionFailure::Interrupted(InterruptKind::ShardLost),
+        SessionFailure::Protocol("input 7 ended before item 19 — invalid frame".into()),
+    ];
+    // Invocation has no payload in the schema, unlike Protocol, whose text exists only here.
+    assert_eq!(
+        causes[0].to_value(),
+        SchemaValue::Variant(VariantValuePayload {
+            case: 0,
+            payload: None,
+        })
+    );
+    let precise_timestamp = "2026-11-26T19:23:41.123456789Z".parse().unwrap();
+    for kind in [
+        InterruptKind::Interrupt(precise_timestamp),
+        InterruptKind::Suspend(precise_timestamp),
+    ] {
+        let original = SessionFailure::Interrupted(kind);
+        assert_eq!(
+            SessionFailure::from_value(&original.to_value()).unwrap(),
+            original
+        );
+    }
+    for cause in causes {
+        let record = StreamSessionRecord::Finished(StreamSessionFinishedRecord {
+            format_version: 1,
+            session_key: StreamRegistrationInvocation::Local(crate::model::InvocationId::new()),
+            result: Err(cause),
+        });
+        let bytes = crate::serialization::serialize(&record).unwrap();
+        assert_eq!(
+            crate::serialization::deserialize::<StreamSessionRecord>(&bytes).unwrap(),
+            record
+        );
+        let typed = record.clone().into_typed_schema_value().unwrap();
+        let wire = encode_typed(&typed).unwrap();
+        let decoded = decode_typed(&wire).unwrap();
+        assert_eq!(
+            StreamSessionRecord::from_value(decoded.value()).unwrap(),
+            record
+        );
+
+        let public = PublicOplogEntry::StreamSession(StreamSessionParams {
+            timestamp,
+            record: typed,
+        });
+        let proto: golem_api_grpc::proto::golem::worker::OplogEntry =
+            public.clone().try_into().unwrap();
+        assert_eq!(PublicOplogEntry::try_from(proto).unwrap(), public);
+        let super::OplogEnrichmentEntry::Other(raw) =
+            super::OplogEnrichmentEntry::try_from(public).unwrap()
+        else {
+            panic!("expected a stream session record");
+        };
+        let expected = OplogEntry::StreamSession {
+            timestamp,
+            entity_parent_start_index: None,
+            record: OplogPayload::Inline(Box::new(record.clone())),
+            summary: DurableStreamEventSummary::session(&record),
+        };
+        assert_eq!(raw, expected);
+        let raw = OplogEntry::StreamSession {
+            timestamp,
+            entity_parent_start_index: None,
+            record: OplogPayload::SerializedInline {
+                bytes,
+                cached: None,
+            },
+            summary: DurableStreamEventSummary::session(&record),
+        };
+        let proto: golem_api_grpc::proto::golem::worker::RawOplogEntry =
+            raw.clone().try_into().unwrap();
+        assert_eq!(OplogEntry::try_from(proto).unwrap(), raw);
     }
 }
 
@@ -640,7 +733,6 @@ fn observational_start_public_protobuf_roundtrip() {
         function_name: "wasi:http/outgoing-handler::handle".to_string(),
         invocation_id: None,
         observational_owner: Some(owner),
-        driver: None,
         request: None,
         durable_function_type: PublicDurableFunctionType::WriteRemote(Empty {}),
         span_started: None,
@@ -652,32 +744,6 @@ fn observational_start_public_protobuf_roundtrip() {
 }
 
 #[test]
-fn driven_start_public_protobuf_and_json_roundtrip() {
-    let entry = PublicOplogEntry::Start(StartParams {
-        timestamp: Timestamp::now_utc().rounded(),
-        parent_start_index: Some(OplogIndex::from_u64(12)),
-        function_name: "wasi:http/types::incoming-body::read".to_string(),
-        invocation_id: Some(DurableInvocationId::new(OplogIndex::from_u64(10), 2)),
-        observational_owner: None,
-        driver: Some(OplogIndex::from_u64(21)),
-        request: None,
-        durable_function_type: PublicDurableFunctionType::ReadRemote(Empty {}),
-        span_started: None,
-        denial: None,
-    });
-
-    let proto: golem_api_grpc::proto::golem::worker::OplogEntry = entry.clone().try_into().unwrap();
-    assert_eq!(PublicOplogEntry::try_from(proto).unwrap(), entry);
-
-    let json = serde_json::to_value(&entry).unwrap();
-    assert_eq!(json["driver"], serde_json::json!(21));
-    assert_eq!(
-        serde_json::from_value::<PublicOplogEntry>(json).unwrap(),
-        entry
-    );
-}
-
-#[test]
 fn denied_start_public_protobuf_roundtrip() {
     let entry = PublicOplogEntry::Start(StartParams {
         timestamp: Timestamp::now_utc().rounded(),
@@ -685,7 +751,6 @@ fn denied_start_public_protobuf_roundtrip() {
         function_name: "keyvalue::eventual::set".to_string(),
         invocation_id: None,
         observational_owner: None,
-        driver: None,
         request: None,
         durable_function_type: PublicDurableFunctionType::WriteRemote(Empty {}),
         span_started: None,
@@ -734,6 +799,7 @@ fn entity_attribution_public_protobuf_and_json_roundtrip() {
         entry: PublicOplogEntry::RemoveRetryPolicy(RemoveRetryPolicyParams {
             timestamp: Timestamp::now_utc().rounded(),
             name: "policy".to_string(),
+            invocation_id: None,
         }),
     };
 
@@ -784,7 +850,11 @@ fn entity_attribution_public_protobuf_rejects_invalid_start_index() {
 fn entity_attribution_raw_protobuf_roundtrip() {
     let parent_start_index = Some(OplogIndex::from_u64(17));
     let entries = vec![
-        OplogEntry::remove_retry_policy(parent_start_index, "policy".to_string()),
+        OplogEntry::remove_retry_policy(
+            parent_start_index,
+            Some(DurableInvocationId::new(OplogIndex::from_u64(9), 2)),
+            "policy".to_string(),
+        ),
         OplogEntry::Log {
             timestamp: Timestamp::now_utc().rounded(),
             parent_start_index,
@@ -802,7 +872,7 @@ fn entity_attribution_raw_protobuf_roundtrip() {
     }
 
     let mut invalid: golem_api_grpc::proto::golem::worker::RawOplogEntry =
-        OplogEntry::remove_retry_policy(parent_start_index, "policy".to_string())
+        OplogEntry::remove_retry_policy(parent_start_index, None, "policy".to_string())
             .try_into()
             .unwrap();
     invalid.entity_parent_start_index = Some(0);
@@ -890,7 +960,8 @@ fn create_serialization_poem_serde_equivalence() {
         component_size: 100_000_000,
         initial_total_linear_memory_size: 200_000_000,
         initial_active_plugins: BTreeSet::from_iter(vec![PluginInstallationDescription {
-            environment_plugin_grant_id: EnvironmentPluginGrantId::new(),
+            installation_id: PluginInstallationId::new(),
+            installation_name: "test-installation".to_string(),
             plugin_priority: PluginPriority(0),
             plugin_name: "plugin1".to_string(),
             plugin_version: "1".to_string(),
@@ -906,6 +977,7 @@ fn create_serialization_poem_serde_equivalence() {
         crate::model::agent::OwnerKind::ComponentAgent,
         crate::model::agent::OwnerKind::EphemeralExternalTool,
         crate::model::agent::OwnerKind::OplogProcessor,
+        crate::model::agent::OwnerKind::StandaloneTool,
     ] {
         let mut entry = entry.clone();
         let PublicOplogEntry::Create(parameters) = &mut entry else {
@@ -929,7 +1001,7 @@ fn create_serialization_poem_serde_equivalence() {
             unreachable!()
         };
         assert_eq!(create.owner_kind, i32::from(owner_kind));
-        create.owner_kind = 3;
+        create.owner_kind = i32::MAX;
         assert!(super::OplogEnrichmentEntry::try_from(proto).is_err());
     }
     let proto: golem_api_grpc::proto::golem::worker::OplogEntry = entry.clone().try_into().unwrap();
@@ -1088,7 +1160,7 @@ fn authoritative_create_roundtrips_independent_identity_and_optional_keys() {
                     unreachable!()
                 };
                 assert_eq!(create.owner_kind, i32::from(owner_kind));
-                create.owner_kind = 3;
+                create.owner_kind = i32::MAX;
                 assert!(OplogEntry::try_from(proto).is_err());
             }
             let Some(golem_api_grpc::proto::golem::worker::raw_oplog_entry::Entry::Create(create)) =
@@ -1142,7 +1214,6 @@ fn start_serialization_poem_serde_equivalence() {
         function_name: "test".to_string(),
         invocation_id: None,
         observational_owner: Some(OplogIndex::from_u64(7)),
-        driver: None,
         request: Some(typed(
             SchemaType::string(),
             SchemaValue::String("test".to_string()),
@@ -1164,7 +1235,6 @@ fn start_with_span_serialization_poem_serde_equivalence() {
         function_name: "rpc".to_string(),
         invocation_id: None,
         observational_owner: None,
-        driver: None,
         request: None,
         durable_function_type: PublicDurableFunctionType::ReadRemote(Empty {}),
         span_started: Some(PublicSpanStarted {
@@ -1230,7 +1300,6 @@ fn start_with_handle_serialization_poem_serde_equivalence() {
         function_name: "golem:rpc/wasm-rpc.{invoke-and-await}".to_string(),
         invocation_id: None,
         observational_owner: None,
-        driver: None,
         request: Some(typed(
             SchemaType::record(vec![
                 nf("uri", SchemaType::string()),
@@ -1260,7 +1329,6 @@ fn start_with_complex_values_serialization_poem_serde_equivalence() {
         function_name: "wasi:keyvalue/store.{get}".to_string(),
         invocation_id: None,
         observational_owner: None,
-        driver: None,
         request: Some(typed(
             SchemaType::record(vec![
                 nf("name", SchemaType::string()),
@@ -1343,7 +1411,6 @@ fn matcher_matches_payload_less_variant_case_name() {
         function_name: "test".to_string(),
         invocation_id: None,
         observational_owner: None,
-        driver: None,
         request: Some(typed(
             SchemaType::variant(vec![vc("none", None), vc("some", Some(SchemaType::u32()))]),
             SchemaValue::Variant(VariantValuePayload {
@@ -1368,7 +1435,6 @@ fn matcher_matches_variant_payload_under_case_path() {
         function_name: "test".to_string(),
         invocation_id: None,
         observational_owner: None,
-        driver: None,
         request: Some(typed(
             SchemaType::variant(vec![vc("none", None), vc("some", Some(SchemaType::u32()))]),
             SchemaValue::Variant(VariantValuePayload {
@@ -1401,7 +1467,6 @@ fn matcher_matches_secret_reveal_request_payload() {
         function_name: "golem::secrets::reveal".to_string(),
         invocation_id: None,
         observational_owner: None,
-        driver: None,
         request: Some(request),
         durable_function_type: PublicDurableFunctionType::ReadRemote(Empty {}),
         span_started: None,
@@ -1427,7 +1492,6 @@ fn matcher_matches_span_started_trace_context() {
         function_name: "rpc".into(),
         invocation_id: None,
         observational_owner: None,
-        driver: None,
         request: None,
         durable_function_type: PublicDurableFunctionType::ReadRemote(Empty {}),
         span_started: Some(PublicSpanStarted {
@@ -1831,20 +1895,6 @@ fn agent_invocation_settled_is_a_hint_and_roundtrips() {
 }
 
 #[test]
-fn jump_serialization_poem_serde_equivalence() {
-    let entry = PublicOplogEntry::Jump(JumpParams {
-        timestamp: Timestamp::now_utc().rounded(),
-        jump: OplogRegion {
-            start: OplogIndex::from_u64(1),
-            end: OplogIndex::from_u64(2),
-        },
-    });
-    let serialized = entry.to_json_string();
-    let deserialized: PublicOplogEntry = serde_json::from_str(&serialized).unwrap();
-    assert_eq!(entry, deserialized);
-}
-
-#[test]
 fn interrupted_serialization_poem_serde_equivalence() {
     let entry = PublicOplogEntry::Interrupted(InterruptedParams {
         timestamp: Timestamp::now_utc().rounded(),
@@ -2025,7 +2075,8 @@ fn successful_update_serialization_poem_serde_equivalence() {
         target_revision: ComponentRevision::new(1).unwrap(),
         new_component_size: 100_000_000,
         new_active_plugins: BTreeSet::from_iter(vec![PluginInstallationDescription {
-            environment_plugin_grant_id: EnvironmentPluginGrantId::new(),
+            installation_id: PluginInstallationId::new(),
+            installation_name: "test-installation".to_string(),
             plugin_priority: PluginPriority(0),
             plugin_name: "plugin1".to_string(),
             plugin_version: "1".to_string(),
@@ -2352,22 +2403,40 @@ fn request_entries_keep_their_operation_outside_the_payload() {
 
 #[test]
 fn invocation_terminals_carry_their_invocation_id_through_raw_roundtrips() {
-    use crate::model::oplog::AgentError;
+    use crate::model::oplog::{AgentError, FinishedResult, ReturnedValue};
 
     let finished = OplogEntry::AgentInvocationFinished {
         timestamp: Timestamp::from(1_000),
         invocation_id: Uuid::from_u128(0x0123456789abcdef_fedcba9876543211).into(),
-        result: OplogPayload::SerializedInline {
+        result: crate::model::oplog::FinishedResult::Payload(OplogPayload::SerializedInline {
             bytes: crate::serialization::serialize(
                 &crate::model::AgentInvocationResult::AgentInitialization,
             )
             .unwrap(),
             cached: None,
-        },
+        }),
         method_name: None,
         consumed_fuel: 7,
         component_revision: ComponentRevision::INITIAL,
         awaits_settlement: true,
+    };
+    let mut referring = finished.clone();
+    if let OplogEntry::AgentInvocationFinished { result, .. } = &mut referring {
+        *result = FinishedResult::Returned(OplogIndex::from_u64(19));
+    }
+    let returned = OplogEntry::AgentInvocationReturned {
+        timestamp: Timestamp::from(900),
+        invocation_id: Uuid::from_u128(0x0123456789abcdef_fedcba9876543211).into(),
+        result: OplogPayload::SerializedInline {
+            bytes: crate::serialization::serialize(&ReturnedValue {
+                value: vec![1, 7, 42],
+                stream_bindings: vec![],
+            })
+            .unwrap(),
+            cached: None,
+        },
+        method_name: Some("stream-result".into()),
+        component_revision: ComponentRevision::INITIAL,
     };
     let invocation_error = OplogEntry::Error {
         timestamp: Timestamp::from(2_000),
@@ -2392,7 +2461,13 @@ fn invocation_terminals_carry_their_invocation_id_through_raw_roundtrips() {
         retrying_start_index: None,
     };
 
-    for entry in [finished, invocation_error, recovery_error] {
+    for entry in [
+        returned,
+        finished,
+        referring,
+        invocation_error,
+        recovery_error,
+    ] {
         let bytes = crate::serialization::serialize(&entry).unwrap();
         let decoded: OplogEntry = crate::serialization::deserialize(&bytes).unwrap();
         assert_eq!(decoded, entry);
@@ -2424,6 +2499,21 @@ fn raw_recovery_error_naming_an_invocation_is_rejected() {
 
 #[test]
 fn invocation_terminals_carry_their_invocation_id_through_public_roundtrips() {
+    use golem_schema::IntoTypedSchemaValue;
+    let returned = PublicOplogEntry::AgentInvocationReturned(
+        crate::model::oplog::public_oplog_entry::AgentInvocationReturnedParams {
+            timestamp: Timestamp::from(900),
+            invocation_id: Uuid::from_u128(0x0123456789abcdef_fedcba9876543211).into(),
+            result: crate::model::oplog::ReturnedValue {
+                value: vec![1, 7, 42],
+                stream_bindings: vec![],
+            }
+            .into_typed_schema_value()
+            .unwrap(),
+            method_name: Some("stream-result".into()),
+            component_revision: ComponentRevision::INITIAL,
+        },
+    );
     let finished = PublicOplogEntry::AgentInvocationFinished(AgentInvocationFinishedParams {
         timestamp: Timestamp::now_utc().rounded(),
         invocation_id: Uuid::from_u128(0x0123456789abcdef_fedcba9876543211).into(),
@@ -2468,7 +2558,7 @@ fn invocation_terminals_carry_their_invocation_id_through_public_roundtrips() {
         retrying_start_index: None,
     });
 
-    for entry in [finished, invocation_error, recovery_error] {
+    for entry in [returned, finished, invocation_error, recovery_error] {
         let proto: golem_api_grpc::proto::golem::worker::OplogEntry =
             entry.clone().try_into().unwrap();
         let decoded: PublicOplogEntry = proto.try_into().unwrap();
@@ -2500,7 +2590,8 @@ fn activate_plugin_serialization_poem_serde_equivalence() {
     let entry = PublicOplogEntry::ActivatePlugin(ActivatePluginParams {
         timestamp: Timestamp::now_utc().rounded(),
         plugin: PluginInstallationDescription {
-            environment_plugin_grant_id: EnvironmentPluginGrantId::new(),
+            installation_id: PluginInstallationId::new(),
+            installation_name: "test-installation".to_string(),
             plugin_priority: PluginPriority(1),
             plugin_name: "my-plugin".to_string(),
             plugin_version: "1.0.0".to_string(),
@@ -2517,7 +2608,8 @@ fn deactivate_plugin_serialization_poem_serde_equivalence() {
     let entry = PublicOplogEntry::DeactivatePlugin(DeactivatePluginParams {
         timestamp: Timestamp::now_utc().rounded(),
         plugin: PluginInstallationDescription {
-            environment_plugin_grant_id: EnvironmentPluginGrantId::new(),
+            installation_id: PluginInstallationId::new(),
+            installation_name: "test-installation".to_string(),
             plugin_priority: PluginPriority(2),
             plugin_name: "my-plugin".to_string(),
             plugin_version: "2.0.0".to_string(),
@@ -2985,6 +3077,44 @@ fn span_closed_is_a_hint_and_roundtrips() {
             other => panic!("expected span closed entry, got {other:?}"),
         }
     }
+}
+
+#[test]
+fn filesystem_ordering_point_is_a_hint_and_roundtrips() {
+    let timestamp = Timestamp::now_utc().rounded();
+    let raw = OplogEntry::FilesystemOrderingPoint {
+        timestamp,
+        anchor: OplogIndex::from_u64(7),
+        point: 3,
+    };
+    assert!(raw.is_hint());
+
+    let bytes = crate::serialization::serialize(&raw).unwrap();
+    let decoded = crate::serialization::deserialize::<OplogEntry>(&bytes).unwrap();
+    assert_eq!(decoded, raw);
+    let proto: golem_api_grpc::proto::golem::worker::RawOplogEntry =
+        raw.clone().try_into().unwrap();
+    assert_eq!(OplogEntry::try_from(proto).unwrap(), raw);
+
+    let public = PublicOplogEntry::FilesystemOrderingPoint(FilesystemOrderingPointParams {
+        timestamp,
+        anchor: OplogIndex::from_u64(7),
+        point: 3,
+    });
+    let json: PublicOplogEntry = serde_json::from_str(&public.to_json_string()).unwrap();
+    assert_eq!(json, public);
+    let proto: golem_api_grpc::proto::golem::worker::OplogEntry =
+        public.clone().try_into().unwrap();
+    assert_eq!(PublicOplogEntry::try_from(proto).unwrap(), public);
+    assert!(public.matches(&Query::Term {
+        value: "filesystem-ordering-point".to_string(),
+    }));
+    let super::OplogEnrichmentEntry::Other(projected) =
+        super::OplogEnrichmentEntry::try_from(public).unwrap()
+    else {
+        panic!("expected non-Create projection");
+    };
+    assert_eq!(projected, raw);
 }
 
 #[test]
@@ -3541,6 +3671,7 @@ fn set_retry_policy_serialization_poem_serde_equivalence() {
     let entry = PublicOplogEntry::SetRetryPolicy(SetRetryPolicyParams {
         timestamp: Timestamp::now_utc().rounded(),
         policy: PublicNamedRetryPolicy::from(named_policy),
+        invocation_id: None,
     });
     let serialized = entry.to_json_string();
     let deserialized: PublicOplogEntry = serde_json::from_str(&serialized).unwrap();
@@ -3552,6 +3683,7 @@ fn remove_retry_policy_serialization_poem_serde_equivalence() {
     let entry = PublicOplogEntry::RemoveRetryPolicy(RemoveRetryPolicyParams {
         timestamp: Timestamp::now_utc().rounded(),
         name: "http-transient".to_string(),
+        invocation_id: None,
     });
     let serialized = entry.to_json_string();
     let deserialized: PublicOplogEntry = serde_json::from_str(&serialized).unwrap();
@@ -3584,7 +3716,6 @@ mod scope_projection {
             function_name: HostFunctionName::Custom("test".to_string()),
             invocation_id: None,
             observational_owner: None,
-            driver: None,
             request: None,
             durable_function_type,
             span_started: None,
@@ -3658,11 +3789,11 @@ mod scope_projection {
             ),
             (
                 13,
-                OplogEntry::remove_retry_policy(Some(idx(10)), "policy".to_string()),
+                OplogEntry::remove_retry_policy(Some(idx(10)), None, "policy".to_string()),
             ),
             (
                 14,
-                OplogEntry::remove_retry_policy(None, "policy".to_string()),
+                OplogEntry::remove_retry_policy(None, None, "policy".to_string()),
             ),
             (
                 15,
@@ -3811,14 +3942,10 @@ mod scope_projection {
             ),
             (
                 12,
-                OplogEntry::Jump {
-                    timestamp: Timestamp::now_utc(),
-                    entity_parent_start_index: None,
-                    jump: OplogRegion {
-                        start: idx(11),
-                        end: idx(12),
-                    },
-                },
+                OplogEntry::revert(OplogRegion {
+                    start: idx(11),
+                    end: idx(11),
+                }),
             ),
             (
                 13,

@@ -206,6 +206,7 @@ pub fn AgentTypeDef::to_agent_type(
     methods,
     dependencies: self.dependencies,
     mode: self.mode,
+    serial: true,
     http_mount: self.http_mount,
     snapshotting: self.snapshotting,
     config,

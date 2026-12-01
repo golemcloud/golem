@@ -59,7 +59,7 @@ impl ConfigDescriptorKind {
             }
             Self::Tool => {
                 if let Some(name) = value.as_str() {
-                    ToolName::try_from(name).map_err(|error| origin.error(error))?;
+                    ToolName::try_from(name).map_err(|_| origin.error("invalid Tool name"))?;
                 } else {
                     #[derive(Deserialize)]
                     #[serde(deny_unknown_fields)]
@@ -69,16 +69,14 @@ impl ConfigDescriptorKind {
                         middleware: Vec<Value>,
                     }
                     let descriptor: ToolDescriptor = serde_json::from_value(value.clone())
-                        .map_err(|error| {
-                            origin.error(format!("invalid Tool descriptor: {error}"))
-                        })?;
+                        .map_err(|_| origin.error("invalid Tool descriptor"))?;
                     let _ = descriptor.target;
                     for (index, middleware) in descriptor.middleware.into_iter().enumerate() {
                         let source = origin.child("middleware").child(&index.to_string());
                         if let Some(name) = middleware.as_str() {
                             let name = name.rsplit_once('@').map_or(name, |(name, _)| name);
                             ToolMiddlewareName::try_from(name)
-                                .map_err(|error| source.error(error))?;
+                                .map_err(|_| source.error("invalid middleware name"))?;
                         } else {
                             let mut object = middleware.as_object().cloned().ok_or_else(|| {
                                 source.error("middleware must be a name or an installation object")
@@ -114,8 +112,8 @@ impl ConfigDescriptorKind {
                                                     .as_str()
                                                     .filter(|path| *path != "*")
                                                     .ok_or_else(|| source.error("scope paths must be strings other than '*'"))?;
-                                                split_config_path(path).map_err(|error| {
-                                                    source.error(error.to_string())
+                                                split_config_path(path).map_err(|_| {
+                                                    source.error("invalid secret scope path")
                                                 })?;
                                             }
                                         }
@@ -133,16 +131,14 @@ impl ConfigDescriptorKind {
                             serde_json::from_value::<ToolMiddlewareInstallation>(Value::Object(
                                 object,
                             ))
-                            .map_err(|error| {
-                                source.error(format!("invalid middleware: {error}"))
-                            })?;
+                            .map_err(|_| source.error("invalid middleware"))?;
                         }
                     }
                 }
             }
             Self::RetryPolicy => {
                 let policy: RetryPolicy = serde_json::from_value(value)
-                    .map_err(|error| origin.error(format!("invalid RetryPolicy: {error}")))?;
+                    .map_err(|_| origin.error("invalid RetryPolicy"))?;
                 return serde_json::to_value(policy)
                     .map_err(|error| origin.error(error.to_string()));
             }
@@ -157,9 +153,7 @@ impl ConfigDescriptorKind {
                     name.to_owned()
                 } else {
                     let descriptor: QuotaDescriptor = serde_json::from_value(value.clone())
-                        .map_err(|error| {
-                            origin.error(format!("invalid Quota descriptor: {error}"))
-                        })?;
+                        .map_err(|_| origin.error("invalid Quota descriptor"))?;
                     if value.get("expectedUse").is_some_and(Value::is_null) {
                         return Err(origin
                             .child("expectedUse")
@@ -168,12 +162,14 @@ impl ConfigDescriptorKind {
                     let _ = descriptor.expected_use;
                     descriptor.resource
                 };
-                parse_catalog_path(&resource).map_err(|error| origin.error(error))?;
+                parse_catalog_path(&resource)
+                    .map_err(|_| origin.error("invalid quota resource path"))?;
                 if let Some(catalogs) = catalogs {
-                    let (entry, _) = catalogs.select(&resource, origin)?;
+                    let (entry, _) = catalogs
+                        .select(&resource, origin)
+                        .map_err(|_| origin.error("unknown quota-resource declaration"))?;
                     if catalog_kind(&entry) != ConfigCatalogKind::Resource {
-                        return Err(origin
-                            .error(format!("'{resource}' is not a quota-resource declaration")));
+                        return Err(origin.error("not a quota-resource declaration"));
                     }
                 }
             }
@@ -230,7 +226,7 @@ impl ConfigSchema {
                 serde_json::from_str(value.as_str().ok_or_else(|| {
                     origin.error("descriptor requires the canonical JSON string codec")
                 })?)
-                .map_err(|error| origin.error(format!("invalid canonical descriptor: {error}")))?
+                .map_err(|_| origin.error("invalid canonical descriptor"))?
             };
             let value = kind.validate(value, origin, catalogs)?;
             return if encode {

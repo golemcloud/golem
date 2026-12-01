@@ -1418,6 +1418,7 @@ async fn filesystem_full_replay_survives_lifecycle_transitions_impl(
             shard_ids: vec![shard],
             revision: 1,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
+            executor_count: 1,
         })
         .await?
         .into_inner();
@@ -1435,6 +1436,7 @@ async fn filesystem_full_replay_survives_lifecycle_transitions_impl(
     assert!(!executor.worker_is_loaded(&owned_agent_id).await);
     let assigned = client
         .assign_shards(AssignShardsRequest {
+            executor_count: 1,
             shard_epochs: vec![ShardEpochEntry {
                 shard_id: Some(shard),
                 epoch: 0,
@@ -3715,7 +3717,7 @@ async fn interrupt_while_parked_in_p3_tcp_receive(
         !after_resume
             .iter()
             .any(|entry| entry.oplog_index > before_invocation
-                && matches!(entry.entry, PublicOplogEntry::Jump(_)))
+                && matches!(entry.entry, PublicOplogEntry::Revert(_)))
     );
     let (admitted, finished) = method_counts(&after_resume);
     assert_eq!(

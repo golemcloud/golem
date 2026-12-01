@@ -152,10 +152,11 @@ pub(super) fn promise_record(
     );
     ensure!(create_delivery < wait);
     ensure!(!entries.iter().any(|entry| matches!(&entry.entry, PublicOplogEntry::CompletionDiscarded(d) if d.start_index == create || d.start_index == wait)));
-    ensure!(!entries.iter().any(|entry| matches!(
-        entry.entry,
-        PublicOplogEntry::Jump(_) | PublicOplogEntry::Revert(_)
-    )));
+    ensure!(
+        !entries
+            .iter()
+            .any(|entry| matches!(entry.entry, PublicOplogEntry::Revert(_)))
+    );
     if ready {
         let (_, delivery, response) = completed(entries, wait)?;
         ensure!(

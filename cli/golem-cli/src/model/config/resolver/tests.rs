@@ -80,6 +80,64 @@ fn record(fields: Vec<(&str, SchemaType)>) -> SchemaType {
 }
 
 #[test]
+fn evaluated_config_errors_do_not_echo_values() {
+    let private_value = "private-environment-value!";
+    let id = TypeId::new("RetryPolicy");
+    let mut descriptor = schema(ConfigFieldKind::Static, SchemaType::ref_to(id.clone()));
+    descriptor.graph.defs.push(SchemaTypeDef {
+        id: id.clone(),
+        name: None,
+        body: SchemaType::string(),
+    });
+    descriptor
+        .descriptors
+        .insert(id.clone(), ConfigDescriptorKind::RetryPolicy);
+    let mut tool = descriptor.clone();
+    tool.descriptors.insert(id, ConfigDescriptorKind::Tool);
+    for (schema, evaluated, private_value) in [
+        (
+            schema(
+                ConfigFieldKind::Static,
+                SchemaType::r#enum(vec!["allowed".into()]),
+            ),
+            json!(private_value),
+            private_value,
+        ),
+        (
+            descriptor,
+            json!({"periodic": private_value}),
+            private_value,
+        ),
+        (
+            tool.clone(),
+            json!({"target": "test", "middleware": [{"name": "audit", "parameters": {
+                "credential": {"$secret": private_value}
+            }}]}),
+            private_value,
+        ),
+        (
+            tool,
+            json!({"target": "test", "middleware": [{"name": "audit", "parameters": {
+                "credential": {"$secret": "privateUnknownCatalog"}
+            }}]}),
+            "privateUnknownCatalog",
+        ),
+    ] {
+        let error = schema
+            .resolve_with(
+                &ConfigCatalogSources::default(),
+                &layers(vec![json!({"setting": "{{ PRIVATE_ENV }}"})]),
+                &origin("code"),
+                &|_, _| Ok(evaluated.clone()),
+            )
+            .unwrap_err();
+        assert!(!error.to_string().contains(private_value), "{error}");
+        assert_eq!(error.origin, origin("layer0").child("setting"));
+        assert!(error.to_string().contains("invalid"));
+    }
+}
+
+#[test]
 fn catalog_static_defaults_and_explicit_values() {
     let mut schema = schema(ConfigFieldKind::Static, SchemaType::u32());
     schema.fields[0].default = Some(SchemaValue::U32(4000));

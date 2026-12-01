@@ -166,6 +166,7 @@ object AgentTypeEncoderV2 {
       methods = methodsJs,
       dependencies = new js.Array[JsAgentDependency](),
       mode = req.mode,
+      serial = true,
       snapshotting = req.snapshotting,
       config = configJs,
       httpMount = req.httpMount

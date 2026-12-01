@@ -280,6 +280,7 @@ impl TestWorkerExecutor {
                 auth_ctx: Some(self.auth_ctx().into()),
                 idempotency_key: Some(idempotency_key.clone().into()),
                 operation: operation.map(str::to_string),
+                scope: self.idempotency_scope().map(Into::into),
             })
             .await?
             .into_inner();
@@ -452,8 +453,7 @@ impl TestWorkerExecutor {
         method_name: &str,
         params: TypedSchemaValue,
     ) -> anyhow::Result<AgentResult> {
-        let request_key =
-            InvocationRequestKey::external(self.auth_ctx().idempotency_scope(), idempotency_key);
+        let request_key = InvocationRequestKey::external(self.idempotency_scope(), idempotency_key);
         self.invoke_and_await_target(
             component,
             ProtoAgentTarget {
@@ -909,10 +909,8 @@ impl TestDsl for TestWorkerExecutor {
         method_name: &str,
         params: TypedSchemaValue,
     ) -> anyhow::Result<()> {
-        let request_key = InvocationRequestKey::external(
-            self.auth_ctx().idempotency_scope(),
-            Some(idempotency_key),
-        );
+        let request_key =
+            InvocationRequestKey::external(self.idempotency_scope(), Some(idempotency_key));
         let (target, constructor) =
             invocation_target(component, agent_id, &request_key.owner_key(method_name))?;
 
@@ -962,8 +960,7 @@ impl TestDsl for TestWorkerExecutor {
         method_name: &str,
         params: TypedSchemaValue,
     ) -> anyhow::Result<AgentResult> {
-        let request_key =
-            InvocationRequestKey::external(self.auth_ctx().idempotency_scope(), idempotency_key);
+        let request_key = InvocationRequestKey::external(self.idempotency_scope(), idempotency_key);
         let (target, constructor) =
             invocation_target(component, agent_id, &request_key.owner_key(method_name))?;
         self.invoke_and_await_target(
@@ -1372,7 +1369,10 @@ impl TestDsl for TestWorkerExecutor {
                     golem_api_grpc::proto::golem::worker::v1::WorkerExecutionError {
                         error: Some(golem_api_grpc::proto::golem::worker::v1::worker_execution_error::Error::AgentNotFound(_)),
                     } => Ok(None),
-                    _ => Err(anyhow!("Failed getting worker metadata: {error:?}")),
+                    _ => Err(match WorkerExecutorError::try_from(error.clone()) {
+                        Ok(error) => anyhow!("Failed getting worker metadata: {error}"),
+                        Err(_) => anyhow!("Failed getting worker metadata: {error:?}"),
+                    }),
                 }
             }
         }
@@ -1398,6 +1398,7 @@ impl TestDsl for TestWorkerExecutor {
                 cursor: Some(cursor.into()),
                 count,
                 precise,
+                page_scan: None,
                 auth_ctx: Some(self.auth_ctx().into()),
             })
             .await?
@@ -1406,7 +1407,9 @@ impl TestDsl for TestWorkerExecutor {
         match response.result {
             None => Err(anyhow!("No response from get_workers_metadata")),
             Some(get_workers_metadata_response::Result::Success(
-                GetWorkersMetadataSuccessResponse { workers, cursor },
+                GetWorkersMetadataSuccessResponse {
+                    workers, cursor, ..
+                },
             )) => Ok((
                 cursor.map(|c| c.into()),
                 workers

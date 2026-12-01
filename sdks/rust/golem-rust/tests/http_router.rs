@@ -282,7 +282,7 @@ mod tests {
             }),
             |value| Vec::<u8>::from_value(&value).map_err(|e| e.to_string()),
         );
-        let mut echo = <Echo as HttpRouter>::new(Config::new());
+        let echo = <Echo as HttpRouter>::new(Config::new());
         let output = echo
             .invoke(
                 "handle".into(),
@@ -310,7 +310,7 @@ mod tests {
             59
         );
         assert_eq!(output.headers[0].value, [0x80, 0xff]);
-        let mut provider = <Provider as HttpRouter>::new(Config::new());
+        let provider = <Provider as HttpRouter>::new(Config::new());
         let document = provider
             .invoke(
                 "openapi".into(),

@@ -45,11 +45,12 @@ use crate::services::{HasAll, HasOplog, HasWorker, worker_enumeration};
 use crate::worker::instance::{OwnerExecution, OwnerRuntimeResources};
 use crate::worker::{InvocationFailureDecision, RetryDecision, Worker, WorkerDeletionHook};
 use async_trait::async_trait;
+use golem_common::base_model::component::PluginInstallationId;
 use golem_common::base_model::component_metadata::AgentTypeProvisionConfig;
-use golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
+use golem_common::model::InterruptKind;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::{AgentMode, ParsedAgentKey, ResolvedOwnerContext};
-use golem_common::model::component::{CanonicalFilePath, ComponentRevision};
+use golem_common::model::component::ComponentRevision;
 use golem_common::model::entity::{
     EntityInvocationScope, FilesystemCapability, InvocationExecutionMode, OwnerRuntime,
 };
@@ -63,8 +64,7 @@ use golem_common::model::{
 };
 use golem_common::resource_runtime::ResourceStore;
 use golem_common::schema::SchemaValue;
-use golem_service_base::error::worker_executor::{InterruptKind, WorkerExecutorError};
-use golem_service_base::model::GetFileSystemNodeResult;
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::component::Component;
 use std::collections::HashSet;
 use std::sync::{Arc, Weak};
@@ -199,7 +199,6 @@ pub trait WorkerCtx:
     + ExternalOperations<Self>
     + ResourceStore
     + UpdateManagement
-    + FileSystemReading
     + InvocationContextManagement
     + EntityInvocationManagement
     + DurableWorkerCtxView<Self>
@@ -518,6 +517,7 @@ pub trait InvocationHooks {
         &mut self,
         full_function_name: &str,
         trap_type: &TrapType,
+        streaming_session: Option<(&InvocationId, String)>,
     ) -> impl Future<Output = InvocationFailureDecision> + Send;
 
     /// Validates a replayed method failure or commits its live terminal without failing the agent.
@@ -593,7 +593,7 @@ pub trait UpdateManagement {
         &self,
         target_revision: ComponentRevision,
         new_component_size: u64,
-        new_active_plugins: HashSet<EnvironmentPluginGrantId>,
+        new_active_plugins: HashSet<PluginInstallationId>,
         snapshot_assisted_details: Option<SnapshotAssistedUpdateDetails>,
         bootstrap: Option<OplogRegion>,
     ) -> impl Future<Output = Result<(), WorkerExecutorError>> + Send;
@@ -607,34 +607,64 @@ pub trait ExternalOperations<Ctx: WorkerCtx> {
     type ExtraDeps: Clone + Send + Sync + 'static;
 
     /// Gets how many times the worker has been retried to recover from an error, and what
-    /// error was stored in the last entry.
+    /// error was stored in the last entry. A read of the oplog that fails gives its read error,
+    /// never a made-up last error or the absence of one.
     fn get_last_error_and_retry_count<T: HasAll<Ctx> + Send + Sync>(
         this: &T,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         latest_worker_status: &AgentStatusRecord,
-    ) -> impl Future<Output = Option<LastError>> + Send;
+    ) -> impl Future<Output = Result<Option<LastError>, crate::services::oplog::UnreadableOplog>> + Send;
 
     /// Prepares a wasmtime instance after it has been created, but before it can be invoked.
     /// This can be used to restore the previous state of the worker, but by general it can be no-op.
     ///
     /// If the result is:
     /// - Err() - a fatal error happened during preparation that cannot be retried
-    /// - Ok(None) - the preparation succeeded and the instance is ready to be used
-    /// - Ok(Some(RetryDecision::Immediate)) - the preparation has been interrupted by an error but should be retried immediately
-    /// - Ok(Some(RetryDecision::Delayed())) - the preparation has been interrupted by an error and should be retried after a delay
-    /// - Ok(Some(RetryDecision::ReacquirePermits)) - the preparation has been interrupted by an error, but should be retried immediately after dropping and reacquiring te permits
-    /// - Ok(Some(RetryDecision::None)) - the preparation has been interrupted and should not be retried, but it is not an error (example: suspend after resuming a previously interrupted invocation)
+    /// - Ok(PreparedInstance::Ready(..)) - the preparation succeeded and the instance is ready to be used
+    /// - Ok(PreparedInstance::Retry(RetryDecision::Immediate)) - the preparation has been interrupted by an error but should be retried immediately
+    /// - Ok(PreparedInstance::Retry(RetryDecision::Delayed())) - the preparation has been interrupted by an error and should be retried after a delay
+    /// - Ok(PreparedInstance::Retry(RetryDecision::ReacquirePermits)) - the preparation has been interrupted by an error, but should be retried immediately after dropping and reacquiring te permits
+    /// - Ok(PreparedInstance::Retry(RetryDecision::None)) - the preparation has been interrupted and should not be retried, but it is not an error (example: suspend after resuming a previously interrupted invocation)
     fn prepare_instance(
         agent_id: &AgentId,
         instance: &Instance,
         store: &mut Store<Ctx>,
-    ) -> impl Future<Output = Result<Option<RetryDecision>, WorkerExecutorError>> + Send;
+    ) -> impl Future<Output = Result<PreparedInstance, WorkerExecutorError>> + Send;
 
     /// Callback called when the executor's shard assignment has been changed
     fn on_shard_assignment_changed<T: HasAll<Ctx> + Send + Sync + 'static>(
         this: &T,
     ) -> impl Future<Output = Result<(), anyhow::Error>> + Send;
+}
+
+/// How the preparation of an instance ended ([`ExternalOperations::prepare_instance`]).
+pub enum PreparedInstance {
+    /// The instance is ready for the invocation loop. On a durable agent that is not serial,
+    /// the invocations that replay left in flight continue in the loop's busy period; the
+    /// Store keeps running them meanwhile.
+    Ready(Vec<crate::worker::RecoveredInvocation>),
+    /// The preparation stopped, and the start goes on as the decision says.
+    Retry(RetryDecision),
+}
+
+impl PreparedInstance {
+    /// The preparation that ended with `decision`, which is `None` when the instance is ready
+    /// with no invocation in flight.
+    pub fn from_decision(decision: Option<RetryDecision>) -> Self {
+        match decision {
+            None => Self::Ready(Vec::new()),
+            Some(decision) => Self::Retry(decision),
+        }
+    }
+
+    /// The retry decision of a preparation that stopped.
+    pub fn retry_decision(&self) -> Option<RetryDecision> {
+        match self {
+            Self::Ready(_) => None,
+            Self::Retry(decision) => Some(decision.clone()),
+        }
+    }
 }
 
 /// A required interface to be implemented by the worker context's public state.
@@ -644,15 +674,6 @@ pub trait PublicWorkerIo {
     /// Gets the event service created for the worker, which can be used to
     /// subscribe to worker events.
     fn event_service(&self) -> Arc<dyn WorkerEventService + Send + Sync>;
-}
-
-/// Trait used for reading worker filesystem. The worker will not be running any invocations when methods of this trait are called,
-/// so not locking is needed in the implementation.
-pub trait FileSystemReading {
-    fn get_file_system_node(
-        &self,
-        path: &CanonicalFilePath,
-    ) -> impl Future<Output = Result<GetFileSystemNodeResult, WorkerExecutorError>> + Send;
 }
 
 /// Functions to manipulate and query the current invocation context
