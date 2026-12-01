@@ -738,7 +738,6 @@ mod tests {
     use golem_common::model::account::{AccountEmail, AccountId};
     use golem_common::model::agent::AgentMode;
     use golem_common::model::environment::EnvironmentId;
-    use golem_common::model::regions::OplogRegion;
     use golem_common::model::{
         AgentFingerprint, AgentId, AgentMetadata, AgentStatusRecord, OwnedAgentId, Timestamp,
     };
@@ -872,13 +871,7 @@ mod tests {
     }
 
     fn dummy_entry() -> OplogEntry {
-        OplogEntry::jump(
-            None,
-            OplogRegion {
-                start: OplogIndex::from_u64(1),
-                end: OplogIndex::from_u64(1),
-            },
-        )
+        OplogEntry::grow_memory(1)
     }
 
     // When writes exceed the configured rate, subsequent adds are delayed.
@@ -1034,7 +1027,6 @@ mod tests {
                 function_name,
                 invocation_id: None,
                 observational_owner: None,
-                driver: None,
                 request: Some(request_payload),
                 durable_function_type: DurableFunctionType::ReadRemote,
                 span_started: None,

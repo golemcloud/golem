@@ -15,7 +15,7 @@
 use crate::Tracing;
 use crate::app::{Output, TestContext, cmd, flag};
 use desert_rust::BinaryCodec;
-use golem_common::schema::SchemaValue;
+use golem_common::schema::{SchemaValue, try_into_schema_graph};
 use sqlx::Connection;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use test_r::{inherit_test_dep, test, timeout};
@@ -487,6 +487,40 @@ async fn secret_create_update_existing_with_type_change(_tracing: &Tracing) {
             "create",
             "retries",
             "--type",
+            "String",
+            "--value",
+            "cli-secret-second",
+            "--update-existing",
+            flag::FORMAT,
+            "json",
+        ])
+        .await;
+    let updated = single_json(&output);
+    assert_management_output(&output.stdout_text());
+    assert_eq!(updated["action"], "updated");
+    assert_eq!(updated["id"], created["id"]);
+    assert_eq!(updated["secretType"], created["secretType"]);
+    let output = ctx
+        .cli([cmd::SECRET, cmd::GET, "retries", flag::FORMAT, "json"])
+        .await;
+    let fetched = single_json(&output);
+    assert_eq!(fetched["id"], updated["id"]);
+    assert_eq!(fetched["revision"], updated["revision"]);
+    assert_eq!(fetched["secretType"], created["secretType"]);
+    assert_metadata(&fetched, true, &["https://original.example.com"]);
+    assert_stored_value(
+        &ctx,
+        &fetched,
+        Some(SchemaValue::String("cli-secret-second".into())),
+    )
+    .await;
+
+    let output = ctx
+        .cli([
+            cmd::SECRET,
+            "create",
+            "retries",
+            "--type",
             "u32",
             "--value",
             "3",
@@ -503,7 +537,6 @@ async fn secret_create_update_existing_with_type_change(_tracing: &Tracing) {
     let output = ctx
         .cli([
             flag::YES,
-            flag::SHOW_SECRETS,
             cmd::SECRET,
             "create",
             "retries",
@@ -511,6 +544,39 @@ async fn secret_create_update_existing_with_type_change(_tracing: &Tracing) {
             "u32",
             "--value",
             "3",
+            "--update-existing",
+            "--replace-on-type-change",
+            flag::FORMAT,
+            "json",
+        ])
+        .await;
+    let inherited = single_json(&output);
+    assert_management_output(&output.stdout_text());
+    assert_eq!(inherited["action"], "replaced");
+    assert_ne!(inherited["id"], updated["id"]);
+    let expected_type = serde_json::to_value(try_into_schema_graph::<u32>().unwrap()).unwrap();
+    assert_eq!(inherited["secretType"], expected_type);
+    let output = ctx
+        .cli([cmd::SECRET, cmd::GET, "retries", flag::FORMAT, "json"])
+        .await;
+    let fetched = single_json(&output);
+    assert_eq!(fetched["id"], inherited["id"]);
+    assert_eq!(fetched["revision"], inherited["revision"]);
+    assert_eq!(fetched["secretType"], expected_type);
+    assert_metadata(&fetched, true, &["https://original.example.com"]);
+    assert_stored_value(&ctx, &fetched, Some(SchemaValue::U32(3))).await;
+
+    let output = ctx
+        .cli([
+            flag::YES,
+            flag::SHOW_SECRETS,
+            cmd::SECRET,
+            "create",
+            "retries",
+            "--type",
+            "String",
+            "--value",
+            "cli-secret-third",
             "--update-existing",
             "--replace-on-type-change",
             "--destination",
@@ -525,7 +591,8 @@ async fn secret_create_update_existing_with_type_change(_tracing: &Tracing) {
     let replaced = single_json(&output);
     assert_management_output(&output.stdout_text());
     assert_eq!(replaced["action"], "replaced");
-    assert_ne!(replaced["id"], created["id"]);
+    assert_ne!(replaced["id"], inherited["id"]);
+    assert_eq!(replaced["secretType"], created["secretType"]);
     assert_metadata(
         &replaced,
         true,
@@ -534,12 +601,13 @@ async fn secret_create_update_existing_with_type_change(_tracing: &Tracing) {
             "https://*.replacement.example.org",
         ],
     );
-    assert_stored_value(&ctx, &replaced, Some(SchemaValue::U32(3))).await;
     let output = ctx
         .cli([cmd::SECRET, cmd::GET, "retries", flag::FORMAT, "json"])
         .await;
     let fetched = single_json(&output);
     assert_eq!(fetched["id"], replaced["id"]);
+    assert_eq!(fetched["revision"], replaced["revision"]);
+    assert_eq!(fetched["secretType"], created["secretType"]);
     assert_metadata(
         &fetched,
         true,
@@ -548,6 +616,12 @@ async fn secret_create_update_existing_with_type_change(_tracing: &Tracing) {
             "https://*.replacement.example.org",
         ],
     );
+    assert_stored_value(
+        &ctx,
+        &fetched,
+        Some(SchemaValue::String("cli-secret-third".into())),
+    )
+    .await;
 }
 
 #[test]

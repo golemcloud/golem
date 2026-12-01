@@ -273,9 +273,30 @@ pub struct SerializableDateTime {
     golem_schema_derive::FromSchema,
 )]
 #[desert(evolution())]
-pub struct SerializableFileTimes {
+pub struct SerializableFileStat {
+    pub kind: SerializableFileKind,
+    pub link_count: u64,
+    pub size: u64,
     pub data_access_timestamp: Option<SerializableDateTime>,
     pub data_modification_timestamp: Option<SerializableDateTime>,
+}
+
+/// The kind of a node in an agent's filesystem.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum SerializableFileKind {
+    RegularFile,
+    Directory,
+    SymbolicLink,
 }
 
 #[derive(
@@ -780,22 +801,6 @@ pub struct AgentMetadataForGuests {
     pub environment_id: EnvironmentId,
 }
 
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Eq,
-    BinaryCodec,
-    golem_schema_derive::IntoSchema,
-    golem_schema_derive::FromSchema,
-)]
-#[desert(evolution())]
-pub enum SerializableStreamError {
-    Closed,
-    LastOperationFailed(String),
-    Trap(String),
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, BinaryCodec)]
 #[desert(evolution())]
 pub enum SerializableIpAddress {
@@ -1007,6 +1012,21 @@ pub enum SerializableDnsError {
     golem_schema_derive::FromSchema,
 )]
 #[desert(evolution())]
+pub enum SerializableFileLockError {
+    Cycle,
+    Timeout,
+}
+
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
 pub enum SerializableP3SocketErrorCode {
     AccessDenied,
     NotSupported,
@@ -1133,6 +1153,57 @@ pub struct SerializableToolStructuredResult {
     pub result: Option<SerializableToolResultValue>,
 }
 
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub struct RemoteResultReference {
+    pub index: crate::model::OplogIndex,
+    pub session_key: StreamRegistrationInvocation,
+}
+
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum RecordedRpcResult {
+    Inline(Result<SchemaValue, SerializableRpcError>),
+    Remote(RemoteResultReference),
+}
+
+#[derive(Debug, Clone, PartialEq, golem_schema_derive::FromSchema)]
+pub struct PublicRpcResponse {
+    pub result: Result<SchemaValue, SerializableRpcError>,
+}
+
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum RecordedToolResult {
+    Inline(Result<SerializableToolStructuredResult, SerializableToolRpcError>),
+    Remote {
+        reference: RemoteResultReference,
+        graph: crate::schema::SchemaGraph,
+        custom_error: Option<String>,
+    },
+}
+
 /// Schema-native terminal of the generic tool entity invocation. Stdout is deliberately absent:
 /// attachment events and their terminal are owned by the live operation rather than the oplog
 /// response.
@@ -1146,6 +1217,14 @@ pub struct SerializableToolStructuredResult {
 )]
 #[desert(evolution())]
 pub struct SerializableToolOperationTerminal {
+    pub body_execution: SerializableEntityBodyExecution,
+    pub result: RecordedToolResult,
+    pub admission_refusal: Option<SerializableToolAdmissionRefusal>,
+}
+
+/// The public oplog projects result references to stripped values.
+#[derive(Debug, Clone, PartialEq, golem_schema_derive::FromSchema)]
+pub struct PublicToolOperationTerminal {
     pub body_execution: SerializableEntityBodyExecution,
     pub result: Result<SerializableToolStructuredResult, SerializableToolRpcError>,
     pub admission_refusal: Option<SerializableToolAdmissionRefusal>,

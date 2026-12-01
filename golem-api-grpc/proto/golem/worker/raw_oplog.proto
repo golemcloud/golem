@@ -19,8 +19,8 @@ import "google/protobuf/timestamp.proto";
 
 // An oplog entry in its raw/internal representation.
 message RawOplogEntry {
-  reserved 8, 12, 13, 21;
-  reserved "no_op", "begin_atomic_region", "end_atomic_region", "filesystem_storage_usage_update";
+  reserved 8, 9, 12, 13, 21;
+  reserved "no_op", "jump", "begin_atomic_region", "end_atomic_region", "filesystem_storage_usage_update";
 
   google.protobuf.Timestamp timestamp = 1;
   optional uint64 entity_parent_start_index = 3;
@@ -30,9 +30,9 @@ message RawOplogEntry {
     RawAgentInvocationFinishedParameters agent_invocation_finished = 5;
     RawAgentInvocationFailedParameters agent_invocation_failed = 70;
     RawAgentInvocationSettledParameters agent_invocation_settled = 72;
+    RawAgentInvocationReturnedParameters agent_invocation_returned = 73;
     RawTimestampOnly suspend = 6;
     RawErrorParameters error = 7;
-    RawJumpParameters jump = 9;
     RawTimestampOnly interrupted = 10;
     RawTimestampOnly exited = 11;
     RawPendingAgentInvocationParameters pending_agent_invocation = 16;
@@ -84,7 +84,8 @@ message RawOplogEntry {
     RawToolAttachmentControlParameters tool_attachment_control = 68;
     RawSpanClosedParameters span_closed = 69;
     RawMemorySizeReconciledParameters memory_size_reconciled = 71;
-    RawSecretStandInCreatedParameters secret_stand_in_created = 73;
+    RawFilesystemOrderingPointParameters filesystem_ordering_point = 74;
+    RawSecretStandInCreatedParameters secret_stand_in_created = 75;
   }
 }
 
@@ -180,7 +181,7 @@ message RawCreateParameters {
   optional AgentId parent = 6;
   uint64 component_size = 7;
   uint64 initial_total_linear_memory_size = 8;
-  repeated golem.component.EnvironmentPluginGrantId initial_active_plugins = 9;
+  repeated golem.component.PluginInstallationId initial_active_plugins = 9;
   repeated bytes local_agent_config = 10;
   optional golem.common.UUID instance_id = 12;
   golem.component.AgentMode agent_mode = 13;
@@ -221,7 +222,6 @@ message RawStartParameters {
   optional uint64 observational_owner = 7;
   optional RawSpanStarted span_started = 8;
   optional string denial = 9;
-  optional uint64 driver = 10;
 }
 
 message RawEndParameters {
@@ -293,6 +293,11 @@ message RawCompletionDeliveredParameters {
   uint64 start_index = 1;
 }
 
+message RawFilesystemOrderingPointParameters {
+  uint64 anchor = 1;
+  uint64 point = 2;
+}
+
 message RawAgentInvocationStartedParameters {
   golem.common.UUID invocation_id = 1;
   RawOplogPayload payload = 2;
@@ -327,8 +332,22 @@ message RawInvocationWalletPin {
   optional golem.common.UUID scope_card_id = 3;
 }
 
+message RawFinishedResult {
+  oneof result {
+    RawOplogPayload payload = 1;
+    uint64 returned = 2;
+  }
+}
+
+message RawAgentInvocationReturnedParameters {
+  golem.common.UUID invocation_id = 1;
+  RawOplogPayload result = 2;
+  optional string method_name = 3;
+  uint64 component_revision = 4;
+}
+
 message RawAgentInvocationFinishedParameters {
-  RawOplogPayload result = 1;
+  RawFinishedResult result = 1;
   int64 consumed_fuel = 2;
   uint64 component_revision = 3;
   optional string method_name = 4;
@@ -361,10 +380,6 @@ message RawErrorParameters {
   optional uint64 retrying_start_index = 8;
 }
 
-message RawJumpParameters {
-  RawOplogRegion jump = 1;
-}
-
 message RawPendingAgentInvocationParameters {
   golem.common.UUID invocation_id = 1;
   RawOplogPayload payload = 2;
@@ -385,7 +400,7 @@ message RawPendingUpdateParameters {
 message RawSuccessfulUpdateParameters {
   uint64 target_revision = 1;
   uint64 new_component_size = 2;
-  repeated golem.component.EnvironmentPluginGrantId new_active_plugins = 3;
+  repeated golem.component.PluginInstallationId new_active_plugins = 3;
   optional uint64 new_total_linear_memory_size = 4;
   optional RawSnapshotAssistedUpdateDetails snapshot_assisted_details = 5;
   optional RawOplogRegion bootstrap = 6;
@@ -455,11 +470,11 @@ message RawLogParameters {
 }
 
 message RawActivatePluginParameters {
-  golem.component.EnvironmentPluginGrantId plugin_grant_id = 1;
+  golem.component.PluginInstallationId installation_id = 1;
 }
 
 message RawDeactivatePluginParameters {
-  golem.component.EnvironmentPluginGrantId plugin_grant_id = 1;
+  golem.component.PluginInstallationId installation_id = 1;
 }
 
 message RawRevertParameters {
@@ -498,7 +513,7 @@ message RawSpanClosedParameters {
 }
 
 message RawOplogProcessorCheckpointParameters {
-  golem.component.EnvironmentPluginGrantId plugin_grant_id = 1;
+  golem.component.PluginInstallationId installation_id = 1;
   AgentId target_agent_id = 2;
   uint64 confirmed_up_to = 3;
   uint64 sending_up_to = 4;
@@ -509,10 +524,12 @@ message RawOplogProcessorCheckpointParameters {
 
 message RawSetRetryPolicyParameters {
   golem.worker.retry.NamedRetryPolicy policy = 1;
+  optional DurableInvocationId invocation_id = 2;
 }
 
 message RawRemoveRetryPolicyParameters {
   string name = 1;
+  optional DurableInvocationId invocation_id = 2;
 }
 
 message RawCardRevokedParameters {

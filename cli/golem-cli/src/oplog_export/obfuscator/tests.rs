@@ -161,7 +161,6 @@ fn start(index: u64, function: &str, request: TypedSchemaValue) -> PublicOplogEn
             function_name: function.to_string(),
             invocation_id: None,
             observational_owner: None,
-            driver: None,
             request: Some(request),
             durable_function_type: PublicDurableFunctionType::WriteRemote(Empty {}),
             span_started: None,
@@ -189,7 +188,16 @@ fn request(request: HostRequest) -> TypedSchemaValue {
 }
 
 fn response(response: HostResponse) -> TypedSchemaValue {
-    response.into_typed_schema_value().unwrap()
+    match response {
+        HostResponse::GolemRpcInvokeAndAwait(response) => {
+            golem_common::model::oplog::payload::types::PublicRpcResponse {
+                result: response.result.into_inline().unwrap(),
+            }
+            .into_typed_schema_value()
+            .unwrap()
+        }
+        response => response.into_typed_schema_value().unwrap(),
+    }
 }
 
 fn rendered(
@@ -389,6 +397,17 @@ fn token_golden_vector() {
         .0,
         "map:863a964ddc59021402cab6036bbb088c"
     );
+}
+
+#[test]
+fn json_is_an_opaque_customer_string_for_redaction() {
+    let text = r#"{"customer-key":"private-value","nested":[null,false]}"#;
+    let value = SchemaValue::Json(text.into());
+    for keep in all_keep() {
+        let node = render(keep, &value);
+        assert_eq!(node, render(keep, &SchemaValue::String(text.into())));
+        assert!(!json(&node).contains("customer-key"));
+    }
 }
 
 #[test]
@@ -1765,7 +1784,9 @@ fn rpc_generic_values_reported() {
     let result = end(
         6,
         response(HostResponse::GolemRpcInvokeAndAwait(
-            HostResponseGolemRpcInvokeAndAwait { result: Ok(input) },
+            HostResponseGolemRpcInvokeAndAwait {
+                result: Ok(input).into(),
+            },
         )),
     );
     let out = rendered(
@@ -1787,7 +1808,9 @@ fn end_only_generic_rpc_with_and_without_start_function() {
     let result = end(
         6,
         response(HostResponse::GolemRpcInvokeAndAwait(
-            HostResponseGolemRpcInvokeAndAwait { result: Ok(input) },
+            HostResponseGolemRpcInvokeAndAwait {
+                result: Ok(input).into(),
+            },
         )),
     );
     let out = rendered(KeepFlags::default(), &result, None);
@@ -1880,7 +1903,8 @@ fn bare_entity_and_mcp_values_are_customer() {
         HostResponseGolemRpcInvokeAndAwait {
             result: Err(SerializableRpcError::Denied {
                 details: "MARKER".into(),
-            }),
+            })
+            .into(),
         },
     ));
     let entity_end = end(4, forged.clone());
@@ -2375,7 +2399,8 @@ fn error_subtree_customer_error_stays_customer() {
                             .into_typed_schema_value()
                             .unwrap(),
                     )),
-                }),
+                })
+                .into(),
             },
         )),
     );
@@ -2564,7 +2589,7 @@ fn rpc_typed_and_generic_give_same_tokens() {
         6,
         response(HostResponse::GolemRpcInvokeAndAwait(
             HostResponseGolemRpcInvokeAndAwait {
-                result: Ok(generic),
+                result: Ok(generic).into(),
             },
         )),
     );
@@ -2929,6 +2954,7 @@ fn registered_agent_type() -> golem_common::schema::RegisteredAgentTypeSchema {
             }],
             dependencies: vec![],
             mode: AgentMode::Durable,
+            serial: true,
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: vec![],
@@ -3465,7 +3491,8 @@ fn rpc_other_cases_not_reported() {
                 HostResponseGolemRpcInvokeAndAwait {
                     result: Err(SerializableRpcError::NotFound {
                         details: "x".into(),
-                    }),
+                    })
+                    .into(),
                 },
             )),
         ),
@@ -4082,8 +4109,8 @@ fn span() -> golem_common::model::invocation_context::SpanId {
 
 fn marker_plugin() -> golem_common::model::oplog::PluginInstallationDescription {
     golem_common::model::oplog::PluginInstallationDescription {
-        environment_plugin_grant_id:
-            golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId(secret_uuid(1)),
+        installation_name: "marker-installation".to_string(),
+        installation_id: golem_common::model::component::PluginInstallationId(secret_uuid(1)),
         plugin_priority: golem_common::model::component::PluginPriority(0),
         plugin_name: "MARKER".into(),
         plugin_version: "MARKER".into(),
@@ -4300,7 +4327,6 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
             function_name: fqfn::<host_functions::GolemRpcWasmRpcInvoke>().to_string(),
             invocation_id: Some(DurableInvocationId::new(OplogIndex::from_u64(1), 3)),
             observational_owner: Some(OplogIndex::from_u64(1)),
-            driver: None,
             request: Some(request(rpc_invoke(SchemaValue::String("MARKER".into())))),
             durable_function_type: PublicDurableFunctionType::WriteRemote(Empty {}),
             span_started: Some(marker_span_started()),
@@ -4348,13 +4374,6 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
             invocation_id: Some(invocation_id()),
         }),
         PublicOplogEntry::RecoverySucceeded(RecoverySucceededParams { timestamp: ts() }),
-        PublicOplogEntry::Jump(JumpParams {
-            timestamp: ts(),
-            jump: golem_common::model::regions::OplogRegion {
-                start: OplogIndex::from_u64(1),
-                end: OplogIndex::from_u64(2),
-            },
-        }),
         PublicOplogEntry::Interrupted(InterruptedParams { timestamp: ts() }),
         PublicOplogEntry::Exited(ExitedParams { timestamp: ts() }),
         PublicOplogEntry::SuccessfulUpdate(SuccessfulUpdateParams {
@@ -4397,7 +4416,6 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
                         parent_start_index: None,
                         invocation_id: None,
                         observational_owner: None,
-                        driver: None,
                         carries_request: true,
                         request: Some(Box::new(
                             "MARKER".to_string().into_typed_schema_value().unwrap(),
@@ -4497,6 +4515,7 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
         }),
         PublicOplogEntry::SetRetryPolicy(SetRetryPolicyParams {
             timestamp: ts(),
+            invocation_id: Some(DurableInvocationId::new(OplogIndex::from_u64(1), 2)),
             policy: PublicNamedRetryPolicy {
                 name: "MARKER".into(),
                 priority: 0x5EC2E7,
@@ -4510,6 +4529,7 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
         }),
         PublicOplogEntry::RemoveRetryPolicy(RemoveRetryPolicyParams {
             timestamp: ts(),
+            invocation_id: None,
             name: "MARKER".into(),
         }),
         PublicOplogEntry::CardInstalled(CardInstalledParams {
@@ -4758,7 +4778,7 @@ fn every_entry_kind_has_no_marker() {
         .iter()
         .map(|e| e.entry.entry_type().to_string())
         .collect();
-    assert_eq!(kinds.len(), 58, "{kinds:?}");
+    assert_eq!(kinds.len(), 57, "{kinds:?}");
     let secrets = every_entry_kind_secrets();
     // An agent ID is in clear only in an `agent` node.
     let agent_nodes =

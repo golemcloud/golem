@@ -3717,7 +3717,7 @@ async fn interrupt_while_parked_in_p3_tcp_receive(
         !after_resume
             .iter()
             .any(|entry| entry.oplog_index > before_invocation
-                && matches!(entry.entry, PublicOplogEntry::Jump(_)))
+                && matches!(entry.entry, PublicOplogEntry::Revert(_)))
     );
     let (admitted, finished) = method_counts(&after_resume);
     assert_eq!(

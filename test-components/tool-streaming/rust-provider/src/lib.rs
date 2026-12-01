@@ -1387,6 +1387,8 @@ pub trait CapableStreaming {
         stdout: OutputStream,
         diagnostics: OutputStream,
     ) -> Result<StreamSummary, StreamingError>;
+
+    async fn sqlite(&self, path: String, mode: String) -> Result<String, StreamingError>;
 }
 
 struct StreamingImpl;
@@ -2318,7 +2320,14 @@ impl Streaming for StreamingImpl {
             let report = CallerReportClient::upsert(name.to_string()).report().await;
             return write_text(stdout, report).await;
         }
-        if let Some(name) = mode.strip_prefix("call-agent-bump:") {
+        let after_denied_fork = mode.strip_prefix("call-agent-bump-after-denied-fork:");
+        if let Some(name) = after_denied_fork.or_else(|| mode.strip_prefix("call-agent-bump:")) {
+            if after_denied_fork.is_some() {
+                assert!(matches!(
+                    golem_rust::fork(),
+                    Err(golem_rust::AgentOperationError::PermissionDenied)
+                ));
+            }
             let report = CallerReportClient::upsert(name.to_string())
                 .report_and_bump()
                 .await;
@@ -3018,9 +3027,24 @@ impl CapableStreaming for CapableStreamingImpl {
             stdout
                 .write(bytes.clone())
                 .await
-                .expect("buffer capable output before lane return");
+                .expect("write capable output while the body runs");
             wait_at_crash_checkpoint(&stdout, "provider-capable-before-publication").await;
             Vec::new()
+        } else if let Some(rest) = path.strip_prefix("file-view:") {
+            let (own, other) = rest
+                .split_once(':')
+                .expect("a file view path names its own file and the other file");
+            write_owner_file(&format!("/{own}.view"), own.as_bytes())
+                .expect("file view body must share the owner filesystem");
+            golem_rust::oplog_commit(0);
+            wait_at_crash_checkpoint(&stdout, &format!("file-view-{own}")).await;
+            std::fs::read(format!("/{other}.view")).unwrap_or_else(|_| b"missing".to_vec())
+        } else if let Some(path) = path.strip_prefix("file-write-hold:") {
+            write_owner_file(path, &bytes)
+                .expect("file write body must share the owner filesystem");
+            golem_rust::oplog_commit(0);
+            wait_at_crash_checkpoint(&stdout, "file-write-hold").await;
+            bytes.clone()
         } else if let Some(path) = path.strip_prefix("hold-terminal:") {
             write_owner_file(path, &bytes)
                 .expect("capable terminal checkpoint must share the owner filesystem");
@@ -3087,5 +3111,67 @@ impl CapableStreaming for CapableStreamingImpl {
             bytes_read: output_size,
             output_closed: false,
         })
+    }
+
+    async fn sqlite(&self, path: String, mode: String) -> Result<String, StreamingError> {
+        Ok(sqlite_step(&path, &mode).await)
+    }
+}
+
+/// The outcome of a SQLite statement: `ok`, or `busy` when the database was locked.
+fn sqlite_outcome(result: rusqlite::Result<usize>) -> String {
+    match result {
+        Ok(_) => "ok".to_string(),
+        Err(rusqlite::Error::SqliteFailure(error, _))
+            if error.code == rusqlite::ErrorCode::DatabaseBusy =>
+        {
+            "busy".to_string()
+        }
+        Err(error) => panic!("SQLite statement failed: {error}"),
+    }
+}
+
+/// Runs `mode` on the SQLite database at `path`, whose table `t (v TEXT)` exists:
+/// `insert:<v>` inserts a row; `hold:<ms>:<v>` inserts in a transaction that stays open for
+/// `ms`; `cross:<ms>:<other>:<v>` inserts in a transaction, waits `ms`, inserts into the database
+/// at `other` and then commits, returning the outcome of the second insert; `trap:<v>` inserts in
+/// a transaction and traps.
+async fn sqlite_step(path: &str, mode: &str) -> String {
+    let connection = rusqlite::Connection::open(path).expect("open the SQLite database");
+    let (kind, argument) = mode.split_once(':').expect("SQLite mode has an argument");
+    let begin = || sqlite_outcome(connection.execute("BEGIN IMMEDIATE", ()));
+    let insert = |value: &str| sqlite_outcome(connection.execute("INSERT INTO t VALUES (?1)", [value]));
+    let commit = || sqlite_outcome(connection.execute("COMMIT", ()));
+    match kind {
+        "insert" => insert(argument),
+        "hold" => {
+            let (millis, value) = argument.split_once(':').expect("hold has a value");
+            let outcome = begin();
+            if outcome != "ok" {
+                return outcome;
+            }
+            assert_eq!(insert(value), "ok");
+            sleep_ms(millis.parse().expect("hold time")).await;
+            commit()
+        }
+        "cross" => {
+            let mut parts = argument.splitn(3, ':');
+            let millis = parts.next().expect("cross wait").parse().expect("cross wait");
+            let other = parts.next().expect("cross path");
+            let value = parts.next().expect("cross value");
+            assert_eq!(begin(), "ok");
+            assert_eq!(insert(value), "ok");
+            sleep_ms(millis).await;
+            let other = rusqlite::Connection::open(other).expect("open the other database");
+            let outcome = sqlite_outcome(other.execute("INSERT INTO t VALUES (?1)", [value]));
+            assert_eq!(commit(), "ok");
+            outcome
+        }
+        "trap" => {
+            assert_eq!(begin(), "ok");
+            assert_eq!(insert(argument), "ok");
+            panic!("the tool traps with a transaction open");
+        }
+        _ => panic!("unknown SQLite mode {mode}"),
     }
 }

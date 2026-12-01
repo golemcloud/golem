@@ -45,16 +45,14 @@ use uuid::Uuid;
 #[cfg(feature = "full")]
 mod raw_imports {
     pub use crate::base_model::caller::Caller;
-    pub use crate::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
+    pub use crate::base_model::component::PluginInstallationId;
     pub use crate::base_model::invocation_context::TraceId;
 
     pub use crate::model::oplog::payload;
 
     pub use crate::model::oplog::raw_types::*;
     pub use crate::model::retry_policy::{NamedRetryPolicy, RetryPolicyState};
-    pub use crate::model::{
-        AgentInvocationResult, InvocationRequestOperation, StoredAgentInvocationPayload,
-    };
+    pub use crate::model::{InvocationRequestOperation, StoredAgentInvocationPayload};
     pub use crate::resource_runtime::ResourceTypeId;
 
     pub use std::collections::HashSet;
@@ -116,11 +114,6 @@ oplog_entry! {
     /// `observational_owner` is the `Start` index of a custom durable invocation whose physical
     /// call tree is recorded for observability but does not participate in replay. It is absent
     /// for ordinary replayable calls.
-    /// `driver` is the `AgentInvocationStarted` index of the invocation whose settlement waits for
-    /// this call. It is present in two cases: a store task that records after its spawning
-    /// invocation closed records the invocation that resumed it, and agent-level work recorded
-    /// while an invocation runs records that invocation, even when the call's invocation id is
-    /// anchored at the same invocation. It is absent otherwise.
     /// `request` is `Some(...)` for real host calls and `None` for scopes that have no
     /// host-level request payload (batched-write, future transaction scopes).
     /// `denial` is the reason the host denied the call before it ran. A denied call never runs
@@ -135,7 +128,6 @@ oplog_entry! {
             function_name: payload::host_functions::HostFunctionName,
             invocation_id: Option<DurableInvocationId>,
             observational_owner: Option<OplogIndex>,
-            driver: Option<OplogIndex>,
             request: Option<payload::OplogPayload<payload::HostRequest>>,
             durable_function_type: DurableFunctionType,
             span_started: Option<Box<SpanStarted>>,
@@ -146,7 +138,6 @@ oplog_entry! {
             function_name: String,
             invocation_id: Option<DurableInvocationId>,
             observational_owner: Option<OplogIndex>,
-            driver: Option<OplogIndex>,
             request: Option<TypedSchemaValue>,
             durable_function_type: PublicDurableFunctionType,
             span_started: Option<PublicSpanStarted>,
@@ -219,6 +210,24 @@ oplog_entry! {
             wallet_pin: PublicInvocationWalletPin,
         }
     },
+    /// The export of a method whose result type contains streams returned, before its drain ended.
+    AgentInvocationReturned {
+        hint: true
+        wit_raw_type: "raw-agent-invocation-returned-parameters"
+        wit_public_type: "agent-invocation-returned-parameters"
+        raw {
+            invocation_id: InvocationId,
+            result: payload::OplogPayload<ReturnedValue>,
+            method_name: Option<String>,
+            component_revision: ComponentRevision,
+        }
+        public {
+            invocation_id: InvocationId,
+            result: TypedSchemaValue,
+            method_name: Option<String>,
+            component_revision: ComponentRevision,
+        }
+    },
     /// The agent has completed an invocation
     ///
     /// `awaits_settlement` is set when the result was recorded at the export's return: the
@@ -230,7 +239,7 @@ oplog_entry! {
         wit_public_type: "agent-invocation-finished-parameters"
         raw {
             invocation_id: InvocationId,
-            result: payload::OplogPayload<AgentInvocationResult>,
+            result: FinishedResult,
             method_name: Option<String>,
             consumed_fuel: i64,
             component_revision: ComponentRevision,
@@ -330,22 +339,6 @@ oplog_entry! {
         raw {}
         public {}
     },
-    /// The worker needs to recover up to the given target oplog index and continue running from
-    /// the source oplog index from there.
-    /// `jump` is an oplog region representing that from the end of that region we want to go back to the start and
-    /// ignore all recorded operations in between.
-    Jump {
-        hint: true
-        wit_raw_type: "jump-parameters"
-        wit_public_type: "jump-parameters"
-        raw {
-            entity_parent_start_index: Option<OplogIndex>,
-            jump: OplogRegion,
-        }
-        public {
-            jump: OplogRegion,
-        }
-    },
     /// Indicates that the worker has been interrupted at this point.
     /// Only used to recompute the worker's (cached) status, has no effect on execution.
     Interrupted {
@@ -415,7 +408,7 @@ oplog_entry! {
             target_revision: ComponentRevision,
             new_component_size: u64,
             new_total_linear_memory_size: Option<u64>,
-            new_active_plugins: HashSet<EnvironmentPluginGrantId>,
+            new_active_plugins: HashSet<PluginInstallationId>,
             snapshot_assisted_details: Option<SnapshotAssistedUpdateDetails>,
             /// The bootstrap range of the target revision: the entries of the durable calls that
             /// its core initializer claimed while the update instantiated it, its own block for a
@@ -553,7 +546,7 @@ oplog_entry! {
         wit_raw_type: "raw-activate-plugin-parameters"
         wit_public_type: "activate-plugin-parameters"
         raw {
-            plugin_grant_id: EnvironmentPluginGrantId,
+            installation_id: PluginInstallationId,
         }
         public {
             plugin: PluginInstallationDescription
@@ -565,13 +558,13 @@ oplog_entry! {
         wit_raw_type: "raw-deactivate-plugin-parameters"
         wit_public_type: "deactivate-plugin-parameters"
         raw {
-            plugin_grant_id: EnvironmentPluginGrantId,
+            installation_id: PluginInstallationId,
         }
         public {
             plugin: PluginInstallationDescription
         }
     },
-    /// Similar to `Jump` but caused by an external revert request.
+    /// Drops an oplog region after an external revert request.
     Revert {
         hint: true
         wit_raw_type: "revert-parameters"
@@ -690,7 +683,7 @@ oplog_entry! {
         wit_raw_type: "raw-oplog-processor-checkpoint-parameters"
         wit_public_type: "oplog-processor-checkpoint-parameters"
         raw {
-            plugin_grant_id: EnvironmentPluginGrantId,
+            installation_id: PluginInstallationId,
             source_component_revision: ComponentRevision,
             target_agent_id: AgentId,
             confirmed_up_to: OplogIndex,
@@ -707,29 +700,36 @@ oplog_entry! {
             last_batch_start: OplogIndex,
         }
     },
-    /// Sets or overwrites a named retry policy (persisted to oplog)
+    /// Sets or overwrites a named retry policy (persisted to oplog). `invocation_id` is the
+    /// durable invocation id of the guest import that made the change, as a `Start` records it:
+    /// replay hands each change to the invocation that made it.
     SetRetryPolicy {
         hint: false
         wit_raw_type: "set-retry-policy-parameters"
         wit_public_type: "set-retry-policy-parameters"
         raw {
             entity_parent_start_index: Option<OplogIndex>,
+            invocation_id: Option<DurableInvocationId>,
             policy: Box<NamedRetryPolicy>,
         }
         public {
+            invocation_id: Option<DurableInvocationId>,
             policy: PublicNamedRetryPolicy,
         }
     },
-    /// Removes a named retry policy by name (persisted to oplog)
+    /// Removes a named retry policy by name (persisted to oplog). `invocation_id` as for
+    /// `SetRetryPolicy`.
     RemoveRetryPolicy {
         hint: false
         wit_raw_type: "remove-retry-policy-parameters"
         wit_public_type: "remove-retry-policy-parameters"
         raw {
             entity_parent_start_index: Option<OplogIndex>,
+            invocation_id: Option<DurableInvocationId>,
             name: String,
         }
         public {
+            invocation_id: Option<DurableInvocationId>,
             name: String,
         }
     },
@@ -1093,6 +1093,29 @@ oplog_entry! {
         }
         public {
             start_index: OplogIndex,
+        }
+    },
+    /// Marks where the ordering point `point` of the filesystem operation anchored at the `Start`
+    /// at `anchor` took place: its effect on the agent's shared filesystem, or the delivery of
+    /// its result to the guest. No file data is recorded. Replay runs the ordering point only
+    /// when this marker is at the head of the cursor, so effects on the shared filesystem replay
+    /// in their recorded order across overlapping invocations and tool bodies. The points of
+    /// one anchor are numbered from zero in the order the operation reaches them.
+    ///
+    /// The marker is a hint entry that the cursor reserves for its anchor's owner: replay never
+    /// skips it positionally. A marker that is missing at the natural replay tail continues
+    /// live.
+    FilesystemOrderingPoint {
+        hint: true
+        wit_raw_type: "raw-filesystem-ordering-point-parameters"
+        wit_public_type: "filesystem-ordering-point-parameters"
+        raw {
+            anchor: OplogIndex,
+            point: u64,
+        }
+        public {
+            anchor: OplogIndex,
+            point: u64,
         }
     },
     /// Records that the store holds the filesystem snapshot with the given name. The `Snapshot`
