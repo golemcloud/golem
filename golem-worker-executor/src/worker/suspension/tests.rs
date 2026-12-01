@@ -96,6 +96,64 @@ async fn next_guest_block_waits_for_a_block_after_the_call_and_consumes_it() {
 }
 
 #[test]
+async fn a_cancel_delivery_does_not_take_a_free_block_from_before_a_synchronous_call() {
+    let runtime = RuntimeStore::new(OwnerSuspension::new());
+    let run = runtime_run_ids(1)[0];
+    // A free block that no input consumed, then the guest enters a synchronous call.
+    guest_block(&runtime, run);
+    let [held] = runtime_ids(1).try_into().unwrap();
+    runtime.observe(RuntimeObservation::ActivityStarted {
+        activity: held,
+        kind: RuntimeActivityKind::Import,
+    });
+    runtime.observe(RuntimeObservation::ImportHoldsCaller { activity: held });
+    guest_block(&runtime, run);
+
+    let mut hold = runtime.hold_cancel_delivery();
+    {
+        let mut delivery = Box::pin(hold.guest_block());
+        assert!(delivery.as_mut().now_or_never().is_none());
+        guest_block(&runtime, run);
+        assert!(
+            delivery.as_mut().now_or_never().is_none(),
+            "a block that the synchronous call holds does not deliver"
+        );
+        runtime.observe(RuntimeObservation::ActivityFinished { activity: held });
+        guest_block(&runtime, run);
+        assert!(delivery.as_mut().now_or_never().is_some());
+    }
+}
+
+#[test]
+async fn a_cancel_delivery_whose_block_another_input_took_polls_the_run_again() {
+    let runtime = RuntimeStore::new(OwnerSuspension::new());
+    let run = runtime_run_ids(1)[0];
+    let mut first = runtime.hold_cancel_delivery();
+    let mut second = runtime.hold_cancel_delivery();
+    let mut first_delivery = Box::pin(first.guest_block());
+    let mut second_delivery = Box::pin(second.guest_block());
+    assert!(first_delivery.as_mut().now_or_never().is_none());
+    assert!(second_delivery.as_mut().now_or_never().is_none());
+
+    guest_block(&runtime, run);
+    let run_waker_left = |runtime: &Arc<RuntimeStore>| {
+        runtime.owner.state.lock().unwrap().stores[&runtime.store_id]
+            .driver
+            .run_waker
+            .is_some()
+    };
+    assert!(run_waker_left(&runtime));
+    assert!(first_delivery.as_mut().now_or_never().is_some());
+    assert!(second_delivery.as_mut().now_or_never().is_none());
+    assert!(
+        !run_waker_left(&runtime),
+        "the delivery left without a block wakes the run"
+    );
+    guest_block(&runtime, run);
+    assert!(second_delivery.as_mut().now_or_never().is_some());
+}
+
+#[test]
 async fn a_block_that_a_synchronous_call_holds_releases_only_the_call_s_own_work() {
     let runtime = RuntimeStore::new(OwnerSuspension::new());
     let run = runtime_run_ids(1)[0];
