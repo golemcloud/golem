@@ -411,6 +411,11 @@ async fn a_fork_at_each_record_boundary_recovers_with_every_effect_after_its_rec
             "the fork at the {name} copies the oplog up to the cut"
         );
         let copied_records = controls(copied);
+        assert_eq!(
+            copied_records,
+            controls(&oplog[..=position]),
+            "the fork at the {name} keeps every record with its requester and action"
+        );
         for (effect, is_action) in [
             (
                 positions(copied, |entry| {
