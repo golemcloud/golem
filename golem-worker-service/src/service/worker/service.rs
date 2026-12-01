@@ -1190,7 +1190,20 @@ impl WorkerService {
         access: &AgentAccess,
         surface: Surface,
     ) -> WorkerResult<()> {
-        self.decide_on_agent(&self.audit, auth_ctx, agent.decided(), access, surface)
+        self.authorize_managed_with(&self.audit, agent, auth_ctx, access, surface)
+            .await
+    }
+
+    /// [`Self::authorize_managed`] with the audit that the caller chooses.
+    async fn authorize_managed_with(
+        &self,
+        audit: &DecisionAudit,
+        agent: &ManagedAgent,
+        auth_ctx: &AuthCtx,
+        access: &AgentAccess,
+        surface: Surface,
+    ) -> WorkerResult<()> {
+        self.decide_on_agent(audit, auth_ctx, agent.decided(), access, surface)
             .await
             .map_err(|error| {
                 error.hide_denial(|| WorkerServiceError::AgentAccessDenied(agent.agent_id.agent_id))
@@ -1274,7 +1287,8 @@ impl WorkerService {
     /// is missing, a caller that `permissions` would allow on the type's current implementer
     /// gets not found, and every other caller gets the denial that an existing agent gives, so
     /// the answer never tells an unauthorized caller whether the agent exists. A caller that
-    /// expects another incarnation gets not found.
+    /// expects another incarnation gets not found, and, as for a missing agent, only a denial
+    /// gets a record.
     async fn read_agent(
         &self,
         agent_id: &OwnedAgentId,
@@ -1306,8 +1320,17 @@ impl WorkerService {
                 if expected_fingerprint
                     .is_some_and(|expected| expected != agent.metadata.fingerprint)
                 {
-                    self.authorize_managed(&agent, auth_ctx, access, surface)
-                        .await?;
+                    // Nothing is read or changed: an allowed caller learns only that this
+                    // incarnation is not found, so the decision records a denial but no allowed
+                    // read or control.
+                    self.authorize_managed_with(
+                        &self.audit.denials_only(),
+                        &agent,
+                        auth_ctx,
+                        access,
+                        surface,
+                    )
+                    .await?;
                     return Err(WorkerServiceError::AgentNotFound(agent_id.agent_id));
                 }
                 Ok(agent)
@@ -12566,6 +12589,16 @@ mod tests {
             owned: &OwnedAgentId,
             auth_ctx: AuthCtx,
         ) -> WorkerResult<GetOplogResponse> {
+            read_oplog_of_incarnation(harness, owned, auth_ctx, None).await
+        }
+
+        /// Reads the oplog of the incarnation that `expected` names.
+        async fn read_oplog_of_incarnation(
+            harness: &RestHarness,
+            owned: &OwnedAgentId,
+            auth_ctx: AuthCtx,
+            expected: Option<AgentFingerprint>,
+        ) -> WorkerResult<GetOplogResponse> {
             harness
                 .worker_service
                 .get_oplog(
@@ -12573,7 +12606,7 @@ mod tests {
                     OplogIndex::from_u64(5),
                     None,
                     3,
-                    None,
+                    expected,
                     None,
                     ClaimVisibility::Hidden,
                     auth_ctx,
@@ -12780,6 +12813,56 @@ mod tests {
                 );
                 assert!(sink.records().is_empty());
             }
+
+            // The agent exists, but the request names another incarnation: not found and no
+            // record, as for a missing agent, also when the record could not be written.
+            for sink in [TestAuditSink::keeping(), TestAuditSink::failing()] {
+                let mut harness = RestHarness::new(AgentMode::Durable);
+                harness.worker_service.audit = audit_into(sink.clone());
+                let (owned, auth_ctx) = oplog_reader(&harness);
+
+                let error = read_oplog_of_incarnation(
+                    &harness,
+                    &owned,
+                    auth_ctx,
+                    Some(AgentFingerprint::new()),
+                )
+                .await
+                .unwrap_err();
+
+                assert!(
+                    matches!(error, WorkerServiceError::AgentNotFound(_)),
+                    "{error:?}"
+                );
+                assert!(sink.records().is_empty());
+                assert!(!read_the_oplog(&harness));
+            }
+        }
+
+        #[test]
+        async fn an_unauthorized_read_of_another_incarnation_writes_one_denial() {
+            let sink = TestAuditSink::keeping();
+            let mut harness = RestHarness::new(AgentMode::Durable);
+            harness.worker_service.audit = audit_into(sink.clone());
+            let (owned, _) = oplog_reader(&harness);
+
+            let error = read_oplog_of_incarnation(
+                &harness,
+                &owned,
+                auth_ctx_with_permissions(Vec::new()),
+                Some(AgentFingerprint::new()),
+            )
+            .await
+            .unwrap_err();
+
+            assert!(
+                matches!(error, WorkerServiceError::AgentAccessDenied(_)),
+                "{error:?}"
+            );
+            let records = sink.records();
+            assert_eq!(records.len(), 1);
+            assert!(records[0].outcome != AuditOutcome::Allowed);
+            assert!(!read_the_oplog(&harness));
         }
 
         #[test]
