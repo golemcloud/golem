@@ -27,7 +27,6 @@ packages = ["src/golem"]
 # The Golem CLI reads them from the wheel; the guest does not import them.
 [tool.hatch.build.targets.wheel.force-include]
 "target/prepared" = "golem/_prepared"
-"target/compatibility.json" = "golem/_compatibility.json"
 
 [tool.hatch.build.targets.sdist]
 only-include = ["src", "wit", "tests", "README.md", "pyproject.toml"]

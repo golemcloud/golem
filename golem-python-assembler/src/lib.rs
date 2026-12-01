@@ -36,7 +36,7 @@ test_r::enable!();
 
 mod wheel;
 
-pub use wheel::{COMPONENTIZE_PY_REVISION, DISTRIBUTION, Sdk, read_sdk_wheel, sdk_version};
+pub use wheel::{DISTRIBUTION, Sdk, read_sdk_wheel, sdk_version};
 
 /// The SDK module that pre-initialization imports.
 pub const BOOTSTRAP_MODULE: &str = "golem._bootstrap";
@@ -224,31 +224,6 @@ fn validate_entry_module(module: &str) -> Result<()> {
         "`{module}` is not a Python module name"
     );
     Ok(())
-}
-
-/// The identity of the prepared assets that this assembler builds with.
-///
-/// It is the SHA-256 of the manifest that `cargo make python-sdk-prepare`
-/// writes for the `agent-guest` world in `sdks/python/wit`. The manifest names
-/// the digests of the generated world bindings, the Python standard library,
-/// the adapter and every runtime library, so assets for another world, another
-/// Python runtime or another componentize-py build have another identity.
-/// Prepare the assets again and update this value when one of them changes.
-pub const PREPARED_IDENTITY: &str =
-    "1159af889fb1f8c47a4e30af17a2c5bb302684569763783385cea98203d35dc4";
-
-/// Reads and verifies prepared assets, and checks that they are the assets
-/// that this assembler builds with.
-pub fn read_prepared(dir: &Path) -> Result<Prepared> {
-    let prepared = Prepared::read(dir)?;
-    let identity = prepared.identity();
-    ensure!(
-        identity == PREPARED_IDENTITY,
-        "the prepared assets are {identity}, but this Golem CLI builds with \
-         {PREPARED_IDENTITY}; they were prepared for another WIT world, Python runtime or \
-         componentize-py build. Use the {DISTRIBUTION} build that matches this Golem CLI"
-    );
-    Ok(prepared)
 }
 
 /// Builds the component for `app` and returns its bytes.
