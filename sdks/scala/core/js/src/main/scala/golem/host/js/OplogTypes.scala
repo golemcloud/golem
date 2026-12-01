@@ -754,6 +754,14 @@ sealed trait JsRpcWaitersWokenParameters extends js.Object {
   def invocationId: JsUuid  = js.native
 }
 
+// --- InvocationCancelRequestedParameters / InvocationCancelDeliveredParameters ---
+
+@js.native
+sealed trait JsInvocationCancelParameters extends js.Object {
+  def timestamp: JsDatetime = js.native
+  def invocationId: JsUuid  = js.native
+}
+
 // --- OplogProcessorCheckpointParameters ---
 
 @js.native

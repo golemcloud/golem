@@ -3523,6 +3523,14 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             anchor: OplogIndex::from_u64(3),
             point: 1,
         }),
+        PublicOplogEntry::InvocationCancelRequested(InvocationCancelRequestedParams {
+            timestamp: timestamp(),
+            invocation_id: InvocationId(Uuid::from_u128(7)),
+        }),
+        PublicOplogEntry::InvocationCancelDelivered(InvocationCancelDeliveredParams {
+            timestamp: timestamp(),
+            invocation_id: InvocationId(Uuid::from_u128(7)),
+        }),
         PublicOplogEntry::RecoverySucceeded(RecoverySucceededParams {
             timestamp: timestamp(),
         }),

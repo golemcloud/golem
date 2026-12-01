@@ -549,6 +549,15 @@ before (value) {}
         anchor: golem_common::base_model::OplogIndex::from_u64(params.anchor),
         point: params.point,
     } }
+    InvocationCancelRequested { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        invocation_id: uuid::Uuid::from(params.invocation_id).into(),
+    } }
+    InvocationCancelDelivered { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        invocation_id: uuid::Uuid::from(params.invocation_id).into(),
+        entity_parent_start_index: params.entity_parent_start_index.map(golem_common::base_model::OplogIndex::from_u64),
+    } }
     SnapshotConfirmed { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
         filesystem_snapshot: params.filesystem_snapshot.parse()?,
@@ -1029,6 +1038,15 @@ before (value) {}
         timestamp: timestamp.into(),
         anchor: anchor.into(),
         point: point,
+    } }
+    InvocationCancelRequested { record () => InvocationCancelRequestedParameters {
+        timestamp: timestamp.into(),
+        invocation_id: invocation_id.0.into(),
+    } }
+    InvocationCancelDelivered { record () => RawInvocationCancelDeliveredParameters {
+        timestamp: timestamp.into(),
+        invocation_id: invocation_id.0.into(),
+        entity_parent_start_index: entity_parent_start_index.map(Into::into),
     } }
     SnapshotConfirmed { record () => SnapshotConfirmedParameters {
         timestamp: timestamp.into(),

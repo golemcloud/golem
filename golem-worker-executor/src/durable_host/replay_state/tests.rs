@@ -19633,3 +19633,103 @@ async fn a_scan_that_ends_at_index_0_reads_nothing() {
         "a scan with no index before its end reads no entry"
     );
 }
+
+fn cancel_delivered(
+    invocation_id: golem_common::model::InvocationId,
+    entity_parent_start_index: Option<u64>,
+) -> OplogEntry {
+    OplogEntry::InvocationCancelDelivered {
+        timestamp: Timestamp::now_utc(),
+        invocation_id,
+        entity_parent_start_index: entity_parent_start_index.map(OplogIndex::from_u64),
+    }
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_cancel_delivery_marker_of_an_open_invocation_is_not_taken_by_a_positional_reader() {
+    let rs = replay_state_over(vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        cancel_delivered(replayed_invocation_id(), None),
+        remove_retry_policy(),
+    ])
+    .await;
+    start_open_invocation(&rs).await;
+    let mut positional = Box::pin(rs.get_oplog_entry(None));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut positional)
+            .await
+            .is_err(),
+        "the cancel delivery marker of an open invocation is reserved for its delivery"
+    );
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_cancel_delivery_marker_of_an_invocation_that_is_not_open_is_skipped() {
+    let rs = replay_state_over(vec![
+        OplogEntry::recovery_succeeded(),
+        cancel_delivered(other_invocation_id(), None),
+        remove_retry_policy(),
+    ])
+    .await;
+    let (index, entry) = tokio::time::timeout(Duration::from_secs(2), rs.get_oplog_entry(None))
+        .await
+        .expect("an inert marker does not hold the cursor")
+        .unwrap();
+    assert_eq!(index, OplogIndex::from_u64(3));
+    assert!(matches!(entry, OplogEntry::RemoveRetryPolicy { .. }));
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_claim_with_an_invocation_id_does_not_pass_a_cancel_delivery_marker() {
+    // The recorded guest received the cancel request at 4, before it made the call at 5, so
+    // that call's Start cannot be claimed ahead of the delivery while the call at 3 holds the
+    // head.
+    let rs = replay_state_over(vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        anchored_start(2, 0),
+        cancel_delivered(replayed_invocation_id(), None),
+        anchored_start(2, 1),
+        end_for(5, 42),
+    ])
+    .await;
+    start_open_invocation(&rs).await;
+    let mut claim = Box::pin(rs.claim_start_or_replay_end(anchored_claim(2, 1)));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), claim.as_mut())
+            .await
+            .is_err(),
+        "the claim waits for the cancel delivery recorded before its Start"
+    );
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn two_cancel_delivery_markers_for_one_store_are_oplog_corruption() {
+    let oplog = Arc::new(InMemoryOplog::new());
+    for entry in [
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        cancel_delivered(replayed_invocation_id(), None),
+        cancel_delivered(replayed_invocation_id(), Some(9)),
+        cancel_delivered(replayed_invocation_id(), None),
+    ] {
+        oplog.add(entry).await.unwrap();
+    }
+    let error = test_replay_state(
+        test_agent_id(),
+        oplog as Arc<dyn Oplog>,
+        DeletedRegions::default(),
+        None,
+    )
+    .await
+    .expect_err("a second marker for the same invocation and Store is rejected");
+    assert!(
+        error.to_string().contains("is delivered at 3 and at 5"),
+        "unexpected error: {error}"
+    );
+}

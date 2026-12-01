@@ -23581,6 +23581,8 @@ components:
           CompletionDiscarded: '#/components/schemas/PublicOplogEntry_r#CompletionDiscardedParams'
           CompletionDelivered: '#/components/schemas/PublicOplogEntry_r#CompletionDeliveredParams'
           FilesystemOrderingPoint: '#/components/schemas/PublicOplogEntry_r#FilesystemOrderingPointParams'
+          InvocationCancelRequested: '#/components/schemas/PublicOplogEntry_r#InvocationCancelRequestedParams'
+          InvocationCancelDelivered: '#/components/schemas/PublicOplogEntry_r#InvocationCancelDeliveredParams'
           SnapshotConfirmed: '#/components/schemas/PublicOplogEntry_r#SnapshotConfirmedParams'
           SpanClosed: '#/components/schemas/PublicOplogEntry_r#SpanClosedParams'
           SecretStandInCreated: '#/components/schemas/PublicOplogEntry_r#SecretStandInCreatedParams'
@@ -23646,6 +23648,8 @@ components:
       - $ref: '#/components/schemas/PublicOplogEntry_r#CompletionDiscardedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#CompletionDeliveredParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#FilesystemOrderingPointParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#InvocationCancelRequestedParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#InvocationCancelDeliveredParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#SnapshotConfirmedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#SpanClosedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#SecretStandInCreatedParams'
@@ -24108,6 +24112,30 @@ components:
         required:
         - type
       - $ref: '#/components/schemas/r#InterruptedParams'
+    PublicOplogEntry_r#InvocationCancelDeliveredParams:
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: InvocationCancelDelivered
+            type: string
+            enum:
+            - InvocationCancelDelivered
+        required:
+        - type
+      - $ref: '#/components/schemas/r#InvocationCancelDeliveredParams'
+    PublicOplogEntry_r#InvocationCancelRequestedParams:
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: InvocationCancelRequested
+            type: string
+            enum:
+            - InvocationCancelRequested
+        required:
+        - type
+      - $ref: '#/components/schemas/r#InvocationCancelRequestedParams'
     PublicOplogEntry_r#LogParams:
       allOf:
       - type: object
@@ -28485,6 +28513,32 @@ components:
           format: date-time
       required:
       - timestamp
+    r#InvocationCancelDeliveredParams:
+      title: r#InvocationCancelDeliveredParams
+      type: object
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        invocationId:
+          type: string
+          format: uuid
+      required:
+      - timestamp
+      - invocationId
+    r#InvocationCancelRequestedParams:
+      title: r#InvocationCancelRequestedParams
+      type: object
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        invocationId:
+          type: string
+          format: uuid
+      required:
+      - timestamp
+      - invocationId
     r#LogParams:
       title: r#LogParams
       type: object

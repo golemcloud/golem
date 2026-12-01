@@ -260,6 +260,8 @@ const KINDS = {
   AgentInvocationStarted: ['INVOKE', 'invocation'], AgentInvocationFinished: ['INVOKE COMPLETED', 'invocation'],
   AgentInvocationSettled: ['INVOKE SETTLED', 'invocation', 1],
   PendingAgentInvocation: ['ENQUEUED', 'invocation', 1], CancelPendingInvocation: ['CANCEL INVOCATION', 'invocation', 1],
+  InvocationCancelRequested: ['INVOCATION CANCEL REQUESTED', 'invocation', 1],
+  InvocationCancelDelivered: ['INVOCATION CANCEL DELIVERED', 'invocation', 1],
   Suspend: ['SUSPEND', 'lifecycle', 1], Error: ['ERROR', 'error', 1], RecoverySucceeded: ['RECOVERY SUCCEEDED', 'lifecycle', 1],
   Interrupted: ['INTERRUPTED', 'lifecycle', 1],
   Exited: ['EXITED', 'lifecycle', 1], Restart: ['RESTART', 'lifecycle', 1], Resumed: ['RESUMED', 'lifecycle', 1],

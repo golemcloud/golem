@@ -880,6 +880,20 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 }),
                 restored_revision: restored_revision.into(),
             }),
+            OplogEntry::InvocationCancelRequested { invocation_id, .. } => {
+                Entry::InvocationCancelRequested(
+                    golem_api_grpc::proto::golem::worker::RawInvocationCancelRequestedParameters {
+                        invocation_id: Some(invocation_id.into()),
+                    },
+                )
+            }
+            OplogEntry::InvocationCancelDelivered { invocation_id, .. } => {
+                Entry::InvocationCancelDelivered(
+                    golem_api_grpc::proto::golem::worker::RawInvocationCancelDeliveredParameters {
+                        invocation_id: Some(invocation_id.into()),
+                    },
+                )
+            }
             OplogEntry::CancelPendingInvocation { invocation_id, .. } => {
                 Entry::CancelPendingInvocation(RawCancelPendingInvocationParameters {
                     invocation_id: Some(invocation_id.into()),
@@ -1714,6 +1728,15 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
             Entry::SnapshotConfirmed(p) => Ok(OplogEntry::SnapshotConfirmed {
                 timestamp,
                 filesystem_snapshot: p.filesystem_snapshot.parse()?,
+            }),
+            Entry::InvocationCancelRequested(p) => Ok(OplogEntry::InvocationCancelRequested {
+                timestamp,
+                invocation_id: p.invocation_id.ok_or("Missing invocation_id")?.into(),
+            }),
+            Entry::InvocationCancelDelivered(p) => Ok(OplogEntry::InvocationCancelDelivered {
+                timestamp,
+                invocation_id: p.invocation_id.ok_or("Missing invocation_id")?.into(),
+                entity_parent_start_index,
             }),
             Entry::SpanClosed(p) => Ok(OplogEntry::SpanClosed {
                 timestamp,

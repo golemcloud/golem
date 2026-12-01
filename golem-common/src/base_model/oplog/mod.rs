@@ -1124,6 +1124,42 @@ oplog_entry! {
             point: u64,
         }
     },
+    /// Records a request to cancel the running invocation `invocation_id` cooperatively. The
+    /// request is a flag on the invocation, never a state: the invocation keeps running until
+    /// its code ends it. The worker appends it at any point relative to the entries of the
+    /// Stores, so replay does not consume it at its position: recovery collects the requests
+    /// up front. A request after the invocation's `AgentInvocationSettled`, or after a terminal
+    /// that no `AgentInvocationSettled` follows, changes nothing.
+    InvocationCancelRequested {
+        hint: true
+        wit_raw_type: "invocation-cancel-requested-parameters"
+        wit_public_type: "invocation-cancel-requested-parameters"
+        raw {
+            invocation_id: InvocationId,
+        }
+        public {
+            invocation_id: InvocationId,
+        }
+    },
+    /// Marks where the cancel request of the invocation `invocation_id` was delivered to the
+    /// guest Store that `entity_parent_start_index` names: the guest's cancel futures resolve at
+    /// this point. One Store records at most one marker per invocation.
+    ///
+    /// The marker is a hint entry that the cursor reserves for the delivery of its invocation:
+    /// replay never skips it positionally. A request whose marker is missing at the natural
+    /// replay tail is delivered live while its invocation is still open.
+    InvocationCancelDelivered {
+        hint: true
+        wit_raw_type: "raw-invocation-cancel-delivered-parameters"
+        wit_public_type: "invocation-cancel-delivered-parameters"
+        raw {
+            invocation_id: InvocationId,
+            entity_parent_start_index: Option<OplogIndex>,
+        }
+        public {
+            invocation_id: InvocationId,
+        }
+    },
     /// Records that the store holds the filesystem snapshot with the given name. The `Snapshot`
     /// entry that carries the same name is usable as a replay baseline from this point. The
     /// position of this entry in the oplog carries no other meaning.

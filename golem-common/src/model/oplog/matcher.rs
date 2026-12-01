@@ -585,6 +585,17 @@ impl PublicOplogEntry {
                     || Self::string_match("cancel-invocation", &[], query_path, query)
                     || Self::string_match(&params.invocation_id.to_string(), &[], query_path, query)
             }
+            PublicOplogEntry::InvocationCancelRequested(params) => {
+                Self::string_match("cancel", &[], query_path, query)
+                    || Self::string_match("InvocationCancelRequested", &[], query_path, query)
+                    || Self::string_match("invocation-cancel-requested", &[], query_path, query)
+                    || Self::string_match(&params.invocation_id.to_string(), &[], query_path, query)
+            }
+            PublicOplogEntry::InvocationCancelDelivered(params) => {
+                Self::string_match("InvocationCancelDelivered", &[], query_path, query)
+                    || Self::string_match("invocation-cancel-delivered", &[], query_path, query)
+                    || Self::string_match(&params.invocation_id.to_string(), &[], query_path, query)
+            }
             PublicOplogEntry::BeginRemoteTransaction(_params) => {
                 Self::string_match("beginremotetransaction", &[], query_path, query)
                     || Self::string_match("begin-remote-transaction", &[], query_path, query)

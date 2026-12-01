@@ -146,4 +146,9 @@ const (
 	// The waiters of an invocation are no longer registered: they were woken, or a fork
 	// dropped them
 	RpcWaitersWoken = oplogwit.PublicOplogEntryRpcWaitersWoken
+	// A request to cancel a running invocation was recorded
+	InvocationCancelRequested = oplogwit.PublicOplogEntryInvocationCancelRequested
+	// The cancel request of an invocation was delivered to the agent at this point
+	// in the recorded execution
+	InvocationCancelDelivered = oplogwit.PublicOplogEntryInvocationCancelDelivered
 )

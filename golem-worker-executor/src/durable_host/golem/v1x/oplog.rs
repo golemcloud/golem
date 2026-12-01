@@ -377,6 +377,8 @@ fn without_installation_parameters(mut entry: PublicOplogEntry) -> PublicOplogEn
         | PublicOplogEntry::CommittedRemoteTransaction(_)
         | PublicOplogEntry::CompletionDelivered(_)
         | PublicOplogEntry::CompletionDiscarded(_)
+        | PublicOplogEntry::InvocationCancelRequested(_)
+        | PublicOplogEntry::InvocationCancelDelivered(_)
         | PublicOplogEntry::CreateResource(_)
         | PublicOplogEntry::DropResource(_)
         | PublicOplogEntry::End(_)

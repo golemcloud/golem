@@ -1504,6 +1504,16 @@ impl Walker<'_, '_> {
             }) => Fields::new()
                 .add("invocationId", self.tok(invocation_id))
                 .build(),
+            PublicOplogEntry::InvocationCancelRequested(InvocationCancelRequestedParams {
+                timestamp: _,
+                invocation_id,
+            })
+            | PublicOplogEntry::InvocationCancelDelivered(InvocationCancelDeliveredParams {
+                timestamp: _,
+                invocation_id,
+            }) => Fields::new()
+                .add("invocationId", self.tok(invocation_id))
+                .build(),
             PublicOplogEntry::BeginRemoteTransaction(BeginRemoteTransactionParams {
                 timestamp: _,
                 transaction_id,

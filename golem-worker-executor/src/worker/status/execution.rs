@@ -128,7 +128,9 @@ pub(super) fn calculate_latest_worker_status(
             }
             OplogEntry::CompletionDiscarded { .. }
             | OplogEntry::CompletionDelivered { .. }
-            | OplogEntry::FilesystemOrderingPoint { .. } => {}
+            | OplogEntry::FilesystemOrderingPoint { .. }
+            | OplogEntry::InvocationCancelRequested { .. }
+            | OplogEntry::InvocationCancelDelivered { .. } => {}
             OplogEntry::AgentInvocationStarted { .. } => {
                 current_status = AgentStatus::Running;
                 if !unresolved_recovery {

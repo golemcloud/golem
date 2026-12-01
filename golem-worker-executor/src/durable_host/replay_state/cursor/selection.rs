@@ -69,6 +69,8 @@ pub(in crate::durable_host::replay_state) fn scope_entry_owner(
         | OplogEntry::DeactivatePlugin { .. }
         | OplogEntry::Revert { .. }
         | OplogEntry::CancelPendingInvocation { .. }
+        | OplogEntry::InvocationCancelRequested { .. }
+        | OplogEntry::InvocationCancelDelivered { .. }
         | OplogEntry::Snapshot { .. }
         | OplogEntry::SnapshotConfirmed { .. }
         | OplogEntry::SpanClosed { .. }
@@ -119,6 +121,8 @@ pub(in crate::durable_host::replay_state) fn terminal_start_index(
         | OplogEntry::CompletionDiscarded { .. }
         | OplogEntry::CompletionDelivered { .. }
         | OplogEntry::FilesystemOrderingPoint { .. }
+        | OplogEntry::InvocationCancelRequested { .. }
+        | OplogEntry::InvocationCancelDelivered { .. }
         | OplogEntry::AgentInvocationStarted { .. }
         | OplogEntry::AgentInvocationReturned { .. }
         | OplogEntry::AgentInvocationFinished { .. }
@@ -831,7 +835,11 @@ impl CursorTx<'_> {
                     index <= replay_target
                         && !starts.is_claimed_ahead(&index)
                         && (matches_identity(entry)
-                            || matches!(entry, OplogEntry::CompletionDelivered { .. })
+                            || matches!(
+                                entry,
+                                OplogEntry::CompletionDelivered { .. }
+                                    | OplogEntry::InvocationCancelDelivered { .. }
+                            )
                             || self.is_stream_observation(index))
                 },
                 |_, _, _| true,
@@ -839,8 +847,11 @@ impl CursorTx<'_> {
             .await?;
         Ok(match scan_result {
             OplogEntryLookupResult::Found { index, entry, .. } => {
-                if matches!(entry.as_ref(), OplogEntry::CompletionDelivered { .. })
-                    || self.is_stream_observation(index)
+                if matches!(
+                    entry.as_ref(),
+                    OplogEntry::CompletionDelivered { .. }
+                        | OplogEntry::InvocationCancelDelivered { .. }
+                ) || self.is_stream_observation(index)
                 {
                     StartAhead::Blocked
                 } else {
@@ -877,8 +888,9 @@ impl CursorTx<'_> {
             .map(|(index, _)| *index)
     }
 
-    /// Whether a guest delivery boundary (a `CompletionDelivered` marker or a guest stream
-    /// observation) lies between the cursor and `bound`, outside any deleted region.
+    /// Whether a guest delivery boundary (a `CompletionDelivered` or `InvocationCancelDelivered`
+    /// marker, or a guest stream observation) lies between the cursor and `bound`, outside any
+    /// deleted region.
     fn delivery_boundary_before(&self, bound: OplogIndex) -> bool {
         let next = self.cursor.last_replayed_index().next();
         if next >= bound {
@@ -892,6 +904,19 @@ impl CursorTx<'_> {
             .delivered_in(next..bound)
             .any(|index| !self.st.skipped_regions.is_in_deleted_region(index));
         if delivered {
+            return true;
+        }
+        let cancel_delivered =
+            self.cursor
+                .cancel_deliveries
+                .lock()
+                .unwrap()
+                .values()
+                .any(|index| {
+                    (next..bound).contains(index)
+                        && !self.st.skipped_regions.is_in_deleted_region(*index)
+                });
+        if cancel_delivered {
             return true;
         }
         let observations: Vec<OplogIndex> = self
