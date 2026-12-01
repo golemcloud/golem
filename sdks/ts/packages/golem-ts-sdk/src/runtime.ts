@@ -679,12 +679,6 @@ function assembleAgentType(
 
   const constructorInput = encodeInput(idCodecs);
 
-  if (metadata.serial === false) {
-    throw new Error(
-      `Agent "${name}": non-serial agents are not supported yet; remove serial: false`,
-    );
-  }
-
   // Compile the HTTP mount (if any), then validate mount + endpoint variable
   // consistency against the id record / method inputs (registry-free checks;
   // the decorator-era validators are param-registry coupled and unusable here).
@@ -844,7 +838,7 @@ function assembleAgentType(
     methods,
     dependencies: resolveDependencies(name, metadata.dependencies ?? []),
     mode: metadata.mode ?? 'durable',
-    serial: true,
+    serial: metadata.serial ?? true,
     httpMount,
     snapshotting: toWitSnapshotting(metadata.snapshotting),
     config: configDeclarations.map((d) => ({

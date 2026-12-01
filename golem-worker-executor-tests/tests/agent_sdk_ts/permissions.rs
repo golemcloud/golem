@@ -64,6 +64,9 @@ inherit_test_dep!(
 const CALLER: &str = "PermissionCaller";
 const CALLEE: &str = "PermissionCallee";
 const NO_AUTHORITY: &str = "PermissionNoAuthority";
+/// The `serial: false` agent of `non-serial.ts`. Like the callee, it reads `SCOPE_ENV` only with
+/// a lent scope card.
+pub(crate) const OVERLAP: &str = "TsOverlap";
 
 /// Runtime-created cards and revocations. Other cards are live as in [`TestCardService`].
 #[derive(Default)]
@@ -497,13 +500,13 @@ fn connect_local_card_transfer_delivery(
     ));
 }
 
-struct Scenario {
-    executor: TestWorkerExecutor,
-    component: ComponentDto,
-    caller: ParsedAgentKey,
+pub(crate) struct Scenario {
+    pub(crate) executor: TestWorkerExecutor,
+    pub(crate) component: ComponentDto,
+    pub(crate) caller: ParsedAgentKey,
 }
 
-async fn start_scenario(
+pub(crate) async fn start_scenario(
     deps: &WorkerExecutorTestDependencies,
     context: &TestContext,
     agent_sdk_ts: &PrecompiledComponent,
@@ -557,6 +560,11 @@ async fn start_scenario(
             vec![("SCOPE_ENV".to_string(), "visible".to_string())],
         )
         .without_default_host_permissions(NO_AUTHORITY)
+        .without_default_host_permissions(OVERLAP)
+        .with_env(
+            OVERLAP,
+            vec![("SCOPE_ENV".to_string(), "visible".to_string())],
+        )
         .store()
         .await?;
 
