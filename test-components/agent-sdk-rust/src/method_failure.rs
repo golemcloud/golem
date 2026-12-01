@@ -1,8 +1,9 @@
 use golem_rust::agentic::{
-    AgentInitiator, AgentInvocationResult, AgentStream, AgentTypeName, BaseAgent, DirectAgentInput,
-    EnrichedAgentMethod, EnrichedParameterSchema, ExtendedAgentConstructor, ExtendedAgentType,
-    InvocationContext, ResolvedAgent, Schema, SnapshotData, SnapshotRestoreContext, custom_error,
-    get_agent_id, get_agent_type_by_name, register_agent_initiator, register_agent_type,
+    AgentInitiator, AgentInvocationResult, AgentStream, AgentTypeName, DirectAgentInput,
+    EnrichedAgentMethod, EnrichedParameterSchema, ExclusiveAgent, ExtendedAgentConstructor,
+    ExtendedAgentType, InvocationContext, ResolvedAgent, Schema, SnapshotData,
+    SnapshotRestoreContext, custom_error, get_agent_id, get_agent_type_by_name,
+    register_agent_initiator, register_agent_type,
 };
 use golem_rust::golem_agentic::golem::agent::common::{
     AgentError, AgentMode, AgentType, AgentTypeKind, Snapshotting,
@@ -40,10 +41,10 @@ impl MethodFailure {
     }
 }
 
-// The Rust macro encodes Result as a declared value. Use the SDK's BaseAgent
+// The Rust macro encodes Result as a declared value. Use the SDK's ExclusiveAgent
 // error channel explicitly to distinguish it from a declared Result and a trap.
 #[golem_rust::async_trait::async_trait(?Send)]
-impl BaseAgent for MethodFailure {
+impl ExclusiveAgent for MethodFailure {
     fn get_agent_id(&self) -> golem_rust::AgentId {
         get_agent_id()
     }
@@ -127,7 +128,7 @@ impl AgentInitiator for Initiator {
         if name == "fail-constructor" {
             return Err(custom_error("constructor gave up"));
         }
-        Ok(ResolvedAgent::new(Box::new(MethodFailure::new(self.0))))
+        Ok(ResolvedAgent::exclusive(MethodFailure::new(self.0)))
     }
 
     async fn restore(
@@ -218,6 +219,7 @@ golem_rust::ctor::__support::ctor_parse!(
                     sorted_method_indices: vec![],
                     dependencies: vec![],
                     mode,
+                    serial: true,
                     http_mount: None,
                     snapshotting: Snapshotting::Disabled,
                     config: vec![],

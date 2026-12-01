@@ -280,6 +280,7 @@ mod agent {
             methods: vec![],
             dependencies: vec![],
             mode: AgentMode::Durable,
+            serial: true,
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: vec![],

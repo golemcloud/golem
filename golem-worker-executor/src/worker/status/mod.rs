@@ -19,10 +19,9 @@ use golem_common::model::{
     InvocationResultMembership, InvocationResultPosition, OplogProcessorCheckpointState,
     OwnedAgentId, PendingCardEventRef, PendingInvocationRef, PendingUpdateKind, PendingUpdateRef,
     ReceivedCardTransferIndex, ReceivedCardTransferState, RetryConfig, RetryPolicyState,
-    RunningInvocation, SettlingInvocation, SnapshotFiles, SuccessfulUpdateRecord, Timestamp,
-    UsableAutomaticSnapshot,
+    RunningInvocations, SnapshotFiles, SuccessfulUpdateRecord, Timestamp, UsableAutomaticSnapshot,
 };
-use golem_common::serialization::try_deserialize;
+use golem_common::serialization::decode;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::{Display, Formatter};
@@ -270,27 +269,27 @@ fn update_status_with_precomputed_regions(
     let requests = InvocationRequests::of_status(&last_known);
     let mut terminal_failure_at = last_known.terminal_failure_at;
     let mut terminal_failure_index = last_known.terminal_failure_index;
-    let (
-        status,
-        last_error_kind,
-        current_retry_state,
-        current_retry_at,
-        overridden_retry_config,
-        settling_invocation,
-    ) = calculate_latest_worker_status(
-        last_known.status,
-        last_known.last_error_kind,
-        last_known.current_retry_state,
-        last_known.current_retry_at,
-        last_known.overridden_retry_config,
-        last_known.settling_invocation,
-        default_retry_policy,
-        skipped_regions,
+    let (invocation_results, requests, running_after) = calculate_invocation_results(
+        last_known.invocation_results,
+        requests,
         deleted_regions,
         &new_entries,
-        &mut terminal_failure_at,
-        &mut terminal_failure_index,
     );
+    let (status, last_error_kind, current_retry_state, current_retry_at, overridden_retry_config) =
+        calculate_latest_worker_status(
+            last_known.status,
+            last_known.last_error_kind,
+            last_known.current_retry_state,
+            last_known.current_retry_at,
+            last_known.overridden_retry_config,
+            &running_after,
+            default_retry_policy,
+            skipped_regions,
+            deleted_regions,
+            &new_entries,
+            &mut terminal_failure_at,
+            &mut terminal_failure_index,
+        );
 
     let pending_invocations =
         calculate_pending_invocations(last_known.pending_invocations, steps, &new_entries);
@@ -409,13 +408,6 @@ fn update_status_with_precomputed_regions(
         &new_entries,
     )?;
 
-    let (invocation_results, requests) = calculate_invocation_results(
-        last_known.invocation_results,
-        requests,
-        deleted_regions,
-        &new_entries,
-    );
-
     let total_linear_memory_size = calculate_total_linear_memory_size(
         last_known.total_linear_memory_size,
         skipped_regions,
@@ -471,10 +463,8 @@ fn update_status_with_precomputed_regions(
         ephemeral_execution_begun,
         never_live,
         pending_durable_stream_cancellations,
-        running: requests.current,
+        running: requests.running,
         withdrawn_again: requests.withdrawn_again,
-        settling_invocation,
-        settling_result: requests.settling,
         component_revision,
         component_size,
         owned_resources,

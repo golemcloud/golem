@@ -691,7 +691,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
 impl<Ctx: WorkerCtx> UpdateManagement for DurableWorkerCtx<Ctx> {
     fn snapshot_boundary_blocker(&self) -> Option<SnapshotBoundaryBlocker> {
-        self.state.snapshot_boundary_blocker()
+        self.state.snapshot_boundary_blocker(self.holds_file_lock())
     }
 
     fn begin_call_snapshotting_function(&mut self) {
@@ -789,12 +789,16 @@ impl PrivateDurableWorkerState {
     /// The sampled conditions must stay in sync with [`Self::at_clean_checkpoint_boundary`]:
     /// `blocker() == None` is equivalent to
     /// a clean checkpoint with no in-flight host call or open tool attachment.
-    pub fn snapshot_boundary_blocker(&self) -> Option<SnapshotBoundaryBlocker> {
+    pub fn snapshot_boundary_blocker(
+        &self,
+        held_file_lock: bool,
+    ) -> Option<SnapshotBoundaryBlocker> {
         SnapshotBoundaryConditions {
             replaying: !self.is_live(),
             snapshotting: self.snapshotting_mode,
             in_flight_host_call: self.has_in_flight_live_host_calls(),
             open_tool_attachment: self.replay_state.has_open_tool_attachments(),
+            held_file_lock,
         }
         .blocker()
     }
@@ -812,6 +816,8 @@ impl SnapshotBoundaryConditions {
             Some(SnapshotBoundaryBlocker::InFlightHostCall)
         } else if self.open_tool_attachment {
             Some(SnapshotBoundaryBlocker::OpenToolAttachment)
+        } else if self.held_file_lock {
+            Some(SnapshotBoundaryBlocker::HeldFileLock)
         } else {
             None
         }

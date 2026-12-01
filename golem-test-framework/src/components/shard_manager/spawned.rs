@@ -324,7 +324,9 @@ impl SpawnedShardManager {
     fn start_automatic_restart_monitor(&self) {
         let process = self.process.clone();
         let lifecycle = self.lifecycle.clone();
-        let recipe = self.recipe.clone();
+        // A strong reference would keep the recipe's database and registry service alive until
+        // this task next wakes up, after the test dependencies are already being dropped.
+        let recipe = Arc::downgrade(&self.recipe);
         let number_of_shards_override = self.number_of_shards_override.clone();
         let http_port = self.http_port;
         let grpc_port = self.grpc_port;
@@ -369,6 +371,9 @@ impl SpawnedShardManager {
                 let current_number_of_shards_override = *number_of_shards_override.read().unwrap();
                 let interrupt = process.lock().unwrap().interrupt_restart.subscribe();
                 let restarted = loop {
+                    let Some(recipe) = recipe.upgrade() else {
+                        return;
+                    };
                     let restart = std::panic::AssertUnwindSafe(async {
                         let command = Self::prepare_command(
                             &recipe,

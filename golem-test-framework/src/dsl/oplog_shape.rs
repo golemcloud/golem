@@ -51,12 +51,8 @@ pub fn assert_settled_oplog(
             }
             PublicOplogEntry::Start(params) => {
                 let root = params
-                    .driver
-                    .or_else(|| {
-                        params
-                            .invocation_id
-                            .and_then(|id| roots.get(&id.anchor).copied())
-                    })
+                    .invocation_id
+                    .and_then(|id| roots.get(&id.anchor).copied())
                     .or_else(|| {
                         params
                             .parent_start_index
@@ -148,7 +144,6 @@ mod tests {
                 function_name: "scope".into(),
                 invocation_id: None,
                 observational_owner: None,
-                driver: None,
                 request: None,
                 durable_function_type: DurableFunctionType::WriteLocal.into(),
                 span_started: None,

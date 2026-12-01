@@ -294,7 +294,6 @@ async fn marker_record_over(oplog: Arc<InMemoryOplog>) -> CompletionMarkerRecord
             function_name: HostFunctionName::MonotonicClockNow,
             invocation_id: None,
             observational_owner: None,
-            driver: None,
             request: Some(OplogPayload::Inline(Box::new(HostRequest::NoInput(
                 golem_common::model::oplog::HostRequestNoInput {},
             )))),
@@ -327,6 +326,7 @@ async fn marker_record_over(oplog: Arc<InMemoryOplog>) -> CompletionMarkerRecord
         crate::durable_host::tool::operation::OwnerToolOperations::new(),
         seed_oplog_dyn.current_oplog_index().await,
         None,
+        crate::durable_host::replay_state::ReplayOverlap::SERIAL,
     )
     .await
     .expect("failed to build replay state");
@@ -475,6 +475,7 @@ async fn a_fenced_completion_marker_is_reported_rather_than_panicked() {
         crate::durable_host::tool::operation::OwnerToolOperations::new(),
         seed_oplog_dyn.current_oplog_index().await,
         None,
+        crate::durable_host::replay_state::ReplayOverlap::SERIAL,
     )
     .await
     .expect("failed to build replay state");
@@ -518,6 +519,7 @@ async fn completion_delivery_markers_preserve_handoff_order() {
         crate::durable_host::tool::operation::OwnerToolOperations::new(),
         seed_oplog_dyn.current_oplog_index().await,
         None,
+        crate::durable_host::replay_state::ReplayOverlap::SERIAL,
     )
     .await
     .expect("failed to build replay state");
@@ -1089,7 +1091,6 @@ async fn tail_gated_token_over_crash_tail(
             parent_start_index: None,
             invocation_id: None,
             observational_owner: None,
-            driver: None,
             function_name: HostFunctionName::MonotonicClockNow,
             request: Some(OplogPayload::Inline(Box::new(HostRequest::NoInput(
                 HostRequestNoInput {},
@@ -1130,6 +1131,7 @@ async fn tail_gated_token_over_crash_tail(
         crate::durable_host::tool::operation::OwnerToolOperations::new(),
         oplog_dyn.current_oplog_index().await,
         None,
+        crate::durable_host::replay_state::ReplayOverlap::SERIAL,
     )
     .await
     .expect("failed to build replay state");
@@ -1261,6 +1263,7 @@ async fn marker_gated_preparation_keeps_tail_activity_until_delivery() {
                 timestamp: Timestamp::now_utc(),
                 entity_parent_start_index: None,
                 name: "test-policy".to_string(),
+                invocation_id: None,
             },
             OplogEntry::CompletionDelivered {
                 timestamp: Timestamp::now_utc(),
@@ -1270,6 +1273,7 @@ async fn marker_gated_preparation_keeps_tail_activity_until_delivery() {
                 timestamp: Timestamp::now_utc(),
                 entity_parent_start_index: None,
                 name: "test-policy".to_string(),
+                invocation_id: None,
             },
         ],
         None,
@@ -1600,7 +1604,6 @@ async fn dropped_cancellable_call_records_cancelled_at_next_drain_point() {
             function_name: HostFunctionName::MonotonicClockNow,
             invocation_id: None,
             observational_owner: None,
-            driver: None,
             request: Some(OplogPayload::Inline(Box::new(HostRequest::NoInput(
                 golem_common::model::oplog::HostRequestNoInput {},
             )))),
@@ -1728,7 +1731,6 @@ async fn access_terminal_end_is_appended_before_cleanup_and_permit_release() {
             function_name: HostFunctionName::P3HttpClientConsumeBodyChunk,
             invocation_id: None,
             observational_owner: None,
-            driver: None,
             request: Some(OplogPayload::Inline(Box::new(HostRequest::NoInput(
                 golem_common::model::oplog::HostRequestNoInput {},
             )))),
@@ -1773,6 +1775,7 @@ async fn access_terminal_end_is_appended_before_cleanup_and_permit_release() {
         crate::durable_host::tool::operation::OwnerToolOperations::new(),
         persist_oplog.current_oplog_index().await,
         None,
+        crate::durable_host::replay_state::ReplayOverlap::SERIAL,
     )
     .await
     .expect("failed to build replay state");
@@ -2401,7 +2404,6 @@ fn begun_execution_scope_uses_parent_scope_as_retry_from() {
     let begun = BegunCallExecutionScope {
         parent_start_index: Some(idx(10)),
         observational_owner: None,
-        driver: None,
         invocation_id: None,
         entity_parent_start_index: None,
         logical_key_position: None,
@@ -2419,7 +2421,6 @@ fn begun_execution_scope_uses_call_start_as_retry_from_when_unscoped() {
     let begun = BegunCallExecutionScope {
         parent_start_index: None,
         observational_owner: None,
-        driver: None,
         invocation_id: None,
         entity_parent_start_index: None,
         logical_key_position: None,
@@ -2437,7 +2438,6 @@ fn begun_observational_scope_uses_custom_owner_as_retry_from() {
     let begun = BegunCallExecutionScope {
         parent_start_index: Some(idx(10)),
         observational_owner: Some(idx(7)),
-        driver: None,
         invocation_id: None,
         entity_parent_start_index: None,
         logical_key_position: None,

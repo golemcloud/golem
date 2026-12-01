@@ -1836,7 +1836,6 @@ fn first_call_oplog_requires_complete_network_free_evidence() {
                 function_name: "cli::environment::get-environment".into(),
                 invocation_id: None,
                 observational_owner: None,
-                driver: None,
                 request: None,
                 durable_function_type: PublicDurableFunctionType::ReadLocal(Empty {}),
                 span_started: None,

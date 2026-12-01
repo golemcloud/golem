@@ -2,11 +2,15 @@ use super::*;
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::durability::DurabilityHost;
 use crate::worker::MethodFailureSettlementError;
-use crate::worker::invocation::{ReturnRecorded, ReturnRecorder, record_result_at_return};
+use crate::worker::invocation::{
+    GuestCallSettlementError, InFlightInvocation, OverlappingStart, ReturnRecorded, ReturnRecorder,
+    Stepped, Waited, record_invocation_outcome, record_result_at_return,
+    start_overlapping_invocation,
+};
 use golem_common::model::InvocationId;
 use std::future::Future;
 use std::pin::Pin;
-use wasmtime::StoreContextMut;
+use wasmtime::{AsContextMut, StoreContextMut};
 
 /// The outcome of recording a live result at the export's return.
 enum LoopRecorded {
@@ -89,6 +93,145 @@ pub(super) enum InvocationFailure {
     Execution(WorkerExecutorError),
 }
 
+/// Where the loop starts an agent invocation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StartIn {
+    /// The serial path: the loop runs the invocation to its end before it selects other work.
+    Serial,
+    /// The busy period of an agent that is not serial. `others_in_flight` says whether other
+    /// invocations of the busy period are in flight.
+    BusyPeriod { others_in_flight: bool },
+}
+
+/// What the start of an agent invocation led to.
+pub enum AgentStart<Ctx: WorkerCtx> {
+    /// The loop handled the invocation to its outcome.
+    Ended(CommandOutcome),
+    /// The export of the invocation runs in the busy period of the agent.
+    InFlight(BusyInvocation<Ctx>),
+    /// The invocation runs alone (an external tool or an oplog-processor batch), and other
+    /// invocations of the busy period are in flight, so it waits for the end of the busy
+    /// period. Nothing about it was recorded.
+    WaitsForIdle,
+}
+
+/// An invocation in flight in the busy period of an agent that is not serial, with what the loop
+/// keeps for its outcome handling.
+pub struct BusyInvocation<Ctx: WorkerCtx> {
+    in_flight: InFlightInvocation,
+    display_name: String,
+    idempotency_key: InvocationId,
+    kind: AgentInvocationKind,
+    recorder: LoopRecorder<Ctx>,
+    /// The spans of the invocation's context, which the end of the invocation removes.
+    span_ids: Vec<SpanId>,
+    /// The tracing span of the invocation, which covers each of its steps.
+    span: tracing::Span,
+}
+
+impl<Ctx: WorkerCtx> BusyInvocation<Ctx> {
+    pub fn in_flight_mut(&mut self) -> &mut InFlightInvocation {
+        &mut self.in_flight
+    }
+
+    pub fn key(&self) -> crate::durable_host::InvocationKey {
+        crate::durable_host::InvocationKey::Invocation(self.idempotency_key)
+    }
+
+    /// The invocation that replay left in flight, continued as a live invocation of the busy
+    /// period of `parent`.
+    pub fn recovered(parent: Arc<Worker<Ctx>>, recovered: RecoveredInvocation) -> Self {
+        let RecoveredInvocation {
+            in_flight,
+            display_name,
+            idempotency_key,
+            kind,
+            uses_streams,
+            recorded,
+            span_ids,
+            span,
+        } = recovered;
+        Self {
+            in_flight,
+            display_name,
+            idempotency_key,
+            kind,
+            recorder: LoopRecorder {
+                parent,
+                uses_streams,
+                outcome: recorded.map(LoopRecorded::Recorded),
+            },
+            span_ids,
+            span,
+        }
+    }
+}
+
+/// An invocation of a durable agent that is not serial, which replay left in flight when it
+/// reached the replay tail. The invocation loop takes it into its busy period
+/// ([`BusyInvocation::recovered`]) and continues it as a live invocation, so new invocations
+/// start while it waits.
+pub struct RecoveredInvocation {
+    in_flight: InFlightInvocation,
+    display_name: String,
+    idempotency_key: InvocationId,
+    kind: AgentInvocationKind,
+    uses_streams: bool,
+    /// The recording of its result at the export's return, when its export returned in
+    /// replay.
+    recorded: Option<ReturnRecorded>,
+    /// The spans of the invocation's context, which the end of the invocation removes.
+    span_ids: Vec<SpanId>,
+    span: tracing::Span,
+}
+
+impl RecoveredInvocation {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        in_flight: InFlightInvocation,
+        display_name: String,
+        idempotency_key: InvocationId,
+        kind: AgentInvocationKind,
+        uses_streams: bool,
+        recorded: Option<ReturnRecorded>,
+        span_ids: Vec<SpanId>,
+        span: tracing::Span,
+    ) -> Self {
+        Self {
+            in_flight,
+            display_name,
+            idempotency_key,
+            kind,
+            uses_streams,
+            recorded,
+            span_ids,
+            span,
+        }
+    }
+}
+
+/// How an invocation of the busy period continued after a step.
+pub enum BusyStep<Ctx: WorkerCtx> {
+    /// It waits for its next phase.
+    Waiting(BusyInvocation<Ctx>),
+    /// The loop handled the invocation to its outcome.
+    Ended(CommandOutcome),
+}
+
+/// How the invocation loop called an agent invocation.
+enum Invoked {
+    /// Admission declined to start the invocation.
+    Declined,
+    /// The invocation ended with this result.
+    Ended(InvokeResult),
+    /// The export of the invocation runs in the busy period of the agent; the spans of its
+    /// context stay until it ends.
+    InFlight {
+        in_flight: InFlightInvocation,
+        span_ids: Vec<SpanId>,
+    },
+}
+
 impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
     pub(super) async fn record_retry_interrupt_failure(
         &self,
@@ -114,10 +257,6 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
     /// Process a queued worker invocation
     pub(super) async fn process(&mut self, message: QueuedWorkerInvocation) -> CommandOutcome {
         match message {
-            QueuedWorkerInvocation::GetFileSystemNode { path, sender, .. } => {
-                self.get_file_system_node(path, sender).await;
-                CommandOutcome::Continue
-            }
             QueuedWorkerInvocation::GetWalletCards { sender } => {
                 let wallet = self
                     .store
@@ -126,15 +265,6 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                     .active_agent_wallet_cards_snapshot()
                     .await;
                 let _ = sender.send(wallet);
-                CommandOutcome::Continue
-            }
-            QueuedWorkerInvocation::ReadFile {
-                path,
-                selection,
-                sender,
-                ..
-            } => {
-                self.read_file(path, selection, sender).await;
                 CommandOutcome::Continue
             }
             QueuedWorkerInvocation::AwaitReadyToProcessCommands { sender } => {
@@ -152,66 +282,78 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         &mut self,
         inner: HydratedInvocation,
         update_attempt_index: OplogIndex,
-    ) -> CommandOutcome {
+        start_in: StartIn,
+    ) -> Result<AgentStart<Ctx>, WorkerExecutorError> {
         // Rechecked here as well as where the invocation was taken: hydrating it and waiting for
         // the store both leave room for the owner to start retiring in between.
         if self.parent.owner_retirement_requested.is_cancelled() {
-            return CommandOutcome::BreakInnerLoop(RetryDecision::None);
+            return Ok(AgentStart::Ended(CommandOutcome::BreakInnerLoop(
+                RetryDecision::None,
+            )));
         }
-        match inner.invocation {
+        let outcome = match inner.invocation {
             AgentInvocation::ManualUpdate {
                 target_revision,
                 requester,
-            } => {
+            } => AgentStart::Ended(
                 self.manual_update(target_revision, requester, update_attempt_index)
-                    .await
-            }
+                    .await,
+            ),
             _ => {
                 if let Some(idempotency_key) = inner.invocation.idempotency_key() {
                     let has_result = matches!(
-                        self.parent.lookup_invocation_result(idempotency_key).await,
+                        self.parent
+                            .lookup_invocation_result(idempotency_key)
+                            .await?,
                         LookupResult::Complete(_) | LookupResult::Interrupted
                     );
                     if !has_result {
-                        self.invoke_agent(inner).await
+                        self.invoke_agent(inner, start_in).await
                     } else {
                         debug!(
                             "Skipping enqueued invocation with idempotency key {idempotency_key} as it already has a result"
                         );
                         // Retirement waits for this loop; stop awaiting an operation that may
                         // itself be waiting for retirement's stop to finish.
-                        match self
-                            .parent
-                            .owner_retirement_requested
-                            .run_until_cancelled(
-                                self.parent.discard_pending_duplicate(*idempotency_key),
-                            )
-                            .await
-                        {
-                            Some(Ok(())) => CommandOutcome::Continue,
-                            None => CommandOutcome::BreakInnerLoop(RetryDecision::None),
-                            Some(Err(error)) if self.parent.retire_if_shard_lost(&error) => {
-                                CommandOutcome::BreakInnerLoop(RetryDecision::None)
-                            }
-                            Some(Err(error)) => {
-                                warn!(
-                                    agent_id = %self.owned_agent_id.agent_id,
-                                    %error,
-                                    "Failed to remove completed invocation from the pending queue"
-                                );
-                                CommandOutcome::BreakInnerLoop(RetryDecision::Immediate)
-                            }
-                        }
+                        AgentStart::Ended(
+                            match self
+                                .parent
+                                .owner_retirement_requested
+                                .run_until_cancelled(
+                                    self.parent.discard_pending_duplicate(*idempotency_key),
+                                )
+                                .await
+                            {
+                                Some(Ok(())) => CommandOutcome::Continue,
+                                None => CommandOutcome::BreakInnerLoop(RetryDecision::None),
+                                Some(Err(error)) if self.parent.retire_if_shard_lost(&error) => {
+                                    CommandOutcome::BreakInnerLoop(RetryDecision::None)
+                                }
+                                Some(Err(error)) => {
+                                    warn!(
+                                        agent_id = %self.owned_agent_id.agent_id,
+                                        %error,
+                                        "Failed to remove completed invocation from the pending queue"
+                                    );
+                                    CommandOutcome::BreakInnerLoop(RetryDecision::Immediate)
+                                }
+                            },
+                        )
                     }
                 } else {
-                    self.invoke_agent(inner).await
+                    self.invoke_agent(inner, start_in).await
                 }
             }
-        }
+        };
+        Ok(outcome)
     }
 
     /// Invokes an agent function on the worker
-    pub(super) async fn invoke_agent(&mut self, invocation: HydratedInvocation) -> CommandOutcome {
+    pub(super) async fn invoke_agent(
+        &mut self,
+        invocation: HydratedInvocation,
+        start_in: StartIn,
+    ) -> AgentStart<Ctx> {
         let display_name = invocation.invocation.display_name();
         let invocation_context = invocation.invocation.invocation_context();
         let idempotency_key = invocation
@@ -229,12 +371,21 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             function = display_name
         );
 
-        let outcome = self
-            .invoke_agent_inner(invocation_context, idempotency_key, invocation)
+        let start = self
+            .invoke_agent_inner(
+                invocation_context,
+                idempotency_key,
+                invocation,
+                start_in,
+                span.clone(),
+            )
             .instrument(span)
             .await;
-        self.store.data().set_suspended();
-        outcome
+        // The busy period suspends the execution status when its last invocation ends.
+        if start_in == StartIn::Serial {
+            self.store.data().set_suspended();
+        }
+        start
     }
 
     /// Invokes an agent function on the worker
@@ -245,7 +396,9 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         invocation_context: InvocationContextStack,
         idempotency_key: InvocationId,
         invocation: HydratedInvocation,
-    ) -> CommandOutcome {
+        start_in: StartIn,
+        span: tracing::Span,
+    ) -> AgentStart<Ctx> {
         let kind = invocation.invocation.kind();
         let display_name = invocation.invocation.display_name();
         let invocation_idempotency_key = idempotency_key;
@@ -262,8 +415,20 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             {
                 Ok(Some(_)) => self.uses_streams = true,
                 Ok(None) => {}
-                Err(error) => return self.invocation_failure_recovery(&error),
+                Err(error) => return AgentStart::Ended(self.invocation_failure_recovery(&error)),
             }
+        }
+        let runs_alone = !matches!(
+            invocation.invocation,
+            AgentInvocation::AgentInitialization { .. } | AgentInvocation::AgentMethod { .. }
+        );
+        if runs_alone
+            && start_in
+                == (StartIn::BusyPeriod {
+                    others_in_flight: true,
+                })
+        {
+            return AgentStart::WaitsForIdle;
         }
         let admission =
             monthly_resource_admission(&self.parent.resource_entry, self.parent.agent_mode());
@@ -276,17 +441,18 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         match admission {
             MonthlyResourceAdmission::Admit => {}
             MonthlyResourceAdmission::Unavailable => {
-                return self
-                    .agent_invocation_failed(
+                return AgentStart::Ended(
+                    self.agent_invocation_failed(
                         &display_name,
                         &invocation_idempotency_key,
                         Err(MonthlyResourceCapacityError::unavailable_error()),
                     )
-                    .await;
+                    .await,
+                );
             }
             MonthlyResourceAdmission::Suspend => {
-                return self
-                    .agent_invocation_failed(
+                return AgentStart::Ended(
+                    self.agent_invocation_failed(
                         &display_name,
                         &invocation_idempotency_key,
                         Ok(InvokeResult::Interrupted {
@@ -294,11 +460,12 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                             interrupt_kind: InterruptKind::Suspend(Timestamp::now_utc()),
                         }),
                     )
-                    .await;
+                    .await,
+                );
             }
             MonthlyResourceAdmission::FailInvocation(exhaustion) => {
-                return self
-                    .agent_invocation_failed(
+                return AgentStart::Ended(
+                    self.agent_invocation_failed(
                         &display_name,
                         &invocation_idempotency_key,
                         Err(monthly_resource_exhausted_invocation_error(
@@ -306,7 +473,8 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                             exhaustion,
                         )),
                     )
-                    .await;
+                    .await,
+                );
             }
         }
         let mut recorder = LoopRecorder {
@@ -320,11 +488,26 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                 idempotency_key,
                 invocation,
                 &mut recorder,
+                start_in,
             )
             .await;
         let result = match result {
-            Ok(None) => return CommandOutcome::Continue,
-            Ok(Some(result)) => Ok(result),
+            Ok(Invoked::Declined) => return AgentStart::Ended(CommandOutcome::Continue),
+            Ok(Invoked::Ended(result)) => Ok(result),
+            Ok(Invoked::InFlight {
+                in_flight,
+                span_ids,
+            }) => {
+                return AgentStart::InFlight(BusyInvocation {
+                    in_flight,
+                    display_name,
+                    idempotency_key: invocation_idempotency_key,
+                    kind,
+                    recorder,
+                    span_ids,
+                    span,
+                });
+            }
             Err(InvocationFailure::RejectedBeforeGuest(error))
                 if self.parent.agent_mode() == AgentMode::Durable
                     && self.store.data().check_interrupt().is_none()
@@ -335,16 +518,132 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                         .selected_tool_owner_failure()
                         .is_none() =>
             {
-                return self
-                    .reject_pre_guest_invocation(&display_name, &invocation_idempotency_key, error)
-                    .await;
+                return AgentStart::Ended(
+                    self.reject_pre_guest_invocation(
+                        &display_name,
+                        &invocation_idempotency_key,
+                        error,
+                    )
+                    .await,
+                );
             }
             Err(
                 InvocationFailure::Execution(error) | InvocationFailure::RejectedBeforeGuest(error),
             ) => Err(error),
         };
+        AgentStart::Ended(
+            self.invocation_outcome(
+                display_name,
+                &invocation_idempotency_key,
+                kind,
+                recorder.outcome,
+                result,
+            )
+            .await,
+        )
+    }
 
-        match (recorder.outcome, result) {
+    /// Takes the invocation of the busy period to its next phase after what it waited for
+    /// completed with `waited`, or after the run of the event loop that waited for it failed
+    /// with the error in `waited`, and handles its outcome when its call ends.
+    pub async fn busy_invocation_step(
+        &mut self,
+        busy: BusyInvocation<Ctx>,
+        waited: Result<Waited, GuestCallSettlementError>,
+    ) -> BusyStep<Ctx> {
+        let BusyInvocation {
+            in_flight,
+            display_name,
+            idempotency_key,
+            kind,
+            mut recorder,
+            span_ids,
+            span,
+        } = busy;
+        self.uses_streams = recorder.uses_streams;
+        let stepped = in_flight
+            .step(&mut self.store.as_context_mut(), waited, &mut recorder)
+            .instrument(span.clone())
+            .await;
+        match stepped {
+            Stepped::Waiting(in_flight) => BusyStep::Waiting(BusyInvocation {
+                in_flight,
+                display_name,
+                idempotency_key,
+                kind,
+                recorder,
+                span_ids,
+                span,
+            }),
+            Stepped::Ended(result) => BusyStep::Ended(
+                self.busy_invocation_ended(
+                    display_name,
+                    idempotency_key,
+                    kind,
+                    recorder,
+                    span_ids,
+                    span,
+                    result,
+                )
+                .await,
+            ),
+        }
+    }
+
+    /// Removes the context spans of an invocation of the busy period that ended with `result`,
+    /// and handles its outcome.
+    #[allow(clippy::too_many_arguments)]
+    async fn busy_invocation_ended(
+        &mut self,
+        display_name: String,
+        idempotency_key: InvocationId,
+        kind: AgentInvocationKind,
+        recorder: LoopRecorder<Ctx>,
+        span_ids: Vec<SpanId>,
+        span: tracing::Span,
+        result: Result<InvokeResult, WorkerExecutorError>,
+    ) -> CommandOutcome {
+        record_invocation_outcome(true, &result);
+        async {
+            let result = match self.remove_spans(span_ids) {
+                Ok(()) => result,
+                Err(error) => Err(error),
+            };
+            self.invocation_outcome(
+                display_name,
+                &idempotency_key,
+                kind,
+                recorder.outcome,
+                result,
+            )
+            .await
+        }
+        .instrument(span)
+        .await
+    }
+
+    /// Removes the resident context of the spans of an ended invocation. Invocation-owned spans
+    /// are closed by `AgentInvocationFinished` in the oplog processor, so this records no
+    /// transition.
+    fn remove_spans(&mut self, span_ids: Vec<SpanId>) -> Result<(), WorkerExecutorError> {
+        for span_id in span_ids {
+            self.store.data_mut().remove_span(&span_id)?;
+        }
+        Ok(())
+    }
+
+    /// Handles the outcome of an agent invocation that ended with `result`; `recorded` says how
+    /// the recording of its result at the export's return went.
+    async fn invocation_outcome(
+        &mut self,
+        display_name: String,
+        invocation_idempotency_key: &InvocationId,
+        kind: AgentInvocationKind,
+        recorded: Option<LoopRecorded>,
+        result: Result<InvokeResult, WorkerExecutorError>,
+    ) -> CommandOutcome {
+        let invocation_idempotency_key = *invocation_idempotency_key;
+        match (recorded, result) {
             (
                 Some(LoopRecorded::Interrupted {
                     consumed_fuel,
@@ -529,13 +828,14 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
 
     /// Sets the necessary contextual information on the worker and performs the actual
     /// invocation.
-    pub(super) async fn invoke_agent_with_context(
+    async fn invoke_agent_with_context(
         &mut self,
         mut invocation_context: InvocationContextStack,
         idempotency_key: InvocationId,
         invocation: HydratedInvocation,
         recorder: &mut dyn ReturnRecorder<Ctx>,
-    ) -> Result<Option<InvokeResult>, InvocationFailure> {
+        start_in: StartIn,
+    ) -> Result<Invoked, InvocationFailure> {
         let (lowered, local_span_ids, inherited_span_ids) = async {
             self.store
                 .data_mut()
@@ -582,38 +882,54 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         .await
         .map_err(InvocationFailure::Execution)?;
 
-        let result = match lowered {
-            Ok(lowered) => invoke_live_observed_and_traced(
+        let span_ids = local_span_ids
+            .into_iter()
+            .chain(inherited_span_ids)
+            .collect::<Vec<_>>();
+        let stream_session = self.uses_streams.then_some(&idempotency_key);
+        let result = match (lowered, start_in) {
+            (Ok(lowered), StartIn::Serial) => invoke_live_observed_and_traced(
                 lowered,
                 self.store,
                 self.instance,
                 invocation,
-                self.uses_streams.then_some(&idempotency_key),
+                stream_session,
                 Some(recorder),
             )
             .await
+            .map(|result| result.map_or(Invoked::Declined, Invoked::Ended))
             .map_err(InvocationFailure::Execution),
-            Err(error @ WorkerExecutorError::InvalidRequest { .. }) => {
+            (Ok(lowered), StartIn::BusyPeriod { .. }) => {
+                match start_overlapping_invocation(
+                    lowered,
+                    self.store,
+                    self.instance,
+                    invocation,
+                    stream_session,
+                    recorder,
+                )
+                .await
+                {
+                    Ok(OverlappingStart::InFlight(in_flight)) => {
+                        return Ok(Invoked::InFlight {
+                            in_flight,
+                            span_ids,
+                        });
+                    }
+                    Ok(OverlappingStart::Declined) => Ok(Invoked::Declined),
+                    Ok(OverlappingStart::Ended(Ok(result))) => Ok(Invoked::Ended(result)),
+                    Ok(OverlappingStart::Ended(Err(error))) | Err(error) => {
+                        Err(InvocationFailure::Execution(error))
+                    }
+                }
+            }
+            (Err(error @ WorkerExecutorError::InvalidRequest { .. }), _) => {
                 Err(InvocationFailure::RejectedBeforeGuest(error))
             }
-            Err(error) => Err(InvocationFailure::Execution(error)),
+            (Err(error), _) => Err(InvocationFailure::Execution(error)),
         };
-
-        // Invocation-owned spans are closed by AgentInvocationFinished in the
-        // oplog processor; removing their resident context records no transition.
-        for span_id in local_span_ids {
-            self.store
-                .data_mut()
-                .remove_span(&span_id)
-                .map_err(InvocationFailure::Execution)?;
-        }
-        for span_id in inherited_span_ids {
-            self.store
-                .data_mut()
-                .remove_span(&span_id)
-                .map_err(InvocationFailure::Execution)?;
-        }
-
+        self.remove_spans(span_ids)
+            .map_err(InvocationFailure::Execution)?;
         result
     }
 
@@ -854,13 +1170,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         result: Result<InvokeResult, WorkerExecutorError>,
     ) -> CommandOutcome {
         let mut result = result;
-        if let Ok(outputs) = self
-            .store
-            .data()
-            .durable_ctx()
-            .schema_output_drain_monitor()
-            && let Some(error) = outputs.wait_for_failure().now_or_never()
-        {
+        if let Ok(Some(error)) = self.store.data().durable_ctx().schema_output_failure() {
             result = Err(error);
         }
         if let Ok(InvokeResult::Failed {
@@ -888,8 +1198,8 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                 .dispose_trapped_guest_resources();
             match self
                 .store
-                .data()
-                .durable_ctx()
+                .data_mut()
+                .durable_ctx_mut()
                 .schema_output_drain_monitor()
             {
                 Ok(outputs) => {

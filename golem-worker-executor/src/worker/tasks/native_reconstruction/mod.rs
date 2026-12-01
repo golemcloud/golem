@@ -74,6 +74,16 @@ impl NativeReconstructionTasks {
         NativeReconstructionMonitor(Arc::downgrade(&self.shared))
     }
 
+    /// Whether no task of the set is left to join.
+    pub fn is_idle(&self) -> bool {
+        self.shared
+            .lock()
+            .unwrap()
+            .children
+            .as_ref()
+            .is_none_or(|children| children.is_empty())
+    }
+
     /// Shut down admission after a body failure without replacing its original error.
     /// Accepted publications have separate owners and are not children of this set.
     pub(crate) async fn abort_and_join(&mut self) {
