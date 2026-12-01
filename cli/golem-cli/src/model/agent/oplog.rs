@@ -606,21 +606,6 @@ impl TextOutput for PublicOplogEntry {
                     format_id(&params.timestamp)
                 ));
             }
-            PublicOplogEntry::Jump(params) => {
-                logln(format_message_highlight("JUMP"));
-                logln(format!(
-                    "{pad}at:                {}",
-                    format_id(&params.timestamp)
-                ));
-                logln(format!(
-                    "{pad}from:              {}",
-                    format_id(&params.jump.start)
-                ));
-                logln(format!(
-                    "{pad}to:                {}",
-                    format_id(&params.jump.end)
-                ));
-            }
             PublicOplogEntry::Interrupted(params) => {
                 logln(format_message_highlight("INTERRUPTED"));
                 logln(format!(

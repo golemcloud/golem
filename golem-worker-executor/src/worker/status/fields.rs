@@ -33,10 +33,9 @@ pub(super) fn calculate_revoked_cards(
 /// leaves the list when a `PendingUpdate` pairs it, when a `FailedUpdate` ends it, or when an
 /// entry in a deleted region consumes it, so a revert does not make it run again.
 ///
-/// Skipped regions do not matter here: they represent jumps and updates, and anything that happens
-/// in them is part of the history (for example a new pending invocation arrives during an earlier
-/// iteration of a retried transaction). In a deleted region, an incoming invocation that has not
-/// been processed yet stays pending, and an invocation that was attempted there leaves the list.
+/// Skipped history can still contain pending invocations, for example one queued during an
+/// update. In a deleted region, an incoming invocation that has not been processed yet stays
+/// pending, and an invocation that was attempted there leaves the list.
 ///
 /// The list keeps a lightweight reference to the originating oplog entry; the full invocation
 /// payload stays in the oplog and is hydrated on demand by the paths that execute the invocation.
@@ -331,7 +330,7 @@ pub(super) fn calculate_source_card_transfers(
     transfers
 }
 
-// Jumps retain external stream effects; explicit reverts discard the removed history.
+// Reverts discard stream effects in the removed history.
 pub(super) fn calculate_durable_stream_sessions(
     mut sessions: DurableStreamSessionIndex,
     deleted_regions: &DeletedRegions,
@@ -345,8 +344,7 @@ pub(super) fn calculate_durable_stream_sessions(
     Ok(sessions)
 }
 
-// Jumps retain admitted external effects. Reverts force a fold from an earlier baseline,
-// where records in their deleted regions are excluded before this index is reconstructed.
+// Reconstruct the index from retained admissions only.
 pub(super) fn calculate_export_fork_admissions(
     mut admissions: ExportForkAdmissions,
     deleted_regions: &DeletedRegions,
@@ -948,8 +946,7 @@ pub(crate) fn fold_invocation_result_entries(
             }
             OplogEntry::Interrupted { .. }
             | OplogEntry::Suspend { .. }
-            | OplogEntry::Resumed { .. }
-            | OplogEntry::Jump { .. } => {
+            | OplogEntry::Resumed { .. } => {
                 requests
                     .running
                     .record_change_of_all(*oplog_idx, changed_at);

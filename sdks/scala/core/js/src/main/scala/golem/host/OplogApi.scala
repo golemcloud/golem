@@ -269,11 +269,6 @@ object OplogApi {
 
   final case class OplogRegion(start: OplogIndex, end: OplogIndex)
 
-  final case class JumpParameters(
-    timestamp: ContextApi.DateTime,
-    jump: OplogRegion
-  )
-
   final case class SetRetryPolicyParameters(
     timestamp: ContextApi.DateTime,
     invocationId: Option[DurableInvocationId],
@@ -491,9 +486,6 @@ object OplogApi {
     final case class RecoverySucceeded(ts: ContextApi.DateTime) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
-    final case class Jump(params: JumpParameters) extends OplogEntry {
-      def timestamp: ContextApi.DateTime = params.timestamp
-    }
     final case class Interrupted(ts: ContextApi.DateTime) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
@@ -675,7 +667,6 @@ object OplogApi {
         case "suspend"            => Suspend(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
         case "error"              => Error(parseErrorParameters(v.asInstanceOf[JsErrorParameters]))
         case "recovery-succeeded" => RecoverySucceeded(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
-        case "jump"               => Jump(parseJumpParameters(v.asInstanceOf[JsJumpParameters]))
         case "interrupted"        => Interrupted(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
         case "exited"             => Exited(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
         case "set-retry-policy"   =>
@@ -1101,12 +1092,6 @@ object OplogApi {
       invocationId = raw.invocationId.toOption.map(JsUuid.toUuid),
       error = raw.error,
       retryFrom = BigInt(raw.retryFrom.toString)
-    )
-
-  private def parseJumpParameters(raw: JsJumpParameters): JumpParameters =
-    JumpParameters(
-      timestamp = parseDateTime(raw.timestamp),
-      jump = OplogRegion(BigInt(raw.jump.start.toString), BigInt(raw.jump.end.toString))
     )
 
   private def parseSetRetryPolicyParameters(raw: JsSetRetryPolicyParameters): SetRetryPolicyParameters = {

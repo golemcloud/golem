@@ -4340,13 +4340,6 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
             invocation_id: Some(invocation_id()),
         }),
         PublicOplogEntry::RecoverySucceeded(RecoverySucceededParams { timestamp: ts() }),
-        PublicOplogEntry::Jump(JumpParams {
-            timestamp: ts(),
-            jump: golem_common::model::regions::OplogRegion {
-                start: OplogIndex::from_u64(1),
-                end: OplogIndex::from_u64(2),
-            },
-        }),
         PublicOplogEntry::Interrupted(InterruptedParams { timestamp: ts() }),
         PublicOplogEntry::Exited(ExitedParams { timestamp: ts() }),
         PublicOplogEntry::SuccessfulUpdate(SuccessfulUpdateParams {
@@ -4751,7 +4744,7 @@ fn every_entry_kind_has_no_marker() {
         .iter()
         .map(|e| e.entry.entry_type().to_string())
         .collect();
-    assert_eq!(kinds.len(), 58, "{kinds:?}");
+    assert_eq!(kinds.len(), 57, "{kinds:?}");
     let secrets = every_entry_kind_secrets();
     // An agent ID is in clear only in an `agent` node.
     let agent_nodes =

@@ -484,9 +484,8 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
             RawDurableStreamRecordParameters, RawEndParameters, RawEnvVar, RawErrorParameters,
             RawFailedSnapshotAssistedUpdateDetails, RawFailedUpdateParameters,
             RawFilesystemOrderingPointParameters, RawGrowMemoryParameters,
-            RawHostStreamFrameParameters, RawJumpParameters, RawLogParameters,
-            RawOplogProcessorCheckpointParameters, RawOplogRegion,
-            RawPendingAgentInvocationParameters, RawPendingUpdateParameters,
+            RawHostStreamFrameParameters, RawLogParameters, RawOplogProcessorCheckpointParameters,
+            RawOplogRegion, RawPendingAgentInvocationParameters, RawPendingUpdateParameters,
             RawRemoteTransactionParameters, RawRemoveRetryPolicyParameters, RawResourceTypeId,
             RawRevertParameters, RawSetRetryPolicyParameters, RawSnapshotAssistedUpdateDetails,
             RawSnapshotConfirmedParameters, RawSnapshotParameters, RawStartParameters,
@@ -712,12 +711,6 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 retrying_start_index: retrying_start_index.map(Into::into),
             }),
             OplogEntry::RecoverySucceeded { .. } => Entry::RecoverySucceeded(RawTimestampOnly {}),
-            OplogEntry::Jump { jump, .. } => Entry::Jump(RawJumpParameters {
-                jump: Some(RawOplogRegion {
-                    start: jump.start.into(),
-                    end: jump.end.into(),
-                }),
-            }),
             OplogEntry::Interrupted { .. } => Entry::Interrupted(RawTimestampOnly {}),
             OplogEntry::Exited { .. } => Entry::Exited(RawTimestampOnly {}),
             OplogEntry::PendingAgentInvocation {
@@ -1428,17 +1421,6 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                 Ok(entry)
             }
             Entry::RecoverySucceeded(_) => Ok(OplogEntry::RecoverySucceeded { timestamp }),
-            Entry::Jump(p) => {
-                let jump = p.jump.ok_or("Missing jump region")?;
-                Ok(OplogEntry::Jump {
-                    timestamp,
-                    entity_parent_start_index,
-                    jump: crate::model::regions::OplogRegion {
-                        start: OplogIndex::from_u64(jump.start),
-                        end: OplogIndex::from_u64(jump.end),
-                    },
-                })
-            }
             Entry::Interrupted(_) => Ok(OplogEntry::Interrupted { timestamp }),
             Entry::Exited(_) => Ok(OplogEntry::Exited { timestamp }),
             Entry::PendingAgentInvocation(p) => {

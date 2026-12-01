@@ -49,7 +49,6 @@ pub(in crate::durable_host::replay_state) fn scope_entry_owner(
         | OplogEntry::AgentInvocationFailed { .. }
         | OplogEntry::Suspend { .. }
         | OplogEntry::RecoverySucceeded { .. }
-        | OplogEntry::Jump { .. }
         | OplogEntry::Interrupted { .. }
         | OplogEntry::Exited { .. }
         | OplogEntry::PendingAgentInvocation { .. }
@@ -125,7 +124,6 @@ pub(in crate::durable_host::replay_state) fn terminal_start_index(
         | OplogEntry::Suspend { .. }
         | OplogEntry::Error { .. }
         | OplogEntry::RecoverySucceeded { .. }
-        | OplogEntry::Jump { .. }
         | OplogEntry::Interrupted { .. }
         | OplogEntry::Exited { .. }
         | OplogEntry::PendingAgentInvocation { .. }

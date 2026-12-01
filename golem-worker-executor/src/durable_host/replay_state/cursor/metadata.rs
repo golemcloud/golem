@@ -10,7 +10,7 @@ use super::*;
 /// after the snapshot refers to metadata before it, and the scan starts after the snapshot. A
 /// consumer stream re-observation reads its original record directly, wherever it is.
 ///
-/// Jump and revert regions after the snapshot stay in the scanned range, because a later
+/// Revert regions after the snapshot stay in the scanned range, because a later
 /// re-observation can refer to an observation that such a region removed. When the skipped
 /// regions do not cover the whole replaced prefix, the history before the snapshot is still
 /// replayed, and the scan starts at `INITIAL`.
