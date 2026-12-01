@@ -1048,14 +1048,14 @@ async fn grpc_create_keeps_startup_failure_out_of_constructor_results(
     let cached = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             if let LookupResult::Complete(Err(error)) =
-                worker.lookup_invocation_result(&keys[0]).await
+                worker.lookup_invocation_result(&keys[0]).await?
             {
-                break error;
+                break Ok::<_, WorkerExecutorError>(error);
             }
             tokio::task::yield_now().await;
         }
     })
-    .await?;
+    .await??;
     assert!(matches!(
         cached,
         WorkerExecutorError::InvocationFailed { .. }
@@ -1367,8 +1367,8 @@ async fn grpc_create_preserves_interrupted_constructor_retry_across_restart(
         CreateWorkerRequest, CreateWorkerResponse, create_worker_response,
     };
     use golem_common::model::AgentStatus;
+    use golem_common::model::InterruptKind;
     use golem_common::model::oplog::{AgentError, OplogErrorKind};
-    use golem_service_base::error::worker_executor::InterruptKind;
 
     let context = TestContext::new(last_unique_id);
     let faults = KeyValueStorageFaults::default();
@@ -1446,7 +1446,7 @@ async fn grpc_create_preserves_interrupted_constructor_retry_across_restart(
             _ => None,
         })
         .expect("the constructor reservation must be recorded");
-    assert_eq!(status.current_idempotency_key(), Some(&init_key));
+    assert!(status.is_executing(&init_key));
     let error_index = *status
         .invocation_results
         .get(&init_key)
@@ -1491,7 +1491,7 @@ async fn grpc_create_preserves_interrupted_constructor_retry_across_restart(
         .await?;
     let status = worker.get_last_known_status().await;
     assert_eq!(status.status, AgentStatus::Interrupted);
-    assert_eq!(status.current_idempotency_key(), Some(&init_key));
+    assert!(status.is_executing(&init_key));
     assert_eq!(status.invocation_results.get(&init_key), Some(&error_index));
     let interrupted = executor.stored_oplog(&id.agent_id).await;
     assert!(
@@ -3508,9 +3508,11 @@ async fn prepare_session(
             .add_and_commit_oplog(OplogEntry::AgentInvocationFinished {
                 timestamp: Timestamp::now_utc(),
                 invocation_id: idempotency_key,
-                result: OplogPayload::Inline(Box::new(AgentInvocationResult::AgentMethod {
-                    output: data_value!(1u32).value().clone(),
-                })),
+                result: golem_common::model::oplog::FinishedResult::Payload(OplogPayload::Inline(
+                    Box::new(AgentInvocationResult::AgentMethod {
+                        output: data_value!(1u32).value().clone(),
+                    }),
+                )),
                 method_name: Some("increment".into()),
                 consumed_fuel: 0,
                 component_revision: metadata.last_known_status.component_revision,
@@ -3582,9 +3584,11 @@ async fn completion_receipt_precedes_fifo_status_fold(
         .add_to_oplog(OplogEntry::AgentInvocationFinished {
             timestamp: Timestamp::now_utc(),
             invocation_id: idempotency_key,
-            result: OplogPayload::Inline(Box::new(AgentInvocationResult::AgentMethod {
-                output: data_value!(1u32).value().clone(),
-            })),
+            result: golem_common::model::oplog::FinishedResult::Payload(OplogPayload::Inline(
+                Box::new(AgentInvocationResult::AgentMethod {
+                    output: data_value!(1u32).value().clone(),
+                }),
+            )),
             method_name: Some("increment".into()),
             consumed_fuel: 0,
             component_revision: metadata.last_known_status.component_revision,
@@ -3660,7 +3664,7 @@ async fn completion_receipt_precedes_fifo_status_fold(
     let metadata = tokio::time::timeout(Duration::from_secs(20), metadata_read).await???;
     assert_eq!(metadata.unwrap().last_known_status, *status);
     let LookupResult::Complete(Ok(output)) =
-        tokio::time::timeout(Duration::from_secs(20), result).await??
+        tokio::time::timeout(Duration::from_secs(20), result).await???
     else {
         panic!("expected the completed invocation result");
     };
@@ -3741,7 +3745,9 @@ async fn pending_failure_waits_for_completion_projection_without_blocking_succes
         .add_to_oplog(OplogEntry::AgentInvocationFinished {
             timestamp: Timestamp::now_utc(),
             invocation_id: key,
-            result: OplogPayload::Inline(Box::new(result.clone())),
+            result: golem_common::model::oplog::FinishedResult::Payload(OplogPayload::Inline(
+                Box::new(result.clone()),
+            )),
             method_name: Some("increment".into()),
             consumed_fuel: 0,
             component_revision: worker
@@ -3799,7 +3805,7 @@ async fn pending_failure_waits_for_completion_projection_without_blocking_succes
         tokio::time::timeout(Duration::from_secs(1), events.wait_for(&completion)).await???;
     assert_eq!(observed.result, result);
     assert!(matches!(
-        worker.lookup_invocation_result(&key).await,
+        worker.lookup_invocation_result(&key).await?,
         LookupResult::Complete(Ok(_))
     ));
 

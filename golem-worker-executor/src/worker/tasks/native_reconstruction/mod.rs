@@ -14,7 +14,8 @@
 
 use super::{JoinedChildren, TaskScope, WorkerTasks};
 use futures::FutureExt;
-use golem_service_base::error::worker_executor::{InterruptKind, WorkerExecutorError};
+use golem_common::model::InterruptKind;
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::future::{Future, poll_fn};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker};
@@ -99,6 +100,16 @@ impl NativeReconstructionTasks {
             Poll::Ready(Ok(()))
         })
         .await
+    }
+
+    /// Whether no task of the set is left to join.
+    pub fn is_idle(&self) -> bool {
+        self.shared
+            .lock()
+            .unwrap()
+            .children
+            .as_ref()
+            .is_none_or(|children| children.is_empty())
     }
 
     /// Shut down admission after a body failure without replacing its original error.

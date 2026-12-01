@@ -1,51 +1,41 @@
+use super::invocation::StartIn;
 use super::*;
 use crate::worker::persistence::starts_with_a_committed_start;
-use golem_common::model::InvocationId;
 
 impl SelectedWork {
+    /// The next work of the loop. While a busy period lasts (`busy`), resident requests that
+    /// only read the Store run beside its invocations, a guest snapshot and a pending update
+    /// wait for its end, and nothing new starts while an update waits, so the busy period ends.
     pub(super) fn next(
-        queue: &mut VecDeque<QueuedWorkerInvocation>,
+        queue: &mut ResidentQueue,
         status: Arc<AgentStatusRecord>,
-        constructor_key: Option<&InvocationId>,
-        filesystem_turn_used: &mut bool,
+        policy: &AdmissionPolicy,
+        occupancy: Occupancy,
+        busy: bool,
         now: Timestamp,
     ) -> Self {
-        let next_pending = status
-            .pending_invocations
-            .iter()
-            .find(|pending| pending.is_due(now));
-        let filesystem_request = matches!(
-            queue.front(),
-            Some(
-                QueuedWorkerInvocation::ReadFile { .. }
-                    | QueuedWorkerInvocation::GetFileSystemNode { .. }
-            )
-        );
-        // Creation reserves the constructor before ordinary invocation admission. A started
-        // constructor completes during replay instead of remaining in the pending queue.
-        let needs_initialization = filesystem_request
-            && constructor_key.is_some_and(|key| {
-                next_pending.is_some_and(|pending| pending.has_idempotency_key(key))
-            });
-        let pending_work = status.has_pending_work(now);
-        let yield_filesystem_turn = filesystem_request && *filesystem_turn_used && pending_work;
-        if !needs_initialization
-            && !yield_filesystem_turn
-            && let Some(invocation) = queue.pop_front()
-        {
-            if filesystem_request {
-                *filesystem_turn_used = true;
+        if busy {
+            if let Some(invocation) = queue.pop_work_beside_invocations() {
+                return Self::Resident(invocation);
             }
+            if !status.pending_updates.is_empty() {
+                return Self::Idle(status);
+            }
+            return match policy.next(&status.pending_invocations, occupancy, now) {
+                Admission::Start(pending) => Self::Durable(pending.clone()),
+                Admission::Wait(_) | Admission::NothingDue => Self::Idle(status),
+            };
+        }
+        if let Some(invocation) = queue.pop_work() {
             return Self::Resident(invocation);
         }
-        *filesystem_turn_used = false;
         if !status.pending_updates.is_empty() {
             return Self::ApplyPendingUpdate;
         }
-        if let Some(pending) = next_pending {
-            return Self::Durable(pending.clone());
+        match policy.next(&status.pending_invocations, occupancy, now) {
+            Admission::Start(pending) => Self::Durable(pending.clone()),
+            Admission::Wait(_) | Admission::NothingDue => Self::Idle(status),
         }
-        Self::Idle(status)
     }
 }
 
@@ -67,6 +57,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
     pub async fn run(&mut self) -> InnerInvocationLoopResult {
         let agent_id = self.owned_agent_id.agent_id;
         debug!(%agent_id, "Invocation queue loop started");
+        let _residency = EndResidencyOnDrop(self.parent.external_reads.clone());
 
         let mut final_decision = None;
         let mut unloaded_interrupt = None;
@@ -76,9 +67,13 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         let mut filesystem_limit_update = None;
 
         // Entering idle: release the concurrent-agent permit so other agents
-        // from the same account can start without evicting this one.
-        self.check_no_active_tail_work_on_idle().await;
-        if let Err(error) = self.release_concurrent_agent_permit().await {
+        // from the same account can start without evicting this one. Invocations that replay
+        // handed over keep the agent busy, so the loop drives them first instead.
+        let recovered_in_flight = !self.busy.is_empty();
+        if !recovered_in_flight {
+            self.check_no_active_tail_work_on_idle().await;
+        }
+        if !recovered_in_flight && let Err(error) = self.release_concurrent_agent_permit().await {
             error!(error = %error, "Failed to close worker resource billing window");
             return InnerInvocationLoopResult {
                 retry_decision: Some(RetryDecision::None),
@@ -107,8 +102,18 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                 filesystem_limit_update: None,
             };
         }
-        mark_idle(&self.idle_since_millis);
-        self.waiting_for_command.store(true, Ordering::Release);
+        {
+            let status = self.parent.get_last_known_status().await;
+            let mut queue = self.active.write().await;
+            self.publish_residency_once_initialized(&status, &mut queue);
+        }
+        if recovered_in_flight {
+            self.deferred_wakeups
+                .push_front(WorkerCommand::WorkAvailable);
+        } else {
+            mark_idle(&self.idle_since_millis);
+            self.waiting_for_command.store(true, Ordering::Release);
+        }
         loop {
             let cmd = match self.next_wakeup_or_initial().await {
                 ResidentWakeup::Command(cmd) => cmd,
@@ -167,7 +172,11 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
             let outcome = match cmd {
                 WorkerCommand::WorkAvailable | WorkerCommand::InternalStatusChanged => {
                     loop {
-                        if let Some(interrupt) = take_pending_interrupt(&self.interrupts).await {
+                        // While a busy period lasts, an interrupt stops its invocations through
+                        // the Store, which records their failures.
+                        if self.busy.is_empty()
+                            && let Some(interrupt) = take_pending_interrupt(&self.interrupts).await
+                        {
                             unloaded_interrupt = Some(interrupt.clone());
                             break self.interrupt(interrupt).await;
                         }
@@ -196,6 +205,9 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                             }
                             Ok(SelectedWork::ApplyPendingUpdate) => {
                                 CommandOutcome::BreakInnerLoop(RetryDecision::Immediate)
+                            }
+                            Ok(SelectedWork::Idle(_)) if !self.busy.is_empty() => {
+                                self.drive_busy_period().await
                             }
                             Ok(SelectedWork::Idle(status)) => {
                                 self.handle_idle_status(&status).await
@@ -289,6 +301,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
     pub(super) async fn pending_work_requires_permit(&self) -> bool {
         // A deferred settlement is committed by the drain under the permit, never while waiting.
         if self.parent.settlement_commit_deferred()
+            || !self.busy.is_empty()
             || !self.active.read().await.is_empty()
             || self.interrupts.has_interrupt().await
             || self.parent.last_known_status_detached()
@@ -319,8 +332,21 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
     /// a status that is a fold of the oplog: the error of a rebuild that fails is returned instead.
     pub(super) async fn select_next_work(&mut self) -> Result<SelectedWork, WorkerExecutorError> {
         let status = self.parent.get_repaired_status().await?;
+        // The running set of the status names the invocations that started and have not
+        // returned. An invocation of the busy period that returned still drains, which is
+        // background work like the active tail work that the Store still runs.
+        let background_work_active = !self.busy.is_empty()
+            || self
+                .store
+                .lock()
+                .await
+                .data()
+                .durable_ctx()
+                .tail_work_tracker()
+                .active_count()
+                != 0;
         let mut queue = self.active.write().await;
-        queue.retain(|invocation| !invocation.is_abandoned());
+        queue.prune_abandoned();
         if let Err(error) = Worker::<Ctx>::ensure_not_failed(
             &self.parent.deps,
             &self.parent.owned_agent_id,
@@ -329,22 +355,62 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         )
         .await
         {
-            for invocation in queue.drain(..) {
-                invocation.fail(&error);
-            }
+            queue.fail_all(&error);
         }
 
-        let constructor_key =
-            self.parent.parsed_agent_id.as_ref().map(|_| {
-                InvocationId::constructor(self.parent.initial_worker_metadata.fingerprint)
-            });
+        self.publish_residency_once_initialized(&status, &mut queue);
+        // An interrupt stops the busy period at its next run, so nothing starts before it.
+        let interrupting = !self.busy.is_empty()
+            && self
+                .store
+                .lock()
+                .await
+                .data()
+                .durable_ctx()
+                .is_interrupting();
+        if self.busy.admission_waits() || interrupting {
+            return Ok(SelectedWork::Idle(status));
+        }
+        let occupancy = Occupancy::new(&status.running, background_work_active);
         Ok(SelectedWork::next(
             &mut queue,
             status,
-            constructor_key.as_ref(),
-            &mut self.filesystem_turn_used,
+            &self.admission_policy,
+            occupancy,
+            !self.busy.is_empty(),
             Timestamp::now_utc(),
         ))
+    }
+
+    /// Publishes the resident filesystem generation for external reads and listings once the agent
+    /// is initialized: no constructor is pending and no constructor run is without a result. The
+    /// residency waits in `queue` get the publication as their answer; the caller holds the queue
+    /// lock, so no request queues a wait after it.
+    pub(super) fn publish_residency_once_initialized(
+        &self,
+        status: &AgentStatusRecord,
+        queue: &mut ResidentQueue,
+    ) {
+        let external_reads = &self.parent.external_reads;
+        if external_reads.resident().is_some() {
+            return;
+        }
+        let constructor_pending = self.parent.parsed_agent_id.is_some() && {
+            let key = golem_common::model::InvocationId::constructor(
+                self.parent.initial_worker_metadata.fingerprint,
+            );
+            status
+                .pending_invocations
+                .iter()
+                .any(|pending| pending.has_idempotency_key(&key))
+        };
+        if constructor_pending || Occupancy::new(&status.running, false) == Occupancy::Constructing
+        {
+            return;
+        }
+        if external_reads.publish(resident_generation_handle(self.filesystem)) {
+            queue.answer_residency_waits();
+        }
     }
 
     /// What the loop does when the oplog does not give what the next work needs: the status
@@ -497,7 +563,18 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
             pickup_span.record("idempotency_key", tracing::field::display(idempotency_key));
         }
 
-        let outcome = async {
+        let start_in = self.busy.start_in(&self.admission_policy);
+        // With other invocations in flight, the start waits until the guest blocks, before its
+        // `AgentInvocationStarted` is recorded; replay starts it at the same point.
+        if start_in
+            == (StartIn::BusyPeriod {
+                others_in_flight: true,
+            })
+            && let Some(outcome) = self.run_until_guest_blocks().await
+        {
+            return outcome;
+        }
+        let start = async {
             let mut runtime = self.store.lock().await;
             let mut invocation = Invocation {
                 owned_agent_id: self.owned_agent_id.clone(),
@@ -508,12 +585,35 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                 uses_streams: false,
             };
             invocation
-                .external_invocation(timestamped_invocation, pending_invocation.oplog_index)
+                .external_invocation(
+                    timestamped_invocation,
+                    pending_invocation.oplog_index,
+                    start_in,
+                )
                 .await
         }
         .instrument(pickup_span)
         .await;
+        let start = match start {
+            Ok(start) => start,
+            Err(error) => return self.unreadable_oplog_outcome(&error).await,
+        };
+        let Some(outcome) = self.joined_busy_period(start) else {
+            return CommandOutcome::Continue;
+        };
+        if start_in != StartIn::Serial && self.busy.is_empty() {
+            self.store.lock().await.data().set_suspended();
+        }
+        self.after_external_invocation(outcome).await
+    }
 
+    /// What the loop does after an external durable invocation ended with `outcome`: counts it
+    /// for snapshots, and yields to other agents of the account when more durable work is due
+    /// and no other invocation is in flight.
+    pub(super) async fn after_external_invocation(
+        &mut self,
+        outcome: CommandOutcome,
+    ) -> CommandOutcome {
         match outcome {
             CommandOutcome::Continue => {
                 if self.on_external_invocation_completed().await {
@@ -524,6 +624,9 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                 // agents get a chance to run. The worker will self-wake
                 // and re-acquire its permit through the FIFO queue if
                 // more durable work remains.
+                if !self.busy.is_empty() {
+                    return CommandOutcome::Continue;
+                }
                 let status = self.parent.get_last_known_status().await;
                 let now = Timestamp::now_utc();
                 if status
@@ -555,9 +658,6 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
     ) -> CommandOutcome {
         let mut runtime = self.store.lock().await;
         match message {
-            QueuedWorkerInvocation::GetFileSystemNode { path, sender, .. } => {
-                commands::get_file_system_node(runtime.data(), path, sender).await;
-            }
             QueuedWorkerInvocation::GetWalletCards { sender } => {
                 let wallet = runtime
                     .data_mut()
@@ -565,14 +665,6 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                     .active_agent_wallet_cards_snapshot()
                     .await;
                 let _ = sender.send(wallet);
-            }
-            QueuedWorkerInvocation::ReadFile {
-                path,
-                selection,
-                sender,
-                ..
-            } => {
-                commands::read_file(runtime.data(), path, selection, sender).await;
             }
             QueuedWorkerInvocation::AwaitReadyToProcessCommands { sender } => {
                 let _ = sender.send(Ok(()));

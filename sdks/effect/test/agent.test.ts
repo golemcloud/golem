@@ -320,6 +320,7 @@ describe("agent-guest exports", () => {
         kind: "regular",
         sourceLanguage: "typescript",
         mode: "durable",
+        serial: true,
         dependencies: [],
         snapshotting: { tag: "disabled" },
         config: [],

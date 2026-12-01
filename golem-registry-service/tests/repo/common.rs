@@ -3479,6 +3479,50 @@ pub async fn test_deleted_environment_default_card_revoke_returns_not_found(deps
     }
 }
 
+pub async fn test_environment_default_card_ref_names_its_owner_account(deps: &Deps) {
+    let owner = deps.create_account().await;
+    let app = deps.create_application(owner.revision.account_id).await;
+    let services = environment_service_deps(deps);
+
+    let env = services
+        .environment_service
+        .create(
+            ApplicationId(app.revision.application_id),
+            EnvironmentCreation {
+                name: EnvironmentName("env".to_string()),
+                compatibility_check: false,
+                tool_compatibility_mode: Default::default(),
+                version_check: false,
+                security_overrides: false,
+            },
+            &AuthCtx::System,
+        )
+        .await
+        .unwrap();
+
+    let by_environment = deps
+        .environment_repo
+        .get_default_card_ref_by_environment(env.id.0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        by_environment.account_id,
+        AccountId(owner.revision.account_id)
+    );
+
+    let by_account = deps
+        .environment_repo
+        .list_default_card_refs_by_account(owner.revision.account_id)
+        .await
+        .unwrap();
+    assert_eq!(by_account.len(), 1);
+    assert_eq!(
+        by_account[0].account_id,
+        AccountId(owner.revision.account_id)
+    );
+}
+
 pub async fn test_deleted_environment_default_card_is_not_reported_existing(deps: &Deps) {
     let owner = deps.create_account().await;
     let app = deps.create_application(owner.revision.account_id).await;
@@ -3861,6 +3905,9 @@ fn environment_service_deps(deps: &Deps) -> EnvironmentServiceDeps {
                 plan_service,
                 golem_common::model::plan::PlanId(deps.test_plan_id()),
                 notifier.clone(),
+                golem_registry_service::services::decision::Decisions::new(
+                    "https://golem.test".parse().unwrap(),
+                ),
             ));
             let account_usage_service = Arc::new(AccountUsageService::new(
                 Arc::new(DbAccountUsageRepo::new(pool.clone())),
@@ -3875,6 +3922,9 @@ fn environment_service_deps(deps: &Deps) -> EnvironmentServiceDeps {
                 account_service.clone(),
                 account_usage_service.clone(),
                 notifier.clone(),
+                golem_registry_service::services::decision::Decisions::new(
+                    "https://golem.test".parse().unwrap(),
+                ),
             ));
             let environment_service = EnvironmentService::new(
                 Arc::new(DbEnvironmentRepo::new(pool.clone())),
@@ -3883,6 +3933,9 @@ fn environment_service_deps(deps: &Deps) -> EnvironmentServiceDeps {
                 Arc::new(DbPluginRepo::new(pool.clone())),
                 AccountId::SYSTEM,
                 notifier.clone(),
+                golem_registry_service::services::decision::Decisions::new(
+                    "https://golem.test".parse().unwrap(),
+                ),
             );
             let environment_service = Arc::new(environment_service);
             let permission_share_service = Arc::new(PermissionShareService::new(
@@ -3913,6 +3966,9 @@ fn environment_service_deps(deps: &Deps) -> EnvironmentServiceDeps {
                 component_service.clone(),
                 environment_service.clone(),
                 notifier,
+                golem_registry_service::services::decision::Decisions::new(
+                    "https://golem.test".parse().unwrap(),
+                ),
             );
 
             EnvironmentServiceDeps {
@@ -3929,6 +3985,9 @@ fn environment_service_deps(deps: &Deps) -> EnvironmentServiceDeps {
                 plan_service,
                 golem_common::model::plan::PlanId(deps.test_plan_id()),
                 notifier.clone(),
+                golem_registry_service::services::decision::Decisions::new(
+                    "https://golem.test".parse().unwrap(),
+                ),
             ));
             let account_usage_service = Arc::new(AccountUsageService::new(
                 Arc::new(DbAccountUsageRepo::new(pool.clone())),
@@ -3943,6 +4002,9 @@ fn environment_service_deps(deps: &Deps) -> EnvironmentServiceDeps {
                 account_service.clone(),
                 account_usage_service.clone(),
                 notifier.clone(),
+                golem_registry_service::services::decision::Decisions::new(
+                    "https://golem.test".parse().unwrap(),
+                ),
             ));
             let environment_service = EnvironmentService::new(
                 Arc::new(DbEnvironmentRepo::new(pool.clone())),
@@ -3951,6 +4013,9 @@ fn environment_service_deps(deps: &Deps) -> EnvironmentServiceDeps {
                 Arc::new(DbPluginRepo::new(pool.clone())),
                 AccountId::SYSTEM,
                 notifier.clone(),
+                golem_registry_service::services::decision::Decisions::new(
+                    "https://golem.test".parse().unwrap(),
+                ),
             );
             let environment_service = Arc::new(environment_service);
             let permission_share_service = Arc::new(PermissionShareService::new(
@@ -3981,6 +4046,9 @@ fn environment_service_deps(deps: &Deps) -> EnvironmentServiceDeps {
                 component_service.clone(),
                 environment_service.clone(),
                 notifier,
+                golem_registry_service::services::decision::Decisions::new(
+                    "https://golem.test".parse().unwrap(),
+                ),
             );
 
             EnvironmentServiceDeps {
@@ -10798,6 +10866,7 @@ fn make_test_agent_type(name: &str) -> AgentTypeSchema {
         methods: vec![],
         dependencies: vec![],
         mode: AgentMode::Durable,
+        serial: true,
         http_mount: None,
         snapshotting: Snapshotting::Disabled(Empty {}),
         config: vec![],
@@ -10878,6 +10947,7 @@ fn make_http_persistence_agent_types() -> Vec<AgentTypeSchema> {
         ],
         dependencies: vec![],
         mode: AgentMode::Ephemeral,
+        serial: true,
         http_mount: Some(mount(
             mappings(&[("/logo", "/public/logo.svg"), ("/docs/*", "/site/$1")]),
             vec![],

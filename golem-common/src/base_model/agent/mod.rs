@@ -856,6 +856,7 @@ mod tests {
             methods,
             dependencies: Vec::new(),
             mode,
+            serial: true,
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: Vec::new(),

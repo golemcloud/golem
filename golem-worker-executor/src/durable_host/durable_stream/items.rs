@@ -20,7 +20,6 @@ use super::publication::{STREAM_SEGMENT_MAX_EVENTS, STREAM_SEGMENT_TARGET_BYTES}
 use super::registration::{registration_matches, registration_record};
 use super::terminals::fenced_by_terminal;
 use super::*;
-use crate::services::oplog::{OplogPayloadDownloadError, OplogReadError, OplogReadSource};
 
 /// Latest committed position and terminal state of a durable stream.
 pub struct StreamHead {
@@ -228,32 +227,20 @@ impl DurableStreamStore {
         self.resolve_nested_handles(&record.nested_stream_ids).await
     }
 
-    /// Downloads the payload of a committed record that a reader of the stream history needs. A
-    /// payload store that did not answer is a read of this oplog that can pass later, as an archive
-    /// layer that did not answer is, so it is kept apart from history that does not decode.
+    /// Reads a committed stream payload and identifies its oplog entry on failure.
     async fn download_history_payload<
         T: desert_rust::BinaryCodec + std::fmt::Debug + Clone + PartialEq + Send + Sync + 'static,
     >(
         oplog: &dyn Oplog,
         producer: &AgentId,
+        oplog_index: OplogIndex,
         payload: OplogPayload<T>,
-    ) -> Result<T, StreamStoreError> {
+    ) -> Result<T, UnreadableOplog> {
         oplog
             .download_payload_classified(payload)
             .await
-            .map_err(|error| match error {
-                OplogPayloadDownloadError::Backend(error) => {
-                    StreamStoreError::Unreadable(UnreadableOplog::new(
-                        producer,
-                        OplogReadError::source_unavailable(
-                            OplogReadSource::Other("oplog payload store"),
-                            format!("{error:#}"),
-                        ),
-                    ))
-                }
-                OplogPayloadDownloadError::Corrupt(error) => {
-                    StreamStoreError::CorruptHistory(format!("{error:#}"))
-                }
+            .map_err(|error| {
+                UnreadableOplog::of_payload(producer, "stream history payload", oplog_index, error)
             })
     }
 
@@ -274,7 +261,7 @@ impl DurableStreamStore {
                 "session metadata points at a non-session record".into(),
             ));
         };
-        let record = Self::download_history_payload(oplog, producer, record).await?;
+        let record = Self::download_history_payload(oplog, producer, oplog_index, record).await?;
         if !record.has_supported_format() {
             return Err(StreamStoreError::CorruptHistory(
                 "unsupported or malformed durable Stream Session record version".into(),
@@ -292,8 +279,13 @@ impl DurableStreamStore {
                 "stream batch index points at a non-item record".into(),
             ));
         };
-        let mut record =
-            Self::download_history_payload(self.oplog.as_ref(), &self.producer, record).await?;
+        let mut record = Self::download_history_payload(
+            self.oplog.as_ref(),
+            &self.producer,
+            oplog_index,
+            record,
+        )
+        .await?;
         self.fork_lineage
             .project_item_batch(oplog_index, &mut record)
             .map_err(StreamStoreError::CorruptHistory)?;
@@ -748,6 +740,7 @@ impl DurableStreamStore {
                 .await
         })
         .await
+        .inspect(|_| self.wake_for_input())
     }
 
     /// Resolves an attached source offset to its committed producer sequence.

@@ -1,9 +1,10 @@
-// PROVISIONAL bug_finder reproducer — remove if the finding is rejected.
+// Regression coverage for standalone tool routing and authorization during discovery outages.
 mod provisional_dynamic_retry_tests {
     use super::*;
     use golem_common::model::mcp_import::McpImportSource;
     use golem_mcp_import::tool::{Limits, ProjectedTool};
     use golem_service_base::model::mcp_import::McpImportObservation;
+    use std::sync::atomic::Ordering;
     use test_r::test;
 
     #[test]
@@ -129,6 +130,8 @@ mod provisional_dynamic_retry_tests {
             let key = RestHarness::tool_key();
             let mut request = harness.tool_request();
             request.command_path = if named { vec!["now".into()] } else { vec![] };
+            let decisions = || harness.worker_service.decisions.load(Ordering::SeqCst);
+            let before = decisions();
             harness
                 .worker_service
                 .invoke_tool_rest(
@@ -139,6 +142,7 @@ mod provisional_dynamic_retry_tests {
                 )
                 .await
                 .expect("first invocation must be accepted");
+            assert_eq!(decisions() - before, 1, "one decision for a fresh call");
             assert_eq!(
                 harness
                     .worker_client
@@ -182,6 +186,98 @@ mod provisional_dynamic_retry_tests {
             if named {
                 request.command_path = vec!["current".into()];
             }
+            let discovery_requests = registry.mcp_requests.lock().unwrap().len();
+            let mut view_only = auth.clone();
+            let AuthCtx::Agent(caller) = &mut view_only else {
+                unreachable!()
+            };
+            let PermissionTarget::Agent(grant) = &mut caller.effective_surface.lower[0].positive[0]
+            else {
+                unreachable!()
+            };
+            grant.verb = Some(AgentVerb::View);
+            assert_eq!(
+                harness.worker_service.rest_idempotency_scope(&view_only),
+                harness.worker_service.rest_idempotency_scope(&auth),
+                "changing permissions must not change the caller's owner candidate"
+            );
+            let mut denial = None;
+            for retained in [true, false] {
+                let metadata = if retained {
+                    None
+                } else {
+                    harness
+                        .worker_client
+                        .retained_metadata
+                        .lock()
+                        .unwrap()
+                        .remove(&owner)
+                };
+                let rest_error = harness
+                    .worker_service
+                    .invoke_tool_rest(
+                        harness.environment_id,
+                        request.clone(),
+                        Some(key.clone()),
+                        view_only.clone(),
+                    )
+                    .await
+                    .expect_err("View alone cannot invoke a missing or retained tool owner");
+                let session_error = harness
+                    .worker_service
+                    .invoke_agent_session(
+                        accepted.clone(),
+                        Box::pin(stream::empty()),
+                        false,
+                        view_only.clone(),
+                    )
+                    .await
+                    .err()
+                    .expect("View alone cannot start a missing or retained tool session");
+                for error in [rest_error, session_error] {
+                    assert!(
+                        matches!(
+                            error,
+                            WorkerServiceError::AuthError(AuthServiceError::Unauthorized(_))
+                        ),
+                        "{error:?}"
+                    );
+                    let golem_api_grpc::proto::golem::worker::v1::agent_error::Error::Unauthorized(
+                        body,
+                    ) = error.into()
+                    else {
+                        panic!("tool authorization must produce a public denial")
+                    };
+                    let public_denial = (body.code, body.error);
+                    if let Some(expected) = &denial {
+                        assert_eq!(&public_denial, expected);
+                    } else {
+                        denial = Some(public_denial);
+                    }
+                }
+                if let Some(metadata) = metadata {
+                    harness
+                        .worker_client
+                        .retained_metadata
+                        .lock()
+                        .unwrap()
+                        .insert(owner, metadata);
+                }
+                assert_eq!(
+                    registry.mcp_requests.lock().unwrap().len(),
+                    discovery_requests
+                );
+                assert_eq!(
+                    harness
+                        .worker_client
+                        .invocation_session_starts
+                        .lock()
+                        .unwrap()
+                        .len(),
+                    1
+                );
+            }
+            let before = decisions();
             let retry = harness
                 .worker_service
                 .invoke_tool_rest(
@@ -195,6 +291,12 @@ mod provisional_dynamic_retry_tests {
                 retry.is_ok(),
                 "same-key retry must reach the accepted owner without rediscovery: {retry:?}"
             );
+            assert_eq!(
+                decisions() - before,
+                1,
+                "one decision for a retained REST call"
+            );
+            let before = decisions();
             let _response = harness
                 .worker_service
                 .invoke_agent_session(
@@ -205,6 +307,15 @@ mod provisional_dynamic_retry_tests {
                 )
                 .await
                 .expect("the public session retry must also route to the accepted owner");
+            assert_eq!(
+                decisions() - before,
+                1,
+                "one decision for a retained session"
+            );
+            assert_eq!(
+                registry.mcp_requests.lock().unwrap().len(),
+                discovery_requests
+            );
             {
                 let starts = harness
                     .worker_client
@@ -419,6 +530,8 @@ mod provisional_dynamic_retry_tests {
         request.command_path.clear();
         request.mode = NativeToolInvocationMode::Schedule;
         let key = RestHarness::tool_key();
+        let decisions = || harness.worker_service.decisions.load(Ordering::SeqCst);
+        let before = decisions();
         harness
             .worker_service
             .invoke_tool_rest(
@@ -429,6 +542,11 @@ mod provisional_dynamic_retry_tests {
             )
             .await
             .expect("a fresh static root needs no environment View grant");
+        assert_eq!(
+            decisions() - before,
+            1,
+            "one decision for a fresh static root"
+        );
         let (owner, start) = harness
             .worker_client
             .invocation_session_starts
@@ -456,11 +574,17 @@ mod provisional_dynamic_retry_tests {
             .lock()
             .unwrap()
             .insert(owner, metadata);
+        let before = decisions();
         harness
             .worker_service
             .invoke_tool_rest(harness.environment_id, request, Some(key), auth)
             .await
             .expect("an accepted root authorizes against its recorded owner");
+        assert_eq!(
+            decisions() - before,
+            1,
+            "one decision for a retained static root"
+        );
         let error = harness
             .worker_service
             .invoke_agent_session(
@@ -473,7 +597,10 @@ mod provisional_dynamic_retry_tests {
             .err()
             .expect("the retained owner still requires Invoke");
         assert!(
-            matches!(error, WorkerServiceError::AgentAccessDenied(_)),
+            matches!(
+                error,
+                WorkerServiceError::AuthError(AuthServiceError::Unauthorized(_))
+            ),
             "{error:?}"
         );
         let starts = harness

@@ -768,8 +768,6 @@ pub(super) fn response_has_bounded_encoding_stack<Resp: 'static>() -> bool {
         TypeId::of::<HostResponseRandomU64>(),
         TypeId::of::<HostResponseRandomSeed>(),
         TypeId::of::<HostResponseP3MonotonicClockUnit>(),
-        TypeId::of::<HostResponseStreamCheckWrite>(),
-        TypeId::of::<HostResponseStreamSkip>(),
         TypeId::of::<HostResponseSocketsTcpStreamRead>(),
         TypeId::of::<HostResponseSocketsTcpStreamCount>(),
         TypeId::of::<HostResponseSocketsTcpStreamFlush>(),

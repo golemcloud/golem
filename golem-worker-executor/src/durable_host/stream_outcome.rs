@@ -9,9 +9,11 @@ use crate::durable_host::durability::DurabilityHost;
 use crate::durable_host::stream_bus::{LiveStreamPublishError, LiveStreamPublisher};
 use crate::durable_host::stream_transport::SourceLifecycle;
 use crate::worker::tasks::{
-    JoinedChildren, NativeReconstructionMonitor, NativeReconstructionSpawner, WorkerTasks,
+    JoinedChildren, NativeReconstructionMonitor, NativeReconstructionSpawner,
+    NativeReconstructionTasks, WorkerTasks,
 };
 use crate::workerctx::WorkerCtx;
+use futures::FutureExt;
 use golem_common::model::durable_stream::{
     StreamError, StreamTerminal, StreamTerminalAuthor, StreamTerminalOrigin,
 };
@@ -75,7 +77,7 @@ pub(crate) async fn drain_schema_outputs<Ctx: WorkerCtx>(
     accessor: &wasmtime::component::Accessor<Ctx>,
 ) -> Result<(), WorkerExecutorError> {
     let (outputs, interrupt, runtime) = accessor.with(|mut access| {
-        let ctx = access.get().durable_ctx();
+        let ctx = access.get().durable_ctx_mut();
         Ok::<_, WorkerExecutorError>((
             ctx.schema_output_drain_monitor()?,
             ctx.create_interrupt_signal(),
@@ -99,13 +101,21 @@ pub(crate) async fn drain_schema_outputs<Ctx: WorkerCtx>(
     })?
 }
 
-/// Runtime ownership of schema producers, with active registrations for the current body.
-/// Normal body release preserves local readers; runtime loss revokes every retained lane.
+/// Every schema producer a Store registered. Each invocation's producers settle with its own
+/// work ([`InvocationProducers`]); a normal release preserves their local readers. Teardown
+/// revokes the publications of all of them, also those of producers whose invocation already
+/// settled and released them.
 pub(crate) struct ProducerOutcomeScope {
-    producers: Vec<Arc<ProducerOutcome>>,
-    released: Vec<Weak<ProducerOutcome>>,
-    projection_trap: watch::Sender<Option<String>>,
+    registered: Vec<Weak<ProducerOutcome>>,
     tasks: WorkerTasks,
+}
+
+/// The schema producers of one invocation's code. They settle when the invocation's own work
+/// ended, and a later invocation neither waits for nor replaces their outcome.
+#[derive(Clone)]
+pub struct InvocationProducers {
+    producers: Vec<Arc<ProducerOutcome>>,
+    projection_trap: watch::Sender<Option<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -115,7 +125,7 @@ pub(crate) struct SelectedProducerOutcome {
     pub terminal: StreamTerminal,
 }
 
-pub(crate) struct ProducerOutcome {
+pub struct ProducerOutcome {
     selected: watch::Sender<Option<SelectedProducerOutcome>>,
     settled: CancellationToken,
     publication: Mutex<Option<ProducerPublication>>,
@@ -160,12 +170,7 @@ impl Default for ProducerOutcomeScope {
 
 impl ProducerOutcomeScope {
     pub(crate) fn revoke(&self) {
-        for producer in self
-            .producers
-            .iter()
-            .cloned()
-            .chain(self.released.iter().filter_map(Weak::upgrade))
-        {
+        for producer in self.registered.iter().filter_map(Weak::upgrade) {
             if let Some(publication) = producer.publication.lock().unwrap().take() {
                 drop(publication);
             }
@@ -174,30 +179,74 @@ impl ProducerOutcomeScope {
 
     pub(crate) fn new(tasks: WorkerTasks) -> Self {
         Self {
-            producers: Vec::new(),
-            released: Vec::new(),
-            projection_trap: watch::channel(None).0,
+            registered: Vec::new(),
             tasks,
         }
     }
 
-    pub(crate) fn projection_trap(&self) -> watch::Receiver<Option<String>> {
-        self.projection_trap.subscribe()
+    fn tasks(&self) -> &WorkerTasks {
+        &self.tasks
     }
 
-    pub(crate) fn register(&mut self) -> Arc<ProducerOutcome> {
+    /// Registers a producer of the invocation whose producers are `body`.
+    pub fn register(&mut self, body: &mut InvocationProducers) -> Arc<ProducerOutcome> {
         let producer = Arc::new(ProducerOutcome {
             selected: watch::channel(None).0,
             settled: CancellationToken::new(),
             publication: Mutex::new(None),
             tasks: self.tasks.clone(),
         });
-        self.producers.push(producer.clone());
+        self.registered
+            .retain(|producer| producer.strong_count() != 0);
+        self.registered.push(Arc::downgrade(&producer));
+        body.producers.push(producer.clone());
         producer
+    }
+}
+
+/// The schema stream state of one invocation: the producers its code registered, and the owner
+/// of the tasks that materialize the schema outputs of its tool calls. The Store keeps that owner
+/// until its tasks ended and no invocation refers to it, or until teardown stops them.
+#[derive(Clone, Default)]
+pub struct InvocationStreams {
+    producers: InvocationProducers,
+    outputs: Weak<NativeReconstructionTasks>,
+}
+
+impl InvocationStreams {
+    /// Keeps `agent_level`'s producers, those of agent-level work, when the state of a closed
+    /// invocation becomes the agent-level state: they keep their projections' trap channel, and
+    /// the closed invocation's producers that did not settle join them.
+    pub fn keep_agent_level_producers(&mut self, agent_level: InvocationStreams) {
+        let closed = std::mem::replace(&mut self.producers, agent_level.producers);
+        self.producers.producers.extend(closed.producers);
+    }
+
+    pub fn producers(&self) -> &InvocationProducers {
+        &self.producers
+    }
+
+    pub fn producers_mut(&mut self) -> &mut InvocationProducers {
+        &mut self.producers
+    }
+}
+
+impl Default for InvocationProducers {
+    fn default() -> Self {
+        Self {
+            producers: Vec::new(),
+            projection_trap: watch::channel(None).0,
+        }
+    }
+}
+
+impl InvocationProducers {
+    pub fn projection_trap(&self) -> watch::Receiver<Option<String>> {
+        self.projection_trap.subscribe()
     }
 
     /// Called only after the producing body's guest tasks and local tail work settle.
-    pub(crate) fn settle(&mut self, result: Result<(), String>) {
+    pub fn settle(&mut self, result: Result<(), String>) {
         if let Err(details) = &result {
             self.projection_trap.send_replace(Some(details.clone()));
         }
@@ -218,17 +267,13 @@ impl ProducerOutcomeScope {
     }
 
     /// End the body without waiting for future local-reader demand.
-    pub(crate) fn release(&mut self) {
-        self.released
-            .retain(|producer| producer.strong_count() != 0);
-        self.released
-            .extend(self.producers.drain(..).map(|producer| {
-                assert!(
-                    producer.settled.is_cancelled(),
-                    "schema producer body has not settled"
-                );
-                Arc::downgrade(&producer)
-            }));
+    pub fn release(&mut self) {
+        for producer in self.producers.drain(..) {
+            assert!(
+                producer.settled.is_cancelled(),
+                "schema producer body has not settled"
+            );
+        }
     }
 
     #[cfg(test)]
@@ -437,37 +482,76 @@ impl<D: Send + 'static> FutureConsumer<D> for ProducerOutcomeConsumer {
 }
 
 impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
+    /// Registers a schema producer of the invocation the calling code belongs to.
+    pub fn register_schema_producer(&mut self) -> Arc<ProducerOutcome> {
+        let body = self
+            .state
+            .invocation_state_mut()
+            .streams_mut()
+            .producers_mut();
+        self.schema_producers.register(body)
+    }
+
+    /// Settles the schema producers of the invocation the loop acts on.
     pub(crate) fn settle_schema_producers(&mut self, result: Result<(), String>) {
-        self.schema_producers.settle(result);
-        self.schema_producers.release();
+        self.state.invocations.settle_producers(result);
     }
 
     pub(crate) fn schema_output_spawner(
-        &self,
+        &mut self,
     ) -> Result<NativeReconstructionSpawner, WorkerExecutorError> {
-        self.schema_output_tasks
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|tasks| tasks.spawner())
-            .ok_or_else(|| WorkerExecutorError::runtime("schema output task owner is closed"))
+        Ok(self.schema_outputs()?.spawner())
     }
 
     pub(crate) fn schema_output_drain_monitor(
-        &self,
+        &mut self,
     ) -> Result<NativeReconstructionMonitor, WorkerExecutorError> {
-        self.schema_output_tasks
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|tasks| tasks.monitor())
-            .ok_or_else(|| WorkerExecutorError::runtime("schema output task owner is closed"))
+        Ok(self.schema_outputs()?.monitor())
+    }
+
+    /// The first failure of a schema output task of the invocation the calling code belongs to.
+    pub fn schema_output_failure(
+        &self,
+    ) -> Result<Option<WorkerExecutorError>, WorkerExecutorError> {
+        if self.schema_output_tasks.lock().unwrap().is_none() {
+            return Err(WorkerExecutorError::runtime(
+                "schema output task owner is closed",
+            ));
+        }
+        Ok(self
+            .state
+            .invocation_state()
+            .streams()
+            .outputs
+            .upgrade()
+            .and_then(|outputs| outputs.monitor().wait_for_failure().now_or_never()))
+    }
+
+    /// The owner of the schema output tasks of the invocation the calling code belongs to,
+    /// created at its first use.
+    fn schema_outputs(&mut self) -> Result<Arc<NativeReconstructionTasks>, WorkerExecutorError> {
+        let closed = || WorkerExecutorError::runtime("schema output task owner is closed");
+        let streams = self.state.invocation_state_mut().streams_mut();
+        let mut owners = self.schema_output_tasks.lock().unwrap();
+        let owners = owners.as_mut().ok_or_else(closed)?;
+        if let Some(outputs) = streams.outputs.upgrade() {
+            return Ok(outputs);
+        }
+        owners.retain(|owner| Arc::weak_count(owner) != 0 || !owner.is_idle());
+        let outputs = Arc::new(NativeReconstructionTasks::new(
+            self.schema_producers.tasks(),
+        )?);
+        streams.outputs = Arc::downgrade(&outputs);
+        owners.push(outputs.clone());
+        Ok(outputs)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::durable_host::attribution::InvocationKey;
+    use crate::durable_host::execution_state::Invocations;
     use test_r::{test, timeout};
     use wasmtime::AsContextMut;
     use wasmtime::component::FutureReader;
@@ -490,7 +574,8 @@ mod tests {
             );
             let tasks = WorkerTasks::default();
             let mut scope = ProducerOutcomeScope::new(tasks.clone());
-            let producer = scope.register();
+            let mut scope_body = InvocationProducers::default();
+            let producer = scope.register(&mut scope_body);
             let weak = Arc::downgrade(&producer);
             let (consumer, stream) = accounted_output_stream_pair(
                 1,
@@ -509,14 +594,14 @@ mod tests {
             } else {
                 first
             };
-            scope.settle(Ok(()));
-            scope.release();
+            scope_body.settle(Ok(()));
+            scope_body.release();
             drop(consumer);
             drop(producer);
             // A later body must neither wait for nor replace this local stream's outcome.
-            scope.register();
-            scope.settle(Err("later body trap".into()));
-            scope.release();
+            scope.register(&mut scope_body);
+            scope_body.settle(Err("later body trap".into()));
+            scope_body.release();
             assert!(eligible_now(&owner), "native delivery is not durable work");
             assert!(weak.upgrade().is_some(), "the reader retains the producer");
             let mut source = source
@@ -563,7 +648,8 @@ mod tests {
 
         let tasks = WorkerTasks::default();
         let mut scope = ProducerOutcomeScope::new(tasks.clone());
-        let producer = scope.register();
+        let mut scope_body = InvocationProducers::default();
+        let producer = scope.register(&mut scope_body);
         let (consumer, stream) = accounted_output_stream_pair(
             1,
             Arc::new(|| false),
@@ -581,8 +667,8 @@ mod tests {
             .unwrap()
             .unwrap();
         let pending = producer.publish_item(SchemaValue::U8(31));
-        scope.settle(Ok(()));
-        scope.release();
+        scope_body.settle(Ok(()));
+        scope_body.release();
         let selected = producer.outcome().await;
         drop(scope);
         tasks.stop_roots_and_wait().await;
@@ -610,7 +696,8 @@ mod tests {
         for cancel_join in [false, true] {
             let tasks = WorkerTasks::default();
             let mut scope = ProducerOutcomeScope::new(tasks.clone());
-            let producer = scope.register();
+            let mut scope_body = InvocationProducers::default();
+            let producer = scope.register(&mut scope_body);
             let (consumer, stream) = accounted_output_stream_pair(
                 1,
                 Arc::new(|| false),
@@ -629,7 +716,7 @@ mod tests {
                 .unwrap();
             let pending = producer.publish_item(SchemaValue::U8(31));
             if cancel_join {
-                let mut finished = Box::pin(scope.finish_publications());
+                let mut finished = Box::pin(scope_body.finish_publications());
                 assert!(futures::poll!(&mut finished).is_pending());
                 drop(finished);
             } else {
@@ -653,7 +740,8 @@ mod tests {
         };
 
         let mut scope = ProducerOutcomeScope::default();
-        let producer = scope.register();
+        let mut scope_body = InvocationProducers::default();
+        let producer = scope.register(&mut scope_body);
         let (_consumer, stream) = accounted_output_stream_pair(
             1,
             Arc::new(|| false),
@@ -667,7 +755,7 @@ mod tests {
         producer.close_items();
         assert!(producer.publish_item(SchemaValue::U8(43)).await.is_err());
         assert!(futures::poll!(Box::pin(source.recv())).is_pending());
-        scope.settle(Ok(()));
+        scope_body.settle(Ok(()));
         let event = source.recv().await.unwrap();
         assert_eq!(event.offset, 0);
         assert_eq!(event.terminal_origin, Some(StreamTerminalOrigin::Control));
@@ -678,7 +766,7 @@ mod tests {
                 terminal: StreamTerminal::Failed(StreamError::Abandoned),
             }
         );
-        scope.finish_publications().await.unwrap();
+        scope_body.finish_publications().await.unwrap();
     }
 
     #[test]
@@ -699,7 +787,8 @@ mod tests {
             let engine = wasmtime::Engine::new(&config).unwrap();
             let mut store = wasmtime::Store::new(&engine, ());
             let mut scope = ProducerOutcomeScope::default();
-            let producer = scope.register();
+            let mut scope_body = InvocationProducers::default();
+            let producer = scope.register(&mut scope_body);
             let value = match explicit {
                 0 => None,
                 1 => Some(Ok(())),
@@ -737,8 +826,8 @@ mod tests {
             drop(producer.publish_item(SchemaValue::U8(47)));
             drop(consumer);
             drop(store);
-            scope.settle(Err("later trap".into()));
-            let mut finished = Box::pin(scope.finish_publications());
+            scope_body.settle(Err("later trap".into()));
+            let mut finished = Box::pin(scope_body.finish_publications());
             assert!(futures::poll!(&mut finished).is_pending());
             for (offset, value) in [(0, 11), (1, 29), (2, 47)] {
                 let event = source.recv().await.unwrap();
@@ -792,7 +881,8 @@ mod tests {
                 let engine = wasmtime::Engine::new(&config).unwrap();
                 let mut store = wasmtime::Store::new(&engine, ());
                 let mut scope = ProducerOutcomeScope::default();
-                let producer = scope.register();
+                let mut scope_body = InvocationProducers::default();
+                let producer = scope.register(&mut scope_body);
                 let value = match explicit {
                     0 => None,
                     1 => Some(Ok(())),
@@ -823,7 +913,7 @@ mod tests {
                     assert!(futures::poll!(Box::pin(producer.outcome())).is_pending());
                 }
                 assert!(!producer.settled().is_cancelled());
-                scope.settle(if trapped {
+                scope_body.settle(if trapped {
                     Err("post-root trap".into())
                 } else {
                     Ok(())
@@ -846,16 +936,82 @@ mod tests {
     #[timeout("30s")]
     async fn producer_scope_drop_and_sibling_failure_do_not_select_an_outcome() {
         let mut failed = ProducerOutcomeScope::default();
+        let mut failed_body = InvocationProducers::default();
         let mut sibling = ProducerOutcomeScope::default();
-        let failed_producer = failed.register();
-        let sibling_producer = sibling.register();
-        failed.settle(Err("isolated trap".into()));
+        let mut sibling_body = InvocationProducers::default();
+        let failed_producer = failed.register(&mut failed_body);
+        let sibling_producer = sibling.register(&mut sibling_body);
+        failed_body.settle(Err("isolated trap".into()));
         assert_eq!(
             failed_producer.outcome().await.terminal,
             StreamTerminal::Failed(StreamError::Trapped("isolated trap".into()))
         );
         drop(sibling);
         assert!(futures::poll!(Box::pin(sibling_producer.outcome())).is_pending());
+        assert!(!sibling_producer.settled().is_cancelled());
+    }
+
+    fn invocation_key() -> InvocationKey {
+        InvocationKey::Invocation(golem_common::model::InvocationId(uuid::Uuid::new_v4()))
+    }
+
+    fn register_for(
+        scope: &mut ProducerOutcomeScope,
+        invocations: &mut Invocations,
+        key: InvocationKey,
+    ) -> Arc<ProducerOutcome> {
+        scope.register(invocations.get_mut(Some(key)).streams_mut().producers_mut())
+    }
+
+    #[test]
+    #[timeout("30s")]
+    async fn a_trap_settles_the_producers_of_every_invocation_in_flight() {
+        let mut scope = ProducerOutcomeScope::default();
+        let mut invocations = Invocations::default();
+        let sibling = invocation_key();
+        let trapped = invocation_key();
+        invocations.begin(sibling);
+        invocations.set_in_flight(sibling, true);
+        invocations.begin(trapped);
+        invocations.set_in_flight(trapped, true);
+        let sibling_producer = register_for(&mut scope, &mut invocations, sibling);
+        let trapped_producer = register_for(&mut scope, &mut invocations, trapped);
+
+        invocations.settle_producers(Err("agent trap".into()));
+
+        for producer in [trapped_producer, sibling_producer] {
+            assert!(producer.settled().is_cancelled());
+            assert_eq!(
+                producer.outcome().await.terminal,
+                StreamTerminal::Failed(StreamError::Trapped("agent trap".into()))
+            );
+        }
+    }
+
+    #[test]
+    #[timeout("30s")]
+    async fn agent_level_producers_settle_with_the_next_settled_invocation() {
+        let mut scope = ProducerOutcomeScope::default();
+        let mut invocations = Invocations::default();
+        let sibling = invocation_key();
+        let first = invocation_key();
+        let second = invocation_key();
+        invocations.begin(sibling);
+        invocations.set_in_flight(sibling, true);
+        invocations.begin(first);
+        let sibling_producer = register_for(&mut scope, &mut invocations, sibling);
+        let during_first = register_for(&mut scope, &mut invocations, InvocationKey::AgentLevel);
+
+        invocations.settle_producers(Ok(()));
+        assert!(during_first.settled().is_cancelled());
+        assert!(!sibling_producer.settled().is_cancelled());
+
+        // The close of an invocation keeps the producers of agent-level work for the next one.
+        let before_close = register_for(&mut scope, &mut invocations, InvocationKey::AgentLevel);
+        invocations.close(first);
+        invocations.begin(second);
+        invocations.settle_producers(Ok(()));
+        assert!(before_close.settled().is_cancelled());
         assert!(!sibling_producer.settled().is_cancelled());
     }
 
@@ -866,7 +1022,8 @@ mod tests {
         let engine = wasmtime::Engine::new(&config).unwrap();
         let mut store = wasmtime::Store::new(&engine, ());
         let mut scope = ProducerOutcomeScope::default();
-        let producer = scope.register();
+        let mut scope_body = InvocationProducers::default();
+        let producer = scope.register(&mut scope_body);
         FutureReader::new(
             &mut store,
             std::future::pending::<wasmtime::Result<Option<wire::StreamOutcome>>>(),
@@ -880,7 +1037,7 @@ mod tests {
             .await
             .unwrap();
         assert!(futures::poll!(Box::pin(producer.outcome())).is_pending());
-        scope.settle(Err("trap with unresolved outcome".into()));
+        scope_body.settle(Err("trap with unresolved outcome".into()));
         assert_eq!(
             producer.outcome().await.terminal,
             StreamTerminal::Failed(StreamError::Trapped("trap with unresolved outcome".into()))
@@ -901,7 +1058,8 @@ mod tests {
             let engine = wasmtime::Engine::new(&config).unwrap();
             let mut store = wasmtime::Store::new(&engine, ());
             let mut scope = ProducerOutcomeScope::default();
-            let producer = scope.register();
+            let mut scope_body = InvocationProducers::default();
+            let producer = scope.register(&mut scope_body);
             FutureReader::new(
                 &mut store,
                 async move { wasmtime::error::Ok(Some(Err(error))) },

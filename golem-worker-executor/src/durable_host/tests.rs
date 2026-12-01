@@ -461,6 +461,79 @@ fn ephemeral_restart_interrupts_become_invocation_failures() {
 }
 
 #[test]
+fn recovery_interrupt_selects_typed_session_failure() {
+    use super::invocation::stream_session_failure;
+    use golem_common::model::durable_stream::SessionFailure;
+
+    let timestamp: Timestamp = "2026-11-26T19:23:41.123456789Z".parse().unwrap();
+    let retry_from = OplogIndex::from_u64(37);
+    for trap in [
+        TrapType::Interrupt(InterruptKind::Interrupt(timestamp)),
+        TrapType::Interrupt(InterruptKind::Suspend(timestamp)),
+        TrapType::Interrupt(InterruptKind::Restart),
+        TrapType::Interrupt(InterruptKind::Jump),
+        TrapType::Interrupt(InterruptKind::ShardLost),
+        TrapType::Exit,
+        TrapType::Error {
+            error: AgentError::OutOfMemory,
+            retry_from,
+            semantic_trap_retry_override: None,
+            provenance: crate::model::FailureProvenance::Host,
+        },
+    ] {
+        for mode in [AgentMode::Durable, AgentMode::Ephemeral] {
+            let terminal = ephemeral_terminal_trap(mode, &trap, retry_from);
+            let final_trap = terminal.as_ref().unwrap_or(&trap);
+            let suspended = ephemeral_suspend_trap(mode, final_trap, retry_from);
+            let final_trap = suspended.as_ref().unwrap_or(final_trap);
+            for giving_up in [false, true] {
+                for authoritative in [false, true] {
+                    let expected = match &trap {
+                        TrapType::Interrupt(kind @ InterruptKind::Interrupt(_)) => {
+                            Some(SessionFailure::Interrupted(*kind))
+                        }
+                        TrapType::Interrupt(InterruptKind::ShardLost) => None,
+                        TrapType::Interrupt(
+                            InterruptKind::Suspend(_)
+                            | InterruptKind::Restart
+                            | InterruptKind::Jump,
+                        ) if mode == AgentMode::Durable => None,
+                        _ if giving_up && authoritative => Some(SessionFailure::Invocation),
+                        _ => None,
+                    };
+                    assert_eq!(
+                        stream_session_failure(final_trap, giving_up, authoritative),
+                        expected,
+                        "mode={mode:?}, trap={trap:?}, giving_up={giving_up}, authoritative={authoritative}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn ephemeral_suspend_selects_the_recorded_failure_not_the_original_interrupt() {
+    let trap = ephemeral_suspend_trap(
+        AgentMode::Ephemeral,
+        &TrapType::Interrupt(InterruptKind::Suspend(Timestamp::now_utc())),
+        OplogIndex::from_u64(37),
+    )
+    .unwrap();
+    assert!(matches!(
+        trap,
+        TrapType::Error {
+            error: AgentError::EphemeralCannotSuspend(_),
+            ..
+        }
+    ));
+    assert_eq!(
+        super::invocation::stream_session_failure(&trap, true, true),
+        Some(golem_common::model::durable_stream::SessionFailure::Invocation)
+    );
+}
+
+#[test]
 fn a_rejection_after_the_result_is_an_ordinary_trap_of_the_agent() {
     let current = Some(golem_common::model::InvocationId::new());
     let retry_from = OplogIndex::from_u64(11);
@@ -502,16 +575,21 @@ fn a_rejection_after_the_result_is_an_ordinary_trap_of_the_agent() {
     let folded_status = |after_result| {
         let running = AgentStatusRecord {
             status: AgentStatus::Running,
-            running: current.map(|key| golem_common::model::RunningInvocation {
-                key,
-                request: golem_common::model::InvocationRequestRef {
-                    index: OplogIndex::INITIAL,
-                    accepted_at: Timestamp::from(0),
-                    operation: None,
-                },
-                last_change: OplogIndex::INITIAL,
-                last_change_at: Timestamp::from(0),
-            }),
+            running: {
+                let mut running = golem_common::model::RunningInvocations::default();
+                if let Some(key) = current {
+                    running.start(
+                        key,
+                        golem_common::model::InvocationRequestRef {
+                            index: OplogIndex::INITIAL,
+                            accepted_at: Timestamp::from(0),
+                            operation: None,
+                        },
+                        Timestamp::from(0),
+                    );
+                }
+                running
+            },
             ..AgentStatusRecord::default()
         };
         let error = OplogEntry::error(
@@ -655,9 +733,11 @@ fn a_give_up_after_the_result_records_an_exhausted_retry_state() {
                 OplogEntry::AgentInvocationFinished {
                     timestamp: Timestamp::now_utc(),
                     invocation_id: key,
-                    result: golem_common::model::oplog::OplogPayload::Inline(Box::new(
-                        golem_common::model::AgentInvocationResult::AgentInitialization,
-                    )),
+                    result: golem_common::model::oplog::FinishedResult::Payload(
+                        golem_common::model::oplog::OplogPayload::Inline(Box::new(
+                            golem_common::model::AgentInvocationResult::AgentInitialization,
+                        )),
+                    ),
                     method_name: None,
                     consumed_fuel: 0,
                     component_revision: golem_common::model::component::ComponentRevision::INITIAL,
@@ -923,15 +1003,6 @@ pub(super) fn replay_usage_tracker() -> LinearMemoryTracker {
         Arc::new(Mutex::new(MemoryGrant::inert(0))),
         false,
     )
-}
-
-#[test]
-fn operator_authorized_invocation_guard_clears_mode_when_dropped() {
-    let active = Arc::new(AtomicBool::new(false));
-    let guard = OperatorAuthorizedOplogProcessorInvocationGuard::enter(&active);
-    assert!(active.load(Ordering::Acquire));
-    drop(guard);
-    assert!(!active.load(Ordering::Acquire));
 }
 
 fn network_permission(host: &str) -> PermissionTarget {
@@ -1260,6 +1331,13 @@ fn snapshot_boundary_each_condition_blocks_alone() {
             },
             SnapshotBoundaryBlocker::OpenToolAttachment,
         ),
+        (
+            SnapshotBoundaryConditions {
+                held_file_lock: true,
+                ..Default::default()
+            },
+            SnapshotBoundaryBlocker::HeldFileLock,
+        ),
     ];
     for (conditions, expected) in cases {
         assert_eq!(
@@ -1272,14 +1350,15 @@ fn snapshot_boundary_each_condition_blocks_alone() {
 
 #[test]
 fn snapshot_boundary_any_condition_combination_blocks() {
-    // Exhaustive truth table over the four conditions: a snapshot is admitted iff every
+    // Exhaustive truth table over the five conditions: a snapshot is admitted iff every
     // condition is clear, and the reported blocker is always one of the set conditions.
-    for bits in 0u32..16 {
+    for bits in 0u32..32 {
         let conditions = SnapshotBoundaryConditions {
             replaying: bits & 1 != 0,
             in_flight_host_call: bits & 2 != 0,
             snapshotting: bits & 4 != 0,
             open_tool_attachment: bits & 8 != 0,
+            held_file_lock: bits & 16 != 0,
         };
         let blocker = conditions.blocker();
         assert_eq!(
@@ -1293,6 +1372,7 @@ fn snapshot_boundary_any_condition_combination_blocks() {
                 SnapshotBoundaryBlocker::Snapshotting => conditions.snapshotting,
                 SnapshotBoundaryBlocker::InFlightHostCall => conditions.in_flight_host_call,
                 SnapshotBoundaryBlocker::OpenToolAttachment => conditions.open_tool_attachment,
+                SnapshotBoundaryBlocker::HeldFileLock => conditions.held_file_lock,
             };
             assert!(
                 named_condition_is_set,
@@ -1327,13 +1407,15 @@ fn checkpoint_boundary_truth_table() {
 #[test]
 fn snapshot_boundary_is_checkpoint_boundary_without_live_resources() {
     // The documented sync invariant between the two predicates: `blocker() == None` is
-    // equivalent to a clean checkpoint without in-flight calls or open tool attachments.
-    for bits in 0u32..16 {
+    // equivalent to a clean checkpoint without in-flight calls, open tool attachments or held
+    // file locks.
+    for bits in 0u32..32 {
         let conditions = SnapshotBoundaryConditions {
             replaying: bits & 1 != 0,
             in_flight_host_call: bits & 2 != 0,
             snapshotting: bits & 4 != 0,
             open_tool_attachment: bits & 8 != 0,
+            held_file_lock: bits & 16 != 0,
         };
         let at_checkpoint_boundary = PrivateDurableWorkerState::clean_checkpoint_boundary(
             conditions.replaying,
@@ -1344,8 +1426,9 @@ fn snapshot_boundary_is_checkpoint_boundary_without_live_resources() {
             conditions.blocker().is_none(),
             at_checkpoint_boundary
                 && !conditions.in_flight_host_call
-                && !conditions.open_tool_attachment,
-            "snapshot admission requires a checkpoint without live calls or attachments; \
+                && !conditions.open_tool_attachment
+                && !conditions.held_file_lock,
+            "snapshot admission requires a checkpoint without live calls, attachments or locks; \
              conditions: {conditions:?}"
         );
     }
@@ -2469,18 +2552,17 @@ fn shard_assignment_recovery_skips_suspended_workers_without_pending_work() {
 fn shard_assignment_recovery_preserves_explicit_interrupt_with_pending_work() {
     let mut status = AgentStatusRecord {
         status: AgentStatus::Interrupted,
-        running: Some(golem_common::model::RunningInvocation {
-            key: Uuid::new_v4().into(),
-            request: golem_common::model::InvocationRequestRef {
-                index: golem_common::model::OplogIndex::INITIAL,
-                accepted_at: golem_common::model::Timestamp::from(0),
-                operation: None,
-            },
-            last_change: golem_common::model::OplogIndex::INITIAL,
-            last_change_at: golem_common::model::Timestamp::from(0),
-        }),
         ..AgentStatusRecord::default()
     };
+    status.running.start(
+        Uuid::new_v4().into(),
+        golem_common::model::InvocationRequestRef {
+            index: golem_common::model::OplogIndex::INITIAL,
+            accepted_at: golem_common::model::Timestamp::from(0),
+            operation: None,
+        },
+        golem_common::model::Timestamp::from(0),
+    );
     assert!(!should_restart_after_shard_assignment_change(&status));
 
     status.pending_invocations.push(PendingInvocationRef {

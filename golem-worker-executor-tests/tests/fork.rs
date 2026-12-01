@@ -17,6 +17,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
     StreamSessionCreationIntent, create_worker_response, fork_worker_response,
     resume_worker_response, worker_executor_client::WorkerExecutorClient,
 };
+use golem_common::model::InterruptKind;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::{AgentConfigEntryDto, ResolvedRevert, RevertWorkerTarget};
 use golem_common::model::agent::{
@@ -32,8 +33,8 @@ use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
 use golem_common::model::{
-    AgentFingerprint, AgentId, AgentInvocationOutput, IdempotencyKey, InvocationStatus,
-    OwnedAgentId, PromiseId,
+    AgentFingerprint, AgentId, AgentInvocationOutput, AgentStatus, IdempotencyKey,
+    InvocationStatus, OwnedAgentId, PromiseId, Timestamp,
 };
 use golem_common::schema::{FromSchema, SchemaValue};
 use golem_schema::proto::golem::schema::SchemaValue as ProtoSchemaValue;
@@ -55,6 +56,7 @@ use golem_worker_executor_test_utils::{
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 use tokio_stream::StreamExt;
 use tonic::transport::Channel;
 use tonic_tracing_opentelemetry::middleware::client::OtelGrpcService;
@@ -1269,7 +1271,7 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         .append_to_stream_slot(initial_append.clone())
         .await?
         .into_inner();
-    let Some(append_to_stream_slot_response::Result::Accepted(_)) = accepted.result else {
+    let Some(append_to_stream_slot_response::Result::Accepted(prefix)) = accepted.result else {
         anyhow::bail!("{accepted:?}");
     };
     let append_deadline = accepted.expiry_deadline_millis.unwrap();
@@ -1329,20 +1331,24 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         matches!(rejected.result, Some(fork_stream_slot_response::Result::Rejected(ref rejection)) if rejection.reason == Reason::TooLarge as i32),
         "{rejected:?}"
     );
-    executor.interrupt(&source).await?;
-    let source_head = executor
-        .client
-        .clone()
-        .read_stream_slot(read_metadata(StreamSlotReadAdmission::Head as i32, None))
-        .await?
-        .into_inner()
-        .message()
-        .await?
-        .unwrap();
-    let Some(read_stream_slot_response::Result::Success(source_head)) = source_head.result else {
-        anyhow::bail!("{source_head:?}");
-    };
-    assert!(source_head.closed);
+    // Keep the session writable, but unload its guest so no guest commit can consume the
+    // hook or flush the injected entry before the fork commits its captured horizon.
+    let suspend_timeout = Duration::from_secs(30);
+    executor
+        .interrupt_loaded_worker(
+            &source.agent_id,
+            InterruptKind::Suspend(Timestamp::now_utc()),
+        )
+        .await?;
+    executor
+        .wait_for_status(&source, AgentStatus::Suspended, suspend_timeout)
+        .await?;
+    tokio::time::timeout(suspend_timeout, async {
+        while executor.worker_is_loaded(&source).await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
     executor.append_after_next_oplog_commit(&source.agent_id);
     let lost = executor
         .client
@@ -1382,15 +1388,13 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         .append_to_stream_slot(source_append)
         .await?
         .into_inner();
-    // Public interruption terminally fails the source session, not the fork's copied input.
     assert!(
         matches!(
             accepted.result,
-            Some(append_to_stream_slot_response::Result::Closed(_))
+            Some(append_to_stream_slot_response::Result::Accepted(_))
         ),
-        "source append after fork returned {accepted:?}"
+        "source must remain writable after the fork: {accepted:?}"
     );
-    assert_eq!(accepted.stream_closed, Some(true));
     // Live admission must be folded before any status-cache eviction or full oplog refold.
     let live_admissions = executor.export_fork_admissions(&source.agent_id).await?;
     assert_eq!(live_admissions.reservations.len(), 1);
@@ -1420,8 +1424,8 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
     assert!(receipt.replayed);
     assert_ne!(receipt.invocation_key, created.invocation_key);
     assert_eq!(
-        receipt.fork_offset, source_head.head_offset,
-        "default tail must retain the source head selected at first admission"
+        receipt.fork_offset, prefix.offset,
+        "default tail must retain the first cut"
     );
     let admitted_after_restart = executor
         .export_fork_admission_records(&source.agent_id)
@@ -1443,7 +1447,7 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         Some(admitted_before_restart[0].credit_millis)
     );
     for (agent, expected) in [
-        (&source.agent_id, vec!["shared"]),
+        (&source.agent_id, vec!["shared", "source-only"]),
         (
             &target,
             vec!["shared", "fork-initial", "fork-second", "fork-writer"],

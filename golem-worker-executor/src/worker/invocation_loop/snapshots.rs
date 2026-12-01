@@ -145,9 +145,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
     }
 
     pub(super) async fn inject_snapshot_as_next_action(&self) {
-        let mut queue = self.active.write().await;
-        queue.retain(|invocation| !invocation.is_abandoned());
-        queue.push_front(QueuedWorkerInvocation::SaveSnapshot);
+        self.active.write().await.push_snapshot_front();
     }
 }
 

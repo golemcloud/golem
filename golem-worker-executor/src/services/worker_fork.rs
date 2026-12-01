@@ -98,7 +98,6 @@ pub struct ForkCallOwner {
     pub parent_start_index: Option<OplogIndex>,
     pub invocation_id: Option<DurableInvocationId>,
     pub observational_owner: Option<OplogIndex>,
-    pub driver: Option<OplogIndex>,
 }
 
 #[async_trait]
@@ -837,8 +836,9 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
         let external_payload_bytes = Arc::new(AtomicU64::new(0));
 
         for oplog_index in oplog_range {
+            let source_entry = read_source(oplog_index).await?;
             let mut entry = rewrite_forked_oplog_entry(
-                read_source(oplog_index).await?,
+                source_entry,
                 &owned_source_agent_id,
                 &owned_target_agent_id,
             );
@@ -847,19 +847,28 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
                     .map_err(WorkerExecutorError::runtime)?
                     .len() as u64,
             );
-            payload::copy_entry_payloads(&mut entry, |payload_id, md5_hash| {
-                let new_oplog = &new_oplog;
-                let source = &owned_source_agent_id;
-                let external_payload_bytes = external_payload_bytes.clone();
-                async move {
-                    let bytes = self
-                        .oplog_service
-                        .download_raw_payload(source, agent_mode, payload_id, md5_hash)
-                        .await?;
-                    external_payload_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                    new_oplog.upload_raw_payload(bytes).await
-                }
-            })
+            payload::copy_entry_payloads(
+                &mut entry,
+                oplog_index,
+                &(
+                    self.oplog_service.as_ref(),
+                    &owned_source_agent_id,
+                    agent_mode,
+                ),
+                |payload_id, md5_hash| {
+                    let new_oplog = &new_oplog;
+                    let source = &owned_source_agent_id;
+                    let external_payload_bytes = external_payload_bytes.clone();
+                    async move {
+                        let bytes = self
+                            .oplog_service
+                            .download_raw_payload(source, agent_mode, payload_id, md5_hash)
+                            .await?;
+                        external_payload_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                        new_oplog.upload_raw_payload(bytes).await
+                    }
+                },
+            )
             .await
             .map_err(|error| {
                 WorkerExecutorError::runtime(format!(

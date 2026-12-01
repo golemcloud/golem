@@ -16,7 +16,7 @@ use super::ToolAccess;
 use super::{
     AcceptedToolCall, Accessor, Arc, AsContextMut, AtomicBool, AttachmentMemory, DurableWorkerCtx,
     EntityCallMode, EntityInvocationDescriptor, FutureInvokeResultEntry, FutureToolInvokeGet,
-    FutureToolInvokeState, HasActiveAgents, HasData, HasSelf, HasWorker, InterruptKind,
+    FutureToolInvokeState, HasActiveAgents, HasSelf, HasWorker, InterruptKind,
     InvocationExecutionMode, InvocationResult, Mutex, Notify, Ordering, OwnedToolEndpoints,
     Resource, SerializableToolRpcError, ToolBodyStdin, ToolCallStdin, ToolCaller, ToolExecution,
     ToolExecutionGetGuard, ToolExecutionState, ToolInvokeResponse, ToolOutputEntry,
@@ -25,28 +25,6 @@ use super::{
     operation, project_tool_response, register_tool_admission,
 };
 use super::{Future, execute_accepted_tool_call};
-use crate::durable_host::concurrent::DurableAccess;
-
-pub(super) fn capable_result_await_cohort(
-    plans: &[FutureToolInvokeGet],
-    current_parent: &crate::worker::owner_lane::OwnerInvocationId,
-) -> Option<Vec<golem_common::model::oplog::OplogIndex>> {
-    let mut starts = Vec::new();
-    for plan in plans {
-        let FutureToolInvokeGet::Active(execution) = plan else {
-            continue;
-        };
-        if execution.filesystem != golem_common::model::entity::FilesystemCapability::Capable {
-            continue;
-        }
-        if &execution.parent != current_parent || execution.result_snapshot().is_some() {
-            continue;
-        }
-        starts.push(execution.start);
-    }
-    starts.sort_unstable();
-    (!starts.is_empty()).then_some(starts)
-}
 
 impl ToolExecution {
     pub(super) fn new(
@@ -61,7 +39,6 @@ impl ToolExecution {
             parent: operation.context().parent.clone(),
             start: invocation.start_index(),
             invocation,
-            filesystem: operation.context().activation.filesystem(),
             operation,
             cancellable,
             state: Mutex::new(ToolExecutionState {
@@ -141,14 +118,6 @@ impl ToolExecution {
     pub(super) fn is_cancelled(&self) -> bool {
         self.cancellable && self.cancel.is_cancelled()
     }
-
-    pub(super) async fn cancelled(&self) {
-        if self.cancellable {
-            self.cancel.cancelled().await;
-        } else {
-            std::future::pending().await
-        }
-    }
 }
 
 impl Drop for ToolExecutionGetGuard {
@@ -157,83 +126,14 @@ impl Drop for ToolExecutionGetGuard {
     }
 }
 
-pub(super) async fn release_capable_tool_cohort<U, D, Ctx>(
-    accessor: &impl DurableAccess<U, D>,
-    get_ctx: fn(&mut U) -> &mut DurableWorkerCtx<Ctx>,
-    parent: &crate::worker::owner_lane::OwnerInvocationId,
-    cohort: operation::DeferredAdmissionCohort,
-    starts: &[golem_common::model::oplog::OplogIndex],
-) -> anyhow::Result<Option<crate::worker::owner_lane::OwnerLaneWait>>
-where
-    U: Send + 'static,
-    D: HasData + ?Sized,
-    Ctx: WorkerCtx,
-{
-    if starts.is_empty() {
-        return Ok(None);
-    }
-    let (deferred, operations, lane) = accessor.with(|mut access| {
-        let ctx = get_ctx(access.data_mut());
-        (
-            ctx.owner_execution.deferred_tool_admission(),
-            ctx.owner_execution.tool_operations(),
-            ctx.owner_execution.lane(),
-        )
-    });
-    release_capable_tool_cohort_owned(&deferred, &operations, &lane, parent, cohort, starts)
-        .await
-        .map_err(Into::into)
-}
-
-pub(crate) async fn release_capable_tool_cohort_owned(
-    deferred: &operation::DeferredAdmissionTable,
-    operations: &operation::OwnerToolOperations,
-    lane: &crate::worker::owner_lane::OwnerLane,
-    parent: &crate::worker::owner_lane::OwnerInvocationId,
-    cohort: operation::DeferredAdmissionCohort,
-    starts: &[golem_common::model::oplog::OplogIndex],
-) -> Result<Option<crate::worker::owner_lane::OwnerLaneWait>, WorkerExecutorError> {
-    if starts.is_empty() {
-        return Ok(None);
-    }
-    deferred
-        .wait_and_register_cohort(parent, cohort, starts, operations, lane)
-        .await
-        .map_err(|error| WorkerExecutorError::runtime(error.to_string()))
-}
-
-pub(crate) async fn prepare_tool_parent_end_owned(
-    execution: &crate::worker::instance::OwnerExecution,
-    parent: crate::worker::owner_lane::OwnerInvocationId,
-) -> Result<(), WorkerExecutorError> {
-    let deferred = execution.deferred_tool_admission();
-    let Some(starts) = deferred.close_parent_and_snapshot(&parent) else {
-        return Ok(());
-    };
-    release_capable_tool_cohort_owned(
-        &deferred,
-        &execution.tool_operations(),
-        &execution.lane(),
-        &parent,
-        operation::DeferredAdmissionCohort::ParentEnd,
-        &starts,
-    )
-    .await?;
-    Ok(())
-}
-
 pub(crate) async fn settle_tool_children_owned(
     execution: &crate::worker::instance::OwnerExecution,
     parent: crate::worker::owner_lane::OwnerInvocationId,
 ) -> Result<(), WorkerExecutorError> {
-    let operations = execution.tool_operations();
-    let deferred = execution.deferred_tool_admission();
-    operations.wait_parent_settled(&parent).await;
-    if !deferred.clear_closed_parent(&parent) {
-        return Err(WorkerExecutorError::runtime(format!(
-            "tool parent {parent:?} settled without draining its closed deferred admissions",
-        )));
-    }
+    execution
+        .tool_operations()
+        .wait_parent_settled(&parent)
+        .await;
     Ok(())
 }
 
@@ -421,16 +321,12 @@ pub(super) async fn await_tool_invoke_plans<Ctx: WorkerCtx>(
         }
     }
 
-    let incapable_wait = accessor.with_tool(|mut access| {
+    let lane_await = accessor.with_tool(|mut access| {
         access.get().owner_execution.lane().await_invocations(
             &current_parent,
             observed
                 .iter()
-                .filter(|&execution| {
-                    execution.parent == current_parent
-                        && execution.filesystem
-                            == golem_common::model::entity::FilesystemCapability::Incapable
-                })
+                .filter(|&execution| execution.parent == current_parent)
                 .map(|execution| {
                     crate::worker::owner_lane::OwnerInvocationId::Entity(
                         execution.invocation.clone(),
@@ -450,21 +346,6 @@ pub(super) async fn await_tool_invoke_plans<Ctx: WorkerCtx>(
             };
         }
     }
-
-    let lane_wait =
-        if let Some(capable_starts) = capable_result_await_cohort(&plans, &current_parent) {
-            let cohort_start = capable_starts[0];
-            release_capable_tool_cohort(
-                accessor,
-                accessor.getter(),
-                &current_parent,
-                operation::DeferredAdmissionCohort::ResultAwait(cohort_start),
-                &capable_starts,
-            )
-            .await?
-        } else {
-            None
-        };
 
     let runtime = accessor.with_tool(|mut access| access.get().runtime_suspension.clone());
     let executions = plans
@@ -502,10 +383,7 @@ pub(super) async fn await_tool_invoke_plans<Ctx: WorkerCtx>(
     })
     .await;
     drop(neutral);
-    if let Some(lane_wait) = lane_wait {
-        lane_wait.wait().await;
-    }
-    incapable_wait.wait().await;
+    drop(lane_await);
 
     drop(guards);
     responses
@@ -538,9 +416,10 @@ pub async fn fence_tool_operations_for_jump<Ctx: WorkerCtx>(
     }
 }
 
+/// Joins the publication of the Store's dropped call acknowledgements before a tool parent ends,
+/// and classifies the failures of that drain.
 pub(crate) async fn prepare_tool_parent_end<Ctx: WorkerCtx>(
     store: &mut wasmtime::StoreContextMut<'_, Ctx>,
-    parent: crate::worker::owner_lane::OwnerInvocationId,
 ) -> Vec<anyhow::Error> {
     let mut errors = Vec::new();
     let drained = store
@@ -561,23 +440,18 @@ pub(crate) async fn prepare_tool_parent_end<Ctx: WorkerCtx>(
         Err(error) => errors.push(error.into()),
     }
 
-    // Closing is not restartable after registering part of a cohort. Retain the same
-    // future when a Store task fails, including when the preceding drain failed.
-    let execution = store.data().durable_ctx().owner_execution.clone();
     drive_tool_finalization(
         store,
-        async move { prepare_tool_parent_end_owned(&execution, parent).await },
+        async { Ok(()) },
         errors,
         classify_driver_failure::<Ctx>,
     )
     .await
 }
 
-/// Waits, while the parent stays open, for the tool children of `parent` whose bodies run or need
-/// no admission, and drives the Store meanwhile, so that their failures reach the parent before
-/// its result. A capable child whose body still waits for a release that nothing requested is not
-/// waited for and stays staged: a later result await, or the end of the parent, admits it.
-pub(crate) async fn settle_admitted_tool_children<Ctx: WorkerCtx>(
+/// Waits, while the parent stays open, for the tool children of `parent`, and drives the Store
+/// meanwhile, so that their failures reach the parent before its result.
+pub(crate) async fn settle_tool_children_at_return<Ctx: WorkerCtx>(
     store: &mut wasmtime::StoreContextMut<'_, Ctx>,
     parent: crate::worker::owner_lane::OwnerInvocationId,
 ) -> Vec<anyhow::Error> {
@@ -604,7 +478,7 @@ pub(crate) async fn settle_admitted_tool_children<Ctx: WorkerCtx>(
         async move {
             execution
                 .tool_operations()
-                .wait_parent_admitted_settled(&parent, &execution.deferred_tool_admission())
+                .wait_parent_settled(&parent)
                 .await;
             Ok(())
         },
@@ -731,11 +605,9 @@ pub(super) async fn spawn_tool_execution<Ctx: WorkerCtx>(
     }
     let replaying_incomplete = accepted.durability.scope().mode()
         == golem_common::model::entity::InvocationExecutionMode::ReplayingIncomplete;
-    let reconstruction_supervisor = (accepted.operation.context().activation.filesystem()
-        == golem_common::model::entity::FilesystemCapability::Incapable
-        && (accepted.durability.scope().mode()
-            == golem_common::model::entity::InvocationExecutionMode::ReplayingCompleted
-            || replaying_incomplete))
+    let reconstruction_supervisor = (accepted.durability.scope().mode()
+        == golem_common::model::entity::InvocationExecutionMode::ReplayingCompleted
+        || replaying_incomplete)
         .then(oneshot::channel);
     let (completed_supervisor_started, completed_supervisor_ready) = match reconstruction_supervisor
     {
@@ -865,7 +737,8 @@ mod finalization_tests {
                 body_execution: SerializableEntityBodyExecution::Executed,
                 result: Err(SerializableToolRpcError::RemoteInternalError(
                     "chosen result".into(),
-                )),
+                ))
+                .into(),
             });
             if cancelled {
                 assert!(operation.begin_cancel());
@@ -973,7 +846,7 @@ mod finalization_tests {
                         Arc::new(SerializableToolOperationTerminal {
                             admission_refusal: None,
                             body_execution: SerializableEntityBodyExecution::Executed,
-                            result: Err(SerializableToolRpcError::Cancelled),
+                            result: Err(SerializableToolRpcError::Cancelled).into(),
                         }),
                         operation::TerminalResolution::Committed,
                     )

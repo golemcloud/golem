@@ -58,7 +58,7 @@ async fn selected_writer_fence(
         .await;
     let key = IdempotencyKey::fresh();
     let stored_key = golem_common::model::InvocationRequestKey::external(
-        executor.auth_ctx().idempotency_scope(),
+        executor.idempotency_scope(),
         Some(&key),
     )
     .finalize(id.agent_id, fingerprint, "add")
@@ -164,6 +164,13 @@ async fn selected_writer_fence(
         assigned.result,
         Some(assign_shards_response::Result::Success(_))
     ));
+    if failure {
+        // The assignment's recovery runs the uncommitted invocation, which traps and fails the
+        // agent. Wait for that, so the retry always meets the recorded failure.
+        executor
+            .wait_for_status(&id, AgentStatus::Failed, Duration::from_secs(30))
+            .await?;
+    }
     let retried = executor
         .invoke_and_await_agent_with_key(
             &component,
@@ -187,7 +194,9 @@ async fn selected_writer_fence(
             });
         let rendered = format!("{:#}", error);
         assert!(
-            rendered.contains("Component trapped") || recovered_failure,
+            recovered_failure
+                || (rendered.contains("Previous invocation failed")
+                    && rendered.contains("value is too large")),
             "the fresh owner must publish the actual guest trap, got {rendered}"
         );
     } else {

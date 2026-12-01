@@ -19,11 +19,10 @@ use crate::preview2::golem::durability::durability;
 use crate::workerctx::WorkerCtx;
 use anyhow::Error;
 use async_trait::async_trait;
+use golem_common::model::InterruptKind;
 use golem_common::model::oplog::{DurableFunctionType, HostResponse};
 use golem_common::model::{RetryProperties, Timestamp};
-use golem_service_base::error::worker_executor::{
-    GolemSpecificWasmTrap, InterruptKind, WorkerExecutorError,
-};
+use golem_service_base::error::worker_executor::{GolemSpecificWasmTrap, WorkerExecutorError};
 use std::future::Future;
 use std::pin::Pin;
 
@@ -49,7 +48,7 @@ pub use errors::{
 };
 pub(crate) use interrupt::InterruptSources;
 pub(crate) use invocation_id::{
-    GuestImportIdentity, GuestImportNumbering, ImportNumbering, UnidentifiedReason,
+    GuestImportIdentity, GuestImportNumbering, ImportNumbering, ImportOrdinals, UnidentifiedReason,
 };
 pub use retry::{
     AsyncRetryDecision, DurableExecutionState, InFunctionRetryController, InFunctionRetryHost,

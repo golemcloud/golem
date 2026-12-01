@@ -1,7 +1,8 @@
 //! Interrupting a streaming invocation that still has an open input ends its session with one
 //! `Finished` record, whichever path delivers the interrupt; a lost shard writes none.
 use super::*;
-use golem_service_base::error::worker_executor::InterruptKind;
+use golem_common::model::InterruptKind;
+use golem_common::model::durable_stream::SessionFailure;
 use pretty_assertions::assert_eq;
 use test_r::test;
 
@@ -58,6 +59,7 @@ async fn open_input_session(
         &component,
         &target,
         &caller,
+        "StreamingRpcCaller",
         fingerprint,
         &IdempotencyKey::fresh(),
         "consume",
@@ -101,7 +103,7 @@ async fn interrupt(session: &OpenInputSession, path: InterruptPath) -> anyhow::R
 async fn finished_session_records(
     executor: &TestWorkerExecutor,
     target: &OwnedAgentId,
-) -> anyhow::Result<Vec<Result<(), Vec<u8>>>> {
+) -> anyhow::Result<Vec<Result<(), SessionFailure>>> {
     Ok(executor
         .stored_stream_session_records(&target.agent_id)
         .await?
@@ -144,7 +146,14 @@ async fn interrupt_ends_session_with_one_finished_record(
         1,
         "{path:?}: the interrupted session must have one Finished record"
     );
-    assert!(live[0].is_err(), "{path:?}: an interrupt fails the session");
+    assert!(
+        matches!(
+            live[0],
+            Err(SessionFailure::Interrupted(InterruptKind::Interrupt(_)))
+        ),
+        "{path:?}: an interrupt fails the session with its kind, got {:?}",
+        live[0]
+    );
 
     // After a restart: reconstruction neither adds nor drops the session's terminal.
     let OpenInputSession {

@@ -14,6 +14,7 @@
 
 pub mod matcher;
 pub mod payload;
+mod processor_batch;
 mod protobuf;
 mod public_types;
 pub(crate) mod raw_types;
@@ -188,7 +189,9 @@ impl OplogEntry {
             | OplogEntry::Cancelled { .. }
             | OplogEntry::CompletionDiscarded { .. }
             | OplogEntry::CompletionDelivered { .. }
+            | OplogEntry::FilesystemOrderingPoint { .. }
             | OplogEntry::AgentInvocationStarted { .. }
+            | OplogEntry::AgentInvocationReturned { .. }
             | OplogEntry::AgentInvocationFinished { .. }
             | OplogEntry::AgentInvocationSettled { .. }
             | OplogEntry::Suspend { .. }
@@ -266,7 +269,9 @@ impl OplogEntry {
             | OplogEntry::Cancelled { .. }
             | OplogEntry::CompletionDiscarded { .. }
             | OplogEntry::CompletionDelivered { .. }
+            | OplogEntry::FilesystemOrderingPoint { .. }
             | OplogEntry::AgentInvocationStarted { .. }
+            | OplogEntry::AgentInvocationReturned { .. }
             | OplogEntry::AgentInvocationFinished { .. }
             | OplogEntry::AgentInvocationSettled { .. }
             | OplogEntry::AgentInvocationFailed { .. }
@@ -359,6 +364,7 @@ impl OplogScopeProjection {
             | OplogEntry::CompletionDelivered { start_index, .. } => {
                 self.starts.contains(start_index)
             }
+            OplogEntry::FilesystemOrderingPoint { anchor, .. } => self.starts.contains(anchor),
             OplogEntry::HostStreamFrame {
                 parent_start_index, ..
             }
@@ -406,6 +412,7 @@ impl OplogScopeProjection {
             // how it belongs to a durable invocation scope.
             OplogEntry::Create { .. }
             | OplogEntry::AgentInvocationStarted { .. }
+            | OplogEntry::AgentInvocationReturned { .. }
             | OplogEntry::AgentInvocationFinished { .. }
             | OplogEntry::AgentInvocationSettled { .. }
             | OplogEntry::Suspend { .. }

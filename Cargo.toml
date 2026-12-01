@@ -2,6 +2,7 @@
 resolver = "2"
 
 members = [
+    "golem-a2a",
     "golem-ai-contract",
     "golem-api-grpc",
     "golem-async-trait",
@@ -48,6 +49,7 @@ print_stderr = "deny"
 license-file = "LICENSE"
 
 [workspace.dependencies]
+golem-a2a = { version = "=0.0.0", path = "golem-a2a" }
 golem-api-grpc = { version = "=0.0.0", path = "golem-api-grpc" }
 golem-async-trait = { version = "=0.0.0", path = "golem-async-trait" }
 golem-cli = { version = "=0.0.0", path = "cli/golem-cli" }
@@ -66,6 +68,7 @@ golem-schema = { version = "=0.0.0", path = "golem-schema", default-features = f
 golem-schema-derive = { version = "=0.0.0", path = "golem-schema-derive" }
 golem-service-base = { version = "=0.0.0", path = "golem-service-base" }
 golem-shard-manager = { path = "golem-shard-manager" }
+golem-size-analysis = { version = "=0.0.0", path = "golem-size-analysis", default-features = false }
 golem-templates = { version = "=0.0.0", path = "cli/golem-templates" }
 golem-test-framework = { version = "=0.0.0", path = "golem-test-framework" }
 golem-tool-metadata = { version = "=0.0.0", path = "golem-tool-metadata", default-features = false }
@@ -75,6 +78,8 @@ golem-worker-service = { path = "golem-worker-service" }
 golem-xfs-quotad = { version = "=0.0.0", path = "golem-xfs-quotad" }
 
 
+a2a = { package = "a2a-lf", version = "=0.4.3" }
+a2a-pb = "=0.4.0"
 anyhow = "1.0.97"
 applying = "1.0.1"
 arc-swap = "1.9.1"
@@ -131,6 +136,7 @@ crossbeam-channel = "0.5.15"
 crossterm = "0.29"
 darling = "0.20.11"
 dashmap = "7.0.0-rc2"
+data-encoding = "2.11.1"
 derive_more = { version = "2.0.1", features = ["display", "into", "from_str"] }
 desert_rust = { version = "0.2.0", features = ["bigdecimal", "uuid", "jiff", "nonempty-collections", "serde-json", "bit-vec", "url", "mac_address", "im"] }
 dir-diff = "0.3.3"
@@ -284,6 +290,8 @@ sha2 = "0.10.8"
 shadow-rs = { version = "1.2.0", default-features = false, features = ["build"] }
 shell-words = "1.1.0"
 shlex = "2.0.1"
+sigstore-crypto = "0.17.0"
+sigstore-types = "0.17.0"
 similar = "2.7.0"
 socket2 = "0.6"
 spdx = "0.10.8"
@@ -356,7 +364,7 @@ warp = "0.3.7"
 wasip2 = "1.0.2"
 wasm-encoder = "0.251.0"
 wasm-metadata = { version = "0.251.0", features = ["oci"] }
-wasm-rquickjs = { version = "0.5.5", features = ["optimize", "use-golem-wasmtime"] }
+wasm-rquickjs = { version = "0.5.7", features = ["optimize", "use-golem-wasmtime"] }
 wasm-wave = "0.251"
 wasmparser = "0.251.0"
 wasmprinter = "0.251.0"

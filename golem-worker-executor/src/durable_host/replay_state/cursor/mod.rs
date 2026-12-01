@@ -21,16 +21,17 @@ pub(super) use settling::historical_reconstruction_owner_failure;
 use super::claims::{AdmissionRefusal, RecordedStart, StartClaim, matching_admission_refusal};
 use super::{
     AbandonedStarts, AgentInvocationResult, AgentInvocationStartedEntry, Arc, AtomicBool,
-    AtomicOplogIndex, AtomicReplayTransitionPhase, BlockedOn, BootstrapTail, BoundaryKind,
-    CHUNK_SIZE, CompletionMarker, CompletionMarkers, CursorState, DeletedRegions,
+    AtomicOplogIndex, AtomicReplayTransitionPhase, AtomicUsize, BlockedOn, BootstrapTail,
+    BoundaryKind, CHUNK_SIZE, CompletionMarker, CompletionMarkers, CursorState, DeletedRegions,
     DurableInvocationId, EntityAttribution, Future, GuestReadOrder, HashMap, HashSet, Hasher,
-    HostFunctionName, InvocationBoundaries, InvocationContextStack, LivePublicationOutcome,
-    LogLevel, MetroHash128, MissingStart, Mutex, MutexGuard, Notify, Oplog, OplogEntry,
-    OplogEntryLookupResult, OplogIndex, OplogOps, OplogRegion, OplogScopeProjection, Ordering,
-    OwnedAgentId, PublishedPosition, QuotaClass, RecordedBoundary, ReplayCallHandle, ReplayCursor,
-    ReplayDivergence, ReplayEvent, ReplayStarts, ReplayState, ReplayStep, ReplayToLiveOutcome,
-    ReplayTransitionPhase, Resolution, RetainedStart, RetainedStartCounts, ScannedRecoveryMetadata,
-    SettledAt, StartClaimAttempt, StartsByInvocationId, StreamObservationPositions,
+    HostFunctionName, InvocationBoundaries, InvocationContextStack, InvocationOverlap,
+    LivePublicationOutcome, LogLevel, MetroHash128, MissingStart, Mutex, MutexGuard, Notify, Oplog,
+    OplogEntry, OplogEntryLookupResult, OplogIndex, OplogOps, OplogRegion, OplogScopeProjection,
+    Ordering, OrderingPoints, OwnedAgentId, PublishedPosition, QuotaClass, RecordedBoundary,
+    ReplayCallHandle, ReplayCursor, ReplayDivergence, ReplayEvent, ReplayOverlap, ReplayStarts,
+    ReplayState, ReplayStep, ReplayToLiveOutcome, ReplayTransitionPhase, Resolution, RetainedStart,
+    RetainedStartCounts, ScannedRecoveryMetadata, SettledAt, StartClaimAttempt,
+    StartsByInvocationId, StreamObservationOwner, StreamObservationPositions, TerminalRead,
     ToolAttachmentReconstruction, TransactionMarkers, VecDeque, WorkerExecutorError, debug, warn,
 };
 #[cfg(any(test, feature = "test-utils"))]

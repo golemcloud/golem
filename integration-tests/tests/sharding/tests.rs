@@ -110,11 +110,10 @@ fn batch_matches(expected: usize, metrics: &[String]) -> anyhow::Result<Option<(
 #[timeout("600s")]
 async fn a_third_executor_refreshes_both_existing_counts_within_one_lease(_tracing: &Tracing) {
     if golem_common::config::env_config_provider()
-        .iter()
-        .any(|(key, _)| key == "rebalance_threshold")
+        .contains("advanced.shard_manager.rebalance_threshold")
     {
         panic!(
-            "GOLEM__REBALANCE_THRESHOLD is not supported by this fixture; use the checked manager configuration"
+            "GOLEM_ADVANCED__SHARD_MANAGER__REBALANCE_THRESHOLD is not supported by this fixture; use the checked manager configuration"
         );
     }
     if let Some(variable) = ["REDIS_PORT", "REGISTRY_HTTP_PORT"]
@@ -931,9 +930,9 @@ impl DepsOps for EnvBasedTestDependencies {
         match self.rdb().info() {
             DbInfo::Sqlite(_) => {
                 let sqlite_files = [
-                    "golem_shard_manager.db",
-                    "golem_shard_manager.db-shm",
-                    "golem_shard_manager.db-wal",
+                    "shard_manager.db",
+                    "shard_manager.db-shm",
+                    "shard_manager.db-wal",
                 ];
 
                 for file in sqlite_files {

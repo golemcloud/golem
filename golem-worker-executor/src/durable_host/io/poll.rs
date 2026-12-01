@@ -20,13 +20,13 @@ use crate::durable_host::{DurabilityHost, DurableWorkerCtx, SuspendForSleep};
 use crate::workerctx::WorkerCtx;
 
 use futures::pin_mut;
+use golem_common::model::InterruptKind;
 use golem_common::model::agent::AgentMode;
 use golem_common::model::oplog::host_functions::{IoPollPoll, IoPollReady};
 use golem_common::model::oplog::{
     DurableFunctionType, HostRequestNoInput, HostRequestPollCount, HostResponsePollReady,
     HostResponsePollResult,
 };
-use golem_service_base::error::worker_executor::InterruptKind;
 use std::pin::Pin;
 use tracing::debug;
 use wasmtime::component::{Accessor, Linker, Resource, ResourceType};
@@ -148,14 +148,12 @@ async fn poll_timers<Ctx: WorkerCtx>(
 impl<Ctx: WorkerCtx> HostPollable for DurableWorkerCtx<Ctx> {
     async fn ready(&mut self, self_: Resource<Pollable>) -> wasmtime::Result<bool> {
         self.observe_function_call("io::poll:pollable", "ready");
-        let rep = self_.rep();
         let handle = DurableCallSession::<IoPollReady, NotCancellable>::start(
             self,
             HostRequestNoInput {},
             DurableFunctionType::ReadLocal,
         )
         .await?;
-        let was_live = handle.is_live();
 
         let result = handle
             .run(self, async |ctx| -> wasmtime::Result<_> {
@@ -169,26 +167,7 @@ impl<Ctx: WorkerCtx> HostPollable for DurableWorkerCtx<Ctx> {
             })
             .await?;
 
-        let is_ready = result.result.map_err(wasmtime::Error::msg)?;
-
-        // A file-stream pollable recorded as ready was actually awaited by the live run before
-        // its result was persisted, and the file operation it gates re-executes for real during
-        // replay. Await the real readiness too, so subsequent (non-durable) reads/writes observe
-        // the same stream state as the recorded run (see
-        // `PrivateDurableWorkerState::file_stream_pollables`).
-        if !was_live && is_ready && self.state.file_stream_pollables.contains(&rep) {
-            let pollable = Resource::<Pollable>::new_borrow(rep);
-            let interrupt = self.create_interrupt_signal();
-            let mut view = self.as_wasi_view();
-            crate::wasi_filesystem::observe_filesystem_operation(
-                interrupt,
-                HostPollable::block(&mut view.io_data(), pollable),
-            )
-            .await
-            .map_err(wasmtime::Error::from)??;
-        }
-
-        Ok(is_ready)
+        result.result.map_err(wasmtime::Error::msg)
     }
 
     async fn block(&mut self, self_: Resource<Pollable>) -> wasmtime::Result<()> {
@@ -213,7 +192,6 @@ impl<Ctx: WorkerCtx> HostPollable for DurableWorkerCtx<Ctx> {
 
         // Only unclassify after the resource is really gone: reps are recycled by the
         // resource table, and a failed drop leaves the pollable live.
-        self.state.file_stream_pollables.remove(&child_rep);
         self.state.p2_timer_deadlines.remove(&child_rep);
 
         // If this child belonged to a FutureInvokeResult whose drop was deferred,
@@ -260,32 +238,6 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
             if !handle.is_live() {
                 match handle.replay(self).await? {
                     CallReplayOutcome::Replayed(response) => {
-                        // File-stream pollables recorded as ready were actually awaited by the
-                        // live run before this poll's result was persisted, and the file
-                        // operations they gate re-execute for real during replay. Await their
-                        // real readiness too, so subsequent (non-durable) reads/writes observe
-                        // the same stream state as the recorded run (see
-                        // `PrivateDurableWorkerState::file_stream_pollables`). Network
-                        // pollables do not share that reconstruction contract.
-                        if let Ok(ready_indices) = &response.result {
-                            let ready_file_pollables = ready_indices
-                                .iter()
-                                .filter_map(|idx| in_.get(*idx as usize))
-                                .map(|pollable| pollable.rep())
-                                .filter(|rep| self.state.file_stream_pollables.contains(rep))
-                                .collect::<Vec<_>>();
-                            for rep in ready_file_pollables {
-                                let pollable = Resource::<Pollable>::new_borrow(rep);
-                                let interrupt = self.create_interrupt_signal();
-                                let mut view = self.as_wasi_view();
-                                crate::wasi_filesystem::observe_filesystem_operation(
-                                    interrupt,
-                                    HostPollable::block(&mut view.io_data(), pollable),
-                                )
-                                .await
-                                .map_err(wasmtime::Error::from)??;
-                            }
-                        }
                         break 'poll response;
                     }
                     CallReplayOutcome::Incomplete(live) => handle = live,
