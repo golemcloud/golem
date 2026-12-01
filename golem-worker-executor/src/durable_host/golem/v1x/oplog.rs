@@ -51,7 +51,6 @@ use golem_common::model::oplog::host_functions::GolemApiGetOplogNext;
 use golem_common::model::oplog::host_functions::GolemApiSearchOplogNext;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::BTreeSet;
-use std::num::NonZeroU64;
 use uuid::Uuid;
 use wasmtime::component::Resource;
 use wasmtime_wasi::IoView;

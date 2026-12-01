@@ -5770,7 +5770,6 @@ impl RetainedAttribution {
                 durable_function_type: DurableFunctionType::WriteLocal,
                 span_started: None,
                 denial: None,
-                driver: None,
             })
             .await
             .unwrap()
@@ -5845,6 +5844,7 @@ async fn an_entry_whose_start_is_below_the_retained_start_has_the_agent_attribut
         .oplog
         .add(OplogEntry::remove_retry_policy(
             Some(entity_start),
+            None,
             "test-policy".to_string(),
         ))
         .await
