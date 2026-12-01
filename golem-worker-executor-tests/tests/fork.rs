@@ -42,8 +42,8 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor::services::rpc::{
-    DurableRpcInvocationResult, DurableStreamRemoteError, RemoteInvocationRpc, Rpc, RpcAwaitError,
-    RpcDemand, RpcError,
+    DurableRpcInvocationResult, DurableStreamRemoteError, RemoteInvocationRpc, Rpc, RpcDemand,
+    RpcError,
 };
 use golem_worker_executor::services::shard::ShardService;
 use golem_worker_executor::services::worker_proxy::{WorkerProxy, WorkerProxyError};
@@ -402,7 +402,7 @@ impl Rpc for StreamingRemoteRpc {
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
         card: Option<ScopeCard>,
-    ) -> Result<SchemaValue, RpcAwaitError> {
+    ) -> Result<SchemaValue, RpcError> {
         self.inner
             .invoke_and_await(
                 agent,
@@ -442,7 +442,7 @@ impl Rpc for StreamingRemoteRpc {
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
         card: Option<ScopeCard>,
-    ) -> Result<DurableRpcInvocationResult, RpcAwaitError> {
+    ) -> Result<DurableRpcInvocationResult, RpcError> {
         self.remote
             .invoke_and_await_streaming(
                 agent,
@@ -499,7 +499,7 @@ impl Rpc for StreamingRemoteRpc {
         callee_caller: &Caller,
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
-    ) -> Result<(), golem_worker_executor::services::rpc::RpcAwaitError> {
+    ) -> Result<(), RpcError> {
         self.inner
             .invoke(
                 agent,

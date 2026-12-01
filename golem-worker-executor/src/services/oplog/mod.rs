@@ -550,7 +550,7 @@ impl Display for ArchiveWriteFailure {
 /// An archive layer that did not store the oplog fails the agent for good.
 impl From<ArchiveWriteFailure> for WorkerExecutorError {
     fn from(failure: ArchiveWriteFailure) -> Self {
-        WorkerExecutorError::oplog_archive_write_failed(
+        WorkerExecutorError::oplog_failed(
             failure.agent_id,
             format!(
                 "failed to write oplog data to archive layer {}: {}",

@@ -39,7 +39,6 @@ use lifecycle::stop::{
     acknowledge_no_store_interruption, complete_stopping_worker, merge_final_worker_state,
     merge_run_loop_failure, terminal_write_failure,
 };
-pub(crate) use outcome::InvocationObservationFailure;
 #[cfg(test)]
 use outcome::{
     is_infrastructure_recovery_error, lookup_result_from_cached_result, recovery_agent_error,

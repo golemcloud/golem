@@ -3485,13 +3485,13 @@ impl AttachedStreamSegmentSource for LagRecordingSource {
     }
 }
 
-pub(crate) struct AttachedProducerRpc {
-    pub(crate) producer: Arc<DurableStreamStore>,
-    pub(crate) cancellation_owner: Option<Arc<DurableStreamStore>>,
-    pub(crate) stall_next_cancel: std::sync::atomic::AtomicBool,
-    pub(crate) scripted_reads: Mutex<VecDeque<Result<Vec<u8>, DurableStreamRemoteError<RpcError>>>>,
-    pub(crate) pending_read: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
-    pub(crate) read_requests:
+struct AttachedProducerRpc {
+    producer: Arc<DurableStreamStore>,
+    cancellation_owner: Option<Arc<DurableStreamStore>>,
+    stall_next_cancel: std::sync::atomic::AtomicBool,
+    scripted_reads: Mutex<VecDeque<Result<Vec<u8>, DurableStreamRemoteError<RpcError>>>>,
+    pending_read: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    read_requests:
         Mutex<Vec<golem_common::base_model::durable_stream::AttachedStreamSegmentRequest>>,
 }
 
@@ -3633,7 +3633,7 @@ impl Rpc for AttachedProducerRpc {
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
         _scope_card: Option<golem_common::base_model::card::ScopeCard>,
-    ) -> Result<SchemaValue, crate::services::rpc::RpcAwaitError> {
+    ) -> Result<SchemaValue, RpcError> {
         unreachable!("test RPC only serves attached stream segments")
     }
 
@@ -3702,7 +3702,7 @@ impl Rpc for AttachedProducerRpc {
         _caller: &golem_common::model::caller::Caller,
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
-    ) -> Result<(), crate::services::rpc::RpcAwaitError> {
+    ) -> Result<(), RpcError> {
         unreachable!("test RPC only serves attached stream segments")
     }
 }
@@ -3808,27 +3808,6 @@ async fn routed_attached_reads_retry_only_unavailable_without_changing_the_curso
             })));
         assert!(
             matches!(read().await, Err(StreamStoreError::Oplog(message)) if message.contains("access revoked"))
-        );
-        assert_eq!(rpc.read_requests.lock().await.len(), 1);
-        rpc.read_requests.lock().await.clear();
-
-        // A producer history that does not read keeps its type, so the reader reports the failed
-        // read of that producer and not a failed request.
-        let unreadable = crate::services::oplog::UnreadableOplog {
-            agent_id: identity.agent_id,
-            error: crate::services::oplog::OplogReadError::Gap {
-                start: OplogIndex::from_u64(42),
-                end: OplogIndex::from_u64(43),
-            },
-        };
-        rpc.scripted_reads
-            .lock()
-            .await
-            .push_back(Err(DurableStreamRemoteError::Unreadable(
-                unreadable.clone(),
-            )));
-        assert!(
-            matches!(read().await, Err(StreamStoreError::Unreadable(read)) if read == unreadable)
         );
         assert_eq!(rpc.read_requests.lock().await.len(), 1);
         rpc.read_requests.lock().await.clear();

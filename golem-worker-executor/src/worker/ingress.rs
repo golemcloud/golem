@@ -238,9 +238,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         stored: StoredAppend::Unreported(error),
                         ..
                     } => {
-                        return Err(self
-                            .resolve_committed_invocation_failure(error.into())
-                            .await);
+                        return Err(self.resolve_committed_invocation_failure(error).await);
                     }
                 };
                 (ResultOrSubscription::Pending(subscription), captured)
@@ -614,7 +612,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     Ok(LookupResult::New) => Err(WorkerExecutorError::unknown(
                         "Unexpected missing result after invoke",
                     )),
-                    Err(error) => Err(error),
+                    Err(recv_error) => Err(WorkerExecutorError::unknown(format!(
+                        "Failed waiting for invocation result: {recv_error}"
+                    ))),
                 };
             }
             _ => {}

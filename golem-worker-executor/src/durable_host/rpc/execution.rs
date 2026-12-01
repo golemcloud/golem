@@ -36,7 +36,6 @@ use crate::services::HasWorker;
 use crate::services::oplog::CommitLevel;
 use crate::services::rpc::Rpc;
 use crate::services::rpc::RpcError as InternalRpcError;
-use crate::services::rpc::{RpcAwaitError, RpcCallFailure, rpc_await_outcome};
 use crate::worker::target::ResolvedTarget;
 use crate::workerctx::InvocationContextManagement;
 use crate::workerctx::WorkerCtx;
@@ -272,16 +271,7 @@ pub(super) async fn run_invoke_and_await<Ctx: WorkerCtx>(
                 )
                 .await;
                 match either_result {
-                    // A target history that did not read for a time gives the call no result: the
-                    // call keeps its `Start` without an `End`, and is not retried here. A target
-                    // history that does not read for good is the failure of the call, which the
-                    // call records without a retry.
-                    Either::Left((result, _)) => match rpc_await_outcome(&agent_id, result) {
-                        Ok(Ok(value)) => Ok(value),
-                        Ok(Err(RpcCallFailure::Outcome(error))) => Err(error),
-                        Ok(Err(RpcCallFailure::UnreadableTarget(error))) => break Err(error),
-                        Err(error) => return Err(handle.trap(error)),
-                    },
+                    Either::Left((result, _)) => result,
                     Either::Right((error, _)) => {
                         return Err(handle.trap(error));
                     }
@@ -399,15 +389,6 @@ pub(super) async fn run_invoke<Ctx: WorkerCtx>(
                     &auth_ctx,
                 )
                 .await;
-            // As for an awaited call: a target history that did not read for a time gives the call
-            // no result, and a target history that does not read for good is the failure of the
-            // call, which the call records without a retry.
-            let result = match rpc_await_outcome(ctx.agent_id(), result) {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(RpcCallFailure::Outcome(error))) => Err(error),
-                Ok(Err(RpcCallFailure::UnreadableTarget(error))) => break Err(error),
-                Err(error) => return Err(handle.trap(error)),
-            };
             match handle
                 .try_trigger_retry_or_loop_with_properties(
                     ctx,
@@ -451,7 +432,7 @@ pub(super) async fn run_invoke<Ctx: WorkerCtx>(
 impl std::fmt::Display for RpcTaskError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            RpcTaskError::Rpc(err) | RpcTaskError::UnreadableTarget(err) => write!(f, "{err}"),
+            RpcTaskError::Rpc(err) => write!(f, "{err}"),
             RpcTaskError::Host(err) => write!(f, "{err}"),
         }
     }
@@ -460,7 +441,6 @@ impl std::fmt::Display for RpcTaskError {
 fn classify_rpc_task_error(err: &RpcTaskError) -> HostFailureKind {
     match err {
         RpcTaskError::Rpc(err) => classify_rpc_error(err),
-        RpcTaskError::UnreadableTarget(_) => HostFailureKind::Permanent,
         RpcTaskError::Host(err) => err
             .downcast_ref::<ClassifiedHostError>()
             .map(|err| err.kind)
@@ -593,19 +573,9 @@ pub(super) fn spawn_rpc_task_with_retry<Ctx: WorkerCtx>(
             let result = match &remote {
                 Some(remote) => remote.remote_wait(invocation).await,
                 None => invocation.await,
-            };
-            // A target history that did not read for a time is a host failure, which the retry loop
-            // does not retry and the call does not record: it traps with its `Start` open. A
-            // target history that does not read for good is the failure of the call, which the
-            // retry loop does not retry and the call records.
-            match rpc_await_outcome(&agent_id, result) {
-                Ok(Ok(result)) => Ok(result),
-                Ok(Err(RpcCallFailure::Outcome(error))) => Err(RpcTaskError::Rpc(error)),
-                Ok(Err(RpcCallFailure::UnreadableTarget(error))) => {
-                    Err(RpcTaskError::UnreadableTarget(error))
-                }
-                Err(recovery) => Err(RpcTaskError::Host(Error::from(recovery))),
             }
+            .map_err(RpcTaskError::Rpc)?;
+            Ok(result)
         }
     };
 
@@ -658,10 +628,7 @@ pub(super) fn spawn_rpc_task_with_retry<Ctx: WorkerCtx>(
                 };
                 match result {
                     Ok(result) => Ok(Ok(result)),
-                    Err(RpcTaskError::Rpc(err)) => Ok(Err(RpcCallFailure::Outcome(err))),
-                    Err(RpcTaskError::UnreadableTarget(err)) => {
-                        Ok(Err(RpcCallFailure::UnreadableTarget(err)))
-                    }
+                    Err(RpcTaskError::Rpc(err)) => Ok(Err(err)),
                     Err(RpcTaskError::Host(err)) => Err(err),
                 }
             })
@@ -743,8 +710,7 @@ pub(super) fn spawn_invoke_and_await_task<Ctx: WorkerCtx>(
 
 /// Awaits a streaming RPC and settles the inputs it did not bind. The outer error is this caller's
 /// own session write refused by the fence, or its own oplog unreadable, which traps rather than
-/// reaching the guest as an RPC failure; the inner result is the RPC's, which can be
-/// [`crate::services::rpc::RpcAwaitError::FailedRead`].
+/// reaching the guest as an RPC failure; the inner result is the RPC's.
 pub(super) async fn await_streaming_rpc_acceptance(
     streams: &StreamSession,
     activity: Option<&crate::worker::suspension::RpcActivityRevoker>,
@@ -752,9 +718,10 @@ pub(super) async fn await_streaming_rpc_acceptance(
         golem_api_grpc::proto::golem::worker::InvocationAccepted,
     >,
     invocation: impl std::future::Future<
-        Output = Result<crate::services::rpc::DurableRpcInvocationResult, RpcAwaitError>,
+        Output = Result<crate::services::rpc::DurableRpcInvocationResult, InternalRpcError>,
     >,
-) -> Result<Result<crate::services::rpc::DurableRpcInvocationResult, RpcAwaitError>, SessionError> {
+) -> Result<Result<crate::services::rpc::DurableRpcInvocationResult, InternalRpcError>, SessionError>
+{
     tokio::pin!(invocation);
     let (accepted, result) = tokio::select! {
         biased;
@@ -774,7 +741,7 @@ pub(super) async fn await_streaming_rpc_acceptance(
             .collect::<Result<Vec<_>, _>>()
         {
             Ok(mappings) => mappings,
-            Err(details) => return Ok(Err(InternalRpcError::ProtocolError { details }.into())),
+            Err(details) => return Ok(Err(InternalRpcError::ProtocolError { details })),
         };
         match streams.cancel_unbound_rpc_inputs(&mappings).await {
             Ok(()) => {}
@@ -786,7 +753,7 @@ pub(super) async fn await_streaming_rpc_acceptance(
                 return Err(error);
             }
             Err(SessionError::Failed(details)) => {
-                return Ok(Err(InternalRpcError::ProtocolError { details }.into()));
+                return Ok(Err(InternalRpcError::ProtocolError { details }));
             }
         }
     }
@@ -880,9 +847,6 @@ pub(super) fn spawn_streaming_invoke_and_await_task<Ctx: WorkerCtx>(
                 )
                 .await
                 .map_err(SessionError::into_trap)?;
-                // A target history that did not read for a time gives the call no result: the task
-                // fails, so the call keeps its `Start` without an `End`.
-                let result = rpc_await_outcome(&agent_id, result)?;
                 let result = match result {
                     Ok(result) => {
                         let mappings = result
@@ -918,9 +882,8 @@ pub(super) fn spawn_streaming_invoke_and_await_task<Ctx: WorkerCtx>(
                             },
                             Err(error) => Err(error),
                         }
-                        .map_err(RpcCallFailure::Outcome)
                     }
-                    Err(failure) => Err(failure),
+                    Err(error) => Err(error),
                 };
                 Ok(result)
             })

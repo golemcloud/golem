@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use futures::TryStreamExt;
 use golem_common::model::InvocationId;
 use golem_common::model::caller::{Caller, Principal};
 use golem_common::model::durable_stream::{
@@ -297,9 +296,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 {
                     let result = self
                         .oplog
-                        .download_payload(result.clone())
+                        .download_payload_classified(result.clone())
                         .await
-                        .map_err(WorkerExecutorError::runtime)?;
+                        .map_err(|error| {
+                            self.invocation_payload_read_error(
+                                "invocation return payload",
+                                index,
+                                error,
+                            )
+                        })?;
                     metadata.apply_invocation_returned(index, &result.stream_bindings);
                 } else if let OplogEntry::AgentInvocationFinished { invocation_id, .. } = &entry
                     && *invocation_id == session_key.idempotency_key
@@ -660,26 +665,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         idempotency_key: &InvocationId,
         result: Result<(), (SessionFailure, String)>,
     ) -> Result<(), WorkerExecutorError> {
-        if let Some(streams) = self.open_unfinished_stream_session(idempotency_key).await? {
-            write_stream_session_terminal(&streams, result)
-                .await
-                .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?;
-        }
-        Ok(())
-    }
-
-    async fn open_unfinished_stream_session(
-        &self,
-        idempotency_key: &InvocationId,
-    ) -> Result<Option<StreamSession>, WorkerExecutorError> {
         let Some(status) = self.durable_stream_session_status(idempotency_key).await? else {
-            return Ok(None);
+            return Ok(());
         };
         if status.finished.is_some() {
-            return Ok(None);
+            return Ok(());
         }
         let Some(index) = status.prepared else {
-            return Ok(None);
+            return Ok(());
         };
         let StreamSessionRecord::Prepared(prepared) =
             self.read_stream_session_record(index).await?
@@ -718,78 +711,48 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         .with_rpc(self.rpc())
         .with_consumer_journal(self.durable_stream_consumer_journal())
         .with_auth_ctx(self.durable_stream_consumer_auth_ctx()?);
-        Ok(Some(streams))
+        match result {
+            Ok(()) => streams.complete_or_defer_for_forwarded_inputs().await,
+            Err((cause, details)) => streams.fail(cause, details).await,
+        }
+        .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?;
+        Ok(())
     }
 
     pub(in crate::worker) async fn recover_finished_durable_streaming_sessions(
         &self,
     ) -> Result<(), WorkerExecutorError> {
         let status = self.state_actor.status().await;
-        let unfinished = status
-            .durable_stream_sessions
-            .iter()
-            .filter(|(_, session)| session.prepared.is_some() && session.finished.is_none())
-            .map(|(key, _)| Ok(key));
-        let retry = futures::stream::iter(unfinished)
-            .try_fold(None, |retry, key| async move {
-                let ready = async {
-                    let result = self.lookup_invocation_result(&key).await?;
-                    // Lookup can observe a return committed after the maintenance snapshot.
-                    let latest = self.get_repaired_status().await?;
-                    if latest.settling_invocation == Some(key)
-                        && let Some(prepared) = self.prepared_stream_session(&key).await?
-                        && prepared
-                            .stream_mappings
-                            .iter()
-                            .any(|binding| binding.role.direction() == SessionStreamRole::Input)
-                    {
-                        // Reconstruction must replay the background readers before it closes inputs.
-                        return Ok::<_, WorkerExecutorError>(None);
-                    }
-                    let LookupResult::Complete(result) = result else {
-                        return Ok(None);
-                    };
-                    let result = result
-                        .map(drop)
-                        .map_err(|error| (SessionFailure::Invocation, error.to_string()));
-                    let streams = self.open_unfinished_stream_session(&key).await?;
-                    Ok(streams.map(|streams| (streams, result)))
+        for (idempotency_key, session) in status.durable_stream_sessions.iter() {
+            if session.prepared.is_none() || session.finished.is_some() {
+                continue;
+            }
+            let result = self.lookup_invocation_result(&idempotency_key).await?;
+            // Lookup can observe a return committed after the maintenance snapshot.
+            let latest = self.get_repaired_status().await?;
+            if latest.settling_invocation == Some(idempotency_key)
+                && let Some(prepared) = self.prepared_stream_session(&idempotency_key).await?
+                && prepared
+                    .stream_mappings
+                    .iter()
+                    .any(|binding| binding.role.direction() == SessionStreamRole::Input)
+            {
+                // Reconstruction must replay the background readers before it closes inputs.
+                continue;
+            }
+            match result {
+                LookupResult::Complete(Ok(_)) => {
+                    self.complete_durable_streaming_session(&idempotency_key)
+                        .await?;
                 }
-                .await;
-                let failure = match ready {
-                    Ok(Some((streams, result))) => {
-                        match write_stream_session_terminal(&streams, result).await {
-                            Err(SessionError::Unreadable(unreadable)) => unreadable.into(),
-                            result => {
-                                result.map_err(|error| {
-                                    error.into_worker_executor_error(WorkerExecutorError::runtime)
-                                })?;
-                                return Ok(retry);
-                            }
-                        }
-                    }
-                    Ok(None) => return Ok(retry),
-                    Err(error) => error,
-                };
-                match InvocationObservationFailure::classify(&failure) {
-                    Some(InvocationObservationFailure::RetryableRead) => {
-                        Ok(retry.or(Some(failure)))
-                    }
-                    _ => Err(failure),
+                LookupResult::Complete(Err(error)) => {
+                    self.fail_durable_streaming_session(&idempotency_key, error.to_string())
+                        .await?;
                 }
-            })
-            .await?;
-        retry.map_or(Ok(()), Err)
-    }
-}
-
-async fn write_stream_session_terminal(
-    streams: &StreamSession,
-    result: Result<(), (SessionFailure, String)>,
-) -> Result<(), SessionError> {
-    match result {
-        Ok(()) => streams.complete_or_defer_for_forwarded_inputs().await,
-        Err((cause, details)) => streams.fail(cause, details).await,
+                LookupResult::New | LookupResult::Pending | LookupResult::Interrupted => {}
+            }
+        }
+        Ok(())
     }
 }
 

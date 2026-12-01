@@ -76,39 +76,6 @@ pub(super) fn monthly_interrupt_error(
 
 use crate::worker::*;
 
-/// Why an observation of an invocation gave no outcome. It is not an outcome of the invocation:
-/// a waiter can learn from it why there is no answer, but nothing records, caches, cancels or
-/// appends because of it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum InvocationObservationFailure {
-    /// A read of stored data failed for a time. A later read can pass.
-    RetryableRead,
-}
-
-impl InvocationObservationFailure {
-    /// The stored read that failed for a time and caused `error`, as `RetryableRead`.
-    /// [`WorkerExecutorError::is_oplog_read_failure`] is the rule that tells such a read from
-    /// other errors. This finds the read in the reason of a failed resume. A read that failed for
-    /// good is not an observation failure: it fails the agent.
-    pub(crate) fn stored_read(error: &WorkerExecutorError) -> Option<(Self, &WorkerExecutorError)> {
-        match error {
-            _ if !error.is_oplog_read_failure() => None,
-            WorkerExecutorError::FailedToResumeAgent { reason, .. } => Self::stored_read(reason),
-            _ => Some((Self::RetryableRead, error)),
-        }
-    }
-
-    /// Whether a failed stored read caused `error`, see [`Self::stored_read`].
-    pub(crate) fn is_stored_read(error: &WorkerExecutorError) -> bool {
-        Self::stored_read(error).is_some()
-    }
-
-    /// Why `error` gives no outcome, or `None` when `error` can be an outcome.
-    pub(crate) fn classify(error: &WorkerExecutorError) -> Option<Self> {
-        Self::stored_read(error).map(|(read, _)| read)
-    }
-}
-
 impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// Observes the reserved initialization without admitting another invocation.
     pub(crate) async fn await_initialization(self: Arc<Self>) -> Result<(), WorkerExecutorError> {
@@ -130,7 +97,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 Ok(LookupResult::Interrupted) => {
                     return Err(InterruptKind::Interrupt(Timestamp::now_utc()).into());
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    return Err(WorkerExecutorError::unknown(format!(
+                        "Failed waiting for initialization: {error}"
+                    )));
+                }
                 _ => subscription = self.events().subscribe(),
             }
         }
@@ -300,10 +271,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
 
     pub(crate) async fn record_recovery_failure(&self, error: &WorkerExecutorError) {
-        // An oplog read that failed for a time adds no entry: an error entry would record a read
-        // error as the outcome of the agent. The caller recovers the worker again with the same
-        // delay. A lost shard also retires the worker.
-        if self.retire_if_shard_lost(error) || InvocationObservationFailure::is_stored_read(error) {
+        // A recovery that failed because the shard moved is recorded by nobody: the agent retires
+        // here and is recovered by the shard's new owner. The caller stops the worker right after
+        // this, and that stop is where the agent is dropped.
+        if self.retire_if_shard_lost(error) {
             return;
         }
 
@@ -412,7 +383,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     Ok(LookupResult::New) => Err(WorkerExecutorError::unknown(
                         "Unexpected missing result after invoke",
                     )),
-                    Err(error) => Err(error),
+                    Err(recv_error) => Err(WorkerExecutorError::unknown(format!(
+                        "Failed waiting for invocation result: {recv_error}"
+                    ))),
                 }
             }
         }
@@ -603,7 +576,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         &self,
         key: &InvocationId,
         mut subscription: EventsSubscription,
-    ) -> Result<LookupResult, WorkerExecutorError> {
+    ) -> Result<LookupResult, RecvError> {
         // A deadline, so how often the check runs is a property of the check
         // rather than of how often this loop happens to restart. Both `continue`
         // paths below re-enter it, and a sleep started fresh each time would
@@ -616,7 +589,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             tokio::time::Instant::now() + INVOCATION_OWNERSHIP_RECHECK_INTERVAL;
 
         loop {
-            let lookup = self.try_lookup_invocation_result(key).await?;
+            let lookup = match self.try_lookup_invocation_result(key).await {
+                Ok(lookup) => lookup,
+                Err(error) => break Ok(LookupResult::Complete(Err(error))),
+            };
             match lookup {
                 LookupResult::Interrupted => break Ok(LookupResult::Interrupted),
                 LookupResult::New | LookupResult::Pending => {
@@ -628,7 +604,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         } if *agent_id == self.owned_agent_id.agent_id
                             && idempotency_key == key =>
                         {
-                            Some(*result.clone())
+                            Some(LookupResult::Complete(*result.clone()))
                         }
                         _ => None,
                     });
@@ -673,12 +649,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                                 // before it publishes, so the result is already readable
                                 // here, and a real result always beats a reroute.
                                 match self.try_lookup_invocation_result(key).await {
-                                    Ok(settled @ (LookupResult::Complete(_) | LookupResult::Interrupted)) => break Ok(settled),
-                                    // The shard has moved, so the reroute error is the answer.
-                                    _ => {
+                                    Ok(LookupResult::New | LookupResult::Pending) => {
                                         debug!("Agent is no longer owned by this executor, ending the wait for its invocation result");
-                                        break Err(error);
+                                        break Ok(LookupResult::Complete(Err(error)));
                                     }
+                                    Ok(settled) => break Ok(settled),
+                                    // The shard has moved, so the reroute error is the answer.
+                                    Err(_) => break Ok(LookupResult::Complete(Err(error))),
                                 }
                             }
                             continue;
@@ -686,29 +663,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         result = waiting => result,
                     };
                     match wait_result {
-                        Ok(Err(error))
-                            if InvocationObservationFailure::classify(&error).is_some() =>
-                        {
-                            // A settled result wins over the observation failure.
-                            match self.try_lookup_invocation_result(key).await {
-                                Ok(
-                                    settled @ (LookupResult::Complete(_)
-                                    | LookupResult::Interrupted),
-                                ) => break Ok(settled),
-                                _ => break Err(error),
-                            }
-                        }
-                        Ok(result) => break Ok(LookupResult::Complete(result)),
+                        Ok(result) => break Ok(result),
                         Err(RecvError::Lagged(_)) => {
                             tokio::time::sleep(Duration::from_millis(100)).await;
                             continue;
                         }
-                        Err(RecvError::Closed) => {
-                            break Err(WorkerExecutorError::unknown(format!(
-                                "Failed waiting for invocation result: {}",
-                                RecvError::Closed
-                            )));
-                        }
+                        Err(RecvError::Closed) => break Err(RecvError::Closed),
                     }
                 }
                 LookupResult::Complete(result) => break Ok(LookupResult::Complete(result)),
@@ -919,10 +879,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             )
             .await
         {
-            // A read of the owner's error history that failed for a time is no outcome.
-            if InvocationObservationFailure::is_stored_read(&error) {
-                return Err(error);
-            }
             return Ok(LookupResult::Complete(Err(error)));
         }
         Ok(result)

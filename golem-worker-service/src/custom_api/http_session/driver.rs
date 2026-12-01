@@ -26,16 +26,14 @@ use golem_common::model::environment::EnvironmentId;
 use golem_common::model::{AgentId, InvocationId, InvocationRequestKey, OwnedAgentId};
 use prost::Message;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
-use super::progress::{
-    AcceptedIdentity, CleanupAuthority, CleanupSignal, Command, ExecutorEnd, InputProgress,
-    OutputProgress, RecoveryProgress,
-};
+use super::progress::{AcceptedIdentity, Command, InputProgress, OutputProgress, RecoveryProgress};
 use super::transport::SessionTransport;
 use super::{
     HttpSessionError, HttpSessionEvent, HttpSessionLimits, INPUT_STREAM_ID, SessionOutput,
@@ -51,7 +49,7 @@ pub(super) async fn run_session(
     mut commands: mpsc::Receiver<Command>,
     mut controls: mpsc::Receiver<Command>,
     events: SessionOutput,
-    cleanup: Arc<CleanupAuthority>,
+    completed: Arc<AtomicBool>,
     cleanup_identity: Arc<OnceLock<(OwnedAgentId, InvocationId)>>,
     cancelled: CancellationToken,
 ) {
@@ -221,17 +219,6 @@ pub(super) async fn run_session(
                 recovery.pending.as_mut().unwrap().operation = operation as i32;
                 continue;
             }
-            invocation_response::Response::Rejected(rejected)
-                if accepted.is_some()
-                    && ExecutorEnd::of_rejection(&rejected) == Some(ExecutorEnd::ReadRefused) =>
-            {
-                debug!(
-                    error = %rejected.error,
-                    "HTTP session Resume refused on an unreadable oplog, reattaching"
-                );
-                cleanup.signal(CleanupSignal::ReadRefusal);
-                continue;
-            }
             invocation_response::Response::Rejected(rejected) => {
                 tracing::warn!(
                     reason = rejected.reason,
@@ -239,9 +226,6 @@ pub(super) async fn run_session(
                     worker_error = ?rejected.worker_error,
                     "HTTP invocation session was rejected"
                 );
-                if let Some(end) = ExecutorEnd::of_rejection(&rejected) {
-                    cleanup.signal(CleanupSignal::End(end));
-                }
                 let error = if rejected.reason() == InvocationRejectionReason::IdempotencyConflict {
                     HttpSessionError::InvocationIdentityConflict(rejected.error)
                 } else {
@@ -346,7 +330,6 @@ pub(super) async fn run_session(
         }
         if recovery.deadline.take().is_some() {
             recovery.pending = None;
-            cleanup.signal(CleanupSignal::Accepted);
             crate::metrics::record_http_session_reattach_outcome(
                 "accepted",
                 recovery
@@ -468,7 +451,7 @@ pub(super) async fn run_session(
                     controls.close();
                     cancel_and_drain(
                         &mut input, &mut output, &mut protocol, &request_tx,
-                        &mut responses, &mapping, epoch, &cleanup,
+                        &mut responses, &mapping, epoch, &completed,
                     ).await;
                     return;
                 }
@@ -558,7 +541,7 @@ pub(super) async fn run_session(
                             permit.send(HttpSessionEvent::Result(Box::new(result)));
                         }
                         invocation_response::Response::Finished(finished) => {
-                            cleanup.signal(CleanupSignal::End(ExecutorEnd::Finished));
+                            completed.store(true, Ordering::Release);
                             if let Some(golem_api_grpc::proto::golem::worker::invocation_session_completion::Outcome::Failure(failure)) = &finished.outcome {
                                 tracing::warn!(
                                     kind = failure.kind,
@@ -632,7 +615,7 @@ async fn cancel_and_drain(
     responses: &mut InvocationResponseStream,
     mapping: &DurableStreamMapping,
     epoch: u64,
-    cleanup: &CleanupAuthority,
+    completed: &AtomicBool,
 ) {
     // Transport EOF only detaches. Send explicit stream terminals while this attachment
     // is alive, then drain their delivery within the owner's cleanup timeout.
@@ -689,7 +672,7 @@ async fn cancel_and_drain(
                 }
             }
             Some(invocation_response::Response::Finished(_)) => {
-                cleanup.signal(CleanupSignal::End(ExecutorEnd::Finished));
+                completed.store(true, Ordering::Release);
                 return;
             }
             _ => {}

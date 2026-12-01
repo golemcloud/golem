@@ -152,14 +152,14 @@ impl<Ctx: WorkerCtx> DirectWorkerInvocationRpc<Ctx> {
     /// Authorizes a local call to `target` against the component and agent type of the agent's
     /// Create entry, or, when the agent does not exist yet, of the owner the call creates. A call
     /// that neither finds nor creates the agent fails with not found only after it is authorized.
-    async fn authorize<E: From<RpcError> + From<WorkerExecutorError>>(
+    async fn authorize(
         &self,
         caller_account_id: AccountId,
         target: &ResolvedTarget,
         verb: AgentVerb,
         resource: AgentResourcePattern,
         auth_ctx: &AuthCtx,
-    ) -> Result<EnvironmentOwnerAccountId, E> {
+    ) -> Result<EnvironmentOwnerAccountId, RpcError> {
         let owned_agent_id = &target.owned_agent_id;
         // Every denial carries the same text, so it tells an unauthorized caller nothing about
         // whether the agent exists or which agent types are deployed.
@@ -224,13 +224,13 @@ impl<Ctx: WorkerCtx> DirectWorkerInvocationRpc<Ctx> {
         Ok(owner_account_id)
     }
 
-    async fn validate_method_invocation<E: From<RpcError> + From<WorkerExecutorError>>(
+    async fn validate_method_invocation(
         &self,
         target: &ResolvedTarget,
         method_name: &str,
         method_parameters: &SchemaValue,
         freshness_disposition: InvocationFreshnessDisposition,
-    ) -> Result<bool, E> {
+    ) -> Result<bool, RpcError> {
         let owned_agent_id = &target.owned_agent_id;
         let mut existing_metadata = None;
         let component_revision = method_validation_revision(freshness_disposition, || async {
@@ -262,12 +262,13 @@ impl<Ctx: WorkerCtx> DirectWorkerInvocationRpc<Ctx> {
             (None, Some(owner)) => owner.constructor.clone(),
             (None, None) => None,
         };
-        Ok(validate_agent_method_invocation(
+        validate_agent_method_invocation(
             &component.metadata,
             parsed_agent_id.as_ref(),
             method_name,
             method_parameters,
-        )?)
+        )
+        .map_err(Into::into)
     }
 
     /// Resolves the target of a scalar call and validates the method against it; a method with
@@ -275,7 +276,7 @@ impl<Ctx: WorkerCtx> DirectWorkerInvocationRpc<Ctx> {
     /// existing incarnation is accepted, and a missing or different one fails as not found before
     /// the method is validated against its revision; without one, the method is validated against
     /// the latest metadata and the target is created when it does not exist.
-    async fn rpc_target_worker<E: From<RpcError> + From<WorkerExecutorError>>(
+    async fn rpc_target_worker(
         &self,
         target: &ResolvedTarget,
         expected_fingerprint: Option<AgentFingerprint>,
@@ -289,7 +290,7 @@ impl<Ctx: WorkerCtx> DirectWorkerInvocationRpc<Ctx> {
         caller: Caller,
         freshness_disposition: InvocationFreshnessDisposition,
         live_streams_details: &str,
-    ) -> Result<Arc<Worker<Ctx>>, E> {
+    ) -> Result<Arc<Worker<Ctx>>, RpcError> {
         let owned_agent_id = &target.owned_agent_id;
         // The exact-existing lookup also refuses a generation that a deletion retires, before
         // its status is read: once the durable state is removed its state actor is gone.
@@ -326,7 +327,7 @@ impl<Ctx: WorkerCtx> DirectWorkerInvocationRpc<Ctx> {
                 )?
             }
             None => {
-                self.validate_method_invocation::<E>(
+                self.validate_method_invocation(
                     target,
                     method_name,
                     method_parameters,
@@ -338,8 +339,7 @@ impl<Ctx: WorkerCtx> DirectWorkerInvocationRpc<Ctx> {
         if uses_live_streams {
             return Err(RpcError::ProtocolError {
                 details: live_streams_details.to_string(),
-            }
-            .into());
+            });
         }
         Worker::<Ctx>::validate_invocation_freshness(
             self,
@@ -447,7 +447,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                 details: "guest scheduling requires an agent method invocation".to_string(),
             });
         };
-        self.authorize::<RpcError>(
+        self.authorize(
             auth_ctx.actor_account_id(),
             &ResolvedTarget::existing(owned_agent_id.clone()),
             AgentVerb::Invoke,
@@ -523,7 +523,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
         let new_owner = target.new_owner.clone().ok_or_else(|| {
             WorkerExecutorError::invalid_request("An explicit create needs a constructor")
         })?;
-        self.authorize::<RpcError>(
+        self.authorize(
             self_created_by,
             &target,
             AgentVerb::Invoke,
@@ -593,7 +593,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
         {
             debug!(target_agent_id = %owned_agent_id, "Ensuring local target worker exists");
 
-            self.authorize::<RpcError>(
+            self.authorize(
                 self_created_by,
                 &target,
                 AgentVerb::Invoke,
@@ -677,7 +677,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
-    ) -> Result<SchemaValue, RpcAwaitError> {
+    ) -> Result<SchemaValue, RpcError> {
         let owned_agent_id = &target.owned_agent_id;
 
         if freshness_disposition == InvocationFreshnessDisposition::KnownFresh
@@ -685,8 +685,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
         {
             return Err(RpcError::ProtocolError {
                 details: "KnownFresh requires an idempotency key".to_string(),
-            }
-            .into());
+            });
         }
 
         if self
@@ -696,7 +695,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
         {
             debug!(target_agent_id = %owned_agent_id, "Local direct agent invoke_and_await");
 
-            self.authorize::<RpcAwaitError>(
+            self.authorize(
                 self_created_by,
                 &target,
                 AgentVerb::Invoke,
@@ -710,7 +709,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                 .map(InvocationRequestKey::Internal)
                 .unwrap_or_else(|| InvocationRequestKey::external(None, None));
             let worker = self
-                .rpc_target_worker::<RpcAwaitError>(
+                .rpc_target_worker(
                     &target,
                     expected_callee_fingerprint,
                     &method_name,
@@ -752,8 +751,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                     details:
                         "Expected a result from agent invoke_and_await but got a non-method result"
                             .to_string(),
-                }
-                .into()),
+                }),
             }
         } else {
             self.remote_rpc
@@ -796,7 +794,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
-    ) -> Result<DurableRpcInvocationResult, RpcAwaitError> {
+    ) -> Result<DurableRpcInvocationResult, RpcError> {
         let owned_agent_id = &target.owned_agent_id;
         if self
             .shard_service()
@@ -827,7 +825,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                 .await;
         }
 
-        self.authorize::<RpcAwaitError>(
+        self.authorize(
             self_created_by,
             &target,
             AgentVerb::Invoke,
@@ -949,7 +947,9 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
             .await?
             .materialize_bindings(&acceptance.prepared.stream_mappings)
             .await
-            .map_err(target_store_failure)?;
+            .map_err(|error| RpcError::RemoteInternalError {
+                details: error.to_string(),
+            })?;
         let _ = accepted_inputs.send(InvocationAccepted {
             agent_id: Some(owned_agent_id.agent_id().into()),
             idempotency_key: Some(idempotency_key.into()),
@@ -1001,7 +1001,9 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
             .streams
             .recover_nested_input_mappings()
             .await
-            .map_err(target_session_failure)?;
+            .map_err(|error| RpcError::RemoteInternalError {
+                details: error.to_string(),
+            })?;
         let result = acceptance.streams.wait_persisted_result();
         let completion = async {
             let output = worker
@@ -1015,20 +1017,24 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
         tokio::pin!(result);
         tokio::pin!(completion);
         let result = tokio::select! {
-            result = &mut result => result.map_err(target_session_failure)?,
+            result = &mut result => result
+                .map_err(|error| RpcError::RemoteInternalError {
+                details: error.to_string(),
+            })?,
             output = &mut completion => {
                 let output = output?;
                 if !matches!(output.result, AgentInvocationResult::AgentMethod { .. }) {
                     return Err(RpcError::RemoteInternalError {
                         details: "durable streaming invocation returned a non-method result".to_string(),
-                    }
-                    .into());
+                    });
                 }
                 acceptance
                     .streams
                     .persisted_result()
                     .await
-                    .map_err(target_session_failure)?
+                    .map_err(|error| RpcError::RemoteInternalError {
+                details: error.to_string(),
+            })?
                     .ok_or_else(|| RpcError::RemoteInternalError {
                         details: "durable streaming invocation completed without a persisted result".to_string(),
                     })?
@@ -1061,7 +1067,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
 
         debug!(target = %target, "Routing durable stream attachment control within the local shard");
 
-        self.authorize::<RpcError>(
+        self.authorize(
             auth_ctx.actor_account_id(),
             &ResolvedTarget::existing(target.clone()),
             AgentVerb::Invoke,
@@ -1111,7 +1117,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
 
         match &request {
             DurableStreamReadRequest::AttachedConsumer(_) => {
-                self.authorize::<RpcError>(
+                self.authorize(
                     auth_ctx.actor_account_id(),
                     &ResolvedTarget::existing(producer.clone()),
                     AgentVerb::View,
@@ -1164,7 +1170,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
         caller: &Caller,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
-    ) -> Result<(), RpcAwaitError> {
+    ) -> Result<(), RpcError> {
         let owned_agent_id = &target.owned_agent_id;
 
         if freshness_disposition == InvocationFreshnessDisposition::KnownFresh
@@ -1172,8 +1178,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
         {
             return Err(RpcError::ProtocolError {
                 details: "KnownFresh requires an idempotency key".to_string(),
-            }
-            .into());
+            });
         }
 
         if self
@@ -1183,7 +1188,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
         {
             debug!(target_agent_id = %owned_agent_id, "Local direct agent invoke (fire-and-forget)");
 
-            self.authorize::<RpcAwaitError>(
+            self.authorize(
                 self_created_by,
                 &target,
                 AgentVerb::Invoke,
@@ -1197,7 +1202,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                 .map(InvocationRequestKey::Internal)
                 .unwrap_or_else(|| InvocationRequestKey::external(None, None));
             let worker = self
-                .rpc_target_worker::<RpcAwaitError>(
+                .rpc_target_worker(
                     &target,
                     expected_callee_fingerprint,
                     &method_name,
@@ -1223,7 +1228,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                 allow_streams: false,
                 input: method_parameters
                     .try_into()
-                    .map_err(|details| RpcAwaitError::from(RpcError::ProtocolError { details }))?,
+                    .map_err(|details| RpcError::ProtocolError { details })?,
                 invocation_context: self_stack,
                 caller,
                 scope_card: None,
@@ -1257,37 +1262,5 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                 )
                 .await
         }
-    }
-}
-
-/// A session read of the target whose oplog did not read is [`RpcAwaitError::FailedRead`]; any other
-/// session failure is an internal error of the target.
-fn target_session_failure(
-    error: crate::durable_host::durable_stream::SessionError,
-) -> RpcAwaitError {
-    match error {
-        crate::durable_host::durable_stream::SessionError::Unreadable(unreadable) => {
-            WorkerExecutorError::from(unreadable).into()
-        }
-        error => RpcError::RemoteInternalError {
-            details: error.to_string(),
-        }
-        .into(),
-    }
-}
-
-/// A stream store read of the target whose oplog did not read is [`RpcAwaitError::FailedRead`]; any other
-/// store failure is an internal error of the target.
-fn target_store_failure(
-    error: crate::durable_host::durable_stream::StreamStoreError,
-) -> RpcAwaitError {
-    match error {
-        crate::durable_host::durable_stream::StreamStoreError::Unreadable(unreadable) => {
-            WorkerExecutorError::from(unreadable).into()
-        }
-        error => RpcError::RemoteInternalError {
-            details: error.to_string(),
-        }
-        .into(),
     }
 }

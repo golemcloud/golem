@@ -400,7 +400,7 @@ impl Rpc for HoldReportAnswerRpc {
         config: Vec<golem_common::model::agent::AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
-    ) -> Result<SchemaValue, golem_worker_executor::services::rpc::RpcAwaitError> {
+    ) -> Result<SchemaValue, RpcError> {
         let hold = method_name == "report_and_bump" && {
             let mut dispatches = self.dispatches.lock().unwrap();
             dispatches.push((idempotency_key.clone(), caller.clone()));
@@ -447,7 +447,7 @@ impl Rpc for HoldReportAnswerRpc {
         caller: &Caller,
         config: Vec<golem_common::model::agent::AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
-    ) -> Result<(), golem_worker_executor::services::rpc::RpcAwaitError> {
+    ) -> Result<(), RpcError> {
         self.inner
             .invoke(
                 target,

@@ -371,19 +371,14 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         {
             Ok(data) => data,
             Err(err) => {
-                let unreadable = UnreadableOplog::of_payload(
-                    &store.as_context().data().owned_agent_id().agent_id,
-                    "application snapshot payload",
-                    snapshot_index,
-                    err,
-                );
+                let lost = matches!(err, OplogPayloadDownloadError::Corrupt(_));
+                let error =
+                    format!("Failed to download snapshot payload at {snapshot_index}: {err}");
                 Self::emit_snapshot_recovery_event(
                     store,
                     snapshot_index,
                     false,
-                    Some(format!(
-                        "Failed to download snapshot payload at {snapshot_index}: {unreadable}"
-                    )),
+                    Some(error.clone()),
                 );
                 let result = payload_download_failure(
                     store
@@ -392,7 +387,8 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                         .durable_ctx()
                         .state
                         .snapshot_replay_purpose,
-                    unreadable,
+                    lost,
+                    error,
                 );
                 if matches!(result, SnapshotRecoveryResult::Retry(_)) {
                     store
@@ -839,38 +835,45 @@ pub(in crate::durable_host) fn snapshot_entry_read_failure(
 }
 
 /// What a start gets when the payload of the application snapshot of its baseline does not
-/// download for `purpose`. `unreadable` is the read error, with the agent, the index of the
-/// record and whether a later read can pass.
-///
-/// Candidate selection: a periodic record is skipped for the start attempt and the start retries
-/// at once (the caller marks it unavailable); nothing is recorded.
-///
-/// The selected record of a snapshot-assisted update whose payload is missing or does not decode,
-/// for good, is lost: the update fails with `UPDATE_SNAPSHOT_UNAVAILABLE`, rejects the record and
-/// keeps the source revision. The payload is an optional artifact of the update; the history of the
-/// agent still reads, so the read error is not a failed oplog of the agent.
-///
-/// Every other baseline, and a selected record whose store did not answer, gets the read error as
-/// it is: a store that did not answer is a recovery that the read caused, and a payload that is
-/// missing or does not decode is a failed oplog. The start passes both in every column, so such a
-/// read error is never a failed update or a failed invocation.
+/// download for `purpose`, with `error` as the text. `lost` tells that the payload is missing or
+/// does not decode, rather than that its store failed. A periodic record is skipped for the start
+/// attempt and the start retries at once (the caller marks it unavailable). A snapshot-assisted
+/// attempt whose store failed retries with the same record through the recovery path, and
+/// nothing marks the record; one whose payload is lost reports the selected record as lost. The
+/// replay for a pending automatic update retries a failed store through the recovery path too,
+/// and gets the runtime error for a lost payload. Any other baseline gets the runtime error.
 pub(in crate::durable_host) fn payload_download_failure(
     purpose: SnapshotReplayPurpose,
-    unreadable: UnreadableOplog,
+    lost: bool,
+    error: String,
 ) -> SnapshotRecoveryResult {
     match purpose {
         SnapshotReplayPurpose::PeriodicRecovery => {
             SnapshotRecoveryResult::Retry(RetryDecision::Immediate)
         }
-        SnapshotReplayPurpose::AssistedUpdate if !unreadable.is_transient() => {
-            SnapshotRecoveryResult::Lost(WorkerExecutorError::runtime(unreadable.to_string()))
+        SnapshotReplayPurpose::AssistedUpdate if lost => {
+            SnapshotRecoveryResult::Lost(WorkerExecutorError::runtime(error))
         }
-        SnapshotReplayPurpose::AssistedUpdate
-        | SnapshotReplayPurpose::AutomaticUpdate
-        | SnapshotReplayPurpose::None => SnapshotRecoveryResult::Unavailable(
-            WorkerExecutorError::from(unreadable),
+        SnapshotReplayPurpose::AssistedUpdate => SnapshotRecoveryResult::Unavailable(
+            WorkerExecutorError::RecoveryRequired {
+                retry_from: None,
+                details: error,
+            },
             FailureProvenance::Host,
         ),
+        SnapshotReplayPurpose::AutomaticUpdate if !lost => SnapshotRecoveryResult::Unavailable(
+            WorkerExecutorError::RecoveryRequired {
+                retry_from: None,
+                details: error,
+            },
+            FailureProvenance::Host,
+        ),
+        SnapshotReplayPurpose::None | SnapshotReplayPurpose::AutomaticUpdate => {
+            SnapshotRecoveryResult::Unavailable(
+                WorkerExecutorError::runtime(error),
+                FailureProvenance::Host,
+            )
+        }
     }
 }
 

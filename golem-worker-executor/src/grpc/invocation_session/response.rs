@@ -121,9 +121,6 @@ async fn lookup_session_invocation_result<
     worker.lookup_invocation_result(&key.idempotency_key).await
 }
 
-/// The recorded cause of a failed session. A failed read of a stored history in the result
-/// lookup does not establish a cause: it is the error, and the caller observes it without
-/// finishing the session.
 pub(super) async fn session_failure_cause<
     Ctx: WorkerCtx,
     D: HasAll<Ctx> + Clone + Send + Sync + 'static,
@@ -131,24 +128,13 @@ pub(super) async fn session_failure_cause<
     deps: &D,
     streams: &StreamSession,
     error: &WorkerExecutorError,
-) -> Result<SessionFailure, WorkerExecutorError> {
+) -> SessionFailure {
     if let WorkerExecutorError::Interrupted { kind } = error {
-        return Ok(SessionFailure::Interrupted(*kind));
+        return SessionFailure::Interrupted(*kind);
     }
-    failure_cause_of_lookup(
-        error,
-        lookup_session_invocation_result::<Ctx, _>(deps, streams).await,
-    )
-}
-
-pub(super) fn failure_cause_of_lookup(
-    error: &WorkerExecutorError,
-    lookup: Result<LookupResult, WorkerExecutorError>,
-) -> Result<SessionFailure, WorkerExecutorError> {
-    match lookup {
-        Ok(LookupResult::Complete(Err(_))) => Ok(SessionFailure::Invocation),
-        Err(read) if crate::services::rpc::is_failed_history_read(&read) => Err(read),
-        _ => Ok(SessionFailure::Protocol(error.to_string())),
+    match lookup_session_invocation_result::<Ctx, _>(deps, streams).await {
+        Ok(LookupResult::Complete(Err(_))) => SessionFailure::Invocation,
+        _ => SessionFailure::Protocol(error.to_string()),
     }
 }
 
@@ -174,8 +160,6 @@ pub(super) async fn session_failure_error<
     }
 }
 
-/// Sends the recorded end of a resumed session. A failed read of a stored history while it
-/// reconstructs a failure is returned unsent, so that the caller observes it.
 pub(super) async fn send_resumed_finished<
     Ctx: WorkerCtx,
     D: HasAll<Ctx> + Clone + Send + Sync + 'static,
@@ -184,7 +168,7 @@ pub(super) async fn send_resumed_finished<
     responses: &mpsc::Sender<InvocationResponse>,
     streams: &StreamSession,
     result: Result<(), SessionFailure>,
-) -> Result<(), WorkerExecutorError> {
+) {
     let outcome = match result {
         Ok(()) => invocation_session_completion::Outcome::Success(
             golem_schema::proto::golem::common::Empty {},
@@ -197,18 +181,14 @@ pub(super) async fn send_resumed_finished<
                 worker_error: None,
             })
         }
-        Err(failure) => {
-            let error = session_failure_error::<Ctx, D>(deps, streams, failure).await;
-            if crate::services::rpc::is_failed_history_read(&error) {
-                return Err(error);
-            }
-            invocation_session_completion::Outcome::Failure(InvocationFailure {
-                kind: InvocationFailureKind::Execution as i32,
-                code: "persisted-invocation-failure".to_string(),
-                message: error.to_string(),
-                worker_error: None,
-            })
-        }
+        Err(failure) => invocation_session_completion::Outcome::Failure(InvocationFailure {
+            kind: InvocationFailureKind::Execution as i32,
+            code: "persisted-invocation-failure".to_string(),
+            message: session_failure_error::<Ctx, D>(deps, streams, failure)
+                .await
+                .to_string(),
+            worker_error: None,
+        }),
     };
     let _ = responses
         .send(InvocationResponse {
@@ -219,7 +199,6 @@ pub(super) async fn send_resumed_finished<
             )),
         })
         .await;
-    Ok(())
 }
 
 pub(super) fn pre_acceptance_rejection_reason(

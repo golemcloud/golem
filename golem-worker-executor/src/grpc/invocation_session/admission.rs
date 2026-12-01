@@ -235,16 +235,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                                 let observable =
                                     match worker.try_lookup_invocation_result(&ik).await {
                                         Ok(crate::model::LookupResult::Complete(Ok(_))) => true,
-                                        Ok(crate::model::LookupResult::New)
-                                        | Err(WorkerExecutorError::Runtime { .. }) => false,
-                                        Err(lookup_error) => {
-                                            return worker
-                                                .deleted_incarnation_as_not_found(
-                                                    expected_fingerprint,
-                                                    Err(lookup_error),
-                                                )
-                                                .await;
-                                        }
+                                        Ok(crate::model::LookupResult::New) | Err(_) => false,
                                         Ok(_) => request.origin_invocation.is_some(),
                                     };
                                 if !observable {

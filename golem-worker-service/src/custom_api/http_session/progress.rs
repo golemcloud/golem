@@ -6,14 +6,11 @@
 //
 //     http://license.golem.cloud/LICENSE
 
-use golem_api_grpc::invocation_session_protocol::oplog_read_failure;
+use golem_api_grpc::proto::golem::worker::input_stream_item;
 use golem_api_grpc::proto::golem::worker::{
     DurableStreamMapping, InputStreamItem, InvocationAccepted, InvocationRequest, ResumeAttach,
     StreamDirection, StreamEnd, StreamMappingRole, StreamTerminalAuthor, invocation_request,
     invocation_session_result,
-};
-use golem_api_grpc::proto::golem::worker::{
-    InvocationRejected, InvocationRejectionReason, input_stream_item,
 };
 use golem_common::model::durable_stream::{StreamError, StreamTerminal};
 use golem_schema::proto::golem::schema::{ListValue, SchemaValue, schema_value};
@@ -289,91 +286,4 @@ pub(super) struct RecoveryProgress {
     /// The executor may commit this attempt before its acceptance reaches us. Transport loss is
     /// therefore ambiguous: replay the exact request until an acceptance or definite rejection.
     pub(super) pending: Option<ResumeAttach>,
-}
-
-/// An executor answer that ends the right of the worker service to clean up the invocation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ExecutorEnd {
-    /// The executor finished the session with a success or a failure.
-    Finished,
-    /// The executor refused the session because it cannot read the history of the agent for a
-    /// time. The refusal does not end the invocation, and it is not an outcome.
-    ReadRefused,
-}
-
-impl ExecutorEnd {
-    /// The end that `rejected` reports. The executor reports a refused oplog read as an
-    /// internal rejection whose worker error carries a typed read that failed for a time, also
-    /// inside a failed resume. Other rejections do not end the right to clean up.
-    pub(super) fn of_rejection(rejected: &InvocationRejected) -> Option<Self> {
-        let read_refused = rejected
-            .worker_error
-            .as_ref()
-            .and_then(oplog_read_failure)
-            .is_some();
-        (rejected.reason() == InvocationRejectionReason::Internal && read_refused)
-            .then_some(Self::ReadRefused)
-    }
-}
-
-/// A change that the session reports to its cleanup authority.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CleanupSignal {
-    /// The executor ended the session.
-    End(ExecutorEnd),
-    /// The executor refused a Resume because it cannot read the history for a time.
-    ReadRefusal,
-    /// The executor accepted a Resume.
-    Accepted,
-}
-
-/// The phase of the right of the worker service to cancel the invocation and interrupt the agent
-/// when the session ends.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum CleanupPhase {
-    /// The session may clean up.
-    #[default]
-    Open,
-    /// A Resume refused on an unreadable oplog holds the right until a later Resume is accepted.
-    Suspended,
-    /// The first executor end closed the right for good.
-    Ended(ExecutorEnd),
-}
-
-impl CleanupPhase {
-    /// The only transition of the phase. The first executor end closes the right, also while it
-    /// is suspended, and nothing reopens it. A read refusal suspends an open right, and an
-    /// acceptance reopens only a suspended right.
-    pub(super) fn next(self, signal: CleanupSignal) -> Self {
-        match (self, signal) {
-            (Self::Ended(end), _) => Self::Ended(end),
-            (_, CleanupSignal::End(end)) => Self::Ended(end),
-            (Self::Open | Self::Suspended, CleanupSignal::ReadRefusal) => Self::Suspended,
-            (Self::Open | Self::Suspended, CleanupSignal::Accepted) => Self::Open,
-        }
-    }
-}
-
-/// The right of the worker service to cancel the invocation and interrupt the agent when the
-/// session ends, shared by the session driver and the task that cleans up.
-#[derive(Default)]
-pub(super) struct CleanupAuthority(std::sync::Mutex<CleanupPhase>);
-
-impl CleanupAuthority {
-    pub(super) fn signal(&self, signal: CleanupSignal) {
-        let mut phase = self.0.lock().unwrap();
-        *phase = phase.next(signal);
-    }
-
-    fn phase(&self) -> CleanupPhase {
-        *self.0.lock().unwrap()
-    }
-
-    pub(super) fn grants_cleanup(&self) -> bool {
-        self.phase() == CleanupPhase::Open
-    }
-
-    pub(super) fn finished(&self) -> bool {
-        self.phase() == CleanupPhase::Ended(ExecutorEnd::Finished)
-    }
 }

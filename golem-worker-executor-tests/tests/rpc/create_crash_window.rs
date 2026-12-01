@@ -154,7 +154,7 @@ impl Rpc for CreateThenHangRpc {
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
         card: Option<ScopeCard>,
-    ) -> Result<SchemaValue, golem_worker_executor::services::rpc::RpcAwaitError> {
+    ) -> Result<SchemaValue, RpcError> {
         self.inner
             .invoke_and_await(
                 agent,
@@ -190,7 +190,7 @@ impl Rpc for CreateThenHangRpc {
         callee_caller: &Caller,
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
-    ) -> Result<(), golem_worker_executor::services::rpc::RpcAwaitError> {
+    ) -> Result<(), RpcError> {
         self.inner
             .invoke(
                 agent,

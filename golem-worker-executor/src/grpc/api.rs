@@ -1149,21 +1149,20 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .control_durable_stream_attachment_internal(request)
             .instrument(record.span.clone())
             .await
-            .map_err(DurableStreamRemoteError::into_other)
         {
             Ok(result) => {
                 record.succeed(Ok(Response::new(DurableStreamAttachmentControlResponse {
                     result: Some(result),
                 })))
             }
-            Err(None) => {
+            Err(DurableStreamRemoteError::Unavailable) => {
                 let message = "durable stream producer is unavailable";
                 record.fail(
                     Err(Status::unavailable(message)),
                     &mut WorkerExecutorError::runtime(message),
                 )
             }
-            Err(Some(mut error)) => record.fail(
+            Err(DurableStreamRemoteError::Other(mut error)) => record.fail(
                 Ok(Response::new(DurableStreamAttachmentControlResponse {
                     result: Some(durable_stream_attachment_control_response::Result::Failure(
                         error.clone().into(),
@@ -1187,21 +1186,20 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .read_durable_stream_segment_internal(request)
             .instrument(record.span.clone())
             .await
-            .map_err(DurableStreamRemoteError::into_other)
         {
             Ok(payload) => record.succeed(Ok(Response::new(DurableStreamSegmentReadResponse {
                 result: Some(durable_stream_segment_read_response::Result::Payload(
                     payload,
                 )),
             }))),
-            Err(None) => {
+            Err(DurableStreamRemoteError::Unavailable) => {
                 let message = "durable stream producer is unavailable";
                 record.fail(
                     Err(Status::unavailable(message)),
                     &mut WorkerExecutorError::runtime(message),
                 )
             }
-            Err(Some(mut error)) => record.fail(
+            Err(DurableStreamRemoteError::Other(mut error)) => record.fail(
                 Ok(Response::new(DurableStreamSegmentReadResponse {
                     result: Some(durable_stream_segment_read_response::Result::Failure(
                         error.clone().into(),
@@ -1251,11 +1249,11 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             },
             Err(error) => Err(error),
         };
-        let result = match result.map_err(DurableStreamRemoteError::into_other) {
+        let result = match result {
             Ok(Some(value)) => Outcome::Success(value.into()),
             Ok(None) => Outcome::NotFound(golem_schema::proto::golem::common::Empty {}),
-            Err(Some(error)) => Outcome::Failure(error.into()),
-            Err(None) => {
+            Err(DurableStreamRemoteError::Other(error)) => Outcome::Failure(error.into()),
+            Err(DurableStreamRemoteError::Unavailable) => {
                 return Err(Status::unavailable(
                     "durable stream producer is unavailable",
                 ));
@@ -1282,25 +1280,26 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 AppendToStreamSlotResponse::from(outcome),
             )
         }
-        .await
-        .map_err(DurableStreamRemoteError::into_other);
+        .await;
         match result {
             Ok(response) => Ok(Response::new(response)),
-            Err(None) => Err(Status::unavailable(
+            Err(DurableStreamRemoteError::Unavailable) => Err(Status::unavailable(
                 "durable stream producer is unavailable",
             )),
-            Err(Some(error)) => Ok(Response::new(AppendToStreamSlotResponse {
-                result: Some(
-                    golem::workerexecutor::v1::append_to_stream_slot_response::Result::Failure(
-                        error.into(),
+            Err(DurableStreamRemoteError::Other(error)) => {
+                Ok(Response::new(AppendToStreamSlotResponse {
+                    result: Some(
+                        golem::workerexecutor::v1::append_to_stream_slot_response::Result::Failure(
+                            error.into(),
+                        ),
                     ),
-                ),
-                invocation_key: None,
-                expiry_policy: None,
-                expiry_deadline_millis: None,
-                stream_head_offset: Vec::new(),
-                stream_closed: None,
-            })),
+                    invocation_key: None,
+                    expiry_policy: None,
+                    expiry_deadline_millis: None,
+                    stream_head_offset: Vec::new(),
+                    stream_closed: None,
+                }))
+            }
         }
     }
 

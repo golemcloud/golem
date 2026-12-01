@@ -513,11 +513,7 @@ impl WorkerService {
         Ok(summary)
     }
 
-    /// The result of a terminal invocation, read through the existing result lookup. A lookup
-    /// failure that is the recorded outcome is the result. An oplog read that failed for a time,
-    /// also one that an accepted invocation or a failed resume wraps, fails with an internal error
-    /// that does not show the details of the read, because they can contain stored data. Any
-    /// other lookup failure gives no outcome.
+    /// The result of a terminal invocation, read through the existing result lookup.
     async fn invocation_outcome(
         &self,
         agent: &ManagedAgent,
@@ -547,15 +543,6 @@ impl WorkerService {
                     && let Some(failure) = recorded_failure(&error)
                 {
                     return Ok(Some(InvocationOutcome::Failure(failure)));
-                }
-                if refused_by_a_failed_read(&error) {
-                    warn!(
-                        invocation_id = %invocation_id,
-                        "The result of a terminal invocation cannot be read"
-                    );
-                    return Err(WorkerServiceError::Internal(format!(
-                        "the result of invocation {invocation_id} cannot be read"
-                    )));
                 }
                 warn!(
                     invocation_id = %invocation_id,
@@ -675,17 +662,6 @@ fn tool_command_paths(
 pub(super) fn background_failure(failure: BackgroundFailure) -> InvocationFailure {
     InvocationFailure {
         error: WorkerServiceError::GolemError(WorkerExecutorError::from(failure)).to_safe_string(),
-    }
-}
-
-/// Whether an oplog read that failed for a time refused the result lookup, also when an accepted
-/// invocation or a failed resume wraps the read error. A read that failed for good crosses gRPC
-/// as a plain runtime error, so the worker service cannot tell it from other runtime errors.
-fn refused_by_a_failed_read(error: &WorkerServiceError) -> bool {
-    match error {
-        WorkerServiceError::AcceptedInvocation { source, .. } => refused_by_a_failed_read(source),
-        WorkerServiceError::GolemError(error) => error.is_oplog_read_failure(),
-        _ => false,
     }
 }
 

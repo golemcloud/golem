@@ -28,10 +28,13 @@ struct FailedStreamRecoveryWake {
 }
 
 impl StreamRecoveryWake {
-    fn after_committed_read(error: WorkerExecutorError) -> Result<Self, WorkerExecutorError> {
-        match InvocationObservationFailure::classify(&error) {
-            Some(InvocationObservationFailure::RetryableRead) => Ok(Self(error)),
-            _ => Err(error),
+    /// A committed append whose report did not read for a time wakes the agent, so the
+    /// committed invocation runs. A read that fails for good fails the agent when it runs.
+    fn after_committed_read(error: UnreadableOplog) -> Result<Self, WorkerExecutorError> {
+        if error.is_transient() {
+            Ok(Self(error.into()))
+        } else {
+            Err(error.into())
         }
     }
 
@@ -186,7 +189,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     }
                     EnqueueInvocationOutcome::Appended { stored: StoredAppend::Unreported(error), .. } => {
                         drop(_session);
-                        return Err(worker.resolve_committed_invocation_failure(error.into()).await);
+                        return Err(worker.resolve_committed_invocation_failure(error).await);
                     }
                 }
             };
@@ -1090,14 +1093,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         drop(instance_guard);
         // The instance guard is dropped and a local RPC caller holds no task-scope bind, so a
         // deletion may already have stopped the state actor.
-        let lookup = match self
-            .try_lookup_invocation_result(&prepared.attempt.session_key.idempotency_key)
-            .await
-        {
-            Ok(lookup) => lookup,
-            Err(error) => return Err(self.resolve_committed_invocation_failure(error).await),
-        };
-        if matches!(lookup, LookupResult::Pending) {
+        if matches!(
+            self.try_lookup_invocation_result(&prepared.attempt.session_key.idempotency_key)
+                .await?,
+            LookupResult::Pending
+        ) {
             Worker::start_if_needed(self.clone()).await?;
         }
         Ok(DurableStreamingInvocationAcceptance {
@@ -1110,7 +1110,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
     pub(super) async fn resolve_committed_invocation_failure(
         self: &Arc<Self>,
-        error: WorkerExecutorError,
+        error: UnreadableOplog,
     ) -> WorkerExecutorError {
         let wake = match StreamRecoveryWake::after_committed_read(error) {
             Ok(wake) => wake,
@@ -1194,24 +1194,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 )
             })
             .await
-            .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?;
-        // A stored read error fails the owner when it runs; the session stays as it is.
-        let acceptance = match acceptance {
-            Ok(acceptance) => acceptance,
-            Err(error) => return Err(self.resolve_committed_invocation_failure(error).await),
-        };
-        let activate_foreign = if acceptance.replayed {
-            match acceptance.streams.ensure_current_attachment().await {
-                Ok(()) => true,
-                Err(error @ SessionError::Unreadable(_)) => {
-                    return Err(error.into_worker_executor_error(WorkerExecutorError::runtime));
-                }
-                Err(_) => false,
-            }
-        } else {
-            true
-        };
-        if activate_foreign {
+            .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))??;
+        if !acceptance.replayed || acceptance.streams.ensure_current_attachment().await.is_ok() {
             for mapping in &acceptance.mappings {
                 if !producer.owns_handle_identity(&mapping.handle) {
                     if mapping.role.direction() == SessionStreamRole::Input
@@ -1492,9 +1476,17 @@ mod tests {
         use golem_service_base::error::worker_executor::WorkerExecutorError;
         use std::ops::ControlFlow;
 
-        let read = WorkerExecutorError::oplog_read_unavailable("primary did not answer");
+        use crate::services::oplog::{OplogReadError, OplogReadSource, UnreadableOplog};
+        let unreadable = UnreadableOplog::new(
+            &golem_common::model::AgentId::from_parts(7, 0x1628),
+            OplogReadError::source_unavailable(
+                OplogReadSource::Other("test"),
+                "primary did not answer",
+            ),
+        );
+        let read = WorkerExecutorError::from(unreadable.clone());
         let wake = || {
-            StreamRecoveryWake::after_committed_read(read.clone())
+            StreamRecoveryWake::after_committed_read(unreadable.clone())
                 .ok()
                 .unwrap()
         };
@@ -1687,23 +1679,26 @@ mod tests {
     #[test]
     fn only_a_temporary_read_failure_wakes_a_committed_invocation() {
         use super::StreamRecoveryWake;
+        use crate::services::oplog::{OplogReadError, OplogReadSource, UnreadableOplog};
         use golem_common::model::AgentId;
         use golem_service_base::error::worker_executor::WorkerExecutorError;
 
         let agent_id = AgentId::from_parts(7, 0x1628);
-        let unavailable = WorkerExecutorError::oplog_read_unavailable("primary did not answer");
-        assert!(StreamRecoveryWake::after_committed_read(unavailable.clone()).is_ok());
-        assert!(
-            StreamRecoveryWake::after_committed_read(WorkerExecutorError::failed_to_resume_worker(
-                agent_id,
-                unavailable
-            ))
-            .is_ok()
+        let unavailable = UnreadableOplog::new(
+            &agent_id,
+            OplogReadError::source_unavailable(
+                OplogReadSource::Other("test"),
+                "primary did not answer",
+            ),
         );
-        let failed = WorkerExecutorError::oplog_failed(agent_id, "oplog entry 9 is corrupt");
+        assert!(StreamRecoveryWake::after_committed_read(unavailable).is_ok());
+        let failed = UnreadableOplog::new(
+            &agent_id,
+            OplogReadError::corruption(OplogReadSource::Other("test"), "oplog entry 9 is corrupt"),
+        );
         assert_eq!(
             StreamRecoveryWake::after_committed_read(failed.clone()).err(),
-            Some(failed)
+            Some(WorkerExecutorError::from(failed))
         );
     }
 }

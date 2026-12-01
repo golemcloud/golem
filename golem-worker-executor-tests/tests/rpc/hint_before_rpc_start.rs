@@ -158,7 +158,7 @@ impl Rpc for DispatchThenHangRpc {
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
         card: Option<ScopeCard>,
-    ) -> Result<SchemaValue, golem_worker_executor::services::rpc::RpcAwaitError> {
+    ) -> Result<SchemaValue, RpcError> {
         let hang = self.record(&method, &key);
         let result = self
             .inner
@@ -200,7 +200,7 @@ impl Rpc for DispatchThenHangRpc {
         callee_caller: &Caller,
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
-    ) -> Result<(), golem_worker_executor::services::rpc::RpcAwaitError> {
+    ) -> Result<(), RpcError> {
         let hang = self.record(&method, &key);
         let result = self
             .inner

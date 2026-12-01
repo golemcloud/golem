@@ -329,45 +329,6 @@ async fn a_result_or_a_background_failure_at_an_exit_caches_the_exit() {
 }
 
 #[test]
-fn invocation_classification_uses_the_recovery_cause_and_the_resume_reason() {
-    let agent_id = golem_common::model::AgentId::from_parts(7, 1628);
-    let failed = WorkerExecutorError::oplog_failed(agent_id, "entry 4 has version 254");
-    let unavailable = WorkerExecutorError::oplog_read_unavailable("primary did not answer");
-    let other = WorkerExecutorError::recovery_required("stream output 3 is incomplete");
-    let wrap = |error: &WorkerExecutorError| {
-        WorkerExecutorError::failed_to_resume_worker(agent_id, error.clone())
-    };
-    // A read that failed for good fails the agent: it is not an observation failure.
-    let cases = [
-        (failed.clone(), None, false),
-        (wrap(&failed), None, false),
-        (
-            unavailable.clone(),
-            Some(InvocationObservationFailure::RetryableRead),
-            true,
-        ),
-        (
-            wrap(&wrap(&unavailable)),
-            Some(InvocationObservationFailure::RetryableRead),
-            true,
-        ),
-        (other.clone(), None, false),
-        (wrap(&other), None, false),
-        (WorkerExecutorError::ShardingNotReady, None, false),
-        (WorkerExecutorError::unknown("guest trapped"), None, false),
-    ];
-    let wrong = cases
-        .into_iter()
-        .filter(|(error, kind, read)| {
-            InvocationObservationFailure::classify(error) != *kind
-                || InvocationObservationFailure::is_stored_read(error) != *read
-        })
-        .map(|(error, _, _)| error)
-        .collect::<Vec<_>>();
-    assert!(wrong.is_empty(), "{wrong:?}");
-}
-
-#[test]
 fn invocation_rejection_lookup_preserves_the_typed_error() {
     let key = InvocationId(uuid::Uuid::new_v4());
     let status = AgentStatusRecord::default();
@@ -923,61 +884,6 @@ async fn a_recovery_failure_of_a_permanently_unreadable_oplog_adds_its_error_ent
     resident.stop().await;
 }
 
-/// A start whose oplog read fails for a time gives a recovery that the read caused. The startup
-/// records that recovery failure as the agent's start does, directly and wrapped in a failed
-/// resume. Neither adds an entry; a recovery for another cause still adds its error entry.
-#[test]
-#[test_r::timeout("60s")]
-async fn a_transient_oplog_read_at_startup_adds_no_recovery_entry() {
-    use crate::storage::indexed::IndexedStorageError;
-
-    let resident = ResidentWorker::start().await;
-    let worker = &resident.worker;
-    let tail = resident.oplog.current_oplog_index().await;
-    resident
-        .indexed
-        .set_read_error(Some(IndexedStorageError::Transient(
-            "startup read unavailable".into(),
-        )));
-    let reads = resident.indexed.reads();
-    let unreadable = resident.oplog.read(OplogIndex::INITIAL).await.unwrap_err();
-    assert!(
-        resident.indexed.reads() > reads,
-        "the read must reach storage"
-    );
-    let read_error = WorkerExecutorError::from(unreadable);
-    assert!(
-        matches!(&read_error, WorkerExecutorError::RecoveryRequired { details, .. }
-            if details.contains("startup read unavailable")),
-        "{read_error:?}"
-    );
-    resident.indexed.set_read_error(None);
-
-    let errors = [
-        read_error.clone(),
-        WorkerExecutorError::failed_to_resume_worker(worker.agent_id(), read_error),
-    ];
-    futures::future::join_all(
-        errors
-            .iter()
-            .map(|error| worker.record_recovery_failure(error)),
-    )
-    .await;
-    assert_eq!(
-        resident.oplog.current_oplog_index().await,
-        tail,
-        "{errors:?} must not add an entry"
-    );
-
-    worker
-        .record_recovery_failure(&WorkerExecutorError::recovery_required(
-            "the component download did not answer",
-        ))
-        .await;
-    assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
-    resident.stop().await;
-}
-
 /// A pending invocation is stored while the status fold cannot read, so the published status does
 /// not know its key. A result lookup gives the read error of the fold again, instead of reading
 /// the key as new; once reads pass, the fold knows the key and the lookup reads it as pending.
@@ -1070,74 +976,6 @@ async fn a_result_lookup_on_a_detached_status_gives_the_read_error() {
     resident.stop().await;
 }
 
-/// A stop for a start whose oplog read failed for a time fails the pending invocations with that
-/// error, wrapped in a failed resume. The read error is not an outcome: the stop caches no result
-/// for a pending invocation, a later lookup reads it as pending, and its waiter gets the read
-/// error.
-#[test]
-#[test_r::timeout("60s")]
-async fn a_pending_invocation_failed_with_a_wrapped_read_error_gets_no_cached_result() {
-    use crate::model::LookupResult;
-    use crate::services::oplog::{OplogOps, OplogReadSource, UnreadableOplog};
-    use golem_common::model::AgentInvocationPayload;
-    use golem_common::model::invocation_context::InvocationContextStack;
-    use golem_common::schema::SchemaValue;
-
-    let resident = ResidentWorker::start().await;
-    let worker = &resident.worker;
-    let key = InvocationId(uuid::Uuid::from_u128(0x1628_0b01));
-    let (operation, payload) = resident
-        .oplog
-        .upload_request(AgentInvocationPayload::AgentMethod {
-            method_name: "count".into(),
-            allow_streams: false,
-            input: SchemaValue::Tuple { elements: vec![] }.try_into().unwrap(),
-            caller: Caller::anonymous(),
-            scope_card: None,
-        })
-        .await
-        .unwrap();
-    let context = InvocationContextStack::fresh_rounded();
-    resident
-        .oplog
-        .add(OplogEntry::pending_agent_invocation(
-            None,
-            key,
-            Box::new(operation),
-            payload,
-            context.trace_id.clone(),
-            context.trace_states.clone(),
-            context.to_oplog_data(),
-        ))
-        .await
-        .unwrap();
-    worker
-        .commit_oplog_and_update_state(crate::services::oplog::CommitLevel::Always)
-        .await
-        .unwrap();
-    assert_eq!(
-        worker.try_lookup_invocation_result(&key).await.unwrap(),
-        LookupResult::Pending
-    );
-
-    let unreadable = WorkerExecutorError::from(UnreadableOplog::new(
-        &worker.agent_id(),
-        OplogReadError::source_unavailable(OplogReadSource::Primary, "primary read timed out"),
-    ));
-    let wrapped = WorkerExecutorError::failed_to_resume_worker(worker.agent_id(), unreadable);
-    let subscription = worker.events().subscribe();
-    worker.fail_pending_invocations(wrapped.clone()).await;
-
-    assert_eq!(
-        worker.try_lookup_invocation_result(&key).await.unwrap(),
-        LookupResult::Pending,
-        "the stop must cache no result for the read error"
-    );
-    let observed = worker.wait_for_invocation_result(&key, subscription).await;
-    assert_eq!(observed, Err(wrapped));
-    resident.stop().await;
-}
-
 /// An automatic update whose commit stored its `PendingUpdate` but whose status after the commit
 /// did not read fails with the read error. The caller's retry repairs the status before the
 /// duplicate check, finds the stored update, and appends nothing more.
@@ -1160,7 +998,7 @@ async fn a_retried_automatic_update_after_a_failed_report_appends_no_second_upda
         .await;
     resident.indexed.set_read_error(None);
     assert!(
-        matches!(&first, Err(error) if InvocationObservationFailure::is_stored_read(error)),
+        matches!(&first, Err(error) if matches!(error, WorkerExecutorError::RecoveryRequired { .. })),
         "{first:?}"
     );
     assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
@@ -1201,7 +1039,7 @@ async fn a_manual_update_after_a_failed_report_is_stored_and_found_by_the_repair
         .await;
     resident.indexed.set_read_error(None);
     assert!(
-        matches!(&first, Err(error) if InvocationObservationFailure::is_stored_read(error)),
+        matches!(&first, Err(error) if matches!(error, WorkerExecutorError::RecoveryRequired { .. })),
         "{first:?}"
     );
     assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
@@ -1600,7 +1438,7 @@ async fn a_lookup_reads_the_older_result_of_a_withdrawal_only_while_the_index_is
     );
     let failed = incomplete.worker.try_lookup_invocation_result(&key).await;
     assert!(
-        matches!(&failed, Err(error) if InvocationObservationFailure::is_stored_read(error)
+        matches!(&failed, Err(error) if matches!(error, WorkerExecutorError::RecoveryRequired { .. })
             && format!("{error:?}").contains("invocation result index")),
         "the failed read of the result index is the error of the lookup: {failed:?}"
     );
@@ -1675,8 +1513,8 @@ async fn within_five_seconds<T>(what: &str, operation: impl std::future::Future<
 
 /// A wait for the initialization of a running agent ends with the notification of its waiters
 /// when no recorded result proves the outcome. A wait that the agent interrupted before it
-/// recorded a result ends as interrupted, and a wait whose notification is a read error that
-/// failed for a time ends with that error. Neither waits again, and neither is a constructor
+/// recorded a result ends as interrupted, and a wait whose notification is an error ends with
+/// that error. Neither waits again, and neither is a constructor
 /// success, also when the agent records a success after the interrupted wait ended.
 #[test]
 #[test_r::timeout("60s")]
@@ -1695,7 +1533,7 @@ async fn an_initialization_wait_without_a_recorded_result_ends_with_its_notifica
         .invocation_results
         .revert_generation();
 
-    let unavailable = WorkerExecutorError::oplog_read_unavailable("primary read timed out");
+    let unavailable = WorkerExecutorError::recovery_required("primary read timed out");
     let waiting = tokio::spawn(worker.clone().await_initialization());
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     worker.events().publish(Event::InvocationCompleted {
@@ -1769,76 +1607,6 @@ async fn an_initialization_wait_without_a_recorded_result_ends_with_its_notifica
         ),
         "the wait ends as interrupted: {interrupted:?}"
     );
-    resident.stop().await;
-}
-
-/// A waiter whose notification is a read error that failed for a time answers with a result that
-/// settled while it waited, and with the read error when no result settled.
-#[test]
-#[test_r::timeout("60s")]
-async fn a_classified_notification_gives_way_to_a_result_that_settled_during_the_wait() {
-    use crate::model::LookupResult;
-    use crate::services::events::Event;
-
-    let resident = ResidentWorker::start().await;
-    let worker = resident.worker.clone();
-    let tail = resident.oplog.current_oplog_index().await;
-    let generation = worker
-        .try_get_repaired_status()
-        .await
-        .unwrap()
-        .invocation_results
-        .revert_generation();
-    let unavailable = WorkerExecutorError::oplog_read_unavailable("primary read timed out");
-    let outcomes = futures::stream::iter([true, false])
-        .then(|settled| {
-            let worker = worker.clone();
-            let unavailable = unavailable.clone();
-            async move {
-                let key = InvocationId(uuid::Uuid::new_v4());
-                assert_eq!(
-                    worker.try_lookup_invocation_result(&key).await.unwrap(),
-                    LookupResult::New
-                );
-                let waiting = tokio::spawn({
-                    let worker = worker.clone();
-                    let subscription = worker.events().subscribe();
-                    async move { worker.wait_for_invocation_result(&key, subscription).await }
-                });
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                if settled {
-                    worker.hydrated_invocation_results.write().await.insert(
-                        key,
-                        InvocationResult::Cached {
-                            result: Ok(cached_output(7)),
-                        },
-                        generation,
-                        tail,
-                    );
-                }
-                worker.events().publish(Event::InvocationCompleted {
-                    agent_id: worker.agent_id(),
-                    idempotency_key: key,
-                    result: Box::new(Err(unavailable)),
-                });
-                (
-                    settled,
-                    within_five_seconds("the waiter must answer the notification", waiting)
-                        .await
-                        .unwrap(),
-                )
-            }
-        })
-        .collect::<Vec<_>>()
-        .await;
-    outcomes.into_iter().for_each(|(settled, outcome)| {
-        if settled {
-            assert_eq!(outcome, Ok(LookupResult::Complete(Ok(cached_output(7)))));
-        } else {
-            assert_eq!(outcome, Err(unavailable.clone()));
-        }
-    });
-    assert_eq!(resident.oplog.current_oplog_index().await, tail);
     resident.stop().await;
 }
 

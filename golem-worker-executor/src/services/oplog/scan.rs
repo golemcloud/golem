@@ -132,7 +132,7 @@ where
                     );
                     tokio::time::sleep(delay).await;
                 } else {
-                    return Err(WorkerExecutorError::oplog_read_unavailable(format!(
+                    return Err(WorkerExecutorError::recovery_required(format!(
                         "Indexed storage operation '{op_name}' failed for key '{target}' after {attempts} attempts: Transient storage error: {message}"
                     )));
                 }
@@ -150,7 +150,6 @@ where
 mod tests {
     use super::*;
     use golem_common::model::RetryConfig;
-    use golem_service_base::error::worker_executor::RecoveryCause;
     use std::sync::atomic::{AtomicU32, Ordering};
     use test_r::test;
 
@@ -182,13 +181,9 @@ mod tests {
             .await;
 
         let error = result.expect_err("an exhausted scan is not a page");
-        let WorkerExecutorError::RecoveryRequired { cause, details, .. } = &error else {
+        let WorkerExecutorError::RecoveryRequired { details, .. } = &error else {
             panic!("expected an unavailable read, got {error:?}");
         };
-        assert!(
-            matches!(cause, RecoveryCause::OplogReadUnavailable { .. }),
-            "{cause:?}"
-        );
         assert!(details.contains("prefix-7"), "{details}");
         assert!(details.contains("injected outage"), "{details}");
         assert_eq!(attempts.load(Ordering::SeqCst), 2);

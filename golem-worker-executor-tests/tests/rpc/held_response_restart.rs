@@ -201,7 +201,7 @@ impl Rpc for HoldResponseRpc {
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
         card: Option<ScopeCard>,
-    ) -> Result<SchemaValue, golem_worker_executor::services::rpc::RpcAwaitError> {
+    ) -> Result<SchemaValue, RpcError> {
         if method == "inc_by" {
             self.callee_callers
                 .lock()
@@ -254,7 +254,7 @@ impl Rpc for HoldResponseRpc {
         callee_caller: &Caller,
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
-    ) -> Result<(), golem_worker_executor::services::rpc::RpcAwaitError> {
+    ) -> Result<(), RpcError> {
         self.inner
             .invoke(
                 agent,

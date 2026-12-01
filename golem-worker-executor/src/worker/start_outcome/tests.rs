@@ -159,7 +159,10 @@ fn target_load_executor_errors_preserve_every_pending_update() {
         WorkerExecutorError::Interrupted {
             kind: InterruptKind::ShardLost,
         },
-        WorkerExecutorError::recovery_required_from("retry target load", OplogIndex::from_u64(5)),
+        WorkerExecutorError::RecoveryRequired {
+            retry_from: Some(OplogIndex::from_u64(5)),
+            details: "retry target load".to_string(),
+        },
         WorkerExecutorError::runtime("compile task panic"),
     ];
     let automatic = automatic_head();
@@ -428,7 +431,9 @@ fn code(cell: Cell) -> &'static str {
 /// `AfterReplay` (a filesystem failure after the replay, which passes in every column),
 /// `BlobStorageRefused` (a refused initial-file source at the update point),
 /// `InitialFileRefused` (a refused initial-file source that the start loads, which fails only a
-/// pending manual update, because only its start loads the files of the target).
+/// pending manual update, because only its start loads the files of the target), and
+/// `LoadLost` (a lost payload of the selected record, which only a snapshot-assisted attempt
+/// reports).
 #[test]
 fn the_outcome_table() {
     use StartProblem as Problem;
@@ -442,7 +447,7 @@ fn the_outcome_table() {
         Column::AssistedPromoted,
     ];
     let refused = FetchProblem::Refused(ComponentServiceRefusal::Unauthorized);
-    let table: [(Problem, [&str; 7]); 37] = [
+    let table: [(Problem, [&str; 7]); 38] = [
         (Problem::StaleSource, ["P", "P", "P", "P", "P", "F", "P"]),
         (Problem::TargetExecutor, ["P", "P", "P", "P", "P", "P", "P"]),
         (
@@ -515,6 +520,7 @@ fn the_outcome_table() {
             Problem::LoadUnavailable,
             ["P", "F", "V2", "P", "Fr", "F", "P"],
         ),
+        (Problem::LoadLost, ["P", "P", "P", "P", "P", "Fu", "P"]),
         (Problem::LoadFailed, ["R", "F", "V2", "P", "Fr", "Fi", "V2"]),
         (
             Problem::ManualLoadFailed,
@@ -668,7 +674,10 @@ fn each_raw_error_has_its_problem() {
         start_index: OplogIndex::from_u64(4),
     };
     let runtime = WorkerExecutorError::runtime("boom");
-    let recovery = WorkerExecutorError::recovery_required("again");
+    let recovery = WorkerExecutorError::RecoveryRequired {
+        retry_from: None,
+        details: "again".to_string(),
+    };
     let interrupted = WorkerExecutorError::Interrupted {
         kind: InterruptKind::Restart,
     };
@@ -861,24 +870,40 @@ fn each_raw_error_has_its_problem() {
     );
 }
 
-/// A failed stored read ends the start with its error from every step of the start that
-/// reads stored data, for every baseline and head: no record is skipped or rejected, no update
-/// fails and no invocation fails, because each of them would take the read error as an outcome
-/// or start the agent from another history. This holds for an oplog that fails, for a read
-/// that fails for a time, and for a read that fails for a time in the reason of a failed resume.
+/// An oplog that does not read ends the start with its error from every step of the start
+/// that reads it, for every baseline and head: no record is skipped or rejected, and no
+/// update fails, because each of them would start the agent from another history.
 #[test]
-fn a_failed_stored_read_fails_the_start_in_every_column() {
-    let permanent = WorkerExecutorError::oplog_failed(
+fn an_unreadable_oplog_fails_the_start_in_every_column() {
+    let unreadable = WorkerExecutorError::oplog_failed(
         agent_id(),
         "corrupt oplog data from archive layer 1: failed to decode compressed oplog chunk",
     );
-    let transient = WorkerExecutorError::oplog_read_unavailable(
-        "oplog data from application snapshot payload is unavailable: blob store timed out",
+    let failed =
+        SnapshotRecoveryResult::Failed(unreadable.clone(), crate::model::FailureProvenance::Host);
+    let unavailable = SnapshotRecoveryResult::Unavailable(
+        unreadable.clone(),
+        crate::model::FailureProvenance::Host,
     );
-    let reads = [
-        permanent,
-        transient.clone(),
-        WorkerExecutorError::failed_to_resume_worker(agent_id(), transient),
+    let lost = SnapshotRecoveryResult::Lost(unreadable.clone());
+    let unreadable_creation = creation(&unreadable);
+    let errors = [
+        RawStartError::Replay {
+            error: &unreadable,
+            diverged: false,
+            provenance: None,
+        },
+        RawStartError::Replay {
+            error: &unreadable,
+            diverged: true,
+            provenance: None,
+        },
+        RawStartError::Load(&failed),
+        RawStartError::Load(&unavailable),
+        RawStartError::Load(&lost),
+        RawStartError::Instantiation(&unreadable_creation),
+        RawStartError::TargetLoad(&unreadable),
+        RawStartError::TargetFetch(&unreadable),
     ];
     let assisted = Arc::new(assisted_head());
     let manual = Arc::new(manual_head());
@@ -897,74 +922,15 @@ fn a_failed_stored_read_fails_the_start_in_every_column() {
         ),
         (BaselineRole::AssistedPromoted, None),
     ];
-    let wrong = reads
-        .iter()
-        .flat_map(|read| {
-            let failed =
-                SnapshotRecoveryResult::Failed(read.clone(), crate::model::FailureProvenance::Host);
-            let unavailable = SnapshotRecoveryResult::Unavailable(
-                read.clone(),
-                crate::model::FailureProvenance::Host,
+    for (role, head) in &starts {
+        for (index, error) in errors.iter().enumerate() {
+            let action = decide_now(role, *head, *error);
+            assert!(
+                matches!(&action, StartAction::Error(error) if *error == unreadable),
+                "{role:?} with error {index}: {action:?}"
             );
-            let read_creation = creation(read);
-            let errors = [
-                RawStartError::Replay {
-                    error: read,
-                    diverged: false,
-                    provenance: None,
-                },
-                RawStartError::Replay {
-                    error: read,
-                    diverged: true,
-                    provenance: None,
-                },
-                RawStartError::Load(&failed),
-                RawStartError::Load(&unavailable),
-                RawStartError::Instantiation(&read_creation),
-                RawStartError::TargetLoad(read),
-                RawStartError::TargetFetch(read),
-            ];
-            starts
-                .iter()
-                .flat_map(|(role, head)| {
-                    errors
-                        .iter()
-                        .enumerate()
-                        .map(|(index, error)| (role, index, decide_now(role, *head, *error)))
-                        .collect::<Vec<_>>()
-                })
-                .filter(|(_, _, action)| {
-                    !matches!(action, StartAction::Error(passed) if passed == read)
-                })
-                .map(|(role, index, action)| format!("{read} / {role:?} / {index}: {action:?}"))
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
-    assert!(wrong.is_empty(), "{wrong:#?}");
-}
-
-/// Only a read that fails for a time is a failed stored read in the reason of a failed resume. A
-/// failed resume of an oplog that failed for good is an ordinary start failure: the automatic
-/// update fails with it.
-#[test]
-fn a_failed_resume_of_a_failed_oplog_fails_the_update() {
-    let wrapped = WorkerExecutorError::failed_to_resume_worker(
-        agent_id(),
-        WorkerExecutorError::oplog_failed(
-            agent_id(),
-            "corrupt oplog data from archive layer 1: failed to decode compressed oplog chunk",
-        ),
-    );
-    let action = decide_now(
-        &BaselineRole::ManualPromoted,
-        Some(&automatic_head()),
-        RawStartError::Replay {
-            error: &wrapped,
-            diverged: false,
-            provenance: None,
-        },
-    );
-    failed_entry(action);
+        }
+    }
 }
 
 fn decide_now(
@@ -1150,7 +1116,10 @@ fn a_retried_failure_and_a_lost_shard_write_no_failed_update() {
     let role = BaselineRole::AssistedPending(Arc::new(head.clone()));
     let transient = restore(RestoreClass::Transient);
     let quota = FilesystemError::AgentQuota(storage());
-    let recovery = WorkerExecutorError::recovery_required("again");
+    let recovery = WorkerExecutorError::RecoveryRequired {
+        retry_from: None,
+        details: "again".to_string(),
+    };
     let interrupted = WorkerExecutorError::Interrupted {
         kind: InterruptKind::Restart,
     };

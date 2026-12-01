@@ -24,9 +24,9 @@ use crate::durable_host::revision_update::UpdateStateError;
 use crate::model::{FailureProvenance, SnapshotReplayPurpose};
 use crate::services::agent_filesystem::{Error as FilesystemError, RestoreClass};
 use crate::services::agent_filesystem_snapshots::SnapshotsDisabled;
+use crate::worker::RetryDecision;
 use crate::worker::instance::{InstanceCreationFailure, InstanceCreationStage};
 use crate::worker::snapshot_selection::SourceFound;
-use crate::worker::{InvocationObservationFailure, RetryDecision};
 use golem_common::model::InterruptKind;
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::oplog::{
@@ -111,7 +111,7 @@ pub(crate) enum SnapshotRecoveryResult {
     /// failure came from.
     Unavailable(WorkerExecutorError, FailureProvenance),
     /// The payload of the application snapshot of the selected record of a snapshot-assisted
-    /// update is missing or does not decode, for good: the record is lost.
+    /// update is missing or does not decode: the record is lost.
     Lost(WorkerExecutorError),
     Retry(RetryDecision),
 }
@@ -480,18 +480,16 @@ enum StartProblem {
     /// start loads the files of a target; every other start loads the files of the revision that
     /// the agent runs.
     InitialFileRefused(BlobRefusal),
-    /// The oplog of the agent failed: it does not read or an archive layer did not store it. Or a
-    /// read of stored data failed for a time, also in the reason of a failed resume
-    /// ([`InvocationObservationFailure::stored_read`]). It is the row of every such error,
-    /// whatever the step of the start that read the data. No column records a failed update or a
-    /// failed invocation for it.
-    StoredRead,
+    /// The oplog of the agent failed: it does not read or an archive layer did not store it. It is
+    /// the row of every such error, whatever the
+    /// step of the start that read the oplog.
+    OplogFailed,
 }
 
 impl StartProblem {
     fn of(error: &RawStartError<'_>) -> Self {
-        if error.stored_read() {
-            return Self::StoredRead;
+        if error.oplog_failed() {
+            return Self::OplogFailed;
         }
         match error {
             RawStartError::StaleSource(_) => Self::StaleSource,
@@ -711,10 +709,9 @@ enum Cell {
 /// The outcome table. A cell that cannot occur passes the error.
 fn cell(column: Column, problem: StartProblem) -> Cell {
     use StartProblem as Problem;
-    // A failed stored read passes in every column. Skipping or rejecting the record, or failing
-    // the update, would take the read error as an outcome or start the agent from another
-    // history.
-    if problem == Problem::StoredRead {
+    // An oplog that failed fails the start in every column. Skipping or rejecting the
+    // record, or failing the update, would start the agent from another history.
+    if problem == Problem::OplogFailed {
         return Cell::Pass;
     }
     let fail = Cell::Fail(Failure::PLAIN);
@@ -953,7 +950,7 @@ fn problem_class(problem: StartProblem) -> UpdateFailureClass {
         | Problem::AgentFailed
         | Problem::ReplayError
         | Problem::AfterReplay
-        | Problem::StoredRead => Class::Operational,
+        | Problem::OplogFailed => Class::Operational,
         Problem::StaleSource
         | Problem::Disabled
         | Problem::Restore(_)
@@ -1123,13 +1120,12 @@ impl RawStartError<'_> {
         }
     }
 
-    /// Whether the start failed because the oplog of the agent failed, or because a read of
-    /// stored data failed for a time.
-    fn stored_read(&self) -> bool {
-        self.carried_error().is_some_and(|error| {
-            matches!(error, WorkerExecutorError::OplogFailed { .. })
-                || InvocationObservationFailure::is_stored_read(error)
-        })
+    /// Whether the start failed because the oplog of the agent failed.
+    fn oplog_failed(&self) -> bool {
+        matches!(
+            self.carried_error(),
+            Some(WorkerExecutorError::OplogFailed { .. })
+        )
     }
 
     /// The error of the problem as it is, for the recovery path: a filesystem failure as a

@@ -14,9 +14,8 @@
 
 //! These tests damage an oplog entry in the storage so that it does not decode, and drive the
 //! production call path that reads it. A read that does not decode fails for good. A guest read of
-//! the oplog of another agent, and an awaited RPC to an agent whose oplog does not read, fail only
-//! the call that made the read: the reader records the error as the result of that call and does
-//! not recover. The start of an agent that does not decode its
+//! the oplog of another agent fails only the call that made the read: the reader records the error
+//! as the result of that call and does not recover. The start of an agent that does not decode its
 //! own oplog fails that agent: the oplog gets one `Recovery` error and no other outcome, and the
 //! pending keyed invocation stays pending until a later start reads the oplog.
 
@@ -30,21 +29,17 @@ use golem_common::model::oplog::{
     AgentError, OplogEntry, OplogErrorKind, OplogIndex, PublicOplogEntry, PublicOplogEntryWithIndex,
 };
 use golem_common::model::{AgentId, AgentStatus, IdempotencyKey, OwnedAgentId};
-use golem_common::schema::SchemaValue;
 use golem_common::{agent_key, data_value};
-use golem_service_base::error::worker_executor::WorkerExecutorError;
-use golem_test_framework::dsl::{AgentResult, TestDsl};
+use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor::services::golem_config::OplogConfig;
 use golem_worker_executor::storage::indexed::sqlite::SqliteIndexedStorage;
 use golem_worker_executor::storage::indexed::{IndexedStorageLabelledApi, IndexedStorageNamespace};
 use golem_worker_executor_test_utils::{
-    FailingRpc, LastUniqueId, PrecompiledComponent, RecordingRpc, TestContext,
-    TestExecutorOverrides, WorkerExecutorTestDependencies, sqlite_storage_config,
-    start_with_overrides,
+    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
+    WorkerExecutorTestDependencies, sqlite_storage_config, start_with_overrides,
 };
 use pretty_assertions::assert_eq;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 
@@ -56,10 +51,6 @@ inherit_test_dep!(
 );
 inherit_test_dep!(
     #[tagged_as("host_api_tests")]
-    PrecompiledComponent
-);
-inherit_test_dep!(
-    #[tagged_as("agent_rpc_rust")]
     PrecompiledComponent
 );
 inherit_test_dep!(Tracing);
@@ -151,29 +142,6 @@ pub(crate) fn decoded_after(rows: &[(u64, Vec<u8>)], after: u64) -> Vec<(u64, Op
                 .unwrap_or_else(|error| panic!("stored oplog entry {index} must decode: {error}"));
             (*index, entry)
         })
-        .collect()
-}
-
-/// The entries among `entries` that record an outcome, cancel work or report a failure.
-pub(crate) fn outcome_entries(entries: &[(u64, OplogEntry)]) -> Vec<(u64, &OplogEntry)> {
-    entries
-        .iter()
-        .filter(|(_, entry)| {
-            matches!(
-                entry,
-                OplogEntry::Error { .. }
-                    | OplogEntry::AgentInvocationFinished { .. }
-                    | OplogEntry::AgentInvocationFailed { .. }
-                    | OplogEntry::AgentInvocationSettled { .. }
-                    | OplogEntry::CancelPendingInvocation { .. }
-                    | OplogEntry::Interrupted { .. }
-                    | OplogEntry::Exited { .. }
-                    | OplogEntry::End { .. }
-                    | OplogEntry::Cancelled { .. }
-                    | OplogEntry::StreamTerminal { .. }
-            )
-        })
-        .map(|(index, entry)| (*index, entry))
         .collect()
 }
 
@@ -443,368 +411,6 @@ async fn a_guest_read_of_an_unreadable_foreign_oplog_is_the_error_of_the_call(
         })
         .await?;
     assert_eq!(target_rows.rows().await?, corrupt_rows);
-    Ok(())
-}
-
-const INVOKE_AND_AWAIT: &str = "golem::rpc::wasm-rpc::invoke_and_await";
-const INVOKE: &str = "golem::rpc::wasm-rpc::invoke";
-
-/// The case of `RpcCallOutcome::Ok` in the `agent_rpc_rust` component.
-const RPC_CALL_OK: u32 = 0;
-/// The case of `RpcCallOutcome::RemoteInternalError` in the `agent_rpc_rust` component.
-const RPC_CALL_REMOTE_INTERNAL_ERROR: u32 = 4;
-
-/// The case of the `RpcCallOutcome` that `try_call_counter` returns, with its debug text.
-fn rpc_call_outcome(result: &AgentResult) -> (u32, String) {
-    match result.value() {
-        Some(SchemaValue::Variant(value)) => (value.case, format!("{value:?}")),
-        other => panic!("try_call_counter must return an RpcCallOutcome: {other:?}"),
-    }
-}
-
-/// Agent A awaits a scalar RPC to agent B, and entry 2 of B has a version byte that no reader
-/// knows. The start of B reads the entry while the call waits, so the call gets the read error of
-/// B's history. That error is the failure of the call: A dispatches the call one time, records
-/// one `End` with the failure that names B, the entry and the version byte, and returns it to the
-/// guest. A does not retry the call, does not recover and answers a further call.
-#[test]
-#[timeout("4m")]
-#[tracing::instrument]
-async fn an_awaited_rpc_to_an_agent_whose_oplog_does_not_read_is_the_failure_of_the_call(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let dispatches = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let overrides = TestExecutorOverrides {
-        wrap_rpc: Some(Arc::new({
-            let dispatches = dispatches.clone();
-            move |rpc| Arc::new(RecordingRpc::new(rpc, "inc_by", dispatches.clone()))
-        })),
-        ..overrides()
-    };
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_rpc_rust)
-        .store()
-        .await?;
-    let caller = agent_key!("RpcAuthTester", "unreadable-rpc-caller");
-    let caller_id = executor.start_agent(&component.id, caller.clone()).await?;
-    let target_id = crate::agent::keyed_agent_id(
-        component.environment_id,
-        &agent_key!("RpcCounter", "unreadable-rpc-target"),
-    );
-    let healthy = executor
-        .invoke_and_await_agent(
-            &component,
-            &caller,
-            "try_call_counter",
-            data_value!("unreadable-rpc-target"),
-        )
-        .await?;
-    assert_eq!(rpc_call_outcome(&healthy).0, RPC_CALL_OK, "{healthy:?}");
-    futures::try_join!(
-        executor.wait_for_status(&caller_id, AgentStatus::Idle, Duration::from_secs(30)),
-        executor.wait_for_status(&target_id, AgentStatus::Idle, Duration::from_secs(30)),
-    )?;
-    let caller_end = OplogIndex::from_u64(executor.get_oplog_last_index(&caller_id).await?);
-    executor.release().await?;
-
-    StoredOplogRows::open(deps, &context, &target_id)
-        .await?
-        .make_unreadable(2)
-        .await?;
-    dispatches.lock().unwrap().clear();
-
-    let executor = start_with_overrides(deps, &context, overrides).await?;
-    // A caller that retries the call or recovers and calls again does not complete in time.
-    let failed = tokio::time::timeout(
-        Duration::from_secs(60),
-        executor.invoke_and_await_agent(
-            &component,
-            &caller,
-            "try_call_counter",
-            data_value!("unreadable-rpc-target"),
-        ),
-    )
-    .await
-    .map_err(|_| {
-        anyhow::anyhow!(
-            "the caller did not complete the call: {} dispatches, {} loads",
-            dispatches.lock().unwrap().len(),
-            executor.instance_load_count(&caller_id.agent_id)
-        )
-    })??;
-    let (case, text) = rpc_call_outcome(&failed);
-    assert_eq!(case, RPC_CALL_REMOTE_INTERNAL_ERROR, "{text}");
-    let target_text = as_debug_text(&format!("The oplog of {} failed", target_id.agent_id));
-    assert!(
-        text.contains(&target_text)
-            && text.contains("entry 2")
-            && text.contains(&format!("unknown serialization version: {UNKNOWN_VERSION}")),
-        "the call failure must name {target_text}, entry 2 and version {UNKNOWN_VERSION}: {text}"
-    );
-    assert_eq!(
-        dispatches.lock().unwrap().len(),
-        1,
-        "the failed call must be dispatched one time"
-    );
-    assert_eq!(
-        executor.instance_load_count(&caller_id.agent_id),
-        1,
-        "the caller must not recover because of the failed read"
-    );
-    let oplog = executor.get_oplog(&caller_id, OplogIndex::INITIAL).await?;
-    let calls = host_calls(&oplog, INVOKE_AND_AWAIT, caller_end);
-    assert!(
-        matches!(calls.as_slice(), [(_, true)]),
-        "the failed call must be one call with its End: {calls:?}"
-    );
-    let failures = oplog
-        .iter()
-        .filter(|entry| entry.oplog_index > caller_end)
-        .filter(|entry| {
-            matches!(
-                entry.entry,
-                PublicOplogEntry::Error(_) | PublicOplogEntry::AgentInvocationFailed(_)
-            )
-        })
-        .collect::<Vec<_>>();
-    assert!(
-        failures.is_empty(),
-        "the caller must record the failed read as a call result, not as a failure: {failures:?}"
-    );
-
-    // The caller answers a further call.
-    let further = executor
-        .invoke_and_await_agent(
-            &component,
-            &caller,
-            "try_call_counter",
-            data_value!("healthy-rpc-target"),
-        )
-        .await?;
-    assert_eq!(rpc_call_outcome(&further).0, RPC_CALL_OK, "{further:?}");
-    Ok(())
-}
-
-/// Agent A starts an asynchronous RPC to agent B and awaits it with `future-invoke-result.get`.
-/// Entry 2 of B has a version byte that no reader knows, so the call gets the read error of B's
-/// history. `get` keeps that error a failure of the call: A dispatches the call one time and
-/// records one `End` with the failure that names B, the entry and the version byte. The guest
-/// unwraps the result, so the invocation of A fails.
-#[test]
-#[timeout("4m")]
-#[tracing::instrument]
-async fn a_future_get_of_an_rpc_to_an_agent_whose_oplog_does_not_read_is_the_failure_of_the_call(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let dispatches = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let overrides = TestExecutorOverrides {
-        wrap_rpc: Some(Arc::new({
-            let dispatches = dispatches.clone();
-            move |rpc| {
-                Arc::new(RecordingRpc::new(
-                    rpc,
-                    "inc_after_promise",
-                    dispatches.clone(),
-                ))
-            }
-        })),
-        ..overrides()
-    };
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_rpc_rust)
-        .store()
-        .await?;
-    let target_name = "unreadable-future-target";
-    let target = agent_key!("RpcBlockingCounter", target_name);
-    let target_id = executor.start_agent(&component.id, target.clone()).await?;
-    let promise = executor
-        .invoke_and_await_agent(&component, &target, "create_promise", data_value!())
-        .await?
-        .into_typed::<golem_common::model::PromiseId>()?;
-    executor
-        .complete_promise(&context.default_environment_id, &promise, vec![])
-        .await?;
-    let caller = agent_key!("CancelTester", "unreadable-future-caller");
-    let caller_id = executor.start_agent(&component.id, caller.clone()).await?;
-    let healthy = executor
-        .invoke_and_await_agent(
-            &component,
-            &caller,
-            "await_counter",
-            data_value!(target_name, promise.clone(), true),
-        )
-        .await?
-        .into_typed::<u64>()?;
-    assert_eq!(healthy, 7);
-    futures::try_join!(
-        executor.wait_for_status(&caller_id, AgentStatus::Idle, Duration::from_secs(30)),
-        executor.wait_for_status(&target_id, AgentStatus::Idle, Duration::from_secs(30)),
-    )?;
-    let caller_end = OplogIndex::from_u64(executor.get_oplog_last_index(&caller_id).await?);
-    executor.release().await?;
-
-    StoredOplogRows::open(deps, &context, &target_id)
-        .await?
-        .make_unreadable(2)
-        .await?;
-    dispatches.lock().unwrap().clear();
-
-    let executor = start_with_overrides(deps, &context, overrides).await?;
-    // A `get` that retries the call or a caller that recovers does not finish in time.
-    let failed = tokio::time::timeout(
-        Duration::from_secs(60),
-        executor.invoke_and_await_agent(
-            &component,
-            &caller,
-            "await_counter",
-            data_value!(target_name, promise, true),
-        ),
-    )
-    .await
-    .map_err(|_| {
-        anyhow::anyhow!(
-            "the caller did not finish the call: {} dispatches, {} loads",
-            dispatches.lock().unwrap().len(),
-            executor.instance_load_count(&caller_id.agent_id)
-        )
-    })?;
-    assert!(
-        failed.is_err(),
-        "the guest unwraps the failed call, so the invocation fails: {failed:?}"
-    );
-    assert_eq!(
-        dispatches.lock().unwrap().len(),
-        1,
-        "the failed call must be dispatched one time"
-    );
-    let oplog = executor.get_oplog(&caller_id, OplogIndex::INITIAL).await?;
-    let calls = host_calls(&oplog, INVOKE_AND_AWAIT, caller_end);
-    assert!(
-        matches!(calls.as_slice(), [(_, true)]),
-        "the failed call must be one call with its End: {calls:?}"
-    );
-    let (start, _) = calls[0];
-    let end = oplog
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::End(end) if end.start_index == start => Some(format!("{end:?}")),
-            _ => None,
-        })
-        .expect("the call has its End");
-    let target_text = as_debug_text(&format!("The oplog of {} failed", target_id.agent_id));
-    assert!(
-        end.contains(&target_text)
-            && end.contains("entry 2")
-            && end.contains(&format!("unknown serialization version: {UNKNOWN_VERSION}")),
-        "the End must record the call failure that names {target_text}, entry 2 and version \
-         {UNKNOWN_VERSION}: {end}"
-    );
-    Ok(())
-}
-
-/// Agent A starts a fire-and-forget RPC to agent B, and the read of B's stored history fails for
-/// good. That failure is the failure of the call, as for an awaited call: A dispatches the call one
-/// time and records one `End` with the failure that names B. The guest unwraps the result, so the
-/// invocation of A fails.
-#[test]
-#[timeout("4m")]
-#[tracing::instrument]
-async fn a_fire_and_forget_rpc_to_an_agent_whose_oplog_does_not_read_is_the_failure_of_the_call(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let target_name = "unreadable-trigger-target";
-    let target_id = crate::agent::keyed_agent_id(
-        context.default_environment_id,
-        &agent_key!("RpcCounter", target_name),
-    );
-    let target_text = format!("The oplog of {} failed", target_id.agent_id);
-    let dispatches = Arc::new(AtomicUsize::new(0));
-    let overrides = TestExecutorOverrides {
-        wrap_rpc: Some(Arc::new({
-            let dispatches = dispatches.clone();
-            let error = WorkerExecutorError::oplog_failed(
-                target_id.agent_id,
-                format!("{target_text}: entry 2: unknown serialization version: {UNKNOWN_VERSION}"),
-            );
-            move |rpc| {
-                Arc::new(FailingRpc::failing_invoke(
-                    rpc,
-                    error.clone(),
-                    dispatches.clone(),
-                ))
-            }
-        })),
-        ..overrides()
-    };
-    let executor = start_with_overrides(deps, &context, overrides).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_rpc_rust)
-        .store()
-        .await?;
-    let caller = agent_key!("CancelTester", "unreadable-trigger-caller");
-    let caller_id = executor.start_agent(&component.id, caller.clone()).await?;
-    let caller_end = OplogIndex::from_u64(executor.get_oplog_last_index(&caller_id).await?);
-
-    // A caller that retries the call or recovers and calls again does not finish in time.
-    let failed = tokio::time::timeout(
-        Duration::from_secs(60),
-        executor.invoke_and_await_agent(
-            &component,
-            &caller,
-            "inc_after_stdout",
-            data_value!(target_name, "invoke"),
-        ),
-    )
-    .await
-    .map_err(|_| {
-        anyhow::anyhow!(
-            "the caller did not finish the call: {} dispatches, {} loads",
-            dispatches.load(Ordering::SeqCst),
-            executor.instance_load_count(&caller_id.agent_id)
-        )
-    })?;
-
-    assert!(
-        failed.is_err(),
-        "the guest unwraps the failed call, so the invocation fails: {failed:?}"
-    );
-    assert_eq!(
-        dispatches.load(Ordering::SeqCst),
-        1,
-        "the failed call must be dispatched one time"
-    );
-    let oplog = executor.get_oplog(&caller_id, OplogIndex::INITIAL).await?;
-    let calls = host_calls(&oplog, INVOKE, caller_end);
-    assert!(
-        matches!(calls.as_slice(), [(_, true)]),
-        "the failed call must be one call with its End: {calls:?}"
-    );
-    let (start, _) = calls[0];
-    let end = oplog
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::End(end) if end.start_index == start => Some(format!("{end:?}")),
-            _ => None,
-        })
-        .expect("the call has its End");
-    assert!(
-        end.contains(&as_debug_text(&target_text)),
-        "the End must record the call failure that names the target: {end}"
-    );
     Ok(())
 }
 
