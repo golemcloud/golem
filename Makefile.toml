@@ -3331,7 +3331,7 @@ end
 description = "Prepares the Python SDK runtime and bindings in sdks/python/target/prepared"
 script_runner = "@duckscript"
 script = '''
-rev = set cad25eefaa090c158bca5ba5882c389eade4bcac
+rev = set 40a55480e0ab8e9aaef8e05ffed27da7af773326
 tools = set sdks/python/target/tools
 exec --fail-on-error cargo install --locked --git https://github.com/golemcloud/componentize-py --rev ${rev} --root ${tools} componentize-py
 rm -r sdks/python/target/prepared

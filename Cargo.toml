@@ -50,7 +50,7 @@ print_stderr = "deny"
 license-file = "LICENSE"
 
 [workspace.dependencies]
-componentize-py = { git = "https://github.com/golemcloud/componentize-py", rev = "cad25eefaa090c158bca5ba5882c389eade4bcac", default-features = false }
+componentize-py = { git = "https://github.com/golemcloud/componentize-py", rev = "40a55480e0ab8e9aaef8e05ffed27da7af773326", default-features = false }
 golem-a2a = { version = "=0.0.0", path = "golem-a2a" }
 golem-api-grpc = { version = "=0.0.0", path = "golem-api-grpc" }
 golem-async-trait = { version = "=0.0.0", path = "golem-async-trait" }
