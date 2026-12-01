@@ -1660,7 +1660,7 @@ fn guest_decode_unstructured_binary(value : @model.SchemaValue) -> UnstructuredB
                 ));
                 writer.dedent();
                 writer.line("}");
-                writer.line(format!("{decode} catch {{"));
+                writer.line(format!("try {{ {decode} }} catch {{"));
                 writer.indent();
                 writer.line(format!(
                     "error => raise @common.AgentError::InvalidType({} + repr(error))",
