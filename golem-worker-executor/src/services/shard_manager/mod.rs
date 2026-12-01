@@ -585,6 +585,18 @@ impl GrpcShardManagerService {
             ));
         }
 
+        // Started here rather than by the caller because this is the first
+        // point at which a lease exists, and started unconditionally so that a
+        // graceful shutdown always deregisters (a termination signal trips the
+        // same token). This includes the stop after an issuer mismatch below,
+        // which would otherwise leave the granted lease on the manager. A grant
+        // with no expiry parks the loop on its shutdown arm and issues no RPCs
+        // at all.
+        let cadence = renewal_interval_for(Some(registration.lease.expires_at), Instant::now());
+        record_shard_lease_metrics_started();
+        self.record_granted(cadence);
+        self.start_renewal_loop(cadence);
+
         let pinned = self
             .golem_issuer
             .get_or_init(|| registration.golem_issuer.clone());
@@ -598,16 +610,6 @@ impl GrpcShardManagerService {
             self.shutdown.cancel();
             return Err(error);
         }
-
-        // Started here rather than by the caller because this is the first
-        // point at which a lease exists, and started unconditionally so that a
-        // graceful shutdown always deregisters (a termination signal trips the
-        // same token). A grant with no expiry parks the loop on its shutdown arm
-        // and issues no RPCs at all.
-        let cadence = renewal_interval_for(Some(registration.lease.expires_at), Instant::now());
-        record_shard_lease_metrics_started();
-        self.record_granted(cadence);
-        self.start_renewal_loop(cadence);
 
         Ok((number_of_shards, registration.lease))
     }

@@ -395,7 +395,7 @@ async fn registration_compares_an_issuer_supplied_by_the_embedder() {
         let shutdown = Shutdown::new();
         let shard_service = Arc::new(ShardServiceDefault::new());
         let service = GrpcShardManagerService::new(
-            mock,
+            mock.clone(),
             shard_service.clone(),
             shutdown.clone(),
             config.golem_issuer.clone(),
@@ -418,6 +418,8 @@ async fn registration_compares_an_issuer_supplied_by_the_embedder() {
         shutdown
             .cancel_and_wait_for_tracked(Duration::from_secs(1))
             .await;
+        // The manager granted a lease either way, so the stop hands it back.
+        assert_eq!(mock.deregister_calls().len(), 1);
     }
 }
 

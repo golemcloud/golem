@@ -1774,11 +1774,25 @@ pub async fn run(
         let registry_service = Arc::new(GrpcRegistryService::new(
             &shard_manager_config.registry_service,
         ));
+        // Retried until the registry answers: shard placement does not need the registry, so a
+        // registry outage must not stop a leader. Each attempt has the registry client's own
+        // retries; a failed task, such as a lost leadership lease, still ends the wait.
         let golem_issuer = unless_a_task_fails(join_set, async {
-            registry_service
-                .get_golem_issuer()
-                .await
-                .context("Failed to get the installation's Golem issuer from the registry service")
+            let mut delay = Duration::from_millis(100);
+            loop {
+                match registry_service.get_golem_issuer().await {
+                    Ok(golem_issuer) => return anyhow::Ok(golem_issuer),
+                    Err(error) => {
+                        warn!(
+                            %error,
+                            retry_in_ms = delay.as_millis(),
+                            "Failed to get the installation's Golem issuer from the registry service"
+                        );
+                        tokio::time::sleep(delay).await;
+                        delay = (delay * 2).min(Duration::from_secs(5));
+                    }
+                }
+            }
         })
         .await?;
 

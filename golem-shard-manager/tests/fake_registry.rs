@@ -21,6 +21,7 @@ use golem_api_grpc::proto::golem::registry::v1::{
 use golem_service_base::clients::registry::GrpcRegistryServiceConfig;
 use prost::Message;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 const GOLEM_ISSUER: &str = "https://issuer.golem-test.example";
 
@@ -33,27 +34,49 @@ pub fn config() -> GrpcRegistryServiceConfig {
     }
 }
 
+/// The configuration of a registry that refuses connections until `delay` has passed, as a
+/// registry that is still starting, and then answers like [`config`].
+pub fn config_answering_after(delay: Duration) -> GrpcRegistryServiceConfig {
+    // Bound and released to find a free port; nothing listens on it until the delay ends.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    std::thread::spawn(move || {
+        std::thread::sleep(delay);
+        serve(std::net::TcpListener::bind(("127.0.0.1", port)).unwrap());
+    });
+    GrpcRegistryServiceConfig {
+        host: "127.0.0.1".to_string(),
+        port,
+        ..GrpcRegistryServiceConfig::default()
+    }
+}
+
 /// Started once per process, on its own thread and runtime, so that it outlives the runtime of
 /// the test that first asks for it.
 fn port() -> u16 {
     static PORT: OnceLock<u16> = OnceLock::new();
     *PORT.get_or_init(|| {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
-        std::thread::spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(async move {
-                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-                    let app = axum::Router::new().fallback(answer);
-                    axum::serve(listener, app).await.unwrap();
-                });
-        });
+        std::thread::spawn(move || serve(listener));
         port
     })
+}
+
+fn serve(listener: std::net::TcpListener) {
+    listener.set_nonblocking(true).unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let app = axum::Router::new().fallback(answer);
+            axum::serve(listener, app).await.unwrap();
+        });
 }
 
 async fn answer(uri: axum::http::Uri) -> axum::http::Response<axum::body::Body> {

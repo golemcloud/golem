@@ -442,6 +442,38 @@ async fn only_a_started_leader_is_marked_ready(etcd: &Arc<DockerEtcd>) {
     standby.abort();
 }
 
+#[test]
+#[tracing::instrument(skip_all)]
+// Shard placement does not need the registry, so a leader whose registry is still starting waits
+// for the installation's issuer instead of giving up and leaving the cluster without a leader.
+async fn a_leader_waits_for_the_registry_before_it_serves(etcd: &Arc<DockerEtcd>) {
+    wipe_state(etcd).await;
+    // Longer than the registry client's own retries on an unavailable registry.
+    let registry_delay = Duration::from_secs(4);
+    let config = ShardManagerConfig {
+        registry_service: crate::fake_registry::config_answering_after(registry_delay),
+        ..distributed_config(etcd)
+    };
+    let (leader, mut leader_ports) = spawn_replica(config, CancellationToken::new());
+
+    tokio::time::sleep(registry_delay - Duration::from_secs(1)).await;
+    assert!(
+        !leader.is_finished(),
+        "A leader whose registry is not yet available keeps waiting for it"
+    );
+    assert!(
+        leader_ports.try_recv().is_err(),
+        "A leader does not finish its startup before the registry answers"
+    );
+
+    timeout(STARTUP_TIMEOUT, leader_ports)
+        .await
+        .expect("The leader should finish starting once the registry answers")
+        .expect("The leader's startup should report its ports");
+
+    leader.abort();
+}
+
 const IS_SERVING_METRIC: &str = "golem_shard_manager_is_serving";
 
 /// The current reading of a gauge on the process-wide default registry, or `None` while it has
