@@ -7368,15 +7368,18 @@ components:
       type: object
       title: PluginInstallationDescription
       required:
-      - environmentPluginGrantId
+      - installationId
+      - installationName
       - pluginPriority
       - pluginName
       - pluginVersion
       - parameters
       properties:
-        environmentPluginGrantId:
+        installationId:
           type: string
           format: uuid
+        installationName:
+          type: string
         pluginPriority:
           type: integer
           format: int32

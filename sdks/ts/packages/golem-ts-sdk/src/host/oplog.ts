@@ -146,7 +146,7 @@ export type OplogEntry = OplogTypes.OplogEntry;
 
 // Enriched types containing UUID-based fields
 
-export type EnvironmentPluginGrantId = {
+export type PluginInstallationId = {
   uuid: Uuid;
 };
 

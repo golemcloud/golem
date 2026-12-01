@@ -43,7 +43,6 @@ use golem_common::model::component::{
     ToolDeploymentConfigUpdate, ToolProvisionConfigCreation, ToolProvisionConfigUpdate,
 };
 use golem_common::model::diff::{self, AgentFileDiff, AgentTypeProvisionConfigDiff};
-use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
 use golem_common::model::optional_field_update::OptionalFieldUpdate;
 use golem_common::model::tool::ToolName;
 use golem_common::model::tool_middleware::{ToolMiddlewareDeploymentMetadata, ToolMiddlewareName};
@@ -887,28 +886,47 @@ impl<'a> ComponentStager<'a> {
         {
             let current_provision = current.get(name).map(|metadata| &metadata.provision);
             let resolved_plugins = self.resolve_plugins(&config.plugins)?;
-            let current_plugin_ids = current_provision
+            let current_plugins = current_provision
                 .into_iter()
                 .flat_map(|provision| &provision.plugins)
-                .map(|plugin| plugin.environment_plugin_grant_id)
-                .collect::<BTreeSet<_>>();
-            let new_plugin_ids = resolved_plugins
-                .iter()
-                .map(|plugin| plugin.environment_plugin_grant_id)
-                .collect::<BTreeSet<_>>();
-            let mut plugin_updates = current_plugin_ids
-                .difference(&new_plugin_ids)
-                .map(|id| {
-                    PluginInstallationAction::Uninstall(PluginUninstallation {
-                        environment_plugin_grant_id: *id,
-                    })
-                })
-                .collect::<Vec<_>>();
-            plugin_updates.extend(
-                resolved_plugins
-                    .into_iter()
-                    .map(PluginInstallationAction::Install),
-            );
+                .map(|plugin| (plugin.installation_name.as_str(), plugin))
+                .collect::<BTreeMap<_, _>>();
+            let mut plugin_updates = Vec::new();
+            for (name, current) in &current_plugins {
+                if !resolved_plugins.iter().any(|plugin| {
+                    plugin.installation_name == *name
+                        && plugin.environment_plugin_grant_id == current.environment_plugin_grant_id
+                }) {
+                    plugin_updates.push(PluginInstallationAction::Uninstall(
+                        PluginUninstallation {
+                            installation_name: (*name).to_string(),
+                        },
+                    ));
+                }
+            }
+            for plugin in resolved_plugins {
+                match current_plugins.get(plugin.installation_name.as_str()) {
+                    Some(current)
+                        if current.environment_plugin_grant_id
+                            == plugin.environment_plugin_grant_id =>
+                    {
+                        let new_priority =
+                            (current.priority != plugin.priority).then_some(plugin.priority);
+                        let new_parameters =
+                            (current.parameters != plugin.parameters).then_some(plugin.parameters);
+                        if new_priority.is_some() || new_parameters.is_some() {
+                            plugin_updates.push(PluginInstallationAction::Update(
+                                PluginInstallationUpdate {
+                                    installation_name: plugin.installation_name,
+                                    new_priority,
+                                    new_parameters,
+                                },
+                            ));
+                        }
+                    }
+                    _ => plugin_updates.push(PluginInstallationAction::Install(plugin)),
+                }
+            }
             let files_to_remove = changed_files
                 .removed_per_tool_middleware
                 .get(name)
@@ -1023,8 +1041,8 @@ impl<'a> ComponentStager<'a> {
                         ));
                     }
                     diff::BTreeMapDiffValue::Update(diff::DiffForHashOf::ValueDiff { diff }) => (
-                        self.plugin_updates_for_tool_change(
-                            &tool_name,
+                        Self::plugin_updates_for_change(
+                            tool_name.as_str(),
                             &diff.plugin_changes,
                             &resolved_plugins,
                         )?,
@@ -1103,6 +1121,7 @@ impl<'a> ComponentStager<'a> {
                     )
                 })?;
                 Ok(PluginInstallation {
+                    installation_name: p.installation_name.clone(),
                     environment_plugin_grant_id: grant.id,
                     priority: PluginPriority(idx as i32),
                     parameters: p
@@ -1494,52 +1513,42 @@ impl<'a> ComponentStager<'a> {
         }
     }
 
-    fn plugin_updates_for_tool_change(
-        &self,
-        tool_name: &ToolName,
-        plugin_changes: &diff::BTreeMapDiff<uuid::Uuid, diff::PluginInstallation>,
+    fn plugin_updates_for_change(
+        owner_name: &str,
+        plugin_changes: &diff::BTreeMapDiff<String, diff::PluginInstallation>,
         plugin_installations: &[PluginInstallation],
     ) -> anyhow::Result<Vec<PluginInstallationAction>> {
-        let resolved_by_grant = plugin_installations
-            .iter()
-            .map(|plugin| (plugin.environment_plugin_grant_id.0, plugin))
-            .collect::<HashMap<_, _>>();
-        plugin_changes
-            .iter()
-            .map(|(grant_id, change)| match change {
-                diff::BTreeMapDiffValue::Create => resolved_by_grant
-                    .get(grant_id)
-                    .map(|plugin| PluginInstallationAction::Install((*plugin).clone()))
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "Missing resolved plugin grant {} for tool {}",
-                            grant_id,
-                            tool_name.as_str().log_color_highlight()
-                        )
-                    }),
-                diff::BTreeMapDiffValue::Delete => {
-                    Ok(PluginInstallationAction::Uninstall(PluginUninstallation {
-                        environment_plugin_grant_id: EnvironmentPluginGrantId(*grant_id),
-                    }))
+        let mut updates = Vec::new();
+        for (name, change) in plugin_changes.iter() {
+            let uninstall = || {
+                PluginInstallationAction::Uninstall(PluginUninstallation {
+                    installation_name: name.clone(),
+                })
+            };
+            if matches!(change, diff::BTreeMapDiffValue::Delete) {
+                updates.push(uninstall());
+                continue;
+            }
+            let plugin = plugin_installations
+                .iter()
+                .find(|plugin| &plugin.installation_name == name)
+                .ok_or_else(|| {
+                    anyhow!("Missing resolved plugin installation {name} for {owner_name}")
+                })?;
+            if let diff::BTreeMapDiffValue::Update(diff) = change {
+                if !diff.grant_changed {
+                    updates.push(PluginInstallationAction::Update(PluginInstallationUpdate {
+                        installation_name: name.clone(),
+                        new_priority: diff.priority_changed.then_some(plugin.priority),
+                        new_parameters: diff.parameters_changed.then(|| plugin.parameters.clone()),
+                    }));
+                    continue;
                 }
-                diff::BTreeMapDiffValue::Update(plugin_diff) => {
-                    let plugin = resolved_by_grant.get(grant_id).ok_or_else(|| {
-                        anyhow!(
-                            "Missing resolved plugin grant {} for tool {}",
-                            grant_id,
-                            tool_name.as_str().log_color_highlight()
-                        )
-                    })?;
-                    Ok(PluginInstallationAction::Update(PluginInstallationUpdate {
-                        environment_plugin_grant_id: plugin.environment_plugin_grant_id,
-                        new_priority: plugin_diff.priority_changed.then_some(plugin.priority),
-                        new_parameters: plugin_diff
-                            .parameters_changed
-                            .then(|| plugin.parameters.clone()),
-                    }))
-                }
-            })
-            .collect()
+                updates.push(uninstall());
+            }
+            updates.push(PluginInstallationAction::Install(plugin.clone()));
+        }
+        Ok(updates)
     }
 
     fn plugin_updates_for_agent(
@@ -1573,42 +1582,7 @@ impl<'a> ComponentStager<'a> {
                 name.0.log_color_highlight()
             )),
             diff::BTreeMapDiffValue::Update(diff::DiffForHashOf::ValueDiff { diff }) => {
-                if diff.plugin_changes.is_empty() {
-                    return Ok(Vec::new());
-                }
-
-                let resolved_by_grant: HashMap<uuid::Uuid, &PluginInstallation> =
-                    plugin_installations
-                        .iter()
-                        .map(|p| (p.environment_plugin_grant_id.0, p))
-                        .collect();
-                Ok(diff
-                    .plugin_changes
-                    .iter()
-                    .filter_map(|(grant_id, change)| match change {
-                        diff::BTreeMapDiffValue::Create => resolved_by_grant
-                            .get(grant_id)
-                            .map(|&p| PluginInstallationAction::Install(p.clone())),
-                        diff::BTreeMapDiffValue::Delete => {
-                            Some(PluginInstallationAction::Uninstall(PluginUninstallation {
-                                environment_plugin_grant_id: EnvironmentPluginGrantId(*grant_id),
-                            }))
-                        }
-                        diff::BTreeMapDiffValue::Update(plugin_diff) => {
-                            resolved_by_grant.get(grant_id).map(|&p| {
-                                PluginInstallationAction::Update(PluginInstallationUpdate {
-                                    environment_plugin_grant_id: p.environment_plugin_grant_id,
-                                    new_priority: plugin_diff
-                                        .priority_changed
-                                        .then_some(p.priority),
-                                    new_parameters: plugin_diff
-                                        .parameters_changed
-                                        .then_some(p.parameters.clone()),
-                                })
-                            })
-                        }
-                    })
-                    .collect())
+                Self::plugin_updates_for_change(&name.0, &diff.plugin_changes, plugin_installations)
             }
         }
     }
@@ -1676,6 +1650,7 @@ fn content_changed_tool_file_paths(diff: &diff::ToolDeploymentConfigDiff) -> BTr
 mod tests {
     use super::*;
     use golem_common::model::diff::Hash;
+    use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
     use std::path::Path;
     use test_r::test;
 
@@ -1747,6 +1722,7 @@ mod tests {
 
     fn plugin_installation(grant_id: uuid::Uuid) -> PluginInstallation {
         PluginInstallation {
+            installation_name: grant_id.to_string(),
             environment_plugin_grant_id: EnvironmentPluginGrantId(grant_id),
             priority: PluginPriority(10),
             parameters: BTreeMap::from([("key".to_string(), "value".to_string())]),
@@ -1977,15 +1953,18 @@ mod tests {
         let update_grant_id = uuid::Uuid::from_u128(3);
 
         let mut agent_diff = empty_agent_diff();
-        agent_diff
-            .plugin_changes
-            .insert(install_grant_id, diff::BTreeMapDiffValue::Create);
-        agent_diff
-            .plugin_changes
-            .insert(uninstall_grant_id, diff::BTreeMapDiffValue::Delete);
         agent_diff.plugin_changes.insert(
-            update_grant_id,
+            install_grant_id.to_string(),
+            diff::BTreeMapDiffValue::Create,
+        );
+        agent_diff.plugin_changes.insert(
+            uninstall_grant_id.to_string(),
+            diff::BTreeMapDiffValue::Delete,
+        );
+        agent_diff.plugin_changes.insert(
+            update_grant_id.to_string(),
             diff::BTreeMapDiffValue::Update(diff::PluginInstallationDiff {
+                grant_changed: false,
                 priority_changed: true,
                 parameters_changed: true,
             }),
@@ -2013,12 +1992,12 @@ mod tests {
         assert!(matches!(
             &updates[1],
             PluginInstallationAction::Uninstall(plugin)
-                if plugin.environment_plugin_grant_id == EnvironmentPluginGrantId(uninstall_grant_id)
+                if plugin.installation_name == uninstall_grant_id.to_string()
         ));
         assert!(matches!(
             &updates[2],
             PluginInstallationAction::Update(plugin)
-                if plugin.environment_plugin_grant_id == EnvironmentPluginGrantId(update_grant_id)
+                if plugin.installation_name == update_grant_id.to_string()
                     && plugin.new_priority == Some(PluginPriority(10))
                     && plugin.new_parameters == Some(BTreeMap::from([("key".to_string(), "value".to_string())]))
         ));

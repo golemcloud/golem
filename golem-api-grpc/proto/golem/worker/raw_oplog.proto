@@ -176,7 +176,7 @@ message RawCreateParameters {
   optional AgentId parent = 6;
   uint64 component_size = 7;
   uint64 initial_total_linear_memory_size = 8;
-  repeated golem.component.EnvironmentPluginGrantId initial_active_plugins = 9;
+  repeated golem.component.PluginInstallationId initial_active_plugins = 9;
   repeated bytes local_agent_config = 10;
   optional golem.common.UUID instance_id = 12;
   golem.component.AgentMode agent_mode = 13;
@@ -399,7 +399,7 @@ message RawPendingUpdateParameters {
 message RawSuccessfulUpdateParameters {
   uint64 target_revision = 1;
   uint64 new_component_size = 2;
-  repeated golem.component.EnvironmentPluginGrantId new_active_plugins = 3;
+  repeated golem.component.PluginInstallationId new_active_plugins = 3;
   optional uint64 new_total_linear_memory_size = 4;
   optional RawSnapshotAssistedUpdateDetails snapshot_assisted_details = 5;
   optional RawOplogRegion bootstrap = 6;
@@ -469,11 +469,11 @@ message RawLogParameters {
 }
 
 message RawActivatePluginParameters {
-  golem.component.EnvironmentPluginGrantId plugin_grant_id = 1;
+  golem.component.PluginInstallationId installation_id = 1;
 }
 
 message RawDeactivatePluginParameters {
-  golem.component.EnvironmentPluginGrantId plugin_grant_id = 1;
+  golem.component.PluginInstallationId installation_id = 1;
 }
 
 message RawRevertParameters {
@@ -512,7 +512,7 @@ message RawSpanClosedParameters {
 }
 
 message RawOplogProcessorCheckpointParameters {
-  golem.component.EnvironmentPluginGrantId plugin_grant_id = 1;
+  golem.component.PluginInstallationId installation_id = 1;
   AgentId target_agent_id = 2;
   uint64 confirmed_up_to = 3;
   uint64 sending_up_to = 4;

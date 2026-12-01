@@ -44,7 +44,7 @@ use uuid::Uuid;
 #[cfg(feature = "full")]
 mod raw_imports {
     pub use crate::base_model::caller::Caller;
-    pub use crate::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
+    pub use crate::base_model::component::PluginInstallationId;
     pub use crate::base_model::invocation_context::TraceId;
 
     pub use crate::model::oplog::payload;
@@ -423,7 +423,7 @@ oplog_entry! {
             target_revision: ComponentRevision,
             new_component_size: u64,
             new_total_linear_memory_size: Option<u64>,
-            new_active_plugins: HashSet<EnvironmentPluginGrantId>,
+            new_active_plugins: HashSet<PluginInstallationId>,
             snapshot_assisted_details: Option<SnapshotAssistedUpdateDetails>,
             /// The bootstrap range of the target revision: the entries of the durable calls that
             /// its core initializer claimed while the update instantiated it, its own block for a
@@ -561,7 +561,7 @@ oplog_entry! {
         wit_raw_type: "raw-activate-plugin-parameters"
         wit_public_type: "activate-plugin-parameters"
         raw {
-            plugin_grant_id: EnvironmentPluginGrantId,
+            installation_id: PluginInstallationId,
         }
         public {
             plugin: PluginInstallationDescription
@@ -573,7 +573,7 @@ oplog_entry! {
         wit_raw_type: "raw-deactivate-plugin-parameters"
         wit_public_type: "deactivate-plugin-parameters"
         raw {
-            plugin_grant_id: EnvironmentPluginGrantId,
+            installation_id: PluginInstallationId,
         }
         public {
             plugin: PluginInstallationDescription
@@ -698,7 +698,7 @@ oplog_entry! {
         wit_raw_type: "raw-oplog-processor-checkpoint-parameters"
         wit_public_type: "oplog-processor-checkpoint-parameters"
         raw {
-            plugin_grant_id: EnvironmentPluginGrantId,
+            installation_id: PluginInstallationId,
             source_component_revision: ComponentRevision,
             target_agent_id: AgentId,
             confirmed_up_to: OplogIndex,

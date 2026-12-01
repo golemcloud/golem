@@ -7191,6 +7191,8 @@ mod tests {
             env: BTreeMap::new(),
             config: Vec::new(),
             plugins: vec![InstalledPlugin {
+                installation_id: Default::default(),
+                installation_name: "test-installation".to_string(),
                 environment_plugin_grant_id: EnvironmentPluginGrantId::new(),
                 priority: PluginPriority(7),
                 parameters: BTreeMap::new(),

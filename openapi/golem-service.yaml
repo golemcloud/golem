@@ -19613,9 +19613,11 @@ components:
       title: PluginInstallationDescription
       type: object
       properties:
-        environmentPluginGrantId:
+        installationId:
           type: string
           format: uuid
+        installationName:
+          type: string
         pluginPriority:
           title: |-
             Priority of a given plugin. Plugins with a lower priority will be applied before plugins with a higher priority.
@@ -19631,7 +19633,8 @@ components:
           additionalProperties:
             type: string
       required:
-      - environmentPluginGrantId
+      - installationId
+      - installationName
       - pluginPriority
       - pluginName
       - pluginVersion
@@ -28559,6 +28562,11 @@ components:
       title: InstalledPlugin
       type: object
       properties:
+        installationId:
+          type: string
+          format: uuid
+        installationName:
+          type: string
         environmentPluginGrantId:
           type: string
           format: uuid
@@ -28592,6 +28600,8 @@ components:
           type: string
           format: uuid
       required:
+      - installationId
+      - installationName
       - environmentPluginGrantId
       - priority
       - parameters
@@ -29864,6 +29874,8 @@ components:
       title: PluginInstallation
       type: object
       properties:
+        installationName:
+          type: string
         environmentPluginGrantId:
           type: string
           format: uuid
@@ -29879,6 +29891,7 @@ components:
           additionalProperties:
             type: string
       required:
+      - installationName
       - environmentPluginGrantId
       - priority
       - parameters
@@ -29934,10 +29947,8 @@ components:
       title: PluginInstallationUpdate
       type: object
       properties:
-        environmentPluginGrantId:
-          description: EnvironmentPluginGrantId to identify the plugin to update
+        installationName:
           type: string
-          format: uuid
         newPriority:
           title: |-
             Priority of a given plugin. Plugins with a lower priority will be applied before plugins with a higher priority.
@@ -29949,7 +29960,7 @@ components:
           additionalProperties:
             type: string
       required:
-      - environmentPluginGrantId
+      - installationName
     PluginRegistrationCreation:
       title: PluginRegistrationCreation
       type: object
@@ -30030,12 +30041,10 @@ components:
       title: PluginUninstallation
       type: object
       properties:
-        environmentPluginGrantId:
-          description: EnvironmentPluginGrantId to identify the plugin to update
+        installationName:
           type: string
-          format: uuid
       required:
-      - environmentPluginGrantId
+      - installationName
     ProducerField:
       title: ProducerField
       type: object

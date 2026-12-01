@@ -2045,7 +2045,7 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
                     initial_active_plugins: create
                         .initial_active_plugins
                         .into_iter()
-                        .map(|p| p.environment_plugin_grant_id)
+                        .map(|p| p.installation_id)
                         .collect(),
                     instance_id: create.instance_id,
                     never_live: create.never_live,
@@ -2209,7 +2209,7 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
                 let new_active_plugins = p
                     .new_active_plugins
                     .iter()
-                    .map(|plugin| plugin.environment_plugin_grant_id)
+                    .map(|plugin| plugin.installation_id)
                     .collect();
                 Ok(OplogEntry::SuccessfulUpdate {
                     timestamp: p.timestamp,
@@ -2287,11 +2287,11 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
             }),
             PublicOplogEntry::ActivatePlugin(p) => Ok(OplogEntry::ActivatePlugin {
                 timestamp: p.timestamp,
-                plugin_grant_id: p.plugin.environment_plugin_grant_id,
+                installation_id: p.plugin.installation_id,
             }),
             PublicOplogEntry::DeactivatePlugin(p) => Ok(OplogEntry::DeactivatePlugin {
                 timestamp: p.timestamp,
-                plugin_grant_id: p.plugin.environment_plugin_grant_id,
+                installation_id: p.plugin.installation_id,
             }),
             PublicOplogEntry::Revert(p) => Ok(OplogEntry::Revert {
                 timestamp: p.timestamp,
@@ -2403,7 +2403,7 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
             PublicOplogEntry::OplogProcessorCheckpoint(p) => {
                 Ok(OplogEntry::OplogProcessorCheckpoint {
                     timestamp: p.timestamp,
-                    plugin_grant_id: p.plugin.environment_plugin_grant_id,
+                    installation_id: p.plugin.installation_id,
                     source_component_revision: p.source_component_revision,
                     target_agent_id: p.target_agent_id,
                     confirmed_up_to: p.confirmed_up_to,

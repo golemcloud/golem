@@ -991,8 +991,7 @@ async fn create_component_with_plugins_and_update_installations(
                     AgentTypeProvisionConfigUpdate {
                         plugin_updates: vec![PluginInstallationAction::Update(
                             PluginInstallationUpdate {
-                                environment_plugin_grant_id: installed_plugin
-                                    .environment_plugin_grant_id,
+                                installation_name: installed_plugin.installation_name.clone(),
                                 new_priority: Some(PluginPriority(1)),
                                 new_parameters: None,
                             },
@@ -1038,8 +1037,7 @@ async fn create_component_with_plugins_and_update_installations(
                     AgentTypeProvisionConfigUpdate {
                         plugin_updates: vec![PluginInstallationAction::Uninstall(
                             PluginUninstallation {
-                                environment_plugin_grant_id: installed_plugin
-                                    .environment_plugin_grant_id,
+                                installation_name: installed_plugin.installation_name.clone(),
                             },
                         )],
                         ..Default::default()
@@ -1126,6 +1124,7 @@ async fn update_component_with_plugin(deps: &EnvBasedTestDependencies) -> anyhow
                     AgentTypeProvisionConfigUpdate {
                         plugin_updates: vec![PluginInstallationAction::Install(
                             PluginInstallation {
+                                installation_name: "processor".to_string(),
                                 environment_plugin_grant_id: oplog_plugin_grant.id,
                                 priority: PluginPriority(0),
                                 parameters: plugin_parameters.clone(),
@@ -1418,11 +1417,13 @@ async fn create_component_with_duplicate_plugin_priorities_fails(
                         ),
                         plugin_installations: vec![
                             PluginInstallation {
+                                installation_name: "processor".to_string(),
                                 environment_plugin_grant_id: grant_1.id,
                                 priority: PluginPriority(0),
                                 parameters: BTreeMap::new(),
                             },
                             PluginInstallation {
+                                installation_name: "other-processor".to_string(),
                                 environment_plugin_grant_id: grant_2.id,
                                 priority: PluginPriority(0),
                                 parameters: BTreeMap::new(),
@@ -1462,7 +1463,7 @@ async fn create_component_with_duplicate_plugin_priorities_fails(
 
 #[test]
 #[tracing::instrument]
-async fn create_component_with_duplicate_plugin_grant_ids_fails(
+async fn create_component_with_duplicate_plugin_installation_names_fails(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
     let user = deps.user().await?.with_auto_deploy(false);
@@ -1517,11 +1518,13 @@ async fn create_component_with_duplicate_plugin_grant_ids_fails(
                         ),
                         plugin_installations: vec![
                             PluginInstallation {
+                                installation_name: "processor".to_string(),
                                 environment_plugin_grant_id: grant.id,
                                 priority: PluginPriority(0),
                                 parameters: BTreeMap::new(),
                             },
                             PluginInstallation {
+                                installation_name: "processor".to_string(),
                                 environment_plugin_grant_id: grant.id,
                                 priority: PluginPriority(1),
                                 parameters: BTreeMap::new(),
@@ -1644,11 +1647,13 @@ async fn update_component_with_duplicate_plugin_priorities_fails(
                     AgentTypeProvisionConfigUpdate {
                         plugin_updates: vec![
                             PluginInstallationAction::Install(PluginInstallation {
+                                installation_name: "processor".to_string(),
                                 environment_plugin_grant_id: grant_1.id,
                                 priority: PluginPriority(0),
                                 parameters: BTreeMap::new(),
                             }),
                             PluginInstallationAction::Install(PluginInstallation {
+                                installation_name: "other-processor".to_string(),
                                 environment_plugin_grant_id: grant_2.id,
                                 priority: PluginPriority(0),
                                 parameters: BTreeMap::new(),
@@ -1680,7 +1685,7 @@ async fn update_component_with_duplicate_plugin_priorities_fails(
 
 #[test]
 #[tracing::instrument]
-async fn update_component_with_duplicate_plugin_grant_ids_fails(
+async fn update_component_with_duplicate_plugin_installation_names_fails(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
     let user = deps.user().await?.with_auto_deploy(false);
@@ -1737,11 +1742,13 @@ async fn update_component_with_duplicate_plugin_grant_ids_fails(
                     AgentTypeProvisionConfigUpdate {
                         plugin_updates: vec![
                             PluginInstallationAction::Install(PluginInstallation {
+                                installation_name: "processor".to_string(),
                                 environment_plugin_grant_id: grant.id,
                                 priority: PluginPriority(0),
                                 parameters: BTreeMap::new(),
                             }),
                             PluginInstallationAction::Install(PluginInstallation {
+                                installation_name: "processor".to_string(),
                                 environment_plugin_grant_id: grant.id,
                                 priority: PluginPriority(1),
                                 parameters: BTreeMap::new(),
