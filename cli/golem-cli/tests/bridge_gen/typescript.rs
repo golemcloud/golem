@@ -29,7 +29,6 @@ use golem_cli::bridge_gen::{
 };
 use golem_cli::model::language::GuestLanguage;
 use golem_common::model::agent::{AgentMode, CorsOptions, HttpMountDetails};
-use golem_common::schema::multimodal::{standard_multimodal_schema_type, task_update_schema_type};
 use golem_common::schema::schema_type::{
     BinaryRestrictions, DiscriminatorRule, PathDirection, PathKind, PathSpec, PermissionCardSpec,
     QuantitySpec, ResultSpec, TextRestrictions, UnionBranch, UnionSpec, UrlRestrictions,
@@ -1636,7 +1635,7 @@ fn external_rest_generation_uses_native_null_float_and_local_result_validation()
 }
 
 #[test]
-fn standard_multimodal_and_task_update_clients_compile_in_both_modes() {
+fn a2a_handler_clients_compile_in_both_modes() {
     for mode in [
         TypeScriptBridgeMode::ExternalRest,
         TypeScriptBridgeMode::GuestWasmRpc,
@@ -1644,25 +1643,7 @@ fn standard_multimodal_and_task_update_clients_compile_in_both_modes() {
         let dir = TempDir::new().unwrap();
         let target = Utf8Path::from_path(dir.path()).unwrap();
         generate_and_compile_with_mode(
-            agent(
-                "StandardMultimodalAgent",
-                "typescript",
-                vec![],
-                vec![
-                    method(
-                        "on-message",
-                        vec![field("message", standard_multimodal_schema_type())],
-                        Some(standard_multimodal_schema_type()),
-                    ),
-                    method(
-                        "updates",
-                        vec![],
-                        Some(SchemaType::stream(Some(task_update_schema_type()))),
-                    ),
-                ],
-                vec![],
-                AgentMode::Durable,
-            ),
+            crate::bridge_gen::fixtures::a2a_handler_agent("typescript"),
             target,
             mode,
         );

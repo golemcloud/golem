@@ -1744,6 +1744,15 @@ fn native_json_clients_compile_in_both_modes() {
     moon_check_wasm(guest.path());
 }
 
+#[test]
+fn a2a_handler_clients_compile_in_both_modes() {
+    let agent = crate::bridge_gen::fixtures::a2a_handler_agent("moonbit");
+    let external = GeneratedPackage::new(agent.clone());
+    external.test_native();
+    let guest = generate_without_check(agent, MoonBitBridgeMode::GuestWasmRpc);
+    moon_check_wasm(guest.path());
+}
+
 fn uuid_agent() -> AgentTypeSchema {
     let ids = def(
         "ids",

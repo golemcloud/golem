@@ -1611,9 +1611,9 @@ fn guest_decode_unstructured_binary(value : @model.SchemaValue) -> UnstructuredB
                     writer.line("errdefer value.release_resources(@model_host.resource_drops())");
                 }
                 if ephemeral {
-                    writer.line(format!("let decoded = {decode} catch {{"));
+                    writer.line(format!("let decoded = try {{ {decode} }} catch {{"));
                 } else {
-                    writer.line(format!("{decode} catch {{"));
+                    writer.line(format!("try {{ {decode} }} catch {{"));
                 }
                 writer.indent();
                 writer.line(format!(
