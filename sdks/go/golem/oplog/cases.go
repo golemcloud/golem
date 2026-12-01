@@ -163,4 +163,9 @@ const (
 	// An accepted management resume that continues no interrupted invocation, and who
 	// requested it
 	ResumeRequested = oplogwit.PublicOplogEntryResumeRequested
+	// A request to cancel a running invocation was recorded
+	InvocationCancelRequested = oplogwit.PublicOplogEntryInvocationCancelRequested
+	// The cancel request of an invocation was delivered to the agent at this point
+	// in the recorded execution
+	InvocationCancelDelivered = oplogwit.PublicOplogEntryInvocationCancelDelivered
 )

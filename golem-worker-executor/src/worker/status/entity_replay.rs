@@ -157,7 +157,13 @@ pub(crate) fn calculate_entity_replay_progress(
                 },
             );
         }
-        if !entry.is_hint() || matches!(entry, OplogEntry::CompletionDelivered { .. }) {
+        if !entry.is_hint()
+            || matches!(
+                entry,
+                OplogEntry::CompletionDelivered { .. }
+                    | OplogEntry::InvocationCancelDelivered { .. }
+            )
+        {
             advance(&mut progress, entity, index);
         }
 

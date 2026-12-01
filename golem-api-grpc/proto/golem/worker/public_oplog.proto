@@ -96,6 +96,8 @@ message OplogEntry {
     WebhookNumberParameters WebhookClosed = 84;
     PromiseCompletedParameters PromiseCompleted = 85;
     WebhookGateParameters WebhookGate = 86;
+    InvocationCancelRequestedParameters InvocationCancelRequested = 87;
+    InvocationCancelDeliveredParameters InvocationCancelDelivered = 88;
   }
 }
 
@@ -402,6 +404,16 @@ message FilesystemOrderingPointParameters {
   google.protobuf.Timestamp timestamp = 1;
   uint64 anchor = 2;
   uint64 point = 3;
+}
+
+message InvocationCancelRequestedParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  golem.common.UUID invocation_id = 2;
+}
+
+message InvocationCancelDeliveredParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  golem.common.UUID invocation_id = 2;
 }
 
 message AgentInvocationStartedParameters {

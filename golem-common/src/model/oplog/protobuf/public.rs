@@ -52,7 +52,8 @@ use crate::model::oplog::public_oplog_entry::{
     CompletionDiscardedParams, CreateParams, CreateResourceParams, DeactivatePluginParams,
     DropResourceParams, EndParams, ErrorParams, ExitedParams, FailedUpdateParams,
     FilesystemOrderingPointParams, GrowMemoryParams, HostStreamFrameParams, InterruptedParams,
-    LogParams, OplogProcessorCheckpointParams, PendingAgentInvocationParams, PendingUpdateParams,
+    InvocationCancelDeliveredParams, InvocationCancelRequestedParams, LogParams,
+    OplogProcessorCheckpointParams, PendingAgentInvocationParams, PendingUpdateParams,
     PeriodicSnapshotRejectionsParams, PreCommitRemoteTransactionParams,
     PreRollbackRemoteTransactionParams, RecoverySucceededParams, RemoveRetryPolicyParams,
     RestartParams, ResumeRequestedParams, ResumedParams, RevertParams,
@@ -594,6 +595,24 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                         .try_into()?,
                 }))
             }
+            oplog_entry::Entry::InvocationCancelRequested(value) => Ok(
+                PublicOplogEntry::InvocationCancelRequested(InvocationCancelRequestedParams {
+                    timestamp: value.timestamp.ok_or("Missing timestamp field")?.into(),
+                    invocation_id: value
+                        .invocation_id
+                        .ok_or("Missing invocation_id field")?
+                        .into(),
+                }),
+            ),
+            oplog_entry::Entry::InvocationCancelDelivered(value) => Ok(
+                PublicOplogEntry::InvocationCancelDelivered(InvocationCancelDeliveredParams {
+                    timestamp: value.timestamp.ok_or("Missing timestamp field")?.into(),
+                    invocation_id: value
+                        .invocation_id
+                        .ok_or("Missing invocation_id field")?
+                        .into(),
+                }),
+            ),
             oplog_entry::Entry::CancelInvocation(cancel) => Ok(
                 PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
                     timestamp: cancel.timestamp.ok_or("Missing timestamp field")?.into(),
@@ -1465,6 +1484,26 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                         golem_api_grpc::proto::golem::worker::ResumeRequestedParameters {
                             timestamp: Some(resume.timestamp.into()),
                             requester: Some(resume.requester.into()),
+                        },
+                    )),
+                }
+            }
+            PublicOplogEntry::InvocationCancelRequested(params) => {
+                golem_api_grpc::proto::golem::worker::OplogEntry {
+                    entry: Some(oplog_entry::Entry::InvocationCancelRequested(
+                        golem_api_grpc::proto::golem::worker::InvocationCancelRequestedParameters {
+                            timestamp: Some(params.timestamp.into()),
+                            invocation_id: Some(params.invocation_id.into()),
+                        },
+                    )),
+                }
+            }
+            PublicOplogEntry::InvocationCancelDelivered(params) => {
+                golem_api_grpc::proto::golem::worker::OplogEntry {
+                    entry: Some(oplog_entry::Entry::InvocationCancelDelivered(
+                        golem_api_grpc::proto::golem::worker::InvocationCancelDeliveredParameters {
+                            timestamp: Some(params.timestamp.into()),
+                            invocation_id: Some(params.invocation_id.into()),
                         },
                     )),
                 }
@@ -2580,6 +2619,19 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
             }
             PublicOplogEntry::ResumeRequested(_) => {
                 Err("Cannot convert ResumeRequested from public to raw oplog entry".to_string())
+            }
+            PublicOplogEntry::InvocationCancelRequested(p) => {
+                Ok(OplogEntry::InvocationCancelRequested {
+                    timestamp: p.timestamp,
+                    invocation_id: p.invocation_id,
+                })
+            }
+            PublicOplogEntry::InvocationCancelDelivered(p) => {
+                Ok(OplogEntry::InvocationCancelDelivered {
+                    timestamp: p.timestamp,
+                    invocation_id: p.invocation_id,
+                    entity_parent_start_index: None,
+                })
             }
             PublicOplogEntry::CancelPendingInvocation(p) if p.requester.is_none() => {
                 Ok(OplogEntry::CancelPendingInvocation {

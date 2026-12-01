@@ -160,6 +160,8 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
     case e: OplogEntry.FilesystemOrderingPoint       => s"filesystem-ordering-point(${e.anchor},${e.point})"
     case e: OplogEntry.RpcWaiterRegistered           => s"rpc-waiter-registered(${e.invocationId},${e.waiterAgentId})"
     case e: OplogEntry.RpcWaitersWoken               => s"rpc-waiters-woken(${e.invocationId})"
+    case OplogEntry.InvocationCancelRequested(_, id) => s"cancel-requested($id)"
+    case OplogEntry.InvocationCancelDelivered(_, id) => s"cancel-delivered($id)"
     case OplogEntry.OplogProcessorCheckpoint(p)      => s"checkpoint(${p.confirmedUpTo})"
   }
 
@@ -230,6 +232,8 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
       OplogEntry.FilesystemOrderingPoint(ts, BigInt(21), BigInt(1)),
       OplogEntry.RpcWaiterRegistered(ts, invocationUuid, mockAgentId, invocationUuid, invocationUuid),
       OplogEntry.RpcWaitersWoken(ts, invocationUuid),
+      OplogEntry.InvocationCancelRequested(ts, invocationUuid),
+      OplogEntry.InvocationCancelDelivered(ts, invocationUuid),
       OplogEntry.AgentInvocationFinished(
         AgentInvocationFinishedParameters(ts, invocationUuid, Some(sampleTyped), 1000L, true)
       ),
@@ -285,7 +289,9 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
       OplogEntry.DeactivatePlugin(DeactivatePluginParameters(ts, pluginDesc, sampleCaller)),
       OplogEntry.Revert(RevertParameters(ts, BigInt(0), BigInt(10), BigInt(3), sampleCaller)),
       OplogEntry.Resumed(ResumedParameters(ts, Some(sampleCaller))),
-      OplogEntry.CancelPendingInvocation(CancelPendingInvocationParameters(ts, invocationUuid, Some(sampleCaller), None)),
+      OplogEntry.CancelPendingInvocation(
+        CancelPendingInvocationParameters(ts, invocationUuid, Some(sampleCaller), None)
+      ),
       OplogEntry.SimulatedCrash(SimulatedCrashParameters(ts, sampleCaller)),
       OplogEntry.ResumeRequested(ResumeRequestedParameters(ts, sampleCaller)),
       OplogEntry.Start(
@@ -315,7 +321,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
   def spec = suite("OplogApiCompileSpec")(
     test("all OplogEntry variants constructed") {
       val distinctTags = allEntries.map(describeEntry).map(_.takeWhile(_ != '(')).distinct
-      assertTrue(distinctTags.size == 52)
+      assertTrue(distinctTags.size == 54)
     },
     test("periodic snapshot rejections decode unsigned oplog indexes in order") {
       val raw = js.Dynamic.literal(

@@ -1096,6 +1096,25 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     removal_reason,
                 },
             )),
+            OplogEntry::InvocationCancelRequested {
+                timestamp,
+                invocation_id,
+            } => Ok(PublicOplogEntry::InvocationCancelRequested(
+                InvocationCancelRequestedParams {
+                    timestamp,
+                    invocation_id,
+                },
+            )),
+            OplogEntry::InvocationCancelDelivered {
+                timestamp,
+                invocation_id,
+                ..
+            } => Ok(PublicOplogEntry::InvocationCancelDelivered(
+                InvocationCancelDeliveredParams {
+                    timestamp,
+                    invocation_id,
+                },
+            )),
             OplogEntry::BeginRemoteTransaction {
                 timestamp,
                 transaction_id,

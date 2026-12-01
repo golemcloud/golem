@@ -457,6 +457,14 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
         anchor: anchor.into(),
         point: point,
     } }
+    InvocationCancelRequested { record InvocationCancelRequestedParams => InvocationCancelRequestedParameters {
+        timestamp: timestamp_to_instant(timestamp),
+        invocation_id: invocation_id.0.into(),
+    } }
+    InvocationCancelDelivered { record InvocationCancelDeliveredParams => InvocationCancelDeliveredParameters {
+        timestamp: timestamp_to_instant(timestamp),
+        invocation_id: invocation_id.0.into(),
+    } }
     SnapshotConfirmed { record SnapshotConfirmedParams => SnapshotConfirmedParameters {
         timestamp: timestamp_to_instant(timestamp),
         filesystem_snapshot: filesystem_snapshot,

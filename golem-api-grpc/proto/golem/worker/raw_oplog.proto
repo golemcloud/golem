@@ -96,6 +96,8 @@ message RawOplogEntry {
     RawWebhookNumberParameters webhook_closed = 83;
     RawPromiseCompletedParameters promise_completed = 84;
     RawWebhookGateParameters webhook_gate = 85;
+    RawInvocationCancelRequestedParameters invocation_cancel_requested = 86;
+    RawInvocationCancelDeliveredParameters invocation_cancel_delivered = 87;
   }
 }
 
@@ -563,6 +565,14 @@ message RawCancelPendingInvocationParameters {
   // Who asked for the cancel. Absent for internal cleanup.
   optional golem.component.Caller requester = 2;
   optional golem.worker.PendingInvocationRemovalReason removal_reason = 3;
+}
+
+message RawInvocationCancelRequestedParameters {
+  golem.common.UUID invocation_id = 1;
+}
+
+message RawInvocationCancelDeliveredParameters {
+  golem.common.UUID invocation_id = 1;
 }
 
 message RawBeginRemoteTransactionParameters {
