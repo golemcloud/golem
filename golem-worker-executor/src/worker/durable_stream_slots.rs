@@ -1609,10 +1609,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 )
                 .await?;
             // The method may count as started before its session is prepared, as on an ephemeral
-            // target whose execution began; its streams then stay open for it.
-            if self.cancel_invocation(session_key).await? == super::CancelInvocationOutcome::Running
+            // target whose execution began. It has no session streams yet, so the control records
+            // the method's cancel request instead of cancelling streams.
+            if self.cancel_invocation(session_key).await?
+                == super::CancelInvocationOutcome::Requested
             {
-                return Err(WorkerExecutorError::CannotCancelRunningInvocation);
+                return Ok(ExportStreamControlResult::Applied);
             }
             streams
                 .cancel_session_streams()

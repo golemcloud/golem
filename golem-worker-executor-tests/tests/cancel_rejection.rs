@@ -704,13 +704,9 @@ async fn cancel_decides_before_reading_recent_results(
             .contains_key(&running),
         "the retry marker is a recent result of the running invocation"
     );
-    let cancel_running = executor
-        .cancel_invocation(&counter_id, &running)
-        .await
-        .expect_err("a retrying invocation is still running");
     assert!(
-        format!("{cancel_running:?}").contains("CannotCancelRunningInvocation"),
-        "{cancel_running:?}"
+        executor.cancel_invocation(&counter_id, &running).await?,
+        "a retrying invocation is still running, so its cancel request is accepted"
     );
     drop(counter_worker);
 

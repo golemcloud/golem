@@ -438,16 +438,8 @@ async fn cancellation_racing_start_reports_withdrawal_only_without_a_method_effe
         };
         released?;
         let cancelled = cancelled?;
-        let withdrawn = match handle_success(&cancelled) {
-            Some(success::Result::Cancelled(withdrawn)) => *withdrawn,
-            _ if matches!(
-                handle_error(&cancelled),
-                Some(WorkerExecutorError::CannotCancelRunningInvocation)
-            ) =>
-            {
-                false
-            }
-            _ => anyhow::bail!("unexpected cancellation outcome: {cancelled:?}"),
+        let Some(&success::Result::Cancelled(accepted)) = handle_success(&cancelled) else {
+            anyhow::bail!("unexpected cancellation outcome: {cancelled:?}");
         };
         let observed = within(
             SETTLE_TIMEOUT,
@@ -459,22 +451,33 @@ async fn cancellation_racing_start_reports_withdrawal_only_without_a_method_effe
             .invoke_and_await_agent(&component, &agent, "get_value", data_value!())
             .await?
             .into_typed::<u64>()?;
-        assert_eq!(value, if withdrawn { 13 } else { 20 }, "{cancelled:?}");
-        if withdrawn {
-            assert!(matches!(
-                handle_success(&observed),
-                Some(success::Result::InvocationFailure(_))
-            ));
-        } else {
-            let Some(success::Result::Output(output)) = handle_success(&observed) else {
-                anyhow::bail!("started invocation has no output: {observed:?}");
-            };
-            assert_eq!(
-                output.result,
-                Some(invocation_session_result::Result::MethodResult(
-                    schema_value(&20u64).try_into().unwrap()
-                ))
-            );
+        let started = executor
+            .stored_oplog(&target.agent_id)
+            .await
+            .invocation(&key)
+            .started
+            .len();
+        // An accepted cancel withdraws the invocation before its start, or requests the cancel of
+        // the started invocation, which may still complete. Only a started invocation that
+        // returned its output has the method's effect.
+        let withdrawn = started == 0;
+        assert!(accepted || !withdrawn, "a withdrawal answers true: {cancelled:?}");
+        match handle_success(&observed) {
+            Some(success::Result::Output(output)) => {
+                assert!(!withdrawn, "a withdrawn invocation has no output");
+                assert_eq!(value, 20, "{cancelled:?}");
+                assert_eq!(
+                    output.result,
+                    Some(invocation_session_result::Result::MethodResult(
+                        schema_value(&20u64).try_into().unwrap()
+                    ))
+                );
+            }
+            Some(success::Result::InvocationFailure(_)) => {
+                assert!(accepted, "only an accepted cancel fails the invocation");
+                assert_eq!(value, 13, "{cancelled:?}");
+            }
+            _ => anyhow::bail!("unexpected await outcome: {observed:?}"),
         }
         assert!(matches!(
             handle_success(
@@ -486,15 +489,6 @@ async fn cancellation_racing_start_reports_withdrawal_only_without_a_method_effe
         assert_eq!(
             handle_operation(&executor, &target, &target.agent_id, key, Operation::Await).await?,
             observed
-        );
-        assert_eq!(
-            executor
-                .stored_oplog(&target.agent_id)
-                .await
-                .invocation(&key)
-                .started
-                .len(),
-            usize::from(!withdrawn)
         );
         drop(worker);
     }

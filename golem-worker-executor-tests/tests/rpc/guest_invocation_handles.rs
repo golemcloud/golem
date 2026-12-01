@@ -96,15 +96,6 @@ impl HandleAnswer {
         )
     }
 
-    fn is_cannot_cancel_running(&self) -> bool {
-        matches!(
-            self,
-            Self::Error {
-                error: RpcCallOutcome::CannotCancelRunning { .. }
-            }
-        )
-    }
-
     fn has_started(&self) -> bool {
         matches!(self, Self::Status { status } if status == "Running" || status == "Waiting")
     }
@@ -402,7 +393,7 @@ pub fn started(oplog: &[PublicOplogEntryWithIndex], method: &str) -> Vec<OplogIn
 /// Held and rebuilt guest handles answer the authorized caller `not-found` once their target is
 /// deleted, also for an await that was waiting when the deletion happened, and they never reach
 /// the re-created successor. Before the deletion, the handle is returned while the target still
-/// runs, a running invocation refuses cancellation, an unknown invocation of the live owner is
+/// runs, a running invocation accepts a cancel request, an unknown invocation of the live owner is
 /// not found, and a caller in another environment is denied and creates no owner there.
 #[test]
 #[timeout("3 minutes")]
@@ -437,8 +428,8 @@ async fn guest_handles_of_a_deleted_target_are_not_found(
     // The trigger answered while the target still waits for its promise.
     f.until_started(&probe, "held_status", data_value!())
         .await?;
-    let refused: HandleAnswer = f.call(&probe, "held_cancel", data_value!()).await?;
-    assert!(refused.is_cannot_cancel_running(), "{refused:?}");
+    let requested: HandleAnswer = f.call(&probe, "held_cancel", data_value!()).await?;
+    assert_eq!(requested, HandleAnswer::Cancel { withdrawn: true });
     let unknown = unknown_invocation_of_the_same_owner(&id);
     for method in ["status", "await_unit", "cancel"] {
         let answer: HandleAnswer = f.call(&probe, method, data_value!(unknown.clone())).await?;
@@ -878,12 +869,12 @@ async fn scheduled_handle_attempt(
 }
 
 /// A cancel near a durable schedule's due time either withdraws the invocation, which then
-/// never runs and awaits as cancelled, or finds it started and is refused; it never reports a
-/// withdrawal of an invocation that runs. The first and last rounds are certain to take one
-/// side each.
+/// never runs and awaits as cancelled, or finds it started and records its cancel request, which
+/// the invocation ignores and completes. The first and last rounds are certain to take one side
+/// each.
 #[test]
 #[timeout("4 minutes")]
-async fn a_cancel_racing_a_scheduled_start_withdraws_it_or_is_refused(
+async fn a_cancel_racing_a_scheduled_start_withdraws_it_or_requests_it(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
@@ -912,7 +903,7 @@ async fn a_cancel_racing_a_scheduled_start_withdraws_it_or_is_refused(
         Some(400),
         None,
     ];
-    let mut refused = 0;
+    let mut ran = 0;
     for offset in rounds {
         let promise = f.promise(&counter).await?;
         let (seconds, nanoseconds, due) = due_in(LEAD);
@@ -958,37 +949,47 @@ async fn a_cancel_racing_a_scheduled_start_withdraws_it_or_is_refused(
         let awaited: HandleAnswer = f
             .call(&probe, "await_value", data_value!(id.clone()))
             .await?;
-        match &cancel {
-            HandleAnswer::Cancel { withdrawn: true } => {
-                assert!(awaited.is_cancelled(), "offset {offset:?}: {awaited:?}");
-                let status: HandleAnswer =
-                    f.call(&probe, "status", data_value!(id.clone())).await?;
-                assert_eq!(status, HandleAnswer::status("Cancelled"));
-            }
-            answer if answer.is_cannot_cancel_running() => {
-                refused += 1;
-                assert_eq!(
-                    awaited,
-                    HandleAnswer::Value { value: 7 * refused },
-                    "offset {offset:?}: a refused cancellation leaves the invocation running"
-                );
-            }
-            other => panic!("offset {offset:?}: unexpected cancel answer {other:?}"),
+        // A withdrawn invocation and a started one whose cancel request it ignores both answer
+        // `true`; only the withdrawn one ends cancelled.
+        assert_eq!(
+            cancel,
+            HandleAnswer::Cancel { withdrawn: true },
+            "offset {offset:?}"
+        );
+        if awaited.is_cancelled() {
+            let status: HandleAnswer = f.call(&probe, "status", data_value!(id.clone())).await?;
+            assert_eq!(status, HandleAnswer::status("Cancelled"));
+        } else {
+            ran += 1;
+            assert_eq!(
+                awaited,
+                HandleAnswer::Value { value: 7 * ran },
+                "offset {offset:?}: a started invocation that ignores its cancel request completes"
+            );
         }
         if offset == Some(-1500) {
-            assert_eq!(cancel, HandleAnswer::Cancel { withdrawn: true });
+            assert!(awaited.is_cancelled(), "{awaited:?}");
         }
         if offset.is_none() {
-            assert!(cancel.is_cannot_cancel_running(), "{cancel:?}");
+            assert!(!awaited.is_cancelled(), "{awaited:?}");
         }
     }
+    let oplog = f.oplog(&target).await?;
     assert_eq!(
-        started(&f.oplog(&target).await?, "inc_after_promise").len() as u64,
-        refused,
-        "exactly the invocations whose cancellation was refused ran"
+        started(&oplog, "inc_after_promise").len() as u64,
+        ran,
+        "exactly the invocations that were not withdrawn ran"
+    );
+    let requests = oplog
+        .iter()
+        .filter(|entry| matches!(entry.entry, PublicOplogEntry::InvocationCancelRequested(_)))
+        .count() as u64;
+    assert_eq!(
+        requests, ran,
+        "every invocation that ran got its cancel request"
     );
     let value: u64 = f.call(&counter, "get_value", data_value!()).await?;
-    assert_eq!(value, 7 * refused);
+    assert_eq!(value, 7 * ran);
     Ok(())
 }
 

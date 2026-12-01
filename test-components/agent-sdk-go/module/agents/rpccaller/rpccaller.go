@@ -72,9 +72,9 @@ var (
 	// awaits, cancels and rebuilds their handles.
 	InvocationHandles = Agent.Method[HandlesIn, HandlesReport]("invocation-handles", golem.Description("Exercise the trigger and schedule invocation handles on a counter"))
 	// CancelRunning triggers a PromiseAgent await, waits until it has started,
-	// and tries to cancel it. The await keeps running until its promise is
-	// completed.
-	CancelRunning = Agent.Method[AwaitRemoteIn, CancelRunningReport]("cancel-running", golem.Description("Try to cancel a started PromiseAgent await"))
+	// and requests its cancellation. The await ignores the request and keeps
+	// running until its promise is completed.
+	CancelRunning = Agent.Method[AwaitRemoteIn, CancelRunningReport]("cancel-running", golem.Description("Request the cancellation of a started PromiseAgent await"))
 	// CollectedHandle triggers a PromiseAgent await, awaits it through a second
 	// handle built from its ID, and lets garbage collections release the first
 	// handle while that await waits for the promise. Once the first handle is

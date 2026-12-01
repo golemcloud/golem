@@ -787,6 +787,10 @@ pub struct InvocationRequests {
     /// cancellation stays its result. Kept across folds, and in the status as
     /// `AgentStatusRecord::withdrawn_again`, so a split pair is attributed the same.
     pub withdrawn_again: Option<InvocationId>,
+    /// The pending or running invocations with a recorded cancel request, with the entry of
+    /// their first request. Kept across folds, and in the status as
+    /// `AgentStatusRecord::cancel_requests`.
+    pub cancel_requests: HashMap<InvocationId, OplogIndex>,
 }
 
 impl InvocationRequests {
@@ -812,6 +816,7 @@ impl InvocationRequests {
                 .collect(),
             cancelled: None,
             withdrawn_again: status.withdrawn_again,
+            cancel_requests: status.cancel_requests.clone(),
         }
     }
 
@@ -943,6 +948,22 @@ pub(crate) fn fold_invocation_result_entries(
             OplogEntry::AgentInvocationSettled { invocation_id, .. } => {
                 requests.running.settle(invocation_id);
             }
+            // Only the first request of a pending or running invocation counts; a request after
+            // the invocation settled, after a result that awaits no settlement, or after the
+            // agent gave up its background work, changes nothing.
+            OplogEntry::InvocationCancelRequested { invocation_id, .. } => {
+                if requests
+                    .running
+                    .get(invocation_id)
+                    .is_some_and(|running| running.accepts_cancel_request())
+                    || requests.pending.contains_key(invocation_id)
+                {
+                    requests
+                        .cancel_requests
+                        .entry(*invocation_id)
+                        .or_insert(*oplog_idx);
+                }
+            }
             OplogEntry::CancelPendingInvocation { invocation_id, .. } => {
                 if !requests.running.is_executing(invocation_id) {
                     observe_result(
@@ -1037,6 +1058,20 @@ pub(crate) fn fold_invocation_result_entries(
                     .record_change_of_all(*oplog_idx, changed_at);
             }
             _ => {}
+        }
+        if !requests.cancel_requests.is_empty() {
+            let InvocationRequests {
+                running,
+                pending,
+                cancel_requests,
+                ..
+            } = requests;
+            cancel_requests.retain(|key, _| {
+                running
+                    .get(key)
+                    .is_some_and(|running| running.accepts_cancel_request())
+                    || pending.contains_key(key)
+            });
         }
         running_after.record(*oplog_idx, !requests.running.is_empty());
     }

@@ -507,6 +507,7 @@ fn update_status_with_precomputed_regions(
         pending_durable_stream_cancellations,
         running: requests.running,
         rpc_waiters,
+        cancel_requests: requests.cancel_requests,
         withdrawn_again: requests.withdrawn_again,
         component_revision,
         component_size,

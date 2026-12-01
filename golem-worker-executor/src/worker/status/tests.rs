@@ -2807,7 +2807,7 @@ fn a_give_up_while_a_result_settles_is_its_background_failure() {
         );
         assert!(requests.running.get(&key).is_some_and(|running| matches!(
             running.phase(),
-            RunningPhase::Settling { result } if result.end == background_failed(3)
+            RunningPhase::Settling { result, given_up: true } if result.end == background_failed(3)
         )));
         // A later settlement of the invocation keeps the background failure.
         assert_eq!(
@@ -13331,4 +13331,173 @@ fn the_status_gives_the_decoding_revision_at_each_index_also_inside_deleted_regi
         None,
         "no switch comes before the Create entry"
     );
+}
+
+#[test]
+fn a_cancel_request_stays_with_its_invocation_until_it_settles() {
+    let key = InvocationId(Uuid::new_v4());
+    let index = OplogIndex::from_u64;
+    let mut requests = InvocationRequests::default();
+    fold_ends(
+        &mut requests,
+        1,
+        vec![
+            started_invocation(&key),
+            OplogEntry::invocation_cancel_requested(key),
+            OplogEntry::invocation_cancel_requested(key),
+        ],
+    );
+    assert_eq!(
+        requests.cancel_requests,
+        HashMap::from([(key, index(2))]),
+        "a repeated request keeps the first one"
+    );
+    // The result recorded at the export's return keeps the request while background work runs.
+    fold_ends(&mut requests, 4, vec![finished_awaiting(&key)]);
+    assert_eq!(requests.cancel_requests, HashMap::from([(key, index(2))]));
+    fold_ends(
+        &mut requests,
+        5,
+        vec![
+            OplogEntry::agent_invocation_settled(key, 0),
+            OplogEntry::invocation_cancel_requested(key),
+        ],
+    );
+    assert!(
+        requests.cancel_requests.is_empty(),
+        "a settled invocation has no request, and a later one changes nothing"
+    );
+}
+
+#[test]
+fn a_cancel_request_ends_with_a_result_that_awaits_no_settlement() {
+    let key = InvocationId(Uuid::new_v4());
+    let other = InvocationId(Uuid::new_v4());
+    let mut requests = InvocationRequests::default();
+    fold_ends(
+        &mut requests,
+        1,
+        vec![
+            started_invocation(&key),
+            OplogEntry::invocation_cancel_requested(key),
+            OplogEntry::invocation_cancel_requested(other),
+            finished_invocation(&key),
+            OplogEntry::invocation_cancel_requested(key),
+        ],
+    );
+    assert!(
+        requests.cancel_requests.is_empty(),
+        "an ended or unknown invocation has no request"
+    );
+}
+
+/// The requests are kept in the status, so a fold that starts from it carries them; a fold that
+/// does not see the request entry again still knows it.
+#[test]
+fn a_cancel_request_is_carried_across_status_folds() {
+    let retry = RetryConfig::default();
+    let key = InvocationId(Uuid::new_v4());
+    let withdrawn = InvocationId(Uuid::new_v4());
+    let index = OplogIndex::from_u64;
+    let fold = |status: AgentStatusRecord, entries: Vec<(u64, OplogEntry)>| {
+        update_status_with_new_entries(
+            AgentMode::Durable,
+            status,
+            entries
+                .into_iter()
+                .map(|(at, entry)| (index(at), entry))
+                .collect(),
+            &retry,
+        )
+        .unwrap()
+    };
+    let status = fold(
+        AgentStatusRecord {
+            oplog_idx: index(2),
+            ..AgentStatusRecord::default()
+        },
+        vec![
+            (3, pending_invocation_entry(&key)),
+            (4, pending_invocation_entry(&withdrawn)),
+        ],
+    );
+    let status = fold(
+        status,
+        vec![
+            (5, OplogEntry::invocation_cancel_requested(key)),
+            (6, OplogEntry::invocation_cancel_requested(withdrawn)),
+        ],
+    );
+    // An unrelated entry in a later fold keeps both requests.
+    let status = fold(status, vec![(7, OplogEntry::grow_memory(8))]);
+    assert_eq!(
+        status.cancel_requests,
+        HashMap::from([(key, index(5)), (withdrawn, index(6))])
+    );
+    // A pending invocation that starts keeps its request; one that is withdrawn loses it.
+    let status = fold(
+        status,
+        vec![
+            (8, started_invocation(&key)),
+            (9, OplogEntry::cancel_pending_invocation(withdrawn)),
+        ],
+    );
+    assert_eq!(status.cancel_requests, HashMap::from([(key, index(5))]));
+    // Once the agent gives up the background work of the result, no code of the invocation
+    // runs again: the request goes, and a later one is not recorded.
+    let status = fold(
+        status,
+        vec![
+            (10, finished_awaiting(&key)),
+            (11, background_error(RetryPolicyState::Terminal)),
+        ],
+    );
+    assert!(status.running.get(&key).is_some(), "it still settles");
+    assert!(status.cancel_requests.is_empty());
+    let status = fold(
+        status,
+        vec![(12, OplogEntry::invocation_cancel_requested(key))],
+    );
+    assert!(status.cancel_requests.is_empty());
+}
+
+/// A give-up ends the background work of a failed result that awaits settlement as well: the
+/// result stays failed, and no request is recorded after it.
+#[test]
+fn a_cancel_request_ends_when_the_agent_gives_up_a_failed_result() {
+    let key = InvocationId(Uuid::new_v4());
+    let mut requests = InvocationRequests::default();
+    fold_ends(
+        &mut requests,
+        1,
+        vec![
+            started_invocation(&key),
+            OplogEntry::invocation_cancel_requested(key),
+            OplogEntry::agent_invocation_failed(
+                None,
+                key,
+                AgentError::InternalError("method failed".to_string()),
+                OplogIndex::from_u64(1),
+                true,
+            ),
+        ],
+    );
+    assert_eq!(
+        requests.cancel_requests,
+        HashMap::from([(key, OplogIndex::from_u64(2))]),
+        "the background work of a failed result still runs"
+    );
+    fold_ends(
+        &mut requests,
+        4,
+        vec![
+            OplogEntry::exited(),
+            OplogEntry::invocation_cancel_requested(key),
+        ],
+    );
+    assert!(requests.running.get(&key).is_some_and(|running| matches!(
+        running.phase(),
+        RunningPhase::Settling { result, given_up: true } if result.end == InvocationEnd::Failed
+    )));
+    assert!(requests.cancel_requests.is_empty());
 }

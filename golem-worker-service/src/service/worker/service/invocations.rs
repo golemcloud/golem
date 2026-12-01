@@ -510,8 +510,8 @@ impl WorkerService {
             .collect()
     }
 
-    /// Cancels a pending or scheduled invocation, and answers the invocation's state after the
-    /// request. A running invocation is a `CannotCancelRunningInvocation` error.
+    /// Cancels a pending or scheduled invocation, or records the cancel request of a running one,
+    /// and answers the invocation's state after the request.
     pub async fn cancel_invocation_by_id(
         &self,
         environment_id: EnvironmentId,

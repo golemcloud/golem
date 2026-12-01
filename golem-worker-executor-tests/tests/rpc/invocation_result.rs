@@ -730,7 +730,8 @@ async fn background_input_reading_replays_after_the_scalar_terminal_and_before_s
     .await?;
     assert_eq!(read_result(&mut responses).await?, SchemaValue::U64(1));
     let invocation = accepted.idempotency_key.unwrap().into();
-    assert!(!executor.cancel_invocation(&agent, &invocation).await?);
+    // The invocation settles while its background work runs, so it takes a cancel request.
+    assert!(executor.cancel_invocation(&agent, &invocation).await?);
     send_input(&requests, &accepted, 0, 17).await?;
     send_input(&requests, &accepted, 1, 29).await?;
     executor
@@ -798,7 +799,7 @@ async fn background_input_reading_replays_after_the_scalar_terminal_and_before_s
     };
     let accepted = await_session_readiness(&mut responses, None, accepted).await?;
     assert_eq!(read_result(&mut responses).await?, SchemaValue::U64(1));
-    assert!(!executor.cancel_invocation(&agent, &invocation).await?);
+    assert!(executor.cancel_invocation(&agent, &invocation).await?);
     let next = tokio::spawn({
         let executor = executor.clone();
         let component = component.clone();

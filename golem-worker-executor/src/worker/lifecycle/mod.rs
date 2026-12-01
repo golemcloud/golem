@@ -1215,9 +1215,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             });
         }
     }
-    /// Cancels an invocation that has not started. The decision is taken under the instance
-    /// lock, so a start that wins the race is reported as `Running`, never as a cancel. Waiters
-    /// of a withdrawn invocation are woken with `InvocationCancelled`.
+    /// Withdraws an invocation that has not started, or records the cancel request of one that
+    /// started and whose code can still react to it. The decision is taken under the instance
+    /// lock, so a start that wins the race records a request instead of a withdrawal. Waiters of
+    /// a withdrawn invocation are woken with `InvocationCancelled`.
     pub async fn cancel_invocation(
         &self,
         idempotency_key: InvocationId,
@@ -1231,22 +1232,27 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         };
 
         let status = self.get_repaired_status().await?;
-        if !status
+        let pending = status
             .pending_invocations
             .iter()
-            .any(|pending| pending.has_idempotency_key(&idempotency_key))
-        {
-            return Ok(if status.is_executing(&idempotency_key) {
-                CancelInvocationOutcome::Running
-            } else {
-                CancelInvocationOutcome::NotPending
-            });
-        }
+            .any(|pending| pending.has_idempotency_key(&idempotency_key));
         // An ephemeral target runs one invocation. Once its execution began, its constructor
         // runs for that invocation, so the invocation counts as started: withdrawing it would
         // leave the target with a constructor and no method.
-        if self.agent_mode() == AgentMode::Ephemeral && status.ephemeral_execution_begun {
-            return Ok(CancelInvocationOutcome::Running);
+        let started = status
+            .running
+            .get(&idempotency_key)
+            .is_some_and(|running| running.accepts_cancel_request())
+            || (pending
+                && self.agent_mode() == AgentMode::Ephemeral
+                && status.ephemeral_execution_begun);
+        if started {
+            return self
+                .request_cancel(&instance_guard, &status, idempotency_key)
+                .await;
+        }
+        if !pending {
+            return Ok(CancelInvocationOutcome::NotPending);
         }
 
         let withdrawn = self
@@ -1256,6 +1262,40 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         drop(instance_guard);
         self.publish_cancelled(&withdrawn).await;
         Ok(CancelInvocationOutcome::Withdrawn)
+    }
+
+    /// Records the cancel request of a started invocation while its instance is locked, so two
+    /// requests cannot both find the invocation without one. A repeated request records nothing.
+    ///
+    /// The status can still show an invocation settling whose `AgentInvocationSettled` waits in
+    /// the oplog buffer for the next start. That entry is committed before the request, so the
+    /// request changes nothing, and the answer is `NotPending`. The answer is the same when the
+    /// invocation's loop commits its end between this commit and the status read after it.
+    async fn request_cancel(
+        &self,
+        instance_guard: &tokio::sync::MutexGuard<'_, WorkerLifecycle>,
+        status: &AgentStatusRecord,
+        idempotency_key: InvocationId,
+    ) -> Result<CancelInvocationOutcome, WorkerExecutorError> {
+        if status.cancel_requests.contains_key(&idempotency_key) {
+            return Ok(CancelInvocationOutcome::Requested);
+        }
+        self.add_and_commit_oplog_internal(
+            instance_guard,
+            OplogEntry::invocation_cancel_requested(idempotency_key),
+            None,
+        )
+        .await?;
+        let recorded = self
+            .get_repaired_status()
+            .await?
+            .cancel_requests
+            .contains_key(&idempotency_key);
+        Ok(if recorded {
+            CancelInvocationOutcome::Requested
+        } else {
+            CancelInvocationOutcome::NotPending
+        })
     }
 
     /// Removes a queued entry whose invocation already has a result, without reporting a cancel:
@@ -1825,8 +1865,10 @@ pub mod stop;
 pub enum CancelInvocationOutcome {
     /// The pending or scheduled invocation was withdrawn; its outcome is `cancelled`.
     Withdrawn,
-    /// The invocation is running; cancelling it is not supported yet.
-    Running,
-    /// The invocation is neither pending nor running: it is finished or unknown.
+    /// The invocation has started, and its code can still react to the request: it executes, or
+    /// its background work runs. Its cancel request is recorded.
+    Requested,
+    /// The invocation is neither pending nor running, or no code of it runs again: it is
+    /// finished, unknown, or its background work was given up.
     NotPending,
 }

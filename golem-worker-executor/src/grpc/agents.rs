@@ -428,8 +428,9 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         }
     }
 
-    /// Asks the worker to cancel under its instance lock: `true` when withdrawn, a typed error
-    /// when it is running, and `None` when it is neither pending nor running.
+    /// Asks the worker to cancel under its instance lock: `true` when withdrawn or when the
+    /// request of a running invocation is recorded, and `None` when it is neither pending nor
+    /// running.
     async fn cancel_decided(
         worker: &Arc<Worker<Ctx>>,
         idempotency_key: golem_common::model::InvocationId,
@@ -438,9 +439,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .await?
         {
             CancelInvocationOutcome::Withdrawn => Ok(Some(true)),
-            CancelInvocationOutcome::Running => {
-                Err(WorkerExecutorError::CannotCancelRunningInvocation)
-            }
+            CancelInvocationOutcome::Requested => Ok(Some(true)),
             CancelInvocationOutcome::NotPending => Ok(None),
         }
     }

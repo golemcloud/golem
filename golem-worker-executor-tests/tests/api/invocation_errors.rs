@@ -821,14 +821,28 @@ async fn cancelling_pending_invocations(
         WorkerExecutorError::InvocationCancelled,
         "expected a cancelled outcome"
     );
-    let cancel_running = executor
-        .cancel_invocation(&worker_id, &stored_ik_await)
-        .await
-        .expect_err("the running invocation cannot be cancelled yet");
-    assert!(
-        format!("{cancel_running:?}").contains("CannotCancelRunningInvocation"),
-        "{cancel_running:?}"
-    );
+    // The running invocation accepts a cancel request, and a repeated request records nothing.
+    for _ in 0..2 {
+        assert!(
+            executor
+                .cancel_invocation(&worker_id, &stored_ik_await)
+                .await?,
+            "the cancel request of a running invocation is accepted"
+        );
+    }
+    let requests = executor
+        .get_oplog(&worker_id, OplogIndex::INITIAL)
+        .await?
+        .into_iter()
+        .filter(|entry| {
+            matches!(
+                &entry.entry,
+                PublicOplogEntry::InvocationCancelRequested(parameters)
+                    if parameters.invocation_id == stored_ik_await
+            )
+        })
+        .count();
+    assert_eq!(requests, 1, "one request entry for two requests");
     let stored_ik4 = executor
         .external_invocation_key(&worker_id.agent_id, &ik4, "inc_by")
         .await?;

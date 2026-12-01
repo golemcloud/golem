@@ -135,7 +135,7 @@ func init() {
 		if cancelled, err := inv.Cancel(); err != nil {
 			report.CancelRunning = errorKind(err)
 		} else if cancelled {
-			report.CancelRunning = "unexpected:withdrawn"
+			report.CancelRunning = "requested"
 		} else {
 			report.CancelRunning = "unexpected:not-pending"
 		}
