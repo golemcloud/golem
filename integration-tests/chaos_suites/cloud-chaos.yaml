@@ -930,9 +930,11 @@ scenarios:
 
   # S19 moves one executor's wall clock back by 30 seconds.
   #
-  # The executor counts the grant duration from the successful RPC attempt's
-  # local monotonic send time. Its wall clock does not control quota admission
-  # or renewal. The shard manager uses its wall clock to reclaim expired grants.
+  # The holder counts the grant duration from the successful RPC attempt's
+  # local monotonic send time. It checks lease expiry and periodic renewal
+  # eligibility with its monotonic clock. Waiter credit uses the executor's
+  # wall clock and can affect dispatch and renewal allocation. The shard
+  # manager uses its own wall clock to reclaim expired grants.
   #
   # Each executor claims due actions for its assigned shards using its wall
   # clock. The backward step can delay actions on the faulted executor. Fires
@@ -965,8 +967,8 @@ scenarios:
       # lease renewals to have gone round undisturbed, so the baseline is a
       # steady state rather than a warm-up.
       baselineSecs: 300
-      # Drive quota work and schedule registrations during the fault. Sample
-      # the offset three times and check shard assignment late in the window.
+      # Drive quota work and schedule registrations during the fault. Take
+      # three clock probe rounds and check shard assignment late in the window.
       faultSecs: 420
       # Compare quota latency with its baseline after the clock is corrected.
       # This window also lets the scheduled backlog drain under a corrected
@@ -1005,17 +1007,12 @@ scenarios:
       # log here is read after a 420s fault and a 300s recovery, and every fire
       # is an entry the target has to hand back in one invocation.
       intervalMillis: 3000
-      # Comfortably longer than the skew, so an action registered during the
-      # fault is still pending when the clock is corrected. That is the whole
-      # scheduled measurement: the backlog fires with a *corrected* stamp and
-      # shows a real delay of about the skew, where during the fault the same
-      # fires read as perfectly punctual because the pod stamps its own late
-      # fire with its own late clock.
+      # The registration lead time equals the configured skew magnitude. An
+      # action still pending at clock correction can fire with a corrected
+      # stamp, which can expose delay that a skewed stamp would hide.
       leadSecs: 30
-      # What a late fire may cost, and the number the delay percentiles are
-      # reported against. Sized to the skew rather than to a reassignment: no
-      # shard moves here, so the only thing an action can be late by is the
-      # offset plus the scheduler's own poll interval.
+      # Delay budget for the fire report. It allows for the configured skew
+      # and the scheduler's polling delay, without allowing for reassignment.
       leaseBudgetSecs: 60
 
     skew:
@@ -1034,10 +1031,9 @@ scenarios:
       #
       # A recovery finding is report-only.
       recoveryFloorPercent: 150
-      # Readings per group per round, and there are four rounds — one on the
-      # undisturbed baseline and three through the fault. A median rather than a
-      # single reading, so one probe that caught a slow invocation cannot decide
-      # the run.
+      # Maximum readings per group in each round. The driver takes one baseline
+      # round and three fault-window rounds. The report uses the median of
+      # readable fault-window offsets for each group.
       probesPerRound: 3
 
     retryPolicy:
@@ -1090,11 +1086,10 @@ scenarios:
   #
   # Nothing in this file, and nothing the driver can see. The whole scenario
   # expects flat numbers, so an unapplied fault and a correctly applied one
-  # produce the same result — the shape that cost a window on S2 and again on
-  # S19. The workflow proves it separately, before the baseline: it puts a
-  # busybox pod under the same DNSChaos with the same patterns and requires the
-  # poisoned name to fail and an external name to still resolve. See
-  # docs/runbooks/cloud-chaos-s4.md in golem-cloud.
+  # produce the same result. The workflow proves it separately before the
+  # baseline: it puts a busybox pod under the same DNSChaos with the same
+  # patterns. The poisoned name must fail and an external name must resolve.
+  # See docs/runbooks/cloud-chaos-s4.md in golem-cloud.
   #
   # ── Infrastructure this needs, which no other scenario does ──────────────────
   #

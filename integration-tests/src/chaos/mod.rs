@@ -186,10 +186,9 @@ pub enum ScenarioCode {
     /// One executor's wall clock moved half a minute behind the rest of the
     /// cluster.
     ///
-    /// S19 originally targeted the comparison between the shard manager's
-    /// `expires_at` and the executor's wall clock. The executor now counts the
-    /// grant duration from the successful RPC attempt's local monotonic send
-    /// time. The shard manager still uses wall-clock expiry for reclaim.
+    /// The holder checks lease expiry and periodic renewal eligibility with
+    /// its monotonic clock. Waiter credit uses the executor's wall clock.
+    /// The shard manager uses its own wall clock to reclaim expired grants.
     S19,
 }
 

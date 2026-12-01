@@ -114,16 +114,12 @@ pub type FireWindow = crate::chaos::split::Window;
 
 /// Whether an action's target was on the executor the fault was aimed at.
 ///
-/// The names say "killed" because every scenario that read this report until
-/// S19 killed a pod, and they are the names in the archived results and in the
-/// report generator that reads them. S19 aims a clock skew at an executor
-/// instead, and its targets land in [`TargetGroup::OnKilledExecutor`] having
-/// survived: the group means "on the faulted pod", and renaming it would cost a
-/// schema bump and stop rendering every run already in the bucket.
+/// [`TargetGroup::OnKilledExecutor`] includes targets on the faulted executor
+/// even when the fault does not kill the pod, as in S19.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TargetGroup {
-    /// Owned by the killed executor when the driver signalled readiness.
+    /// Owned by the faulted executor when the driver selected the targets.
     OnKilledExecutor,
     /// Owned by an executor the fault left alone: the run's own control group.
     Elsewhere,

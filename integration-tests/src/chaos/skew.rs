@@ -20,11 +20,13 @@
 //!
 //! ## Which clocks the executor and shard manager use
 //!
-//! The executor sets its grant deadline from the quota grant duration and the
-//! local monotonic send time of the successful RPC attempt. A wall-clock step
-//! does not change quota admission or renewal on the executor. The shard
-//! manager uses its own wall clock to reclaim expired grants. S19 requires
-//! quota agents on both executors so it has a faulted group and a control group.
+//! The holder sets its lease deadline from the grant duration and the local
+//! monotonic send time of the successful RPC attempt. It uses its monotonic
+//! clock to check lease expiry and periodic renewal eligibility. Waiter credit
+//! uses the executor's wall clock and can affect dispatch and renewal
+//! allocation. The shard manager uses its own wall clock to reclaim expired
+//! grants. S19 requires quota agents on both executors for its faulted and
+//! control groups.
 //!
 //! The scheduler uses the executor's wall clock to decide which actions are
 //! due and claims actions for its assigned shards. A backward offset can
@@ -35,12 +37,10 @@
 //! The scheduled stream's fire log is worth being careful about, because it
 //! looks like it measures the skew and does not.
 //!
-//! Fire delay is `observed - scheduled`: the driver mints the due time, the
-//! target agent stamps the fire. On a skewed pod *both* the decision to fire and
-//! the stamp come from the same wrong clock. An action due at `D` fires at true
-//! `D + 30` and is stamped `D`, so the delay reads **zero**. The two errors
-//! cancel exactly. A run that trusted this number would report a perfectly
-//! punctual scheduler while every fire was half a minute late.
+//! Fire delay is `observed - scheduled`. The driver sets the due time, and
+//! the target agent stamps the fire. On the faulted executor, both the due
+//! check and the stamp use the skewed clock. This can hide the delay that
+//! the skew adds, even though the report still shows other delays.
 //!
 //! Two things do see it:
 //!
@@ -49,22 +49,16 @@
 //!   difference is the skew, straight, with no cancellation because the two
 //!   clocks belong to different machines. This is [`ClockProbe`], and it is
 //!   what proves the fault landed.
-//! * **The recovery edge.** When the skew lifts the clock jumps forward and the
-//!   backlog fires with a *corrected* stamp, so those fires show a real delay
-//!   of about the skew. The fire report is blind during the fault and sighted
-//!   the moment it ends, which is why its `after-fault` cells are the ones to
-//!   read.
+//! * **The recovery edge.** Actions still pending at clock correction can
+//!   fire with a corrected stamp, which can expose the delay.
 //!
 //! ## What the two findings mean, and which of them fails a run
 //!
-//! * [`SkewViolation::ClockNeverMoved`] — the probe could not confirm the
-//!   offset. This one **fails the run**, as
-//!   `TerminationReason::FaultTargetUnverified`, because it is that reason
-//!   exactly: the window was spent and nothing shows the fault reached its
-//!   target. A run whose fault was inert has measured nothing, and recording it
-//!   as a pass is the failure S2 was built to avoid.
-//! * [`SkewViolation::QuotaDidNotRecover`] — the quota stream did not return to
-//!   its own baseline once the clock was fixed. This finding is report-only.
+//! * [`SkewViolation::ClockNeverMoved`] means the probes did not confirm the
+//!   configured offset. If the verdict reaches this finding, it returns
+//!   `FaultTargetUnverified`.
+//! * [`SkewViolation::QuotaDidNotRecover`] means post-fault quota latency met
+//!   or exceeded the configured recovery threshold. This finding is report-only.
 //!
 //! Duplicate execution and lost accepted work — the ticket's headline
 //! guarantees — are not checked here. They are checked by the exactly-once,
@@ -116,11 +110,8 @@ pub struct ClockProbe {
     /// Which side of the fault the reading was taken on, filled in by
     /// [`build`] from `askedAt`.
     ///
-    /// The verdict reads only the probes taken *during* the fault. Probes from
-    /// the baseline are archived rather than judged, and they are what
-    /// distinguishes a broken probe from a clock that never moved: a baseline
-    /// round that read cleanly and a fault round that read nothing are two very
-    /// different reports.
+    /// The offset check uses only probes taken during the fault. The report
+    /// keeps baseline probes for diagnosis.
     pub window: Window,
     /// The driver's clock, immediately before the invocation.
     pub asked_at: jiff::Timestamp,
@@ -141,11 +132,9 @@ pub struct ClockProbe {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SkewViolation {
-    /// The probes could not show the executor's clock had moved, so the run
-    /// exercised nothing.
+    /// The probes did not confirm the configured offset.
     ClockNeverMoved,
-    /// The quota stream never came back to its baseline after the clock was
-    /// corrected.
+    /// Post-fault quota latency met or exceeded the recovery threshold.
     QuotaDidNotRecover,
 }
 
@@ -259,10 +248,8 @@ impl SkewReport {
             )),
         }
 
-        // The fire log is worth a standing line because its during-fault
-        // numbers look wrong until you know why. Both the decision to fire and
-        // the stamp come from the same wrong clock, so the two errors cancel
-        // and the delay reads zero however late the action really was.
+        // Explain why a fire stamped during the fault can hide the delay
+        // from the skew. The due check and the stamp use the same clock.
         lines.push(format!(
             "{SCENARIO}: fire delay is blind during the fault — a skewed pod stamps its own late \
              fire with its own late clock — so the scheduled cost of the skew is in the \
@@ -348,9 +335,7 @@ pub fn build(records: &[OperationRecord], inputs: SkewInputs<'_>) -> SkewReport 
 /// invocation would drag an average by seconds, and rather than the extreme
 /// because one unreadable-but-parsed timestamp should not decide a run.
 ///
-/// Restricted to the fault window because the baseline probes read ~0 by
-/// construction: averaging the two rounds together would halve the measured
-/// offset and put a correctly injected skew outside its own tolerance.
+/// Excludes the baseline round because it measures a clock without the fault.
 fn median_offset(probes: &[ClockProbe], group: Group) -> Option<i64> {
     let mut offsets: Vec<i64> = probes
         .iter()
@@ -550,7 +535,7 @@ fn entry_timestamp(entry: &PublicOplogEntry) -> Option<jiff::Timestamp> {
     str::parse::<jiff::Timestamp>(raw).ok()
 }
 
-/// Takes a round of readings, `per_group` from each side of the split.
+/// Takes up to `per_group` readings from each side of the split in one round.
 ///
 /// Both sides, always. The skewed executor's reading on its own cannot say how
 /// much of itself is the fault: the driver runs on a GitHub runner and the

@@ -27,9 +27,8 @@
 //! resolving therefore reaches nothing: no re-resolution is attempted, so the
 //! SERVFAIL is never asked for.
 //!
-//! That makes S4 the second scenario in the suite — after S19 — where a clean
-//! report and a report of nothing are the same document. The suite answers that
-//! in two places and neither is here: the workflow proves the mechanism on a
+//! Like S19, S4 must distinguish no measured effect from an unapplied fault.
+//! The suite does that in two places: the workflow checks the fault on a
 //! throwaway pod before the run, and [`crate::chaos::split`] refuses a run whose
 //! quota population landed entirely on one executor. What this module owes the
 //! reader is the third part: it states the comparison it made on every run,

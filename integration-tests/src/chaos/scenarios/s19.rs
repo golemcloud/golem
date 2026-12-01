@@ -18,11 +18,14 @@
 //!
 //! ### Quota and scheduled work
 //!
-//! The executor uses local monotonic time for grant validity and renewal.
-//! The shard manager uses its own wall clock to reclaim expired grants. The
-//! scenario drives quota work on the faulted and control executors and reports
-//! latency without failing the run on quota recovery. The backward step can
-//! delay scheduled actions on the faulted executor.
+//! The holder uses its monotonic clock to check lease expiry and periodic
+//! renewal eligibility. Waiter credit uses the executor's wall clock and can
+//! affect dispatch and renewal allocation. The shard manager uses its own
+//! wall clock to reclaim expired grants.
+//!
+//! The scenario drives quota work on the faulted and control executors and
+//! reports latency without failing the run on quota recovery. The backward
+//! step can delay scheduled actions on the faulted executor.
 //!
 //! ### The choreography
 //!
@@ -31,16 +34,13 @@
 //! 2. **Select** the executor owning the largest share of the *quota* agents,
 //!    and name it for the workflow. Classify schedule targets against that
 //!    executor separately.
-//! 3. **Baseline** — mixed workload and registrations together, then a round of
-//!    clock probes that should read about zero on both sides. Those are archived
-//!    rather than judged, and they are what separates a broken probe from a
-//!    clock that never moved.
-//! 4. **Fault** — keep driving, and probe both sides several times through the
-//!    window. Sample the assignment too: a clock skew has no business moving
-//!    shards, and a run where it did is a different experiment.
-//! 5. **Heal**, then keep driving long enough for the quota stream to come back
-//!    to its baseline and for the scheduled backlog to drain under a corrected
-//!    clock.
+//! 3. **Baseline** — run mixed workload and registrations, then take one
+//!    clock probe round. The report keeps these readings for diagnosis and
+//!    excludes them from the fault-window medians.
+//! 4. **Fault** — keep driving, take three rounds of clock probes on both
+//!    sides, and check shard assignment late in the window.
+//! 5. **Heal**, then continue the workload during the recovery window. The
+//!    report compares quota latency with the baseline.
 //! 6. **Read back and probe** — the same completion, exactly-once and
 //!    scheduled-fire oracles the rest of the suite ends with.
 
@@ -70,10 +70,10 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 use tracing::{info, warn};
 
-/// Where in the fault window the clock probes are taken, as fractions of it.
+/// Scheduled times for the three probe rounds, as fractions of the fault window.
 ///
-/// The median of three spread-out readings limits the effect of one slow
-/// invocation. The probes measure the wall-clock offset, not quota renewal.
+/// Each round takes up to `probesPerRound` readings per group. The report uses
+/// the median of readable fault-window offsets for each group.
 const PROBE_FRACTIONS: [f64; 3] = [0.25, 0.5, 0.75];
 
 /// Where in the fault window the assignment is sampled, as a fraction of it.
@@ -255,10 +255,8 @@ pub async fn run(
         );
     }
 
-    // Which schedule targets sit on the executor about to be skewed. Computed
-    // from the same routing table the split came from, because ownership is per
-    // agent id and the targets are a different agent type: the executor holding
-    // most quota agents need not hold most targets.
+    // Read current ownership for the schedule targets. They are a different
+    // agent type, so the quota split does not give their placement.
     let targets_on_faulted_pod =
         match targets_on_pod(deps, &ctx, &targets, &split.pod_address).await {
             Ok(on_pod) => on_pod,
@@ -283,10 +281,8 @@ pub async fn run(
         targets.len(),
         split.pod_address
     );
-    // The fire account's group is called `on-killed-executor` because every
-    // scenario that read it before this one killed a pod. Said out loud in the
-    // result rather than left for a reader to trip over, since S19 kills
-    // nothing.
+    // The fire report puts targets on the faulted executor in the
+    // `on-killed-executor` group. The note explains that S19 kills no pod.
     attention_extra.push(Note::context(format!(
         "S19: the scheduled-fire account files the skewed executor's {} targets under \
          `on-killed-executor`. Nothing was killed — the group means the targets on the pod the \
@@ -307,10 +303,8 @@ pub async fn run(
     routing_snapshots.push(snapshot_routing(deps, "before-fault").await);
     ownership.push(sample_ownership(deps, "before-fault", ownership.last(), false).await);
 
-    // Archived rather than judged. If these read cleanly and the fault-window
-    // round reads nothing, the probe works and the clock did not move; if both
-    // read nothing, the instrument is broken and the run says so instead of
-    // blaming Chaos Mesh.
+    // Archive baseline readings for diagnosis. Only readable fault-window
+    // offsets contribute to the medians that verify the fault.
     info!("S19: baseline clock probes, which should read about zero on both executors");
     probes.extend(skew::probe_round(&ctx, &split, skew_config.probes_per_round).await);
 
@@ -419,10 +413,8 @@ pub async fn run(
     ctx.phase.set(Phase::Fault);
     phases.fault = Some(PhaseWindow::started(injected.injected_at));
 
-    // Probe rounds and one assignment sample, on a single schedule so the two
-    // never wait on each other. Elapsed is tracked against the fault window
-    // rather than slept blindly, because a probe round takes real time and
-    // three of them added to a fixed sleep would run past the heal.
+    // Run three probe rounds and one assignment sample in order. Wait for
+    // the difference between scheduled stops, excluding time spent probing.
     let fault_window = config.phases.fault();
     let mut elapsed = Duration::ZERO;
     let mut stops: Vec<(Duration, Stop)> = PROBE_FRACTIONS
@@ -591,16 +583,11 @@ enum Stop {
     Ownership,
 }
 
-/// The verdict, in the order a reader would want it.
+/// Check exactly-once and scheduled-fire findings before checking the clock
+/// offset. An unconfirmed offset yields `FaultTargetUnverified` if the earlier
+/// checks pass.
 ///
-/// Duplicate execution first, because it is the only harm visible from outside
-/// the cluster and the ticket's headline guarantee. A skew that could not be
-/// confirmed comes next: it is not a defect, it is a run that measured nothing,
-/// and reporting the numbers underneath it as a pass is the failure this
-/// scenario is most exposed to.
-///
-/// [`SkewViolation::QuotaDidNotRecover`] is deliberately absent. The quota
-/// recovery comparison remains report-only, as in the relay account.
+/// [`SkewViolation::QuotaDidNotRecover`] is report-only.
 fn termination(
     exactly_once: &ExactlyOnceReport,
     fires: &ScheduleFireReport,

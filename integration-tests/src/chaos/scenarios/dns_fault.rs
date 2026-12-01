@@ -274,11 +274,8 @@ pub async fn run(
     };
     selection = Some(split.clone());
 
-    // Refused rather than reported, because the headline number is a ratio
-    // between the two groups and there is no second group to divide by. S19
-    // refuses the same shape for a different reason — there, a lone skewed pod
-    // rescues its own lease and the fault is inert. Here the fault would be
-    // just as real and the run would still have nothing to say about it.
+    // Require a control group for the latency ratio. S19 also requires quota
+    // agents on both executors for its clock probes and quota report.
     if split.elsewhere.is_empty() {
         warn!("{code}: every quota agent landed on one executor, so there is no control group");
         let records = history.snapshot();
