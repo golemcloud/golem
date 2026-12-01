@@ -13015,7 +13015,7 @@ mod tests {
                 .unwrap_err();
 
             assert!(
-                matches!(error, WorkerServiceError::AgentAccessDenied(_)),
+                matches!(error, WorkerServiceError::AgentAccessDenied { .. }),
                 "{error:?}"
             );
             assert!(!read_the_oplog(&harness));
@@ -13195,7 +13195,7 @@ mod tests {
             .unwrap_err();
 
             assert!(
-                matches!(error, WorkerServiceError::AgentAccessDenied(_)),
+                matches!(error, WorkerServiceError::AgentAccessDenied { .. }),
                 "{error:?}"
             );
             let records = sink.records();
@@ -13220,7 +13220,7 @@ mod tests {
             .unwrap_err();
 
             assert!(
-                matches!(error, WorkerServiceError::AgentAccessDenied(_)),
+                matches!(error, WorkerServiceError::AgentAccessDenied { .. }),
                 "{error:?}"
             );
             let records = sink.records();
