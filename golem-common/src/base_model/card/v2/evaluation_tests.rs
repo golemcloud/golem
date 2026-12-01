@@ -139,17 +139,6 @@ impl World {
             .unwrap()
     }
 
-    fn tool_pair(&self, tool: &str) -> Pair {
-        Pair::new(
-            GOLEM,
-            GolemSubject::Tool {
-                environment_id: EnvironmentId(Uuid::from_u128(100 + SHOP_PROD as u128)),
-                tool_name: ToolName::try_from(tool).unwrap(),
-            }
-            .to_string(),
-        )
-    }
-
     fn invoke(&self, n: usize) -> Part {
         Part {
             verb: verb(Class::Agent, "invoke"),
@@ -704,7 +693,7 @@ fn tools_and_agents_evaluate_the_same_way() {
         );
         allows(&w, Some(principal), &[wallet(&card)], &[], &part)
     };
-    for principal in [w.agent_pair(0), w.tool_pair("deploy")] {
+    for principal in [w.agent_pair(0), w.tool_pair(SHOP_PROD, "deploy")] {
         assert!(outcome(&principal, "status", None));
         assert!(!outcome(&principal, "status --cwd=/workspace/**", None));
         assert!(!outcome(

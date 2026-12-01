@@ -14,13 +14,10 @@
 
 use super::{OwnerPattern, ParseError};
 use crate::base_model::caller::Pair;
-use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
-#[cfg_attr(feature = "full", desert(evolution()))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum PairPart {
     Star,
     Text(String),
@@ -52,9 +49,9 @@ impl Display for PairPart {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
-#[cfg_attr(feature = "full", desert(evolution()))]
+text_codec!(PairPart);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PairPattern {
     pub issuer: PairPart,
     pub subject: PairPart,
@@ -82,9 +79,9 @@ impl Display for PairPattern {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
-#[cfg_attr(feature = "full", desert(evolution()))]
+text_codec!(PairPattern);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum PrincipalPattern {
     Pair(PairPattern),
     Selector(OwnerPattern),
@@ -116,9 +113,9 @@ impl Display for PrincipalPattern {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
-#[cfg_attr(feature = "full", desert(evolution()))]
+text_codec!(PrincipalPattern);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Recipient {
     Any,
     Set(Vec<PrincipalPattern>),
@@ -169,3 +166,5 @@ impl Display for Recipient {
         }
     }
 }
+
+text_codec!(Recipient);

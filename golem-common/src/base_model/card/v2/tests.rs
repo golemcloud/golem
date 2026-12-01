@@ -82,6 +82,10 @@ fn spec_grants_round_trip_and_match_the_golden_file() {
             "card(?account) @ ?agent : revoke : {}",
             CardId::Stored(Uuid::from_u128(23))
         ),
+        format!(
+            "card({}) @ ?agent : install : *",
+            CardId::Stored(Uuid::from_u128(23))
+        ),
     ];
     for text in GRANTS
         .iter()
@@ -187,9 +191,47 @@ fn malformed_and_removed_forms_have_named_errors() {
         "agent(?env) @ * : mount : *",
         "agent(?app) @ * : invoke : *",
         "agent(00000000-0000-4000-8000-000000000001) @ * : invoke : *",
+        "invocation(acme/shop/prod/cart-svc/CartAgent) @ * : cancel : *",
+        "invocation(invocation-123) @ * : cancel : *",
+        "card(acme) @ ?agent : install : *",
+        "card(card_s_zz) @ ?agent : install : *",
+        "promise(acme) @ * : send :",
+        "promise(00000007-0000-8000-8000-000000000013/00000000-0000-0000-0000-000000000025/081) @ * : send :",
+        "promise(00000007-0000-8000-8000-000000000013/00000000-0000-0000-0000-000000000025) @ * : send :",
     ] {
         assert!(text.parse::<Grant>().is_err(), "{text}");
     }
+}
+
+#[test]
+fn decoders_refuse_grants_that_the_parser_refuses() {
+    use super::grant::GrantRecord;
+    for text in [
+        "secret(?agent) @ ?agent : hold : tokens.*",
+        "principal-secret(?agent) @ [] : hold : tokens.*",
+    ] {
+        let record = GrantRecord {
+            text: text.into(),
+            agent_fingerprints: Default::default(),
+        };
+        assert!(
+            serde_json::from_str::<Grant>(&serde_json::to_string(&record).unwrap()).is_err(),
+            "{text}"
+        );
+        assert!(
+            desert_rust::deserialize::<Grant>(
+                &desert_rust::serialize_to_byte_vec(&record).unwrap()
+            )
+            .is_err(),
+            "{text}"
+        );
+    }
+    let empty = Recipient::Set(vec![]);
+    assert!(serde_json::from_str::<Recipient>(&serde_json::to_string(&empty).unwrap()).is_err());
+    assert!(
+        desert_rust::deserialize::<Recipient>(&desert_rust::serialize_to_byte_vec(&empty).unwrap())
+            .is_err()
+    );
 }
 
 #[test]
@@ -243,15 +285,24 @@ fn typed_card_ids_locate_their_records() {
         fingerprint: AgentFingerprint(Uuid::from_u128(37)),
     };
     let ids = [
-        ("card_s_", CardId::Stored(Uuid::from_u128(23))),
+        (
+            "card_s_",
+            CardId::Stored(Uuid::from_u128(23)),
+            "card_s_aeaaaaaaaaaaaaaaaaaaaaaaaaabo",
+        ),
         (
             "card_c_",
             CardId::Creation {
                 entity,
                 issuance: 3,
             },
+            "card_c_aeaqaaaaaadqaaeaacaaaaaaaaaaaeyaaaaaaaaaaaaaaaaaaaaaaabfaaaaaay",
         ),
-        ("card_i_", initial.clone()),
+        (
+            "card_i_",
+            initial,
+            "card_i_aebaaaaaaaaaaaavnb2hi4dthixs6z3pnrsw2ltfpbqw24dmmuaaaaaaaaaaaclbm5sw45bngezdgaiaaaaaaaaaaaaaaaaaaaaaaaalaaaaaaaaaaaag4demy",
+        ),
         (
             "card_n_",
             CardId::Narrowing {
@@ -259,10 +310,14 @@ fn typed_card_ids_locate_their_records() {
                 fingerprint: AgentFingerprint(Uuid::from_u128(37)),
                 entry: OplogIndex::from_u64(81),
             },
+            "card_n_aebqaaaaa4aabaaaqaaaaaaaaaabgaaaaaaaaaaaaaaaaaaaaaaaajiaaaaaaaaaabiq",
         ),
     ];
-    for (prefix, id) in &ids {
+    // Each expected text encodes, by hand, the version byte, the kind byte and the fields in
+    // declaration order. An initial card ID holds no revision, so an update keeps its text.
+    for (prefix, id, expected) in &ids {
         let text = id.to_string();
+        assert_eq!(text, *expected);
         assert!(text.starts_with(prefix));
         assert!(
             text.bytes()
@@ -277,11 +332,12 @@ fn typed_card_ids_locate_their_records() {
         assert!(text.to_uppercase().parse::<CardId>().is_err());
     }
     assert_eq!(
-        initial,
         CardId::Initial {
             holder,
             declared_by
         }
+        .to_string(),
+        ids[2].2
     );
     assert!(
         ids[0]
@@ -726,6 +782,8 @@ fn owner_error(text: &str) -> bool {
 #[test]
 fn classes_take_only_their_owner_forms() {
     let agent = AgentId::from_parts(7, 19).to_string();
+    let promise = format!("{agent}/00000000-0000-0000-0000-000000000025/81");
+    let invocation = "01890a5d-ac96-774b-bcce-b302099a8057";
     for text in [
         "package(/acme) @ * : publish :".to_string(),
         "package(?account) @ * : publish :".into(),
@@ -734,8 +792,9 @@ fn classes_take_only_their_owner_forms() {
         "package(/acme/**) @ * : de-publish :".into(),
         "card(?env) @ * : install : *".into(),
         "card(/acme/**) @ * : inspect : *".into(),
-        "card(promise-123) @ * : install : *".into(),
-        "invocation(invocation-123) @ * : read :".into(),
+        format!("card({promise}) @ * : install : *"),
+        format!("card({invocation}) @ * : install : *"),
+        format!("invocation({invocation}) @ * : read :"),
         format!("invocation({agent}) @ * : cancel : *"),
         "invocation(?env/Support(*)) @ * : read : *".into(),
         "invocation(?env/pdf) @ * : read : *".into(),
@@ -780,6 +839,18 @@ fn classes_take_only_their_owner_forms() {
         assert!(owner_error(text), "{text}");
     }
 
+    for text in [
+        "card(hook-1) @ * : install : *",
+        "card(artifact-123) @ * : install : *",
+        "invocation(01890A5D-AC96-774B-BCCE-B302099A8057) @ * : read :",
+        "invocation({01890a5d-ac96-774b-bcce-b302099a8057}) @ * : read :",
+    ] {
+        assert!(
+            matches!(text.parse::<Grant>(), Err(ParseError::InvalidOwner(_))),
+            "{text}"
+        );
+    }
+
     let installation = crate::base_model::authority::AccountVerb::ViewInstallation.into();
     for (text, covers) in [
         ("account(/acme/**) @ * : * :", false),
@@ -804,7 +875,10 @@ fn the_tool_field_owner_belongs_only_to_the_tool_class() {
         }
     }
     for verb in Class::Tool.verbs() {
-        let text = format!("tool({{ field: \"orders\" }}) @ ?agent : {} :", verb.name());
+        let text = format!(
+            "tool({{ field: \"orders\" }}) @ ?agent : {} : *",
+            verb.name()
+        );
         assert!(text.parse::<Grant>().is_ok(), "{text}");
     }
 }
@@ -861,51 +935,57 @@ fn card_and_domain_resources_have_one_form_per_verb() {
 #[test]
 fn decoders_enforce_the_catalog() {
     use super::grant::GrantRecord;
-    use crate::base_model::authority::{Class, ToolVerb};
-    let record =
-        |class, owner: &str, verb: Option<crate::base_model::authority::Verb>, resource| {
-            GrantRecord {
-                class,
-                owner: owner.parse().unwrap(),
-                recipient: Recipient::Any,
-                verb,
-                resource,
-                agent_fingerprints: Default::default(),
-            }
-        };
-    let valid = record(
-        Class::Tool,
-        "?env",
-        Some(ToolVerb::Invoke.into()),
-        ResourcePattern::Any,
-    );
-    let decoded: Grant = serde_json::from_str(&serde_json::to_string(&valid).unwrap()).unwrap();
+    let record = |text: &str| GrantRecord {
+        text: text.into(),
+        agent_fingerprints: Default::default(),
+    };
+    let decoded: Grant = serde_json::from_str(
+        &serde_json::to_string(&record("tool(?env) @ * : invoke : *")).unwrap(),
+    )
+    .unwrap();
     assert_json_and_binary_round_trip(&decoded);
-    for bad in [
-        record(
-            Class::Agent,
-            "?env",
-            Some(ToolVerb::Invoke.into()),
-            ResourcePattern::Any,
-        ),
-        record(
-            Class::Kv,
-            "{ field: \"orders\" }",
-            None,
-            ResourcePattern::Any,
-        ),
-        record(
-            Class::Kv,
-            "?env",
-            None,
-            ResourcePattern::Card(CardId::Stored(Uuid::from_u128(1))),
-        ),
-        record(Class::Card, "?env", None, ResourcePattern::Empty),
+    for text in [
+        "agent(?env) @ * : delete : render",
+        "kv({ field: \"orders\" }) @ * : * : *",
+        "kv(?env) @ * : * : card_s_aeaaaaaaaaaaaaaaaaaaaaaaaaabo",
+        "card(?env) @ * : * :",
     ] {
-        assert!(serde_json::from_str::<Grant>(&serde_json::to_string(&bad).unwrap()).is_err());
+        let bad = record(text);
+        assert!(
+            serde_json::from_str::<Grant>(&serde_json::to_string(&bad).unwrap()).is_err(),
+            "{text}"
+        );
         assert!(
             desert_rust::deserialize::<Grant>(&desert_rust::serialize_to_byte_vec(&bad).unwrap())
-                .is_err()
+                .is_err(),
+            "{text}"
         );
+    }
+}
+
+#[test]
+fn agent_and_tool_resources_are_validated_for_each_verb() {
+    use crate::base_model::authority::Class;
+    for class in [Class::Agent, Class::Tool] {
+        for verb in class.verbs() {
+            let selects = matches!(
+                (class, verb.name()),
+                (Class::Agent, "invoke" | "create") | (Class::Tool, "invoke")
+            );
+            for (resource, ok) in [("*", true), ("render", selects), ("", !selects)] {
+                let text = format!("{}(?env) @ * : {} : {resource}", class.name(), verb.name());
+                let text = text.trim_end();
+                match text.parse::<Grant>() {
+                    Ok(grant) => {
+                        assert!(ok, "{text}");
+                        assert_eq!(grant.to_string(), text);
+                    }
+                    Err(error) => assert!(
+                        !ok && matches!(error, ParseError::InvalidResource { .. }),
+                        "{text}: {error}"
+                    ),
+                }
+            }
+        }
     }
 }

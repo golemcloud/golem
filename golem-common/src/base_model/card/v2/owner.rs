@@ -12,8 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::ParseError;
-use crate::base_model::AgentId;
+use super::{CardId, ParseError};
 use crate::base_model::account_path::AccountPath;
 use crate::base_model::agent::AgentTypeName;
 use crate::base_model::application::ApplicationName;
@@ -22,9 +21,10 @@ use crate::base_model::authority::{
 };
 use crate::base_model::environment::EnvironmentName;
 use crate::base_model::tool::ToolName;
-use serde::{Deserialize, Serialize};
+use crate::base_model::{AgentFingerprint, AgentId, OplogIndex, PromiseId};
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
+use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum AccountPattern {
@@ -71,9 +71,7 @@ impl Display for AccountPattern {
 
 text_codec!(AccountPattern);
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
-#[cfg_attr(feature = "full", desert(evolution()))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum EnvironmentPattern {
     Holder,
     HolderApplication,
@@ -142,9 +140,9 @@ impl Display for EnvironmentPattern {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
-#[cfg_attr(feature = "full", desert(evolution()))]
+text_codec!(EnvironmentPattern);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum OwnerPattern {
     Account(AccountPattern),
     Environment(EnvironmentPattern),
@@ -227,34 +225,41 @@ impl FromStr for OwnerPattern {
 }
 
 impl OwnerPattern {
-    /// Reads an exact entity ID only in a class that governs such entities. Other owners use
-    /// the shared selector grammar.
+    /// Reads an exact entity ID only in a class that governs such entities: an invocation ID in
+    /// `invocation`; a card ID, a promise ID or an invocation ID in `card`; a promise ID in
+    /// `promise`; and an opaque ID in `webhook`, `artifact` and `package`. `card` takes no opaque
+    /// ID, because it could not tell a webhook or an artifact from any other text. Other owners
+    /// use the shared selector grammar, which reads an issued agent ID first.
     pub fn parse_for_class(class: Class, text: &str) -> Result<Self, ParseError> {
         if let Ok(owner) = text.parse() {
             return Ok(owner);
         }
-        if matches!(
-            class,
-            Class::Invocation
-                | Class::Promise
-                | Class::Webhook
-                | Class::Artifact
-                | Class::Package
-                | Class::Card
-        ) && !text.is_empty()
-            && text.as_bytes()[0].is_ascii_alphanumeric()
-            && text
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'/' | b':'))
-        {
-            return Ok(Self::Entity(EntityIdText(text.into())));
+        let entity = match class {
+            Class::Invocation => is_invocation_id(text),
+            Class::Card => {
+                text.parse::<CardId>().is_ok() || is_promise_id(text) || is_invocation_id(text)
+            }
+            Class::Promise => is_promise_id(text),
+            Class::Webhook | Class::Artifact | Class::Package => {
+                !text.is_empty()
+                    && text.as_bytes()[0].is_ascii_alphanumeric()
+                    && text.bytes().all(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'/' | b':')
+                    })
+            }
+            _ => false,
+        };
+        if entity {
+            Ok(Self::Entity(EntityIdText(text.into())))
+        } else {
+            Err(ParseError::InvalidOwner(text.into()))
         }
-        Err(ParseError::InvalidOwner(text.into()))
     }
 
     /// Whether a grant of `class` may name this owner, for `verb` or, with `None`, for `*`.
-    /// Every resource class accepts an account subtree. An entity ID, the tool at a field and
-    /// the tool itself are owners only in the classes that govern them.
+    /// Most classes accept an account subtree; `artifact : read` takes one artifact, and
+    /// `account : view-installation` takes only `/` or `/**`. An entity ID, the tool at a field
+    /// and the tool itself are owners only in the classes that govern them.
     pub fn validate_for_class(&self, class: Class, verb: Option<Verb>) -> Result<(), ParseError> {
         let account = matches!(self, Self::Account(_));
         let subtree = matches!(self, Self::Account(AccountPattern::Subtree(_)));
@@ -321,6 +326,36 @@ impl OwnerPattern {
             })
         }
     }
+}
+
+/// Accepts only the canonical text of an invocation ID: a lowercase hyphenated UUID.
+fn is_invocation_id(text: &str) -> bool {
+    Uuid::parse_str(text).is_ok_and(|id| id.hyphenated().to_string() == text)
+}
+
+/// Accepts only the canonical text of a promise ID: `<issued agent ID>/<fingerprint>/<oplog index>`.
+fn is_promise_id(text: &str) -> bool {
+    let mut parts = text.rsplitn(3, '/');
+    let (Some(index), Some(fingerprint), Some(agent_id)) =
+        (parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let (Ok(agent_id), Ok(fingerprint), Ok(index)) = (
+        agent_id.parse::<AgentId>(),
+        fingerprint.parse::<Uuid>(),
+        index.parse::<u64>(),
+    ) else {
+        return false;
+    };
+    agent_id.is_issued()
+        && PromiseId {
+            agent_id,
+            fingerprint: AgentFingerprint(fingerprint),
+            oplog_idx: OplogIndex::from_u64(index),
+        }
+        .to_string()
+            == text
 }
 
 impl Display for OwnerPattern {

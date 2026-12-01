@@ -224,9 +224,12 @@ impl Card {
         Ok(card)
     }
 
-    /// Whether `child` narrows this card: each child grant is inside one grant of this card
-    /// after both cards' own `except` grants, the child keeps every condition, bound, ancestor
-    /// and the confinement, and it carries the token permission only where this card does.
+    /// Whether `child` narrows this card: each child grant, as written, is inside one grant of
+    /// this card, the child's own `except` grants keep each exception of this card that may
+    /// overlap it, the child keeps every condition, bound, ancestor and the confinement, and it
+    /// carries the token permission only where this card does. The child's `except` grants are
+    /// not subtracted from its grants first, so a child that is narrower only through its own
+    /// exceptions is refused.
     pub fn contains(
         &self,
         child: &Card,
@@ -990,7 +993,8 @@ fn resources_disjoint(a: &ResourcePattern, b: &ResourcePattern) -> bool {
             ResourcePattern::Filesystem(FilesystemResourcePattern::Path(b)),
         ) => !paths_overlap(&a.segments, &b.segments),
         (ResourcePattern::Pair(a), ResourcePattern::Pair(b)) => a != b,
-        (ResourcePattern::Card(a), ResourcePattern::Card(b)) => a != b,
+        // Two card IDs are never disjoint: a grant on a card also reaches its descendants, and
+        // the grant text does not say which cards descend from which.
         _ => false,
     }
 }
