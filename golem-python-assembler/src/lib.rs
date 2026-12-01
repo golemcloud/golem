@@ -317,4 +317,34 @@ mod tests {
             assert!(validate_entry_module(invalid).is_err(), "{invalid}");
         }
     }
+
+    /// `cargo make python-sdk-prepare` must install the componentize-py
+    /// revision that the assembler links, so that the prepared assets match
+    /// the assembler's initialization WIT.
+    #[test]
+    fn prepare_installs_the_linked_componentize_py() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
+        let read = |file: &str| std::fs::read_to_string(format!("{root}/{file}")).unwrap();
+        let cargo = read("Cargo.toml");
+        let pins = cargo
+            .lines()
+            .filter(|line| line.contains("github.com/golemcloud/componentize-py"))
+            .collect::<Vec<_>>();
+        let [pin] = pins.as_slice() else {
+            panic!("{pins:?}");
+        };
+        let revision = pin
+            .split("rev = \"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap_or_else(|| panic!("{pin}"));
+        let makefile = read("Makefile.toml");
+        assert_eq!(
+            makefile
+                .lines()
+                .filter(|line| line.starts_with("rev = set "))
+                .collect::<Vec<_>>(),
+            [format!("rev = set {revision}")]
+        );
+    }
 }
