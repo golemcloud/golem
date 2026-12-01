@@ -189,7 +189,9 @@ save(): Uint8Array | Promise<Uint8Array>
 load(bytes: Uint8Array, context: SnapshotRestoreContext): State | Promise<State>
 ```
 
-A custom `snapshot` block overrides the default serialization entirely. The restore context provides the constructor input (`id`), the agent ID (`agentId`) and a fresh config view. A snapshot holds no caller: if the agent must remember its creator, keep `ctx.caller.original.ref` (a `PrincipalRef`) in its state in `init`. The restore context also has a `caller`, but during a restore it is the agent itself. After a custom `load`, the SDK reads the schema of each open database in a `DatabaseSync` field. For a file-backed database, it also reads every page when all pages fit in the page cache.
+A custom `snapshot` block can override the default serialization. The restore context provides the constructor input (`id`), the agent ID (`agentId`) and a fresh config view. A snapshot holds no caller: if the agent must remember its creator, keep `ctx.caller.original.ref` (a `PrincipalRef`) in its state in `init`. The restore context also has a `caller`, but during a restore it is the agent itself.
+
+The SDK warms SQLite connections it opens during restore. It does not warm connections returned by a custom `load` unless you set `warmDatabases: true` in the same `snapshot` block as the byte-based `load` hook. Warm-up reads the SQLite catalog and, for file-backed databases, reads all pages when they fit in the page cache. The connection's authorizer must allow these operations. Explicit multipart loaders manage their connections themselves.
 
 ## Restoration Is Read-Only
 

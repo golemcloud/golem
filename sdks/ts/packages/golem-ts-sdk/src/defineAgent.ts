@@ -189,6 +189,8 @@ export type AgentImplementation<
   : {
       /** Custom byte hooks, or a restoration factory for automatic typed saving. */
       snapshot?: {
+        /** Also warm open SQLite connections returned by `load`. Defaults to false. */
+        warmDatabases?: boolean;
         load: (
           this: void,
           bytes: Uint8Array,
