@@ -1,13 +1,11 @@
 //! Reads the `golem-py-sdk` wheel without running Python.
 //!
-//! The wheel contains the `golem` package, the prepared runtime and bindings
-//! in `golem/_prepared`, and `golem/_compatibility.json`, which names the
-//! componentize-py revision that prepared them. Reading the wheel checks
-//! every file against the wheel's `RECORD`, the wheel's version against this
-//! assembler's version, and the componentize-py revision against the one
-//! that this assembler links. It then verifies the prepared assets and checks
-//! that their identity is [`crate::PREPARED_IDENTITY`]. Nothing is regenerated
-//! or compiled when a check fails.
+//! The wheel contains the `golem` package and the prepared runtime and
+//! bindings in `golem/_prepared`. Reading the wheel checks every file against
+//! the wheel's `RECORD` and the wheel's version against this assembler's
+//! version, then verifies the prepared assets with `Prepared::read`, which
+//! checks their format, their initialization WIT and the digest of every
+//! blob. Nothing is regenerated or compiled when a check fails.
 
 use std::{
     collections::BTreeMap,
@@ -125,13 +123,8 @@ fn pre_release_number<'a>(tokens: &mut Peekable<impl Iterator<Item = &'a str>>) 
     }
 }
 
-/// The componentize-py revision that this assembler links. It must equal the
-/// revision of the workspace's `componentize-py` dependency.
-pub const COMPONENTIZE_PY_REVISION: &str = "cad25eefaa090c158bca5ba5882c389eade4bcac";
-
 const PACKAGE: &str = "golem/";
 const PREPARED: &str = "golem/_prepared/";
-const COMPATIBILITY: &str = "golem/_compatibility.json";
 
 /// The SDK sources and verified prepared assets of a wheel.
 pub struct Sdk {
@@ -178,26 +171,13 @@ async fn read(wheel: &Path) -> Result<Sdk> {
          update the lock file, or use the Golem CLI release that matches {version}"
     );
 
-    let compatibility: serde_json::Value =
-        serde_json::from_str(text(&files, COMPATIBILITY)?).context(COMPATIBILITY)?;
-    let revision = compatibility
-        .get("componentize-py")
-        .and_then(|revision| revision.as_str())
-        .ok_or_else(|| anyhow!("{COMPATIBILITY} names no componentize-py revision"))?;
-    ensure!(
-        revision == COMPONENTIZE_PY_REVISION,
-        "the prepared runtime in {DISTRIBUTION} {version} comes from componentize-py \
-         {revision}, but this Golem CLI links componentize-py {COMPONENTIZE_PY_REVISION}; \
-         use the {DISTRIBUTION} build that matches this Golem CLI"
-    );
-
     let dir = tempfile::tempdir()?;
     let sdk_dir = dir.path().join("sdk");
     let prepared_dir = dir.path().join("prepared");
     for (name, bytes) in &files {
         let target = if let Some(relative) = name.strip_prefix(PREPARED) {
             prepared_dir.join(relative)
-        } else if name.starts_with(PACKAGE) && name != COMPATIBILITY {
+        } else if name.starts_with(PACKAGE) {
             sdk_dir.join(name)
         } else {
             continue;
@@ -205,7 +185,7 @@ async fn read(wheel: &Path) -> Result<Sdk> {
         fs::create_dir_all(target.parent().expect("a file path has a parent"))?;
         fs::write(&target, bytes)?;
     }
-    let prepared = crate::read_prepared(&prepared_dir)?;
+    let prepared = Prepared::read(&prepared_dir).context("the prepared assets are invalid")?;
     Ok(Sdk {
         _dir: dir,
         sdk_dir,
@@ -325,7 +305,7 @@ fn header<'a>(metadata: &'a str, name: &str) -> Result<&'a str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{COMPONENTIZE_PY_REVISION, is_safe, python_version};
+    use super::{is_safe, python_version};
     use test_r::test;
 
     #[test]
@@ -351,27 +331,33 @@ mod tests {
         }
     }
 
+    /// `cargo make python-sdk-prepare` must install the componentize-py
+    /// revision that the assembler links, so that the prepared assets match
+    /// the assembler's initialization WIT.
     #[test]
-    fn revision_matches_the_workspace() {
+    fn prepare_installs_the_linked_componentize_py() {
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
         let read = |file: &str| std::fs::read_to_string(format!("{root}/{file}")).unwrap();
-        let pins = |text: &str, marker: &str| -> Vec<String> {
-            text.lines()
-                .filter(|line| line.contains(marker))
-                .map(str::to_string)
-                .collect()
+        let cargo = read("Cargo.toml");
+        let pins = cargo
+            .lines()
+            .filter(|line| line.contains("github.com/golemcloud/componentize-py"))
+            .collect::<Vec<_>>();
+        let [pin] = pins.as_slice() else {
+            panic!("{pins:?}");
         };
-        let cargo = pins(&read("Cargo.toml"), "github.com/golemcloud/componentize-py");
-        assert_eq!(cargo.len(), 1, "{cargo:?}");
-        assert!(
-            cargo
-                .iter()
-                .all(|line| line.contains(&format!("rev = \"{COMPONENTIZE_PY_REVISION}\""))),
-            "{cargo:?}"
-        );
+        let revision = pin
+            .split("rev = \"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap_or_else(|| panic!("{pin}"));
+        let makefile = read("Makefile.toml");
         assert_eq!(
-            pins(&read("Makefile.toml"), "rev = set "),
-            [format!("rev = set {COMPONENTIZE_PY_REVISION}")]
+            makefile
+                .lines()
+                .filter(|line| line.starts_with("rev = set "))
+                .collect::<Vec<_>>(),
+            [format!("rev = set {revision}")]
         );
     }
 

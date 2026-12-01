@@ -15,9 +15,8 @@ use async_zip::{
     tokio::{read::fs::ZipFileReader, write::ZipFileWriter},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use golem_python_assembler::{
-    Application, COMPONENTIZE_PY_REVISION, build, read_prepared, read_sdk_wheel, sdk_version,
-};
+use componentize_py::prepared::Prepared;
+use golem_python_assembler::{Application, build, read_sdk_wheel, sdk_version};
 use sha2::{Digest, Sha256};
 use test_r::test;
 use wasmtime::{
@@ -48,9 +47,9 @@ fn python_sdk() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../sdks/python")
 }
 
-fn prepared() -> Result<componentize_py::prepared::Prepared> {
+fn prepared() -> Result<Prepared> {
     let dir = python_sdk().join("target/prepared");
-    read_prepared(&dir).with_context(|| {
+    Prepared::read(&dir).with_context(|| {
         format!(
             "run `cargo make python-sdk-prepare` to write the prepared assets to {}",
             dir.display()
@@ -863,25 +862,6 @@ fn fix_record(files: &mut [(String, Vec<u8>)]) {
     files[record].1 = text.into_bytes();
 }
 
-fn manifest_json(files: &mut [(String, Vec<u8>)]) -> serde_json::Value {
-    serde_json::from_slice(file(files, "golem/_prepared/manifest.json")).unwrap()
-}
-
-/// Replaces the one occurrence of `from` in the prepared manifest.
-fn edit_manifest(files: &mut [(String, Vec<u8>)], from: &str, to: &str) {
-    let manifest = file(files, "golem/_prepared/manifest.json");
-    let text = String::from_utf8(manifest.clone()).unwrap();
-    assert_eq!(text.matches(from).count(), 1, "{from}");
-    *manifest = text.replacen(from, to, 1).into_bytes();
-}
-
-fn remove_blob(files: &mut Vec<(String, Vec<u8>)>, blob: &str) {
-    let name = format!("golem/_prepared/blobs/{blob}");
-    let count = files.len();
-    files.retain(|(file, _)| *file != name);
-    assert_eq!(files.len(), count - 1, "{name}");
-}
-
 fn file<'a>(files: &'a mut [(String, Vec<u8>)], suffix: &str) -> &'a mut Vec<u8> {
     &mut files
         .iter_mut()
@@ -928,7 +908,7 @@ async fn builds_from_the_sdk_wheel() -> Result<()> {
 async fn rejects_mismatched_and_corrupt_wheels() -> Result<()> {
     let original = wheel_files(&sdk_wheel()).await?;
     type Edit = fn(&mut Vec<(String, Vec<u8>)>);
-    let cases: [(&str, Edit, String); 8] = [
+    let cases: [(&str, Edit, String); 6] = [
         (
             "corrupt SDK source",
             |files| file(files, "golem/_registry.py").push(b'#'),
@@ -962,26 +942,6 @@ async fn rejects_mismatched_and_corrupt_wheels() -> Result<()> {
                 "the wheel is golem-py-sdk 9.9.9, but this Golem CLI builds with golem-py-sdk {}",
                 sdk_version()
             ),
-        ),
-        (
-            "other componentize-py revision",
-            |files| {
-                *file(files, "golem/_compatibility.json") =
-                    format!("{{\"componentize-py\": \"{}\"}}\n", "0".repeat(40)).into_bytes();
-                fix_record(files);
-            },
-            format!(
-                "comes from componentize-py {}, but this Golem CLI links componentize-py {COMPONENTIZE_PY_REVISION}",
-                "0".repeat(40)
-            ),
-        ),
-        (
-            "no compatibility file",
-            |files| {
-                files.retain(|(name, _)| name != "golem/_compatibility.json");
-                fix_record(files);
-            },
-            "the wheel has no `golem/_compatibility.json`".to_string(),
         ),
         (
             "file missing from RECORD",
@@ -1024,74 +984,6 @@ async fn rejects_mismatched_and_corrupt_wheels() -> Result<()> {
         !dir.path().join("escape.py").exists()
             && !dir.path().parent().unwrap().join("escape.py").exists()
     );
-
-    // Prepared assets from the same componentize-py revision, but without the
-    // generated world bindings or with one runtime library fewer, are
-    // internally valid. They are not the assets that the assembler builds
-    // with, so both the wheel and the prepared directory are rejected.
-    let expected = prepared()?.identity();
-    let profiles: [(&str, Edit); 2] = [
-        ("no world bindings", |files| {
-            let world = manifest_json(files)["world"].as_str().unwrap().to_string();
-            edit_manifest(files, &format!("\"world\": \"{world}\""), "\"world\": null");
-            remove_blob(files, &world);
-        }),
-        ("one runtime library fewer", |files| {
-            let library = "libwasi-emulated-getpid.so";
-            let blob = manifest_json(files)["libraries"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|entry| entry["name"] == library)
-                .unwrap()["blob"]
-                .as_str()
-                .unwrap()
-                .to_string();
-            edit_manifest(
-                files,
-                &format!(
-                    "    {{\n      \"name\": \"{library}\",\n      \"dl-openable\": false,\n      \"blob\": \"{blob}\"\n    }},\n"
-                ),
-                "",
-            );
-            remove_blob(files, &blob);
-        }),
-    ];
-    for (index, (case, edit)) in profiles.into_iter().enumerate() {
-        let mut files = original.clone();
-        edit(&mut files);
-        fix_record(&mut files);
-
-        let prepared_dir = dir.path().join(format!("prepared-{index}"));
-        for (name, bytes) in &files {
-            if let Some(relative) = name.strip_prefix("golem/_prepared/") {
-                let path = prepared_dir.join(relative);
-                fs::create_dir_all(path.parent().unwrap())?;
-                fs::write(path, bytes)?;
-            }
-        }
-        let found = componentize_py::prepared::Prepared::read(&prepared_dir)
-            .with_context(|| format!("{case}: the edited assets are not valid"))?
-            .identity();
-        assert_ne!(found, expected, "{case}");
-        let mismatch =
-            format!("the prepared assets are {found}, but this Golem CLI builds with {expected}");
-
-        let wheel = dir
-            .path()
-            .join(format!("golem_py_sdk-{}-py3-none-any.whl", sdk_version()));
-        write_wheel(&wheel, &files).await?;
-        let message = match read_sdk_wheel(&wheel).await {
-            Ok(_) => panic!("{case}: the wheel was accepted"),
-            Err(error) => format!("{error:#}"),
-        };
-        assert!(message.contains(&mismatch), "{case}: {message}");
-        let message = match read_prepared(&prepared_dir) {
-            Ok(_) => panic!("{case}: the prepared directory was accepted"),
-            Err(error) => format!("{error:#}"),
-        };
-        assert!(message.contains(&mismatch), "{case}: {message}");
-    }
 
     // The unmodified files, rewritten the same way, are accepted.
     let wheel = dir.path().join("control.whl");
