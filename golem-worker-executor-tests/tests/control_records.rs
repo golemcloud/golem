@@ -485,6 +485,32 @@ fn revert_to(index: OplogIndex) -> RevertWorkerTarget {
     })
 }
 
+/// Interrupts the agent during a long call, resumes it and interrupts it again. Returns the cut
+/// right after the first `Interrupted`, so the agent after a revert to it is still interrupted
+/// and a resume of it is accepted.
+async fn interrupted_twice(
+    executor: &TestWorkerExecutor,
+    component: &golem_common::model::component::ComponentDto,
+    agent: &golem_common::model::agent::ParsedAgentKey,
+    worker_id: &OwnedAgentId,
+) -> anyhow::Result<OplogIndex> {
+    let call = start_long_call(executor, component, agent, worker_id, 60_000).await?;
+    executor.interrupt(worker_id).await?;
+    let _ = call.await?;
+    let first_interrupt = positions(&executor.stored_oplog(&worker_id.agent_id).await, |entry| {
+        matches!(entry, OplogEntry::Interrupted { .. })
+    })[0];
+    executor.resume(worker_id, false).await?;
+    executor
+        .wait_for_status(worker_id, AgentStatus::Running, Duration::from_secs(20))
+        .await?;
+    executor.interrupt(worker_id).await?;
+    executor
+        .wait_for_status(worker_id, AgentStatus::Interrupted, Duration::from_secs(20))
+        .await?;
+    Ok(OplogIndex::from_u64(first_interrupt as u64 + 1))
+}
+
 /// A revert against an interrupt, a simulated crash and a resume, in both orders. A control that
 /// claimed first wins against the revert; a control that comes while the revert holds the shell
 /// is decided on the reverted agent, after the `Revert`.
@@ -556,27 +582,7 @@ async fn a_revert_and_a_control_claim_the_shell_one_after_the_other(
         let agent = agent_key!("Counter", format!("revert-first-{name}"));
         let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
         let cut = if name == "resume" {
-            // Interrupted, resumed and interrupted again; the cut keeps the first interrupt.
-            let call = start_long_call(&executor, &component, &agent, &worker_id, 60_000).await?;
-            executor.interrupt(&worker_id).await?;
-            let _ = call.await?;
-            let first_interrupt =
-                positions(&executor.stored_oplog(&worker_id.agent_id).await, |entry| {
-                    matches!(entry, OplogEntry::Interrupted { .. })
-                })[0];
-            executor.resume(&worker_id, false).await?;
-            executor
-                .wait_for_status(&worker_id, AgentStatus::Running, Duration::from_secs(20))
-                .await?;
-            executor.interrupt(&worker_id).await?;
-            executor
-                .wait_for_status(
-                    &worker_id,
-                    AgentStatus::Interrupted,
-                    Duration::from_secs(20),
-                )
-                .await?;
-            OplogIndex::from_u64(first_interrupt as u64 + 1)
+            interrupted_twice(&executor, &component, &agent, &worker_id).await?
         } else {
             let _call = start_long_call(&executor, &component, &agent, &worker_id, 60_000).await?;
             last_started(&executor.stored_oplog(&worker_id.agent_id).await)
@@ -655,9 +661,10 @@ async fn a_revert_and_a_control_claim_the_shell_one_after_the_other(
     Ok(())
 }
 
-/// Controls and reverts without a pause, on many agents: no call hangs, a revert loses only to an
-/// interrupt that claimed first, a resume never answers that the shell retired, an accepted
-/// interrupt leaves the agent interrupted, and every surviving effect has its record before it.
+/// Controls and reverts without a pause, on many agents: no call hangs, every control succeeds,
+/// a revert loses only to an interrupt that claimed first, an accepted interrupt leaves the agent
+/// interrupted, every accepted resume has its record, and every surviving effect has its record
+/// before it.
 #[test]
 #[tracing::instrument]
 #[timeout("10m")]
@@ -676,24 +683,22 @@ async fn racing_controls_and_reverts_keep_every_effect_with_its_record(
     let as_alice = executor.as_requester(alice());
     let as_bob = executor.as_requester(bob());
     let mut interrupted_agents = Vec::new();
+    let mut resumed_agents = Vec::new();
     let mut agents = Vec::new();
 
     for round in 0..20 {
         for name in ["interrupt", "simulate-crash", "resume"] {
             let agent = agent_key!("Counter", format!("race-{name}-{round}"));
             let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
-            let _call = start_long_call(&executor, &component, &agent, &worker_id, 60_000).await?;
-            let cut = last_started(&executor.stored_oplog(&worker_id.agent_id).await);
-            if name == "resume" {
-                executor.interrupt(&worker_id).await?;
-                executor
-                    .wait_for_status(
-                        &worker_id,
-                        AgentStatus::Interrupted,
-                        Duration::from_secs(20),
-                    )
-                    .await?;
-            }
+            // For a resume, the cut keeps the agent interrupted, so the resume is accepted in
+            // either order and its record and effect must survive.
+            let cut = if name == "resume" {
+                interrupted_twice(&executor, &component, &agent, &worker_id).await?
+            } else {
+                let _call =
+                    start_long_call(&executor, &component, &agent, &worker_id, 60_000).await?;
+                last_started(&executor.stored_oplog(&worker_id.agent_id).await)
+            };
             let control = {
                 let as_alice = as_alice.clone();
                 let worker_id = worker_id.clone();
@@ -716,14 +721,7 @@ async fn racing_controls_and_reverts_keep_every_effect_with_its_record(
             })
             .await
             .unwrap_or_else(|_| panic!("{name} round {round}: a call hung"));
-            let control_error = format!("{control:?}");
-            assert!(
-                !control_error.contains("Worker ownership has retired"),
-                "{name} round {round}: {control_error}"
-            );
-            if name != "resume" {
-                control.unwrap_or_else(|error| panic!("{name} round {round}: {error:?}"));
-            }
+            control.unwrap_or_else(|error| panic!("{name} round {round}: {error:?}"));
             if let Err(error) = &revert {
                 assert!(
                     format!("{error:?}").contains("Worker owner is retiring"),
@@ -740,6 +738,9 @@ async fn racing_controls_and_reverts_keep_every_effect_with_its_record(
             if name == "interrupt" {
                 interrupted_agents.push(worker_id.clone());
             }
+            if name == "resume" {
+                resumed_agents.push(worker_id.clone());
+            }
             agents.push(worker_id);
         }
     }
@@ -752,6 +753,26 @@ async fn racing_controls_and_reverts_keep_every_effect_with_its_record(
         executor
             .wait_for_status(worker_id, AgentStatus::Interrupted, Duration::from_secs(20))
             .await?;
+    }
+    // Each accepted resume has alice's record. A revert before it leaves the record live, and
+    // then its `Resumed` follows it; a revert after it drops both.
+    for worker_id in &resumed_agents {
+        let oplog = executor.stored_oplog(&worker_id.agent_id).await;
+        let regions = dropped(&oplog);
+        let records = controls(&oplog)
+            .into_iter()
+            .filter(|(_, requester, action)| is_resume(action) && *requester == alice())
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), 1, "{worker_id}: {records:?}");
+        let (record, _, _) = &records[0];
+        if is_live(&regions, *record) {
+            assert!(
+                positions(&oplog, |entry| matches!(entry, OplogEntry::Resumed { .. }))
+                    .into_iter()
+                    .any(|index| index > *record && is_live(&regions, index)),
+                "{worker_id}: the live resume record at {record} has no live effect: {oplog:#?}"
+            );
+        }
     }
     for worker_id in &agents {
         let oplog = executor.stored_oplog(&worker_id.agent_id).await;
