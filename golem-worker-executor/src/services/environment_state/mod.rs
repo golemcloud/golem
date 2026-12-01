@@ -16,7 +16,8 @@ use async_trait::async_trait;
 use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache};
 use golem_common::model::agent::AgentTypeName;
 use golem_common::model::agent_secret::{
-    AgentSecretId, AgentSecretRevision, CanonicalAgentSecretPath,
+    AgentSecretId, AgentSecretOwner, AgentSecretReadMode, AgentSecretRevisionSelector,
+    CanonicalAgentSecretPath,
 };
 use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::deployment::DeploymentRevision;
@@ -253,6 +254,7 @@ pub fn tool_activation_from_mcp(
         secret_keys_revealable: SecretKeyScope::Keys(BTreeSet::new()),
         filesystem_access: ToolFilesystemAccess::Denied,
         source: mcp_import_bridge_source(),
+        shell: false,
     };
     let configuration = &deployment.tool_middleware_configuration;
     let environment_binding = configuration.environment_bindings.get(&tool_name);
@@ -576,9 +578,11 @@ pub trait EnvironmentStateService: Send + Sync {
     async fn get_agent_secret_revision(
         &self,
         environment_id: EnvironmentId,
+        owner: AgentSecretOwner,
         agent_secret_id: AgentSecretId,
         path: CanonicalAgentSecretPath,
-        revision: AgentSecretRevision,
+        selector: AgentSecretRevisionSelector,
+        mode: AgentSecretReadMode,
     ) -> Result<Option<AgentSecret>, WorkerExecutorError>;
 
     async fn get_retry_policies(
@@ -766,6 +770,7 @@ impl GrpcEnvironmentStateService {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl EnvironmentStateService for GrpcEnvironmentStateService {
     async fn get_mcp_runtime_credential(
         &self,
@@ -826,12 +831,14 @@ impl EnvironmentStateService for GrpcEnvironmentStateService {
     async fn get_agent_secret_revision(
         &self,
         environment_id: EnvironmentId,
+        owner: AgentSecretOwner,
         agent_secret_id: AgentSecretId,
         path: CanonicalAgentSecretPath,
-        revision: AgentSecretRevision,
+        selector: AgentSecretRevisionSelector,
+        mode: AgentSecretReadMode,
     ) -> Result<Option<AgentSecret>, WorkerExecutorError> {
         self.client
-            .get_agent_secret_revision(environment_id, agent_secret_id, path, revision)
+            .get_agent_secret_revision(environment_id, owner, agent_secret_id, path, selector, mode)
             .await
             .map_err(|e| {
                 WorkerExecutorError::runtime(format!("Failed to get agent secret revision: {e}"))

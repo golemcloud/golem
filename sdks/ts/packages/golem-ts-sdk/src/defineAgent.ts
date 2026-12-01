@@ -102,6 +102,7 @@ export interface AgentMetadataSpec {
   readonly description?: string;
   readonly promptHint?: string;
   readonly mode?: 'durable' | 'ephemeral';
+  readonly serial?: boolean;
   readonly dependencies?: readonly string[];
   readonly snapshotting?: SnapshottingSpec;
   readonly config?: ConfigSpec;
@@ -226,12 +227,12 @@ export interface MethodOnlyAgentClientDefinition<Methods extends MethodsRecord> 
   /**
    * Address the existing durable agent with this ID; its type comes from the ID's type tag.
    * Never creates the agent: an ID whose tag names no deployed agent type, or an unknown agent,
-   * rejects with a `not-found` {@link import('./client').RemoteCallError}.
+   * throws a `not-found` {@link import('./client').RemoteCallError}.
    */
   getById(
     agentId: AgentId,
     options?: import('./client').RemoteClientOptions,
-  ): Promise<import('./client').RemoteClient<Methods>>;
+  ): import('./client').RemoteClient<Methods>;
 }
 
 export interface FullAgentClientDefinition<
@@ -313,6 +314,11 @@ interface AgentSpecBase<
   dependencies?: AgentDefinition<any, any, any, any, any, any>[];
   /** Snapshotting policy; defaults to `'disabled'`. Surfaced as `agent-type.snapshotting`. */
   snapshotting?: SnapshottingSpec<StateSchema>;
+  /**
+   * Whether the agent starts an invocation only while it is idle. Every agent is serial; the
+   * flag defaults to `true`. Surfaced as `agent-type.serial`.
+   */
+  serial?: true;
   /**
    * Named config fields, one Standard Schema value each. Mark a field with
    * `s.secret(inner)` to declare it to the host as `secret<inner>`; any other
@@ -434,6 +440,7 @@ export function defineAgent<
       description: spec.description,
       promptHint: spec.promptHint,
       mode: spec.mode,
+      serial: spec.serial,
       dependencies: (spec.dependencies ?? []).map((d) => d.name),
       snapshotting: spec.snapshotting,
       config: spec.config,

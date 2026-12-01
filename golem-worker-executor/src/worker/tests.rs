@@ -668,42 +668,32 @@ fn scheduled_archive_remains_valid_after_the_oplog_advances() {
 
 #[test]
 fn cancelled_resident_requests_are_pruned_without_dropping_snapshots() {
-    let (sender, receiver) = tokio::sync::oneshot::channel();
-    let read = QueuedWorkerInvocation::ReadFile {
-        path: CanonicalFilePath::from_abs_str("/file").unwrap(),
-        selection: FileByteSelection::Full,
-        sender,
-    };
-    assert!(!read.is_abandoned());
-    drop(receiver);
-    let mut queue = VecDeque::from([read, QueuedWorkerInvocation::SaveSnapshot]);
-    queue.retain(|invocation| !invocation.is_abandoned());
+    let mut queue = resident_queue::ResidentQueue::default();
+    let wait = queue.wait_for_residency();
+    let (sender, wallet) = oneshot::channel();
+    queue.push_back(QueuedWorkerInvocation::GetWalletCards { sender });
+    queue.push_back(QueuedWorkerInvocation::SaveSnapshot);
+    assert_eq!(queue.len(), 3);
+    drop(wait);
+    drop(wallet);
+    queue.prune_abandoned();
     assert_eq!(queue.len(), 1);
-    assert!(matches!(queue[0], QueuedWorkerInvocation::SaveSnapshot));
+    assert!(matches!(
+        queue.pop_work(),
+        Some(QueuedWorkerInvocation::SaveSnapshot)
+    ));
 }
 
 #[test]
-async fn resident_filesystem_requests_receive_lifecycle_failures() {
+async fn residency_waits_receive_lifecycle_failures_and_survive_readiness_resolution() {
+    let mut queue = resident_queue::ResidentQueue::default();
+    let kept = queue.wait_for_residency();
+    queue.resolve_readiness_awaiters(None);
+    assert_eq!(queue.len(), 1);
     let error = WorkerExecutorError::runtime("initialization failed");
-    let (sender, receiver) = tokio::sync::oneshot::channel();
-    QueuedWorkerInvocation::ReadFile {
-        path: CanonicalFilePath::from_abs_str("/file").unwrap(),
-        selection: FileByteSelection::Full,
-        sender,
-    }
-    .fail(&error);
-    assert!(matches!(
-        receiver.await.unwrap(),
-        Err(FileReadError::Lifecycle)
-    ));
-
-    let (sender, receiver) = oneshot::channel();
-    QueuedWorkerInvocation::GetFileSystemNode {
-        path: CanonicalFilePath::from_abs_str("/file").unwrap(),
-        sender,
-    }
-    .fail(&error);
-    assert!(matches!(receiver.await.unwrap(), Err(actual) if actual == error));
+    queue.resolve_readiness_awaiters(Some(&error));
+    assert!(queue.is_empty());
+    assert!(matches!(kept.await.unwrap(), Err(actual) if actual == error));
 }
 
 #[test]
@@ -876,14 +866,18 @@ fn a_failure_that_is_a_lost_shard_is_given_up_on_every_path() {
 fn pending_manual_update_keeps_storage_key_but_has_no_semantic_key() {
     let target_revision = ComponentRevision::new(2).unwrap();
     let (semantic_key, storage_key, payload, _) =
-        into_pending_invocation_parts(AgentInvocation::ManualUpdate { target_revision });
+        into_pending_invocation_parts(AgentInvocation::ManualUpdate {
+            target_revision,
+            requester: golem_common::model::caller::Caller::anonymous(),
+        });
 
     assert!(semantic_key.is_none());
     assert!(!storage_key.0.is_nil());
     assert!(matches!(
         payload,
         AgentInvocationPayload::ManualUpdate {
-            target_revision: actual
+            target_revision: actual,
+            ..
         } if actual == target_revision
     ));
 }
@@ -1464,6 +1458,7 @@ fn hydrated_invocation_result_cache_is_bounded() {
         first,
         InvocationResult::Lazy {
             oplog_idx: OplogIndex::from_u64(2),
+            background_failure: None,
         },
         0,
         OplogIndex::from_u64(2),
@@ -1473,6 +1468,7 @@ fn hydrated_invocation_result_cache_is_bounded() {
         second,
         InvocationResult::Lazy {
             oplog_idx: OplogIndex::from_u64(4),
+            background_failure: None,
         },
         0,
         OplogIndex::from_u64(4),
@@ -1504,6 +1500,7 @@ fn hydrated_invocation_results_share_payloads_but_reject_deleted_branches() {
             idempotency_key: Some(key),
             oplog_index: Some(index),
             agent_fingerprint: None,
+            background_failure: None,
         }),
     });
     let mut cache = HydratedInvocationResultCache::new(1);
@@ -1704,11 +1701,20 @@ fn start_attempt_exact_duplicate_matches_and_mismatch_does_not() {
 }
 
 fn status_with_current_key(status: AgentStatus, key: &InvocationId) -> AgentStatusRecord {
-    AgentStatusRecord {
+    let mut record = AgentStatusRecord {
         status,
-        current_idempotency_key: Some(*key),
         ..AgentStatusRecord::default()
-    }
+    };
+    record.running.start(
+        *key,
+        golem_common::model::InvocationRequestRef {
+            index: OplogIndex::INITIAL,
+            accepted_at: Timestamp::from(0),
+            operation: None,
+        },
+        Timestamp::from(0),
+    );
+    record
 }
 
 #[test]
@@ -1847,6 +1853,21 @@ fn reconstructed_permission_denial_keeps_its_executor_error_type() {
 }
 
 #[test]
+fn cancelled_result_is_a_typed_cancellation_and_not_an_invalid_request() {
+    let key = InvocationId(Uuid::new_v4());
+    let lookup = lookup_result_from_cached_result(
+        &AgentStatusRecord::default(),
+        &key,
+        InvocationResult::Cancelled,
+    );
+
+    assert!(matches!(
+        lookup,
+        LookupResult::Complete(Err(WorkerExecutorError::InvocationCancelled))
+    ));
+}
+
+#[test]
 fn invocation_rejection_fails_only_the_rejected_pending_key() {
     let rejected = InvocationId(Uuid::new_v4());
     let still_pending = InvocationId(Uuid::new_v4());
@@ -1857,6 +1878,7 @@ fn invocation_rejection_fails_only_the_rejected_pending_key() {
             oplog_index: OplogIndex::from_u64(2),
             idempotency_key: Some(still_pending),
             manual_update_target_revision: None,
+            operation: None,
         }],
         ..AgentStatusRecord::default()
     };
@@ -1868,6 +1890,34 @@ fn invocation_rejection_fails_only_the_rejected_pending_key() {
     assert_eq!(
         invocation_keys_to_fail(&status, None, true),
         vec![still_pending]
+    );
+}
+
+#[test]
+fn giving_up_after_a_recorded_result_fails_only_the_other_invocations() {
+    let current = InvocationId(Uuid::new_v4());
+    let queued = InvocationId(Uuid::new_v4());
+    let status = AgentStatusRecord {
+        pending_invocations: vec![PendingInvocationRef {
+            timestamp: Timestamp::now_utc(),
+            not_before: None,
+            oplog_index: OplogIndex::from_u64(2),
+            idempotency_key: Some(queued),
+            manual_update_target_revision: None,
+            operation: None,
+        }],
+        ..status_with_current_key(AgentStatus::Running, &current)
+    };
+
+    assert_eq!(
+        invocation_keys_failed_on_giving_up(&status, Some(&current), true),
+        vec![queued],
+        "the invocation that recorded its result keeps it"
+    );
+    assert_eq!(
+        invocation_keys_failed_on_giving_up(&status, Some(&current), false),
+        vec![current, queued],
+        "without a recorded result the current invocation fails first"
     );
 }
 
@@ -2341,6 +2391,7 @@ fn create_intent_records_the_kind_and_only_the_key_that_identifies_the_create() 
         component_id,
         constructor: None,
         keyed: true,
+        standalone_tool: None,
     };
     let unkeyed = NewOwner::untyped(component_id);
     let recorded = |intent: CreateIntent| {
@@ -2350,6 +2401,7 @@ fn create_intent_records_the_kind_and_only_the_key_that_identifies_the_create() 
     let invocation = |owner: &NewOwner| CreateIntent::Invocation {
         owner: owner.clone(),
         idempotency_key: Some(key.clone()),
+        invocation: None,
     };
     let create = |owner: &NewOwner, exclusive| CreateIntent::Create {
         owner: owner.clone(),
@@ -2396,6 +2448,7 @@ fn pending(key: &InvocationId, not_before: Option<Timestamp>) -> PendingInvocati
         oplog_index: OplogIndex::from_u64(2),
         idempotency_key: Some(*key),
         manual_update_target_revision: None,
+        operation: None,
     }
 }
 

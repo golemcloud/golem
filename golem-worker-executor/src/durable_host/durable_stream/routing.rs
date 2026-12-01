@@ -66,6 +66,7 @@ impl RoutedAttachedStreamSegmentSource {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl AttachedStreamSegmentSource for RoutedAttachedStreamSegmentSource {
     async fn journal_lag_events(
         &self,
@@ -99,7 +100,8 @@ impl AttachedStreamSegmentSource for RoutedAttachedStreamSegmentSource {
                 wait_for_events: false,
             })
             .await?;
-        golem_common::serialization::deserialize(&payload).map_err(StreamStoreError::CorruptHistory)
+        golem_common::serialization::decode(&payload)
+            .map_err(|error| StreamStoreError::CorruptHistory(error.to_string()))
     }
 
     async fn wait_for_attached_segment(
@@ -122,7 +124,8 @@ impl AttachedStreamSegmentSource for RoutedAttachedStreamSegmentSource {
                 wait_for_events: true,
             })
             .await?;
-        golem_common::serialization::deserialize(&payload).map_err(StreamStoreError::CorruptHistory)
+        golem_common::serialization::decode(&payload)
+            .map_err(|error| StreamStoreError::CorruptHistory(error.to_string()))
     }
 }
 
@@ -200,6 +203,7 @@ impl RoutedStreamAttachmentControl {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl StreamAttachmentControl for RoutedStreamAttachmentControl {
     async fn prepare_attachment(
         &self,

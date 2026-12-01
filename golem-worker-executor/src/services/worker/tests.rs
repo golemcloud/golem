@@ -28,6 +28,8 @@ use crate::storage::keyvalue::fault_injecting::{
 use crate::storage::keyvalue::memory::InMemoryKeyValueStorage;
 use async_trait::async_trait;
 use bytes::Bytes;
+use golem_common::model::InvocationRequestOperation;
+use golem_common::model::StoredAgentInvocationPayload;
 use golem_common::model::Timestamp;
 use golem_common::model::account::AccountId;
 use golem_common::model::application::ApplicationId;
@@ -40,8 +42,8 @@ use golem_common::model::invocation_context::TraceId;
 use golem_common::model::oplog::{OplogPayload, PayloadId, RawOplogPayload};
 use golem_common::model::regions::{DeletedRegions, OplogRegion};
 use golem_common::model::{
-    AgentInvocationPayload, AgentInvocationResult, AgentMetadata, PendingInvocationRef,
-    PendingUpdateKind, PendingUpdateRef, ScanCursor, ShardEpoch,
+    AgentInvocationResult, AgentMetadata, PendingInvocationRef, PendingUpdateKind,
+    PendingUpdateRef, ScanCursor, ShardEpoch,
 };
 use golem_common::read_only_lock;
 use golem_service_base::model::component::Component;
@@ -276,7 +278,7 @@ fn non_agent_component(component_id: ComponentId, environment_id: EnvironmentId)
             .unwrap(),
         component_size: 1,
         metadata: golem_common::model::component_metadata::ComponentMetadata::default(),
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
         wasm_hash: golem_common::model::diff::Hash::empty(),
         package_metadata: None,
         object_store_key: "test-object".to_string(),
@@ -284,6 +286,7 @@ fn non_agent_component(component_id: ComponentId, environment_id: EnvironmentId)
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl ComponentService for IndexTestComponentService {
     async fn get(
         &self,
@@ -329,8 +332,11 @@ fn invocation_pair(
         OplogEntry::AgentInvocationStarted {
             timestamp: Timestamp::now_utc(),
             invocation_id: *key,
-            payload: OplogPayload::Inline(Box::new(AgentInvocationPayload::ManualUpdate {
+            operation: Box::new(InvocationRequestOperation::ManualUpdate {
                 target_revision: ComponentRevision::INITIAL,
+            }),
+            payload: OplogPayload::Inline(Box::new(StoredAgentInvocationPayload::ManualUpdate {
+                requester: golem_common::model::caller::Caller::anonymous(),
             })),
             trace_id: TraceId::generate(),
             trace_states: Vec::new(),
@@ -350,10 +356,13 @@ fn invocation_pair(
         OplogEntry::AgentInvocationFinished {
             timestamp: Timestamp::now_utc(),
             invocation_id: *key,
-            result: OplogPayload::Inline(Box::new(AgentInvocationResult::AgentInitialization)),
+            result: golem_common::model::oplog::FinishedResult::Payload(OplogPayload::Inline(
+                Box::new(AgentInvocationResult::AgentInitialization),
+            )),
             method_name: None,
             consumed_fuel: 0,
             component_revision: ComponentRevision::INITIAL,
+            awaits_settlement: false,
         },
     );
 }
@@ -370,6 +379,25 @@ fn result_at(terminal: u64) -> InvocationResultPosition {
     InvocationResultPosition {
         terminal: OplogIndex::from_u64(terminal),
         request: Some(OplogIndex::from_u64(terminal - 1)),
+        end: golem_common::model::InvocationEnd::Completed,
+        operation: None,
+        accepted_at: None,
+        changed_at: golem_common::model::Timestamp::from(0),
+    }
+}
+
+/// The lookup without the operation and timestamps, which `result_at` does not know.
+fn positions_only(lookup: InvocationResultIndexLookup) -> InvocationResultIndexLookup {
+    match lookup {
+        InvocationResultIndexLookup::Found(position) => {
+            InvocationResultIndexLookup::Found(InvocationResultPosition {
+                operation: None,
+                accepted_at: None,
+                changed_at: golem_common::model::Timestamp::from(0),
+                ..position
+            })
+        }
+        other => other,
     }
 }
 
@@ -461,6 +489,7 @@ async fn get_recovers_non_agent_external_tool_owner() {
     let create = OplogEntry::Create {
         timestamp: Timestamp::now_utc(),
         parameters: Box::new(golem_common::model::oplog::CreateParameters {
+            standalone_tool: None,
             agent_id,
             component_id,
             agent_type_name: None,
@@ -627,6 +656,90 @@ async fn rejected_periodic_snapshots_are_exact_indexes_and_incarnation_scoped() 
             .await
             .unwrap(),
         HashSet::new()
+    );
+}
+
+/// The stored rejections are a hint that a start can lose: a set that does not decode is a miss,
+/// not a failed start, and the next rejection replaces it.
+#[test]
+async fn undecodable_stored_rejections_are_a_miss_that_the_next_rejection_replaces() {
+    let (service, _, owned_agent_id) = index_test_service(BTreeMap::new());
+    let fingerprint = AgentFingerprint::new();
+    service
+        .key_value_storage
+        .with_entity("test", "corrupt_rejections", "oplog_indexes")
+        .set_raw(
+            DefaultWorkerService::rejected_periodic_snapshots_namespace(&owned_agent_id),
+            &DefaultWorkerService::rejected_periodic_snapshots_field(fingerprint),
+            &[0xff, 0x13, 0x37],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        service
+            .get_rejected_periodic_snapshots(&owned_agent_id, fingerprint)
+            .await
+            .unwrap(),
+        HashSet::new()
+    );
+    service
+        .reject_periodic_snapshots(
+            &owned_agent_id,
+            fingerprint,
+            &with_candidates(12, Some(7)),
+            &HashSet::from([OplogIndex::from_u64(12)]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        service
+            .get_rejected_periodic_snapshots(&owned_agent_id, fingerprint)
+            .await
+            .unwrap(),
+        HashSet::from([OplogIndex::from_u64(12)])
+    );
+}
+
+#[test]
+async fn unreadable_status_cache_is_refolded_and_replaced() {
+    let storage = Arc::new(InMemoryKeyValueStorage::new());
+    let owned_agent_id = test_owned_agent_id("unreadable-status-cache");
+    let fingerprint = AgentFingerprint::new();
+    let service = DefaultWorkerService::new(
+        storage.clone(),
+        Arc::new(ShardServiceDefault::new()),
+        Arc::new(IndexTestOplogService::new(BTreeMap::from([
+            (
+                OplogIndex::INITIAL,
+                test_create_entry(&owned_agent_id, AgentMode::Durable, fingerprint),
+            ),
+            (OplogIndex::from_u64(2), OplogEntry::exited().rounded()),
+        ]))),
+        Arc::new(IndexTestComponentService),
+        Arc::new(GolemConfig::default()),
+    );
+    let namespace = DefaultWorkerService::status_namespace(&owned_agent_id, fingerprint);
+    storage
+        .with_entity("test", "corrupt", "status")
+        .set_raw(
+            namespace.clone(),
+            status::STATUS_CORE_FIELD,
+            b"\xffprivate payload",
+        )
+        .await
+        .unwrap();
+
+    let metadata = service.get(&owned_agent_id).await.unwrap().unwrap();
+    let status = metadata.last_known_status.unwrap();
+    assert_eq!(status.status, AgentStatus::Exited);
+    assert_eq!(status.oplog_idx, OplogIndex::from_u64(2));
+    assert_eq!(
+        service
+            .read_split_status(&owned_agent_id, namespace)
+            .await
+            .unwrap(),
+        Some(status)
     );
 }
 
@@ -824,7 +937,9 @@ async fn invocation_index_metadata(
     service: &DefaultWorkerService,
     owned_agent_id: &OwnedAgentId,
 ) -> InvocationResultIndexMetadata {
-    let value: Option<Result<InvocationResultIndexMetadata, String>> = service
+    let value: Option<
+        Result<InvocationResultIndexMetadata, golem_common::serialization::DecodeError>,
+    > = service
         .key_value_storage
         .with_entity("test", "read_invocation_result_index", "metadata")
         .get_attempt_deserialize(
@@ -859,7 +974,7 @@ fn stored_card(card_id: CardId) -> StoredCard {
         lower_negative: Vec::new(),
         upper_positive: Vec::new(),
         upper_negative: Vec::new(),
-        created_at: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+        created_at: jiff::Timestamp::new(1_700_000_000, 0).unwrap(),
         expires_at: None,
         system_card: false,
         managed_by: None,
@@ -969,6 +1084,7 @@ fn sample_status() -> AgentStatusRecord {
                 golem_common::model::oplog::StartIdentityField::FunctionName,
                 golem_common::model::oplog::StartIdentityField::RequestPresence,
             ],
+            replay_start: None,
         })),
     });
     status.successful_updates.push(SuccessfulUpdateRecord {
@@ -1031,7 +1147,10 @@ fn apply_and_reassemble(
 
 #[test]
 fn split_status_round_trips_through_fields() {
-    let full = sample_status();
+    let mut full = sample_status();
+    full.status = AgentStatus::Failed;
+    full.terminal_failure_at = Some(Timestamp::from(1_700_000_000_000u64));
+    full.terminal_failure_index = Some(OplogIndex::from_u64(41));
 
     let mut core = full.clone();
     let parts = split_status(&mut core);
@@ -1047,7 +1166,10 @@ fn split_status_round_trips_through_fields() {
 
 #[test]
 fn borrowed_status_core_matches_split_status_encoding() {
-    let status = sample_status();
+    let mut status = sample_status();
+    status.status = AgentStatus::Failed;
+    status.terminal_failure_at = Some(Timestamp::from(1_700_000_000_000u64));
+    status.terminal_failure_index = Some(OplogIndex::from_u64(41));
     let mut split = status.clone();
     split_status(&mut split);
 
@@ -1270,6 +1392,7 @@ async fn invocation_result_index_resumes_across_calls_and_chunks() {
                 &first,
             )
             .await
+            .map(positions_only)
             .unwrap(),
         InvocationResultIndexLookup::Found(result_at(3))
     );
@@ -1282,8 +1405,77 @@ async fn invocation_result_index_resumes_across_calls_and_chunks() {
                 &second,
             )
             .await
+            .map(positions_only)
             .unwrap(),
         InvocationResultIndexLookup::Found(result_at(5))
+    );
+}
+
+/// The catch-up carries the settling invocation in its metadata, so a give-up in a later chunk
+/// than the result still makes the indexed result a background failure.
+#[test]
+async fn invocation_result_index_finds_a_background_failure_in_a_later_chunk() {
+    let key = idempotency_key("settling");
+    let mut entries = invocation_entries(&[key]);
+    if let Some(OplogEntry::AgentInvocationFinished {
+        awaits_settlement, ..
+    }) = entries.get_mut(&OplogIndex::from_u64(3))
+    {
+        *awaits_settlement = true;
+    }
+    entries.insert(
+        OplogIndex::from_u64(4),
+        OplogEntry::error(
+            None,
+            golem_common::model::oplog::OplogErrorKind::Invocation,
+            None,
+            golem_common::model::oplog::AgentError::Unknown("background work trapped".to_string()),
+            OplogIndex::from_u64(2),
+            Some(golem_common::model::RetryPolicyState::Terminal),
+            None,
+            None,
+        ),
+    );
+    let oplog = Arc::new(IndexTestOplogService::new(entries));
+    let mut config = GolemConfig::default();
+    config.invocation_results.physical_index_catch_up_chunk_size = 1;
+    let service = DefaultWorkerService::new(
+        Arc::new(InMemoryKeyValueStorage::new()),
+        Arc::new(ShardServiceDefault::new()),
+        oplog,
+        Arc::new(IndexTestComponentService),
+        Arc::new(config),
+    );
+    let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 1));
+    let status = invocation_status(4, 0, &[(&key, 3)], 0, DeletedRegions::new());
+
+    service
+        .catch_up_invocation_result_index(
+            &owned_agent_id,
+            AgentMode::Durable,
+            invocation_index_fingerprint(),
+            &status,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        service
+            .lookup_invocation_result_index(
+                &owned_agent_id,
+                invocation_index_fingerprint(),
+                &status,
+                &key,
+            )
+            .await
+            .map(positions_only)
+            .unwrap(),
+        InvocationResultIndexLookup::Found(InvocationResultPosition {
+            end: golem_common::model::InvocationEnd::BackgroundFailed {
+                failure: OplogIndex::from_u64(4),
+            },
+            ..result_at(3)
+        })
     );
 }
 
@@ -1350,6 +1542,7 @@ async fn invocation_result_index_restarts_from_beginning_after_hash_loss() {
                 &first,
             )
             .await
+            .map(positions_only)
             .unwrap(),
         InvocationResultIndexLookup::Found(result_at(3))
     );
@@ -1448,6 +1641,31 @@ async fn invocation_result_index_and_exact_membership_are_jointly_complete() {
             .unwrap(),
         InvocationResultIndexLookup::DefinitiveMiss
     );
+
+    // The results that left the recent results are listed from the index, each with its request.
+    let mut listed: Vec<(InvocationId, InvocationResultPosition)> = service
+        .list_invocation_result_index(&owned_agent_id, invocation_index_fingerprint(), &current)
+        .await
+        .unwrap()
+        .expect("the index is complete")
+        .into_iter()
+        .map(
+            |(key, position)| match positions_only(InvocationResultIndexLookup::Found(position)) {
+                InvocationResultIndexLookup::Found(position) => (key, position),
+                _ => unreachable!(),
+            },
+        )
+        .collect();
+    listed.sort_by_key(|(_, position)| position.terminal);
+    assert_eq!(
+        listed,
+        vec![
+            (first, result_at(3)),
+            (second, result_at(5)),
+            (third, result_at(7)),
+            (fourth, result_at(9)),
+        ]
+    );
 }
 
 #[test]
@@ -1504,6 +1722,7 @@ async fn incomplete_invocation_result_index_does_not_return_an_obsolete_result()
                 &repeated,
             )
             .await
+            .map(positions_only)
             .unwrap(),
         InvocationResultIndexLookup::Found(result_at(5))
     );
@@ -1578,6 +1797,7 @@ async fn independent_catch_up_cannot_publish_over_newer_generation() {
                 &current,
             )
             .await
+            .map(positions_only)
             .unwrap(),
         InvocationResultIndexLookup::Found(result_at(6))
     );
@@ -1621,7 +1841,7 @@ async fn stale_reset_cannot_delete_independent_newer_progress() {
     })
     .unwrap();
     malformed_metadata.pop();
-    assert!(deserialize::<InvocationResultIndexMetadata>(&malformed_metadata).is_err());
+    assert!(decode::<InvocationResultIndexMetadata>(&malformed_metadata).is_err());
     inner
         .set_many(
             "test",
@@ -1694,6 +1914,7 @@ async fn stale_reset_cannot_delete_independent_newer_progress() {
                 &current,
             )
             .await
+            .map(positions_only)
             .unwrap(),
         InvocationResultIndexLookup::Found(result_at(3))
     );
@@ -1779,6 +2000,7 @@ async fn concurrent_generation_catch_up_clears_reverted_results() {
                 &current,
             )
             .await
+            .map(positions_only)
             .unwrap(),
         InvocationResultIndexLookup::Found(result_at(6))
     );
@@ -2074,6 +2296,7 @@ fn tracks_workers_with_pending_invocations_for_assignment_recovery() {
         manual_update_target_revision: Some(
             golem_common::model::component::ComponentRevision::INITIAL,
         ),
+        operation: None,
     });
 
     assert!(DefaultWorkerService::should_track_for_assignment_recovery(
@@ -2185,6 +2408,8 @@ struct FakeOplogService {
     scan_batches: std::sync::Mutex<VecDeque<ScanPage>>,
     /// The key counts that `scan_for_component` was asked for, in order.
     scan_requests: std::sync::Mutex<Vec<u64>>,
+    /// How long each storage batch takes, on the Tokio clock.
+    scan_batch_delay: std::time::Duration,
 }
 
 #[async_trait]
@@ -2361,6 +2586,7 @@ impl OplogService for FakeOplogService {
         count: u64,
     ) -> Result<ScanPage, WorkerExecutorError> {
         self.scan_requests.lock().unwrap().push(count);
+        tokio::time::sleep(self.scan_batch_delay).await;
         Ok(self
             .scan_batches
             .lock()
@@ -2393,6 +2619,7 @@ impl OplogService for FakeOplogService {
 struct UnusedComponentService;
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl ComponentService for UnusedComponentService {
     async fn get(
         &self,
@@ -2668,6 +2895,7 @@ fn test_create_entry(
     fingerprint: AgentFingerprint,
 ) -> OplogEntry {
     OplogEntry::create(Box::new(golem_common::model::oplog::CreateParameters {
+        standalone_tool: None,
         agent_id: owned_agent_id.agent_id,
         component_id: golem_common::model::component::ComponentId(uuid::Uuid::nil()),
         agent_type_name: None,
@@ -2773,10 +3001,11 @@ async fn enumeration_keeps_the_mark_of_an_agent_whose_status_cannot_be_rebuilt()
                     ScanCursor::default(),
                     10,
                     precise,
+                    None,
                 )
                 .await
                 .unwrap()
-                .1
+                .agents
         }
     };
 
@@ -3168,17 +3397,46 @@ async fn list_agents_over_batches(
     batch_size: u64,
     batches: Vec<ScanPage>,
 ) -> (Option<ScanCursor>, Vec<u64>) {
+    let (cursor, requests, _) = list_page_over_batches(
+        budget,
+        10,
+        batch_size,
+        batches,
+        None,
+        std::time::Duration::ZERO,
+    )
+    .await;
+    (cursor, requests)
+}
+
+/// Lists the agents of a component as [`list_agents_over_batches`] does, with `agent_page_calls`
+/// page calls configured, as a call of a listing page when `page_scan` is set, and with each
+/// storage batch taking `batch_delay`. Also returns the grant of the call.
+async fn list_page_over_batches(
+    budget: ScanBudget,
+    agent_page_calls: u64,
+    batch_size: u64,
+    batches: Vec<ScanPage>,
+    page_scan: Option<golem_common::model::PageScanRequest>,
+    batch_delay: std::time::Duration,
+) -> (
+    Option<ScanCursor>,
+    Vec<u64>,
+    Option<golem_common::model::PageScanGrant>,
+) {
     use crate::services::worker_enumeration::{
         DefaultWorkerEnumerationService, WorkerEnumerationService,
     };
 
     let oplog_service = Arc::new(FakeOplogService {
         scan_batches: std::sync::Mutex::new(batches.into()),
+        scan_batch_delay: batch_delay,
         ..Default::default()
     });
     let mut config = GolemConfig::default();
     config.limits.scan_budget = budget;
     config.limits.agent_scan_batch_size = std::num::NonZeroU64::new(batch_size).unwrap();
+    config.limits.agent_page_calls = std::num::NonZeroU64::new(agent_page_calls).unwrap();
     let enumeration = DefaultWorkerEnumerationService::new(
         Arc::new(test_worker_service(
             Arc::new(InMemoryKeyValueStorage::new()),
@@ -3188,7 +3446,7 @@ async fn list_agents_over_batches(
         Arc::new(UnusedComponentService),
         Arc::new(config),
     );
-    let (cursor, agents) = enumeration
+    let listing = enumeration
         .get(
             &EnvironmentId::new(),
             golem_common::model::type_id::TypeId::try_from(7u32).unwrap(),
@@ -3196,12 +3454,13 @@ async fn list_agents_over_batches(
             ScanCursor::default(),
             i64::MAX as u64,
             false,
+            page_scan,
         )
         .await
         .unwrap();
-    assert!(agents.is_empty());
+    assert!(listing.agents.is_empty());
     let requests = oplog_service.scan_requests.lock().unwrap().clone();
-    (cursor, requests)
+    (listing.cursor, requests, listing.page_scan)
 }
 
 /// The batches list no agent: the multi-layer oplog service drops the keys of agents that a lower
@@ -3259,6 +3518,159 @@ async fn agent_listing_asks_for_batches_of_at_most_the_batch_size_and_stops_at_i
     assert_eq!(cursor, Some(ScanCursor::new("1".to_string())));
 }
 
+#[test]
+fn a_page_call_is_granted_a_fixed_share_of_the_scan_budget_and_at_most_the_configured_time() {
+    use crate::services::worker_enumeration::page_scan_grant;
+    use golem_common::model::{PageScanGrant, PageScanRequest};
+
+    let limits = |entries: u64, calls: u64| {
+        let mut config = GolemConfig::default();
+        config.limits.scan_budget = keys_budget(entries, std::time::Duration::from_secs(5));
+        config.limits.agent_page_calls = std::num::NonZeroU64::new(calls).unwrap();
+        config.limits
+    };
+    let grant = |entries, calls, request| page_scan_grant(&limits(entries, calls), request).1;
+    let request = |keys, millis| PageScanRequest { keys, millis };
+
+    assert_eq!(
+        grant(100_000, 10, PageScanRequest::FIRST),
+        PageScanGrant {
+            calls: 10,
+            keys: 10_000,
+            millis: 5_000
+        }
+    );
+    // The share is rounded up, so a small budget never gives a share of 0.
+    assert_eq!(grant(7, 2, PageScanRequest::FIRST).keys, 4);
+    assert_eq!(grant(1, 10, PageScanRequest::FIRST).keys, 1);
+    // The request is clamped to the share and the time, never raised.
+    assert_eq!(
+        grant(100_000, 1, request(4_000, 50)),
+        PageScanGrant {
+            calls: 1,
+            keys: 4_000,
+            millis: 50
+        }
+    );
+    let (budget, _) = page_scan_grant(&limits(100_000, 10), request(4_000, 50));
+    assert_eq!(budget.entries.get(), 4_000);
+    assert_eq!(budget.time, std::time::Duration::from_millis(50));
+}
+
+/// A storage batch that lists no agent, examined 40 keys, and has more keys after it.
+fn full_batches(count: usize) -> Vec<ScanPage> {
+    (1..=count).map(|n| batch(&n.to_string(), 40)).collect()
+}
+
+fn paused_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
+}
+
+/// A page call stops at its share of the key budget, which is below the configured budget, and
+/// at the time that it asked for. Each storage batch takes 1 ms on the paused Tokio clock.
+#[test]
+fn a_page_call_stops_at_its_key_share_and_at_its_requested_time() {
+    use golem_common::model::{PageScanGrant, PageScanRequest};
+
+    paused_runtime().block_on(async {
+        let budget = keys_budget(1_000, std::time::Duration::from_secs(1));
+        let millis = std::time::Duration::from_millis(1);
+
+        // The configured budget allows 1,000 keys; a share of a tenth of it allows 100.
+        let (cursor, requests, grant) = list_page_over_batches(
+            budget,
+            10,
+            40,
+            full_batches(30),
+            Some(PageScanRequest::FIRST),
+            millis,
+        )
+        .await;
+        assert_eq!(requests, vec![40, 40, 20]);
+        assert_eq!(cursor, Some(ScanCursor::new("3".to_string())));
+        assert_eq!(
+            grant,
+            Some(PageScanGrant {
+                calls: 10,
+                keys: 100,
+                millis: 1_000
+            })
+        );
+
+        // With 2 ms, the call stops after two batches, before its key share.
+        let (cursor, requests, _) = list_page_over_batches(
+            budget,
+            10,
+            40,
+            full_batches(30),
+            Some(PageScanRequest {
+                keys: u64::MAX,
+                millis: 2,
+            }),
+            millis,
+        )
+        .await;
+        assert_eq!(requests, vec![40, 40]);
+        assert_eq!(cursor, Some(ScanCursor::new("2".to_string())));
+
+        // A call that is not a page call keeps the whole configured budget and gets no grant.
+        let (_, requests, grant) =
+            list_page_over_batches(budget, 10, 40, full_batches(30), None, millis).await;
+        assert_eq!(requests.iter().sum::<u64>(), 1_000);
+        assert_eq!(grant, None);
+    });
+}
+
+/// The grant of a page call depends only on the request and the configuration, not on the keys
+/// that the scan examined, and a storage batch larger than the share (Redis `SCAN COUNT` is a
+/// hint) is kept whole.
+#[test]
+async fn a_page_call_grant_does_not_depend_on_what_the_scan_examined() {
+    use golem_common::model::PageScanRequest;
+
+    let budget = keys_budget(30, std::time::Duration::from_secs(600));
+    let request = Some(PageScanRequest {
+        keys: 1_000,
+        millis: 60_000,
+    });
+
+    let (few_cursor, _, few) = list_page_over_batches(
+        budget,
+        10,
+        100,
+        vec![ScanPage {
+            cursor: ScanCursor::default(),
+            agent_ids: vec![],
+            examined_keys: 1,
+        }],
+        request,
+        std::time::Duration::ZERO,
+    )
+    .await;
+    assert_eq!(few_cursor, None);
+
+    // The storage answers the request for 3 keys with 5. The call keeps the batch, stops after
+    // it, and leaves the next batch to the next call.
+    let (many_cursor, requests, many) = list_page_over_batches(
+        budget,
+        10,
+        100,
+        vec![batch("1", 5), batch("2", 1)],
+        request,
+        std::time::Duration::ZERO,
+    )
+    .await;
+    assert_eq!(requests, vec![3]);
+    assert_eq!(many_cursor, Some(ScanCursor::new("1".to_string())));
+
+    assert_eq!(few, many);
+    assert_eq!(few.map(|grant| grant.keys), Some(3));
+}
+
 fn keys_budget(entries: u64, time: std::time::Duration) -> ScanBudget {
     ScanBudget {
         entries: std::num::NonZeroU64::new(entries).unwrap(),
@@ -3273,4 +3685,505 @@ fn batch(cursor: &str, examined_keys: u64) -> ScanPage {
         agent_ids: vec![],
         examined_keys,
     }
+}
+
+#[test]
+async fn invocation_result_index_keeps_a_result_when_a_later_chunk_withdraws_its_duplicate() {
+    let key = idempotency_key("duplicate");
+    let mut entries = invocation_entries(&[key]);
+    entries.insert(
+        OplogIndex::from_u64(4),
+        OplogEntry::pending_agent_invocation(
+            None,
+            key,
+            Box::new(InvocationRequestOperation::ManualUpdate {
+                target_revision: ComponentRevision::INITIAL,
+            }),
+            OplogPayload::Inline(Box::new(StoredAgentInvocationPayload::ManualUpdate {
+                requester: golem_common::model::caller::Caller::anonymous(),
+            })),
+            TraceId::generate(),
+            Vec::new(),
+            Vec::new(),
+        ),
+    );
+    entries.insert(
+        OplogIndex::from_u64(5),
+        OplogEntry::cancel_pending_invocation(key),
+    );
+    // Chunks of two entries: the result is indexed before the chunk that withdraws the duplicate.
+    let (service, _oplog, owned_agent_id) = index_test_service(entries);
+    let status = invocation_status(5, 0, &[], 0, DeletedRegions::new());
+
+    service
+        .catch_up_invocation_result_index(
+            &owned_agent_id,
+            AgentMode::Durable,
+            invocation_index_fingerprint(),
+            &status,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        service
+            .lookup_invocation_result_index(
+                &owned_agent_id,
+                invocation_index_fingerprint(),
+                &status,
+                &key,
+            )
+            .await
+            .map(positions_only)
+            .unwrap(),
+        InvocationResultIndexLookup::Found(result_at(3))
+    );
+}
+
+#[test]
+async fn invocation_result_index_keeps_the_operation_of_a_request_with_an_external_payload() {
+    let key = idempotency_key("external");
+    let mut entries = invocation_entries(&[key]);
+    let Some(OplogEntry::AgentInvocationStarted {
+        operation, payload, ..
+    }) = entries.get_mut(&OplogIndex::from_u64(2))
+    else {
+        unreachable!("invocation_entries starts the invocation at index 2")
+    };
+    **operation = InvocationRequestOperation::AgentMethod {
+        method_name: "removed-method".to_string(),
+    };
+    *payload = OplogPayload::External {
+        payload_id: PayloadId::new(),
+        md5_hash: vec![0; 16],
+        cached: None,
+    };
+    let (service, _oplog, owned_agent_id) = index_test_service(entries);
+    let status = invocation_status(3, 0, &[], 0, DeletedRegions::new());
+
+    service
+        .catch_up_invocation_result_index(
+            &owned_agent_id,
+            AgentMode::Durable,
+            invocation_index_fingerprint(),
+            &status,
+        )
+        .await
+        .unwrap();
+
+    let InvocationResultIndexLookup::Found(position) = service
+        .lookup_invocation_result_index(
+            &owned_agent_id,
+            invocation_index_fingerprint(),
+            &status,
+            &key,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("the caught-up index holds the result");
+    };
+    assert_eq!(
+        position.operation,
+        Some(golem_common::model::InvocationOperation::Method(
+            "removed-method".to_string()
+        ))
+    );
+}
+
+#[test]
+async fn a_user_cancellation_of_a_bloom_positive_key_is_not_a_definitive_index_miss() {
+    let first = idempotency_key("bf-first");
+    let second = idempotency_key("bf-second");
+    let third = idempotency_key("bf-third");
+    let cancelled = idempotency_key("bf-cancelled");
+    let mut entries = invocation_entries(&[first, second, third]);
+    entries.insert(
+        OplogIndex::from_u64(8),
+        OplogEntry::pending_agent_invocation(
+            None,
+            cancelled,
+            Box::new(InvocationRequestOperation::ManualUpdate {
+                target_revision: ComponentRevision::INITIAL,
+            }),
+            OplogPayload::Inline(Box::new(StoredAgentInvocationPayload::ManualUpdate {
+                requester: golem_common::model::caller::Caller::anonymous(),
+            })),
+            TraceId::generate(),
+            Vec::new(),
+            Vec::new(),
+        ),
+    );
+    entries.insert(
+        OplogIndex::from_u64(9),
+        OplogEntry::cancel_pending_invocation(cancelled),
+    );
+    let (service, _oplog, owned_agent_id) = index_test_service(entries.clone());
+
+    // One Bloom bit: every key is a positive. One recent entry: only the last result is exact.
+    let mut invocation_results = InvocationResultMembership::new(1, 1, 1);
+    invocation_results.insert(first, result_at(3));
+    invocation_results.insert(second, result_at(5));
+    invocation_results.insert(third, result_at(7));
+    assert!(!invocation_results.is_exact_complete());
+    let before_cancel = AgentStatusRecord {
+        oplog_idx: OplogIndex::from_u64(8),
+        invocation_results,
+        pending_invocations: vec![PendingInvocationRef {
+            timestamp: Timestamp::now_utc(),
+            not_before: None,
+            oplog_index: OplogIndex::from_u64(8),
+            idempotency_key: Some(cancelled),
+            manual_update_target_revision: None,
+            operation: None,
+        }],
+        ..AgentStatusRecord::default()
+    };
+    service
+        .catch_up_invocation_result_index(
+            &owned_agent_id,
+            AgentMode::Durable,
+            invocation_index_fingerprint(),
+            &before_cancel,
+        )
+        .await
+        .unwrap();
+
+    // The user cancellation is folded into the status as the executor does it.
+    let after_cancel = crate::worker::status::update_status_with_new_entries(
+        AgentMode::Durable,
+        before_cancel,
+        BTreeMap::from([(
+            OplogIndex::from_u64(9),
+            entries[&OplogIndex::from_u64(9)].clone(),
+        )]),
+        &golem_common::model::RetryConfig::default(),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(after_cancel.pending_invocations.is_empty());
+    assert!(after_cancel.invocation_results.might_contain(&cancelled));
+
+    let lookup = service
+        .lookup_invocation_result_index(
+            &owned_agent_id,
+            invocation_index_fingerprint(),
+            &after_cancel,
+            &cancelled,
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        lookup,
+        InvocationResultIndexLookup::DefinitiveMiss,
+        "the committed cancellation at 9 must not be reported as a definitive miss"
+    );
+}
+
+#[test]
+async fn evicting_the_cached_status_removes_the_result_index_and_catch_up_rebuilds_it() {
+    let first = idempotency_key("evicted-first");
+    let second = idempotency_key("evicted-second");
+    let (service, _oplog, owned_agent_id) =
+        index_test_service(invocation_entries(&[first, second]));
+    // Nothing is in the recent results, so only the persisted index can answer.
+    let status = invocation_status(5, 0, &[], 0, DeletedRegions::new());
+    let lookup = |key| {
+        let service = service.clone();
+        let owned_agent_id = owned_agent_id.clone();
+        let status = status.clone();
+        async move {
+            service
+                .lookup_invocation_result_index(
+                    &owned_agent_id,
+                    invocation_index_fingerprint(),
+                    &status,
+                    &key,
+                )
+                .await
+                .unwrap()
+        }
+    };
+    service
+        .catch_up_invocation_result_index(
+            &owned_agent_id,
+            AgentMode::Durable,
+            invocation_index_fingerprint(),
+            &status,
+        )
+        .await
+        .unwrap();
+    let before = lookup(second).await;
+    assert!(matches!(before, InvocationResultIndexLookup::Found(_)));
+
+    service
+        .remove_cached_status(&owned_agent_id, invocation_index_fingerprint())
+        .await
+        .unwrap();
+    // Missing metadata is never a definitive miss, so no key with a result reads as new.
+    assert_eq!(
+        lookup(second).await,
+        InvocationResultIndexLookup::Incomplete
+    );
+
+    service
+        .catch_up_invocation_result_index(
+            &owned_agent_id,
+            AgentMode::Durable,
+            invocation_index_fingerprint(),
+            &status,
+        )
+        .await
+        .unwrap();
+    assert_eq!(lookup(second).await, before);
+    assert_eq!(
+        positions_only(lookup(first).await),
+        InvocationResultIndexLookup::Found(result_at(3))
+    );
+}
+
+#[test]
+async fn a_result_index_field_that_does_not_decode_resets_the_index() {
+    let first = idempotency_key("undecodable-first");
+    let second = idempotency_key("undecodable-second");
+    let storage = Arc::new(InMemoryKeyValueStorage::new());
+    let oplog = Arc::new(IndexTestOplogService::new(invocation_entries(&[
+        first, second,
+    ])));
+    let service = index_test_service_with(storage.clone(), oplog);
+    let agent_id = AgentId::from_parts(7, 5);
+    let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &agent_id);
+    let status = invocation_status(5, 0, &[], 0, DeletedRegions::new());
+    service
+        .catch_up_invocation_result_index(
+            &owned_agent_id,
+            AgentMode::Durable,
+            invocation_index_fingerprint(),
+            &status,
+        )
+        .await
+        .unwrap();
+
+    // A field in a format that no longer decodes, such as one written before a format change.
+    let namespace = DefaultWorkerService::invocation_result_index_namespace(
+        &owned_agent_id,
+        invocation_index_fingerprint(),
+    );
+    storage
+        .with_entity(
+            "test",
+            "corrupt_invocation_result_index",
+            "invocation_result",
+        )
+        .set_raw(
+            namespace.clone(),
+            &invocation_result_index_field(&first),
+            &[0xff, 0x00],
+        )
+        .await
+        .unwrap();
+
+    let lookup = |key| {
+        let service = service.clone();
+        let owned_agent_id = owned_agent_id.clone();
+        let status = status.clone();
+        async move {
+            service
+                .lookup_invocation_result_index(
+                    &owned_agent_id,
+                    invocation_index_fingerprint(),
+                    &status,
+                    &key,
+                )
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(lookup(first).await, InvocationResultIndexLookup::Incomplete);
+    // The whole index is suspect now, not only the field that failed.
+    assert_eq!(
+        lookup(second).await,
+        InvocationResultIndexLookup::Incomplete
+    );
+
+    service
+        .catch_up_invocation_result_index(
+            &owned_agent_id,
+            AgentMode::Durable,
+            invocation_index_fingerprint(),
+            &status,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        positions_only(lookup(first).await),
+        InvocationResultIndexLookup::Found(result_at(3))
+    );
+    assert_eq!(
+        positions_only(lookup(second).await),
+        InvocationResultIndexLookup::Found(result_at(5))
+    );
+
+    storage
+        .with_entity("test", "corrupt_result_listing", "invocation_result")
+        .set_raw(namespace, &invocation_result_index_field(&first), &[3])
+        .await
+        .unwrap();
+    assert!(
+        service
+            .list_invocation_result_index(&owned_agent_id, invocation_index_fingerprint(), &status,)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        lookup(second).await,
+        InvocationResultIndexLookup::Incomplete
+    );
+    service
+        .catch_up_invocation_result_index(
+            &owned_agent_id,
+            AgentMode::Durable,
+            invocation_index_fingerprint(),
+            &status,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        positions_only(lookup(first).await),
+        InvocationResultIndexLookup::Found(result_at(3))
+    );
+    assert_eq!(
+        positions_only(lookup(second).await),
+        InvocationResultIndexLookup::Found(result_at(5))
+    );
+}
+
+/// A background failure changes a result at its give-up entry, after newer results. The recent
+/// results keep it as the newest change, so the persisted index from before the give-up is
+/// incomplete instead of answering with the plain result.
+#[test]
+async fn a_background_failure_after_newer_results_is_not_answered_from_an_older_index() {
+    let settling = idempotency_key("settling");
+    let first_cancelled = idempotency_key("cancelled-1");
+    let second_cancelled = idempotency_key("cancelled-2");
+
+    let pending = |key: &InvocationId| {
+        OplogEntry::pending_agent_invocation(
+            None,
+            *key,
+            Box::new(InvocationRequestOperation::ManualUpdate {
+                target_revision: ComponentRevision::INITIAL,
+            }),
+            OplogPayload::Inline(Box::new(StoredAgentInvocationPayload::ManualUpdate {
+                requester: golem_common::model::caller::Caller::anonymous(),
+            })),
+            TraceId::generate(),
+            Vec::new(),
+            Vec::new(),
+        )
+    };
+
+    // The settling invocation records its result at the return (3). Two invocations queued during
+    // its drain are cancelled (6, 7). Then the background work gives up (8).
+    let mut entries = invocation_entries(std::slice::from_ref(&settling));
+    if let Some(OplogEntry::AgentInvocationFinished {
+        awaits_settlement, ..
+    }) = entries.get_mut(&OplogIndex::from_u64(3))
+    {
+        *awaits_settlement = true;
+    }
+    entries.insert(OplogIndex::from_u64(4), pending(&first_cancelled));
+    entries.insert(OplogIndex::from_u64(5), pending(&second_cancelled));
+    entries.insert(
+        OplogIndex::from_u64(6),
+        OplogEntry::cancel_pending_invocation(first_cancelled),
+    );
+    entries.insert(
+        OplogIndex::from_u64(7),
+        OplogEntry::cancel_pending_invocation(second_cancelled),
+    );
+    entries.insert(
+        OplogIndex::from_u64(8),
+        OplogEntry::error(
+            None,
+            golem_common::model::oplog::OplogErrorKind::Invocation,
+            None,
+            golem_common::model::oplog::AgentError::Unknown("background work trapped".to_string()),
+            OplogIndex::from_u64(2),
+            Some(golem_common::model::RetryPolicyState::Terminal),
+            None,
+            None,
+        ),
+    );
+
+    // The status comes from the real status fold, with a small recent-result capacity.
+    let initial = AgentStatusRecord {
+        invocation_results: InvocationResultMembership::new(1, 128, 3),
+        ..AgentStatusRecord::default()
+    };
+    let retry = golem_common::model::RetryConfig::default();
+    let before_give_up = crate::worker::status::update_status_with_new_entries(
+        AgentMode::Durable,
+        initial,
+        entries
+            .range(..=OplogIndex::from_u64(7))
+            .map(|(index, entry)| (*index, entry.clone()))
+            .collect(),
+        &retry,
+    )
+    .unwrap()
+    .unwrap();
+    let after_give_up = crate::worker::status::update_status_with_new_entries(
+        AgentMode::Durable,
+        before_give_up.clone(),
+        entries
+            .range(OplogIndex::from_u64(8)..)
+            .map(|(index, entry)| (*index, entry.clone()))
+            .collect(),
+        &retry,
+    )
+    .unwrap()
+    .unwrap();
+    let background_failed = InvocationResultPosition {
+        end: golem_common::model::InvocationEnd::BackgroundFailed {
+            failure: OplogIndex::from_u64(8),
+        },
+        ..result_at(3)
+    };
+    assert!(!after_give_up.invocation_results.is_exact_complete());
+    assert_eq!(
+        after_give_up
+            .invocation_results
+            .position(&settling)
+            .cloned()
+            .map(|position| positions_only(InvocationResultIndexLookup::Found(position))),
+        Some(InvocationResultIndexLookup::Found(
+            background_failed.clone()
+        ))
+    );
+
+    let (service, _oplog, owned_agent_id) = index_test_service(entries);
+    // A lookup before the give-up caught the index up through 7.
+    service
+        .catch_up_invocation_result_index(
+            &owned_agent_id,
+            AgentMode::Durable,
+            invocation_index_fingerprint(),
+            &before_give_up,
+        )
+        .await
+        .unwrap();
+
+    let lookup = service
+        .lookup_invocation_result_index(
+            &owned_agent_id,
+            invocation_index_fingerprint(),
+            &after_give_up,
+            &settling,
+        )
+        .await
+        .map(positions_only)
+        .unwrap();
+    assert_eq!(lookup, InvocationResultIndexLookup::Incomplete);
 }

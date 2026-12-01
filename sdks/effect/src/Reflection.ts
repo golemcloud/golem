@@ -198,6 +198,7 @@ interface AgentTypeMetadata extends AgentIdBinding<
   readonly name: string
   readonly description: string
   readonly sourceLanguage: string
+  readonly serial: boolean
   readonly constructorInput: SchemaRef
   readonly methods: ReadonlyArray<AgentMethod>
   readonly config: ReadonlyArray<ReflectedConfigDeclaration>
@@ -379,7 +380,7 @@ const wrap = (registration: AgentHost.RegisteredAgentType): AgentType => {
         try: () => agentIdToWit(id),
         catch: (cause): RemoteCallError => ({
           _tag: "InvalidUuidError",
-          value: String(id?.uuid),
+          value: String(id),
           reason: String(cause),
         }),
       })
@@ -420,6 +421,7 @@ const wrap = (registration: AgentHost.RegisteredAgentType): AgentType => {
     name: raw.typeName,
     description: raw.description,
     sourceLanguage: raw.sourceLanguage,
+    serial: raw.serial,
     ...lifecycle,
     constructorInput,
     methods,
@@ -429,7 +431,7 @@ const wrap = (registration: AgentHost.RegisteredAgentType): AgentType => {
       raw.mode === "ephemeral"
         ? Effect.fail(
             new ClientBindingError(
-              `Cannot bind agent ID '${id.uuid}' to ephemeral agent type '${raw.typeName}'; use upsert(...)`,
+              `Cannot bind agent ID '${id}' to ephemeral agent type '${raw.typeName}'; use upsert(...)`,
             ),
           )
         : getById(id),

@@ -24,6 +24,8 @@ tags:
 - name: EnvironmentToolGrants
 - name: EnvironmentToolMiddlewareGrants
 - name: HealthCheck
+- name: Invocation
+  description: API working on the invocations of agents
 - name: Login
   description: The login endpoints are implementing an OAuth2 flow.
 - name: McpDeployment
@@ -12427,7 +12429,7 @@ components:
       example:
         accountId: 00000000-0000-0000-0000-000000000001
         actorAccountId: 00000000-0000-0000-0000-000000000002
-        changedAt: 2023-11-14T22:13:20+00:00
+        changedAt: 2023-11-14T22:13:20Z
         dimension: monthlyComputeGcu
         eventType: override_granted
         newValue:
@@ -12622,6 +12624,20 @@ components:
             - Any
           value:
             $ref: '#/components/schemas/Empty'
+    AgentIdBinding:
+      type: object
+      title: AgentIdBinding
+      required:
+      - type
+      - name
+      properties:
+        type:
+          type: string
+          enum:
+          - Path
+          - Query
+        name:
+          type: string
     AgentMethodSchema:
       type: object
       required:
@@ -12897,6 +12913,7 @@ components:
       - methods
       - dependencies
       - mode
+      - serial
       - snapshotting
       properties:
         type_name:
@@ -12921,6 +12938,8 @@ components:
             $ref: '#/components/schemas/AgentDependencySchema'
         mode:
           $ref: '#/components/schemas/AgentMode'
+        serial:
+          type: boolean
         http_mount:
           nullable: true
           allOf:
@@ -13964,7 +13983,7 @@ components:
       example:
         accountId: 00000000-0000-0000-0000-000000000001
         actorAccountId: 00000000-0000-0000-0000-000000000002
-        changedAt: 2023-11-14T22:13:20+00:00
+        changedAt: 2023-11-14T22:13:20Z
         dimension: monthlyComputeGcu
         eventType: override_cleared
         newValue:
@@ -14353,6 +14372,11 @@ components:
           type: string
         layerDigest:
           type: string
+        toolGuestNames:
+          type: object
+          default: {}
+          additionalProperties:
+            type: string
     ComponentProvisionConfig:
       type: object
       title: ComponentProvisionConfig
@@ -16289,7 +16313,9 @@ components:
             enum:
             - char
           value:
-            type: char
+            type: string
+            maxLength: 1
+            minLength: 1
       - type: object
         required:
         - kind
@@ -16299,6 +16325,17 @@ components:
             type: string
             enum:
             - string
+          value:
+            type: string
+      - type: object
+        required:
+        - kind
+        - value
+        properties:
+          kind:
+            type: string
+            enum:
+            - json
           value:
             type: string
       - type: object
@@ -17141,8 +17178,12 @@ components:
           $ref: '#/components/schemas/AgentHttpAuthDetails'
         phantomAgent:
           type: boolean
-        phantomIdBinding:
-          $ref: '#/components/schemas/PhantomIdBinding'
+        agentIdBinding:
+          $ref: '#/components/schemas/AgentIdBinding'
+        createRoute:
+          type: array
+          items:
+            $ref: '#/components/schemas/AgentPathSegment'
         corsOptions:
           $ref: '#/components/schemas/CorsOptions'
         webhookSuffix:
@@ -17264,6 +17305,7 @@ components:
       - pluginRegistrationId
       - pluginName
       - pluginVersion
+      - installedBy
       properties:
         environmentPluginGrantId:
           type: string
@@ -17291,6 +17333,12 @@ components:
         oplogProcessorComponentRevision:
           type: integer
           format: uint64
+        installedBy:
+          type: string
+          format: uuid
+          description: |-
+            The account that installed the plugin. An oplog processor processes each batch with
+            this account as its original caller.
     KnownExports:
       type: object
       title: KnownExports
@@ -17705,7 +17753,7 @@ components:
         activeAdminGrant:
           actorAccountId: 00000000-0000-0000-0000-000000000002
           dimension: maxMemoryPerAgent
-          grantedAt: 2023-11-14T22:13:20+00:00
+          grantedAt: 2023-11-14T22:13:20Z
           reason: support
           value: 2147483648
         ceiling:
@@ -17915,7 +17963,7 @@ components:
           $ref: '#/components/schemas/MonthlyUsageMode'
       example:
         actorAccountId: 00000000-0000-0000-0000-000000000001
-        changedAt: 2023-11-14T22:13:20+00:00
+        changedAt: 2023-11-14T22:13:20Z
         newMode: hardLimit
         previousMode: allowOverage
         source: owner
@@ -18695,23 +18743,6 @@ components:
           type: string
         data:
           $ref: '#/components/schemas/PermissionShareData'
-    PhantomIdBinding:
-      type: object
-      title: PhantomIdBinding
-      required:
-      - type
-      - name
-      - optional
-      properties:
-        type:
-          type: string
-          enum:
-          - Path
-          - Query
-        name:
-          type: string
-        optional:
-          type: boolean
     Plan:
       type: object
       title: Plan
@@ -19446,7 +19477,9 @@ components:
             enum:
             - delimited
           value:
-            type: char
+            type: string
+            maxLength: 1
+            minLength: 1
       - type: object
         required:
         - kind
@@ -19457,7 +19490,9 @@ components:
             enum:
             - either
           value:
-            type: char
+            type: string
+            maxLength: 1
+            minLength: 1
     ResourceCapacityLimit:
       type: object
       title: ResourceCapacityLimit
@@ -19794,6 +19829,22 @@ components:
             type: string
             enum:
             - unstructured-binary
+      - type: object
+        required:
+        - tag
+        properties:
+          tag:
+            type: string
+            enum:
+            - standard-multimodal
+      - type: object
+        required:
+        - tag
+        properties:
+          tag:
+            type: string
+            enum:
+            - task-update
       - type: object
         required:
         - tag
@@ -20360,6 +20411,20 @@ components:
           kind:
             type: string
             enum:
+            - json
+          value:
+            type: object
+            properties:
+              metadata:
+                $ref: '#/components/schemas/MetadataEnvelope'
+      - type: object
+        required:
+        - kind
+        - value
+        properties:
+          kind:
+            type: string
+            enum:
             - datetime
           value:
             type: object
@@ -20665,7 +20730,9 @@ components:
             enum:
             - char
           value:
-            type: char
+            type: string
+            maxLength: 1
+            minLength: 1
       - type: object
         required:
         - kind
@@ -20911,6 +20978,17 @@ components:
           value:
             type: string
             format: uuid
+      - type: object
+        required:
+        - kind
+        - value
+        properties:
+          kind:
+            type: string
+            enum:
+            - json
+          value:
+            type: string
       - type: object
         required:
         - kind
@@ -21358,7 +21436,7 @@ components:
         activeAdminGrant:
           actorAccountId: 00000000-0000-0000-0000-000000000002
           dimension: maxStoragePerAgent
-          grantedAt: 2023-11-14T22:13:20+00:00
+          grantedAt: 2023-11-14T22:13:20Z
           reason: support
           value: 2147483648
         ceiling:

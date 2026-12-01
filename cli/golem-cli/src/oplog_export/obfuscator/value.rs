@@ -33,7 +33,7 @@ use golem_common::model::oplog::types::{
     SerializableP3HttpClientSendResult, SerializableP3IpNameLookupError,
     SerializableP3SocketErrorCode, SerializablePermissionError, SerializableRdbmsError,
     SerializableResponseHeaders, SerializableRpcError, SerializableSocketError,
-    SerializableStreamError, SerializableToolRpcError, SerializableWebsocketError,
+    SerializableTcpStreamError, SerializableToolRpcError, SerializableWebsocketError,
 };
 use golem_common::schema::{
     FromSchema, IntoSchema, NamedFieldType, RegisteredAgentTypeSchema, ResultSpec,
@@ -94,7 +94,7 @@ pub(super) static KNOWN_IDS: LazyLock<KnownIds> = LazyLock::new(|| KnownIds {
         <SerializableP3SocketErrorCode as IntoSchema>::type_id(),
         <SerializableP3IpNameLookupError as IntoSchema>::type_id(),
         <SerializableDnsError as IntoSchema>::type_id(),
-        <SerializableStreamError as IntoSchema>::type_id(),
+        <SerializableTcpStreamError as IntoSchema>::type_id(),
         <SerializableWebsocketError as IntoSchema>::type_id(),
         <SerializableRdbmsError as IntoSchema>::type_id(),
         <SecretRevealError as IntoSchema>::type_id(),
@@ -174,7 +174,7 @@ impl<'r, 'a> Walker<'r, 'a> {
         if has_id(&ids.agent_id)
             && let Ok(agent_id) = AgentId::from_value(value)
         {
-            return ReportNode::Agent(agent_reference(self.ctx, &agent_id));
+            return self.agent_node(&agent_id);
         }
         if has_id(&ids.schema_value) {
             return match SchemaValue::from_value(value) {
@@ -707,7 +707,7 @@ impl<'r, 'a> Walker<'r, 'a> {
                 self,
                 ScalarKind::Datetime,
                 "datetime",
-                datetime.to_rfc3339().into(),
+                datetime.to_string().into(),
             ),
             SchemaValue::Duration(duration) => scalar(
                 self,
@@ -717,6 +717,7 @@ impl<'r, 'a> Walker<'r, 'a> {
             ),
             SchemaValue::Char(c) => self.str_leaf(c.encode_utf8(&mut [0u8; 4]), region),
             SchemaValue::String(s) => self.str_leaf(s, region),
+            SchemaValue::Json(text) => self.str_leaf(text, region),
             SchemaValue::Text(text) => self.str_leaf(&text.text, region),
             SchemaValue::Path { path } => self.str_leaf(path, region),
             SchemaValue::Url { url } => self.str_leaf(url, region),
@@ -748,6 +749,19 @@ impl<'r, 'a> Walker<'r, 'a> {
             | SchemaValue::Option { .. }
             | SchemaValue::Result(_)
             | SchemaValue::Union(_) => self.schemaless(value, region),
+        }
+    }
+
+    /// An agent ID in clear when it has the layout of a Golem agent ID (`AgentId::is_issued`:
+    /// UUIDv8, RFC 4122 variant). Another UUID in an agent ID position, which a guest can write,
+    /// for example as the target of a failed RPC lookup, stays a token. The check is a layout
+    /// check, not a proof that Golem issued the ID: a guest can also write a UUID with this
+    /// layout.
+    pub fn agent_node(&self, agent_id: &AgentId) -> ReportNode {
+        if agent_id.is_issued() {
+            ReportNode::Agent(agent_reference(agent_id))
+        } else {
+            self.str_leaf(&agent_id.to_string(), Region::Customer)
         }
     }
 
@@ -985,6 +999,7 @@ fn leaf_matches(ty: &SchemaType, value: &SchemaValue) -> bool {
             | (SchemaType::F64 { .. }, SchemaValue::F64(_))
             | (SchemaType::Char { .. }, SchemaValue::Char(_))
             | (SchemaType::String { .. }, SchemaValue::String(_))
+            | (SchemaType::Json { .. }, SchemaValue::Json(_))
             | (SchemaType::Text { .. }, SchemaValue::Text(_))
             | (SchemaType::Binary { .. }, SchemaValue::Binary(_))
             | (SchemaType::Path { .. }, SchemaValue::Path { .. })

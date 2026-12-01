@@ -27,6 +27,18 @@ pub(in crate::durable_host::replay_state) fn recovery_metadata_floor(
         .map_or(OplogIndex::INITIAL, |end| end.next())
 }
 
+/// The error of a stored payload of the entry at `index` in the oplog of `agent_id` that did not
+/// read. It keeps the entry index, the decoder reason and the read class: a storage that did not
+/// answer can read later, and corrupt data fails the agent.
+pub(super) fn unreadable_history_payload(
+    agent_id: &golem_common::model::AgentId,
+    source: &'static str,
+    index: OplogIndex,
+    error: crate::services::oplog::OplogPayloadDownloadError,
+) -> WorkerExecutorError {
+    UnreadableOplog::of_payload(agent_id, source, index, error).into()
+}
+
 impl ReplayState {
     /// Installs an actor-FIFO status snapshot obtained without holding a cursor lock.
     pub(crate) async fn install_entity_replay_progress(
@@ -55,6 +67,7 @@ impl ReplayState {
         owner_tool_operations: Arc<crate::durable_host::tool::operation::OwnerToolOperations>,
         last_oplog_index: OplogIndex,
         wallet: Option<Arc<crate::worker::owner_wallet::OwnerWallet>>,
+        overlap: ReplayOverlap,
     ) -> Result<Self, WorkerExecutorError> {
         Self::build(
             owned_agent_id,
@@ -65,6 +78,7 @@ impl ReplayState {
             last_oplog_index,
             wallet,
             None,
+            overlap,
         )
         .await
     }
@@ -97,6 +111,7 @@ impl ReplayState {
             target,
             None,
             Some(tail),
+            ReplayOverlap::SERIAL,
         )
         .await
     }
@@ -110,18 +125,21 @@ impl ReplayState {
         last_oplog_index: OplogIndex,
         wallet: Option<Arc<crate::worker::owner_wallet::OwnerWallet>>,
         bootstrap: Option<BootstrapTail>,
+        overlap: ReplayOverlap,
     ) -> Result<Self, WorkerExecutorError> {
         let next_skipped_region = skipped_regions.find_next_deleted_region(OplogIndex::NONE);
         let mut tool_attachment_reconstruction = ToolAttachmentReconstruction::default();
         let metadata_floor = recovery_metadata_floor(&skipped_regions, initial_snapshot_skip_end);
         let ScannedRecoveryMetadata {
             completion_markers,
+            ordering_points,
             stream_observations,
             transaction_markers,
             start_invocation_ids,
-            invocation_finishes,
+            invocation_boundaries,
         } = Self::scan_completion_markers(
             &oplog,
+            &owned_agent_id.agent_id,
             metadata_floor,
             last_oplog_index,
             &skipped_regions,
@@ -138,6 +156,7 @@ impl ReplayState {
         );
         let starts = ReplayStarts::default();
         let reconstruction_claims = starts.reconstruction_claims();
+        let invocation_overlap = overlap.initial();
         let cursor = ReplayCursor {
             owned_agent_id,
             oplog,
@@ -146,10 +165,12 @@ impl ReplayState {
             owner_tool_operations,
             advance_gate: Arc::new(tokio::sync::Mutex::new(())),
             delivery_in_progress: AtomicBool::new(false),
+            terminal_reads: AtomicUsize::new(0),
             delivery_failure: std::sync::Mutex::new(None),
             stream_observations: std::sync::Mutex::new(stream_observations),
+            overlap,
             start_invocation_ids: std::sync::Mutex::new(start_invocation_ids),
-            invocation_finishes: std::sync::Mutex::new(invocation_finishes),
+            invocation_boundaries: std::sync::Mutex::new(invocation_boundaries),
             position: PublishedPosition {
                 last_replayed_index: AtomicOplogIndex::from_oplog_index(OplogIndex::NONE),
                 last_replayed_non_hint_index: AtomicOplogIndex::from_oplog_index(OplogIndex::NONE),
@@ -158,6 +179,7 @@ impl ReplayState {
             replay_target: AtomicOplogIndex::from_oplog_index(last_oplog_index),
             transition_phase: AtomicReplayTransitionPhase::replaying(),
             state: Mutex::new(CursorState {
+                invocation_overlap,
                 skipped_regions,
                 next_skipped_region,
                 initial_snapshot_skip_end,
@@ -169,10 +191,13 @@ impl ReplayState {
                 replay_buffer: VecDeque::new(),
                 starts,
                 custom_subtrees: HashMap::new(),
+                owners: Default::default(),
+                pruned_start: None,
             }),
             unclaimed_retained_starts: RetainedStartCounts::default(),
             reconstruction_claims,
             completion_markers: std::sync::Mutex::new(completion_markers),
+            ordering_points: std::sync::Mutex::new(ordering_points),
             transaction_markers: std::sync::Mutex::new(transaction_markers),
             tool_attachment_reconstruction: std::sync::Mutex::new(tool_attachment_reconstruction),
             attachment_validation_slot: tokio::sync::Semaphore::new(1),
@@ -204,9 +229,11 @@ impl ReplayState {
     /// Scans retained history for delivery, transaction, stream, invocation-boundary and
     /// attachment recovery metadata.
     /// Exactly one visible `CompletionDelivered` or `CompletionDiscarded` may reference a
-    /// `Start`; duplicates or a conflicting pair are oplog corruption.
+    /// `Start`; duplicates or a conflicting pair are oplog corruption. A stored payload of
+    /// `agent_id` that does not read gives an unreadable oplog error at the index of its entry.
     pub(in crate::durable_host::replay_state) async fn scan_completion_markers(
         oplog: &Arc<dyn Oplog>,
+        agent_id: &golem_common::model::AgentId,
         from: OplogIndex,
         to: OplogIndex,
         skipped_regions: &DeletedRegions,
@@ -214,10 +241,11 @@ impl ReplayState {
     ) -> Result<ScannedRecoveryMetadata, WorkerExecutorError> {
         const CHUNK_SIZE: u64 = 1024;
         let mut markers = CompletionMarkers::default();
+        let mut ordering_points = OrderingPoints::new();
         let mut stream_observations = StreamObservationPositions::new();
         let mut transaction_markers = TransactionMarkers::new();
         let mut start_invocation_ids = StartsByInvocationId::new();
-        let mut invocation_finishes = InvocationFinishes::new();
+        let mut invocation_boundaries = InvocationBoundaries::new();
         let mut next = from;
         while next <= to {
             let available = u64::from(to) - u64::from(next) + 1;
@@ -300,9 +328,16 @@ impl ReplayState {
                                 WorkerExecutorError::runtime("output write Start has no request")
                             })?;
                             let request = oplog
-                                .download_payload(request)
+                                .download_payload_classified(request)
                                 .await
-                                .map_err(WorkerExecutorError::runtime)?;
+                                .map_err(|error| {
+                                    unreadable_history_payload(
+                                        agent_id,
+                                        "replay recovery metadata payload",
+                                        marker_idx,
+                                        error,
+                                    )
+                                })?;
                             let request = golem_common::model::oplog::HostRequestToolAttachmentWrite::try_from(request)
                                 .map_err(WorkerExecutorError::runtime)?;
                             attachments.requests.insert(marker_idx, request.request);
@@ -319,9 +354,16 @@ impl ReplayState {
                                 )
                             })?;
                             let request = oplog
-                                .download_payload(request)
+                                .download_payload_classified(request)
                                 .await
-                                .map_err(WorkerExecutorError::runtime)?;
+                                .map_err(|error| {
+                                    unreadable_history_payload(
+                                        agent_id,
+                                        "replay recovery metadata payload",
+                                        marker_idx,
+                                        error,
+                                    )
+                                })?;
                             let attachment = if matches!(
                                 function_name,
                                 HostFunctionName::GolemToolOutputFail
@@ -359,10 +401,18 @@ impl ReplayState {
                                 "output write End at {marker_idx} has no response"
                             ))
                         })?;
-                        let response = oplog
-                            .download_payload(response)
-                            .await
-                            .map_err(WorkerExecutorError::runtime)?;
+                        let response =
+                            oplog
+                                .download_payload_classified(response)
+                                .await
+                                .map_err(|error| {
+                                    unreadable_history_payload(
+                                        agent_id,
+                                        "replay recovery metadata payload",
+                                        marker_idx,
+                                        error,
+                                    )
+                                })?;
                         let response =
                             golem_common::model::oplog::HostResponseToolAttachmentWrite::try_from(
                                 response,
@@ -422,10 +472,18 @@ impl ReplayState {
                         let response = response.ok_or_else(|| {
                             WorkerExecutorError::runtime("attachment terminal End has no response")
                         })?;
-                        let response = oplog
-                            .download_payload(response)
-                            .await
-                            .map_err(WorkerExecutorError::runtime)?;
+                        let response =
+                            oplog
+                                .download_payload_classified(response)
+                                .await
+                                .map_err(|error| {
+                                    unreadable_history_payload(
+                                        agent_id,
+                                        "replay recovery metadata payload",
+                                        marker_idx,
+                                        error,
+                                    )
+                                })?;
                         let response = golem_common::model::oplog::HostResponseToolAttachmentTerminalResult::try_from(response)
                             .map_err(WorkerExecutorError::runtime)?;
                         if let ToolAttachmentTerminalOutcome::Selected(terminal) = response.outcome
@@ -443,16 +501,48 @@ impl ReplayState {
                         }
                         None
                     }
-                    OplogEntry::AgentInvocationFinished { .. } => {
-                        invocation_finishes.insert(marker_idx, None);
+                    OplogEntry::AgentInvocationStarted { invocation_id, .. } => {
+                        invocation_boundaries.insert(
+                            marker_idx,
+                            RecordedBoundary {
+                                kind: BoundaryKind::Started,
+                                invocation_id,
+                            },
+                        );
+                        None
+                    }
+                    OplogEntry::AgentInvocationFinished { invocation_id, .. } => {
+                        invocation_boundaries.insert(
+                            marker_idx,
+                            RecordedBoundary {
+                                kind: BoundaryKind::Finished,
+                                invocation_id,
+                            },
+                        );
                         None
                     }
                     OplogEntry::AgentInvocationFailed {
-                        start_index,
                         entity_parent_start_index: None,
+                        invocation_id,
                         ..
                     } => {
-                        invocation_finishes.insert(marker_idx, Some(start_index));
+                        invocation_boundaries.insert(
+                            marker_idx,
+                            RecordedBoundary {
+                                kind: BoundaryKind::LocalFailure,
+                                invocation_id,
+                            },
+                        );
+                        None
+                    }
+                    OplogEntry::AgentInvocationSettled { invocation_id, .. } => {
+                        invocation_boundaries.insert(
+                            marker_idx,
+                            RecordedBoundary {
+                                kind: BoundaryKind::Settled,
+                                invocation_id,
+                            },
+                        );
                         None
                     }
                     OplogEntry::CompletionDelivered { start_index, .. } => {
@@ -460,6 +550,17 @@ impl ReplayState {
                     }
                     OplogEntry::CompletionDiscarded { start_index, .. } => {
                         Some((start_index, CompletionMarker::Discarded(marker_idx)))
+                    }
+                    OplogEntry::FilesystemOrderingPoint { anchor, point, .. } => {
+                        if !skipped_regions.is_in_deleted_region(marker_idx)
+                            && let Some(previous) =
+                                ordering_points.insert((anchor, point), marker_idx)
+                        {
+                            return Err(WorkerExecutorError::runtime(format!(
+                                "corrupt oplog: ordering point {point} of the filesystem operation at {anchor} is recorded at {previous} and at {marker_idx}"
+                            )));
+                        }
+                        None
                     }
                     OplogEntry::ToolAttachmentControl {
                         attachment,
@@ -485,15 +586,22 @@ impl ReplayState {
                         ..
                     } => {
                         attachments.boundaries.insert(marker_idx);
-                        let parent = match observation.observation {
+                        let owner = match observation.observation {
                             golem_common::model::durable_stream::StreamConsumerObservation::Guest {
                                 parent_start_index,
-                            } => parent_start_index,
+                                invocation,
+                            } => StreamObservationOwner {
+                                parent: parent_start_index,
+                                invocation,
+                            },
                             golem_common::model::durable_stream::StreamConsumerObservation::Host => {
-                                entity_parent_start_index
+                                StreamObservationOwner {
+                                    parent: entity_parent_start_index,
+                                    invocation: None,
+                                }
                             }
                         };
-                        stream_observations.insert(marker_idx, parent);
+                        stream_observations.insert(marker_idx, owner);
                         None
                     }
                     OplogEntry::StreamSession { record, .. } => {
@@ -501,9 +609,16 @@ impl ReplayState {
                             StreamConsumerObservation, StreamSessionRecord,
                         };
                         let record: StreamSessionRecord = oplog
-                            .download_payload(record)
+                            .download_payload_classified(record)
                             .await
-                            .map_err(WorkerExecutorError::runtime)?;
+                            .map_err(|error| {
+                                unreadable_history_payload(
+                                    agent_id,
+                                    "replay recovery metadata payload",
+                                    marker_idx,
+                                    error,
+                                )
+                            })?;
                         if matches!(
                             &record,
                             StreamSessionRecord::ConsumerItemValue(_)
@@ -516,10 +631,17 @@ impl ReplayState {
                             )));
                         }
                         crate::durable_host::durable_stream::DurableStreamStore::validate_consumer_reobservation(
-                            oplog.as_ref(), marker_idx, &record,
-                        ).await.map_err(|error| WorkerExecutorError::unexpected_oplog_entry(marker_idx,
-                            "unchanged logical consumer input", error.to_string(),
-                        ))?;
+                            agent_id, oplog.as_ref(), marker_idx, &record,
+                        ).await.map_err(|error| match error {
+                            crate::durable_host::durable_stream::StreamStoreError::Unreadable(
+                                unreadable,
+                            ) => unreadable.into(),
+                            error => WorkerExecutorError::unexpected_oplog_entry(
+                                marker_idx,
+                                "unchanged logical consumer input",
+                                error.to_string(),
+                            ),
+                        })?;
                         let observation = match record {
                             StreamSessionRecord::ConsumerItemValue(record) => {
                                 Some(record.observation)
@@ -530,10 +652,18 @@ impl ReplayState {
                             }
                             _ => None,
                         };
-                        if let Some(StreamConsumerObservation::Guest { parent_start_index }) =
-                            observation
+                        if let Some(StreamConsumerObservation::Guest {
+                            parent_start_index,
+                            invocation,
+                        }) = observation
                         {
-                            stream_observations.insert(marker_idx, parent_start_index);
+                            stream_observations.insert(
+                                marker_idx,
+                                StreamObservationOwner {
+                                    parent: parent_start_index,
+                                    invocation,
+                                },
+                            );
                         }
                         None
                     }
@@ -564,15 +694,21 @@ impl ReplayState {
         attachments.index_logical_observations();
         Ok(ScannedRecoveryMetadata {
             completion_markers: markers,
+            ordering_points,
             stream_observations,
             transaction_markers,
             start_invocation_ids,
-            invocation_finishes,
+            invocation_boundaries,
         })
     }
 
-    /// The first visible invocation terminal after the cursor and before `index`. Reads
-    /// only the scanned invocation finishes, never the oplog.
+    /// The first visible invocation boundary (an `AgentInvocationStarted`, an invocation
+    /// terminal or an `AgentInvocationSettled`) after the cursor and before `index`. Reads only
+    /// the scanned invocation boundaries, never the oplog.
+    ///
+    /// The `AgentInvocationStarted` of the next invocation keeps a boundary in place while the
+    /// cursor drains an invocation's background work past its terminal and its settlement hint:
+    /// the cursor reaches that `AgentInvocationStarted` only after the drain ended.
     pub(in crate::durable_host::replay_state) fn invocation_finish_before(
         &self,
         index: OplogIndex,
@@ -582,7 +718,7 @@ impl ReplayState {
             return None;
         }
         self.cursor
-            .invocation_finishes
+            .invocation_boundaries
             .lock()
             .unwrap()
             .range(after_cursor..index)
@@ -591,18 +727,43 @@ impl ReplayState {
     }
 
     /// The index of the invocation-local failure that terminates the invocation started at
-    /// `start`, when its recorded terminal is one.
+    /// `start`, when its recorded terminal is one: the terminal of that invocation before the
+    /// next `AgentInvocationStarted`.
     pub(crate) fn recorded_local_failure_of_invocation(
         &self,
         start: OplogIndex,
     ) -> Option<OplogIndex> {
-        self.cursor
-            .invocation_finishes
-            .lock()
-            .unwrap()
+        let boundaries = self.cursor.invocation_boundaries.lock().unwrap();
+        let invocation_id = started_invocation(&boundaries, start)?;
+        boundaries
             .range(start.next()..)
-            .next()
-            .and_then(|(index, anchor)| anchor.map(|_| *index))
+            .take_while(|(_, boundary)| boundary.kind != BoundaryKind::Started)
+            .find(|(_, boundary)| {
+                boundary.invocation_id == invocation_id
+                    && matches!(
+                        boundary.kind,
+                        BoundaryKind::Finished | BoundaryKind::LocalFailure
+                    )
+            })
+            .and_then(|(index, boundary)| {
+                (boundary.kind == BoundaryKind::LocalFailure).then_some(*index)
+            })
+    }
+
+    /// Whether the recorded history closes the invocation anchored at `start`: its
+    /// `AgentInvocationSettled` or the next `AgentInvocationStarted` follows it. Its background
+    /// work then ended in the recorded run, with every remaining store task parked, so live work
+    /// of such a task belongs to a later invocation.
+    pub(crate) fn invocation_closed_in_history(&self, start: OplogIndex) -> bool {
+        let boundaries = self.cursor.invocation_boundaries.lock().unwrap();
+        let invocation_id = started_invocation(&boundaries, start);
+        boundaries
+            .range(start.next()..)
+            .any(|(_, boundary)| match boundary.kind {
+                BoundaryKind::Started => true,
+                BoundaryKind::Settled => Some(boundary.invocation_id) == invocation_id,
+                BoundaryKind::Finished | BoundaryKind::LocalFailure => false,
+            })
     }
 
     pub(crate) fn transaction_marker(
@@ -689,11 +850,14 @@ impl ReplayState {
                 std::cmp::Ordering::Less => {
                     tx.st.replay_buffer.clear();
                     tx.prune_retained_starts(|idx| idx > new_target);
+                    tx.st.owners.truncate_after(new_target);
+                    tx.st.pruned_start = None;
                     cursor
                         .completion_markers
                         .lock()
                         .unwrap()
                         .truncate_after(new_target);
+                    cursor.ordering_points.lock().unwrap().retain(|_, index| *index <= new_target);
                     cursor.stream_observations.lock().unwrap().retain(|index, _| *index <= new_target);
                     cursor.start_invocation_ids.lock().unwrap().retain(|_, starts| {
                         starts.retain(|index, _| *index <= new_target);
@@ -703,7 +867,7 @@ impl ReplayState {
                         entries.retain(|index, _| *index <= new_target);
                         !entries.is_empty()
                     });
-                    cursor.invocation_finishes.lock().unwrap().retain(|index, _| *index <= new_target);
+                    cursor.invocation_boundaries.lock().unwrap().retain(|index, _| *index <= new_target);
                     cursor.tool_attachment_reconstruction.lock().unwrap()
                         .truncate(new_target);
                 }
@@ -711,12 +875,14 @@ impl ReplayState {
                     let mut attachments = cursor.tool_attachment_reconstruction.lock().unwrap().clone();
                     let ScannedRecoveryMetadata {
                         completion_markers: additions,
+                        ordering_points,
                         stream_observations,
                         transaction_markers,
                         start_invocation_ids,
-                        invocation_finishes,
+                        invocation_boundaries,
                     } = Self::scan_completion_markers(
                         &cursor.oplog,
+                        &cursor.owned_agent_id.agent_id,
                         old_target.next(),
                         new_target,
                         &tx.st.skipped_regions,
@@ -746,6 +912,21 @@ impl ReplayState {
                             markers.insert(start_index, marker);
                         }
                     }
+                    {
+                        let mut current = cursor.ordering_points.lock().unwrap();
+                        for (key, index) in ordering_points {
+                            // A marker this instance appended live is rediscovered at the same
+                            // index; another index for the same point is oplog corruption.
+                            if let Some(previous) = current.insert(key, index)
+                                && previous != index
+                            {
+                                let (anchor, point) = key;
+                                return Err(WorkerExecutorError::runtime(format!(
+                                    "corrupt oplog: ordering point {point} of the filesystem operation at {anchor} is recorded at {previous} and at {index}"
+                                )));
+                            }
+                        }
+                    }
                     cursor.stream_observations.lock().unwrap().extend(stream_observations);
                     {
                         let mut current = cursor.start_invocation_ids.lock().unwrap();
@@ -759,7 +940,7 @@ impl ReplayState {
                             current.entry(owner).or_default().extend(entries);
                         }
                     }
-                    cursor.invocation_finishes.lock().unwrap().extend(invocation_finishes);
+                    cursor.invocation_boundaries.lock().unwrap().extend(invocation_boundaries);
                     let mut current = cursor.tool_attachment_reconstruction.lock().unwrap();
                     current.starts.extend(attachments.starts);
                     current.accepted.extend(attachments.accepted);
@@ -790,5 +971,166 @@ impl ReplayState {
             Ok(())
         })
         .await
+    }
+}
+
+/// The invocation id of the visible `AgentInvocationStarted` at `start`.
+fn started_invocation(
+    boundaries: &InvocationBoundaries,
+    start: OplogIndex,
+) -> Option<golem_common::model::InvocationId> {
+    boundaries
+        .get(&start)
+        .filter(|boundary| boundary.kind == BoundaryKind::Started)
+        .map(|boundary| boundary.invocation_id)
+}
+
+impl ReplayCursor {
+    /// The index of the first `AgentInvocationSettled` after `anchor` that the cursor passed,
+    /// of the invocation `invocation_id`, or of any invocation without it.
+    pub(in crate::durable_host::replay_state) fn settled_after(
+        &self,
+        anchor: OplogIndex,
+        invocation_id: Option<&golem_common::model::InvocationId>,
+    ) -> Option<OplogIndex> {
+        let passed = self.last_replayed_index();
+        if passed <= anchor {
+            return None;
+        }
+        self.invocation_boundaries
+            .lock()
+            .unwrap()
+            .range(anchor.next()..=passed)
+            .find(|(_, boundary)| {
+                boundary.kind == BoundaryKind::Settled
+                    && invocation_id.is_none_or(|id| boundary.invocation_id == *id)
+            })
+            .map(|(index, _)| *index)
+    }
+}
+
+#[cfg(test)]
+pub(super) mod read_error_tests {
+    use super::*;
+    use crate::services::oplog::tests::{
+        default_execution_status, default_last_known_status, make_agent_metadata,
+    };
+    use crate::services::oplog::{CommitLevel, OplogService, PrimaryOplogService};
+    use crate::storage::indexed::memory::InMemoryIndexedStorage;
+    use golem_common::model::account::AccountId;
+    use golem_common::model::agent::AgentMode;
+    use golem_common::model::environment::EnvironmentId;
+    use golem_common::model::oplog::OplogPayload;
+    use golem_common::model::{RetryConfig, Timestamp};
+    use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
+    use test_r::test;
+
+    /// An empty durable primary oplog in memory. Its first added entry has the index 1.
+    pub(in crate::durable_host::replay_state) async fn open_primary_oplog(
+        name: &str,
+    ) -> (OwnedAgentId, Arc<dyn Oplog>) {
+        let service = PrimaryOplogService::new(
+            Arc::new(InMemoryIndexedStorage::new()),
+            Arc::new(InMemoryBlobStorage::new()),
+            1,
+            1,
+            100,
+            32,
+            RetryConfig::default(),
+        )
+        .await;
+        let agent_id = crate::test_agent_id(name);
+        let environment_id = EnvironmentId::new();
+        let owned_agent_id = OwnedAgentId::new(environment_id, &agent_id);
+        let oplog = service
+            .open(
+                &mut service.lock_lifecycle(&agent_id).await,
+                &owned_agent_id,
+                AgentMode::Durable,
+                None,
+                make_agent_metadata(agent_id, AccountId::new(), environment_id),
+                default_last_known_status(),
+                default_execution_status(AgentMode::Durable),
+                None,
+            )
+            .await
+            .unwrap();
+        (owned_agent_id, oplog)
+    }
+
+    /// Appends `entries` from the index 1 and commits them.
+    pub(in crate::durable_host::replay_state) async fn append(
+        oplog: &Arc<dyn Oplog>,
+        entries: Vec<OplogEntry>,
+    ) {
+        futures::StreamExt::for_each(futures::stream::iter(entries), |entry| async move {
+            oplog.add(entry).await.unwrap();
+        })
+        .await;
+        oplog.commit(CommitLevel::Always).await.unwrap();
+    }
+
+    /// Asserts that `error` fails the agent for good at the entry `index` with an undecodable
+    /// version byte 255.
+    pub(in crate::durable_host::replay_state) fn assert_unreadable_at(
+        error: &WorkerExecutorError,
+        owned_agent_id: &OwnedAgentId,
+        index: u64,
+    ) {
+        let WorkerExecutorError::OplogFailed {
+            agent_id, details, ..
+        } = error
+        else {
+            panic!("expected an unreadable oplog, got {error:?}");
+        };
+        assert_eq!(*agent_id, owned_agent_id.agent_id);
+        assert!(
+            details.contains(&format!("at oplog index {index}:")),
+            "the error does not name entry {index}: {details}"
+        );
+        assert!(
+            details.contains("unknown serialization version: 255"),
+            "the error does not name the version byte: {details}"
+        );
+    }
+
+    #[test]
+    async fn an_undecodable_stream_session_payload_fails_the_metadata_scan_at_its_entry() {
+        let (owned_agent_id, oplog) = open_primary_oplog("metadata-scan-unreadable").await;
+        append(
+            &oplog,
+            vec![
+                OplogEntry::grow_memory(1),
+                OplogEntry::grow_memory(2),
+                OplogEntry::grow_memory(3),
+                OplogEntry::grow_memory(4),
+                OplogEntry::grow_memory(5),
+                OplogEntry::StreamSession {
+                    timestamp: Timestamp::now_utc(),
+                    entity_parent_start_index: None,
+                    record: OplogPayload::SerializedInline {
+                        bytes: vec![255, 7, 7],
+                        cached: None,
+                    },
+                    summary: None,
+                },
+                OplogEntry::grow_memory(6),
+            ],
+        )
+        .await;
+
+        let error = ReplayState::scan_completion_markers(
+            &oplog,
+            &owned_agent_id.agent_id,
+            OplogIndex::INITIAL,
+            OplogIndex::from_u64(7),
+            &DeletedRegions::new(),
+            &mut ToolAttachmentReconstruction::default(),
+        )
+        .await
+        .err()
+        .expect("an undecodable payload must fail the scan");
+
+        assert_unreadable_at(&error, &owned_agent_id, 6);
     }
 }

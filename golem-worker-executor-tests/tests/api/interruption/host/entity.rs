@@ -6,6 +6,7 @@
 use super::*;
 use anyhow::Context as _;
 use golem_common::base_model::json::NormalizedJsonValue;
+use golem_common::model::InterruptKind;
 use golem_common::model::account::AccountEmail;
 use golem_common::model::agent::ResolvedOwnerContext;
 use golem_common::model::component::ComponentName;
@@ -20,7 +21,6 @@ use golem_common::model::tool::{
     ToolProvisionConfig, ToolSource,
 };
 use golem_common::model::{AgentInvocation, AgentInvocationResult};
-use golem_service_base::error::worker_executor::InterruptKind;
 use golem_worker_executor::durable_host::DurableWorkerCtxView;
 use golem_worker_executor::services::oplog::CommitLevel;
 use golem_worker_executor::services::{HasComponentService, HasOplog};
@@ -160,6 +160,7 @@ async fn memory_quota_stop_retires_active_scoped_entity_and_primary_tcp(
                         component_revision: component.revision,
                         component_name: ComponentName("test:monthly-scoped-entity".to_string()),
                     },
+                    shell: false,
                 }),
                 mcp_import: None,
             },
@@ -228,9 +229,11 @@ async fn memory_quota_stop_retires_active_scoped_entity_and_primary_tcp(
                     init,
                     &metadata,
                     &ResolvedOwnerContext::Agent(Box::new(parsed.clone())),
+                    None,
                 )?,
                 store,
                 instance,
+                None,
                 None,
             )
             .await?;
@@ -249,7 +252,8 @@ async fn memory_quota_stop_retires_active_scoped_entity_and_primary_tcp(
             let method = AgentInvocation::AgentMethod {
                 idempotency_key: method_key,
                 method_name: "tcp_collect_p3".to_string(),
-                input: data_value!(entity_port).value().clone(),
+                allow_streams: false,
+                input: data_value!(entity_port).value().clone().try_into().unwrap(),
                 invocation_context: InvocationContextStack::fresh(),
                 caller,
                 scope_card: None,
@@ -259,9 +263,11 @@ async fn memory_quota_stop_retires_active_scoped_entity_and_primary_tcp(
                     method,
                     &metadata,
                     &ResolvedOwnerContext::Agent(Box::new(parsed.clone())),
+                    None,
                 )?,
                 store,
                 instance,
+                None,
                 None,
             )
             .await

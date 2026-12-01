@@ -1824,7 +1824,7 @@ impl ScenarioConfig {
                 // evidence has to come from outside the workload, and for S15A
                 // it does — the scheduler polls its own schema on the delayed
                 // cluster whether or not anything is scheduled, so
-                // `db_success_seconds{svc="scheduler_storage"}` moves under the
+                // `golem_db_success_seconds{svc="scheduler_storage"}` moves under the
                 // fault regardless. The runbook says to check it.
                 if slowed.is_empty() && steady.is_empty() {
                     anyhow::bail!(
@@ -2638,7 +2638,7 @@ mod tests {
                 resolution.poisoned_name.starts_with("shard-manager."),
                 "{code} poisons {}, but the only name the executor resolves towards the shard \
                  manager is shard-manager.<namespace>.svc.cluster.local — see \
-                 GOLEM__SHARD_MANAGER__HOST on the worker-executor deployment",
+                 GOLEM_ADVANCED__WORKER_EXECUTOR__SHARD_MANAGER__HOST on the worker-executor deployment",
                 resolution.poisoned_name
             );
         }

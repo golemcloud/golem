@@ -99,10 +99,14 @@ pub enum DeployValidationError {
         tool_name: ToolName,
         error: String,
     },
-    #[error("MCP deployment {mcp_deployment_domain} exports duplicate tool name {name}")]
+    #[error(
+        "MCP deployment {mcp_deployment_domain}: {first} and {second} both project to the MCP tool name `{name}`"
+    )]
     McpDeploymentToolNameCollision {
         mcp_deployment_domain: Domain,
         name: String,
+        first: String,
+        second: String,
     },
     #[error(
         "Method {agent_method} of agent {agent_type} used by http api at {method} {domain}/{path} is invalid: {error}"
@@ -217,6 +221,10 @@ pub enum DeployValidationError {
         tool_name: ToolName,
         errors: Vec<String>,
     },
+    #[error(
+        "Tool name {tool_name} is a UUID and cannot be distinguished from an agent invocation owner; choose a name that is not a UUID"
+    )]
+    UuidToolName { tool_name: ToolName },
     #[error("Tool {tool_name} filesystem configuration is invalid: {error}")]
     ToolFilesystemRequirement { tool_name: ToolName, error: String },
     #[error("Tool {tool_name} in component {component_name} could not be serialized: {error}")]

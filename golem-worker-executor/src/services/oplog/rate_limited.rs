@@ -118,8 +118,12 @@ impl RateLimitedOplog {
         environment_id: &EnvironmentId,
     ) {
         if limiter.check().is_err() {
-            debug!("RateLimitedOplog: back-pressure applied (rate={rate} writes/sec)");
-            record_oplog_rate_limited(&account_id.to_string(), &environment_id.to_string());
+            debug!(
+                %account_id,
+                %environment_id,
+                "RateLimitedOplog: back-pressure applied (rate={rate} writes/sec)"
+            );
+            record_oplog_rate_limited();
         }
         limiter.until_ready().await;
     }
@@ -176,6 +180,7 @@ impl Debug for RateLimitedOplog {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl Oplog for RateLimitedOplog {
     fn retire(&self) {
         self.inner.retire();
@@ -418,6 +423,7 @@ impl std::fmt::Debug for RateLimitedOplogService {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl OplogService for RateLimitedOplogService {
     async fn lock_lifecycle(&self, agent_id: &AgentId) -> OplogLifecycleGuard {
         self.inner.lock_lifecycle(agent_id).await
@@ -751,6 +757,7 @@ mod tests {
         environment_id: EnvironmentId,
     ) -> AgentMetadata {
         AgentMetadata {
+            standalone_tool: None,
             component_id: golem_common::model::component::ComponentId(uuid::Uuid::nil()),
             agent_type_name: None,
             canonical_key: None,
@@ -783,6 +790,7 @@ mod tests {
     }
 
     #[async_trait]
+    #[golem_async_trait::region_simple]
     impl ResourceLimits for FixedResourceLimits {
         async fn initialize_account(
             &self,

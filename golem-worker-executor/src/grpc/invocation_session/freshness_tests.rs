@@ -13,16 +13,12 @@
 // limitations under the License.
 
 use super::{
-    AcceptanceRace, TransportStreamId, build_durable_streaming_request,
+    AcceptanceRace, TransportStreamId, build_durable_streaming_request, capture_method_input,
     decode_invocation_freshness_disposition, decode_invocation_input, effective_session_identity,
     is_attachment_termination, pre_acceptance_rejection_reason, race_invocation_acceptance,
     require_expected_callee_fingerprint,
 };
 use crate::durable_host::durable_session::durable_stream_mapping_to_proto;
-use crate::durable_host::stream_session::{
-    decode_recursive_stream_value, decode_recursive_stream_value_with_schema,
-    encode_recursive_stream_value_with_schema, remap_recursive_stream_references,
-};
 use futures::future;
 use golem_api_grpc::proto::golem::account::PlanId;
 use golem_api_grpc::proto::golem::auth::{AuthCtx, AuthEffectiveSurface, UserAuthCtx, auth_ctx};
@@ -46,6 +42,10 @@ use golem_common::schema::agent::{
     AgentConstructorSchema, AgentMethodSchema, AgentTypeSchema, InputSchema, NamedField,
     OutputSchema,
 };
+use golem_common::schema::streaming::{
+    decode_recursive_stream_value, decode_recursive_stream_value_with_schema,
+    encode_recursive_stream_value_with_schema, remap_recursive_stream_references,
+};
 use golem_schema::Empty;
 use golem_schema::proto::golem::common::Uuid;
 use golem_schema::proto::golem::schema::{
@@ -62,6 +62,289 @@ use prost::Message;
 use std::collections::BTreeMap;
 use std::task::Poll;
 use test_r::test;
+
+mod retained_admission {
+    use super::*;
+    use crate::Bootstrap;
+    use crate::services::component::ComponentService;
+    use crate::services::golem_config::{
+        FilesystemStorageMode, GolemConfig, IndexedStorageConfig, IndexedStorageInMemoryConfig,
+        KeyValueStorageConfig, KeyValueStorageInMemoryConfig, ResourceLimitsConfig,
+        ResourceLimitsDisabledConfig, SchedulerStorageConfig, SchedulerStorageInMemoryConfig,
+    };
+    use crate::services::oplog::tests::{
+        create_test_entry, default_execution_status, default_last_known_status,
+    };
+    use crate::services::oplog::{CommitLevel, DurableStreamOplogRecord, OplogOps};
+    use crate::services::worker_activator::LazyWorkerActivator;
+    use crate::services::{HasOplogService, HasShardService, NoAdditionalDeps};
+    use crate::worker::Worker;
+    use crate::workerctx::default::Context;
+    use async_trait::async_trait;
+    use golem_common::model::account::{AccountEmail, AccountId};
+    use golem_common::model::agent::OwnerKind;
+    use golem_common::model::application::ApplicationId;
+    use golem_common::model::component::ComponentId;
+    use golem_common::model::durable_stream::{
+        AttemptId, StreamSessionAttachedRecord, StreamSessionRecord,
+    };
+    use golem_common::model::oplog::OplogEntry;
+    use golem_common::model::sharding::ShardEpoch;
+    use golem_common::model::{AgentMetadata, OwnedAgentId, ShardId};
+    use golem_service_base::clients::registry::RegistryService;
+    use golem_service_base::config::{BlobStorageConfig, InMemoryBlobStorageConfig};
+    use golem_service_base::model::component::Component;
+    use golem_service_base::storage::blob::BlobStorage;
+    use std::sync::Arc;
+    use test_r::test;
+
+    struct RetainedStartBootstrap(Component);
+
+    impl Bootstrap<Context> for RetainedStartBootstrap {
+        fn create_additional_deps(&self, _: Arc<dyn RegistryService>) -> NoAdditionalDeps {
+            NoAdditionalDeps::new()
+        }
+
+        fn create_component_service(
+            &self,
+            _: &GolemConfig,
+            _: Arc<dyn RegistryService>,
+            _: Arc<dyn BlobStorage>,
+        ) -> Arc<dyn ComponentService> {
+            Arc::new(Self(self.0.clone()))
+        }
+
+        fn create_wasmtime_linker(
+            &self,
+            engine: &wasmtime::Engine,
+        ) -> anyhow::Result<wasmtime::component::Linker<Context>> {
+            Ok(wasmtime::component::Linker::new(engine))
+        }
+    }
+
+    #[async_trait]
+    #[golem_async_trait::region_simple]
+    impl ComponentService for RetainedStartBootstrap {
+        async fn get(
+            &self,
+            _engine: &wasmtime::Engine,
+            _component_id: ComponentId,
+            _revision: ComponentRevision,
+        ) -> Result<(wasmtime::component::Component, Component), WorkerExecutorError> {
+            panic!("a refused retained retry must not start the worker")
+        }
+
+        async fn get_metadata(
+            &self,
+            id: ComponentId,
+            _revision: Option<ComponentRevision>,
+        ) -> Result<Component, WorkerExecutorError> {
+            assert_eq!(id, self.0.id);
+            Ok(self.0.clone())
+        }
+
+        async fn resolve_component(
+            &self,
+            _component_name: String,
+            _environment_id: EnvironmentId,
+            _application_id: ApplicationId,
+            _account_id: AccountId,
+        ) -> Result<Option<ComponentId>, WorkerExecutorError> {
+            unreachable!()
+        }
+
+        async fn all_cached_metadata(&self) -> Vec<Component> {
+            vec![self.0.clone()]
+        }
+
+        async fn invalidate_all_metadata_for_environment(&self, _environment_id: EnvironmentId) {}
+    }
+
+    #[test]
+    #[test_r::timeout("30s")]
+    async fn retained_stream_retry_refuses_unreadable_configuration_at_its_attachment_index() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (request, component_metadata, invocation) = builder_fixture();
+        let component = Component {
+            id: ComponentId(uuid::Uuid::from_u128(1)),
+            revision: ComponentRevision::INITIAL,
+            environment_id: request.environment_id.unwrap().try_into().unwrap(),
+            component_name: golem_common::model::component::ComponentName("test-component".into()),
+            hash: golem_common::model::diff::Hash::empty(),
+            application_id: ApplicationId::new(),
+            account_id: AccountId::new(),
+            account_email: AccountEmail::new("test@golem"),
+            application_name: "test-app".parse().unwrap(),
+            environment_name: "test-env".parse().unwrap(),
+            component_size: 100,
+            metadata: component_metadata,
+            created_at: jiff::Timestamp::now(),
+            wasm_hash: golem_common::model::diff::Hash::empty(),
+            package_metadata: None,
+            object_store_key: "test-object".into(),
+        };
+        let owner = OwnedAgentId::new(component.environment_id, &callee_of(&request));
+        let fingerprint = AgentFingerprint(uuid::Uuid::from_u128(3));
+        let mut create = create_test_entry(
+            owner.agent_id,
+            AgentMode::Durable,
+            component.revision,
+            owner.environment_id,
+            component.account_id,
+            fingerprint.0,
+        );
+        let OplogEntry::Create { parameters, .. } = &mut create else {
+            unreachable!()
+        };
+        parameters.agent_type_name = Some(AgentTypeName("test-agent".into()));
+        parameters.constructor_parameters = Some(String::new());
+        let metadata = AgentMetadata {
+            component_id: component.id,
+            agent_type_name: parameters.agent_type_name.clone(),
+            canonical_key: None,
+            constructor_parameters: parameters.constructor_parameters.clone(),
+            agent_id: owner.agent_id,
+            owner_kind: OwnerKind::ComponentAgent,
+            env: vec![],
+            environment_id: owner.environment_id,
+            created_by: component.account_id,
+            created_by_email: component.account_email.clone(),
+            config: vec![],
+            created_at: golem_common::model::Timestamp::now_utc(),
+            parent: None,
+            last_known_status: Default::default(),
+            fingerprint,
+            agent_mode: AgentMode::Durable,
+            create_request: parameters.create_request.clone(),
+            standalone_tool: None,
+        };
+        let mut config = GolemConfig {
+            key_value_storage: KeyValueStorageConfig::InMemory(KeyValueStorageInMemoryConfig {}),
+            indexed_storage: IndexedStorageConfig::InMemory(IndexedStorageInMemoryConfig {}),
+            scheduler_storage: SchedulerStorageConfig::InMemory(SchedulerStorageInMemoryConfig {}),
+            blob_storage: BlobStorageConfig::InMemory(InMemoryBlobStorageConfig {}),
+            resource_limits: ResourceLimitsConfig::Disabled(ResourceLimitsDisabledConfig {}),
+            ..Default::default()
+        };
+        config.set_golem_issuer(crate::test_callers::TEST_ISSUER.parse().unwrap());
+        config.filesystem_storage.mode = FilesystemStorageMode::Temporary;
+        config.engine.enable_fs_cache = false;
+        let shutdown = crate::services::shutdown::Shutdown::new();
+        let _shutdown = shutdown.token().drop_guard();
+        let (services, _epoch, _) = crate::create_worker_executor_impl(
+            config,
+            &RetainedStartBootstrap(component),
+            tokio::runtime::Handle::current(),
+            &Arc::new(LazyWorkerActivator::new()),
+            shutdown.clone(),
+            &mut tokio::task::JoinSet::new(),
+            golem_service_base::storage::blob::s3::ConfiguredS3BlobStorageFactory::default(),
+        )
+        .await
+        .unwrap();
+        services
+            .shard_service()
+            .install_unexpiring(1, &[(ShardId::new(0), ShardEpoch(0))].into());
+        let oplog_service = services.oplog_service();
+        let oplog = oplog_service
+            .create_fresh(
+                &mut oplog_service.lock_lifecycle(&owner.agent_id).await,
+                &owner,
+                AgentMode::Durable,
+                create,
+                metadata,
+                default_last_known_status(),
+                default_execution_status(AgentMode::Durable),
+                None,
+            )
+            .await
+            .unwrap();
+        let key = *invocation.idempotency_key().unwrap();
+        let attempt = AttemptId(uuid::Uuid::new_v4());
+        let mut acceptance =
+            super::super::request::capture_session_acceptance(&request, 8).unwrap();
+        acceptance.public_session_id = key.to_string();
+        let proposed = StreamSessionAttachedRecord {
+            format_version: DURABLE_STREAM_FORMAT_VERSION,
+            session_key: key,
+            attachment_id: AttachmentId::primary(owner.environment_id, &owner.agent_id, &key)
+                .unwrap(),
+            attempt_id: attempt,
+            epoch: 1,
+            pending_invocation_oplog_index: OplogIndex::INITIAL.next(),
+            acceptance,
+        };
+        let (_, payload, context) = invocation.clone().into_parts();
+        let (operation, payload) = oplog.upload_request(payload).await.unwrap();
+        assert_eq!(
+            oplog
+                .add(OplogEntry::pending_agent_invocation(
+                    None,
+                    key,
+                    Box::new(operation),
+                    payload,
+                    context.trace_id.clone(),
+                    context.trace_states.clone(),
+                    context.to_oplog_data(),
+                ))
+                .await
+                .unwrap(),
+            proposed.pending_invocation_oplog_index,
+        );
+        let mut retained = proposed.clone();
+        retained.acceptance.execution_config = vec![99];
+        let attachment_index = oplog
+            .add(
+                DurableStreamOplogRecord::Session(
+                    None,
+                    Box::new(StreamSessionRecord::Attached(retained)),
+                )
+                .into_inline_entry(),
+            )
+            .await
+            .unwrap();
+        oplog.commit(CommitLevel::Always).await.unwrap();
+        drop(oplog);
+
+        let worker = Worker::get_exact_existing_suspended(&services, &owner)
+            .await
+            .unwrap();
+        let conflicting = StreamSessionAttachedRecord {
+            attempt_id: AttemptId(uuid::Uuid::new_v4()),
+            ..proposed.clone()
+        };
+        let error = worker
+            .clone()
+            .invoke_and_await_with_attachment(invocation.clone(), None, Some(conflicting))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, WorkerExecutorError::InvalidRequest { details }
+            if details.starts_with("AttemptConflict:"))
+        );
+
+        let error = worker
+            .clone()
+            .invoke_and_await_with_attachment(invocation, None, Some(proposed))
+            .await
+            .unwrap_err();
+        let expected = format!(
+            "at oplog index {attachment_index}: corrupt payload: unknown serialization version: 99"
+        );
+        assert!(
+            matches!(&error, WorkerExecutorError::OplogFailed { agent_id, details, .. }
+            if *agent_id == owner.agent_id && details.contains("stream execution config")
+                && details.contains(&expected)),
+            "{error:?}"
+        );
+        assert_eq!(
+            crate::services::HasOplog::oplog(worker.as_ref())
+                .current_oplog_index()
+                .await,
+            attachment_index
+        );
+    }
+}
 
 #[test]
 async fn response_retention_survives_queued_frames_until_drain_or_drop() {
@@ -338,14 +621,39 @@ fn builder_fixture() -> (InvocationStart, ComponentMetadata, AgentInvocation) {
         SchemaType::stream(Some(SchemaType::string())),
     );
     let tail_type = SchemaType::stream(Some(SchemaType::bool()));
+    let input = SchemaValue::Record {
+        fields: vec![
+            SchemaValue::Map {
+                entries: vec![(
+                    SchemaValue::Stream(SchemaValueStream::from_host_endpoint(TransportStreamId(
+                        101,
+                    ))),
+                    SchemaValue::Stream(SchemaValueStream::from_host_endpoint(TransportStreamId(
+                        7,
+                    ))),
+                )],
+            },
+            SchemaValue::Stream(SchemaValueStream::from_host_endpoint(TransportStreamId(55))),
+        ],
+    };
+    builder_fixture_for(
+        vec![
+            NamedField::user_supplied("mapping", mapping_type),
+            NamedField::user_supplied("tail", tail_type),
+        ],
+        input,
+    )
+}
+
+fn builder_fixture_for(
+    parameters: Vec<NamedField>,
+    input: SchemaValue,
+) -> (InvocationStart, ComponentMetadata, AgentInvocation) {
     let method = AgentMethodSchema {
         name: "run".to_string(),
         description: String::new(),
         prompt_hint: None,
-        input_schema: InputSchema::Parameters(vec![
-            NamedField::user_supplied("mapping", mapping_type),
-            NamedField::user_supplied("tail", tail_type),
-        ]),
+        input_schema: InputSchema::Parameters(parameters),
         output_schema: OutputSchema::Unit,
         http_endpoint: Vec::new(),
         read_only: None,
@@ -368,6 +676,7 @@ fn builder_fixture() -> (InvocationStart, ComponentMetadata, AgentInvocation) {
             methods: vec![method],
             dependencies: Vec::new(),
             mode: AgentMode::Durable,
+            serial: true,
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: Vec::new(),
@@ -389,26 +698,19 @@ fn builder_fixture() -> (InvocationStart, ComponentMetadata, AgentInvocation) {
         environment_id: Some(environment_id.into()),
         attempt_id: Some(uuid::Uuid::new_v4().into()),
         expected_callee_fingerprint: Some(fingerprint.0.into()),
+        input: Some(
+            golem_common::schema::streaming::encode_recursive_stream_value(&input, |stream, _| {
+                stream.with_host_endpoint::<TransportStreamId, _>(|id| id.0)
+            })
+            .unwrap(),
+        ),
         ..Default::default()
     };
     let invocation = AgentInvocation::AgentMethod {
         idempotency_key,
         method_name: "run".to_string(),
-        input: SchemaValue::Record {
-            fields: vec![
-                SchemaValue::Map {
-                    entries: vec![(
-                        SchemaValue::Stream(SchemaValueStream::from_host_endpoint(
-                            TransportStreamId(101),
-                        )),
-                        SchemaValue::Stream(SchemaValueStream::from_host_endpoint(
-                            TransportStreamId(7),
-                        )),
-                    )],
-                },
-                SchemaValue::Stream(SchemaValueStream::from_host_endpoint(TransportStreamId(55))),
-            ],
-        },
+        input: capture_method_input(&request).unwrap(),
+        allow_streams: true,
         invocation_context: InvocationContextStack::fresh(),
         caller: Caller::anonymous(),
         scope_card: None,
@@ -611,6 +913,94 @@ fn durable_rpc_origin_is_persisted_and_requires_an_agent_caller() {
 }
 
 #[test]
+fn durable_rpc_origin_accepts_a_tool_of_its_environment_as_the_immediate_caller() {
+    use golem_common::model::caller::{Principal, ToolPrincipal};
+    use golem_common::model::tool::ToolName;
+
+    let (mut request, metadata, invocation) = builder_fixture();
+    let parent: AgentId = callee_of(&request);
+    let origin_environment: EnvironmentId = request.environment_id.unwrap().try_into().unwrap();
+    request.context = Some(golem_api_grpc::proto::golem::worker::InvocationContext {
+        parent: Some(parent.into()),
+        ..Default::default()
+    });
+    request.origin_invocation = Some(
+        golem_api_grpc::proto::golem::worker::StreamInvocationIdentity {
+            callee_environment_id: request.environment_id,
+            callee: super::request::start_agent_id(&request),
+            callee_fingerprint: Some(uuid::Uuid::from_u128(91).into()),
+            idempotency_key: Some(uuid::Uuid::from_u128(902).into()),
+        },
+    );
+    let tool_of = |environment_id: EnvironmentId| {
+        Principal::Tool(ToolPrincipal {
+            issuer: crate::test_callers::TEST_ISSUER.to_string(),
+            environment_id,
+            tool_name: ToolName::try_from("report").unwrap(),
+        })
+    };
+    let build_from = |request: &golem_api_grpc::proto::golem::worker::InvocationStart,
+                      immediate: Principal| {
+        let mut request = request.clone();
+        request.caller = Some(
+            Caller {
+                original: crate::test_callers::user_principal(),
+                immediate,
+                tokens: Vec::new(),
+            }
+            .into(),
+        );
+        let (accepted, _) = tokio::sync::oneshot::channel();
+        build_durable_streaming_request(
+            &request,
+            callee_of(&request),
+            Some(&AgentTypeName("test-agent".to_string())),
+            &metadata,
+            ComponentRevision::INITIAL,
+            AgentFingerprint(uuid::Uuid::from_u128(3)),
+            invocation.clone(),
+            1,
+            accepted,
+            8,
+        )
+    };
+    let build = |immediate: Principal| build_from(&request, immediate);
+
+    assert!(build(crate::test_callers::agent_principal(parent)).is_ok());
+    assert!(build(tool_of(origin_environment)).is_ok());
+
+    let other_agent = crate::test_callers::agent_principal(crate::test_agent_id("other"));
+    for (case, immediate) in [
+        ("another agent", other_agent),
+        (
+            "a tool of another environment",
+            tool_of(EnvironmentId(uuid::Uuid::from_u128(0xe2))),
+        ),
+        ("a user", crate::test_callers::user_principal()),
+        ("anonymous", Principal::Anonymous),
+    ] {
+        assert!(build(immediate).is_err(), "{case} was accepted");
+    }
+
+    // A tool principal names no host, so the origin ties the tool to the agent that sends the
+    // call: a request whose parent or origin callee names another agent is refused.
+    let mut other_parent = request.clone();
+    other_parent.context.as_mut().unwrap().parent = Some(crate::test_agent_id("different").into());
+    let mut other_callee = request.clone();
+    other_callee.origin_invocation.as_mut().unwrap().callee =
+        Some(crate::test_agent_id("different").into());
+    for (case, changed) in [
+        ("the parent names another agent", &other_parent),
+        ("the origin names another agent", &other_callee),
+    ] {
+        assert!(
+            build_from(changed, tool_of(origin_environment)).is_err(),
+            "a tool caller was accepted when {case}"
+        );
+    }
+}
+
+#[test]
 fn same_origin_stream_join_preserves_execution_and_authority_checks() {
     use crate::worker::same_origin_stream_invocation;
     use golem_common::model::card::{
@@ -641,7 +1031,7 @@ fn same_origin_stream_join_preserves_execution_and_authority_checks() {
             lower_negative: vec![],
             upper_positive: vec![],
             upper_negative: vec![],
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             expires_at: None,
             system_card: true,
         });
@@ -723,9 +1113,52 @@ fn same_origin_stream_join_preserves_execution_and_authority_checks() {
     }
     let fork_attempt = build(&fork);
     assert_ne!(original, fork_attempt);
-    assert!(same_origin_stream_invocation(&original, &fork_attempt));
-    assert!(same_origin_stream_invocation(&fork_attempt, &original));
-    assert!(same_origin_stream_invocation(&original, &original));
+    assert_eq!(
+        same_origin_stream_invocation(&original, &fork_attempt),
+        Ok(true)
+    );
+    assert_eq!(
+        same_origin_stream_invocation(&fork_attempt, &original),
+        Ok(true)
+    );
+    assert_eq!(
+        same_origin_stream_invocation(&original, &original),
+        Ok(true)
+    );
+    let mut unreadable = original.clone();
+    unreadable.invocation.execution_config = vec![99];
+    // The error names the retained field that does not decode.
+    assert_eq!(
+        same_origin_stream_invocation(&unreadable, &fork_attempt)
+            .map_err(|error| format!("{error:?}")),
+        Err("ExecutionConfig(UnknownVersion(99))".to_string())
+    );
+    // A retry whose configuration does not decode diverges; it is not a read error.
+    let mut undecodable_retry = fork_attempt.clone();
+    undecodable_retry.invocation.execution_config = vec![99];
+    assert_eq!(
+        same_origin_stream_invocation(&original, &undecodable_retry),
+        Ok(false)
+    );
+    // The same identity framing is a read error when it is stored and a divergence when a retry
+    // sends it.
+    let mut truncated_identity = 5u64.to_be_bytes().to_vec();
+    truncated_identity.push(0x2a);
+    let with_identity = |attempt: &golem_common::model::durable_stream::StartAttemptDescriptor| {
+        let mut attempt = attempt.clone();
+        attempt.effective_identity = truncated_identity.clone();
+        attempt.invocation.effective_identity = truncated_identity.clone();
+        attempt
+    };
+    assert_eq!(
+        same_origin_stream_invocation(&with_identity(&original), &fork_attempt)
+            .map_err(|error| format!("{error:?}")),
+        Err("Identity(InvalidData(\"invalid stream effective identity framing\"))".to_string())
+    );
+    assert_eq!(
+        same_origin_stream_invocation(&original, &with_identity(&fork_attempt)),
+        Ok(false)
+    );
     for change in 0..4 {
         let mut changed = fork.clone();
         let AuthCtx::Agent(mut authority) = authority_for(fork_agent_id) else {
@@ -750,8 +1183,9 @@ fn same_origin_stream_join_preserves_execution_and_authority_checks() {
             _ => unreachable!(),
         }
         changed.auth_ctx = Some(AuthCtx::Agent(authority).into());
-        assert!(
-            !same_origin_stream_invocation(&original, &build(&changed)),
+        assert_eq!(
+            same_origin_stream_invocation(&original, &build(&changed)),
+            Ok(false),
             "changed authority field {change}"
         );
     }
@@ -783,8 +1217,9 @@ fn same_origin_stream_join_preserves_execution_and_authority_checks() {
             }
             _ => unreachable!(),
         }
-        assert!(
-            !same_origin_stream_invocation(&original, &build(&changed)),
+        assert_eq!(
+            same_origin_stream_invocation(&original, &build(&changed)),
+            Ok(false),
             "changed execution field {change}"
         );
     }
@@ -805,8 +1240,9 @@ fn same_origin_stream_join_preserves_execution_and_authority_checks() {
             }
             _ => unreachable!(),
         }
-        assert!(
-            !same_origin_stream_invocation(&original, &changed),
+        assert_eq!(
+            same_origin_stream_invocation(&original, &changed),
+            Ok(false),
             "changed descriptor field {change}"
         );
     }
@@ -836,6 +1272,31 @@ fn durable_request_builder_preserves_size_precedence_and_stream_metadata_order()
         error
             .to_string()
             .contains("input exceeds the 16 MiB logical value limit")
+    );
+
+    // A scalar method runs in a session too, but its input is an ordinary method input that
+    // the logical value limit does not bound.
+    let (request, metadata, invocation) = builder_fixture_for(
+        vec![NamedField::user_supplied("payload", SchemaType::string())],
+        SchemaValue::Record {
+            fields: vec![SchemaValue::String("payload".to_string())],
+        },
+    );
+    let (acceptance_committed, _) = tokio::sync::oneshot::channel();
+    assert!(
+        build_durable_streaming_request(
+            &request,
+            callee_of(&request),
+            Some(&AgentTypeName("test-agent".to_string())),
+            &metadata,
+            ComponentRevision::INITIAL,
+            AgentFingerprint(uuid::Uuid::from_u128(3)),
+            invocation,
+            MAX_DURABLE_STREAM_ITEM_SIZE + 1,
+            acceptance_committed,
+            8,
+        )
+        .is_ok()
     );
 
     let (mut request, metadata, invocation) = builder_fixture();

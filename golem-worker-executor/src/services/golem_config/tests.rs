@@ -28,6 +28,121 @@ use std::time::Duration;
 use test_r::test;
 
 #[test]
+fn redis_is_rejected_for_durable_storage_but_accepted_for_the_cache() {
+    use figment::Jail;
+
+    Jail::expect_with(|jail| {
+        jail.create_dir("config")?;
+        let redis = json!({
+            "type": "Redis",
+            "config": toml::Value::try_from(golem_common::config::RedisConfig::default()).unwrap(),
+        });
+        [
+            json!({"key_value_storage": redis}),
+            json!({"indexed_storage": redis}),
+            json!({"indexed_storage": {"type": "KVStoreRedis", "config": {}}}),
+            json!({"key_value_storage": {
+                "type": "NamespaceRouted", "config": {
+                    "cache": {"type": "InMemory", "config": {}},
+                    "persistent": redis,
+                },
+            }}),
+        ]
+        .into_iter()
+        .try_for_each(|settings| {
+            jail.create_file(
+                "config/worker-executor.toml",
+                &toml::to_string(&json!({"advanced": {"worker_executor": settings}})).unwrap(),
+            )?;
+            assert!(
+                super::make_config_loader().load().is_err(),
+                "Redis must not load as durable storage: {settings}"
+            );
+            Ok::<_, figment::Error>(())
+        })?;
+
+        [
+            json!({"type": "Redis", "config": toml::Value::try_from(golem_common::config::RedisConfig {
+                host: "cache.example.com".into(),
+                port: 6391,
+                ..Default::default()
+            }).unwrap()}),
+            json!({"type": "Sqlite", "config": {
+                "database": "cache.db", "max_connections": 3, "foreign_keys": false,
+            }}),
+            json!({"type": "MultiSqlite", "config": {
+                "root_dir": "cache", "max_connections": 7, "foreign_keys": true,
+            }}),
+            json!({"type": "Postgres", "config": {
+                "host": "db.example.com", "database": "cache", "username": "", "password": "",
+                "port": 5433, "max_connections": 5, "schema": "cache", "acquire_timeout": "2s",
+            }}),
+            json!({"type": "InMemory", "config": {}}),
+        ]
+        .into_iter()
+        .try_for_each(|cache| {
+            jail.create_file(
+                "config/worker-executor.toml",
+                &toml::to_string(&json!({"advanced": {"worker_executor": {
+                    "key_value_storage": {
+                        "type": "NamespaceRouted", "config": {
+                            "cache": cache,
+                            "persistent": {"type": "InMemory", "config": {}},
+                        },
+                    },
+                }}}))
+                .unwrap(),
+            )?;
+            let config = super::make_config_loader().load()?;
+            config.validate().unwrap();
+            let super::KeyValueStorageConfig::NamespaceRouted(routed) = config.key_value_storage else {
+                panic!("Cache configuration must use namespace routing");
+            };
+            assert_eq!(json!(toml::Value::try_from(&routed.cache).unwrap()), cache);
+            let roundtrip: super::KeyValueStorageCacheConfig =
+                serde_json::from_value(cache.clone()).unwrap();
+            assert_eq!(json!(toml::Value::try_from(roundtrip).unwrap()), cache);
+            Ok(())
+        })
+    });
+}
+
+#[test]
+fn cache_configuration_errors_identify_the_invalid_value_or_backend() {
+    [
+        (
+            json!({"type": "Sqlite", "config": {
+                "database": "cache.db", "max_connections": "ten", "foreign_keys": false,
+            }}),
+            "ten",
+            "u32",
+        ),
+        (
+            json!({"type": "Redis", "config": {
+                "host": "localhost", "port": "bad-port", "database": 0, "tracing": false,
+                "pool_size": 2, "retries": {
+                    "max_attempts": 3, "min_delay": "1ms", "max_delay": "10ms",
+                    "multiplier": 2.0, "max_jitter_factor": null,
+                },
+                "key_prefix": "", "username": null, "password": null, "tls": false,
+            }}),
+            "bad-port",
+            "u16",
+        ),
+        (json!({"type": "Sqlit", "config": {}}), "Sqlit", "Sqlite"),
+        (json!({"type": "Redis"}), "missing field", "config"),
+    ]
+    .into_iter()
+    .for_each(|(cache, invalid, expected)| {
+        let error = serde_json::from_value::<super::KeyValueStorageCacheConfig>(cache)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(invalid), "Missing invalid value in {error}");
+        assert!(error.contains(expected), "Missing expected type in {error}");
+    });
+}
+
+#[test]
 fn the_storage_mode_shows_its_name_and_its_root() {
     let root = || Box::from(std::path::Path::new("/var/lib/golem/agents"));
     assert_eq!(
@@ -303,6 +418,10 @@ fn invocation_results_config_constructs_configured_membership() {
             golem_common::model::InvocationResultPosition {
                 terminal: golem_common::model::oplog::OplogIndex::from_u64(index),
                 request: None,
+                end: golem_common::model::InvocationEnd::Completed,
+                operation: None,
+                accepted_at: None,
+                changed_at: golem_common::model::Timestamp::from(0),
             },
         );
     }
@@ -798,15 +917,16 @@ fn filesystem_snapshots_enabled_config_hides_the_key() {
 #[test]
 fn the_golem_issuer_is_not_a_configuration_key_of_the_executor() {
     use figment::Jail;
-    use golem_common::config::env_config_provider;
 
     Jail::expect_with(|jail| {
         jail.clear_env();
-        jail.set_env("GOLEM__GOLEM_ISSUER", "https://id.acme.example");
-        let config = super::make_config_loader()
-            .default_figment()
-            .merge(env_config_provider())
-            .extract::<GolemConfig>()?;
+        jail.create_dir("config")?;
+        jail.create_file("config/worker-executor.toml", "")?;
+        jail.set_env(
+            "GOLEM_ADVANCED__WORKER_EXECUTOR__GOLEM_ISSUER",
+            "https://id.acme.example",
+        );
+        let config = super::make_config_loader().load()?;
         // The registry service gives the issuer at start, whatever the environment says.
         assert_eq!(config.golem_issuer, None);
         Ok(())

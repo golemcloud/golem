@@ -23,6 +23,7 @@
 //     golem:network@0.1.0
 //     wasi:http@0.3.0
 //     golem:agent-guest
+//     golem:file-lock@0.1.0
 //     wasi:io@0.2.6
 //     wasi:clocks@0.2.6
 //     wasi:filesystem@0.2.6
@@ -205,7 +206,7 @@ func (self *ToolOutputWriter) Write(bytes []uint8) witTypes.Result[witTypes.Unit
 
 		result0 = witTypes.Ok[witTypes.Unit, StreamWriteError](witTypes.Unit{})
 	case 1:
-		result := wasm_lift_1_t703(unsafe.Add(unsafe.Pointer(returnArea), 4))
+		result := wasm_lift_1_t733(unsafe.Add(unsafe.Pointer(returnArea), 4))
 
 		result0 = witTypes.Err[witTypes.Unit, StreamWriteError](result)
 	default:
@@ -232,7 +233,7 @@ func (self *ToolOutputWriter) Finish() witTypes.Result[witTypes.Unit, StreamWrit
 
 		result0 = witTypes.Ok[witTypes.Unit, StreamWriteError](witTypes.Unit{})
 	case 1:
-		result := wasm_lift_1_t703(unsafe.Add(unsafe.Pointer(returnArea), 4))
+		result := wasm_lift_1_t733(unsafe.Add(unsafe.Pointer(returnArea), 4))
 
 		result0 = witTypes.Err[witTypes.Unit, StreamWriteError](result)
 	default:
@@ -293,7 +294,7 @@ func (self *ToolOutputWriter) Fail(reason ByteStreamFailure) witTypes.Result[wit
 
 		result2 = witTypes.Ok[witTypes.Unit, StreamWriteError](witTypes.Unit{})
 	case 1:
-		result := wasm_lift_1_t703(unsafe.Add(unsafe.Pointer(returnArea), 4))
+		result := wasm_lift_1_t733(unsafe.Add(unsafe.Pointer(returnArea), 4))
 
 		result2 = witTypes.Err[witTypes.Unit, StreamWriteError](result)
 	default:
@@ -305,11 +306,11 @@ func (self *ToolOutputWriter) Fail(reason ByteStreamFailure) witTypes.Result[wit
 }
 
 //go:noinline
-func wasm_lift_1_t703(src unsafe.Pointer) StreamWriteError {
+func wasm_lift_1_t733(src unsafe.Pointer) StreamWriteError {
 	var variant StreamWriteError
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:
-		result := wasm_lift_1_t702(unsafe.Add(unsafe.Pointer(src), 4))
+		result := wasm_lift_1_t732(unsafe.Add(unsafe.Pointer(src), 4))
 
 		variant = MakeStreamWriteErrorClosed(result)
 
@@ -325,7 +326,7 @@ func wasm_lift_1_t703(src unsafe.Pointer) StreamWriteError {
 }
 
 //go:noinline
-func wasm_lift_1_t702(src unsafe.Pointer) ByteStreamCloseCause {
+func wasm_lift_1_t732(src unsafe.Pointer) ByteStreamCloseCause {
 	var variant ByteStreamCloseCause
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:
@@ -333,7 +334,7 @@ func wasm_lift_1_t702(src unsafe.Pointer) ByteStreamCloseCause {
 		variant = MakeByteStreamCloseCauseFinished()
 
 	case 1:
-		result := wasm_lift_1_t699(unsafe.Add(unsafe.Pointer(src), 4))
+		result := wasm_lift_1_t729(unsafe.Add(unsafe.Pointer(src), 4))
 
 		variant = MakeByteStreamCloseCauseFailed(result)
 
@@ -349,7 +350,7 @@ func wasm_lift_1_t702(src unsafe.Pointer) ByteStreamCloseCause {
 }
 
 //go:noinline
-func wasm_lift_1_t699(src unsafe.Pointer) ByteStreamFailure {
+func wasm_lift_1_t729(src unsafe.Pointer) ByteStreamFailure {
 	var variant ByteStreamFailure
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:

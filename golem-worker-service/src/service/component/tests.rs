@@ -28,11 +28,92 @@ use test_r::test;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
+/// A tool deployment of `component` that registers `definition` as `tool_name` and binds it to
+/// each of `owners`.
+pub(crate) fn tool_deployment_state(
+    component: &Component,
+    tool_name: &str,
+    definition: golem_common::schema::tool::Tool,
+    owners: impl IntoIterator<Item = golem_common::model::tool::ToolBindingOwner>,
+) -> golem_common::model::tool::ToolDeploymentState {
+    use golem_common::model::deployment::DeploymentRevision;
+    use golem_common::model::tool::{
+        CompiledToolBinding, RegisteredTool, SecretKeyScope, ToolDeploymentState, ToolName,
+        ToolProvisionConfig, ToolRegistration, ToolSource,
+    };
+    let tool_name = ToolName::try_from(tool_name).unwrap();
+    let registration = ToolRegistration {
+        deployment_revision: DeploymentRevision::INITIAL,
+        release_id: None,
+        definition: definition.clone(),
+        provision: ToolProvisionConfig::default(),
+        component_bindings: std::collections::BTreeMap::new(),
+        source: ToolSource::Component {
+            component_id: component.id,
+            component_revision: component.revision,
+            component_name: component.component_name.clone(),
+        },
+        owner_account_id: component.account_id,
+        owner_account_email: component.account_email.clone(),
+        metadata_version: "0.1.0".into(),
+        metadata_digest: Default::default(),
+    };
+    let tool_bindings = owners
+        .into_iter()
+        .map(|owner| {
+            let binding = CompiledToolBinding {
+                deployment_revision: DeploymentRevision::INITIAL,
+                release_id: None,
+                owner: owner.clone(),
+                tool_name: tool_name.clone(),
+                version: definition.version.clone(),
+                metadata_version: registration.metadata_version.clone(),
+                metadata_digest: Default::default(),
+                account_id: component.account_id,
+                account_email: component.account_email.clone(),
+                parameters: golem_common::base_model::json::NormalizedJsonValue::new(
+                    serde_json::json!({}),
+                ),
+                config_keys_readable: Default::default(),
+                secret_keys_readable: SecretKeyScope::All,
+                secret_keys_revealable: SecretKeyScope::All,
+                filesystem_access: Default::default(),
+                source: registration.source.clone(),
+                shell: false,
+            };
+            (
+                owner,
+                std::collections::BTreeMap::from([(tool_name.clone(), binding)]),
+            )
+        })
+        .collect();
+    ToolDeploymentState {
+        deployment_revision: DeploymentRevision::INITIAL,
+        registered_tools: std::collections::BTreeMap::from([(
+            tool_name,
+            RegisteredTool {
+                type_id: golem_common::model::type_id::TypeId::try_from(1_u32).unwrap(),
+                registration,
+            },
+        )]),
+        tool_bindings,
+        mcp_imports: Vec::new(),
+        registered_tool_middlewares: std::collections::BTreeMap::new(),
+        tool_middleware_chains: std::collections::BTreeMap::new(),
+        tool_middleware_configuration: Default::default(),
+    }
+}
+
 pub(crate) struct TestRegistry {
     revisions: Vec<Component>,
     pub(crate) deployed: Mutex<Option<Component>>,
     pub(crate) deployed_agent_type: Mutex<Option<RegisteredAgentType>>,
     pub(crate) next_lookup: Mutex<Option<Arc<LookupGate>>>,
+    pub(crate) deployed_tools: Mutex<Option<golem_common::model::tool::ToolDeploymentState>>,
+    pub(crate) tool_state_reads: std::sync::atomic::AtomicUsize,
+    pub(crate) auth_contexts: Mutex<HashMap<TokenSecret, AuthCtx>>,
+    pub(crate) auth_reads: std::sync::atomic::AtomicUsize,
+    pub(crate) resolution_reads: std::sync::atomic::AtomicUsize,
 }
 
 /// Holds the next deployed lookup after it read the registry state, until the test releases it.
@@ -65,6 +146,11 @@ impl TestRegistry {
             deployed: Mutex::new(deployed),
             deployed_agent_type: Mutex::new(None),
             next_lookup: Mutex::new(None),
+            deployed_tools: Mutex::new(None),
+            tool_state_reads: std::sync::atomic::AtomicUsize::new(0),
+            auth_contexts: Mutex::new(HashMap::new()),
+            auth_reads: std::sync::atomic::AtomicUsize::new(0),
+            resolution_reads: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 }
@@ -83,7 +169,7 @@ pub(crate) fn component() -> Component {
         environment_name: EnvironmentName::try_from("test").unwrap(),
         component_size: 0,
         metadata: ComponentMetadata::default(),
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
         wasm_hash: golem_common::model::diff::Hash::empty(),
         package_metadata: None,
         object_store_key: "test".into(),
@@ -92,6 +178,15 @@ pub(crate) fn component() -> Component {
 
 #[async_trait]
 impl RegistryService for TestRegistry {
+    async fn get_tool_deployment_state(
+        &self,
+        _: EnvironmentId,
+        _: ComponentId,
+        _: ComponentRevision,
+    ) -> Result<Option<golem_common::model::tool::ToolDeploymentState>, RegistryServiceError> {
+        self.tool_state_reads.fetch_add(1, Ordering::SeqCst);
+        Ok(self.deployed_tools.lock().unwrap().clone())
+    }
     async fn get_component_metadata(
         &self,
         id: ComponentId,
@@ -136,8 +231,15 @@ impl RegistryService for TestRegistry {
     ) -> Result<Vec<Component>, RegistryServiceError> {
         Ok(self.revisions.clone())
     }
-    async fn authenticate_token(&self, _: &TokenSecret) -> Result<AuthCtx, RegistryServiceError> {
-        unimplemented!()
+    async fn authenticate_token(
+        &self,
+        token: &TokenSecret,
+    ) -> Result<AuthCtx, RegistryServiceError> {
+        self.auth_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let auth = self.auth_contexts.lock().unwrap().get(token).cloned();
+        self.pass_lookup_gate().await;
+        auth.ok_or_else(|| RegistryServiceError::CouldNotAuthenticate("unknown token".into()))
     }
     async fn get_resource_limits(
         &self,
@@ -218,14 +320,54 @@ impl RegistryService for TestRegistry {
     }
     async fn resolve_agent_type_by_names(
         &self,
-        _: &ApplicationName,
-        _: &EnvironmentName,
-        _: &AgentTypeName,
-        _: Option<DeploymentRevision>,
+        app: &ApplicationName,
+        env: &EnvironmentName,
+        agent: &AgentTypeName,
+        revision: Option<DeploymentRevision>,
         _: Option<&str>,
-        _: &AuthCtx,
+        auth: &AuthCtx,
     ) -> Result<ResolvedAgentType, RegistryServiceError> {
-        unimplemented!()
+        use golem_common::model::card::owner::{AgentOwnerLeafPattern, AgentOwnerPattern};
+        use golem_common::model::card::{
+            AgentResourcePattern, AgentVerb, ClassPermissionTarget, PermissionTarget,
+        };
+        self.resolution_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let registered = self.deployed_agent_type.lock().unwrap().clone().unwrap();
+        let authorization = auth
+            .authorize_permission(&PermissionTarget::Agent(ClassPermissionTarget {
+                owner: AgentOwnerPattern::Agent {
+                    account: registered.implemented_by.account_email.clone(),
+                    application: app.clone(),
+                    environment: env.clone(),
+                    component: ComponentName(registered.implemented_by.component_name.clone()),
+                    agent: AgentOwnerLeafPattern::AgentTypeWildcard(agent.clone()),
+                },
+                verb: Some(AgentVerb::View),
+                resource: AgentResourcePattern::Empty,
+            }))
+            .map_err(|_| RegistryServiceError::NotFound(agent.0.clone()));
+        // Hold denied responses too, so tests can exercise permission grants in flight.
+        if let Err(error) = authorization {
+            self.pass_lookup_gate().await;
+            return Err(error);
+        }
+        let resolved = ResolvedAgentType {
+            registered_agent_type: registered,
+            environment_id: self
+                .deployed
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .environment_id,
+            deployment_revision: revision.unwrap_or(DeploymentRevision::INITIAL),
+            current_deployment_revision: revision
+                .is_none()
+                .then_some(golem_common::model::deployment::CurrentDeploymentRevision::INITIAL),
+        };
+        self.pass_lookup_gate().await;
+        Ok(resolved)
     }
     async fn get_active_routes_for_domain(
         &self,
@@ -340,6 +482,66 @@ async fn current_metadata_is_independent_of_cached_revisions() {
         cold_service.get_current_by_id(deployed.id).await,
         Err(ComponentServiceError::ComponentNotFound)
     ));
+}
+
+#[test]
+async fn tool_deployment_state_is_cached_until_invalidation() {
+    let a = component();
+    let registry = Arc::new(TestRegistry::new(vec![a.clone()], Some(a.clone())));
+    let service = RemoteComponentService::new(registry.clone(), &ComponentServiceConfig::default());
+    let state = |tool: &str| {
+        tool_deployment_state(
+            &a,
+            tool,
+            golem_common::schema::tool::Tool {
+                version: "1.0.0".into(),
+                requires_filesystem: false,
+                http_mount: None,
+                schema: golem_common::schema::SchemaGraph::empty(),
+                commands: golem_common::schema::tool::CommandTree { nodes: vec![] },
+            },
+            Vec::new(),
+        )
+    };
+    let read = async |revision: ComponentRevision| {
+        service
+            .get_tool_deployment_state(a.environment_id, a.id, revision)
+            .await
+            .unwrap()
+            .map(|state| {
+                state
+                    .registered_tools
+                    .keys()
+                    .map(|t| t.to_string())
+                    .collect::<Vec<_>>()
+            })
+    };
+    let reads = || registry.tool_state_reads.load(Ordering::SeqCst);
+
+    *registry.deployed_tools.lock().unwrap() = Some(state("first"));
+    assert_eq!(read(a.revision).await, Some(vec!["first".to_string()]));
+    *registry.deployed_tools.lock().unwrap() = Some(state("second"));
+    assert_eq!(read(a.revision).await, Some(vec!["first".to_string()]));
+    assert_eq!(reads(), 1);
+
+    // Another revision of the same component is a separate entry.
+    let other_revision = ComponentRevision::new(7).unwrap();
+    assert_eq!(read(other_revision).await, Some(vec!["second".to_string()]));
+    assert_eq!(reads(), 2);
+
+    service.invalidate_current().await;
+    assert_eq!(read(a.revision).await, Some(vec!["second".to_string()]));
+    assert_eq!(reads(), 3);
+
+    // A target without an active tool deployment is cached and invalidated the same way.
+    *registry.deployed_tools.lock().unwrap() = None;
+    service.invalidate_current().await;
+    assert_eq!(read(a.revision).await, None);
+    *registry.deployed_tools.lock().unwrap() = Some(state("third"));
+    assert_eq!(read(a.revision).await, None);
+    assert_eq!(reads(), 4);
+    service.invalidate_current().await;
+    assert_eq!(read(a.revision).await, Some(vec!["third".to_string()]));
 }
 
 #[test]
@@ -605,4 +807,67 @@ async fn zero_age_or_capacity_disables_current_cache() {
             b.revision
         );
     }
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn cancelled_authentication_does_not_block_other_account_invalidation() {
+    use crate::config::AuthServiceConfig;
+    use crate::service::auth::{AuthService, RemoteAuthService};
+
+    let registry = Arc::new(TestRegistry::new(vec![], None));
+    let account = AccountId::new();
+    let other_account = AccountId::new();
+    let token = TokenSecret::new();
+    let other_token = TokenSecret::new();
+    for (token, account_id, email) in [
+        (token.clone(), account, "cancelled@example.com"),
+        (other_token.clone(), other_account, "other@example.com"),
+    ] {
+        registry.auth_contexts.lock().unwrap().insert(
+            token,
+            AuthCtx::User(golem_service_base::model::auth::UserAuthCtx {
+                account_id,
+                account_email: AccountEmail::new(email),
+                account_plan_id: golem_common::model::plan::PlanId::new(),
+                account_roles: Default::default(),
+                effective_surface: Default::default(),
+                delegation_surface: None,
+            }),
+        );
+    }
+    let service = Arc::new(RemoteAuthService::new(
+        registry.clone(),
+        &AuthServiceConfig::default(),
+    ));
+    service
+        .authenticate_token(other_token.clone())
+        .await
+        .unwrap();
+
+    let gate = LookupGate::new();
+    *registry.next_lookup.lock().unwrap() = Some(gate.clone());
+    let owner = tokio::spawn({
+        let service = service.clone();
+        let token = token.clone();
+        async move { service.authenticate_token(token).await }
+    });
+    gate.started.acquire().await.unwrap().forget();
+    owner.abort();
+    assert!(owner.await.unwrap_err().is_cancelled());
+
+    // A retry of the cancelled request must not prevent unrelated revocation.
+    let retry = service.authenticate_token(token);
+    tokio::pin!(retry);
+    assert!(futures::poll!(&mut retry).is_pending());
+    registry.auth_contexts.lock().unwrap().remove(&other_token);
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        service.invalidate_tokens_for_account(other_account),
+    )
+    .await
+    .expect("cancelled authentication blocked invalidation for another account");
+    assert!(service.authenticate_token(other_token).await.is_err());
+    gate.release.add_permits(1);
+    assert!(retry.await.is_ok());
 }

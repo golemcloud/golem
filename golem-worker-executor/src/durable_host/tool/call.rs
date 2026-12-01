@@ -20,13 +20,12 @@ use super::{
     GuestCallSettlementError, HasSelf, HostFailureKind, HostRequestGolemToolInvocationRejected,
     ModelTypedSchemaValue, NamedToolErrorSchema, NativeToolTask, Ordering, PreparedToolCall,
     ResolvedOwnerContext, Resource, SchemaType, SerializableToolError, SerializableToolRpcError,
-    StoreContextMut, Tool, ToolActivationOutcome, ToolActivationSnapshot,
-    ToolAttachmentCounterparty, ToolBindingOwner, ToolCallDispatch, ToolCallPreparation,
-    ToolCallStdin, ToolCallTarget, ToolDiscoveryError, ToolInputDecodeFailure,
-    ToolInvocationAttempt, ToolInvocationDescriptor, ToolInvocationReplayOutcome,
-    ToolInvokeResponse, ToolName, ToolOutputContract, ToolOutputEntry, ToolOwnerPattern,
-    ToolRpcEntry, ToolRpcOwnerContext, ToolStdinEntry, TypedSchemaValue, UnderlyingToolEntry,
-    WorkerCtx, WorkerExecutorError, admit_tool_response_secret_holds, anyhow,
+    StoreContextMut, Tool, ToolActivationOutcome, ToolActivationSnapshot, ToolBindingOwner,
+    ToolCallDispatch, ToolCallPreparation, ToolCallStdin, ToolCallTarget, ToolDiscoveryError,
+    ToolInputDecodeFailure, ToolInvocationAttempt, ToolInvocationDescriptor,
+    ToolInvocationReplayOutcome, ToolInvokeResponse, ToolName, ToolOutputContract, ToolOutputEntry,
+    ToolOwnerPattern, ToolRpcEntry, ToolRpcOwnerContext, ToolStdinEntry, TypedSchemaValue,
+    UnderlyingToolEntry, WorkerCtx, WorkerExecutorError, admit_tool_response_secret_holds, anyhow,
     authorize_live_permissions_at_serialized_access, classify_tool_discovery_error,
     cleanup_failed_tool_dispatch, close_stdin, decode_tool_terminal, decode_typed_tool_value,
     durability, join_or_park_at_runtime_shutdown, mcp, observe_tool_invoke_plans, oneshot,
@@ -370,7 +369,7 @@ pub(super) async fn prepare_tool_call<U, Ctx>(
     stderr_requested: bool,
     call_mode: EntityCallMode,
     pinned_activation: Option<Arc<ToolActivationSnapshot>>,
-    caller: Option<Caller>,
+    caller: Caller,
 ) -> anyhow::Result<ToolCallPreparation>
 where
     U: Send + 'static,
@@ -682,7 +681,6 @@ where
     let descriptor = EntityInvocationDescriptor::Tool(descriptor);
     let operation = accessor.with(|mut access| {
         let ctx = access.get();
-        let caller = caller.unwrap_or_else(|| ctx.invocation_caller());
         ctx.owner_execution
             .tool_operations()
             .create(operation::OwnerToolOperationContext {
@@ -717,8 +715,7 @@ pub(super) async fn dispatch_tool_attempt<U, Ctx>(
     has_stderr: bool,
     call_mode: EntityCallMode,
     pinned_activation: Option<Arc<ToolActivationSnapshot>>,
-    caller: Option<Caller>,
-    attachment_counterparty: ToolAttachmentCounterparty,
+    caller: Caller,
 ) -> anyhow::Result<ToolCallDispatch>
 where
     U: Send + 'static,
@@ -769,9 +766,7 @@ where
                     durability,
                     operation,
                     stdin,
-                    deferred_admission_inserted: false,
-                    incapable_lane_ticket: None,
-                    attachment_counterparty,
+                    graph_registration: None,
                 })));
             }
             ToolInvocationReplayOutcome::ReplayEnded => {}
@@ -835,9 +830,7 @@ where
                 durability,
                 operation,
                 stdin: prepared.stdin,
-                deferred_admission_inserted: false,
-                incapable_lane_ticket: None,
-                attachment_counterparty,
+                graph_registration: None,
             })))
         }
     }
@@ -857,6 +850,15 @@ where
     U: Send + 'static,
     Ctx: WorkerCtx,
 {
+    // A tool that the code of this Store calls sees it as the immediate caller. A middleware's
+    // call of its next layer keeps the middleware's own caller: no middleware changes the roles.
+    let caller = accessor.with(|mut access| {
+        let ctx = access.get();
+        match &target {
+            ToolCallTarget::Ambient(_) => ctx.outgoing_caller(),
+            ToolCallTarget::Underlying(_) => ctx.invocation_caller(),
+        }
+    });
     let attempt = read_tool_attempt(accessor, target, input)?;
     dispatch_tool_attempt(
         accessor,
@@ -867,8 +869,7 @@ where
         has_stderr,
         call_mode,
         None,
-        None,
-        ToolAttachmentCounterparty::Guest,
+        caller,
     )
     .await
 }
@@ -938,30 +939,12 @@ where
     U: Send + 'static,
     Ctx: WorkerCtx,
 {
-    if accepted.operation.context().activation.filesystem()
-        == golem_common::model::entity::FilesystemCapability::Capable
-    {
-        let parent = accepted.durability.parent().clone();
-        let start = accepted.durability.scope().invocation_id().start_index();
-        accepted.deferred_admission_inserted = accessor.with(|mut access| {
-            access
-                .get()
-                .owner_execution
-                .deferred_tool_admission()
-                .insert(parent, start)
-        });
-    } else {
-        let lane = accessor.with(|mut access| access.get().owner_execution.lane());
-        let parent = accepted.durability.parent();
-        let invocation = accepted.durability.scope().invocation_id().clone();
-        let mode = accepted.durability.call_mode();
-        accepted.incapable_lane_ticket = Some(lane.register_entity(
-            parent.clone(),
-            invocation.clone(),
-            mode,
-            golem_common::model::entity::FilesystemCapability::Incapable,
-        )?);
-    }
+    let lane = accessor.with(|mut access| access.get().owner_execution.lane());
+    accepted.graph_registration = Some(lane.register_entity(
+        accepted.durability.parent().clone(),
+        accepted.durability.scope().invocation_id().clone(),
+        accepted.durability.call_mode(),
+    )?);
     Ok(())
 }
 
@@ -1020,6 +1003,7 @@ where
                             accessor,
                             response,
                             crate::durable_host::concurrent::InvocationIdSource::GuestImport,
+                            None,
                         )
                         .await
                     },
@@ -1032,6 +1016,7 @@ where
         accessor,
         response,
         crate::durable_host::concurrent::InvocationIdSource::GuestImport,
+        None,
     )
     .await
 }

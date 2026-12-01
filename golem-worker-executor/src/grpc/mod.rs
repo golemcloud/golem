@@ -17,7 +17,10 @@ mod invocation_session;
 pub(crate) mod stream_slots;
 
 pub(crate) use invocation::{CanStartWorker, from_proto_invocation_context};
-pub(crate) use invocation_session::{build_durable_streaming_request, decode_invocation_input};
+pub(crate) use invocation_session::{
+    TransportStreamId, build_durable_streaming_request, capture_method_input,
+    capture_session_acceptance, resumed_input_schema, stream_element_schema,
+};
 
 use crate::model::event::InternalWorkerEvent;
 use crate::model::public_oplog::{
@@ -89,8 +92,7 @@ use golem_common::model::environment::EnvironmentId;
 use golem_common::model::filesystem::{FileByteSelection, FileReadError, validate_file_read_path};
 use golem_common::model::oplog::types::AgentMetadataForGuests;
 use golem_common::model::oplog::{OplogErrorKind, OplogIndex};
-use golem_common::model::protobuf::shard_epochs_from_proto;
-use golem_common::model::protobuf::to_protobuf_resource_description;
+use golem_common::model::protobuf::{shard_epochs_from_proto, to_protobuf_resource_description};
 use golem_common::model::{
     AgentEvent, AgentFilter, AgentFingerprint, AgentId, AgentInvocation, AgentMetadata,
     AgentStatus, AgentStatusRecord, OwnedAgentId, ScanCursor, ShardDeliveryOutcome, ShardEpoch,
@@ -103,7 +105,6 @@ use golem_service_base::grpc::{proto_agent_id_string, proto_promise_id_string};
 use golem_service_base::model::FileReadResponse;
 use golem_service_base::model::GetFileSystemNodeResult;
 use golem_service_base::model::auth::AuthCtx;
-use prost::Message;
 use std::cmp::min;
 use std::collections::HashMap;
 use std::marker::PhantomData;
@@ -209,6 +210,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 &shard_assignment.shard_epochs,
                 shard_assignment.expires_at,
                 revision,
+                shard_assignment.executor_count,
             ),
             // The single-shard executor: no shard manager delivered this assignment, so there is
             // nothing to order it against.
@@ -340,6 +342,7 @@ mod cards;
 mod durable_stream;
 mod events;
 mod filesystem;
+mod invocations;
 mod metadata;
 mod oplog;
 mod plugins;

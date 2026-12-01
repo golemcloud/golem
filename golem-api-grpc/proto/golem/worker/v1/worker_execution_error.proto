@@ -43,7 +43,14 @@ message WorkerExecutionError {
     CreateIdempotencyKeyConflict create_idempotency_key_conflict = 31;
     StaleCursor stale_cursor = 32;
     AgentKeyCollision agent_key_collision = 33;
+    InvocationCancelled invocation_cancelled = 34;
+    CannotCancelRunningInvocation cannot_cancel_running_invocation = 35;
+    NotAnAgent not_an_agent = 36;
   }
+}
+
+message NotAnAgent {
+  AgentId agent_id = 1;
 }
 
 // An oplog read refuses its cursor: the cursor did not come from a page of this read.
@@ -104,6 +111,10 @@ message AgentKeyCollision {
   AgentId agent_id = 1;
   string requested_key = 2;
 }
+
+message InvocationCancelled {}
+
+message CannotCancelRunningInvocation {}
 
 message AgentCreationFailed {
   AgentId agent_id = 1;

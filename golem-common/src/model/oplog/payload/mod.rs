@@ -39,12 +39,12 @@ use crate::model::oplog::payload::external_durable_stream::{
 use crate::model::oplog::payload::types::{
     FileSystemError, ObjectMetadata, PermissionCardDeriveError, PermissionCardRevokeError,
     SecretRevealAudit, SecretRevealError, SerializableDateTime, SerializableDnsError,
-    SerializableDnsRecord, SerializableDnsRecordType, SerializableFileTimes,
-    SerializableP3FileSystemError, SerializableP3IpSocketAddress, SerializableP3SocketErrorCode,
-    SerializableP3UdpDatagram, SerializableP3UdpEndpoint, SerializablePermissionCardLiveness,
-    SerializablePermissionError, SerializableSocketError, SerializableToolDiscoverySnapshot,
-    SerializableWebsocketError, SerializableWebsocketMessage,
-    SerializableWebsocketReconstructionPolicy,
+    SerializableDnsRecord, SerializableDnsRecordType, SerializableFileLockError,
+    SerializableFileStat, SerializableP3FileSystemError, SerializableP3IpSocketAddress,
+    SerializableP3SocketErrorCode, SerializableP3UdpDatagram, SerializableP3UdpEndpoint,
+    SerializablePermissionCardLiveness, SerializablePermissionError, SerializableSocketError,
+    SerializableTcpStreamError, SerializableToolDiscoverySnapshot, SerializableWebsocketError,
+    SerializableWebsocketMessage, SerializableWebsocketReconstructionPolicy,
 };
 use crate::model::oplog::types::{
     AgentMetadataForGuests, SerializableDbColumn, SerializableDbResult, SerializableDbValue,
@@ -53,7 +53,7 @@ use crate::model::oplog::types::{
     SerializableP3HttpConsumeBodyResult, SerializableP3HttpRequestBodyFrame,
     SerializableP3IpNameLookupError, SerializableP3TcpChunk, SerializableRdbmsError,
     SerializableRdbmsRequest, SerializableRpcError, SerializableScheduleId,
-    SerializableStreamError, SerializableToolInvocationResult, SerializableToolRpcError,
+    SerializableToolInvocationResult, SerializableToolRpcError,
 };
 use crate::model::oplog::{CardInstallFailure, PayloadId};
 use crate::model::retry_policy::{NamedRetryPolicy, PredicateValue, RetryPolicy};
@@ -239,6 +239,9 @@ oplog_payload! {
             name: String,
             record_type: SerializableDnsRecordType,
         },
+        FileLockAcquire {
+            path: String,
+        },
         WebsocketConnect {
             url: String,
             headers: Option<Vec<(String, String)>>,
@@ -404,6 +407,12 @@ oplog_payload! {
         P3SocketsBind {
             local_address: SerializableP3IpSocketAddress
         },
+        SocketsTcpBind {
+            local_address: SerializableP3IpSocketAddress
+        },
+        SocketsTcpConnect {
+            remote_address: SerializableP3IpSocketAddress
+        },
         SocketsUdpBind {
             local_address: SerializableP3IpSocketAddress
         },
@@ -513,7 +522,7 @@ oplog_payload! {
             time: SerializableDateTime,
         },
         FileSystemStat {
-            result: Result<SerializableFileTimes, FileSystemError>,
+            result: Result<SerializableFileStat, FileSystemError>,
         },
         GolemAgentGetConfigValue {
             result: Result<SchemaValue, String>,
@@ -589,7 +598,7 @@ oplog_payload! {
             request: Result<SerializableRdbmsRequest, SerializableRdbmsError>
         },
         GolemRpcInvokeAndAwait {
-            result: Result<SchemaValue, SerializableRpcError>
+            result: types::RecordedRpcResult
         },
         GolemRpcInvokeGet {
             result: SerializableInvokeResult
@@ -641,6 +650,9 @@ oplog_payload! {
         NetworkDnsResolve {
             result: Result<Vec<SerializableDnsRecord>, SerializableDnsError>
         },
+        FileLockAcquire {
+            result: Result<(), SerializableFileLockError>
+        },
         WebsocketConnectResponse {
             result: Result<(), SerializableWebsocketError>,
         },
@@ -655,12 +667,6 @@ oplog_payload! {
         },
         WebsocketCloseResponse {
             result: Result<(), SerializableWebsocketError>,
-        },
-        StreamCheckWrite {
-            result: Result<u64, SerializableStreamError>
-        },
-        StreamSkip {
-            result: Result<u64, SerializableStreamError>
         },
         /// Persisted when a quota-token is constructed.
         /// Credit value is always 0 on a fresh acquire, but the timestamp is the
@@ -741,7 +747,7 @@ oplog_payload! {
             endpoint: Option<SerializableP3UdpEndpoint>,
         },
         P3FileSystemStat {
-            result: Result<SerializableFileTimes, SerializableP3FileSystemError>,
+            result: Result<SerializableFileStat, SerializableP3FileSystemError>,
         },
         P3HttpClientSendResult {
             result: SerializableP3HttpClientSendResult
@@ -829,6 +835,27 @@ oplog_payload! {
         },
         P3SocketsBind {
             result: Result<SerializableP3IpSocketAddress, SerializableP3SocketErrorCode>
+        },
+        SocketsTcpBind {
+            result: Result<SerializableP3IpSocketAddress, SerializableSocketError>
+        },
+        SocketsTcpStartConnect {
+            result: Result<(), SerializableSocketError>
+        },
+        SocketsTcpFinishConnect {
+            /// The local and remote addresses of the connection.
+            result: Result<(SerializableP3IpSocketAddress, SerializableP3IpSocketAddress), SerializableSocketError>
+        },
+        /// The bytes that a P2 TCP input stream read.
+        SocketsTcpStreamRead {
+            result: Result<Vec<u8>, SerializableTcpStreamError>
+        },
+        /// A byte count of a P2 TCP stream: the bytes skipped or written, or the write permit.
+        SocketsTcpStreamCount {
+            result: Result<u64, SerializableTcpStreamError>
+        },
+        SocketsTcpStreamFlush {
+            result: Result<(), SerializableTcpStreamError>
         },
         SocketsUdpBind {
             result: Result<SerializableP3IpSocketAddress, SerializableSocketError>
@@ -1068,6 +1095,7 @@ pub mod host_functions {
         (SocketsIpNameLookupResolveAddresses => "sockets::ip_name_lookup", "resolve_addresses", SocketsResolveName, SocketsResolveName, denied = denied::sockets::resolve_name),
         (P3SocketsIpNameLookupResolveAddresses => "sockets::ip-name-lookup", "resolve-addresses", P3SocketsResolveName, P3SocketsResolveName, denied = denied::sockets::p3_resolve_name),
         (GolemNetworkDnsResolve => "golem::network::dns", "resolve", NetworkDnsResolve, NetworkDnsResolve, denied = denied::sockets::dns_resolve),
+        (GolemFileLockAcquire => "golem::file-lock::locks", "acquire", FileLockAcquire, FileLockAcquire),
         (GolemAgentGetAllAgentTypes => "golem::agent", "get_all_agent_types", NoInput, GolemAgentAgentTypes),
         (GolemAgentGetAgentType => "golem::agent", "get_agent_type", GolemAgentGetAgentType, GolemAgentAgentType),
         (GolemAgentCreateWebhook => "golem::agent", "create_webhook", GolemApiPromiseId, GolemAgentWebhookUrl, denied = denied::golem_api::webhook_url),
@@ -1142,9 +1170,6 @@ pub mod host_functions {
         (GolemSecretsReveal => "golem::secrets::reveal", "reveal", SecretReveal, SecretRevealed),
         (GolemApiDeriveCard => "golem::api", "derive-card", GolemApiCard, GolemApiCard),
         (GolemApiInstallCard => "golem::api", "install-card", GolemApiCard, GolemApiInstallCard),
-        (FilesystemInputStreamRead => "filesystem::input_stream", "read", NoInput, StreamSkip),
-        (FilesystemInputStreamSkip => "filesystem::input_stream", "skip", NoInput, StreamSkip),
-        (FilesystemOutputStreamCheckWrite => "filesystem::output_stream", "check_write", NoInput, StreamCheckWrite),
         (GolemPermissionsDerivePersist => "golem::permissions::derive", "persist-derived-card", PermissionCardDerive, PermissionCardDerived),
         (GolemPermissionsRevokePersist => "golem::permissions::revoke", "persist-revoked-cards", PermissionCardRevoke, PermissionCardsRevoked),
         (GolemPermissionsCardLiveness => "golem::permissions::types", "card-liveness", PermissionCardLiveness, PermissionCardLiveness),
@@ -1198,6 +1223,21 @@ pub mod host_functions {
         (FilesystemPermissionCheck => "filesystem::permissions", "check", FileSystemPermissionCheck, PermissionCheck, denied = denied::filesystem::permission_check),
         (SocketsTcpConnectPermissionCheck => "sockets::tcp::permissions", "check-connect", SocketsTcpConnectPermissionCheck, PermissionCheck, denied = denied::filesystem::permission_check),
         (SocketsUdpPermissionCheck => "sockets::udp::permissions", "check", SocketsUdpPermissionCheck, PermissionCheck, denied = denied::filesystem::permission_check),
+        (SocketsTcpStartBind => "sockets::tcp", "start_bind", SocketsTcpBind, SocketsTcpBind),
+        (SocketsTcpStartConnect => "sockets::tcp", "start_connect", SocketsTcpConnect, SocketsTcpStartConnect),
+        (SocketsTcpFinishConnect => "sockets::tcp", "finish_connect", NoInput, SocketsTcpFinishConnect),
+        (SocketsTcpInputStreamRead => "sockets::tcp::input_stream", "read", NoInput, SocketsTcpStreamRead),
+        (SocketsTcpInputStreamBlockingRead => "sockets::tcp::input_stream", "blocking_read", NoInput, SocketsTcpStreamRead),
+        (SocketsTcpInputStreamSkip => "sockets::tcp::input_stream", "skip", NoInput, SocketsTcpStreamCount),
+        (SocketsTcpInputStreamBlockingSkip => "sockets::tcp::input_stream", "blocking_skip", NoInput, SocketsTcpStreamCount),
+        (SocketsTcpOutputStreamCheckWrite => "sockets::tcp::output_stream", "check_write", NoInput, SocketsTcpStreamCount),
+        (SocketsTcpOutputStreamWriteReady => "sockets::tcp::output_stream", "write_ready", NoInput, SocketsTcpStreamCount),
+        (SocketsTcpOutputStreamWrite => "sockets::tcp::output_stream", "write", NoInput, SocketsTcpStreamCount),
+        (SocketsTcpOutputStreamBlockingWriteAndFlush => "sockets::tcp::output_stream", "blocking_write_and_flush", NoInput, SocketsTcpStreamCount),
+        (SocketsTcpOutputStreamWriteZeroes => "sockets::tcp::output_stream", "write_zeroes", NoInput, SocketsTcpStreamCount),
+        (SocketsTcpOutputStreamBlockingWriteZeroesAndFlush => "sockets::tcp::output_stream", "blocking_write_zeroes_and_flush", NoInput, SocketsTcpStreamCount),
+        (SocketsTcpOutputStreamFlush => "sockets::tcp::output_stream", "flush", NoInput, SocketsTcpStreamFlush),
+        (SocketsTcpOutputStreamBlockingFlush => "sockets::tcp::output_stream", "blocking_flush", NoInput, SocketsTcpStreamFlush),
         (SocketsUdpStartBind => "sockets::udp", "start_bind", SocketsUdpBind, SocketsUdpBind),
         (SocketsUdpStream => "sockets::udp", "stream", SocketsUdpStream, SocketsUdpStream),
         (SocketsUdpReceive => "sockets::udp", "receive", SocketsUdpReceive, SocketsUdpReceive),

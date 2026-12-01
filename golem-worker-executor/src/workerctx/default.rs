@@ -50,21 +50,22 @@ use crate::services::worker_event::WorkerEventService;
 use crate::services::worker_fork::WorkerForkService;
 use crate::services::worker_proxy::WorkerProxy;
 use crate::services::{HasAll, NoAdditionalDeps, worker_enumeration};
-use crate::worker::{InvocationFailureDecision, RetryDecision, Worker};
+use crate::worker::{InvocationFailureDecision, Worker};
 use crate::workerctx::{
-    CallCountManagement, EntityInvocationManagement, ExternalOperations, FileSystemReading,
-    FuelManagement, InvocationContextManagement, InvocationHooks, InvocationManagement,
-    StatusManagement, UpdateManagement, WorkerCtx, WorkerFilesystemContext,
+    CallCountManagement, EntityInvocationManagement, ExternalOperations, FuelManagement,
+    InvocationContextManagement, InvocationHooks, InvocationManagement, PreparedInstance,
+    ResultRecordedAt, StatusManagement, UpdateManagement, WorkerCtx, WorkerFilesystemContext,
 };
 use anyhow::Error;
 use async_trait::async_trait;
 use golem_common::base_model::OplogIndex;
 use golem_common::base_model::component_metadata::AgentTypeProvisionConfig;
 use golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
+use golem_common::model::InterruptKind;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::account_usage::AccountUsagePeriod;
 use golem_common::model::agent::{AgentMode, ParsedAgentKey, ResolvedOwnerContext};
-use golem_common::model::component::{CanonicalFilePath, ComponentRevision};
+use golem_common::model::component::ComponentRevision;
 use golem_common::model::entity::{
     EntityInvocationScope, FilesystemCapability, InvocationExecutionMode, OwnerRuntime,
 };
@@ -79,10 +80,8 @@ use golem_common::model::{
 };
 use golem_common::resource_runtime::Uri;
 use golem_common::resource_runtime::{ResourceStore, ResourceTypeId};
-use golem_service_base::error::worker_executor::{
-    GolemSpecificWasmTrap, InterruptKind, WorkerExecutorError,
-};
-use golem_service_base::model::GetFileSystemNodeResult;
+use golem_common::schema::SchemaValue;
+use golem_service_base::error::worker_executor::{GolemSpecificWasmTrap, WorkerExecutorError};
 use golem_service_base::model::component::Component;
 use std::collections::HashSet;
 use std::future::Future;
@@ -566,7 +565,6 @@ impl wasmtime_wasi_http::WasiHttpView for Context {
     }
 }
 
-#[async_trait]
 impl FuelManagement for Context {
     fn fuel_metering_enabled(&self) -> bool {
         self.fuel_tracker.is_some()
@@ -647,7 +645,6 @@ impl CallCountManagement for Context {
     }
 }
 
-#[async_trait]
 impl InvocationManagement for Context {
     async fn set_current_idempotency_key(&mut self, key: InvocationId) {
         self.durable_ctx.set_current_idempotency_key(key).await
@@ -677,7 +674,6 @@ impl InvocationManagement for Context {
     }
 }
 
-#[async_trait]
 impl StatusManagement for Context {
     fn check_interrupt(&self) -> Option<InterruptKind> {
         self.durable_ctx.check_interrupt()
@@ -692,14 +688,14 @@ impl StatusManagement for Context {
     }
 }
 
-#[async_trait]
 impl InvocationHooks for Context {
     async fn on_agent_invocation_started(
         &mut self,
         invocation: crate::worker::HydratedInvocation,
+        input: Option<&SchemaValue>,
     ) -> Result<bool, WorkerExecutorError> {
         self.durable_ctx
-            .on_agent_invocation_started(invocation)
+            .on_agent_invocation_started(invocation, input)
             .await
     }
 
@@ -711,9 +707,10 @@ impl InvocationHooks for Context {
         &mut self,
         full_function_name: &str,
         trap_type: &TrapType,
+        streaming_session: Option<(&InvocationId, String)>,
     ) -> InvocationFailureDecision {
         self.durable_ctx
-            .on_invocation_failure(full_function_name, trap_type)
+            .on_invocation_failure(full_function_name, trap_type, streaming_session)
             .await
     }
 
@@ -721,9 +718,10 @@ impl InvocationHooks for Context {
         &mut self,
         full_function_name: &str,
         error: AgentError,
+        recorded_at: ResultRecordedAt,
     ) -> Result<(), WorkerExecutorError> {
         self.durable_ctx
-            .record_agent_method_failure(full_function_name, error)
+            .record_agent_method_failure(full_function_name, error, recorded_at)
             .await
     }
 
@@ -732,9 +730,10 @@ impl InvocationHooks for Context {
         full_function_name: &str,
         consumed_fuel: u64,
         output: &mut AgentInvocationOutput,
+        recorded_at: ResultRecordedAt,
     ) -> Result<(), WorkerExecutorError> {
         self.durable_ctx
-            .on_agent_invocation_success(full_function_name, consumed_fuel, output)
+            .on_agent_invocation_success(full_function_name, consumed_fuel, output, recorded_at)
             .await
     }
 
@@ -758,6 +757,7 @@ impl DurableResourceLimiter<Context> for Context {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl ResourceLimiterAsync for Context {
     async fn memory_growing(
         &mut self,
@@ -811,7 +811,6 @@ impl ResourceLimiterAsync for Context {
     }
 }
 
-#[async_trait]
 impl ExternalOperations<Context> for Context {
     type ExtraDeps = NoAdditionalDeps;
 
@@ -820,7 +819,7 @@ impl ExternalOperations<Context> for Context {
         agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         worker_status_record: &AgentStatusRecord,
-    ) -> Option<LastError> {
+    ) -> Result<Option<LastError>, crate::services::oplog::UnreadableOplog> {
         DurableWorkerCtx::<Context>::get_last_error_and_retry_count(
             this,
             agent_id,
@@ -834,7 +833,7 @@ impl ExternalOperations<Context> for Context {
         agent_id: &AgentId,
         instance: &Instance,
         store: &mut wasmtime::Store<Self>,
-    ) -> Result<Option<RetryDecision>, WorkerExecutorError> {
+    ) -> Result<PreparedInstance, WorkerExecutorError> {
         DurableWorkerCtx::<Context>::prepare_instance(agent_id, instance, store).await
     }
 
@@ -846,6 +845,7 @@ impl ExternalOperations<Context> for Context {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl ResourceStore for Context {
     fn self_uri(&self) -> Uri {
         self.durable_ctx.self_uri()
@@ -864,7 +864,6 @@ impl ResourceStore for Context {
     }
 }
 
-#[async_trait]
 impl UpdateManagement for Context {
     fn snapshot_boundary_blocker(&self) -> Option<SnapshotBoundaryBlocker> {
         self.durable_ctx.snapshot_boundary_blocker()
@@ -904,16 +903,6 @@ impl UpdateManagement for Context {
                 bootstrap,
             )
             .await
-    }
-}
-
-#[async_trait]
-impl FileSystemReading for Context {
-    async fn get_file_system_node(
-        &self,
-        path: &CanonicalFilePath,
-    ) -> Result<GetFileSystemNodeResult, WorkerExecutorError> {
-        self.durable_ctx.get_file_system_node(path).await
     }
 }
 
@@ -1097,7 +1086,6 @@ impl wasmtime_wasi::p2::bindings::cli::environment::Host for Context {
     }
 }
 
-#[async_trait]
 impl InvocationContextManagement for Context {
     fn remove_span(
         &mut self,
@@ -1111,7 +1099,6 @@ impl InvocationContextManagement for Context {
     }
 }
 
-#[async_trait]
 impl WorkerCtx for Context {
     type PublicState = PublicDurableWorkerState<Context>;
 

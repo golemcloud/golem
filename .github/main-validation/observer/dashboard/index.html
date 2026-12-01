@@ -10,7 +10,7 @@
     /* Brand colors and typography follow website/src/styles/global.css. */
     :root{--ink:#ededf0;--muted:#a8a8b4;--paper:#0a0a0d;--white:#14141b;--line:#2a2a35;--card:#1a1a22;--hover:#20202a;--border-strong:#3a3a48;--accent:#f5b03e;--accent-hover:#ffc560;--accent-bg:rgba(245,176,62,.12);--accent-border:rgba(245,176,62,.35);--teal:#86efac;--green-bg:rgba(134,239,172,.1);--red:#fda4af;--red-bg:rgba(251,113,133,.12);--amber:#f5b03e;--amber-bg:rgba(245,176,62,.12);--blue:#93c5fd;--blue-bg:rgba(147,197,253,.12);--radius:10px;--font-sans:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Helvetica,"Apple Color Emoji",Arial,sans-serif;--font-mono:ui-monospace,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace}
     *{box-sizing:border-box}
-    body{margin:0;background:var(--paper);background-image:radial-gradient(ellipse 1200px 600px at 50% -200px,rgba(245,176,62,.07),transparent 70%),radial-gradient(ellipse 800px 500px at 90% 30%,rgba(251,113,133,.04),transparent 70%);background-attachment:fixed;color:var(--ink);font:15px/1.55 var(--font-sans);-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+    body{margin:0;background:var(--paper);background-image:radial-gradient(ellipse 1200px 600px at 50% -200px,rgba(245,176,62,.07),transparent 70%),radial-gradient(ellipse 800px 500px at 90% 30%,rgba(251,113,133,.04),transparent 70%);color:var(--ink);font:15px/1.55 var(--font-sans);-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
     button,input,select{font:inherit}button,a,input,select{outline-offset:4px}button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid var(--accent)}a{color:var(--accent);text-underline-offset:3px}a:hover{color:var(--accent-hover)}button{cursor:pointer}button:disabled{cursor:wait;opacity:.6}[hidden]{display:none!important}::selection{background:var(--accent);color:var(--paper)}
     .skip{position:absolute;left:16px;top:-80px;background:var(--white);padding:12px;z-index:9}.skip:focus{top:12px}
     .topbar{background:rgba(10,10,13,.7);border-bottom:1px solid var(--line);padding:18px max(36px,calc((100% - 1448px)/2));display:flex;align-items:center;justify-content:space-between;gap:20px}
@@ -22,6 +22,7 @@
     .workspace{display:grid;grid-template-columns:320px minmax(0,1fr);gap:24px;align-items:start}.run-panel{border:1px solid var(--line);background:var(--white);border-radius:var(--radius);overflow:hidden}.panel-head{padding:20px;border-bottom:1px solid var(--line)}.panel-head h2{font-size:18px}.filters{display:grid;gap:10px;margin-top:16px}.field-label{font-size:11px;font-weight:500;color:var(--muted);display:block;margin-bottom:4px}.filters input,.filters select{width:100%;padding:9px 10px;border:1px solid var(--border-strong);border-radius:6px;background:var(--paper);color:var(--ink);font-size:13px}.filters input::placeholder{color:var(--muted)}.history-caption{display:flex;justify-content:space-between;gap:12px;margin:15px 0 0;font-size:11px;color:var(--muted)}.run-list{max-height:820px;overflow:auto}.run-button{width:100%;text-align:left;border:0;border-bottom:1px solid var(--line);background:transparent;padding:17px 20px;color:var(--ink);position:relative}.run-button:last-child{border-bottom:0}.run-button:hover{background:var(--hover)}.run-button[aria-current="true"]{background:var(--accent-bg);box-shadow:inset 3px 0 var(--accent)}.run-row{display:flex;justify-content:space-between;align-items:center;gap:10px}.run-context{font-size:12px;font-weight:600;margin-top:10px}.run-meta{display:flex;flex-wrap:wrap;gap:5px 10px;margin-top:5px;font-size:11px;color:var(--muted)}.run-branch{overflow-wrap:anywhere;font-size:12px;margin-top:8px}
     .empty{padding:32px 24px;text-align:center;color:var(--muted)}.empty strong{display:block;color:var(--ink);font-size:16px;font-weight:600;margin-bottom:7px}.detail{min-width:0}.detail-card{background:var(--white);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden}.detail-heading{padding:24px;border-bottom:1px solid var(--line)}.detail-top{display:flex;justify-content:space-between;gap:16px;align-items:flex-start;margin-bottom:18px}.detail-title{margin-top:9px;overflow-wrap:anywhere}.detail-links{display:flex;gap:14px;flex-wrap:wrap;font-size:12px;margin-top:12px}.metadata{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;margin:22px 0 0}.metadata dt{font-family:var(--font-mono);font-size:10px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);margin-bottom:4px}.metadata dd{margin:0;font-size:12px;overflow-wrap:anywhere}.section{padding:24px;border-bottom:1px solid var(--line)}.section:last-child{border-bottom:0}.section-head{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:16px}.section-head .eyebrow{font-size:9px}
     .metric-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}.metric{padding:14px;background:var(--card);border:1px solid var(--line);border-radius:8px}.metric-value{font-size:27px;font-weight:600;letter-spacing:-1px;line-height:1.25;font-variant-numeric:tabular-nums}.metric-label{font-size:11px;color:var(--muted);margin-top:5px}.metric.failed .metric-value{color:var(--red)}.metric.recovered .metric-value{color:var(--teal)}.test-note{font-size:12px;color:var(--muted);margin-top:12px}.job{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;padding:13px 0;border-bottom:1px solid var(--line)}.job:first-child{padding-top:0}.job:last-child{border-bottom:0;padding-bottom:0}.job-name{font-size:13px;font-weight:600;overflow-wrap:anywhere}.steps{font-size:12px;color:var(--red);margin:6px 0 0;padding-left:18px}
+    .failure-evidence>summary{cursor:pointer;font-size:16px;font-weight:600}.failure-evidence>summary:hover{color:var(--accent)}.failure-evidence>summary h3{display:inline}.evidence-body{padding-top:16px}
     .analysis{background:linear-gradient(135deg,rgba(245,176,62,.045),transparent 70%),var(--white)}.analysis-summary{font-size:15px;line-height:1.7;white-space:pre-wrap;overflow-wrap:anywhere}.analysis-label{display:inline-flex;border:1px solid var(--accent-border);color:var(--accent);background:var(--accent-bg);border-radius:4px;font-family:var(--font-mono);font-size:9px;padding:3px 6px;letter-spacing:.08em;white-space:nowrap}.baseline{padding:12px 14px;border-left:2px solid var(--accent);background:var(--accent-bg);margin:16px 0;font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere}.suspect{padding:14px 0;border-top:1px solid var(--line)}.suspect-head{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.confidence{font-family:var(--font-mono);font-size:10px;font-weight:500;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}.suspect p{font-size:13px;white-space:pre-wrap;overflow-wrap:anywhere}.limits{margin-top:16px;font-size:12px;color:var(--muted)}.limits ul{padding-left:18px;margin:7px 0 0}.limits li{white-space:pre-wrap;overflow-wrap:anywhere}
     .commit-list{padding:0;margin:16px 0 0;list-style:none}.commit-list li{padding:12px 0;border-top:1px solid var(--line)}.commit-list a{font-size:13px;font-weight:600;overflow-wrap:anywhere}.commit-list .mono{display:block;color:var(--muted);margin-top:5px;font-size:11px}.commit-range{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:12px 0}
     .test-details{border:1px solid var(--line);border-radius:8px;margin-top:10px;overflow:hidden}.test-details summary{cursor:pointer;padding:14px;position:relative;overflow-wrap:anywhere;font-size:13px;font-weight:600}.test-details summary:hover{background:var(--hover)}.test-suite{display:block;margin:4px 0 0 17px;font-size:11px;font-weight:400;color:var(--muted)}.test-body{padding:0 14px 14px}.test-message{font:11px/1.7 var(--font-mono);background:#0d0d12;color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:16px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:420px;overflow:auto;margin:8px 0}.attempts{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:10px 0;font-size:11px}.report-name{font-size:11px;color:var(--muted);overflow-wrap:anywhere}.recovered-group{margin-top:24px}.footer{display:flex;justify-content:space-between;gap:14px;border-top:1px solid var(--line);margin-top:32px;padding-top:20px;color:var(--muted);font-size:11px}.loading{padding:70px 24px;text-align:center}.loading .eyebrow{margin-bottom:10px}.loading h2{margin-bottom:10px}.selection-note{margin-top:12px;font-size:12px;color:var(--muted)}
@@ -31,6 +32,8 @@
     .lane-panel{border:1px solid var(--line);border-radius:8px;overflow:hidden}.lane-heading{padding:14px 16px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center;gap:12px}.lane-heading h4{font-size:18px;letter-spacing:-.02em;margin:0}.lane-heading p{margin:4px 0 0}.lane-tasks{padding:0 16px}.progress-task{border-bottom:1px solid var(--line)}.progress-task:last-child{border:0}.progress-task summary{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:12px;padding:11px 0;list-style:none;cursor:pointer}.progress-task summary::-webkit-details-marker{display:none}.progress-task summary:hover{background:var(--hover)}.task-name{font-size:12px;font-weight:500;min-width:0;overflow-wrap:anywhere}.task-start{display:block;font-size:10px;font-weight:400;color:var(--muted);margin-top:2px}.task-duration{font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}.task-result{display:flex;gap:10px;align-items:center}.task-chevron{width:12px;height:12px;color:var(--muted);flex-shrink:0}.progress-task[open] .task-chevron{transform:rotate(90deg)}.task-evidence{padding:0 0 14px;font-size:11px;color:var(--muted);line-height:1.9;overflow-wrap:anywhere}.task-evidence div{margin-top:3px}
     .pending-list{padding:0 16px 10px}.pending-row{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:9px 0;border-top:1px solid var(--line);font-size:12px}.pending-row>span:first-child{overflow-wrap:anywhere;min-width:0}.overlap-note{font-size:11px;color:var(--muted);margin:14px 0}.progress-timeline{border-top:1px solid var(--line);padding-top:12px}.progress-timeline>summary{font-size:12px;cursor:pointer;color:var(--muted)}.progress-timeline .lane{margin-top:16px}.progress-timeline h4{font-size:13px;margin:0 0 5px}.task-track{height:14px;border-radius:3px;background:var(--card);position:relative;margin:6px 0}.task-bar{position:absolute;top:0;height:100%;min-width:2px;background:var(--muted);border-radius:2px}.task-bar.running{background:var(--blue)}.task-bar.passed{background:var(--teal)}.task-bar.failed,.task-bar.interrupted{background:var(--red)}.timeline-scale{display:flex;justify-content:space-between;gap:14px;font-size:10px;color:var(--muted);flex-wrap:wrap;margin-top:14px}
     .task-description{font-size:12px;font-weight:400;line-height:1.65;color:var(--ink);margin:0 0 10px;overflow-wrap:anywhere}.pending-task>.pending-row{padding:10px 0;list-style:none;color:var(--ink);font-size:12px}.pending-row::-webkit-details-marker{display:none}.pending-row::before{content:'›';color:var(--muted);flex-shrink:0}.pending-task[open]>.pending-row::before{transform:rotate(90deg)}.pending-row>span:first-child{flex:1}.pending-task>.task-description{padding-left:20px}
+    .chart-section{margin-bottom:28px}.chart-card{background:var(--white);border:1px solid var(--line);border-radius:var(--radius);padding:16px 20px 14px}.chart-head{display:flex;justify-content:space-between;align-items:center;gap:8px 16px;flex-wrap:wrap}.chart-legend{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:11px;color:var(--muted)}.chart-legend span{display:inline-flex;align-items:center;gap:6px}.swatch{width:10px;height:10px;border-radius:2px;display:inline-block;flex-shrink:0}.range{display:inline-flex;border:1px solid var(--border-strong);border-radius:6px;overflow:hidden}.range button{background:transparent;border:0;color:var(--muted);font-size:11px;padding:5px 11px}.range button[aria-pressed=true]{background:var(--accent-bg);color:var(--accent)}.range button:hover{color:var(--ink)}#run-chart{display:block;width:100%;margin-top:10px;touch-action:manipulation}#run-chart .bar{cursor:pointer}.chart-readout{display:flex;flex-wrap:wrap;gap:2px 14px;font-size:12px;color:var(--muted);min-height:20px;margin-top:4px;font-variant-numeric:tabular-nums}.chart-readout .mono{color:var(--ink)}.chart-readout .bad{color:var(--red)}.chart-readout .never-ran{color:var(--amber)}.chart-readout .good{color:var(--teal)}
+    .bar-highlight{fill:transparent}.bar.highlighted .bar-highlight{fill:rgba(237,237,240,.08)}
     @media(max-width:450px){.lane-grid{gap:5px}.lane-button{padding:9px 8px}.lane-name{font-size:11px}.lane-meta{gap:4px}.lane-heading,.lane-tasks{padding-left:12px;padding-right:12px}.progress-task summary{gap:7px}.task-result{gap:5px}.task-status{font-size:10px}.completion{padding:12px}.completion-count{margin-left:0}.progress-counts{gap:8px 12px}.task-duration{font-size:10px}}
     @media(min-width:1200px){.run-panel{position:sticky;top:20px}}@media(max-width:1000px){.workspace{grid-template-columns:290px minmax(0,1fr);gap:16px}.shell{padding:28px 24px}.metric-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.metadata{grid-template-columns:repeat(2,minmax(0,1fr))}.detail-heading,.section{padding:20px}.live-card{align-items:flex-start;flex-direction:column;gap:10px}}
     @media(max-width:720px){.topbar{padding:16px 20px}.top-label,.separator{display:none}.repo{font-size:10px}.shell{padding:26px 16px}.page-heading{align-items:flex-start;flex-direction:column;gap:14px}.refresh-area{text-align:left;display:flex;gap:12px;align-items:center;flex-wrap:wrap}.feed-status{margin:0}.live-grid{grid-template-columns:1fr}.live-card{flex-direction:row;align-items:center;padding:16px}.workspace{grid-template-columns:1fr}.run-list{max-height:300px}.panel-head{padding:16px}.filters{grid-template-columns:1fr 1fr}.run-button{padding:14px 16px}.detail-top{flex-wrap:wrap}.detail-heading,.section{padding:18px}.metadata{gap:14px}.metric-grid{gap:8px}.metric{padding:12px}.footer{flex-direction:column;gap:4px}.detail-links{gap:12px}.section-head{align-items:flex-start}.analysis-label{font-size:8px}h2{font-size:20px}}
@@ -48,6 +51,7 @@
     <div id="preview" class="notice preview" hidden>Preview fixtures · not live CI</div>
     <div id="notice" class="notice" role="status" hidden></div>
     <p id="evidence-health" class="small subtle"></p>
+    <section class="chart-section" aria-labelledby="chart-heading"><div class="section-label"><h2 id="chart-heading" class="eyebrow">Run history chart</h2><span class="rule"></span><span class="small subtle" id="chart-count"></span></div><div class="chart-card"><div class="chart-head"><div class="chart-legend"><span><i class="swatch" style="background:var(--red)"></i>Failed tests</span><span><i class="swatch" style="background:var(--amber)"></i>Tests that never ran</span><span><i class="swatch" style="background:repeating-linear-gradient(45deg,#f5b03e 0 2px,rgba(245,176,62,.3) 2px 3.5px)"></i>Estimated from suite totals</span><span><svg width="10" height="12" aria-hidden="true"><line x1="5" y1="0" x2="5" y2="12" stroke="#86efac" stroke-width="1.5" stroke-dasharray="3 2"/></svg>Passed run</span><span><svg width="10" height="10" aria-hidden="true"><defs><pattern id="legend-hatch" width="3" height="3" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="1.5" height="3" fill="#fda4af"/></pattern></defs><rect width="10" height="10" fill="url(#legend-hatch)"/></svg>Failed without a test failure</span><span>Bar width is run time</span></div><span class="range" role="group" aria-label="Chart range"><button type="button" data-range="30" aria-pressed="true">Last 30 days</button><button type="button" data-range="all" aria-pressed="false">All runs</button></span></div><svg id="run-chart" role="img" aria-label="Finished validation runs: failed tests above the line, tests that never ran below it" tabindex="0"></svg><div class="chart-readout" id="chart-readout" aria-live="polite"></div></div></section>
     <section class="live-section" aria-labelledby="live-heading"><div class="section-label"><h2 id="live-heading" class="eyebrow">Current activity</h2><span class="rule"></span><span class="small subtle" id="active-count"></span></div><div id="live-runs" class="live-grid"><div class="live-card subtle">Waiting for observer data…</div></div></section>
     <div class="workspace">
       <aside class="run-panel" aria-labelledby="history-heading"><div class="panel-head"><h2 id="history-heading">Run history</h2><div class="filters"><label><span class="field-label">Context</span><select id="context"><option value="">All contexts</option><option>Main validation</option><option>Main validation (acceptance)</option><option value="__unknown">Unspecified context</option></select></label><label><span class="field-label">Search runs</span><input id="search" type="search" placeholder="Branch, SHA, run…" autocomplete="off"></label></div><div class="history-caption"><span>Finished runs · newest first</span><span id="history-count">—</span></div></div><nav id="run-list" class="run-list" aria-label="Finished validation runs"><div class="empty">Loading run history…</div></nav></aside>
@@ -103,8 +107,76 @@
     function selectRun(run, focus = false) {
       state.selected = key(run);
       if (location.hash !== `#${state.selected}`) history.replaceState(null,'',`#${state.selected}`);
-      renderHistory(); renderDetail();
+      renderChart(); renderHistory(); renderDetail();
       if (focus) $('run-detail').focus();
+    }
+    const chart = { range: '30', hover: null, width: 0 };
+    function chartRuns() {
+      const context = $('context').value, since = Date.now() - 30*86400000;
+      return list(state.data?.history).filter(r=>(!context || (context === '__unknown' ? !r.context : r.context === context)) && (chart.range === 'all' || Date.parse(r.started_at) >= since)).slice().reverse();
+    }
+    function niceMax(value) { const step = 10 ** Math.floor(Math.log10(Math.max(1,value))); return [1,2,2.5,5,10].map(m=>m*step).find(v=>v >= value); }
+    function compact(value) { return value >= 1000 ? `${(value/1000).toFixed(value >= 10000 ? 0 : 1)}k` : String(value); }
+    function updateChartHover() {
+      for (const bar of $('run-chart').querySelectorAll('.bar')) {
+        bar.classList.toggle('highlighted',state.selected === bar.dataset.key || chart.hover === bar.dataset.key);
+      }
+      const runs = chartRuns();
+      readout(runs.find(r=>`run-${r.run_id}-a${r.attempt}` === (chart.hover || state.selected)) || runs.at(-1));
+    }
+    function renderChart() {
+      if (!state.data) return;
+      const svg = $('run-chart'), runs = chartRuns(), ns = 'http://www.w3.org/2000/svg';
+      const W = Math.max(280, svg.clientWidth || 680), H = 200, padL = 36, padR = 4, top = 8, bottom = H - 20, base = top + 112;
+      chart.width = svg.clientWidth;
+      const node = (tag, attrs, parent = svg) => { const n = document.createElementNS(ns,tag); for (const k in attrs) n.setAttribute(k,attrs[k]); parent.append(n); return n; };
+      svg.setAttribute('viewBox',`0 0 ${W} ${H}`); svg.setAttribute('height',H); svg.replaceChildren();
+      $('chart-count').textContent = `${runs.length} run${runs.length === 1 ? '' : 's'}`;
+      const pattern = node('pattern',{id:'chart-hatch',width:3,height:3,patternUnits:'userSpaceOnUse',patternTransform:'rotate(45)'},node('defs',{}));
+      node('rect',{width:1.5,height:3,fill:'#fda4af'},pattern);
+      const estimate = node('pattern',{id:'chart-estimate',width:4,height:4,patternUnits:'userSpaceOnUse',patternTransform:'rotate(45)'},pattern.parentNode);
+      node('rect',{width:4,height:4,fill:'rgba(245,176,62,.3)'},estimate); node('rect',{width:2.5,height:4,fill:'#f5b03e'},estimate);
+      if (!runs.length) { node('text',{x:padL,y:base-8,fill:'#a8a8b4','font-size':12}).textContent = 'No finished runs in this range yet.'; readout(null); return; }
+      const span = r => Math.max(60000, Date.parse(r.completed_at) - Date.parse(r.started_at));
+      const upMax = niceMax(Math.max(1,...runs.map(r=>r.failed_tests))), downMax = niceMax(Math.max(1,...runs.map(r=>r.blocked?.tests ?? 0)));
+      const up = v => base - (base - top) * v / upMax, down = v => base + (bottom - base - 4) * v / downMax;
+      const grid = (y, label) => { node('line',{x1:padL,x2:W-padR,y1:y,y2:y,stroke:'#22222c'}); node('text',{x:padL-5,y:y+3.5,fill:'#a8a8b4','font-size':10,'text-anchor':'end'}).textContent = label; };
+      [0.5,1].forEach(f=>grid(up(upMax*f),compact(upMax*f))); grid(down(downMax),compact(downMax));
+      node('line',{x1:padL,x2:W-padR,y1:base,y2:base,stroke:'#3a3a48'});
+      const gap = 1, total = runs.reduce((sum,r)=>sum+span(r),0), scale = (W - padL - padR - gap*(runs.length-1)) / total;
+      let x = padL, lastLabel = -99, lastDay = '';
+      runs.forEach(r => {
+        const w = Math.max(1.5, span(r)*scale), id = `run-${r.run_id}-a${r.attempt}`, passed = ['green','recovery'].includes(r.classification);
+        const g = node('g',{class:'bar','data-key':id});
+        const day = new Date(r.started_at).toLocaleDateString(undefined,{month:'short',day:'numeric'});
+        if (day !== lastDay && x - lastLabel > 46) { node('text',{x,y:H-6,fill:'#a8a8b4','font-size':10}).textContent = day; lastLabel = x; }
+        lastDay = day;
+        node('rect',{class:'bar-highlight',x:x-0.5,y:top,width:w+1,height:bottom-top},g);
+        if (passed) {
+          node('line',{x1:x+w/2,x2:x+w/2,y1:top,y2:base,stroke:'#86efac','stroke-width':1.5,'stroke-dasharray':'3 3'},g);
+          node('rect',{x,y:base-3,width:w,height:3,rx:1,fill:'#86efac'},g);
+        } else {
+          if (r.failed_tests > 0) node('rect',{x,y:up(r.failed_tests),width:w,height:Math.max(1.5,base-up(r.failed_tests)),rx:1,fill:'#fda4af'},g);
+          else node('rect',{x,y:base-6,width:w,height:6,fill:'url(#chart-hatch)'},g);
+          if (r.blocked?.tests) node('rect',{x,y:base+1,width:w,height:Math.max(1.5,down(r.blocked.tests)-base),rx:1,fill:r.blocked.estimated ? 'url(#chart-estimate)' : '#f5b03e'},g);
+        }
+        g.addEventListener('pointerover',()=>{ if (chart.hover !== id) { chart.hover = id; updateChartHover(); } });
+        g.addEventListener('click',()=>{ const run = state.data.runs.find(item=>key(item) === id); if (run) selectRun(run,true); else window.open(`https://github.com/golemcloud/golem/actions/runs/${r.run_id}/attempts/${r.attempt}`,'_blank','noopener'); });
+        x += w + gap;
+      });
+      updateChartHover();
+    }
+    function readout(r) {
+      const box = $('chart-readout'); box.replaceChildren();
+      if (!r) return;
+      box.append(el('span','mono',`#${r.run_id} / a${r.attempt}`),el('span','',formatted(r.started_at)),el('span','',duration(Date.parse(r.completed_at)-Date.parse(r.started_at))));
+      if (['green','recovery'].includes(r.classification)) box.append(el('span','good',labels[r.classification]));
+      else {
+        box.append(el('span','bad',r.failed_tests ? `${r.failed_tests.toLocaleString()} failed test${r.failed_tests === 1 ? '' : 's'}` : `${labels[r.classification] || 'Failed'} without a failed test${r.failed_tasks ? ` · ${r.failed_tasks} failed task${r.failed_tasks === 1 ? '' : 's'}` : ''}`));
+        const b = r.blocked;
+        if (b && b.tasks) box.append(el('span','never-ran',`${b.estimated ? '≈' : ''}${b.tests.toLocaleString()} tests never ran${b.estimated ? ' (estimated from suite totals)' : ''} · ${b.tasks} task${b.tasks === 1 ? '' : 's'}${b.unknown ? `, ${b.unknown} without a previous count` : ''}`));
+        else if (!b) box.append(el('span','','Tests that never ran: not recorded'));
+      }
     }
     function renderLive() {
       const runs = state.data.runs.filter(active);
@@ -163,7 +235,7 @@
       label.append(svg,document.createTextNode(str(status).replace(/^./,c=>c.toUpperCase()))); return label;
     }
     function taskName(task) {
-      const names = {wit:'Generate WIT','main-validation-builtins':'Prepare built-in artifacts','main-validation-general-native':'Build native test binaries','unit-tests-and-checks':'Unit tests and checks','build-cli-test-bins':'Build CLI test binaries','main-validation-executor-native':'Build executor test binaries','main-validation-fixtures':'Build test components','main-validation-service-native':'Build service test binaries','validate-sdk-scala':'Validate Scala SDK','validate-sdk-ts':'Validate TypeScript SDK','validate-sdk-effect':'Validate Effect SDK','validate-sdk-moonbit':'Validate MoonBit SDK'};
+      const names = {wit:'Generate WIT','main-validation-builtins':'Prepare built-in artifacts','main-validation-general-native':'Build native test binaries','unit-tests-and-checks':'Unit tests and checks','main-validation-unit-tests':'Unit tests','main-validation-js-guests':'Test JS guests','build-cli-test-bins':'Build CLI test binaries','main-validation-executor-native':'Build executor test binaries','main-validation-fixtures':'Build test components','main-validation-service-native':'Build service test binaries','prepare-sdk-scala':'Prepare Scala SDK','prepare-sdk-ts':'Prepare TypeScript SDK','prepare-sdk-effect':'Prepare Effect SDK','prepare-sdk-moonbit':'Prepare MoonBit SDK','validate-sdk-scala':'Validate Scala SDK','validate-sdk-ts':'Validate TypeScript SDK','validate-sdk-effect':'Validate Effect SDK','validate-sdk-moonbit':'Validate MoonBit SDK'};
       return names[task.name] || (task.lane === 'service' ? `Service group ${task.name}` : task.lane === 'worker' ? `Worker ${task.name}` : task.name);
     }
     function taskDescription(task) {
@@ -173,13 +245,19 @@
           'main-validation-builtins':'Fetch built-in artifacts and validate their WebAssembly components.',
           'main-validation-general-native':'Compile workspace binaries and tests, and record the binaries available to later test runs.',
           'unit-tests-and-checks':'Run workspace unit tests and check generated APIs, documentation, WIT and shared contracts for drift.',
+          'main-validation-unit-tests':'Run workspace unit tests with the prepared native executables; source drift checks run in the final phase.',
+          'main-validation-js-guests':'Bundle fresh TypeScript and Effect guests and test them with the in-process guest runtime.',
           'build-cli-test-bins':'Build the Golem and CLI executables used by CLI integration tests.',
+          'prepare-sdk-scala':'Generate the Scala guest and publish local SDK packages for downstream tests.',
+          'prepare-sdk-ts':'Build the TypeScript SDK and agent template for downstream tests.',
+          'prepare-sdk-effect':'Build the Effect SDK and agent template for downstream tests.',
+          'prepare-sdk-moonbit':'Prepare MoonBit dependencies and generate SDK bindings for downstream tests.',
           'validate-sdk-scala':'Check generated bindings, run Scala SDK tests, compile the sbt plugin and publish packages locally.',
           'validate-sdk-ts':'Lint, format-check, build and test the TypeScript SDK, agent template and package contracts.',
           'validate-sdk-effect':'Check types, lint, format, tests, templates, declarations and package contracts for the Effect SDK.',
           'validate-sdk-moonbit':'Check generated MoonBit bindings and packages, then test the SDK and its tools.',
           'main-validation-fixtures':'Build and check normal and benchmark test components, including streaming and agent-update fixtures.',
-          'main-validation-executor-native':'Compile executor test binaries in a separate target directory so service builds cannot replace them.'
+          'main-validation-executor-native':'Compile executor test binaries, then freeze independent copies so service builds cannot replace running executables.'
         },
         'service-build': {
           'main-validation-service-native':'Compile service and CLI integration-test binaries, and record their executable paths for both test lanes.'
@@ -221,6 +299,10 @@
           core:'Test core application workflows and Git-based deployment differences.'
         },
         exclusive: {
+          'validate-sdk-scala':'Check generated bindings, run Scala SDK tests, compile the sbt plugin and test build plugins.',
+          'validate-sdk-ts':'Check TypeScript SDK lint, formatting, tests, declarations and packed package contracts without blocking independent checks.',
+          'validate-sdk-effect':'Check Effect SDK types, lint, formatting, tests, declarations and package contracts without blocking independent checks.',
+          'validate-sdk-moonbit':'Check generated MoonBit bindings and packages, then test the SDK and its tools.',
           'dev-tools-tests':'Run unit tests for the development-tools workspace.',
           'check-shared-crates-versioning':'Check shared crate version stamping and SDK version boundaries.',
           'check-configs':'Generate service configurations and check that committed files match.',
@@ -342,7 +424,9 @@
         if (!tasks.some(t=>t.id === task.id)) tasks.push(task);
       }
       if (!tasks.length && !list(evidence.versions).length && !list(evidence.limits).length && run.conclusion !== 'failure') return;
-      const box = section('Failure evidence'); box.id = 'failure-evidence';
+      const disclosure = el('details','section failure-evidence'); disclosure.id = 'failure-evidence'; disclosure.dataset.testKey = `${key(run)}:failure-evidence`;
+      const summary = el('summary'); summary.append(el('h3','','Failure evidence'));
+      const box = el('div','evidence-body'); disclosure.append(summary,box);
       box.append(el('p','small subtle','Task exits and log findings are independent of Actions job conclusions and reported test totals. Log matches are evidence, not a confirmed cause.'));
       if (!tasks.length && run.conclusion === 'failure') box.append(el('p','notice','Failed-task evidence is unavailable. Inspect the failed jobs and their retained logs; zero reported failures does not establish that no tests failed.'));
       for (const task of tasks) {
@@ -369,7 +453,7 @@
       } else if (tasks.length) box.append(el('p','small subtle','CLI build versions were not retained in the available evidence.'));
       for (const limit of list(evidence.limits)) box.append(el('p','notice',limit));
       box.append(el('p','small subtle','Full logs remain in GitHub Actions artifacts, subject to repository access. Only reviewed excerpts appear here.'));
-      card.append(box);
+      card.append(disclosure);
     }
     function renderTests(run, card) {
       const tests = run.tests || {}, totals = tests.totals || {}, available = Array.isArray(tests.reports) && tests.reports.length > 0;
@@ -465,7 +549,7 @@
         if (list(job.failed_steps).length) { const steps = el('ul','steps'); job.failed_steps.forEach(step=>steps.append(el('li','',step))); info.append(steps); }
         row.append(info,badge(job.conclusion || 'running',job.conclusion || (job.completed_at ? 'Unknown' : job.started_at ? 'In progress' : 'Pending'))); jobs.append(row);
       }
-      renderFailureEvidence(run,card); renderProgress(run,card); card.append(jobs); renderTests(run,card); renderChanges(run,card); renderAnalysis(run,card); root.replaceChildren(card);
+      renderProgress(run,card); card.append(jobs); renderTests(run,card); renderChanges(run,card); renderAnalysis(run,card); renderFailureEvidence(run,card); root.replaceChildren(card);
       let testIndex = 0;
       for (const details of root.querySelectorAll('details')) {
         details.dataset.testKey ||= `${key(run)}:test:${testIndex++}`;
@@ -492,17 +576,17 @@
       return data && typeof data === 'object' && Array.isArray(data.runs) && data.runs.every(r=>r && typeof r === 'object' && Number.isSafeInteger(r.run_id) && r.run_id > 0 && Number.isSafeInteger(r.attempt) && r.attempt > 0);
     }
     async function refresh() {
-      if (state.busy) return;
+      if (document.hidden || state.busy) return;
       state.busy = true; updateHealth();
       const controller = new AbortController(), timeout = setTimeout(()=>controller.abort(),15000);
       try {
-        const response = await fetch('/data.json',{cache:'no-store',signal:controller.signal,headers:{Accept:'application/json'}});
+        const response = await fetch('/data.json',{cache:'no-cache',signal:controller.signal,headers:{Accept:'application/json'}});
         if (!response.ok) throw new Error(`Observer request failed (HTTP ${response.status}).`);
         const data = await response.json();
         if (!validData(data)) throw new Error('The observer returned an invalid data document.');
         state.data = data; state.error = ''; state.lastSuccess = Date.now();
         if (!state.selected && data.runs.length) state.selected = key(data.runs[0]);
-        renderLive(); renderHistory(); renderDetail();
+        renderChart(); renderLive(); renderHistory(); renderDetail();
       } catch (error) {
         state.error = error.name === 'AbortError' ? 'The observer request timed out.' : error instanceof SyntaxError ? 'The observer returned unreadable JSON.' : error.message === 'Failed to fetch' ? 'Cannot reach the observer.' : error.message;
         if (!state.data) {
@@ -516,9 +600,25 @@
       if (/^#run-\d+-a\d+$/.test(location.hash)) state.selected = location.hash.slice(1);
     }
     readHash();
-    window.addEventListener('hashchange',()=>{state.selected = null;readHash();if(state.data){if(!state.selected && state.data.runs.length)state.selected=key(state.data.runs[0]);renderHistory();renderDetail();}});
+    window.addEventListener('hashchange',()=>{state.selected = null;readHash();if(state.data){if(!state.selected && state.data.runs.length)state.selected=key(state.data.runs[0]);renderChart();renderHistory();renderDetail();}});
     $('refresh').addEventListener('click',refresh);
-    $('context').addEventListener('change',renderHistory);
+    $('context').addEventListener('change',()=>{renderHistory();renderChart();});
+    $('run-chart').addEventListener('pointerleave',()=>{chart.hover = null; updateChartHover();});
+    $('run-chart').addEventListener('keydown',event=>{
+      const runs = chartRuns(), current = runs.findIndex(r=>`run-${r.run_id}-a${r.attempt}` === (chart.hover || state.selected));
+      if (event.key === 'Enter' && current >= 0) { const run = state.data.runs.find(item=>key(item) === `run-${runs[current].run_id}-a${runs[current].attempt}`); if (run) { event.preventDefault(); selectRun(run,true); } return; }
+      const step = event.key === 'ArrowLeft' ? -1 : event.key === 'ArrowRight' ? 1 : 0;
+      if (!step || !runs.length) return;
+      event.preventDefault();
+      const next = runs[Math.min(runs.length-1,Math.max(0,(current < 0 ? runs.length : current) + step))];
+      chart.hover = `run-${next.run_id}-a${next.attempt}`; updateChartHover();
+    });
+    document.querySelectorAll('[data-range]').forEach(button=>button.addEventListener('click',()=>{
+      chart.range = button.dataset.range;
+      document.querySelectorAll('[data-range]').forEach(other=>other.setAttribute('aria-pressed',String(other === button)));
+      renderChart();
+    }));
+    new ResizeObserver(()=>{ if ($('run-chart').clientWidth !== chart.width) renderChart(); }).observe($('run-chart'));
     $('search').addEventListener('input',renderHistory);
     refresh(); setInterval(refresh,30000);
     document.addEventListener('visibilitychange',()=>{if(!document.hidden && (!state.lastSuccess || Date.now()-state.lastSuccess>30000))refresh();});

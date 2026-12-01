@@ -44,16 +44,22 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                 return true;
             }
             if matches!(kind, InterruptKind::Interrupt(_))
-                && let Some(key) = status.current_idempotency_key
+                && let Some(key) = status
+                    .running
+                    .executing()
+                    .next()
+                    .map(|running| *running.key())
             {
                 self.parent
                     .store_invocation_failure(&key, &TrapType::Interrupt(kind))
                     .await;
-                self.parent.event_service().emit_invocation_finished(
-                    "interrupted while unloaded",
-                    &key,
-                    retry_was_live,
-                );
+                for running in status.running.executing() {
+                    self.parent.event_service().emit_invocation_finished(
+                        "interrupted while unloaded",
+                        running.key(),
+                        retry_was_live,
+                    );
+                }
             } else if matches!(kind, InterruptKind::Interrupt(_))
                 && retry_was_live
                 && self.parent.agent_mode() == AgentMode::Ephemeral
@@ -71,6 +77,18 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                         .store_invocation_failure(&key, &TrapType::Interrupt(kind))
                         .await;
                 }
+            } else if matches!(kind, InterruptKind::Interrupt(_))
+                && let Some(settling) = status
+                    .running
+                    .settling()
+                    .next()
+                    .map(|running| *running.key())
+            {
+                // An interrupt of the drain of an invocation that recorded its result fails the
+                // queued invocations and keeps the recorded result.
+                self.parent
+                    .store_queued_invocation_failures(Some(&settling), &TrapType::Interrupt(kind))
+                    .await;
             }
         }
         match decision {

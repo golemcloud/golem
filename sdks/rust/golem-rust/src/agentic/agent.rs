@@ -262,8 +262,35 @@ pub struct SnapshotRestoreContext {
     pub agent_id: crate::AgentId,
 }
 
+/// An agent whose methods share the agent value. Invocations of a non-serial agent can overlap,
+/// so `invoke` takes `&self`; state that methods change lives in `Cell`, `RefCell` or an async
+/// mutex.
 #[async_trait::async_trait(?Send)]
 pub trait BaseAgent {
+    /// Gets the ID of this agent.
+    fn get_agent_id(&self) -> crate::AgentId;
+
+    /// Dynamically performs a method invocation on this agent
+    async fn invoke(
+        &self,
+        method_name: String,
+        input: wire::SchemaValueTree,
+        context: InvocationContext,
+    ) -> Result<AgentInvocationResult, AgentError>;
+
+    /// Gets the agent type metadata of this agent
+    fn get_definition(&self) -> AgentType;
+
+    async fn save_snapshot_base(&self) -> Result<SnapshotData, String>;
+}
+
+/// An agent with methods that take `&mut self`. Only a serial agent can have them, because a
+/// method holds the agent value exclusively until it returns. [`ResolvedAgent::exclusive`]
+/// adapts it to a [`BaseAgent`].
+///
+/// [`ResolvedAgent::exclusive`]: crate::agentic::ResolvedAgent::exclusive
+#[async_trait::async_trait(?Send)]
+pub trait ExclusiveAgent {
     /// Gets the ID of this agent.
     fn get_agent_id(&self) -> crate::AgentId;
 

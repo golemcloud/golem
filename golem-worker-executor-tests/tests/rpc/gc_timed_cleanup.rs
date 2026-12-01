@@ -241,8 +241,8 @@ fn starts_named<'a>(
 }
 
 /// The settled-history rules every test in this file checks: no `wasm-rpc::drop` call, every
-/// `Start` has a terminal, every `SpanClosed` refers to a `wasm-rpc::upsert` span, and nothing
-/// positional follows the last `AgentInvocationFinished`.
+/// `Start` has a terminal, every `SpanClosed` refers to a `wasm-rpc::upsert` span, and after the
+/// last settlement only the terminals of earlier `Start`s follow.
 fn assert_settled_history(oplog: &[PublicOplogEntryWithIndex]) {
     assert_eq!(
         starts_named(oplog, WASM_RPC_DROP).count(),
@@ -282,15 +282,27 @@ fn assert_settled_history(oplog: &[PublicOplogEntryWithIndex]) {
         .find(|entry| matches!(&entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
         .map(|entry| entry.oplog_index)
         .expect("the history has a finished invocation");
+    // The background work of an invocation that records its result at the export's return lies
+    // after its terminal. A deferred cleanup of an earlier invocation is that invocation's work,
+    // which holds only idle, so its terminal may follow the last settlement; it opens no new call.
+    let last_settled = oplog
+        .iter()
+        .filter(|entry| {
+            entry.oplog_index > last_finished
+                && matches!(&entry.entry, PublicOplogEntry::AgentInvocationSettled(_))
+        })
+        .map(|entry| entry.oplog_index)
+        .max()
+        .unwrap_or(last_finished);
     assert!(
-        !oplog.iter().any(|entry| entry.oplog_index > last_finished
-            && matches!(
-                &entry.entry,
-                PublicOplogEntry::Start(_)
-                    | PublicOplogEntry::End(_)
-                    | PublicOplogEntry::Cancelled(_)
-            )),
-        "no positional entry may follow the last AgentInvocationFinished"
+        !oplog.iter().any(|entry| entry.oplog_index > last_settled
+            && match &entry.entry {
+                PublicOplogEntry::Start(_) => true,
+                PublicOplogEntry::End(end) => end.start_index > last_settled,
+                PublicOplogEntry::Cancelled(cancelled) => cancelled.start_index > last_settled,
+                _ => false,
+            }),
+        "only terminals of earlier Starts may follow the last invocation's settlement"
     );
 }
 
@@ -1472,13 +1484,37 @@ async fn completed_invocation_cache_drops_repair_inside_next_invocation(
             .find(|entry| matches!(&entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
             .unwrap()
             .oplog_index;
+        let a_invocation = original
+            .iter()
+            .find_map(|entry| match &entry.entry {
+                PublicOplogEntry::AgentInvocationFinished(finished)
+                    if entry.oplog_index == a_finished =>
+                {
+                    Some(finished.invocation_id)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let settlements_of = |oplog: &[PublicOplogEntryWithIndex], invocation_id| {
+            oplog
+                .iter()
+                .filter(|entry| {
+                    matches!(&entry.entry, PublicOplogEntry::AgentInvocationSettled(settled)
+                        if settled.invocation_id == invocation_id)
+                })
+                .map(|entry| entry.oplog_index)
+                .collect::<Vec<_>>()
+        };
+        let a_settlements = settlements_of(&original, a_invocation);
+        assert_eq!(a_settlements.len(), 1, "{name}: A settles once");
+        let a_settled = a_settlements[0];
         let baseline = original
             .iter()
             .rev()
             .find(|entry| is_snapshot(entry))
             .unwrap()
             .oplog_index;
-        assert!(baseline < a_started && a_started < a_finished);
+        assert!(baseline < a_started && a_started < a_finished && a_finished < a_settled);
         let pending = original
             .iter()
             .filter_map(|entry| {
@@ -1501,7 +1537,8 @@ async fn completed_invocation_cache_drops_repair_inside_next_invocation(
         assert!(
             pending
                 .iter()
-                .all(|start| a_started < *start && *start < a_finished)
+                .all(|start| a_started < *start && *start < a_settled),
+            "{name}: A's drain records its pending Starts before A settles"
         );
         let key = format!("{name}-{suffix}");
         let before = caller
@@ -1528,7 +1565,23 @@ async fn completed_invocation_cache_drops_repair_inside_next_invocation(
             .restart(deps, &context, snapshot_every_nth_invocation(1_000))
             .await?;
         assert!(caller.inspect().await?.restored);
-        let repaired = caller.oplog().await?;
+        // The parked cleanup is A's work. It repairs live only once B, an invocation that the
+        // recorded history did not close, runs; B's settlement does not wait for it. The serial
+        // gate waits for it before the caller's next invocation, C, starts, so the history
+        // before C's start holds the repair and B's `AgentInvocationSettled`.
+        caller.inspect().await?;
+        let oplog = caller.oplog().await?;
+        let c_started = oplog
+            .iter()
+            .rev()
+            .find(|entry| matches!(&entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
+            .unwrap()
+            .oplog_index;
+        assert!(a_settled < c_started);
+        let repaired = oplog
+            .into_iter()
+            .filter(|entry| entry.oplog_index < c_started)
+            .collect::<Vec<_>>();
         let b_started = repaired
             .iter()
             .filter(|entry| {
@@ -1547,6 +1600,25 @@ async fn completed_invocation_cache_drops_repair_inside_next_invocation(
             .collect::<Vec<_>>();
         assert_eq!(b_started.len(), 1);
         assert_eq!(b_finished.len(), 1);
+        let b_invocation = repaired
+            .iter()
+            .find_map(|entry| match &entry.entry {
+                PublicOplogEntry::AgentInvocationFinished(finished)
+                    if entry.oplog_index == b_finished[0] =>
+                {
+                    Some(finished.invocation_id)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let b_settlements = settlements_of(&repaired, b_invocation);
+        assert_eq!(b_settlements.len(), 1, "{name}: B settles once");
+        let b_settled = b_settlements[0];
+        assert_eq!(
+            settlements_of(&repaired, a_invocation),
+            vec![a_settled],
+            "{name}: A keeps its one settlement"
+        );
         for start in &pending {
             let terminals = repaired
                 .iter()
@@ -1562,8 +1634,13 @@ async fn completed_invocation_cache_drops_repair_inside_next_invocation(
                 "{name}: exactly one terminal for original Start {start}"
             );
             assert!(
-                b_started[0] < terminals[0].oplog_index && terminals[0].oplog_index < b_finished[0],
-                "{name}: fresh B drives the parked cleanup between its Started and Finished"
+                b_started[0] < terminals[0].oplog_index && terminals[0].oplog_index < c_started,
+                "{name}: the parked cleanup repairs after B starts and before C starts \
+                 (terminal at {}, B started at {}, finished at {}, settled at {b_settled}, \
+                 C started at {c_started})",
+                terminals[0].oplog_index,
+                b_started[0],
+                b_finished[0]
             );
             assert!(if suffix == "fill" {
                 matches!(&terminals[0].entry, PublicOplogEntry::End(_))
@@ -1574,7 +1651,7 @@ async fn completed_invocation_cache_drops_repair_inside_next_invocation(
         assert_eq!(
             repaired
                 .iter()
-                .filter(|entry| entry.oplog_index > a_finished)
+                .filter(|entry| entry.oplog_index > a_settled)
                 .filter_map(|entry| match &entry.entry {
                     PublicOplogEntry::Start(start) => Some(start.function_name.as_str()),
                     _ => None,

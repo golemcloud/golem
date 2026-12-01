@@ -23,9 +23,9 @@ mod tests;
 
 pub use crate::base_model::OplogIndex;
 pub use crate::base_model::oplog::{
-    OplogEntry, PublicOplogEntry, PublicOplogEntryWithIndex, ReplayDivergence, ReplayHostCall,
-    ReplayStep, ReplayStepDescription, StartIdentityField, UpdateFailureClass, attachment,
-    public_oplog_entry,
+    OplogEntry, PublicOplogEntry, PublicOplogEntryWithIndex, ReplayDivergence, ReplayFullStart,
+    ReplayHostCall, ReplaySnapshotStart, ReplayStart, ReplayStep, ReplayStepDescription,
+    StartIdentityField, UpdateFailureClass, attachment, public_oplog_entry,
 };
 pub use payload::*;
 pub use public_types::*;
@@ -188,8 +188,11 @@ impl OplogEntry {
             | OplogEntry::Cancelled { .. }
             | OplogEntry::CompletionDiscarded { .. }
             | OplogEntry::CompletionDelivered { .. }
+            | OplogEntry::FilesystemOrderingPoint { .. }
             | OplogEntry::AgentInvocationStarted { .. }
+            | OplogEntry::AgentInvocationReturned { .. }
             | OplogEntry::AgentInvocationFinished { .. }
+            | OplogEntry::AgentInvocationSettled { .. }
             | OplogEntry::Suspend { .. }
             | OplogEntry::RecoverySucceeded { .. }
             | OplogEntry::Interrupted { .. }
@@ -265,8 +268,11 @@ impl OplogEntry {
             | OplogEntry::Cancelled { .. }
             | OplogEntry::CompletionDiscarded { .. }
             | OplogEntry::CompletionDelivered { .. }
+            | OplogEntry::FilesystemOrderingPoint { .. }
             | OplogEntry::AgentInvocationStarted { .. }
+            | OplogEntry::AgentInvocationReturned { .. }
             | OplogEntry::AgentInvocationFinished { .. }
+            | OplogEntry::AgentInvocationSettled { .. }
             | OplogEntry::AgentInvocationFailed { .. }
             | OplogEntry::Suspend { .. }
             | OplogEntry::Error { .. }
@@ -357,6 +363,7 @@ impl OplogScopeProjection {
             | OplogEntry::CompletionDelivered { start_index, .. } => {
                 self.starts.contains(start_index)
             }
+            OplogEntry::FilesystemOrderingPoint { anchor, .. } => self.starts.contains(anchor),
             OplogEntry::HostStreamFrame {
                 parent_start_index, ..
             }
@@ -404,7 +411,9 @@ impl OplogScopeProjection {
             // how it belongs to a durable invocation scope.
             OplogEntry::Create { .. }
             | OplogEntry::AgentInvocationStarted { .. }
+            | OplogEntry::AgentInvocationReturned { .. }
             | OplogEntry::AgentInvocationFinished { .. }
+            | OplogEntry::AgentInvocationSettled { .. }
             | OplogEntry::Suspend { .. }
             | OplogEntry::RecoverySucceeded { .. }
             | OplogEntry::Interrupted { .. }

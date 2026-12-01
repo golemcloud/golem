@@ -143,7 +143,13 @@ impl ExecutorProjectionStreams {
                     .dropped_call_event_sender()
                     .expect("dropped-call event sender is always available"),
                 durable_receives: Some(sender),
-                body_trap: Some(ctx.schema_producers.projection_trap()),
+                body_trap: Some(
+                    ctx.state
+                        .invocation_state()
+                        .streams()
+                        .producers()
+                        .projection_trap(),
+                ),
             }
         }))
     }
@@ -226,15 +232,23 @@ impl ProjectionStreamHandler for ExecutorProjectionStreams {
                                     ),
                                 }
                             }
-                            Ok(Some(DurableInputEvent::Terminal { authored_by, terminal })) => {
-                                (Box::pin(publisher.publish_terminal(authored_by, terminal)), true)
-                            }
+                            Ok(Some(DurableInputEvent::Terminal {
+                                authored_by,
+                                terminal,
+                            })) => (
+                                Box::pin(publisher.publish_terminal(authored_by, terminal)),
+                                true,
+                            ),
                             Ok(None) => {
                                 source.abort_for_teardown();
                                 target_lifecycle.abort();
                                 return;
                             }
-                            Err(error) if error.downcast_ref::<golem_service_base::error::worker_executor::InterruptKind>().is_some() => {
+                            Err(error)
+                                if error
+                                    .downcast_ref::<golem_common::model::InterruptKind>()
+                                    .is_some() =>
+                            {
                                 source.abort_for_teardown();
                                 target_lifecycle.abort();
                                 return;
@@ -593,7 +607,7 @@ impl<T: WorkerCtx, Ctx: WorkerCtx> HostSchemaValueStreamWithStore<T> for CoreTyp
                     .runtime_suspension
                     .as_ref()
                     .map(|runtime| runtime.source());
-                let producer = access.get().schema_producers.register();
+                let producer = access.get().register_schema_producer();
                 let (consumer, stream) = accounted_output_stream_pair(
                     capacity,
                     runtime_teardown,
@@ -786,9 +800,8 @@ mod tests {
             matches!(subscriber.recv().await.unwrap().payload, LiveStreamEventPayload::Item(SchemaValue::Record { fields }) if fields == vec![SchemaValue::String("seven".into()), SchemaValue::U64(7)])
         );
         let (stop, signal) = tokio::sync::oneshot::channel();
-        let kind = golem_service_base::error::worker_executor::InterruptKind::Suspend(
-            golem_common::model::Timestamp::now_utc(),
-        );
+        let kind =
+            golem_common::model::InterruptKind::Suspend(golem_common::model::Timestamp::now_utc());
         let cancelled = {
             let lifecycle = lifecycle.clone();
             async move { lifecycle.cancelled().await }

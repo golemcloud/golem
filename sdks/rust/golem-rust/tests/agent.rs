@@ -37,7 +37,10 @@ mod tests {
         IntoWire, MultimodalSchema, WireSchema,
     };
     use golem_rust::{ScheduledTime, SchemaType, SchemaValue, http_router};
-    use golem_rust::{agent_definition, agent_implementation, agentic::BaseAgent};
+    use golem_rust::{
+        agent_definition, agent_implementation,
+        agentic::{BaseAgent, ExclusiveAgent},
+    };
     use golem_rust_macro::{description, endpoint, prompt, read_only};
     use std::fmt::Debug;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1151,7 +1154,7 @@ mod tests {
     #[test]
     async fn agent_stream_dispatch_rejects_missing_streams() {
         StreamingAgentImpl::__register_agent_type();
-        let mut agent = StreamingAgentImpl::new();
+        let agent = StreamingAgentImpl::new();
         let scalar = wire_input(vec![SchemaValue::String("p".to_string())]);
         assert!(
             agent
@@ -1247,7 +1250,7 @@ mod tests {
     #[test]
     async fn method_parameter_named_in_streams_does_not_shadow_abi_state() {
         NativeStreamStateShadowAgentImpl::__register_agent_type();
-        let mut agent = NativeStreamStateShadowAgentImpl::new();
+        let agent = NativeStreamStateShadowAgentImpl::new();
 
         let invocation = agent
             .invoke(
@@ -1422,30 +1425,42 @@ mod tests {
     }
 
     #[agent_definition(
-        mount = "/c/{customer}/{instance}",
-        phantom_id(path = "instance", optional = true)
+        mount = "/c/{instance}",
+        agent_id(path = "instance"),
+        create_route = "/c",
+        filesystem_bindings = [("/state", "/state")]
     )]
     trait SelectedPathAgent {
-        fn new(customer: String) -> Self;
+        fn new(instance: String) -> Self;
         #[endpoint(get = "/read")]
         fn read(&self) -> String;
     }
     struct SelectedPathAgentImpl(String);
     #[agent_implementation]
     impl SelectedPathAgent for SelectedPathAgentImpl {
-        fn new(customer: String) -> Self {
-            Self(customer)
+        fn new(instance: String) -> Self {
+            Self(instance)
         }
         fn read(&self) -> String {
             self.0.clone()
         }
     }
 
-    #[agent_definition(mount = "/c/{customer}", phantom_id(query = "instance"))]
+    #[agent_definition(mount = "/c", agent_id(query = "instance"), create_route = "/c/create", filesystem_bindings = [("/state", "/state")])]
     trait SelectedQueryAgent {
         fn new(customer: String) -> Self;
         #[endpoint(get = "/read")]
         fn read(&self) -> String;
+        #[endpoint(post = "/body")]
+        fn body(&self, instance: String) -> String;
+        #[endpoint(get = "/header", headers("X-Filter" = "instance"))]
+        fn header(&self, instance: String) -> String;
+        #[endpoint(get = "/path/{instance}")]
+        fn path(&self, instance: String) -> String;
+        #[endpoint(get = "/query?filter={instance}")]
+        fn query(&self, instance: String) -> String;
+        #[endpoint(get = "/stream")]
+        fn stream(&self, instance: golem_rust::agentic::AgentStream<String>);
     }
     struct SelectedQueryAgentImpl(String);
     #[agent_implementation]
@@ -1456,30 +1471,43 @@ mod tests {
         fn read(&self) -> String {
             self.0.clone()
         }
+        fn body(&self, instance: String) -> String {
+            instance
+        }
+        fn header(&self, instance: String) -> String {
+            instance
+        }
+        fn path(&self, instance: String) -> String {
+            instance
+        }
+        fn query(&self, instance: String) -> String {
+            instance
+        }
+        fn stream(&self, _instance: golem_rust::agentic::AgentStream<String>) {}
     }
 
     #[test]
-    fn phantom_http_metadata_from_public_macros() {
+    fn agent_id_http_metadata_from_public_macros() {
         use golem_rust::golem_agentic::golem::agent::common::{
-            PhantomIdBinding, PhantomIdBindingDetails,
+            AgentIdBinding, AgentIdBindingDetails, PathSegment,
         };
         SelectedPathAgentImpl::__register_agent_type();
         SelectedQueryAgentImpl::__register_agent_type();
         let agents = golem_rust::agentic::get_all_agent_types();
-        for (name, expected) in [
+        for (name, expected, create_segments) in [
             (
                 "SelectedPathAgent",
-                PhantomIdBinding::Path(PhantomIdBindingDetails {
+                AgentIdBinding::Path(AgentIdBindingDetails {
                     name: "instance".into(),
-                    optional: true,
                 }),
+                vec!["c"],
             ),
             (
                 "SelectedQueryAgent",
-                PhantomIdBinding::Query(PhantomIdBindingDetails {
+                AgentIdBinding::Query(AgentIdBindingDetails {
                     name: "instance".into(),
-                    optional: false,
                 }),
+                vec!["c", "create"],
             ),
         ] {
             let agent = agents.iter().find(|a| a.type_name == name).unwrap();
@@ -1487,22 +1515,100 @@ mod tests {
                 .http_mount
                 .as_ref()
                 .unwrap()
-                .phantom_id_binding
+                .agent_id_binding
                 .as_ref()
                 .unwrap();
             assert_eq!(
                 std::mem::discriminant(actual),
                 std::mem::discriminant(&expected)
             );
-            let (PhantomIdBinding::Path(actual) | PhantomIdBinding::Query(actual)) = actual;
-            let (PhantomIdBinding::Path(expected) | PhantomIdBinding::Query(expected)) = expected;
+            let (AgentIdBinding::Path(actual) | AgentIdBinding::Query(actual)) = actual;
+            let (AgentIdBinding::Path(expected) | AgentIdBinding::Query(expected)) = expected;
             assert_eq!(actual.name, expected.name);
-            assert_eq!(actual.optional, expected.optional);
+            let create_route = agent
+                .http_mount
+                .as_ref()
+                .unwrap()
+                .create_route
+                .as_ref()
+                .unwrap();
+            assert_eq!(create_route.len(), create_segments.len());
+            for (actual, expected) in create_route.iter().zip(create_segments) {
+                assert!(
+                    matches!(actual, PathSegment::Segment(golem_schema::http::wit::wire::PathSegment::Literal(value)) if value == expected)
+                );
+            }
+            assert_eq!(
+                agent.http_mount.as_ref().unwrap().filesystem_bindings.len(),
+                1
+            );
             let golem_rust::golem_agentic::golem::agent::common::InputSchema::Parameters(fields) =
                 &agent.constructor.input_schema;
             assert_eq!(
                 fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
-                vec!["customer"]
+                vec![if name == "SelectedPathAgent" {
+                    "instance"
+                } else {
+                    "customer"
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn query_id_rejects_only_actual_implicit_query_collision() {
+        use golem_rust::golem_agentic::golem::agent::common::HttpMethod;
+        use golem_schema::http::wit::wire as http;
+        SelectedQueryAgentImpl::__register_agent_type();
+        let mut agent = golem_rust::agentic::get_all_agent_types()
+            .into_iter()
+            .find(|agent| agent.type_name == "SelectedQueryAgent")
+            .unwrap();
+        assert!(golem_rust::agentic::validate_wire_agent_http(&agent).is_ok());
+        let extended =
+            golem_rust::agentic::ExtendedAgentType::from_agent_type(agent.clone()).unwrap();
+        let stream = extended
+            .methods
+            .iter()
+            .find(|method| method.name == "stream")
+            .unwrap();
+        assert!(
+            golem_rust::agentic::validate_http_endpoint(
+                "SelectedQueryAgent",
+                stream,
+                extended.http_mount.as_ref()
+            )
+            .is_ok()
+        );
+        let mut explicit = agent.clone();
+        explicit
+            .methods
+            .iter_mut()
+            .find(|method| method.name == "stream")
+            .unwrap()
+            .http_endpoint[0]
+            .query_vars
+            .push(http::QueryVariable {
+                query_param_name: "instance".into(),
+                variable_name: "instance".into(),
+            });
+        assert!(golem_rust::agentic::validate_wire_agent_http(&explicit).is_err());
+        for method in [
+            http::HttpMethod::Get,
+            http::HttpMethod::Head,
+            http::HttpMethod::Delete,
+        ] {
+            agent
+                .methods
+                .iter_mut()
+                .find(|method| method.name == "body")
+                .unwrap()
+                .http_endpoint[0]
+                .http_method = HttpMethod::Method(method);
+            assert!(
+                golem_rust::agentic::validate_wire_agent_http(&agent)
+                    .unwrap_err()
+                    .contains("conflicts")
             );
         }
     }
@@ -1798,21 +1904,17 @@ mod tests {
         }
 
         async fn foo(&self, name: String) -> String {
-            AgentWithPrincipalAutoInjection1Client::upsert(name.clone())
+            AgentWithContextInjection1Client::upsert(name.clone())
                 .foo(name.clone())
                 .await;
 
-            AgentWithPrincipalAutoInjection2Client::upsert(name.clone(), 1, "required".into())
+            AgentWithContextInjection2Client::upsert(name.clone(), 1, "required".into())
                 .foo(name.clone(), 1, "required".into())
                 .await;
 
-            AgentWithPrincipalAutoInjection3Client::upsert(
-                name.clone(),
-                1,
-                Some("not-undefined".into()),
-            )
-            .foo_without_principal_1("name".into(), 1)
-            .await;
+            AgentWithContextInjection3Client::upsert(name.clone(), 1, Some("not-undefined".into()))
+                .foo_without_context_1("name".into(), 1)
+                .await;
 
             "finished".into()
         }
@@ -2134,7 +2236,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::await_holding_refcell_ref)]
     async fn test_auto_restore_factory_does_not_call_constructor_and_can_save() {
         use golem_rust::agentic::{SnapshotRestoreContext, with_agent_initiator};
 
@@ -2179,7 +2280,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(SERIALIZABLE_AGENT_CONSTRUCTIONS.load(Ordering::SeqCst), 0);
-        let saved = restored.agent.borrow().save_snapshot_base().await.unwrap();
+        let saved = restored.agent.save_snapshot_base().await.unwrap();
         let SnapshotData::Json(saved) = saved else {
             panic!("expected JSON");
         };
@@ -2210,7 +2311,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::await_holding_refcell_ref)]
     async fn test_custom_snapshot_agent_uses_custom_methods() {
         use golem_rust::agentic::{
             BaseAgent, SnapshotRestoreContext, get_resolved_agent, with_agent_initiator,
@@ -2273,7 +2373,7 @@ mod tests {
             0
         );
         assert_eq!(CUSTOM_SNAPSHOT_AGENT_RESTORATIONS.load(Ordering::SeqCst), 2);
-        let saved = restored.agent.borrow().save_snapshot_base().await.unwrap();
+        let saved = restored.agent.save_snapshot_base().await.unwrap();
         let SnapshotData::Bytes(saved) = saved else {
             panic!("expected bytes");
         };
@@ -2283,11 +2383,10 @@ mod tests {
         struct NoArguments {}
         let constructor = restored
             .agent
-            .borrow_mut()
             .invoke(
                 "get_constructor".to_string(),
                 direct::encode(&NoArguments {}).unwrap(),
-                Principal::Anonymous,
+                InvocationContext::anonymous(),
             )
             .await
             .unwrap();
@@ -2363,7 +2462,7 @@ mod tests {
     // --- Read-only marker tests ---
 
     #[agent_definition]
-    trait ReadOnlyAgent: BaseAgent {
+    trait ReadOnlyAgent {
         fn new(name: String) -> Self;
 
         #[read_only]
@@ -3152,7 +3251,7 @@ mod tests {
     }
 
     async fn invoke_raw_response_agent<T: IntoSchema + FromSchema>(method: &str, value: T) -> T {
-        let mut agent = RawResponseAgentImpl;
+        let agent = RawResponseAgentImpl;
         let input = golem_rust::encode_schema_value(&SchemaValue::Record {
             fields: vec![value.to_value()],
         })
@@ -3464,7 +3563,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::await_holding_refcell_ref)]
     async fn multipart_hooks_restore_fresh_nonserde_live_state_and_reject_wrong_modes() {
         use golem_rust::agentic::{SnapshotRestoreContext, with_agent_initiator};
         MultipartIndexAgentImpl::__register_agent_type();
@@ -3519,7 +3617,6 @@ mod tests {
         assert_eq!(PARTS_RESTORATIONS.load(Ordering::SeqCst), 1);
         let saved: golem_rust::agentic::MultipartSnapshot = restored
             .agent
-            .borrow()
             .save_snapshot_base()
             .await
             .unwrap()
@@ -3532,6 +3629,90 @@ mod tests {
                 .unwrap(),
             bytes
         );
-        assert_eq!(restored.agent.borrow().get_definition().methods.len(), 1);
+        assert_eq!(restored.agent.get_definition().methods.len(), 1);
+    }
+
+    #[agent_definition(serial = false)]
+    trait SharedCounter {
+        fn new(name: String) -> Self;
+        async fn wait_for_release(&self) -> u32;
+        fn release(&self) -> u32;
+    }
+
+    struct SharedCounterImpl {
+        release: std::cell::RefCell<Option<futures::channel::oneshot::Sender<()>>>,
+        calls: std::cell::Cell<u32>,
+    }
+
+    #[agent_implementation]
+    impl SharedCounter for SharedCounterImpl {
+        fn new(_name: String) -> Self {
+            SharedCounterImpl {
+                release: std::cell::RefCell::new(None),
+                calls: std::cell::Cell::new(0),
+            }
+        }
+
+        async fn wait_for_release(&self) -> u32 {
+            let (release, released) = futures::channel::oneshot::channel();
+            *self.release.borrow_mut() = Some(release);
+            released.await.unwrap();
+            self.calls.set(self.calls.get() + 1);
+            self.calls.get()
+        }
+
+        fn release(&self) -> u32 {
+            self.release.borrow_mut().take().unwrap().send(()).unwrap();
+            self.calls.set(self.calls.get() + 1);
+            self.calls.get()
+        }
+    }
+
+    #[test]
+    async fn non_serial_agent_runs_overlapping_invocations_on_the_shared_value() {
+        use golem_rust::agentic::with_agent_initiator;
+        use golem_rust::schema::wit::direct;
+
+        SharedCounterImpl::__register_agent_type();
+        let agent_type = AgentTypeName("SharedCounter".to_string());
+        assert!(
+            !golem_rust::agentic::get_agent_type_by_name(&agent_type)
+                .unwrap()
+                .serial
+        );
+        let resolved = with_agent_initiator(
+            |initiator| async move {
+                initiator
+                    .initiate(
+                        wire_input(vec![SchemaValue::String("shared".to_string())]),
+                        InvocationContext::anonymous(),
+                    )
+                    .await
+            },
+            &agent_type,
+        )
+        .await
+        .unwrap();
+
+        #[derive(IntoWire)]
+        struct NoArguments {}
+        let call = |method: &str| {
+            resolved.agent.invoke(
+                method.to_string(),
+                direct::encode(&NoArguments {}).unwrap(),
+                InvocationContext::anonymous(),
+            )
+        };
+        // The first call waits inside the agent until the second one releases it, so the two
+        // invocations hold the agent value at the same time.
+        let (waited, released) = futures::join!(call("wait_for_release"), call("release"));
+        assert_eq!(
+            direct::decode::<u32>(released.unwrap().value.unwrap()).unwrap(),
+            1
+        );
+        assert_eq!(
+            direct::decode::<u32>(waited.unwrap().value.unwrap()).unwrap(),
+            2
+        );
     }
 }

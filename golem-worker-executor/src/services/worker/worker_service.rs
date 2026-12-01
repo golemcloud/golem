@@ -14,6 +14,7 @@
 
 use super::running_workers::stale_reason;
 use super::*;
+use golem_common::serialization::DecodeError;
 
 #[async_trait]
 impl WorkerService for DefaultWorkerService {
@@ -68,13 +69,14 @@ impl WorkerService for DefaultWorkerService {
     async fn read_durable_stream_consumer_page(
         &self,
         owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
         fingerprint: AgentFingerprint,
         key: &StreamSessionKey,
         reader: golem_common::model::durable_stream::LocalStreamReaderId,
         page: u64,
     ) -> Result<Vec<OplogIndex>, SessionError> {
         self.stream_session_index
-            .read_consumer_page(owned_agent_id, fingerprint, key, reader, page)
+            .read_consumer_page(owned_agent_id, agent_mode, fingerprint, key, reader, page)
             .await
     }
 
@@ -125,6 +127,7 @@ impl WorkerService for DefaultWorkerService {
                     instance_id,
                     create_request,
                     never_live,
+                    standalone_tool,
                 } = *parameters;
                 debug_assert_eq!(persisted_agent_mode, agent_mode);
                 debug_assert_eq!(AgentFingerprint(instance_id), resolved_fingerprint);
@@ -192,6 +195,7 @@ impl WorkerService for DefaultWorkerService {
                     fingerprint: AgentFingerprint(instance_id),
                     agent_mode,
                     create_request,
+                    standalone_tool,
                 };
 
                 let fingerprint = AgentFingerprint(instance_id);
@@ -253,6 +257,13 @@ impl WorkerService for DefaultWorkerService {
                         };
 
                         // Cold path: no in-memory previous, reconcile against stored fields.
+                        // The persisted result index is a cache of the same oplog, so it goes
+                        // with the status it was caught up to and is rebuilt from the oplog.
+                        // Ephemeral agents have no persisted index.
+                        if agent_mode != AgentMode::Ephemeral {
+                            self.clear_invocation_result_index(owned_agent_id, fingerprint)
+                                .await?;
+                        }
                         self.write_cached_status(
                             owned_agent_id,
                             fingerprint,
@@ -343,12 +354,6 @@ impl WorkerService for DefaultWorkerService {
 
         self.remove_cached_status(owned_agent_id, fingerprint)
             .await?;
-        self.remove_all_fields(
-            owned_agent_id,
-            Self::invocation_result_index_namespace(owned_agent_id, fingerprint),
-            "invocation-result index",
-        )
-        .await?;
         self.stream_session_index
             .clear(owned_agent_id, fingerprint)
             .await
@@ -416,6 +421,11 @@ impl WorkerService for DefaultWorkerService {
         fingerprint: AgentFingerprint,
     ) -> Result<(), WorkerExecutorError> {
         record_worker_call("remove_cached_status");
+        // The result index is part of the status cache. Besides deletion, the cached status is
+        // removed when the oplog is fully archived, so that an archived agent keeps nothing in
+        // primary storage; the index goes with it and is rebuilt from the oplog on next access.
+        self.clear_invocation_result_index(owned_agent_id, fingerprint)
+            .await?;
         self.remove_split_status(
             owned_agent_id,
             Self::status_namespace(owned_agent_id, fingerprint),
@@ -435,7 +445,7 @@ impl WorkerService for DefaultWorkerService {
         owned_agent_id: &OwnedAgentId,
         fingerprint: AgentFingerprint,
     ) -> Result<HashSet<OplogIndex>, WorkerExecutorError> {
-        let value: Option<Result<Vec<OplogIndex>, String>> = self
+        let value: Option<Result<Vec<OplogIndex>, DecodeError>> = self
             .key_value_storage
             .with_entity("worker", "get_rejected_periodic_snapshots", "oplog_indexes")
             .get_attempt_deserialize(
@@ -444,10 +454,9 @@ impl WorkerService for DefaultWorkerService {
             )
             .await
             .map_err(WorkerExecutorError::runtime)?;
-        value
-            .transpose()
-            .map(|indexes| indexes.into_iter().flatten().collect())
-            .map_err(WorkerExecutorError::runtime)
+        // The stored rejections are a hint: a set that does not decode is a miss. A start can
+        // select a rejected entry again and reject it again.
+        Ok(value.and_then(Result::ok).into_iter().flatten().collect())
     }
 
     async fn reject_periodic_snapshots(
@@ -470,12 +479,11 @@ impl WorkerService for DefaultWorkerService {
                 .get_raw(namespace.clone(), &field)
                 .await
                 .map_err(WorkerExecutorError::runtime)?;
-            let current_indexes = match &current {
-                Some(current) => {
-                    deserialize::<Vec<OplogIndex>>(current).map_err(WorkerExecutorError::runtime)?
-                }
-                None => Vec::new(),
-            };
+            // A stored set that does not decode is a miss, and this write replaces it.
+            let current_indexes = current
+                .as_deref()
+                .and_then(|current| decode::<Vec<OplogIndex>>(current).ok())
+                .unwrap_or_default();
             let Some(to_store) = rejections_to_store(current_indexes, status, oplog_indexes) else {
                 return Ok(());
             };
@@ -571,7 +579,7 @@ impl WorkerService for DefaultWorkerService {
                     .map(|value| value.to_vec());
                 let persisted = observed_metadata
                     .as_deref()
-                    .map(deserialize::<InvocationResultIndexMetadata>)
+                    .map(decode::<InvocationResultIndexMetadata>)
                     .transpose();
                 let (mut metadata, mut expected_metadata) = match &persisted {
                     Ok(Some(metadata)) if metadata.revert_generation > status_generation => {
@@ -598,7 +606,7 @@ impl WorkerService for DefaultWorkerService {
                             .map(|(_, value)| value.to_vec());
                         let snapshot_decoded = snapshot_metadata
                             .as_deref()
-                            .map(deserialize::<InvocationResultIndexMetadata>)
+                            .map(decode::<InvocationResultIndexMetadata>)
                             .transpose();
                         match snapshot_decoded {
                             Ok(Some(metadata))
@@ -694,10 +702,57 @@ impl WorkerService for DefaultWorkerService {
                         &status.deleted_regions,
                         &entries,
                         |key, position| {
-                            mappings.insert(*key, position);
+                            if !(position.end == InvocationEnd::Cancelled
+                                && mappings.contains_key(key))
+                            {
+                                mappings.insert(*key, position);
+                            }
                         },
                     );
                     advanced.covered_through = *entries.keys().max().unwrap();
+
+                    // A withdrawal never replaces a result that an earlier chunk indexed.
+                    let withdrawals: Vec<InvocationId> = mappings
+                        .iter()
+                        .filter(|(_, position)| position.end == InvocationEnd::Cancelled)
+                        .map(|(key, _)| *key)
+                        .collect();
+                    for key in withdrawals {
+                        let indexed = self
+                            .key_value_storage
+                            .with_entity(
+                                "worker",
+                                "read_invocation_result_index",
+                                "invocation_result",
+                            )
+                            .get_raw(namespace.clone(), &invocation_result_index_field(&key))
+                            .await
+                            .map_err(WorkerExecutorError::runtime)?;
+                        let indexed = match indexed
+                            .map(|value| decode::<PersistedInvocationResult>(&value))
+                            .transpose()
+                        {
+                            Ok(None) => None,
+                            Ok(Some(indexed)) => Some(indexed),
+                            Err(_) => {
+                                // A field that does not decode makes the whole index suspect.
+                                self.invalidate_invocation_result_index(
+                                    &namespace,
+                                    expected_metadata.as_deref(),
+                                )
+                                .await?;
+                                continue 'reload;
+                            }
+                        };
+                        if indexed.is_some_and(|indexed| {
+                            indexed.revert_generation == advanced.revert_generation
+                                && !status
+                                    .deleted_regions
+                                    .is_in_deleted_region(indexed.position.terminal)
+                        }) {
+                            mappings.remove(&key);
+                        }
+                    }
 
                     let mut fields = Vec::with_capacity(mappings.len() + 1);
                     for (key, position) in mappings {
@@ -750,6 +805,66 @@ impl WorkerService for DefaultWorkerService {
         .await
     }
 
+    async fn list_invocation_result_index(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+        status: &AgentStatusRecord,
+    ) -> Result<Option<Vec<(InvocationId, InvocationResultPosition)>>, String> {
+        let namespace = Self::invocation_result_index_namespace(owned_agent_id, fingerprint);
+        let fields = self
+            .key_value_storage
+            .with_entity(
+                "worker",
+                "list_invocation_result_index",
+                "invocation_result",
+            )
+            .get_all_raw(namespace.clone())
+            .await?;
+        let Some(raw_metadata) = fields
+            .iter()
+            .find(|(field, _)| field == INVOCATION_RESULT_INDEX_METADATA_FIELD)
+            .map(|(_, value)| value.to_vec())
+        else {
+            return Ok(None);
+        };
+        let Ok(metadata) = decode::<InvocationResultIndexMetadata>(&raw_metadata) else {
+            return Ok(None);
+        };
+        if metadata.revert_generation != status.invocation_results.revert_generation()
+            || !invocation_result_index_is_complete(&metadata, status)
+        {
+            return Ok(None);
+        }
+
+        let mut results = Vec::with_capacity(fields.len().saturating_sub(1));
+        for (field, value) in &fields {
+            let Some(key) = field.strip_prefix(INVOCATION_RESULT_INDEX_FIELD_PREFIX) else {
+                continue;
+            };
+            let key = key
+                .parse::<InvocationId>()
+                .map_err(|error| error.to_string());
+            let value = decode::<PersistedInvocationResult>(value);
+            let (Ok(key), Ok(value)) = (key, value) else {
+                // A field that does not decode makes the whole index suspect: the next catch-up
+                // rebuilds it from the oplog.
+                self.invalidate_invocation_result_index(&namespace, Some(&raw_metadata))
+                    .await
+                    .map_err(|error| error.to_string())?;
+                return Ok(None);
+            };
+            if value.revert_generation == metadata.revert_generation
+                && !status
+                    .deleted_regions
+                    .is_in_deleted_region(value.position.terminal)
+            {
+                results.push((key, value.position));
+            }
+        }
+        Ok(Some(results))
+    }
+
     async fn lookup_invocation_result_index(
         &self,
         owned_agent_id: &OwnedAgentId,
@@ -776,24 +891,35 @@ impl WorkerService for DefaultWorkerService {
         let Some(metadata) = values.first().and_then(Option::as_ref) else {
             return Ok(InvocationResultIndexLookup::Incomplete);
         };
-        let metadata: InvocationResultIndexMetadata = deserialize(metadata)?;
+        let Ok(metadata) = decode::<InvocationResultIndexMetadata>(metadata) else {
+            // Metadata that does not decode is a miss of the derived index: the next catch-up
+            // rebuilds it from the oplog.
+            let namespace = Self::invocation_result_index_namespace(owned_agent_id, fingerprint);
+            self.invalidate_invocation_result_index(&namespace, values[0].as_deref())
+                .await
+                .map_err(|error| error.to_string())?;
+            return Ok(InvocationResultIndexLookup::Incomplete);
+        };
         if metadata.revert_generation != status.invocation_results.revert_generation() {
             return Ok(InvocationResultIndexLookup::Incomplete);
         }
 
-        let complete = metadata.covered_through >= status.oplog_idx
-            || status
-                .invocation_results
-                .oldest_retained_index()
-                .is_some_and(|oldest| oldest <= metadata.covered_through);
-        if !complete {
+        if !invocation_result_index_is_complete(&metadata, status) {
             return Ok(InvocationResultIndexLookup::Incomplete);
         }
 
         let Some(value) = values.get(1).and_then(Option::as_ref) else {
             return Ok(InvocationResultIndexLookup::DefinitiveMiss);
         };
-        let value: PersistedInvocationResult = deserialize(value)?;
+        let Ok(value) = decode::<PersistedInvocationResult>(value) else {
+            // A field that does not decode makes the whole index suspect: the next catch-up
+            // rebuilds it from the oplog.
+            let namespace = Self::invocation_result_index_namespace(owned_agent_id, fingerprint);
+            self.invalidate_invocation_result_index(&namespace, values[0].as_deref())
+                .await
+                .map_err(|error| error.to_string())?;
+            return Ok(InvocationResultIndexLookup::Incomplete);
+        };
         if value.revert_generation != metadata.revert_generation
             || status
                 .deleted_regions

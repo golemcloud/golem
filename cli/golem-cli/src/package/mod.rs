@@ -8,16 +8,35 @@ use crate::model::app_raw;
 use anyhow::{Context, ensure};
 pub use golem_package::*;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+
+mod remote;
+mod signatures;
 
 const LOCK_NAME: &str = "golem.lock";
 const MAX_LOCK_BYTES: u64 = 512 * 1024;
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct PackageDigest {
     pub digest: String,
+    pub omitted_exports: Vec<OmittedExport>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct OmittedExport {
+    pub kind: ExportKind,
+    pub name: String,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum ExportKind {
+    HttpApi,
+    Mcp,
 }
 
 impl crate::model::cli_output::StructuredOutput for PackageDigest {
@@ -27,6 +46,13 @@ impl crate::model::cli_output::StructuredOutput for PackageDigest {
 impl crate::model::text_format::TextOutput for PackageDigest {
     fn log(&self) {
         crate::log::print_line(&self.digest);
+        for export in &self.omitted_exports {
+            let kind = match export.kind {
+                ExportKind::HttpApi => "HTTP API",
+                ExportKind::Mcp => "MCP",
+            };
+            crate::log::eprint_line(format!("Omitted {kind} export: {}", export.name));
+        }
     }
 }
 
@@ -60,18 +86,34 @@ struct Lock {
     packages: Pins,
 }
 
-pub(crate) fn deserialize_pins<'de, D: serde::Deserializer<'de>>(
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum PackageEntry {
+    File {
+        source: String,
+        version: String,
+        digest: String,
+    },
+    Path {
+        path: PathBuf,
+    },
+}
+
+pub(crate) fn deserialize_pins<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
-) -> Result<Pins, D::Error> {
-    struct Visitor;
-    impl<'de> serde::de::Visitor<'de> for Visitor {
-        type Value = Pins;
+) -> Result<BTreeMap<String, T>, D::Error> {
+    struct Visitor<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Visitor<T> {
+        type Value = BTreeMap<String, T>;
         fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             fmt.write_str("package pins by unique package name")
         }
-        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Pins, M::Error> {
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> Result<Self::Value, M::Error> {
             use serde::de::Error;
-            let mut pins = Pins::new();
+            let mut pins = BTreeMap::new();
             while let Some(name) = map.next_key::<String>()? {
                 if pins.len() >= MAX_PACKAGES {
                     return Err(M::Error::custom("Too many package pins"));
@@ -86,7 +128,7 @@ pub(crate) fn deserialize_pins<'de, D: serde::Deserializer<'de>>(
             Ok(pins)
         }
     }
-    deserializer.deserialize_map(Visitor)
+    deserializer.deserialize_map(Visitor(std::marker::PhantomData))
 }
 
 pub(crate) fn load_lock(root: &Path) -> anyhow::Result<Pins> {
@@ -106,13 +148,17 @@ fn read_lock(root: &Path) -> anyhow::Result<(Lock, Option<Vec<u8>>)> {
     })()
     .with_context(|| {
         format!(
-            "Cannot read {}; repair it and run `golem install <file>`",
+            "Cannot read {}; repair it and run `golem install <source>`",
             path.display()
         )
     })
 }
 
-pub(crate) fn install(flags: &GolemCliGlobalFlags, file: &Path) -> anyhow::Result<()> {
+pub(crate) async fn install(
+    flags: &GolemCliGlobalFlags,
+    source: &str,
+    trust_store: Option<&Path>,
+) -> anyhow::Result<()> {
     ensure!(
         !flags.disable_app_manifest_discovery,
         "Installing a package requires an application manifest"
@@ -125,13 +171,30 @@ pub(crate) fn install(flags: &GolemCliGlobalFlags, file: &Path) -> anyhow::Resul
     let root = manifest_path
         .parent()
         .context("Manifest has no parent directory")?;
-    let path = crate::fs::absolute_lexical_path_from_base_dir(file, &cwd);
-    let package = read(open_regular(&path)?)
-        .with_context(|| format!("Cannot read package {}", path.display()))?;
+    let source = match PackageSource::parse(source) {
+        PackageSource::File(file) => {
+            let path = crate::fs::absolute_lexical_path_from_base_dir(Path::new(file), &cwd);
+            crate::fs::path_to_str(path.strip_prefix(root).unwrap_or(&path))?.to_owned()
+        }
+        _ => source.to_owned(),
+    };
+    let (bytes, registry) = match PackageSource::parse(&source) {
+        PackageSource::Oci(reference) => {
+            let (bytes, registry) =
+                remote::fetch_oci(&remote::oci_reference(reference, None)?, MAX_PACKAGE_BYTES)
+                    .await?;
+            (bytes, Some(registry))
+        }
+        _ => (
+            fetch_source(root, &source, None, MAX_PACKAGE_BYTES).await?,
+            None,
+        ),
+    };
+    let package =
+        read(bytes.as_slice()).with_context(|| format!("Cannot read package {source}"))?;
     let identity = &package.config().package;
-    let source = path.strip_prefix(root).unwrap_or(&path);
     let pin = FilePin {
-        source: crate::fs::path_to_str(source)?.into(),
+        source,
         version: identity.version.clone(),
         digest: package.digest().into(),
     };
@@ -151,18 +214,33 @@ pub(crate) fn install(flags: &GolemCliGlobalFlags, file: &Path) -> anyhow::Resul
 
     let manifest = fs::read_to_string(&manifest_path)?;
     let mut expected = app_raw::Application::from_yaml_str(&manifest)?.packages;
+    ensure!(
+        !matches!(
+            expected.get(&identity.name),
+            Some(PackageEntry::Path { .. })
+        ),
+        "Remove the development path for package {:?} before installing its archive",
+        identity.name
+    );
     let updated = set_package_pin(&manifest, &identity.name, &pin)?;
-    expected.insert(identity.name.clone(), pin.clone());
+    expected.insert(
+        identity.name.clone(),
+        PackageEntry::File {
+            source: pin.source.clone(),
+            version: pin.version.clone(),
+            digest: pin.digest.clone(),
+        },
+    );
     ensure!(
         app_raw::Application::from_yaml_str(&updated)?.packages == expected,
         "Could not update the package pins in the manifest"
     );
 
     let (Lock { packages: mut lock }, previous_lock) = read_lock(root)?;
-    lock.insert(identity.name.clone(), pin);
     // Validate the installed pin without requiring this command to repair unrelated pins.
-    let one = Pins::from([(identity.name.clone(), expected[&identity.name].clone())]);
+    let one = Pins::from([(identity.name.clone(), pin.clone())]);
     check_lock(&one, &one)?;
+    lock.insert(identity.name.clone(), pin);
     ensure!(
         lock.len() <= MAX_PACKAGES,
         "Too many packages in golem.lock"
@@ -178,7 +256,13 @@ pub(crate) fn install(flags: &GolemCliGlobalFlags, file: &Path) -> anyhow::Resul
         &root.join(LOCK_NAME),
         lock_bytes.as_bytes(),
         previous_lock.as_deref(),
-    )
+    )?;
+    if let Some(registry) = registry {
+        signatures::report(&registry, package.digest(), trust_store).await;
+    } else if trust_store.is_some() {
+        crate::log::eprint_line("Package signer trust store is only used for OCI registry sources");
+    }
+    Ok(())
 }
 
 fn save_install(
@@ -199,7 +283,7 @@ fn save_install(
             Some(previous) => previous.persist(lock_path).map(|_| ()).map_err(|e| e.error),
             None => fs::remove_file(lock_path),
         };
-        restored.with_context(|| format!("Could not restore golem.lock after failing to save the manifest ({error}); rerun `golem install <file>`"))?;
+        restored.with_context(|| format!("Could not restore golem.lock after failing to save the manifest ({error}); rerun `golem install <source>`"))?;
         return Err(error).context("Could not save the manifest; golem.lock was restored");
     }
     Ok(())
@@ -290,17 +374,22 @@ impl LocalEffects<'_> {
 
 #[async_trait::async_trait]
 impl PackageEffects for LocalEffects<'_> {
-    fn authorize_file(&self, _name: &str, _pin: &FilePin) -> anyhow::Result<()> {
-        Ok(())
+    fn authorize(&self, _name: &str, pin: &FilePin) -> anyhow::Result<()> {
+        match PackageSource::parse(&pin.source) {
+            PackageSource::File(_) => Ok(()),
+            PackageSource::Url(url) => remote::package_url(url).map(|_| ()),
+            PackageSource::Oci(reference) => {
+                remote::oci_reference(reference, Some(&pin.digest)).map(|_| ())
+            }
+        }
     }
 
     async fn cached(&mut self, digest: &str, limit: u64) -> anyhow::Result<Option<Vec<u8>>> {
         Ok(read_regular(&self.cache_path(digest), limit).ok())
     }
 
-    async fn fetch_file(&mut self, pin: &FilePin, limit: u64) -> anyhow::Result<Vec<u8>> {
-        let path = self.app_root.join(&pin.source);
-        read_regular(&path, limit).with_context(|| format!("Cannot fetch {}", path.display()))
+    async fn fetch(&mut self, pin: &FilePin, limit: u64) -> anyhow::Result<Vec<u8>> {
+        fetch_source(self.app_root, &pin.source, Some(&pin.digest), limit).await
     }
 
     async fn cache(&mut self, digest: &str, bytes: &[u8]) -> anyhow::Result<()> {
@@ -322,6 +411,26 @@ impl PackageEffects for LocalEffects<'_> {
         fs::create_dir_all(path.parent().context("Unpack path has no parent")?)?;
         File::create_new(path)?.write_all(bytes)?;
         Ok(())
+    }
+}
+
+async fn fetch_source(
+    root: &Path,
+    source: &str,
+    digest: Option<&str>,
+    limit: u64,
+) -> anyhow::Result<Vec<u8>> {
+    match PackageSource::parse(source) {
+        PackageSource::File(file) => {
+            let path = root.join(file);
+            read_regular(&path, limit).with_context(|| format!("Cannot fetch {}", path.display()))
+        }
+        PackageSource::Url(url) => remote::fetch_url(remote::package_url(url)?, limit).await,
+        PackageSource::Oci(reference) => {
+            let (bytes, _) =
+                remote::fetch_oci(&remote::oci_reference(reference, digest)?, limit).await?;
+            Ok(bytes)
+        }
     }
 }
 

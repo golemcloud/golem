@@ -20,6 +20,7 @@ use super::syntax::{TokenKind, is_complete, scan};
 use crate::context::GlobalEnvironmentSelector;
 use golem_client::invocation_session::SessionTransportError;
 use golem_client::model::{NativeToolFailure, NativeToolResult, NativeToolSuccess};
+use golem_common::base_model::api;
 use golem_common::model::invocation_session_public::{
     PublicErrorCode, PublicInvocationResult, PublicTypedValue,
 };
@@ -513,30 +514,14 @@ pub fn prompt(
 
 /// The command that looks up a submission's result later under its idempotency key, without
 /// running it again. `global_args` are the profile and environment flags of this session.
-pub fn lookup_command(
-    executable: &str,
-    global_args: &[String],
-    agent: &str,
-    key: &str,
-    tool: &str,
-) -> String {
+pub fn lookup_command(executable: &str, global_args: &[String], agent: &str, key: &str) -> String {
     let mut args = vec![executable.to_string()];
     args.extend(global_args.iter().cloned());
-    args.extend(
-        [
-            "tool",
-            "invoke",
-            "--agent",
-            agent,
-            "--lookup",
-            "--idempotency-key",
-            key,
-            tool,
-            "--",
-            RUN,
-        ]
-        .map(str::to_string),
-    );
+    args.extend([
+        "invocation".to_string(),
+        "get".to_string(),
+        format!("{agent}.{key}"),
+    ]);
     args.iter()
         .map(|arg| shlex::try_quote(arg).map_or_else(|_| arg.clone(), |quoted| quoted.into_owned()))
         .collect::<Vec<_>>()
@@ -684,18 +669,18 @@ pub enum CancelOutcome {
     Running { error: Option<String> },
 }
 
-/// Reads the answer to a cancel request: whether it cancelled, or the failed request's message.
-/// Golem cancels a call only while it is queued. For one that already has its result it
-/// answers that nothing was cancelled, and for a running one that the invocation was not
-/// found, which is an answer and not a failure.
-pub fn classify_cancel(answer: Result<bool, String>) -> CancelOutcome {
+/// Reads the answer to a cancel request: whether it cancelled, or the failed request's error code
+/// and message. Golem cancels a call only while it is queued. For one that already has its result
+/// it answers that nothing was cancelled, and for a running one that it cannot cancel it yet
+/// (`CANNOT_CANCEL_RUNNING_INVOCATION`), which is an answer and not a failure.
+pub fn classify_cancel(answer: Result<bool, (Option<String>, String)>) -> CancelOutcome {
     match answer {
         Ok(true) => CancelOutcome::Cancelled,
         Ok(false) => CancelOutcome::Finished,
-        Err(message) if message.contains("Invocation not found") => {
+        Err((Some(code), _)) if code == api::error_code::CANNOT_CANCEL_RUNNING_INVOCATION => {
             CancelOutcome::Running { error: None }
         }
-        Err(message) => CancelOutcome::Running {
+        Err((_, message)) => CancelOutcome::Running {
             error: Some(message),
         },
     }
@@ -1196,10 +1181,8 @@ mod tests {
                 &strings(&["--profile", "my profile"]),
                 "A(\"m1\")",
                 "k-1",
-                "bash"
             ),
-            "golem --profile 'my profile' tool invoke --agent 'A(\"m1\")' --lookup \
-             --idempotency-key k-1 bash -- run"
+            "golem --profile 'my profile' invocation get 'A(\"m1\").k-1'"
         );
     }
 
@@ -1645,11 +1628,23 @@ mod tests {
         // Golem answers "not cancelled" only for a call that already has its result.
         assert_eq!(classify_cancel(Ok(false)), CancelOutcome::Finished);
         assert_eq!(
-            classify_cancel(Err("Invalid request: Invocation not found".to_string())),
+            classify_cancel(Err((
+                Some("CANNOT_CANCEL_RUNNING_INVOCATION".to_string()),
+                "Cannot cancel a running invocation".to_string()
+            ))),
             CancelOutcome::Running { error: None }
         );
         assert_eq!(
-            classify_cancel(Err("connection refused".to_string())),
+            classify_cancel(Err((
+                Some("INVOCATION_NOT_FOUND".to_string()),
+                "Invocation not found".to_string()
+            ))),
+            CancelOutcome::Running {
+                error: Some("Invocation not found".to_string())
+            }
+        );
+        assert_eq!(
+            classify_cancel(Err((None, "connection refused".to_string()))),
             CancelOutcome::Running {
                 error: Some("connection refused".to_string())
             }

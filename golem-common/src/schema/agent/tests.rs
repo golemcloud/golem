@@ -205,6 +205,7 @@ fn sample_agent_type() -> AgentTypeSchema {
         methods: vec![],
         dependencies: vec![],
         mode: AgentMode::Durable,
+        serial: true,
         http_mount: None,
         snapshotting: Snapshotting::Disabled(Empty {}),
         config: vec![],
@@ -573,7 +574,7 @@ fn projected_helper_keeps_defs_reachable_from_secret_inner() {
         secret_id: uuid::Uuid::nil(),
         config_key: None,
         version: 0,
-        resolved_at: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+        resolved_at: jiff::Timestamp::new(0, 0).unwrap(),
         category: None,
     });
 

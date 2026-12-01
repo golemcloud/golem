@@ -824,7 +824,14 @@ impl<Ctx: WorkerCtx> HostWasmRpc for DurableWorkerCtx<Ctx> {
             if !handle.is_live() && recorded_rpc_denial(self, &handle).await?.is_some() {
                 let start_index = handle.start_index();
                 let response = replay_rpc_denial(self, handle).await?;
-                return Ok(Err(denied_rpc_failure(start_index, response.result)?.into()));
+                return Ok(Err(denied_rpc_failure(
+                    start_index,
+                    response
+                        .result
+                        .into_inline()
+                        .map_err(WorkerExecutorError::runtime)?,
+                )?
+                .into()));
             }
             let started = handle.recorded_span_started(self).await?.ok_or_else(|| {
                 WorkerExecutorError::unexpected_oplog_entry(
@@ -891,7 +898,7 @@ impl<Ctx: WorkerCtx> HostWasmRpc for DurableWorkerCtx<Ctx> {
                         self,
                         handle,
                         HostResponseGolemRpcInvokeAndAwait {
-                            result: Err(error.clone().into()),
+                            result: Err(error.clone().into()).into(),
                         },
                         finished,
                     )
@@ -902,7 +909,7 @@ impl<Ctx: WorkerCtx> HostWasmRpc for DurableWorkerCtx<Ctx> {
                     return Err(handle.trap(error));
                 }
             };
-            let metadata = invocation_metadata(&invocation_id);
+            let metadata = invocation_metadata(&invocation_id)?;
             let stream_auth_ctx = auth_ctx.clone().unwrap_or_else(|| self.agent_auth_ctx());
             let (streams, origin_invocation) = caller_durable_rpc_streams(
                 self,
@@ -928,14 +935,11 @@ impl<Ctx: WorkerCtx> HostWasmRpc for DurableWorkerCtx<Ctx> {
             if !handle.is_live() {
                 match handle.replay(self).await? {
                     CallReplayOutcome::Replayed(persisted) => {
-                        let result = match persisted.result {
-                            Ok(scalar) => Ok(streams
-                                .replay_remote_result()
-                                .await
-                                .map_err(SessionError::into_trap)?
-                                .unwrap_or(scalar)),
-                            Err(error) => Err(InternalRpcError::from(error)),
-                        };
+                        let result = streams
+                            .resolve_rpc_result(persisted.result)
+                            .await
+                            .map_err(SessionError::into_trap)?
+                            .map_err(InternalRpcError::from);
                         finish_span_in_memory(self, span.span_id())?;
                         return match result {
                             Ok(value) => Ok(Ok(InvocationResultWithMetadata {
@@ -969,7 +973,7 @@ impl<Ctx: WorkerCtx> HostWasmRpc for DurableWorkerCtx<Ctx> {
             let remote_result = {
                 let rpc = self.rpc();
                 let agent_id = *self.agent_id();
-                let caller = golem_common::model::caller::Caller::entry(self.self_principal());
+                let caller = self.outgoing_caller();
                 let created_by = self.created_by();
                 let stack = self.clone_as_inherited_stack(span.span_id());
                 let interrupt_signal = interrupt_signal.map(Error::from);
@@ -1042,11 +1046,15 @@ impl<Ctx: WorkerCtx> HostWasmRpc for DurableWorkerCtx<Ctx> {
                 Err(error) => Err(error),
             };
             let span_finished = rpc_span_finished(span.span_id(), &result);
+            let recorded_result = streams
+                .record_rpc_result(result.clone().map_err(Into::into))
+                .await
+                .map_err(SessionError::into_trap)?;
             handle
                 .complete_with_span(
                     self,
                     HostResponseGolemRpcInvokeAndAwait {
-                        result: result.clone().map(strip_streams).map_err(Into::into),
+                        result: recorded_result,
                     },
                     span_finished,
                 )
@@ -1111,7 +1119,14 @@ impl<Ctx: WorkerCtx> HostWasmRpc for DurableWorkerCtx<Ctx> {
                 if recorded_rpc_denial(self, &handle).await?.is_some() {
                     let start_index = handle.start_index();
                     let response = replay_rpc_denial(self, handle).await?;
-                    return Ok(Err(denied_rpc_failure(start_index, response.result)?.into()));
+                    return Ok(Err(denied_rpc_failure(
+                        start_index,
+                        response
+                            .result
+                            .into_inline()
+                            .map_err(WorkerExecutorError::runtime)?,
+                    )?
+                    .into()));
                 }
                 handle
             }
@@ -1130,6 +1145,8 @@ impl<Ctx: WorkerCtx> HostWasmRpc for DurableWorkerCtx<Ctx> {
             &remote_agent_id,
             &idempotency_key,
             &prepared.method_name,
+            &prepared.input_value,
+            prepared.streaming,
             freshness,
         )
         .await
@@ -1154,7 +1171,7 @@ impl<Ctx: WorkerCtx> HostWasmRpc for DurableWorkerCtx<Ctx> {
                     self,
                     handle,
                     HostResponseGolemRpcInvokeAndAwait {
-                        result: Err(error.clone().into()),
+                        result: Err(error.clone().into()).into(),
                     },
                     finished,
                 )
@@ -1162,7 +1179,7 @@ impl<Ctx: WorkerCtx> HostWasmRpc for DurableWorkerCtx<Ctx> {
                 return Ok(Err(error.into()));
             }
         };
-        let metadata = invocation_metadata(&invocation_id);
+        let metadata = invocation_metadata(&invocation_id)?;
         match run_invoke_and_await(
             self,
             self_,
@@ -1284,6 +1301,8 @@ impl<Ctx: WorkerCtx> HostWasmRpc for DurableWorkerCtx<Ctx> {
             &remote_agent_id,
             &idempotency_key,
             &prepared.method_name,
+            &prepared.input_value,
+            prepared.streaming,
             freshness,
         )
         .await
@@ -1315,7 +1334,7 @@ impl<Ctx: WorkerCtx> HostWasmRpc for DurableWorkerCtx<Ctx> {
                 return Ok(Err(error.into()));
             }
         };
-        let metadata = invocation_metadata(&invocation_id);
+        let metadata = invocation_metadata(&invocation_id)?;
         match run_invoke(
             self,
             self_,
@@ -1576,7 +1595,7 @@ impl<Ctx: WorkerCtx> HostWasmRpc for DurableWorkerCtx<Ctx> {
                         self,
                         handle,
                         HostResponseGolemRpcInvokeAndAwait {
-                            result: Err(error.clone().into()),
+                            result: Err(error.clone().into()).into(),
                         },
                         finished,
                     )
@@ -1585,7 +1604,7 @@ impl<Ctx: WorkerCtx> HostWasmRpc for DurableWorkerCtx<Ctx> {
                 }
                 Err(error) => return Err(handle.trap(error)),
             };
-            let metadata = invocation_metadata(&invocation_id);
+            let metadata = invocation_metadata(&invocation_id)?;
             let stream_auth_ctx = auth_ctx.clone().unwrap_or_else(|| self.agent_auth_ctx());
             let (streams, origin_invocation) = caller_durable_rpc_streams(
                 self,
@@ -1776,6 +1795,8 @@ impl<Ctx: WorkerCtx> HostWasmRpc for DurableWorkerCtx<Ctx> {
             &remote_agent_id,
             &idempotency_key,
             &method_name,
+            &input_value,
+            false,
             freshness,
         )
         .await
@@ -1799,7 +1820,7 @@ impl<Ctx: WorkerCtx> HostWasmRpc for DurableWorkerCtx<Ctx> {
                     self,
                     handle,
                     HostResponseGolemRpcInvokeAndAwait {
-                        result: Err(error.clone().into()),
+                        result: Err(error.clone().into()).into(),
                     },
                     finished,
                 )
@@ -1807,7 +1828,7 @@ impl<Ctx: WorkerCtx> HostWasmRpc for DurableWorkerCtx<Ctx> {
                 return bake_closed_async_error(self.table(), error);
             }
         };
-        let metadata = invocation_metadata(&invocation_id);
+        let metadata = invocation_metadata(&invocation_id)?;
 
         let request = HostRequestGolemRpcInvoke {
             remote_agent_id: remote_agent_id.agent_id(),

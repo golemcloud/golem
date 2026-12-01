@@ -1,3 +1,4 @@
+use golem_rust::agentic::spawn_local;
 use golem_rust::bindings::golem::agent::host::{Datetime, RpcError, WasmRpc};
 use golem_rust::golem_schema::CardId;
 use golem_rust::permissions::{
@@ -10,6 +11,8 @@ use golem_rust::{
     encode_schema_value,
 };
 use std::cell::RefCell;
+use std::rc::Rc;
+use std::task::{Poll, Waker};
 use std::time::Duration;
 
 fn encode_parameters(values: Vec<SchemaValue>) -> golem_rust::schema::wit::wire::SchemaValueTree {
@@ -482,6 +485,66 @@ pub trait ScopeCardAgent {
     /// [`labelled_wallet`] during that call.
     async fn lend_scope_to_wallet_lister(&self, target: String) -> LabelledWallet;
 
+    /// Lends a scope card derived from this agent's initial card to the
+    /// `ScopeCardAgent` `target` and returns what the target's
+    /// `observe_lent_scope_around_return` observed before it returned.
+    async fn lend_scope_around_return(&self, target: String) -> Option<CardId>;
+
+    /// Returns the id of the scope card lent to this invocation by an agent
+    /// whose initial card is `root_card_id`, as the wallet lists it before the
+    /// method returns. Background work that becomes ready only when the method
+    /// returns lists it again, and keeps what it saw in agent state.
+    async fn observe_lent_scope_around_return(&self, root_card_id: CardId) -> Option<CardId>;
+
+    /// What the background work of each `observe_lent_scope_around_return`
+    /// listed after its method returned.
+    fn lent_scope_observations_after_return(&self) -> Vec<Option<CardId>>;
+
+    /// Lends a scope card derived from this agent's initial card to the
+    /// `ScopeCardAgent` `target`'s `use_lent_scope_handles_around_return`,
+    /// which uses it towards the `ScopeCardAgent` `witness`, and returns the
+    /// checks that method made before it returned.
+    async fn lend_scope_for_handle_use(
+        &self,
+        target: String,
+        witness: String,
+    ) -> Vec<(String, bool)>;
+
+    /// Lends the scope card lent to this invocation, and a scope card derived
+    /// from it, to `witness`, and returns whether each step was permitted.
+    /// Background work that becomes ready only when the method returns uses
+    /// the same handles again and lends a scope card derived from this
+    /// agent's own wallet; it keeps its checks in agent state.
+    async fn use_lent_scope_handles_around_return(&self, witness: String) -> Vec<(String, bool)>;
+
+    /// The checks of the background work of each
+    /// `use_lent_scope_handles_around_return`.
+    fn lent_scope_handle_checks_after_return(&self) -> Vec<Vec<(String, bool)>>;
+
+    /// Derives a scope card from the concrete wallet card that expires at
+    /// `root_expiry` and the initial card, lends it to the `ScopeCardAgent`
+    /// `target`'s `hold_lent_scope_through_drain`, and returns the promise that
+    /// method returned.
+    async fn lend_scope_held_through_drain(
+        &self,
+        target: String,
+        witness: String,
+        witness_release: PromiseId,
+        root_expiry: Expiry,
+    ) -> PromiseId;
+
+    /// Returns a promise that background work, which becomes ready only when
+    /// the method returns, awaits: the invocation's lent scope card stays
+    /// installed, hidden by the return, until the drain ends. After the
+    /// promise, the background work waits in a synchronous call of the
+    /// `ScopeCardAgent` `witness`'s `await_release` of `witness_release`, then
+    /// inspects the initial card that the method listed.
+    async fn hold_lent_scope_through_drain(
+        &self,
+        witness: String,
+        witness_release: PromiseId,
+    ) -> PromiseId;
+
     /// Derives a scope card and lends it to the `ScopeCardAgent` `target`.
     /// The parents are, in this order, the concrete wallet cards that expire
     /// at `parent_expiries`, then the initial card. Returns the earliest of
@@ -537,6 +600,10 @@ pub trait ScopeCardAgent {
     ) -> (CardId, CardId, Vec<(String, bool)>);
 
     fn installed_template_grants(&self) -> Vec<(CardId, Vec<CardId>, String)>;
+
+    /// Lends a scope card derived from this agent's initial card to the `SharedScopeAgent`
+    /// `target`'s `hold_lent_scope`, and returns when that method returns.
+    async fn lend_scope_to_shared(&self, target: String, witness: String, release: PromiseId);
 }
 
 /// The cards that `keep_derived_cards` keeps across invocations.
@@ -614,6 +681,52 @@ pub struct ScopeCardAgentImpl {
     wallet_observations: RefCell<Vec<u64>>,
     card_decisions: RefCell<Vec<String>>,
     kept_cards: RefCell<KeptCards>,
+    lent_scope_after_return: Rc<RefCell<Vec<Option<CardId>>>>,
+    lent_handle_checks_after_return: Rc<RefCell<Vec<HandleChecks>>>,
+}
+
+/// Named checks of scope-card handle uses, each with whether it held.
+type HandleChecks = Vec<(String, bool)>;
+
+/// Lends `card` to the `ScopeCardAgent` `witness` on a raw synchronous call.
+fn lend_to_witness(witness: &str, card: &raw::Card) -> Result<(), RpcError> {
+    let card_id = raw::id(card);
+    scope_card_rpc(witness.to_string())
+        .invoke_and_await(
+            "inspect_scope",
+            encode_parameters(vec![card_id.to_value(), card_id.to_value()]),
+            Some(card),
+        )
+        .map(|_| ())
+}
+
+/// A one-shot signal between a method and its background work: the method
+/// opens it as its last step, so the background work waiting for it runs only
+/// after the method returned.
+#[derive(Clone, Default)]
+struct ReturnGate(Rc<RefCell<(bool, Option<Waker>)>>);
+
+impl ReturnGate {
+    fn open(&self) {
+        let mut state = self.0.borrow_mut();
+        state.0 = true;
+        if let Some(waker) = state.1.take() {
+            waker.wake();
+        }
+    }
+
+    async fn opened(&self) {
+        std::future::poll_fn(|cx| {
+            let mut state = self.0.borrow_mut();
+            if state.0 {
+                Poll::Ready(())
+            } else {
+                state.1 = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        })
+        .await
+    }
 }
 
 /// A recipient that no agent of the test environment matches, so installing a card restricted to
@@ -632,6 +745,8 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
             wallet_observations: RefCell::new(Vec::new()),
             card_decisions: RefCell::new(Vec::new()),
             kept_cards: RefCell::new(KeptCards::default()),
+            lent_scope_after_return: Rc::default(),
+            lent_handle_checks_after_return: Rc::default(),
         }
     }
 
@@ -1110,6 +1225,14 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         grants
     }
 
+    async fn lend_scope_to_shared(&self, target: String, witness: String, release: PromiseId) {
+        let scope_card = derive_scope_card();
+        SharedScopeAgentClient::upsert(target)
+            .with_scope_card(&scope_card)
+            .hold_lent_scope(witness, release)
+            .await
+    }
+
     async fn typed_card_scenario(
         &self,
         caller_agent_id: AgentId,
@@ -1402,6 +1525,165 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
             .await
     }
 
+    async fn lend_scope_around_return(&self, target: String) -> Option<CardId> {
+        let scope_card = derive_scope_card();
+        ScopeCardAgentClient::upsert(target)
+            .with_scope_card(&scope_card)
+            .observe_lent_scope_around_return(raw::id(&raw::template()))
+            .await
+    }
+
+    async fn observe_lent_scope_around_return(&self, root_card_id: CardId) -> Option<CardId> {
+        let returned = ReturnGate::default();
+        let after_return = self.lent_scope_after_return.clone();
+        let background_root = root_card_id.clone();
+        let background_returned = returned.clone();
+        spawn_local(async move {
+            background_returned.opened().await;
+            let listed = lent_scope_card_observation(&background_root).2;
+            after_return.borrow_mut().push(listed);
+        });
+        let listed = lent_scope_card_observation(&root_card_id).2;
+        returned.open();
+        listed
+    }
+
+    fn lent_scope_observations_after_return(&self) -> Vec<Option<CardId>> {
+        self.lent_scope_after_return.borrow().clone()
+    }
+
+    async fn lend_scope_for_handle_use(
+        &self,
+        target: String,
+        witness: String,
+    ) -> Vec<(String, bool)> {
+        let scope_card = derive_scope_card();
+        ScopeCardAgentClient::upsert(target)
+            .with_scope_card(&scope_card)
+            .use_lent_scope_handles_around_return(witness)
+            .await
+    }
+
+    async fn use_lent_scope_handles_around_return(&self, witness: String) -> Vec<(String, bool)> {
+        let lent = raw::labelled_wallet()
+            .into_iter()
+            .find_map(|(kind, card)| (kind == "scope").then_some(card))
+            .expect("the lent scope card is not listed");
+        let derived = raw::derive_scope(&[&lent]);
+        let before = vec![
+            (
+                "lending the lent card is permitted".to_string(),
+                lend_to_witness(&witness, &lent).is_ok(),
+            ),
+            (
+                "deriving from the lent card is permitted".to_string(),
+                derived.is_ok(),
+            ),
+            (
+                "lending a card derived from the lent card is permitted".to_string(),
+                derived
+                    .as_ref()
+                    .is_ok_and(|derived| lend_to_witness(&witness, derived).is_ok()),
+            ),
+        ];
+        let derived = derived.expect("deriving from the lent scope card failed");
+        let returned = ReturnGate::default();
+        let background_returned = returned.clone();
+        let after_return = self.lent_handle_checks_after_return.clone();
+        spawn_local(async move {
+            background_returned.opened().await;
+            let own = raw::derive_scope_card();
+            let checks = vec![
+                (
+                    "lending the lent card is denied".to_string(),
+                    matches!(lend_to_witness(&witness, &lent), Err(RpcError::Denied(_))),
+                ),
+                (
+                    "deriving from the lent card is not permitted".to_string(),
+                    matches!(
+                        raw::derive_scope(&[&lent]),
+                        Err(raw::PermissionError::NotPermitted(_))
+                    ),
+                ),
+                (
+                    "lending a card derived from the lent card is denied".to_string(),
+                    matches!(
+                        lend_to_witness(&witness, &derived),
+                        Err(RpcError::Denied(_))
+                    ),
+                ),
+                (
+                    "lending a card derived from the own wallet is permitted".to_string(),
+                    lend_to_witness(&witness, &own).is_ok(),
+                ),
+            ];
+            after_return.borrow_mut().push(checks);
+        });
+        returned.open();
+        before
+    }
+
+    fn lent_scope_handle_checks_after_return(&self) -> Vec<Vec<(String, bool)>> {
+        self.lent_handle_checks_after_return.borrow().clone()
+    }
+
+    async fn lend_scope_held_through_drain(
+        &self,
+        target: String,
+        witness: String,
+        witness_release: PromiseId,
+        root_expiry: Expiry,
+    ) -> PromiseId {
+        let template = parent_card();
+        let grant = retained_inspect_grant(&template);
+        let expiring = permissions::wallet()
+            .into_iter()
+            .find_map(|card| match card {
+                WalletCard::Concrete(card)
+                    if card.expires_at().map(expiry) == Some(root_expiry) =>
+                {
+                    Some(card)
+                }
+                _ => None,
+            })
+            .expect("no concrete wallet card expires at the requested root expiry");
+        let scope_card = permissions::derive_scope(
+            &[(&expiring).into(), (&template).into()],
+            &lower_positive(grant),
+        )
+        .expect("scope-card derivation failed");
+        ScopeCardAgentClient::upsert(target)
+            .with_scope_card(&scope_card)
+            .hold_lent_scope_through_drain(witness, witness_release)
+            .await
+    }
+
+    async fn hold_lent_scope_through_drain(
+        &self,
+        witness: String,
+        witness_release: PromiseId,
+    ) -> PromiseId {
+        let template = raw::template();
+        let release = create_promise();
+        let background_release = release.clone();
+        let returned = ReturnGate::default();
+        let background_returned = returned.clone();
+        spawn_local(async move {
+            background_returned.opened().await;
+            await_promise(&background_release).await;
+            scope_card_rpc(witness)
+                .invoke_and_await(
+                    "await_release",
+                    encode_parameters(vec![witness_release.to_value()]),
+                    None,
+                )
+                .expect("waiting for the witness release failed");
+            raw::view(&template).expect("inspecting the initial card failed");
+        });
+        returned.open();
+        release
+    }
+
     async fn expiring_scope_expiries(
         &self,
         target: String,
@@ -1584,6 +1866,155 @@ impl SealedScopeAgent for SealedScopeAgentImpl {
             )
         });
         (!listed.is_empty(), parent_refused)
+    }
+}
+
+/// An agent with `serial = false` that keeps the handle of a scope card lent to one invocation in
+/// its shared agent value, so that its other invocations can try to use it.
+#[agent_definition(serial = false)]
+pub trait SharedScopeAgent {
+    fn new(name: String) -> Self;
+
+    /// Creates the promise that `hold_lent_scope` waits for.
+    fn create_release(&self) -> PromiseId;
+
+    /// Keeps the handle of the scope card lent to this invocation in the agent value, then uses
+    /// it towards the `ScopeCardAgent` `witness`: before an await, after waiting for `release`,
+    /// in background work that runs before the return, and in background work that runs only
+    /// after the return. Keeps the named checks in the agent value.
+    async fn hold_lent_scope(&self, witness: String, release: PromiseId);
+
+    /// Whether the agent value holds a lent scope-card handle.
+    fn holds_lent_scope(&self) -> bool;
+
+    /// Uses the kept handle towards `witness`, and as a derivation parent, from this invocation.
+    /// Keeps the named checks in the agent value and returns them.
+    fn use_held_scope(&self, witness: String) -> Vec<(String, bool)>;
+
+    /// The checks of `hold_lent_scope` and of its background work before the return, in the
+    /// order they ran, the checks of each `use_held_scope`, and the checks of the background
+    /// work that ran after the return.
+    fn scope_checks(
+        &self,
+    ) -> (
+        Vec<(String, bool)>,
+        Vec<Vec<(String, bool)>>,
+        Vec<(String, bool)>,
+    );
+}
+
+pub struct SharedScopeAgentImpl {
+    held: RefCell<Option<Rc<raw::Card>>>,
+    holder_checks: Rc<RefCell<HandleChecks>>,
+    other_checks: RefCell<Vec<HandleChecks>>,
+    after_return_checks: Rc<RefCell<HandleChecks>>,
+}
+
+/// Whether lending `card` to `witness` and deriving from `card` are both refused.
+fn handle_refused(witness: &str, card: &raw::Card) -> HandleChecks {
+    vec![
+        (
+            "lending the held card is denied".to_string(),
+            matches!(lend_to_witness(witness, card), Err(RpcError::Denied(_))),
+        ),
+        (
+            "deriving from the held card is not permitted".to_string(),
+            matches!(
+                raw::derive_scope(&[card]),
+                Err(raw::PermissionError::NotPermitted(_))
+            ),
+        ),
+    ]
+}
+
+#[agent_implementation]
+impl SharedScopeAgent for SharedScopeAgentImpl {
+    fn new(_name: String) -> Self {
+        Self {
+            held: RefCell::default(),
+            holder_checks: Rc::default(),
+            other_checks: RefCell::default(),
+            after_return_checks: Rc::default(),
+        }
+    }
+
+    fn create_release(&self) -> PromiseId {
+        create_promise()
+    }
+
+    async fn hold_lent_scope(&self, witness: String, release: PromiseId) {
+        let lent = Rc::new(
+            raw::labelled_wallet()
+                .into_iter()
+                .find_map(|(kind, card)| (kind == "scope").then_some(card))
+                .expect("the lent scope card is not listed"),
+        );
+        *self.held.borrow_mut() = Some(lent.clone());
+        let checks = self.holder_checks.clone();
+        let record = move |check: &str, holds: bool| {
+            checks.borrow_mut().push((check.to_string(), holds));
+        };
+        record(
+            "lending the lent card before an await is permitted",
+            lend_to_witness(&witness, &lent).is_ok(),
+        );
+        await_promise(&release).await;
+        record(
+            "lending the lent card after an await is permitted",
+            lend_to_witness(&witness, &lent).is_ok(),
+        );
+
+        let background_done = ReturnGate::default();
+        spawn_local({
+            let witness = witness.clone();
+            let lent = lent.clone();
+            let record = record.clone();
+            let background_done = background_done.clone();
+            async move {
+                record(
+                    "lending the lent card in background work before the return is permitted",
+                    lend_to_witness(&witness, &lent).is_ok(),
+                );
+                background_done.open();
+            }
+        });
+        background_done.opened().await;
+
+        let returned = ReturnGate::default();
+        spawn_local({
+            let returned = returned.clone();
+            let after_return = self.after_return_checks.clone();
+            async move {
+                returned.opened().await;
+                after_return
+                    .borrow_mut()
+                    .extend(handle_refused(&witness, &lent));
+            }
+        });
+        returned.open();
+    }
+
+    fn holds_lent_scope(&self) -> bool {
+        self.held.borrow().is_some()
+    }
+
+    fn use_held_scope(&self, witness: String) -> HandleChecks {
+        let held = self
+            .held
+            .borrow()
+            .clone()
+            .expect("no lent scope-card handle is held");
+        let checks = handle_refused(&witness, &held);
+        self.other_checks.borrow_mut().push(checks.clone());
+        checks
+    }
+
+    fn scope_checks(&self) -> (HandleChecks, Vec<HandleChecks>, HandleChecks) {
+        (
+            self.holder_checks.borrow().clone(),
+            self.other_checks.borrow().clone(),
+            self.after_return_checks.borrow().clone(),
+        )
     }
 }
 

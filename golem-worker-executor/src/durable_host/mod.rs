@@ -24,6 +24,7 @@ mod construction;
 mod entity_context;
 mod error_history;
 mod execution_state;
+mod file_lock;
 mod filesystem;
 mod invocation;
 mod recovery;
@@ -31,6 +32,7 @@ mod replay_to_live;
 mod resources;
 mod snapshots;
 mod wasi;
+pub(crate) use attribution::{InvocationAttribution, InvocationKey, with_import_access};
 pub(crate) use authorization::context::{
     add_wallet_card, adopt_recorded_wallet_generation,
     agent_effective_surface_from_component_metadata, agent_initial_card_from_component_metadata,
@@ -51,10 +53,15 @@ use authorization::context::{
 pub(crate) use error_history::{last_error, recover_stderr_logs};
 #[cfg(test)]
 use filesystem::component_file_node;
+pub(crate) use filesystem::get_file_system_node;
+pub use filesystem::{EffectHistory, EffectRelease, FilesystemDelivery, FilesystemOrder};
+#[cfg(test)]
+use invocation::{
+    FailureAttribution, drain_give_up_retry_state, ephemeral_terminal_decision,
+    ephemeral_terminal_trap, failure_attribution,
+};
 #[cfg(test)]
 pub(crate) use invocation::{ephemeral_suspend_trap, terminal_entry_refusal};
-#[cfg(test)]
-use invocation::{ephemeral_terminal_decision, ephemeral_terminal_trap};
 pub(crate) use recovery::selected_recovery_error;
 #[cfg(test)]
 use recovery::{
@@ -88,6 +95,7 @@ mod input_observation;
 pub mod io;
 pub mod keyvalue;
 mod logging;
+pub(crate) mod outgoing_caller;
 pub mod p3;
 pub(crate) mod permissions;
 pub mod quota;
@@ -113,7 +121,6 @@ pub mod rpc;
 pub(crate) mod sockets;
 pub mod stream_bus;
 pub(crate) mod stream_outcome;
-pub mod stream_session;
 pub mod stream_transport;
 mod suspendable_wait;
 pub mod tail_work;
@@ -219,14 +226,15 @@ use crate::services::{
 };
 use crate::services::{HasComponentService, HasOplogService, HasWorkerService};
 use crate::wasi_filesystem::AgentDescriptor;
+use crate::wasi_filesystem::p2::types::{FileInputStream, FileOutputStream};
 use crate::wasi_host;
 use crate::worker::agent_config::effective_agent_config;
 use crate::worker::instance::{OwnerExecution, OwnerRuntimeResources};
 use crate::worker::invocation::{
-    AgentExportFuncs, InvokeResult, invocation_uses_streams, invoke_observed_and_traced,
-    load_load_snapshot_guest, lower_invocation,
+    AgentExportFuncs, InvokeResult, ReturnRecorder, invocation_uses_streams,
+    invoke_observed_and_traced, load_load_snapshot_guest, lower_invocation,
 };
-use crate::worker::owner_lane::{OwnerInvocationId, OwnerInvocationPermit};
+use crate::worker::owner_lane::OwnerInvocationId;
 use crate::worker::owner_wallet::{
     AuthorityScopeInputs, CardEventBoundary, OwnerAuthoritySnapshot, WalletCards, WalletSnapshot,
 };
@@ -234,15 +242,17 @@ use crate::worker::start_outcome::{self, BaselineRole, SnapshotRecoveryResult};
 use crate::worker::status::{StatusError, calculate_last_known_status_with_checkpoint};
 use crate::worker::{InvocationFailureDecision, RetryDecision, Worker};
 use crate::workerctx::{
-    ExternalOperations, FileSystemReading, InvocationContextManagement, InvocationHooks,
-    InvocationManagement, PublicWorkerIo, StatusManagement, UpdateManagement, WorkerCtx,
+    ExternalOperations, InvocationContextManagement, InvocationHooks, InvocationManagement,
+    PreparedInstance, PublicWorkerIo, ResultRecordedAt, StatusManagement, UpdateManagement,
+    WorkerCtx,
 };
 use anyhow::anyhow;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+
 pub(crate) use concurrent::{CallReplayOutcome, DurableCallSession, NotCancellable};
 pub use durability::*;
 use golem_common::base_model::oplog::QueuedCardEvent;
+use golem_common::model::InterruptKind;
 use golem_common::model::TransactionId;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::TypedAgentConfigEntry;
@@ -282,9 +292,7 @@ use golem_common::model::{
 use golem_common::model::{PredicateValue, RetryPolicyState, RetryProperties};
 use golem_common::resource_runtime::Uri;
 use golem_common::resource_runtime::{ResourceStore, ResourceTypeId};
-use golem_service_base::error::worker_executor::{
-    GolemSpecificWasmTrap, InterruptKind, WorkerExecutorError,
-};
+use golem_service_base::error::worker_executor::{GolemSpecificWasmTrap, WorkerExecutorError};
 use golem_service_base::model::component::Component;
 use golem_service_base::model::{
     ComponentFileSystemNode, ComponentFileSystemNodeDetails, GetFileSystemNodeResult,
@@ -395,8 +403,9 @@ pub struct DurableWorkerCtx<Ctx: WorkerCtx> {
     producer_disposal_tasks: Option<crate::worker::tasks::NativeReconstructionTasks>,
     pub(crate) tool_frontends: Option<Arc<stream_transport::ToolFrontendScope>>,
     pub(crate) host_initiations: Option<Arc<concurrent::initiation_owner::InitiationOwner<Ctx>>>,
-    pub(crate) schema_producers: stream_outcome::ProducerOutcomeScope,
-    schema_output_tasks: Mutex<Option<crate::worker::tasks::NativeReconstructionTasks>>,
+    schema_producers: stream_outcome::ProducerOutcomeScope,
+    /// The owners of the invocations' schema output tasks; teardown takes and stops them.
+    schema_output_tasks: Mutex<Option<Vec<Arc<crate::worker::tasks::NativeReconstructionTasks>>>>,
     owner_execution: Arc<OwnerExecution>,
     pub(crate) runtime_suspension: Option<Arc<crate::worker::suspension::RuntimeStore>>,
     pub(crate) guest_imports: Arc<durability::GuestImportNumbering>,
@@ -418,11 +427,13 @@ pub struct DurableWorkerCtx<Ctx: WorkerCtx> {
     /// Per-instance cache of resolved typed guest export handles, populated
     /// lazily on first use during invocation dispatch.
     agent_export_funcs: AgentExportFuncs,
+    /// The Store's file locks; dropping the context releases them.
+    file_locks: Option<crate::worker::file_locks::FileLockHolder>,
     _store_alive_guard: StoreAliveGuard,
 }
 
 pub(crate) struct PrimaryInvocationBody {
-    permit: Option<OwnerInvocationPermit>,
+    registration: crate::worker::owner_lane::OwnerInvocationRegistration,
 }
 
 /// Golem accounts every Wasmtime memory the same way: guest linear memories and the GC heaps
@@ -513,14 +524,24 @@ const INSTALLED_CHILD_CARD_ID_CONTEXT: &str = "golem:permissions:installed-child
 const SCOPE_CARD_ID_CONTEXT: &str = "golem:permissions:scope-card-id:v1";
 const UUID_V7_MAX_TIMESTAMP: u64 = (1_u64 << 48) - 1;
 
-/// Guard for the per-invocation wall-clock deadline; see
-/// [`DurableWorkerCtx::arm_invocation_deadline`]. Holds the shared latch and the timer task;
-/// dropping it aborts the timer and clears the latch so the deadline never outlives its
-/// invocation.
+/// Guard for the per-invocation wall-clock deadline of one invocation; see
+/// [`DurableWorkerCtx::arm_invocation_deadline`]. Holds the deadline's state and the timer
+/// task; dropping it aborts the timer and withdraws a fired deadline from the Store's count of
+/// exceeded deadlines, so the deadline never outlives its invocation.
 pub struct InvocationDeadline {
-    latch: Arc<AtomicBool>,
+    state: Arc<std::sync::Mutex<InvocationDeadlineState>>,
+    exceeded: Arc<AtomicUsize>,
     duration: Option<Duration>,
     timer: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// The state of one invocation deadline. The timer moves `Armed` to `Fired`, and
+/// [`InvocationDeadline::disarm`] moves `Armed` to `Disarmed`; whichever comes first wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InvocationDeadlineState {
+    Armed,
+    Fired,
+    Disarmed,
 }
 
 /// Guard for the post-completion tail-work deadline. When the deadline fires it cooperatively
@@ -679,6 +700,9 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     pub(crate) fn dispose_trapped_guest_resources(&mut self) {
         *self.table.lock().unwrap() = ResourceTable::new();
         drop(self.filesystem_preopen.take());
+        self.state.open_filesystem_input_streams.clear();
+        self.state.open_filesystem_output_streams.clear();
+        drop(self.file_locks.take());
     }
 
     /// The idempotency key of an accessor call. It takes the next entity logical position, so an
@@ -718,14 +742,14 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .expect("ResourceTable mutex must never fail")
     }
 
-    pub(crate) fn register_filesystem_input_stream(&mut self, rep: u32) {
-        self.state.open_filesystem_input_streams.insert(rep);
+    pub fn register_filesystem_input_stream(&mut self, rep: u32, stream: FileInputStream) {
+        self.state.open_filesystem_input_streams.insert(rep, stream);
     }
 
-    pub(crate) fn register_filesystem_output_stream(&mut self, rep: u32) {
+    pub fn register_filesystem_output_stream(&mut self, rep: u32, stream: FileOutputStream) {
         self.state
             .open_filesystem_output_streams
-            .insert(rep, FilesystemOutputStreamState);
+            .insert(rep, stream);
     }
 
     /// Returns whether the given direction of a TCP socket's one-shot stream has
@@ -784,12 +808,6 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
     pub fn filesystem_capability(&self) -> FilesystemCapability {
         self.filesystem
-    }
-
-    pub(crate) async fn acquire_owner_filesystem_inspection(
-        &self,
-    ) -> Result<crate::worker::owner_lane::OwnerLaneExclusiveGuard, WorkerExecutorError> {
-        Ok(self.owner_execution.lane().acquire_exclusive().await)
     }
 
     pub fn created_by(&self) -> AccountId {
@@ -1009,10 +1027,6 @@ pub trait DurableWorkerCtxView<Ctx: WorkerCtx> {
     fn durable_ctx_mut(&mut self) -> &mut DurableWorkerCtx<Ctx>;
 }
 
-pub(crate) struct OperatorAuthorizedOplogProcessorInvocationGuard {
-    active: Arc<AtomicBool>,
-}
-
 /// Invocation scope an entity Store inherits from the Store that started its invocation. Tool and
 /// middleware code acts as if it were inlined in the owner agent, so the inherited scope follows
 /// the primary Store's rules: it applies as soon as it is installed, its roots are checked at the
@@ -1082,9 +1096,6 @@ struct TransactionProtocol {
     replay_end: Option<concurrent::ReplayCallHandle>,
     _live_call_permit: concurrent::LiveCallPermit,
 }
-
-#[derive(Debug)]
-pub(crate) struct FilesystemOutputStreamState;
 
 /// Direction of a P3 TCP one-shot stream acquisition (`send` vs `receive`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1167,26 +1178,14 @@ struct PrivateDurableWorkerState {
     /// WebSocket connection state indexed by websocket resource rep.
     open_websocket_connections: HashMap<u32, WebSocketConnectionState>,
 
-    /// Tracks file-backed wasi output streams so quota charging can be based on
-    /// actual file growth instead of requested write size.
-    open_filesystem_output_streams: HashMap<u32, FilesystemOutputStreamState>,
+    /// The file streams of `write-via-stream` and `append-via-stream`, by the rep of their
+    /// resource. The durable host runs their operations.
+    open_filesystem_output_streams: HashMap<u32, FileOutputStream>,
 
-    /// Reps of file-backed wasi input streams created by `read_via_stream`. Used together with
-    /// [`Self::file_stream_pollables`] to identify pollables whose backing operation re-executes
-    /// during replay.
-    open_filesystem_input_streams: HashSet<u32>,
+    /// The file streams of `read-via-stream`, by the rep of their resource. The durable host runs
+    /// their operations.
+    open_filesystem_input_streams: HashMap<u32, FileInputStream>,
 
-    /// Reps of pollables subscribed to file-backed input/output streams. Reads/writes on file
-    /// streams are not persisted — they re-execute against the restored filesystem during replay —
-    /// but their readiness is driven by a background host task that a live `io::poll::poll` /
-    /// `pollable::ready` actually awaited before its result was recorded. When such a poll is
-    /// replayed, the executor must await the real readiness of these pollables before handing the
-    /// guest the recorded result; otherwise the guest's read/poll loop observes a not-yet-ready
-    /// stream after a "ready" poll and issues more polls than were recorded, diverging from the
-    /// oplog.
-    file_stream_pollables: HashSet<u32>,
-
-    tcp_connect_replay: sockets::tcp::TcpConnectReplay,
     /// The hostnames that this Store's completed address lookups linked to addresses, for the
     /// grant check of socket connects and datagrams.
     resolved_names: sockets::resolved_names::SharedResolvedNames,
@@ -1206,11 +1205,6 @@ struct PrivateDurableWorkerState {
     /// method cannot. Replay sets it from the history after the baseline of the start, so after a
     /// restart it still points at a change that no later automatic snapshot record holds.
     last_state_change: Option<OplogIndex>,
-
-    /// Oplog-processor plugin calls are admitted by the operator when the plugin is installed,
-    /// outside the per-agent permission-card model. This is set only while dispatching the
-    /// executor-created `ProcessOplogEntries` invocation and reset before invocation teardown.
-    operator_authorized_oplog_processor_invocation: Arc<AtomicBool>,
 
     component_metadata: Component,
     owner_component_metadata: Option<Arc<Component>>,
@@ -1271,13 +1265,13 @@ struct PrivateDurableWorkerState {
     /// [`tail_work::TailWorkTracker`]) before `AgentInvocationFinished` is written.
     tail_work: tail_work::TailWorkTracker,
 
-    /// Latched when the current invocation's wall-clock deadline
-    /// (`limits.max_invocation_duration`) has been exceeded. Shared with the deadline timer task
-    /// (see [`DurableWorkerCtx::arm_invocation_deadline`]); read by `check_interrupt` (epoch
-    /// callback) and `create_interrupt_signal` so both executing wasm and newly created
-    /// cooperative parks observe the deadline. Cleared when the deadline is (re-)armed and when
-    /// its guard drops at the invocation boundary.
-    invocation_deadline_exceeded: Arc<AtomicBool>,
+    /// The number of invocation deadlines (`limits.max_invocation_duration`) that fired and
+    /// whose guards live. Each running invocation arms its own deadline (see
+    /// [`DurableWorkerCtx::arm_invocation_deadline`]); a fired one stops the agent like a trap.
+    /// Read by `check_interrupt` (epoch callback) and `create_interrupt_signal` so both executing
+    /// wasm and newly created cooperative parks observe a fired deadline. A guard that drops at
+    /// its invocation's boundary withdraws its deadline.
+    invocation_deadlines_exceeded: Arc<AtomicUsize>,
 
     /// Latched when post-completion tail work exceeds its settlement deadline. Cooperative park
     /// points and the epoch callback observe this just like the invocation deadline, but the
@@ -1352,7 +1346,10 @@ pub(crate) struct WakeupScheduler {
 }
 
 impl WakeupScheduler {
-    pub(crate) async fn sleep_until(&self, when: DateTime<Utc>) -> Result<(), WorkerExecutorError> {
+    pub(crate) async fn sleep_until(
+        &self,
+        when: jiff::Timestamp,
+    ) -> Result<(), WorkerExecutorError> {
         let promise_id = self
             .promise_service
             .create(
@@ -1376,7 +1373,7 @@ impl WakeupScheduler {
             .await;
         debug!(
             "Schedule added to awake suspended worker at {} with id {}",
-            when.to_rfc3339(),
+            when.to_string(),
             schedule_id
         );
 
@@ -1718,8 +1715,59 @@ impl PrivateDurableWorkerState {
         &mut self,
         invocation_key: golem_common::model::InvocationId,
     ) {
-        self.invocations
-            .begin(attribution::InvocationKey::Invocation(invocation_key));
+        let key = attribution::InvocationKey::Invocation(invocation_key);
+        self.invocations.begin(key);
+        self.retain_open_export_returns();
+        self.invocations.loop_entry_mut().result_recorded_at_return = false;
+        self.tail_work.end_invocation();
+    }
+
+    /// Makes the open invocation `invocation_key` the one the invocation loop acts on; see
+    /// [`execution_state::Invocations::focus`].
+    fn focus_invocation(&mut self, invocation_key: attribution::InvocationKey) {
+        self.invocations.focus(invocation_key);
+    }
+
+    /// Makes the agent-level entry the one the invocation loop acts on; see
+    /// [`execution_state::Invocations::focus_agent_level`].
+    fn focus_agent_level(&mut self) {
+        self.invocations.focus_agent_level();
+    }
+
+    /// Marks whether the export call of the open invocation `invocation_key` is in flight; see
+    /// [`execution_state::Invocations::begin`].
+    fn set_invocation_in_flight(
+        &mut self,
+        invocation_key: attribution::InvocationKey,
+        in_flight: bool,
+    ) {
+        self.invocations.set_in_flight(invocation_key, in_flight);
+    }
+
+    /// Forgets the export return signals of the invocations whose entries closed: their late work
+    /// reads the entry of the invocation the loop runs.
+    fn retain_open_export_returns(&self) {
+        let invocations = &self.invocations;
+        self.attribution.retain_export_returned(|key| {
+            key == invocations.loop_key() || invocations.is_open(key)
+        });
+    }
+
+    /// Sets the `AgentInvocationStarted` index of the invocation the loop runs.
+    pub fn set_loop_invocation_start_index(&mut self, start_index: OplogIndex) {
+        self.invocations.loop_entry_mut().start_index = Some(start_index);
+        self.tail_work.begin_invocation(start_index);
+    }
+
+    /// Records that the invocation the loop runs closed at its `AgentInvocationSettled`. The live
+    /// work of a parked store task that needs an invocation then waits for the next one
+    /// ([`tail_work::TailActivity::park_until_invocation`]).
+    pub(crate) fn close_loop_invocation(&mut self) {
+        let start_index = self.invocations.get(None).start_index;
+        if start_index.is_some() && self.tail_work.current_invocation() == start_index {
+            self.tail_work.end_invocation();
+        }
+        self.invocations.close(self.invocations.loop_key());
     }
 
     /// Ends the loop's invocation without beginning another, as an entity Store does when its
@@ -1727,6 +1775,9 @@ impl PrivateDurableWorkerState {
     pub fn clear_current_idempotency_key(&mut self) {
         self.invocations
             .begin(attribution::InvocationKey::AgentLevel);
+        self.retain_open_export_returns();
+        self.invocations.loop_entry_mut().result_recorded_at_return = false;
+        self.tail_work.end_invocation();
     }
 
     /// The execution state of the invocation the running host code belongs to.
@@ -1748,9 +1799,16 @@ impl PrivateDurableWorkerState {
         self.invocations.own_mut(attributed)
     }
 
-    /// The authority of the invocation the calling code is attributed to.
-    pub fn authority(&self) -> &execution_state::InvocationAuthority {
-        &self.invocation_state().authority
+    /// The authority of the invocation the calling code is attributed to, as that code sees it:
+    /// code of a call made before the invocation's final outcome keeps the scope card that the
+    /// final outcome hides (see [`execution_state::AuthorityView`]).
+    pub fn authority(&self) -> execution_state::AuthorityView<'_> {
+        let attributed = self.attribution.resolve();
+        let key = self.invocations.key(attributed);
+        execution_state::AuthorityView::new(
+            &self.invocations.get(attributed).authority,
+            attributed == Some(key) && self.attribution.issued_before_cut_off(),
+        )
     }
 
     pub fn authority_mut(&mut self) -> &mut execution_state::InvocationAuthority {
@@ -1763,6 +1821,12 @@ impl PrivateDurableWorkerState {
         for entry in self.invocations.entries_mut() {
             entry.authority.invalidate();
         }
+    }
+
+    /// The execution state of the invocation the invocation loop runs, or of the one it ran
+    /// last once that closed.
+    pub fn loop_invocation_state(&self) -> &execution_state::InvocationExecutionState {
+        self.invocations.get(None)
     }
 
     /// The execution state of the invocation the invocation loop runs.
@@ -1786,8 +1850,10 @@ impl PrivateDurableWorkerState {
                 cursor,
                 count,
                 precise,
+                None,
             )
             .await
+            .map(|listing| (listing.cursor, listing.agents))
     }
 }
 
@@ -1808,6 +1874,9 @@ struct SnapshotBoundaryConditions {
     in_flight_host_call: bool,
     /// Attachment endpoints or pending regeneration need history that the snapshot would skip.
     open_tool_attachment: bool,
+    /// The Store holds a file lock: a recovery from the snapshot would restore a guest that
+    /// believes it holds the lock while no Store holds it.
+    held_file_lock: bool,
 }
 
 /// A single condition that blocks taking a snapshot, used in snapshot rejection diagnostics.
@@ -1818,6 +1887,7 @@ pub enum SnapshotBoundaryBlocker {
     Snapshotting,
     InFlightHostCall,
     OpenToolAttachment,
+    HeldFileLock,
 }
 
 impl Display for SnapshotBoundaryBlocker {
@@ -1829,6 +1899,7 @@ impl Display for SnapshotBoundaryBlocker {
             Self::OpenToolAttachment => {
                 write!(f, "a tool attachment still requires replay history")
             }
+            Self::HeldFileLock => write!(f, "the agent holds a file lock"),
         }
     }
 }
@@ -1882,7 +1953,6 @@ impl<Ctx: WorkerCtx> Clone for PublicDurableWorkerState<Ctx> {
     }
 }
 
-#[async_trait]
 impl<Ctx: WorkerCtx> PublicWorkerIo for PublicDurableWorkerState<Ctx> {
     fn event_service(&self) -> Arc<dyn WorkerEventService + Send + Sync> {
         self.event_service.clone()

@@ -16,6 +16,7 @@ use std::future::Future;
 
 pub mod account;
 pub mod account_resource_override;
+pub mod account_tree_cache;
 pub mod account_usage;
 pub mod agent_secret;
 pub mod application;
@@ -28,6 +29,7 @@ pub mod component;
 pub mod component_compilation;
 pub mod component_object_store;
 pub mod component_resolver;
+pub mod decision;
 pub mod deployment;
 pub mod domain_registration;
 pub mod environment;

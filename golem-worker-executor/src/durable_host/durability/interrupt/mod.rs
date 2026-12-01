@@ -15,18 +15,18 @@
 use crate::durable_host::DurableWorkerCtx;
 use crate::model::ExecutionStatus;
 use crate::workerctx::WorkerCtx;
+use golem_common::model::InterruptKind;
 use golem_common::model::Timestamp;
-use golem_service_base::error::worker_executor::InterruptKind;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     pub(crate) fn interrupt_sources(&self) -> InterruptSources<'_> {
         InterruptSources::new(
             &self.execution_status,
-            &self.state.invocation_deadline_exceeded,
+            &self.state.invocation_deadlines_exceeded,
             &self.state.tail_work_deadline_exceeded,
             self.owner_execution.tool_operations(),
             self.entity_cancellation(),
@@ -38,7 +38,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 #[derive(Clone)]
 pub(crate) struct InterruptSources<'a> {
     execution_status: &'a std::sync::RwLock<ExecutionStatus>,
-    invocation_deadline_exceeded: &'a AtomicBool,
+    invocation_deadlines_exceeded: &'a AtomicUsize,
     tail_work_deadline_exceeded: &'a AtomicBool,
     owner_operations: Arc<crate::durable_host::tool::operation::OwnerToolOperations>,
     entity_cancellation: Option<tokio_util::sync::CancellationToken>,
@@ -47,14 +47,14 @@ pub(crate) struct InterruptSources<'a> {
 impl<'a> InterruptSources<'a> {
     pub(crate) fn new(
         execution_status: &'a std::sync::RwLock<ExecutionStatus>,
-        invocation_deadline_exceeded: &'a AtomicBool,
+        invocation_deadlines_exceeded: &'a AtomicUsize,
         tail_work_deadline_exceeded: &'a AtomicBool,
         owner_operations: Arc<crate::durable_host::tool::operation::OwnerToolOperations>,
         entity_cancellation: Option<tokio_util::sync::CancellationToken>,
     ) -> Self {
         Self {
             execution_status,
-            invocation_deadline_exceeded,
+            invocation_deadlines_exceeded,
             tail_work_deadline_exceeded,
             owner_operations,
             entity_cancellation,
@@ -63,7 +63,7 @@ impl<'a> InterruptSources<'a> {
 
     pub(crate) fn subscribe(self) -> Pin<Box<dyn Future<Output = InterruptKind> + Send>> {
         let interrupt_signal = subscribe_interrupt_with_latch(self.execution_status, || {
-            self.invocation_deadline_exceeded.load(Ordering::Acquire)
+            self.invocation_deadlines_exceeded.load(Ordering::Acquire) != 0
                 || self.tail_work_deadline_exceeded.load(Ordering::Acquire)
                 || self
                     .owner_operations

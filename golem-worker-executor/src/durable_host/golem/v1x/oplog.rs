@@ -33,9 +33,11 @@ use crate::preview2::golem_api_1_x::oplog::SearchOplog;
 use crate::services::HasOplogService;
 use crate::workerctx::WorkerCtx;
 use anyhow::anyhow;
+use golem_common::base_model::caller::ClaimVisibility;
 use golem_common::model::AgentId;
 use golem_common::model::OplogIndex;
 use golem_common::model::OwnedAgentId;
+use golem_common::model::agent::OwnerKind;
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::oplog::DeniablePair;
 use golem_common::model::oplog::DurableFunctionType;
@@ -49,6 +51,7 @@ use golem_common::model::oplog::host_functions::GolemApiEnrichOplogEntries;
 use golem_common::model::oplog::host_functions::GolemApiGetOplogNext;
 use golem_common::model::oplog::host_functions::GolemApiSearchOplogNext;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
+use std::num::NonZeroU64;
 use uuid::Uuid;
 use wasmtime::component::Resource;
 use wasmtime_wasi::IoView;
@@ -100,9 +103,12 @@ async fn oplog_entries_denied<Ctx: WorkerCtx>(
     Ok(ctx.authorize_live_permissions(&targets).await?.is_err())
 }
 
-/// The oplog indexes that enriching `entries` reads: the index of each entry, and the index of
-/// the divergence of each failed update, whose recorded `Start` gives the expected request.
-fn enrichment_read_indexes(entries: &[(u64, golem_api_1_x::oplog::OplogEntry)]) -> Vec<OplogIndex> {
+/// The indexes enrichment reads, including a failed update's divergence and the standalone
+/// Create pin used to describe processor installations.
+fn enrichment_read_indexes(
+    entries: &[(u64, golem_api_1_x::oplog::OplogEntry)],
+    owner_kind: OwnerKind,
+) -> Vec<OplogIndex> {
     entries
         .iter()
         .flat_map(|(index, entry)| {
@@ -113,8 +119,16 @@ fn enrichment_read_indexes(entries: &[(u64, golem_api_1_x::oplog::OplogEntry)]) 
                     .map(|divergence| divergence.oplog_index),
                 _ => None,
             };
+            let pin = (owner_kind == OwnerKind::StandaloneTool
+                && matches!(
+                    entry,
+                    golem_api_1_x::oplog::OplogEntry::Create(_)
+                        | golem_api_1_x::oplog::OplogEntry::OplogProcessorCheckpoint(_)
+                ))
+            .then_some(OplogIndex::INITIAL.as_u64());
             std::iter::once(*index)
                 .chain(divergence)
+                .chain(pin)
                 .map(OplogIndex::from_u64)
         })
         .collect()
@@ -129,9 +143,22 @@ async fn oplog_enrichment_denial<Ctx: WorkerCtx>(
     entries: &mut Option<Vec<(u64, golem_api_1_x::oplog::OplogEntry)>>,
     component_revision: u64,
 ) -> Result<Option<(HostRequestGolemApiOplogEnrich, String)>, WorkerExecutorError> {
-    let read_indexes =
-        enrichment_read_indexes(entries.as_ref().expect("raw oplog entries must be present"));
-    let denied = oplog_entries_denied(ctx, owned_agent_id, &read_indexes).await?;
+    let denied = if owned_agent_id.environment_id != ctx.owned_agent_id.environment_id {
+        true
+    } else if let Some(identity) = ctx
+        .state
+        .worker_service
+        .resolve_agent_identity(owned_agent_id)
+        .await?
+    {
+        let read_indexes = enrichment_read_indexes(
+            entries.as_ref().expect("raw oplog entries must be present"),
+            identity.create_parameters().owner_kind,
+        );
+        oplog_entries_denied(ctx, owned_agent_id, &read_indexes).await?
+    } else {
+        true
+    };
     let Some(denial) = agent_operation_denial(denied) else {
         return Ok(None);
     };
@@ -143,7 +170,7 @@ async fn oplog_enrichment_denial<Ctx: WorkerCtx>(
     let _ = crate::model::public_oplog::wit::reject_quota_handles_in_oplog_entries(entries, ctx);
     let request = HostRequestGolemApiOplogEnrich {
         environment_id: owned_agent_id.environment_id,
-        agent_id: owned_agent_id.agent_id.clone(),
+        agent_id: owned_agent_id.agent_id,
         entries: entry_indexes,
         component_revision,
     };
@@ -205,8 +232,13 @@ fn prepare_oplog_enrichment_entries<Ctx: WorkerCtx>(
     }
 }
 
+/// Guests that read an oplog never get the users' verified claims. The `golem:api/oplog` records
+/// have no place for them, and a guest's own oplog keeps a copy of every chunk that it reads, so
+/// claims in a chunk would reach every reader of that oplog without being asked for.
+const GUEST_CLAIM_VISIBILITY: ClaimVisibility = ClaimVisibility::Hidden;
+
 async fn get_oplog_chunk<Ctx: WorkerCtx>(
-    ctx: &DurableWorkerCtx<Ctx>,
+    ctx: &mut DurableWorkerCtx<Ctx>,
     entry: &GetOplogEntry,
 ) -> Result<crate::model::public_oplog::PublicOplogChunk, String> {
     let identity = ctx
@@ -216,6 +248,13 @@ async fn get_oplog_chunk<Ctx: WorkerCtx>(
         .await
         .map_err(|err| err.to_string())?
         .ok_or_else(|| format!("agent {} does not exist", entry.owned_agent_id))?;
+    if identity.create_parameters().owner_kind == OwnerKind::StandaloneTool
+        && oplog_entries_denied(ctx, &entry.owned_agent_id, &[OplogIndex::INITIAL])
+            .await
+            .map_err(|error| error.to_string())?
+    {
+        return Err(AGENT_OPERATION_PERMISSION_DENIED.to_string());
+    }
     let agent_mode = identity.agent_mode;
     let current_component_revision = if entry.initialized {
         entry.current_component_revision
@@ -241,12 +280,14 @@ async fn get_oplog_chunk<Ctx: WorkerCtx>(
         current_component_revision,
         entry.next_oplog_index,
         entry.page_size,
+        GUEST_CLAIM_VISIBILITY,
     )
     .await
+    .map_err(|error| error.to_string())
 }
 
 async fn get_search_oplog_chunk<Ctx: WorkerCtx>(
-    ctx: &DurableWorkerCtx<Ctx>,
+    ctx: &mut DurableWorkerCtx<Ctx>,
     entry: &SearchOplogEntry,
 ) -> Result<crate::model::public_oplog::PublicOplogSearchResult, String> {
     let identity = ctx
@@ -256,6 +297,13 @@ async fn get_search_oplog_chunk<Ctx: WorkerCtx>(
         .await
         .map_err(|err| err.to_string())?
         .ok_or_else(|| format!("agent {} does not exist", entry.owned_agent_id))?;
+    if identity.create_parameters().owner_kind == OwnerKind::StandaloneTool
+        && oplog_entries_denied(ctx, &entry.owned_agent_id, &[OplogIndex::INITIAL])
+            .await
+            .map_err(|error| error.to_string())?
+    {
+        return Err(AGENT_OPERATION_PERMISSION_DENIED.to_string());
+    }
     let agent_mode = identity.agent_mode;
     let current_component_revision = if entry.initialized {
         entry.current_component_revision
@@ -270,6 +318,12 @@ async fn get_search_oplog_chunk<Ctx: WorkerCtx>(
         .map_err(|error| error.to_string())?
     };
     let agent_type = &identity.create_parameters().agent_type_name;
+    // The grant covers page_size indexes, not page_size matches. The scanner caps each
+    // storage read at the remaining entry budget, even when a chunk has no matches.
+    let mut budget = ctx.state.config.limits.scan_budget;
+    budget.entries = budget
+        .entries
+        .min(NonZeroU64::new(entry.page_size as u64).expect("search page size is nonzero"));
     search_public_oplog(
         ctx.state.component_service.clone(),
         ctx.state.oplog_service(),
@@ -283,9 +337,11 @@ async fn get_search_oplog_chunk<Ctx: WorkerCtx>(
         entry.last_oplog_index,
         entry.page_size,
         &entry.query,
-        ctx.state.config.limits.scan_budget,
+        budget,
+        GUEST_CLAIM_VISIBILITY,
     )
     .await
+    .map_err(|error| error.to_string())
 }
 
 impl<Ctx: WorkerCtx> HostGetOplog for DurableWorkerCtx<Ctx> {
@@ -804,6 +860,17 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
                     .ok_or_else(|| format!("agent {owned_agent_id} does not exist"))?;
                 let agent_mode = identity.agent_mode;
                 let agent_type = &identity.create_parameters().agent_type_name;
+                let pinned_plugins =
+                    identity
+                        .create_parameters()
+                        .standalone_tool
+                        .as_ref()
+                        .map(|tool| {
+                            tool.activation
+                                .processor_plugins()
+                                .cloned()
+                                .collect::<Vec<_>>()
+                        });
 
                 let mut result = Vec::with_capacity(entries.len());
                 for (index, entry) in entries {
@@ -827,8 +894,11 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
                             identity.create_parameters().owner_kind,
                             agent_type.as_ref(),
                             current_revision,
+                            GUEST_CLAIM_VISIBILITY,
+                            pinned_plugins.as_deref(),
                         )
-                        .await?,
+                        .await
+                        .map_err(|error| error.to_string())?,
                     );
                 }
                 serde_json::to_vec(&result).map_err(|error| error.to_string())
@@ -880,6 +950,7 @@ mod tests {
                 expected: oplog::ReplayStep::EndOfHistory,
                 actual: oplog::ReplayStep::InvocationEnd,
                 mismatched: vec![],
+                replay_start: None,
             }),
         })
     }
@@ -888,8 +959,68 @@ mod tests {
     /// divergence, which the guest supplies, so the oplog grant must cover that index too.
     #[test]
     fn enrichment_authorizes_the_divergence_index_of_a_failed_update() {
-        let indexes =
-            enrichment_read_indexes(&[(9, failed_update(Some(1))), (10, failed_update(None))]);
+        let indexes = enrichment_read_indexes(
+            &[(9, failed_update(Some(1))), (10, failed_update(None))],
+            OwnerKind::ComponentAgent,
+        );
         assert_eq!(indexes, [9, 1, 10].map(OplogIndex::from_u64).to_vec());
+    }
+
+    #[test]
+    fn enrichment_requires_authority_for_a_standalone_checkpoints_create_pin() {
+        use golem_common::model::card::GrantSurface;
+        use golem_common::model::card::owner::AgentOwnerPattern;
+
+        let checkpoint = golem_common::model::oplog::OplogEntry::OplogProcessorCheckpoint {
+            timestamp: Timestamp::from(2_000),
+            plugin_grant_id:
+                golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId::new(),
+            source_component_revision: ComponentRevision::INITIAL,
+            target_agent_id: AgentId::random_reserved(),
+            confirmed_up_to: OplogIndex::from_u64(4),
+            sending_up_to: OplogIndex::from_u64(4),
+            last_batch_start: OplogIndex::from_u64(2),
+            delivery: None,
+        };
+        for owner_kind in [
+            OwnerKind::StandaloneTool,
+            OwnerKind::ComponentAgent,
+            OwnerKind::EphemeralExternalTool,
+            OwnerKind::OplogProcessor,
+        ] {
+            let indexes =
+                enrichment_read_indexes(&[(5, checkpoint.clone().try_into().unwrap())], owner_kind);
+            for grant_start in [1, 5] {
+                let owner = AgentOwnerPattern::AnyAgents;
+                let grant = GrantSurface {
+                    positive: vec![
+                        oplog_target(owner.clone(), Some(grant_start), Some(5)).unwrap(),
+                    ],
+                    ..Default::default()
+                };
+                let granted = indexes.iter().all(|index| {
+                    grant
+                        .allows(
+                            &oplog_target(
+                                owner.clone(),
+                                Some(index.as_u64()),
+                                Some(index.as_u64()),
+                            )
+                            .unwrap(),
+                        )
+                        .unwrap()
+                });
+                assert_eq!(
+                    granted,
+                    grant_start == 1 || owner_kind != OwnerKind::StandaloneTool,
+                    "{owner_kind:?}, grant {grant_start}..=5, read set {indexes:?}"
+                );
+            }
+            assert_eq!(
+                enrichment_read_indexes(&[(5, failed_update(None))], owner_kind),
+                vec![OplogIndex::from_u64(5)],
+                "entries that do not render pins need no Create authority"
+            );
+        }
     }
 }

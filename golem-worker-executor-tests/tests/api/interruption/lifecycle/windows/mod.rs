@@ -1,7 +1,7 @@
 use super::*;
 use anyhow::Context as _;
+use golem_common::model::InterruptKind;
 use golem_common::model::oplog::OplogEntry;
-use golem_service_base::error::worker_executor::InterruptKind;
 use golem_worker_executor::services::HasOplog;
 use pretty_assertions::assert_eq;
 use test_r::test;
@@ -409,9 +409,9 @@ async fn same_cached_worker_reconstructs_and_enforces_current_quota(
 
 mod activation {
     use super::*;
+    use golem_common::model::InterruptKind;
     use golem_common::model::Timestamp;
     use golem_common::model::oplog::OplogEntry;
-    use golem_service_base::error::worker_executor::InterruptKind;
     use golem_worker_executor::services::HasOplog;
     use pretty_assertions::assert_eq;
     use test_r::test;
@@ -442,7 +442,11 @@ mod activation {
             deps,
             &context,
             limits,
-            Arc::new(move |config| config.resource_usage_metering = metering),
+            Arc::new(move |config| {
+                config.resource_usage_metering = metering;
+                // The stop must find the invocation in its promise wait, not suspended by it.
+                config.suspend.wait_suspend_grace = Duration::from_secs(3600);
+            }),
         )
         .await?;
         let component = executor
@@ -471,45 +475,39 @@ mod activation {
         let fingerprint = worker.get_initial_worker_metadata().fingerprint;
         let key = IdempotencyKey::fresh();
         let stored_key = executor
-            .external_invocation_key(&id.agent_id, &key, "increment")
+            .external_invocation_key(&id.agent_id, &key, "increment_after_promise")
             .await?;
-        let lane = worker.owner_execution().lane();
-        let prebody = lane.acquire_exclusive().await;
         // Finish scheduling before suspending so an outstanding caller or retry
         // cannot issue a startup request during teardown.
         executor
-            .invoke_agent_with_key(&component, &name, &key, "increment", data_value!())
+            .invoke_agent_with_key(
+                &component,
+                &name,
+                &key,
+                "increment_after_promise",
+                data_value!(),
+            )
             .await?;
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while lane.metadata().active_invocation_count == 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await?;
+        let promise = wait_for_promise_wait(&executor, &id.agent_id).await?;
         assert!(matches!(
             &*worker
                 .owner_runtime_resources()
                 .execution_status()
                 .read()
                 .unwrap(),
-            golem_worker_executor::model::ExecutionStatus::Suspended { .. }
+            golem_worker_executor::model::ExecutionStatus::Running { .. }
         ));
         let accepted = InterruptKind::Suspend(Timestamp::now_utc());
-        assert!(
-            worker.set_interrupting(accepted).await?.is_none(),
-            "Started persistence precedes Running and promises no public stop receipt"
-        );
+        let mut receipt = worker
+            .set_interrupting(accepted)
+            .await?
+            .context("a stop of a started invocation has a receipt")?;
         worker.join_accepted_stops_for_test().await?;
         assert_eq!(
             worker.selected_owner_failure_for_test().await,
             Some(ToolOwnerFailureMetadata::Lifecycle)
         );
-        drop(prebody);
-        assert_eq!(
-            worker.selected_owner_failure_for_test().await,
-            Some(ToolOwnerFailureMetadata::Lifecycle)
-        );
-        worker.join_accepted_stops_for_test().await?;
+        tokio::time::timeout(Duration::from_secs(10), receipt.recv()).await??;
         tokio::time::timeout(Duration::from_secs(10), async {
             while worker.is_loaded().await {
                 tokio::task::yield_now().await;
@@ -517,8 +515,6 @@ mod activation {
         })
         .await?;
         worker.retained_cleanup_for_test().await?;
-        // The exact internal no-Store acknowledgement is proved by the publication body
-        // matrix. Do not subscribe to a private receipt after this completed driver.
         let before_resume = worker
             .oplog()
             .read_exact(
@@ -532,17 +528,20 @@ mod activation {
             .count();
         assert_eq!(suspends_before, 1);
         assert!(matches!(
-            worker.lookup_invocation_result(&stored_key).await,
+            worker.lookup_invocation_result(&stored_key).await?,
             golem_worker_executor::model::LookupResult::Pending
         ));
         executor.resume(&id, false).await?;
+        executor
+            .complete_promise(&context.default_environment_id, &promise, Vec::new())
+            .await?;
         let result = tokio::time::timeout(
             Duration::from_secs(10),
             executor.invoke_and_await_agent_with_key(
                 &component,
                 &name,
                 &key,
-                "increment",
+                "increment_after_promise",
                 data_value!(),
             ),
         )
@@ -657,7 +656,7 @@ mod activation {
                 _ => None,
             })
             .context("reserved constructor invocation")?;
-        match worker.lookup_invocation_result(&constructor_key).await {
+        match worker.lookup_invocation_result(&constructor_key).await? {
             LookupResult::Complete(result) => {
                 result?;
             }

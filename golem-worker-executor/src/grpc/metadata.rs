@@ -23,6 +23,7 @@ use crate::model::public_oplog::with_expected_request;
 use crate::services::{HasAgentTypesService, HasComponentService, HasOplogService};
 use golem_common::model::agent::{AgentKey, ParsedAgentKey};
 use golem_common::model::type_id::TypeId;
+use tracing::warn;
 
 impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 'static>
     WorkerExecutorImpl<Ctx, Svcs>
@@ -47,7 +48,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             metadata.agent_mode,
             &metadata.last_known_status,
         )
-        .await;
+        .await?;
 
         let metadata = self.with_expected_requests(metadata).await;
         Self::create_proto_metadata(metadata, last_error_and_retry_count)
@@ -145,7 +146,14 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
     pub(super) async fn get_workers_metadata_internal(
         &self,
         request: GetWorkersMetadataRequest,
-    ) -> Result<(Option<Cursor>, Vec<golem::worker::AgentMetadata>), WorkerExecutorError> {
+    ) -> Result<
+        (
+            Option<Cursor>,
+            Vec<golem::worker::AgentMetadata>,
+            Option<golem::workerexecutor::v1::PageScanGrant>,
+        ),
+        WorkerExecutorError,
+    > {
         let type_id = TypeId::try_from(request.type_id)
             .map_err(|_| WorkerExecutorError::invalid_request("Invalid type id"))?;
 
@@ -156,7 +164,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
 
         let filter = request.filter.map(validated_filter).transpose()?;
 
-        let (new_cursor, workers) = self
+        let listing = self
             .worker_enumeration_service()
             .get(
                 &environment_id,
@@ -165,27 +173,46 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 request.cursor.map(ScanCursor::from).unwrap_or_default(),
                 request.count,
                 request.precise,
+                request.page_scan.map(Into::into),
             )
             .instrument(info_span!("enumerate_workers"))
             .await?;
 
         let mut result = Vec::new();
 
-        for worker_metadata in workers {
-            let last_error_and_retry_count = Ctx::get_last_error_and_retry_count(
+        for worker_metadata in listing.agents {
+            let owned_agent_id = worker_metadata.owned_agent_id();
+            // An agent whose error history does not read is listed with its status and no last
+            // error. The other agents of the page are not affected.
+            let last_error_and_retry_count = match Ctx::get_last_error_and_retry_count(
                 self,
-                &worker_metadata.owned_agent_id(),
+                &owned_agent_id,
                 worker_metadata.agent_mode,
                 &worker_metadata.last_known_status,
             )
-            .await;
+            .await
+            {
+                Ok(last_error) => last_error,
+                Err(unreadable) => {
+                    warn!(
+                        agent_id = %owned_agent_id,
+                        transient = unreadable.is_transient(),
+                        "The last error of the agent does not read; listing the agent without it"
+                    );
+                    None
+                }
+            };
             let worker_metadata = self.with_expected_requests(worker_metadata).await;
             let metadata =
                 Self::create_proto_metadata(worker_metadata, last_error_and_retry_count)?;
             result.push(metadata);
         }
 
-        Ok((new_cursor.map(Cursor::from), result))
+        Ok((
+            listing.cursor.map(Cursor::from),
+            result,
+            listing.page_scan.map(Into::into),
+        ))
     }
 
     /// `metadata` with the request of the expected call of each failed update's divergence,
@@ -242,6 +269,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
 
         let mut updates = Vec::new();
 
+        let origin = metadata.origin();
         let latest_status = metadata.last_known_status;
         let reported_status = latest_status.reported_status();
         let underlying_status = latest_status.underlying_status();
@@ -321,6 +349,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         let active_plugins = latest_status.active_plugins;
 
         Ok(golem::worker::AgentMetadata {
+            origin: i32::from(origin),
             agent_id: Some(metadata.agent_id.into()),
             owner_kind: metadata.owner_kind.into(),
             agent_type_name: metadata.agent_type_name.map(|name| name.0),
@@ -377,6 +406,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 .map(|region| region.into())
                 .collect(),
             oplog_idx: u64::from(latest_status.oplog_idx),
+            state_oplog_idx: u64::from(latest_status.state_oplog_idx),
             fingerprint: Some(metadata.fingerprint.0.into()),
         })
     }

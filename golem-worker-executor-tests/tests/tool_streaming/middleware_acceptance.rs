@@ -978,6 +978,8 @@ async fn duplicate_secret_policy_occurrences_are_isolated_from_leaf(
     let secret_path = CanonicalAgentSecretPath(vec!["toolSecret".to_string()]);
     let plaintext = "gol606-runtime-secret";
     environment.set_agent_secret(AgentSecret {
+        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+        destinations: vec![],
         id: AgentSecretId::new(),
         environment_id: context.default_environment_id,
         path: secret_path.clone(),
@@ -1405,6 +1407,8 @@ async fn shipped_audit_duplicate_occurrences_pass_opaque_secret_and_record_safe_
     let environment = Arc::new(TestEnvironmentStateService::default());
     let plaintext = "audit-must-never-record-this-plaintext";
     environment.set_agent_secret(AgentSecret {
+        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+        destinations: vec![],
         id: AgentSecretId::new(),
         environment_id: context.default_environment_id,
         path: CanonicalAgentSecretPath(vec!["toolSecret".to_string()]),
@@ -1544,10 +1548,15 @@ async fn shipped_audit_duplicate_occurrences_pass_opaque_secret_and_record_safe_
         assert_eq!(record["toolName"], "secret-policy-probe");
         assert_eq!(record["input"]["secretHandles"], 1);
         assert_eq!(record["outcome"]["kind"], "success");
-        // The middleware reads the caller from the invocation context: the user who invoked
-        // the agent whose call reached the tool.
-        assert_eq!(record["principal"]["kind"], "user");
-        assert_eq!(record["principal"]["subject"], "audit-user");
+        // The middleware reads the immediate caller from the invocation context: the agent
+        // whose call reached the tool, which the user invoked.
+        assert_eq!(record["principal"]["kind"], "agent");
+        assert!(
+            record["principal"]["subject"]
+                .as_str()
+                .is_some_and(|subject| subject.starts_with("agent:")),
+            "{record}"
+        );
         assert!(record["owner"]["agentId"].as_str() == Some(owner_agent_id.as_str()));
         assert!(!record.to_string().contains(plaintext));
     }
@@ -2333,7 +2342,7 @@ async fn middleware_race_cancels_loser_drops_observer_and_settles_all_siblings(
 #[test]
 #[tracing::instrument]
 #[timeout("3m")]
-async fn filesystem_capable_incapable_capable_chain_serializes_fanout_lanes(
+async fn filesystem_capable_incapable_capable_chain_replays_fanout_file_order(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
@@ -2397,7 +2406,7 @@ async fn filesystem_capable_incapable_capable_chain_serializes_fanout_lanes(
         "fanout[leaf(fs-inner(fanout-left(fs-outer(seed-29))))|leaf(fs-inner(fanout-right(fs-outer(seed-29))))]"
     );
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let mut inner_starts = entity_starts(
+    let inner_starts = entity_starts(
         &oplog,
         PublicAgentEntityKind::ToolMiddleware,
         "streaming-filesystem-inner",
@@ -2445,41 +2454,18 @@ async fn filesystem_capable_incapable_capable_chain_serializes_fanout_lanes(
         2,
         "one inner invocation per fanout branch"
     );
-    let first_filesystem_access = |start| {
-        oplog
-            .iter()
-            .find(|entry| {
-                matches!(&entry.entry, PublicOplogEntry::Start(parameters)
-                    if parameters.function_name == "filesystem::permissions::check")
-                    && matches!(&entry.attribution, PublicOplogEntryAttribution::Entity(context)
-                        if context.invocation.start_index == start)
-            })
-            .expect("each capable inner body accesses the owner filesystem")
-            .oplog_index
-    };
-    // Each apply is a separate await, not one eligibility batch. An invocation Start can
-    // precede admission, so order the bodies by their recorded filesystem access instead.
-    inner_starts.sort_by_key(|(start, _)| first_filesystem_access(*start));
-    assert_ne!(inner_starts[0].1, inner_starts[1].1);
-    let first_terminal = oplog
-        .iter()
-        .find(|entry| {
-            matches!(&entry.entry, PublicOplogEntry::End(end)
-                if end.start_index == inner_starts[0].0)
-        })
-        .expect("the first inner body completed")
-        .oplog_index;
+    // The two inner bodies run at once, so they append to the log in either order; replay must
+    // reproduce the recorded order.
+    let lane_log = executor
+        .get_file_contents(&worker_id, "/middleware-lanes.log")
+        .await?
+        .to_vec();
     assert!(
-        first_terminal < first_filesystem_access(inner_starts[1].0),
-        "the sibling must not access the filesystem before the first body releases its lane"
+        [b"OLR".as_slice(), b"ORL".as_slice()].contains(&lane_log.as_slice()),
+        "unexpected middleware log {:?}",
+        String::from_utf8_lossy(&lane_log)
     );
-    let expected_lane_log = [b'O', inner_starts[0].1, inner_starts[1].1];
-    assert_eq!(
-        executor
-            .get_file_contents(&worker_id, "/middleware-lanes.log")
-            .await?,
-        expected_lane_log.as_slice()
-    );
+    let expected_lane_log = lane_log;
 
     executor.simulated_crash(&worker_id).await?;
     executor.resume(&worker_id, true).await?;
@@ -2508,7 +2494,9 @@ async fn filesystem_capable_incapable_capable_chain_serializes_fanout_lanes(
         .iter()
         .find(|entry| {
             matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_))
-                && entry.oplog_index > first_terminal
+                && inner_starts
+                    .iter()
+                    .all(|(start, _)| entry.oplog_index > *start)
         })
         .expect("the fanout invocation finished")
         .oplog_index;
@@ -2521,7 +2509,7 @@ async fn filesystem_capable_incapable_capable_chain_serializes_fanout_lanes(
 #[test]
 #[tracing::instrument]
 #[timeout("3m")]
-async fn incapable_middleware_preserves_capable_streaming_staging_and_reconstruction(
+async fn incapable_middleware_preserves_capable_streaming_and_reconstruction(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
@@ -2577,7 +2565,7 @@ async fn incapable_middleware_preserves_capable_streaming_staging_and_reconstruc
         caller_component.revision,
         Some(deployment),
     );
-    let agent_id = agent_key!("ToolStreamingCaller", "middleware-capable-stream-staging");
+    let agent_id = agent_key!("ToolStreamingCaller", "middleware-capable-stream");
     let worker_id = executor
         .start_agent(&caller_component.id, agent_id.clone())
         .await?;
@@ -3819,7 +3807,7 @@ async fn mixed_chain_trap_cascades_through_detached_leaf_and_all_ancestor_stores
                         && matches!(&start.entry, PublicOplogEntry::Start(p)
                             if p.function_name == "golem::entity::invoke")) => end.response.as_ref(),
                 _ => None,
-            }).any(|response| SerializableToolOperationTerminal::from_value(response.value())
+            }).any(|response| PublicToolOperationTerminal::from_value(response.value())
                 .is_ok_and(|terminal| terminal.body_execution == SerializableEntityBodyExecution::Trapped));
             if trapped
                 && worker.owner_execution().tool_operation_metadata().operations.len() == 3
@@ -3870,7 +3858,6 @@ async fn mixed_chain_trap_cascades_through_detached_leaf_and_all_ancestor_stores
     assert!(disposals.try_recv().is_err());
     if let Some(active) = executor.active_entity_metadata(&owner).await {
         assert!(active.tool_operations.operations.is_empty());
-        assert!(active.lane.holder.is_none());
         assert_eq!(active.lane.active_invocation_count, 0);
         assert!(active.slots.iter().all(|slot| slot.invocations.is_empty()));
     }
@@ -3904,7 +3891,7 @@ async fn mixed_chain_trap_cascades_through_detached_leaf_and_all_ancestor_stores
         .iter()
         .filter_map(|entry| match &entry.entry {
             PublicOplogEntry::End(end) if starts.contains(&end.start_index) => Some(
-                SerializableToolOperationTerminal::from_value(
+                PublicToolOperationTerminal::from_value(
                     end.response
                         .as_ref()
                         .expect("entity terminal response")

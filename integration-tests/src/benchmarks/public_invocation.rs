@@ -141,6 +141,9 @@ impl SessionCheckpoint {
                     .context("missing request timing")?
                     .accepted = Some(now);
             }
+            PublicServerMessage::InvocationReady { mappings, .. } => {
+                self.install_mappings(mappings)?;
+            }
             PublicServerMessage::InvocationResult {
                 mappings, result, ..
             } => {
@@ -295,11 +298,13 @@ impl PublicInvocationSession {
             attempt_id: uuid::Uuid::new_v4(),
             config: Vec::new(),
             idempotency_key: key.value.clone(),
-            method_parameters,
+            method_parameters: method_parameters.try_into()?,
             selector: Box::new(InvocationSelector {
                 agent_type: agent.agent_type.to_string(),
                 application: application.to_string(),
-                constructor_parameters,
+                target: golem_common::model::invocation_session_public::PublicAgentTarget::Key {
+                    constructor_parameters,
+                },
                 environment: environment.to_string(),
                 method: method.to_string(),
             }),
@@ -451,6 +456,7 @@ impl PublicInvocationSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use golem_common::model::{AgentId, OwnedInvocationId};
 
     #[test_r::test]
     fn public_record_preserves_native_positional_value_encoding() {
@@ -480,10 +486,13 @@ mod tests {
     }
 
     fn accepted(channel: u32, stream_token: &str) -> PublicServerMessage {
+        let agent_id = AgentId::from_parts(7, 4);
+        let idempotency_key = InvocationId(uuid::Uuid::from_u128(1));
         PublicServerMessage::InvocationAccepted {
             attempt_id: uuid::Uuid::new_v4(),
-            agent_id: golem_common::model::AgentId::from_parts(7, 4),
-            idempotency_key: InvocationId(uuid::Uuid::from_u128(1)),
+            agent_id,
+            invocation_id: OwnedInvocationId::new(agent_id, idempotency_key),
+            idempotency_key,
             mappings: vec![mapping(channel, stream_token)],
             session_token: "session".to_string(),
             version: INVOCATION_SESSION_VERSION,

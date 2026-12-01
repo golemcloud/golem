@@ -17,7 +17,7 @@ use crate::model::invocation_session_public::{
 };
 use crate::schema::external::{decode_external_schema_value, encode_external_schema_value};
 use crate::schema::stream::SchemaValueStream;
-use crate::schema::validation::value::validate_value;
+use crate::schema::validation::value::{ValueError, validate_value};
 use crate::schema::{
     BinaryValuePayload, DurationValuePayload, ResultValuePayload, SchemaGraph, SchemaType,
     SchemaValue, UnionValuePayload, VariantValuePayload,
@@ -112,7 +112,7 @@ pub fn decode_public_schema_value_with_charge(
         PublicSchemaValueError::validation(
             errors
                 .iter()
-                .map(ToString::to_string)
+                .map(ValueError::diagnostic)
                 .collect::<Vec<_>>()
                 .join("; "),
         )
@@ -147,7 +147,7 @@ pub fn encode_public_schema_value_with_charge(
         PublicSchemaValueError::validation(
             errors
                 .iter()
-                .map(ToString::to_string)
+                .map(ValueError::diagnostic)
                 .collect::<Vec<_>>()
                 .join("; "),
         )
@@ -1107,6 +1107,7 @@ fn inspect_schema_value(
         | SchemaValue::U64(_)
         | SchemaValue::Char(_)
         | SchemaValue::String(_)
+        | SchemaValue::Json(_)
         | SchemaValue::Uuid(_)
         | SchemaValue::Secret(_)
         | SchemaValue::QuotaToken(_)
@@ -1196,7 +1197,7 @@ fn external_value_charge(
         SchemaValue::S32(_) | SchemaValue::U32(_) | SchemaValue::F32(_) => 4,
         SchemaValue::S64(_) | SchemaValue::U64(_) | SchemaValue::F64(_) => 8,
         SchemaValue::Char(value) => value.len_utf8() as u64,
-        SchemaValue::String(value) => value.len() as u64,
+        SchemaValue::String(value) | SchemaValue::Json(value) => value.len() as u64,
         SchemaValue::Uuid(_) => 36,
         SchemaValue::Record { fields } => collection(fields.len())? + sum(fields)?,
         SchemaValue::Variant(value) => {
@@ -1264,7 +1265,7 @@ fn external_value_charge(
         }
         SchemaValue::Path { path } => path.len() as u64,
         SchemaValue::Url { url } => url.len() as u64,
-        SchemaValue::Datetime { value } => value.to_rfc3339().len() as u64,
+        SchemaValue::Datetime { value } => value.to_string().len() as u64,
         SchemaValue::Duration(_) => 8,
         SchemaValue::Quantity(value) => 12 + value.unit.len() as u64,
         SchemaValue::Union(value) => {
@@ -1467,7 +1468,7 @@ fn scalar_payload_charge(value: &SchemaValue, json: &Value) -> Result<u64, Publi
         SchemaValue::S32(_) | SchemaValue::U32(_) | SchemaValue::F32(_) => Ok(4),
         SchemaValue::S64(_) | SchemaValue::U64(_) | SchemaValue::F64(_) => Ok(8),
         SchemaValue::Char(value) => Ok(value.len_utf8() as u64),
-        SchemaValue::String(value) => Ok(value.len() as u64),
+        SchemaValue::String(value) | SchemaValue::Json(value) => Ok(value.len() as u64),
         SchemaValue::Text(value) => Ok(value.text.len() as u64
             + value
                 .language

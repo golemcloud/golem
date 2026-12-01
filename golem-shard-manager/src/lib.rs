@@ -1235,7 +1235,7 @@ fn validate_advertised_host(config: &ShardManagerConfig) -> anyhow::Result<Optio
     }
     let host = advertised_host(config).context(
         "grpc.advertised_host must be set in distributed mode: it is the address clients connect \
-         to when this replica leads. On Kubernetes, set GOLEM__GRPC__ADVERTISED_HOST from the pod \
+         to when this replica leads. On Kubernetes, set GOLEM_ADVANCED__SHARD_MANAGER__GRPC__ADVERTISED_HOST from the pod \
          IP (fieldRef status.podIP).",
     )?;
     let ip = host.parse::<std::net::IpAddr>().ok();
@@ -1504,7 +1504,7 @@ fn validate_timing_config(config: &ShardManagerConfig) -> anyhow::Result<Vec<Str
         "shard_lease_duration must be greater than zero"
     );
     anyhow::ensure!(
-        chrono::Duration::from_std(config.shard_lease_duration).is_ok(),
+        jiff::SignedDuration::try_from(config.shard_lease_duration).is_ok(),
         "shard_lease_duration {:?} is out of range",
         config.shard_lease_duration
     );

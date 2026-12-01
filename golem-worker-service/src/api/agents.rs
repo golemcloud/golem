@@ -1,11 +1,11 @@
 use crate::api::common::ApiEndpointError;
+use crate::api::invocation::InvocationFailure;
 use crate::api::invocation_session::serve_public_invocation_session;
 use crate::invocation_session_token::InvocationSessionTokenKeyring;
 use crate::metrics::{ActiveHttpApiStream, HttpApiStreamKind};
 use crate::model::WorkersMetadataResponse;
 use crate::service::auth::AuthService;
 use crate::service::worker::WorkerService;
-use chrono::{DateTime, Utc};
 use golem_common::base_model::api;
 use golem_common::model::agent::AgentConfigEntryDto;
 use golem_common::model::agent::AgentTypeName;
@@ -16,9 +16,11 @@ use golem_common::model::invocation_session_public::{
     INVOCATION_SESSION_SUBPROTOCOL, PublicErrorCode,
 };
 use golem_common::model::oplog::OplogIndex;
+use golem_common::model::poem::datetime::OpenApiTimestamp;
 use golem_common::model::tool::SerializableToolRpcError;
 use golem_common::model::{
-    AgentFilter, AgentFingerprint, AgentId, IdempotencyKey, InvocationId, ScanCursor,
+    AgentFilter, AgentFingerprint, AgentId, IdempotencyKey, InvocationId, OwnedInvocationId,
+    PageScanRequest, ScanCursor,
 };
 use golem_common::recorded_http_api_request;
 use golem_common::schema::tool::Tool;
@@ -279,6 +281,7 @@ impl AgentsApi {
                 cursor.0.map(ScanCursor::from),
                 count.0,
                 precise.0,
+                None,
                 auth,
             )
             .await
@@ -349,6 +352,7 @@ impl AgentsApi {
                 params.cursor,
                 params.count,
                 params.precise,
+                params.page_scan,
                 auth,
             )
             .await
@@ -377,7 +381,7 @@ impl AgentsApi {
         request: Json<AgentInvocationRequest>,
         #[oai(name = "Idempotency-Key")] idempotency_key: Header<Option<IdempotencyKey>>,
         token: GolemSecurityScheme,
-    ) -> Result<Json<AgentInvocationResult>> {
+    ) -> Result<InvokeAgentResponse> {
         let auth = self.auth_service.authenticate_token(token.secret()).await?;
         let record = recorded_http_api_request!(
             "invoke_agent",
@@ -400,10 +404,13 @@ impl AgentsApi {
             .await
             .map_err(Into::into);
 
-        record.result(response).map(Json)
+        record.result(response).map(|result| {
+            let invocation_id = invocation_id_header(&result.agent_id, result.idempotency_key);
+            InvokeAgentResponse::Ok(Json(result), invocation_id, environment_id.0.to_string())
+        })
     }
 
-    /// Invoke a tool on an existing agent or a fresh ephemeral component owner
+    /// Invoke a tool on an existing agent or a fresh component baseline owner
     ///
     /// Uses normal invocation permissions, queueing and idempotency. Byte stdin, stdout and stderr
     /// require an attached invocation session rather than this scalar endpoint.
@@ -418,7 +425,7 @@ impl AgentsApi {
         request: Json<NativeToolInvocationRequest>,
         #[oai(name = "Idempotency-Key")] idempotency_key: Header<Option<IdempotencyKey>>,
         token: GolemSecurityScheme,
-    ) -> Result<Json<NativeToolInvocationResponse>> {
+    ) -> Result<InvokeToolResponse> {
         let auth = self.auth_service.authenticate_token(token.secret()).await?;
         let record = recorded_http_api_request!(
             "invoke_tool",
@@ -432,7 +439,13 @@ impl AgentsApi {
             .instrument(record.span.clone())
             .await
             .map_err(Into::into);
-        record.result(response).map(Json)
+        record.result(response).map(|result| {
+            let (invocation_id, environment_id) = (
+                Some(result.invocation_id.clone()),
+                Some(environment_id.0.to_string()),
+            );
+            InvokeToolResponse::Ok(Json(result), invocation_id, environment_id)
+        })
     }
 
     /// Return the effective definition of a tool bound to an existing agent or component baseline.
@@ -521,9 +534,10 @@ impl AgentsApi {
         cursor: Option<ScanCursor>,
         count: Option<u64>,
         precise: Option<bool>,
+        page_scan: Option<PageScanRequest>,
         auth: AuthCtx,
     ) -> Result<Json<WorkersMetadataResponse>> {
-        let (cursor, mut workers) = self
+        let found = self
             .worker_service
             .find_metadata(
                 environment_id,
@@ -533,13 +547,19 @@ impl AgentsApi {
                 cursor.unwrap_or_default(),
                 count.unwrap_or(50),
                 precise.unwrap_or(false),
+                page_scan,
                 auth,
             )
             .await?;
+        let mut workers = found.agents;
         for worker in &mut workers {
             worker.redact_host_managed_values_for_external();
         }
-        Ok(Json(WorkersMetadataResponse { workers, cursor }))
+        Ok(Json(WorkersMetadataResponse {
+            workers,
+            cursor: found.cursor,
+            page_scan: found.page_scan,
+        }))
     }
 }
 
@@ -547,6 +567,39 @@ impl AgentsApi {
 pub enum CreateAgentApiResponse {
     #[oai(status = 201)]
     Created(Json<AgentReference>),
+}
+
+/// The ID of an accepted invocation, as in the REST paths of invocations.
+fn invocation_id_header(agent_id: &AgentId, invocation_id: InvocationId) -> String {
+    OwnedInvocationId::new(*agent_id, invocation_id).to_string()
+}
+
+#[derive(ApiResponse)]
+pub enum InvokeAgentResponse {
+    /// The invocation was accepted. `Golem-Invocation-Id` is its invocation ID, as in the REST
+    /// paths of invocations, and `Golem-Environment-Id` the environment in which the ID
+    /// resolves. An awaited invocation that is accepted and then fails answers an error, which
+    /// carries neither header.
+    #[oai(status = 200)]
+    Ok(
+        Json<AgentInvocationResult>,
+        #[oai(header = "Golem-Invocation-Id")] String,
+        #[oai(header = "Golem-Environment-Id")] String,
+    ),
+}
+
+#[derive(ApiResponse)]
+pub enum InvokeToolResponse {
+    /// An accepted invocation carries `Golem-Invocation-Id`, its invocation ID as in the REST
+    /// paths of invocations, and `Golem-Environment-Id`, the environment in which the ID
+    /// resolves. A lookup carries neither. The ID of a standalone tool invocation, which runs on
+    /// a fresh owner, cannot be read through the invocation endpoints.
+    #[oai(status = 200)]
+    Ok(
+        Json<NativeToolInvocationResponse>,
+        #[oai(header = "Golem-Invocation-Id")] Option<String>,
+        #[oai(header = "Golem-Environment-Id")] Option<String>,
+    ),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Enum)]
@@ -567,7 +620,7 @@ pub struct AgentInvocationRequest {
     pub method: String,
     pub method_parameters: ExternalSchemaValue,
     pub mode: AgentInvocationMode,
-    pub schedule_at: Option<DateTime<Utc>>,
+    pub schedule_at: Option<OpenApiTimestamp>,
     pub expected_fingerprint: Option<AgentFingerprint>,
 }
 
@@ -579,11 +632,15 @@ pub struct AgentInvocationResult {
     pub idempotency_key: InvocationId,
     pub result: Option<ExternalTypedSchemaValue>,
     pub component_revision: Option<ComponentRevision>,
+    // Present when the invocation recorded `result`, then the agent failed during the
+    // invocation's background work. A doc comment would make the schema an `allOf`, which the
+    // client generator does not support.
+    pub background_failure: Option<InvocationFailure>,
 }
 
 /// Select exactly one target: `agentId` for an existing real owner, or `componentId`
-/// for a fresh ephemeral owner using that deployed component's baseline without constructing an agent.
-/// Input is required for await and schedule, and forbidden for lookup.
+/// for a fresh owner using that deployed component's baseline without constructing an agent.
+/// Component tools use durable owners; host tools use ephemeral owners. Input is required.
 #[derive(Debug, Clone, Serialize, Deserialize, Object)]
 #[oai(rename_all = "camelCase")]
 #[serde(rename_all = "camelCase")]
@@ -594,7 +651,7 @@ pub struct NativeToolInvocationRequest {
     pub command_path: Vec<String>,
     pub input: Option<ExternalTypedSchemaValue>,
     pub mode: NativeToolInvocationMode,
-    pub schedule_at: Option<DateTime<Utc>>,
+    pub schedule_at: Option<OpenApiTimestamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Object)]
@@ -621,7 +678,6 @@ pub struct NativeToolDefinition {
 pub enum NativeToolInvocationMode {
     Await,
     Schedule,
-    Lookup,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Object)]
@@ -648,6 +704,7 @@ pub enum NativeToolResult {
 #[oai(rename_all = "camelCase")]
 #[serde(rename_all = "camelCase")]
 pub struct NativeToolInvocationResponse {
+    pub invocation_id: String,
     pub agent_id: AgentId,
     pub idempotency_key: InvocationId,
     pub result: Option<NativeToolResult>,
@@ -696,8 +753,8 @@ mod websocket_limit_tests;
 #[cfg(test)]
 mod tests {
     use super::{AgentInvocationRequest, CreateAgentRequest};
-    use chrono::{TimeZone, Utc};
     use golem_common::schema::{SchemaValue, SecretValuePayload};
+    use jiff::Timestamp;
     use poem_openapi::types::{ParseFromJSON, ToJSON};
     use serde_json::{Value, json};
     use test_r::test;
@@ -779,7 +836,7 @@ mod tests {
             secret_id: Uuid::nil(),
             config_key: None,
             version: 1,
-            resolved_at: Utc.timestamp_opt(0, 0).unwrap(),
+            resolved_at: Timestamp::new(0, 0).unwrap(),
             category: None,
         }))
         .unwrap();

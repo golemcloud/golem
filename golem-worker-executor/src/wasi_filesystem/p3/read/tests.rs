@@ -14,7 +14,6 @@
 
 use super::*;
 use crate::services::golem_config::FilesystemStorageMode;
-use std::future::poll_fn;
 use std::time::Duration;
 use test_r::test;
 
@@ -149,128 +148,97 @@ impl ReadProducerFixture {
     }
 }
 
+fn no_interrupt() -> FilesystemInterruptSignal {
+    Box::pin(std::future::pending())
+}
+
 #[test]
-async fn p3_read_stream_prefetch_is_bounded_and_exhausted_before_the_next_read() {
+async fn a_file_read_cursor_reads_one_bounded_chunk_and_moves_only_when_advanced() {
     let contents = Bytes::from(
-        (0..FILESYSTEM_READ_CHUNK_SIZE * 32)
+        (0..FILESYSTEM_READ_CHUNK_SIZE * 3 + 123)
             .map(|index| (index % 251) as u8)
             .collect::<Vec<_>>(),
     );
     let fixture = ReadProducerFixture::new(contents.clone()).await;
-    let (result_tx, mut result_rx) = tokio::sync::oneshot::channel();
-    let mut producer = FilesystemReadProducer::new(
-        fixture.generation_handle.clone(),
-        fixture.descriptor.clone(),
-        0,
-        result_tx,
-        Box::pin(std::future::pending()),
-    )
-    .await
-    .unwrap();
+    let mut cursor = FileReadCursor::new(fixture.descriptor.clone(), 17);
+    let handle = &fixture.generation_handle;
 
-    assert_eq!(producer.read_call_count(), 1);
-    assert!(producer.pending.is_none());
-    assert_eq!(producer.buffered.len(), FILESYSTEM_READ_CHUNK_SIZE);
-    assert_eq!(producer.offset, FILESYSTEM_READ_CHUNK_SIZE as u64);
-    assert_eq!(producer.take_buffered(4096), contents.slice(..4096));
-    assert_eq!(producer.read_call_count(), 1);
-    assert_eq!(
-        producer.take_buffered(usize::MAX),
-        contents.slice(4096..FILESYSTEM_READ_CHUNK_SIZE)
-    );
-    assert_eq!(producer.read_call_count(), 1);
-
-    let chunk = poll_fn(|cx| producer.poll_read_chunk(cx, FILESYSTEM_READ_CHUNK_SIZE))
-        .await
+    let first = cursor
+        .read(handle, FILESYSTEM_READ_CHUNK_SIZE, no_interrupt())
         .unwrap()
+        .await
+        .unwrap();
+    assert_eq!(first, contents.slice(17..17 + FILESYSTEM_READ_CHUNK_SIZE));
+    // A read that the guest did not get leaves the cursor in place.
+    let again = cursor
+        .read(handle, FILESYSTEM_READ_CHUNK_SIZE, no_interrupt())
+        .unwrap()
+        .await
+        .unwrap();
+    assert_eq!(again, first);
+
+    cursor.advance(first.len()).unwrap();
+    let second = cursor
+        .read(handle, 4096, no_interrupt())
+        .unwrap()
+        .await
         .unwrap();
     assert_eq!(
-        chunk,
-        contents.slice(FILESYSTEM_READ_CHUNK_SIZE..FILESYSTEM_READ_CHUNK_SIZE * 2)
+        second,
+        contents.slice(17 + FILESYSTEM_READ_CHUNK_SIZE..17 + FILESYSTEM_READ_CHUNK_SIZE + 4096)
     );
-    assert_eq!(producer.read_call_count(), 2);
-    assert_eq!(producer.offset, (FILESYSTEM_READ_CHUNK_SIZE * 2) as u64);
-    assert!(producer.pending.is_none());
-    assert!(matches!(
-        result_rx.try_recv(),
-        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-    ));
 
-    drop(producer);
-    result_rx.await.unwrap().unwrap().unwrap();
-    fixture.close().await;
-}
-
-#[test]
-async fn dropping_p3_read_stream_before_eof_stops_further_reads() {
-    let contents = Bytes::from(vec![0x5a; FILESYSTEM_READ_CHUNK_SIZE * 8]);
-    let fixture = ReadProducerFixture::new(contents.clone()).await;
-    let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-    let producer = FilesystemReadProducer::new(
-        fixture.generation_handle.clone(),
-        fixture.descriptor.clone(),
-        17,
-        result_tx,
-        Box::pin(std::future::pending()),
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(producer.read_call_count(), 1);
-    assert_eq!(
-        producer.buffered,
-        contents.slice(17..17 + FILESYSTEM_READ_CHUNK_SIZE)
-    );
-    assert_eq!(producer.offset, 17 + FILESYSTEM_READ_CHUNK_SIZE as u64);
-    let read_calls = producer.read_calls.clone();
-
-    drop(producer);
-    result_rx.await.unwrap().unwrap().unwrap();
-    assert_eq!(read_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
-    fixture.close().await;
-}
-
-#[test]
-async fn p3_read_stream_preserves_offset_and_detects_eof_after_prefetch() {
-    let contents = Bytes::from(
-        (0..FILESYSTEM_READ_CHUNK_SIZE + 123)
-            .map(|index| (index % 251) as u8)
-            .collect::<Vec<_>>(),
-    );
-    let fixture = ReadProducerFixture::new(contents.clone()).await;
-    let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-    let mut producer = FilesystemReadProducer::new(
-        fixture.generation_handle.clone(),
-        fixture.descriptor.clone(),
-        17,
-        result_tx,
-        Box::pin(std::future::pending()),
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(
-        producer.take_buffered(usize::MAX),
-        contents.slice(17..17 + FILESYSTEM_READ_CHUNK_SIZE)
-    );
-    assert_eq!(producer.read_call_count(), 1);
-    let chunk = poll_fn(|cx| producer.poll_read_chunk(cx, FILESYSTEM_READ_CHUNK_SIZE))
-        .await
-        .unwrap()
+    cursor
+        .advance(contents.len() - 17 - FILESYSTEM_READ_CHUNK_SIZE)
         .unwrap();
-    assert_eq!(chunk, contents.slice(17 + FILESYSTEM_READ_CHUNK_SIZE..));
-    assert_eq!(producer.offset, contents.len() as u64);
-    assert_eq!(producer.read_call_count(), 2);
     assert!(
-        poll_fn(|cx| producer.poll_read_chunk(cx, FILESYSTEM_READ_CHUNK_SIZE))
+        cursor
+            .read(handle, FILESYSTEM_READ_CHUNK_SIZE, no_interrupt())
+            .unwrap()
             .await
             .unwrap()
-            .is_none()
+            .is_empty()
     );
-    assert_eq!(producer.offset, contents.len() as u64);
-    assert_eq!(producer.read_call_count(), 3);
-
-    drop(producer);
-    result_rx.await.unwrap().unwrap().unwrap();
+    drop(cursor);
     fixture.close().await;
+}
+
+#[test]
+async fn a_file_read_cursor_reports_an_offset_overflow() {
+    let fixture = ReadProducerFixture::new(Bytes::new()).await;
+    let mut cursor = FileReadCursor::new(fixture.descriptor.clone(), u64::MAX - 1);
+    assert!(matches!(
+        cursor.advance(2).unwrap_err().downcast(),
+        Ok(types::ErrorCode::Overflow)
+    ));
+    drop(cursor);
+    fixture.close().await;
+}
+
+#[test]
+async fn the_read_producer_hands_out_its_first_chunk_before_it_demands_more() {
+    let first = Bytes::from(vec![0x5a; 10]);
+    let (demands_tx, mut demands_rx) = tokio::sync::mpsc::channel(1);
+    let mut producer = FilesystemReadProducer::new(first.clone(), demands_tx);
+
+    assert_eq!(producer.take_buffered(4), first.slice(..4));
+    assert_eq!(producer.take_buffered(usize::MAX), first.slice(4..));
+    assert!(demands_rx.try_recv().is_err());
+
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    assert!(producer.poll_reply(&mut cx, 7).is_pending());
+    let demand = demands_rx.try_recv().unwrap();
+    assert_eq!(demand.length, 7);
+    // At most one demand is in flight.
+    assert!(producer.poll_reply(&mut cx, 7).is_pending());
+    assert!(demands_rx.try_recv().is_err());
+
+    let _ = demand
+        .reply
+        .send(ReadReply::Data(Bytes::from_static(b"abc")));
+    assert!(matches!(
+        producer.poll_reply(&mut cx, 7),
+        Poll::Ready(Ok(ReadReply::Data(bytes))) if bytes == Bytes::from_static(b"abc")
+    ));
+    assert!(!producer.has_pending());
 }

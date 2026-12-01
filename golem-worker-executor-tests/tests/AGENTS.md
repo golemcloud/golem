@@ -4,6 +4,17 @@ Test-running mechanics are in the `testing` skill; test patterns, tooling and ex
 durable execution are in `understanding-durable-execution` (`reference/testing-patterns.md`).
 Tests here must never spawn external processes (see the repository `AGENTS.md`).
 
+## Human-readable tests
+
+- Write each test as setup, action, then checks. Split independent scenarios into separate tests. Give phases that must share state across a restart their own named functions.
+- Use `golem-worker-executor-test-utils` and `golem-test-framework::dsl::TestDsl` as the main test interface. Extract repeated setup and protocol handling there; each new DSL helper must serve at least two tests.
+- Return fixtures as structs with named fields, not positional tuples. Keep server handles with the fixture so their lifetime is visible.
+- Build schema types and values with `IntoSchema`-derived structs, `data_value!`, or `IntoTypedSchemaValue`, rather than hand-built schema/value ADTs.
+- Group checks by the guarantee they prove, using the testing-plan wording when available. Explain non-obvious assertions with messages. Match error codes or typed error variants, not substrings of formatted errors.
+- Put imports at module scope and use short imported paths. Name timeouts and oplog positions instead of repeating literals.
+- Use a shared oplog-shape assertion for the invariants below. Make any permitted incomplete call or retained terminal explicit at the call site; do not weaken the common assertion for one scenario.
+- A readability refactor must preserve every scenario, crash window, effect counter and assertion. Run the same affected tests before and after it.
+
 ## Prefer production behavior over test-only runtime plumbing
 
 Exercise lifecycle and concurrency behavior through production APIs, existing dependency
@@ -26,15 +37,23 @@ machine. Timeouts bound failures; they do not establish ordering.
   carries (`TestExecutorOverrides::wrap_rpc`), assert equality, and assert one
   `AgentInvocationStarted` for it in the target oplog.
 - **Crash at named windows.** Gate the crash before `Start`, after the effect but before `End`,
-  after `End` before delivery, after `AgentInvocationFinished`, during snapshot load, and during
-  an update, using `simulated_crash`, wrapped services, or a guest method that effects-then-traps.
+  after `End` before delivery, after `AgentInvocationFinished`, during the drain before
+  `AgentInvocationSettled`, during snapshot load, and during an update, using `simulated_crash`,
+  wrapped services, or a guest method that effects-then-traps.
 - **Restart for real.** Drop the executor and `start_with_overrides` again (in-process executor
   teardown and recreation over the same storage — a genuine reconstruction, not OS process
   death), or `simulated_crash`; a cursor reset or `resume` on a resident worker is not a restart.
   Then check both guest-visible state and oplog shape (`get_oplog`, `search_oplog`): one
-  `Finished` per key; every `Start` in successfully settled history has a terminal (an
-  incomplete `Start` is expected only where the crash was injected); no positional `Start`/`End`
-  after the last `Finished`.
+  `Finished` per key; every `Start` in successfully settled history has a terminal, except a
+  `LeaveIncompleteOnDrop` call that was in flight when its entity body was cancelled; any other
+  incomplete `Start` is expected only where the crash was injected; no positional `Start`/`End`
+  of an invocation after its `AgentInvocationSettled`, or after its terminal
+  (`AgentInvocationFinished` or `AgentInvocationFailed`) when it writes no `Settled`
+  (methods whose declared result type contains a stream, snapshot save and load
+  including a manual update's, oplog-processor batches and external-tool invocations). `Start`/`End` entries between an invocation's terminal
+  and its `Settled` are its background work and are expected. The exception is the terminal of a
+  retained call or deferred destructor that a later invocation drives, or a task parked at a safe
+  park point (see `src/worker/AGENTS.md`).
 - **Prove no repeated effect on completed replay.** Stop or count the dependency before the
   restart; replay of a completed call must not touch it.
 - **Use asymmetric concurrent orderings.** Completion order must differ from initiation order in

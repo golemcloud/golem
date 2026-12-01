@@ -13,6 +13,7 @@ use crate::durable_host::durable_stream::{
     RegisteredStream,
     tests::{attachment_key, identity},
 };
+use crate::services::oplog::OplogOps;
 use crate::services::worker_fork::lineage::StreamForkLineage;
 use golem_common::base_model::durable_stream::{
     AttachmentId, AttemptId, DURABLE_STREAM_FORMAT_VERSION, LocalStreamId, LocalStreamReaderId,
@@ -28,7 +29,9 @@ use golem_common::base_model::durable_stream::{
     StreamSessionRecord, StreamSourceUnavailableRecord,
 };
 use golem_common::base_model::{AgentFingerprint, AgentId, OplogIndex};
+use golem_common::model::InvocationRequestOperation;
 use golem_common::model::OwnedAgentId;
+use golem_common::model::StoredAgentInvocationPayload;
 use test_r::test;
 use uuid::Uuid;
 
@@ -797,6 +800,8 @@ async fn fork_marker_preparation_uses_exact_prefix_and_owner_relative_ids() {
                 Box::new(StreamSessionRecord::Attached(StreamSessionAttachedRecord {
                     format_version: DURABLE_STREAM_FORMAT_VERSION,
                     session_key: session.idempotency_key,
+                    acceptance: crate::services::worker_fork::lineage::tests::prepared(&session)
+                        .acceptance(),
                     attachment_id: AttachmentId::primary(
                         target.environment_id,
                         &target.agent_id,
@@ -847,6 +852,7 @@ async fn revert_epoch_fences_a_deleted_session_prepared_again_under_the_same_key
         StreamSessionRecord::Attached(StreamSessionAttachedRecord {
             format_version: DURABLE_STREAM_FORMAT_VERSION,
             session_key: identity.invocation.idempotency_key,
+            acceptance: prepared(&identity.invocation).acceptance(),
             attachment_id: AttachmentId::primary(
                 owner.environment_id,
                 &owner.agent_id,
@@ -928,7 +934,7 @@ async fn fork_cut_validation_rejects_a_malformed_request_hash() {
 
     cut.request_hash.clear();
     assert!(
-        StreamForkLineage::validate_fork_cut(&oplog, cut)
+        StreamForkLineage::validate_fork_cut(&oplog, &owner, cut)
             .await
             .is_err(),
         "the persisted request hash must remain a 32-byte digest"
@@ -939,7 +945,6 @@ async fn fork_cut_validation_rejects_a_malformed_request_hash() {
 async fn streaming_acceptance_cuts_preserve_the_whole_batch() {
     use crate::durable_host::durable_stream::tests::TestOplog;
     use crate::services::worker_fork::lineage::tests::prepared;
-    use golem_common::model::AgentInvocationPayload;
     use golem_common::model::invocation_context::TraceId;
     use golem_common::model::oplog::OplogPayload;
     use std::sync::Arc;
@@ -967,7 +972,8 @@ async fn streaming_acceptance_cuts_preserve_the_whole_batch() {
     let pending = OplogEntry::pending_agent_invocation(
         None,
         identity.invocation.idempotency_key,
-        OplogPayload::Inline(Box::new(AgentInvocationPayload::SaveSnapshot {
+        Box::new(InvocationRequestOperation::SaveSnapshot),
+        OplogPayload::Inline(Box::new(StoredAgentInvocationPayload::SaveSnapshot {
             caller: golem_common::model::caller::Caller::anonymous(),
         })),
         TraceId::generate(),
@@ -1984,4 +1990,65 @@ fn super_registration(session: &StreamSessionKey, path: u32) -> ProducerRegistra
         source_kind: StreamSourceKind::InvocationOutput,
         session_mapping: None,
     }
+}
+
+#[test]
+async fn fork_cut_keeps_the_index_and_class_of_an_unreadable_lineage_record() {
+    use crate::durable_host::durable_stream::tests::TestOplog;
+    use crate::services::oplog::OplogReadError;
+    use golem_common::model::Timestamp;
+    use golem_common::model::oplog::OplogPayload;
+
+    let identity = identity();
+    let owner = OwnedAgentId::new(identity.environment_id, &identity.agent_id);
+    let oplog = TestOplog::default();
+    let appends = &oplog;
+    futures::StreamExt::for_each(futures::stream::iter(1..=3), |size| async move {
+        appends.add(OplogEntry::grow_memory(size)).await.unwrap();
+    })
+    .await;
+    let unreadable_index = oplog
+        .add(OplogEntry::StreamSession {
+            timestamp: Timestamp::now_utc(),
+            entity_parent_start_index: None,
+            summary: None,
+            record: OplogPayload::SerializedInline {
+                bytes: vec![255, 7, 7],
+                cached: None,
+            },
+        })
+        .await
+        .unwrap();
+    let cut_index = oplog.add(OplogEntry::recovery_succeeded()).await.unwrap();
+
+    let error = DurableStreamStore::prepare_fork_cut(
+        &oplog,
+        (&owner, identity.fingerprint),
+        (&owner, identity.fingerprint),
+        cut_index,
+        cut_index,
+        None,
+        [0; 32],
+        false,
+    )
+    .await
+    .expect_err("an undecodable lineage record must fail the fork cut");
+
+    let StreamStoreError::Unreadable(unreadable) = &error else {
+        panic!("expected an unreadable oplog, got {error:?}");
+    };
+    assert_eq!(unreadable.agent_id, identity.agent_id);
+    assert!(matches!(
+        unreadable.error,
+        OplogReadError::Corruption { .. }
+    ));
+    let text = unreadable.to_string();
+    assert!(
+        text.contains(&format!("at oplog index {unreadable_index}:")),
+        "{text}"
+    );
+    assert!(
+        text.contains("unknown serialization version: 255"),
+        "{text}"
+    );
 }

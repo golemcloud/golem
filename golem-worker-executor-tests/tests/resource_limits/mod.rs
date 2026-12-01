@@ -310,9 +310,9 @@ async fn initial_wait_processes_interrupt_after_permit_grant(
     _tracing: &Tracing,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
+    use golem_common::model::InterruptKind;
     use golem_common::model::invocation_context::InvocationContextStack;
     use golem_common::model::oplog::{OplogEntry, OplogIndex};
-    use golem_service_base::error::worker_executor::InterruptKind;
     use golem_worker_executor::services::{HasOplog, UsesAllDeps};
     use golem_worker_executor::worker::Worker;
 
@@ -356,9 +356,10 @@ async fn initial_wait_processes_interrupt_after_permit_grant(
             &InvocationContextStack::fresh(),
             callers::anonymous(),
             golem_common::model::agent::InvocationFreshnessDisposition::MayExist,
-            golem_worker_executor::worker::CreateIntent::Invocation {
+            golem_worker_executor::worker::CreateIntent::Create {
                 owner: golem_worker_executor::worker::NewOwner::keyed(component.id, name.clone()),
                 idempotency_key: None,
+                exclusive: false,
             },
         )
         .await?;
@@ -475,8 +476,8 @@ async fn closed_window_retains_late_stop_health_without_reacquiring_permit(
     _tracing: &Tracing,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
+    use golem_common::model::InterruptKind;
     use golem_common::model::Timestamp;
-    use golem_service_base::error::worker_executor::InterruptKind;
     use golem_worker_executor::services::golem_config::FilesystemStorageMode;
 
     {
@@ -588,9 +589,9 @@ async fn released_window_late_stop_cancels_real_permit_reacquisition(
     _tracing: &Tracing,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
+    use golem_common::model::InterruptKind;
     use golem_common::model::Timestamp;
     use golem_common::model::oplog::{OplogEntry, OplogIndex};
-    use golem_service_base::error::worker_executor::InterruptKind;
     use golem_worker_executor::services::HasOplog;
     use golem_worker_executor::worker::Worker;
     use tokio::io::AsyncReadExt;

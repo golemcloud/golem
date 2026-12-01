@@ -1,10 +1,15 @@
 use super::*;
 use crate::durable_host::tool::operation::OwnerToolOperation;
+use crate::services::oplog::{OplogReadError, OplogReadSource, UnreadableOplog};
+use golem_common::model::AgentId;
 use golem_common::model::oplog::payload::types::SerializableToolAdmissionRefusal;
 
 pub(super) type AdmissionRefusal = (OwnerToolOperation, String);
 
+/// Whether `claim` is the claim of the recorded admission refusal of `admission`. A recorded claim
+/// that does not decode is a read error of `owner` at the terminal that holds the refusal.
 pub(super) fn matching_admission_refusal(
+    owner: &AgentId,
     admission: Option<&AdmissionRefusal>,
     claim: &StartClaim,
 ) -> Result<Option<(SerializableToolAdmissionRefusal, OplogIndex)>, WorkerExecutorError> {
@@ -20,9 +25,15 @@ pub(super) fn matching_admission_refusal(
             claim: encoded,
         } => {
             function == initiating_function
-                && desert_rust::deserialize::<StartClaim>(encoded).map_err(|error| {
-                    WorkerExecutorError::runtime(format!(
-                        "invalid recorded admission claim: {error}"
+                && desert_rust::deserialize::<StartClaim>(encoded).map_err(|_| {
+                    WorkerExecutorError::from(UnreadableOplog::new(
+                        owner,
+                        OplogReadError::corruption(
+                            OplogReadSource::Other("tool admission refusal"),
+                            format!(
+                                "failed to decode the recorded admission claim at oplog index {terminal_index}"
+                            ),
+                        ),
                     ))
                 })? == claim.clone().with_abandoned_host_internal_calls(false)
         }
@@ -263,6 +274,7 @@ impl StartClaim {
             expected: ReplayStep::HostCall(expected),
             actual: ReplayStep::HostCall(actual),
             mismatched,
+            replay_start: None,
         }
     }
 
@@ -274,6 +286,7 @@ impl StartClaim {
             expected: ReplayStep::described("a matching Start in a deleted replay region"),
             actual: ReplayStep::HostCall(self.replay_host_call()),
             mismatched: Vec::new(),
+            replay_start: None,
         }
     }
 
@@ -291,6 +304,7 @@ impl StartClaim {
                 expected: entry.map_or_else(ReplayStep::end_of_history, recorded_step),
                 actual: ReplayStep::HostCall(self.replay_host_call()),
                 mismatched: Vec::new(),
+                replay_start: None,
             },
         }
     }
@@ -456,7 +470,7 @@ impl ReplayState {
                 Err(super::cursor::historical_reconstruction_owner_failure(failure))
             }
             () = owner_tasks_stopped => Err(WorkerExecutorError::Interrupted {
-                kind: golem_service_base::error::worker_executor::InterruptKind::Jump,
+                kind: golem_common::model::InterruptKind::Jump,
             }),
             _ = blocked.wait(progress) => Ok(()),
         }
@@ -567,6 +581,28 @@ impl ReplayState {
                                     return Err(WorkerExecutorError::replay_divergence(
                                         owned_claim.divergence_from_start(index, &recorded),
                                     ));
+                                }
+                                // Every record of an entity body precedes its recorded
+                                // `Cancelled`. A replaying body that claims beyond them would
+                                // issue the call after its recorded cancellation point, so the
+                                // claim waits until the body is aborted, which drops it.
+                                if let Some(body) = tx
+                                    .st
+                                    .claim_nearest_body(
+                                        owned_claim.expected_parent_start_index(),
+                                        owned_claim.expected_invocation_id(),
+                                    )
+                                    .filter(|body| tx.st.owners.is_cancelled_entity(*body))
+                                {
+                                    let mut bodies =
+                                        tx.cursor.reconstruction_claims.subscribe_bodies();
+                                    if bodies.borrow_and_update().contains(&body) {
+                                        return Ok((
+                                            None,
+                                            Some(BlockedOn::ActiveBody(bodies)),
+                                            None,
+                                        ));
+                                    }
                                 }
                                 if tx.cursor.at_replay_tail() {
                                     return Ok((None, None, Some(Missing::ReplayEnded)));

@@ -36,6 +36,9 @@
 //! - the observer fills under the epoch captured at enqueue, never the epoch
 //!   at completion, and `populate_read_only_cache` rechecks the live epoch
 //!   before insert to drop populates raced by an intervening mutation;
+//! - on an agent that is not serial a miss runs alongside writers, and a
+//!   writer's changes reach the epoch only when it records its result, so a
+//!   result is cached only if its miss also ran alone ([`ReadOnlyMisses`]);
 //! - dropped together with the `Worker`.
 
 use golem_common::model::AgentInvocation;
@@ -252,8 +255,11 @@ pub fn build_read_only_cache_key(
     }
 }
 
+mod misses;
 #[cfg(test)]
 mod tests;
+
+pub use misses::{MissWatch, ReadOnlyMisses};
 
 use crate::worker::*;
 
@@ -283,12 +289,33 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let agent_type_opt = self.parsed_agent_id.as_ref().map(|p| p.agent_type.clone());
 
         let agent_type = agent_type_opt.as_ref()?;
+        if metadata
+            .agent_method_stream_metadata(agent_type, method_name)?
+            .uses_streams()
+        {
+            return None;
+        }
         let method = read_only_cache::resolve_read_only_method(metadata, agent_type, method_name)?;
         let cfg = method.read_only.as_ref()?;
+        let agent_type = metadata.find_agent_type_by_name_ref(agent_type)?;
+        if matches!(input, golem_common::model::agent::AgentMethodInput::Native(input) if input.is_external_rest())
+            && let Some(output) = method.output_schema.schema()
+            && golem_schema::schema::host_managed::find_host_managed_type(
+                &agent_type.schema,
+                output,
+            )
+            .ok()?
+            .is_some()
+        {
+            return None;
+        }
+        let input =
+            crate::worker::invocation::decode_method_input(input, agent_type, &method, None)
+                .ok()?;
 
         Some(ReadOnlyContext {
             method_name: method_name.clone(),
-            input: input.clone(),
+            input,
             caller: caller.clone(),
             cfg: cfg.clone(),
             component_revision,
@@ -304,6 +331,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// `enqueue_update`/`revert` where the change is effectively in flight.
     pub(crate) fn bump_read_only_cache_epoch(&self) {
         self.read_only_cache_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The read-only cache misses that callers watch.
+    pub fn read_only_misses(&self) -> &Arc<ReadOnlyMisses> {
+        &self.read_only_misses
     }
     /// Classifies a just-completed `AgentMethod` invocation by `method_name`
     /// against the worker's in-memory component snapshot.
@@ -355,7 +387,9 @@ pub(in crate::worker) async fn populate_read_only_cache(
     // result. It would otherwise sit under the pre-mutation epoch and be
     // unreachable, but storing it would still let a future epoch wrap hit it
     // (defensive).
-    if read_only_cache_epoch.load(Ordering::SeqCst) != epoch {
+    if read_only_cache_epoch.load(Ordering::SeqCst) != epoch
+        || output.component_revision != Some(ro.component_revision)
+    {
         return;
     }
 
@@ -366,7 +400,7 @@ pub(in crate::worker) async fn populate_read_only_cache(
         ro.component_revision,
         epoch,
     );
-    let entry = build_read_only_cache_entry(ro, output);
+    let entry = build_read_only_cache_entry(ro, output, true);
     // First-writer-wins.
     let _ = cache
         .get_or_insert(
@@ -381,15 +415,24 @@ pub(in crate::worker) async fn populate_read_only_cache(
 /// using `ro.cfg.cache_policy` to derive the optional TTL expiry. Shared by
 /// the detached observer (see [`populate_read_only_cache`]) and the
 /// `invoke_and_await` coalescing path so both produce identical entries.
+/// The entry of a miss that did not run alone (`ran_alone`, [`MissWatch`]) is
+/// already expired: it still carries the result to coalesced callers.
 pub(in crate::worker) fn build_read_only_cache_entry(
     ro: &ReadOnlyContext,
     output: AgentInvocationOutput,
+    ran_alone: bool,
 ) -> Arc<read_only_cache::ReadOnlyCacheEntry> {
-    let expires_at = match &ro.cfg.cache_policy {
-        CachePolicy::Ttl(ttl) => {
-            tokio::time::Instant::now().checked_add(Duration::from_nanos(ttl.duration_nanos))
+    // Revisions are immutable: equality preserves the selected method's read-only,
+    // cache and principal policy. A different execution cannot serve this observation.
+    let expires_at = if !ran_alone || output.component_revision != Some(ro.component_revision) {
+        Some(tokio::time::Instant::now())
+    } else {
+        match &ro.cfg.cache_policy {
+            CachePolicy::Ttl(ttl) => {
+                tokio::time::Instant::now().checked_add(Duration::from_nanos(ttl.duration_nanos))
+            }
+            CachePolicy::UntilWrite(_) | CachePolicy::NoCache(_) => None,
         }
-        CachePolicy::UntilWrite(_) | CachePolicy::NoCache(_) => None,
     };
     Arc::new(read_only_cache::ReadOnlyCacheEntry { output, expires_at })
 }

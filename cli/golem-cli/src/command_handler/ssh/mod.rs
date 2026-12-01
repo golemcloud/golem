@@ -37,7 +37,7 @@ use self::completion::{Completions, Fetch};
 pub(crate) use self::contract::NOT_RUN_EXIT;
 use self::contract::{
     BashResult, CallFailure, CancelOutcome, Gathered, INTERRUPTED_EXIT, InputMode, LocalCommand,
-    Outcome, PromptPart, RUN, banner, check_run_contract, classify_cancel, classify_live_error,
+    Outcome, PromptPart, banner, check_run_contract, classify_cancel, classify_live_error,
     decode_live_result, decode_result, decorated, dimmed, ended, exit_code, failed_agent_notice,
     global_args, help_text, input_mode, interrupted_message, local_command, lookup_command, prompt,
     run_argv, run_can_be_stopped, runs_nothing, sandboxed_agent_notice, strip_cursor_reports,
@@ -61,10 +61,9 @@ use crate::log::{
 };
 use crate::model::agent::RawAgentId;
 use anyhow::anyhow;
-use golem_client::api::WorkerClient;
-use golem_client::model::NativeToolInvocationMode;
+use golem_client::api::{InvocationClient, WorkerClient};
 use golem_common::base_model::tool::ToolName;
-use golem_common::model::{AgentStatus, IdempotencyKey};
+use golem_common::model::AgentStatus;
 use golem_common::schema::ExternalTypedSchemaValue;
 use golem_common::schema::tool::Tool;
 use golem_schema::tool::argv::{self, ParsedToolArguments};
@@ -158,9 +157,6 @@ const HELPER_TIME_LIMIT: u32 = 5;
 /// How long `tools` waits for the list before it says there was no answer.
 const TOOLS_WAIT: Duration = Duration::from_secs(15);
 
-/// How often a waiting prompt checks that its terminal is still there.
-const TERMINAL_CHECK: Duration = Duration::from_millis(500);
-
 /// Runs the editor's helper scripts on the agent. The editor calls it from its blocking
 /// thread, never from an async task.
 struct AgentFetcher {
@@ -249,15 +245,13 @@ async fn cancel_call(ctx: &Arc<Context>, owner: &ToolOwner, key: &CallKey) -> an
     Ok(ctx
         .golem_clients()
         .await?
-        .worker
+        .invocation
         .cancel_invocation(
             &owner.environment.environment_id.0,
-            &agent.0,
-            &accepted.to_string(),
-            None,
+            &format!("{agent}.{accepted}"),
         )
         .await
-        .map(|result| result.canceled)
+        .map(|invocation| invocation.state == golem_client::model::InvocationState::Cancelled)
         .map_service_error()?)
 }
 
@@ -948,19 +942,17 @@ impl SshCommandHandler {
     /// cannot be had in time, which leaves the lookup command to the user.
     async fn finished_result(&self, session: &Session, key: &CallKey) -> Option<BashResult> {
         let accepted = key.accepted()?;
-        let accepted_key = IdempotencyKey::new(accepted.to_string());
-        let tool_handler = self.ctx.tool_handler();
-        let lookup = tool_handler.invoke_tool_scalar(
-            &session.owner,
-            &session.tool,
-            vec![RUN.to_string()],
-            None,
-            &accepted_key,
-            NativeToolInvocationMode::Lookup,
-            None,
-        );
+        let clients = self.ctx.golem_clients().await.ok()?;
+        let id = golem_common::model::OwnedInvocationId::new(session.owner.agent_id?, accepted)
+            .to_string();
+        let lookup = clients
+            .invocation
+            .get_invocation(&session.owner.environment.environment_id.0, &id);
         let response = tokio::time::timeout(CANCEL_WAIT, lookup).await.ok()?.ok()?;
-        decode_result(response.result).ok()
+        let Some(golem_client::model::InvocationOutcome::Tool(result)) = response.result else {
+            return None;
+        };
+        decode_result(Some(result.result)).ok()
     }
 
     /// Says so when another agent answers than the one the session started on: it was deleted
@@ -998,12 +990,18 @@ impl SshCommandHandler {
         let request = cancel_call(&self.ctx, &session.owner, key);
         classify_cancel(match tokio::time::timeout(CANCEL_WAIT, request).await {
             Ok(Ok(cancelled)) => Ok(cancelled),
-            Ok(Err(error)) => Err(match error_response(&error) {
-                Some((_, _, messages)) if !messages.is_empty() => messages.join("; "),
-                Some((_, rendered, _)) => rendered,
-                None => format!("{error:#}"),
-            }),
-            Err(_) => Err("no answer to the cancel request".to_string()),
+            Ok(Err(error)) => Err((
+                error
+                    .downcast_ref::<ServiceError>()
+                    .and_then(|error| error.error_code())
+                    .map(str::to_string),
+                match error_response(&error) {
+                    Some((_, _, messages)) if !messages.is_empty() => messages.join("; "),
+                    Some((_, rendered, _)) => rendered,
+                    None => format!("{error:#}"),
+                },
+            )),
+            Err(_) => Err((None, "no answer to the cancel request".to_string())),
         })
     }
 
@@ -1112,15 +1110,17 @@ impl SshCommandHandler {
             );
             return;
         };
+        let Some(agent_id) = session.owner.agent_id else {
+            return;
+        };
         logln(format!(
             "To see its result later, run this from the same directory, with any other global \
              options this session used:\n  {}",
             lookup_command(
                 &crate::command_name(),
                 &self.global_args(),
-                &session.agent,
+                &agent_id.to_string(),
                 &accepted.to_string(),
-                &session.tool,
             )
         ));
     }
@@ -1285,46 +1285,54 @@ fn output_lost(status: u8, error: &std::io::Error) -> u8 {
 /// Throws away what was typed and not yet read. A session that ends by itself would otherwise
 /// leave it to the shell it returns to, which would run it there.
 #[cfg(unix)]
-fn discard_typed_ahead() {
-    if let Ok(stdin) = crate::command_handler::interactive::stdin("typed-ahead input") {
-        let _ = rustix::termios::tcflush(stdin, rustix::termios::QueueSelector::IFlush);
+mod terminal {
+    use std::time::Duration;
+
+    /// How often a waiting prompt checks that its terminal is still there.
+    const TERMINAL_CHECK: Duration = Duration::from_millis(500);
+
+    pub(super) fn discard_typed_ahead() {
+        if let Ok(stdin) = crate::command_handler::interactive::stdin("typed-ahead input") {
+            let _ = rustix::termios::tcflush(stdin, rustix::termios::QueueSelector::IFlush);
+        }
     }
-}
 
-#[cfg(not(unix))]
-fn discard_typed_ahead() {}
+    /// Completes once the terminal on stdin has gone. The line editor does not notice that by
+    /// itself and would read end-of-input in a loop.
+    pub(super) async fn terminal_gone() {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
-/// Completes once the terminal on stdin has gone. The line editor does not notice that by
-/// itself and would read end-of-input in a loop.
-#[cfg(unix)]
-async fn terminal_gone() {
-    use rustix::event::{PollFd, PollFlags, Timespec, poll};
-
-    loop {
-        tokio::time::sleep(TERMINAL_CHECK).await;
-        let Ok(stdin) = crate::command_handler::interactive::stdin("the terminal") else {
-            return;
-        };
-        // Asking for input as well: some systems report a hang-up only with a request.
-        let mut waiting = [PollFd::new(&stdin, PollFlags::IN)];
-        let at_once = Timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        if poll(&mut waiting, Some(&at_once)).is_ok()
-            && waiting[0]
-                .revents()
-                .intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL)
-        {
-            return;
+        loop {
+            tokio::time::sleep(TERMINAL_CHECK).await;
+            let Ok(stdin) = crate::command_handler::interactive::stdin("the terminal") else {
+                return;
+            };
+            // Asking for input as well: some systems report a hang-up only with a request.
+            let mut waiting = [PollFd::new(&stdin, PollFlags::IN)];
+            let at_once = Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            if poll(&mut waiting, Some(&at_once)).is_ok()
+                && waiting[0]
+                    .revents()
+                    .intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL)
+            {
+                return;
+            }
         }
     }
 }
 
 #[cfg(not(unix))]
-async fn terminal_gone() {
-    std::future::pending().await
+mod terminal {
+    pub(super) fn discard_typed_ahead() {}
+    pub(super) async fn terminal_gone() {
+        std::future::pending().await
+    }
 }
+
+use terminal::{discard_typed_ahead, terminal_gone};
 
 /// Moves to a new line when the output did not end with one, so the prompt starts on its own
 /// line; a dim `⏎` marks where the newline was added.

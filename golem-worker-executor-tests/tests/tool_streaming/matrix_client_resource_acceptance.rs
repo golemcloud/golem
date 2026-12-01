@@ -10,6 +10,7 @@ use super::*;
 use golem_common::model::agent_secret::{
     AgentSecretId, AgentSecretRevision, CanonicalAgentSecretPath,
 };
+use golem_common::model::card::parse_polymorphic_permission;
 use golem_service_base::model::agent_secret::AgentSecret;
 use golem_worker_executor_test_utils::callers;
 use test_r::{test, timeout};
@@ -106,7 +107,6 @@ async fn assert_cleanup(
                 .await
                 .is_none_or(|active| {
                     active.tool_operations.operations.is_empty()
-                        && active.lane.holder.is_none()
                         && active.lane.active_invocation_count == 0
                         && active.slots.iter().all(|slot| slot.invocations.is_empty())
                 })
@@ -127,10 +127,16 @@ fn assert_resource_contract(
     path: &str,
     provider: &str,
     owner_agent_id: &str,
+    calling_agent_text: &str,
 ) {
-    let caller = callers::user_text(
-        "https://matrix-conformance.test",
-        "matrix-resource-acceptance",
+    // The provider sees the user as the original caller and the calling agent as the immediate
+    // one.
+    let caller = format!(
+        "{}|{calling_agent_text}",
+        callers::user_text(
+            "https://matrix-conformance.test",
+            "matrix-resource-acceptance",
+        )
     );
     let provider = provider.to_string();
     let owner_agent_id = owner_agent_id.to_string();
@@ -268,6 +274,8 @@ async fn run_resource_contract(
     let environment_state = Arc::new(TestEnvironmentStateService::default());
     environment_state.set_agent_secret(AgentSecret {
         id: AgentSecretId::new(),
+        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+        destinations: vec![],
         environment_id: context.default_environment_id,
         path: CanonicalAgentSecretPath(vec!["secret".to_string()]),
         revision: AgentSecretRevision::INITIAL,
@@ -378,12 +386,19 @@ async fn run_resource_contract(
 
     let mut stored_callers = Vec::new();
     for caller in &callers {
-        stored_callers.push(
-            executor
-                .component_dep(&context.default_environment_id, caller.component)
-                .store()
-                .await?,
-        );
+        let mut component =
+            executor.component_dep(&context.default_environment_id, caller.component);
+        if matches!(contract, ResourceContract::Permission) {
+            // The Rust issuer tool derives its card from the calling agent's wallet.
+            component = component.update_agent_provision_config(caller.agent_type, |config| {
+                config
+                    .initial_permissions
+                    .lower_bound
+                    .positive
+                    .push(parse_polymorphic_permission("card(*) @ * : derive : *").unwrap());
+            });
+        }
+        stored_callers.push(component.store().await?);
     }
 
     let mut failures = Vec::new();
@@ -492,6 +507,15 @@ async fn run_resource_contract(
                         &path,
                         provider.language,
                         &worker_id.agent_id.to_string(),
+                        &callers::principal_text(
+                            &callers::agent_in(
+                                worker_id.agent_id,
+                                agent_id.agent_type.clone(),
+                                executor.get_worker_metadata(&worker_id).await?.fingerprint,
+                                context.default_environment_id,
+                            )
+                            .immediate,
+                        ),
                     ),
                     Err(error) => failures.push(format!("{path}.decode: {error:#}")),
                 },
@@ -908,6 +932,8 @@ async fn gol838_entity_install_definitions_survive_next_primary_pin_reconstructi
     let environment = Arc::new(TestEnvironmentStateService::default());
     environment.set_agent_secret(AgentSecret {
         id: AgentSecretId::new(),
+        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+        destinations: vec![],
         environment_id: context.default_environment_id,
         path: CanonicalAgentSecretPath(vec!["secret".to_string()]),
         revision: AgentSecretRevision::INITIAL,
@@ -938,6 +964,14 @@ async fn gol838_entity_install_definitions_survive_next_primary_pin_reconstructi
         .await?;
     let caller_component = executor
         .component_dep(&context.default_environment_id, caller)
+        // The Rust issuer tool derives its card from the calling agent's wallet.
+        .update_agent_provision_config("RustResourceToolStreamingCaller", |config| {
+            config
+                .initial_permissions
+                .lower_bound
+                .positive
+                .push(parse_polymorphic_permission("card(*) @ * : derive : *").unwrap());
+        })
         .store()
         .await?;
     let metadata = extract_component_metadata(
@@ -977,7 +1011,7 @@ async fn gol838_entity_install_definitions_survive_next_primary_pin_reconstructi
         lower_negative: Vec::new(),
         upper_positive: Vec::new(),
         upper_negative: Vec::new(),
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
         expires_at: None,
         system_card: false,
         managed_by: None,
@@ -1345,6 +1379,13 @@ async fn gol838_entity_mutations_reconstruct_from_oplog_and_exact_snapshot(
                         parse_polymorphic_permission("config(?agent) @ * : read : control")
                             .unwrap(),
                     );
+                    // The entity tool runs on this agent's wallet: it revokes the queued card, or
+                    // installs it into the target.
+                    let card_verb = if revoke { "revoke" } else { "install" };
+                    grants.push(
+                        parse_polymorphic_permission(&format!("card(*) @ * : {card_verb} : *"))
+                            .unwrap(),
+                    );
                 })
                 .store()
                 .await?;
@@ -1386,7 +1427,7 @@ async fn gol838_entity_mutations_reconstruct_from_oplog_and_exact_snapshot(
                 lower_negative: Vec::new(),
                 upper_positive: Vec::new(),
                 upper_negative: Vec::new(),
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
                 expires_at: None,
                 system_card: false,
                 managed_by: None,

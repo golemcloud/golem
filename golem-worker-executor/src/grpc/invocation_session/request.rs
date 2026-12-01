@@ -31,7 +31,78 @@ use super::{
     encode_recursive_stream_value_with_schema, invocation_request, invocation_response, mpsc,
     schema_fingerprint_v1,
 };
+use crate::services::oplog::{OplogReadError, OplogReadSource, UnreadableOplog};
 use golem_common::model::caller::Caller;
+
+pub(crate) fn capture_session_acceptance(
+    request: &InvocationStart,
+    live_join_buffer_events: usize,
+) -> Result<golem_common::model::durable_stream::StreamSessionAcceptance, WorkerExecutorError> {
+    let transport_stream_ids = request
+        .input
+        .as_ref()
+        .map(golem_common::schema::streaming::proto_method_input_stream_references)
+        .transpose()
+        .map_err(WorkerExecutorError::invalid_request)?
+        .unwrap_or_default();
+    Ok(
+        golem_common::model::durable_stream::StreamSessionAcceptance {
+            public_session_id: String::new(),
+            route_scope: None,
+            expiry_policy: golem_common::model::durable_stream::StreamSessionExpiryPolicy::None,
+            expiry_deadline_millis: None,
+            effective_identity: effective_session_identity(&request.auth_ctx, &request.caller)?,
+            execution_config: session_execution_config(request)?,
+            live_join_buffer_events: u32::try_from(live_join_buffer_events).map_err(|_| {
+                WorkerExecutorError::invalid_request("invalid live join buffer capacity")
+            })?,
+            transport_stream_ids,
+        },
+    )
+}
+
+fn session_execution_config(request: &InvocationStart) -> Result<Vec<u8>, WorkerExecutorError> {
+    let has_stdout = request
+        .external_tool
+        .as_ref()
+        .is_some_and(|tool| tool.stdout);
+    let has_stderr = request
+        .external_tool
+        .as_ref()
+        .is_some_and(|tool| tool.stderr);
+    let mut execution = request.clone();
+    execution.target = None;
+    execution.constructor = None;
+    execution.component_id = None;
+    execution.method_name = None;
+    execution.input = None;
+    execution.captured_method_input = None;
+    execution.external_tool = None;
+    execution.idempotency_key = None;
+    execution.auth_ctx = None;
+    execution.caller = None;
+    execution.environment_id = None;
+    execution.component_owner_account_id = None;
+    execution.attempt_id = None;
+    execution.expected_callee_fingerprint = None;
+    execution.durable_input_mappings.clear();
+    let mut environment = execution.context.as_mut().map(|context| {
+        context.tracing = None;
+        std::mem::take(&mut context.env)
+            .into_iter()
+            .collect::<Vec<_>>()
+    });
+    if let Some(environment) = environment.as_mut() {
+        environment.sort();
+    }
+    golem_common::serialization::serialize(&(
+        execution.encode_to_vec(),
+        environment,
+        has_stdout,
+        has_stderr,
+    ))
+    .map_err(WorkerExecutorError::runtime)
+}
 
 pub(crate) fn decode_invocation_input(
     input: golem_schema::proto::golem::schema::SchemaValue,
@@ -41,6 +112,38 @@ pub(crate) fn decode_invocation_input(
             stream_id,
         )))
     })
+}
+
+pub(crate) fn capture_method_input(
+    request: &InvocationStart,
+) -> Result<golem_common::model::agent::AgentMethodInput, WorkerExecutorError> {
+    if let Some(captured) = &request.captured_method_input {
+        if request.input.is_some() || !request.durable_input_mappings.is_empty() {
+            return Err(WorkerExecutorError::invalid_request(
+                "captured method input cannot be combined with native input or mappings",
+            ));
+        }
+        return golem_common::serialization::decode(captured)
+            .map_err(|error| WorkerExecutorError::invalid_request(error.to_string()));
+    }
+    let input = request
+        .input
+        .clone()
+        .ok_or_else(|| WorkerExecutorError::invalid_request("invocation start has no input"))?;
+    let mappings = request
+        .durable_input_mappings
+        .iter()
+        .cloned()
+        .map(durable_stream_mapping_from_proto)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(WorkerExecutorError::invalid_request)?;
+    let foreign = mappings
+        .into_iter()
+        .map(|mapping| (mapping.transport_stream_id, mapping.handle))
+        .collect();
+    let (input, _) = golem_common::model::agent::NativeMethodInput::capture(input, foreign)
+        .map_err(WorkerExecutorError::invalid_request)?;
+    Ok(golem_common::model::agent::AgentMethodInput::Native(input))
 }
 
 /// `callee` is the agent that the request's target resolved to, and `callee_agent_type` its
@@ -99,72 +202,85 @@ pub(crate) fn build_durable_streaming_request(
         ),
         _ => None,
     };
-    let (graph, input_root, invocation_input, target, has_stdout, has_stderr) = match &invocation {
-        AgentInvocation::AgentMethod {
-            method_name, input, ..
-        } => {
-            let callee_agent_type = callee_agent_type
-                .ok_or_else(|| WorkerExecutorError::invalid_request("agent type not found"))?;
-            let agent_type = component_metadata
-                .find_agent_type_by_name_ref(callee_agent_type)
-                .ok_or_else(|| WorkerExecutorError::invalid_request("agent type not found"))?;
-            let method = agent_type
-                .methods
-                .iter()
-                .find(|method| &method.name == method_name)
-                .ok_or_else(|| WorkerExecutorError::invalid_request("agent method not found"))?;
-            let root = SchemaType::record(
-                method
-                    .input_schema
-                    .fields()
-                    .iter()
-                    .filter(|field| matches!(field.source, FieldSource::UserSupplied))
-                    .map(|field| NamedFieldType {
-                        name: field.name.clone(),
-                        body: field.schema.clone(),
-                        metadata: field.metadata.clone(),
-                    })
-                    .collect(),
-            );
-            (
-                &agent_type.schema,
-                root,
-                input,
-                PersistedInvocationTarget::AgentMethod {
-                    method_name: method_name.clone(),
-                },
-                false,
-                false,
-            )
-        }
-        AgentInvocation::ExternalTool {
-            tool_name,
-            command_path,
-            stdout,
-            stderr,
-            ..
-        } => {
-            let input = tool_input
-                .as_ref()
-                .expect("tool input envelope was constructed");
-            (
-                input.graph(),
-                input.root_type().clone(),
-                input.value(),
-                PersistedInvocationTarget::ExternalTool {
-                    tool_name: tool_name.to_string(),
-                    command_path: command_path.clone(),
-                },
-                *stdout,
-                *stderr,
-            )
-        }
-        _ => {
-            return Err(WorkerExecutorError::invalid_request(
-                "durable session requires a method or external tool invocation",
-            ));
-        }
+    let method_input = if matches!(invocation, AgentInvocation::AgentMethod { .. }) {
+        Some(
+            decode_invocation_input(request.input.clone().ok_or_else(|| {
+                WorkerExecutorError::invalid_request("invocation start has no input")
+            })?)
+            .map_err(WorkerExecutorError::invalid_request)?,
+        )
+    } else {
+        None
     };
+    let (graph, input_root, invocation_input, target, has_stdout, has_stderr, uses_streams) =
+        match &invocation {
+            AgentInvocation::AgentMethod { method_name, .. } => {
+                let callee_agent_type = callee_agent_type
+                    .ok_or_else(|| WorkerExecutorError::invalid_request("agent type not found"))?;
+                let agent_type = component_metadata
+                    .find_agent_type_by_name_ref(callee_agent_type)
+                    .ok_or_else(|| WorkerExecutorError::invalid_request("agent type not found"))?;
+                let method = agent_type
+                    .methods
+                    .iter()
+                    .find(|method| &method.name == method_name)
+                    .ok_or_else(|| {
+                        WorkerExecutorError::invalid_request("agent method not found")
+                    })?;
+                let root = SchemaType::record(
+                    method
+                        .input_schema
+                        .fields()
+                        .iter()
+                        .filter(|field| matches!(field.source, FieldSource::UserSupplied))
+                        .map(|field| NamedFieldType {
+                            name: field.name.clone(),
+                            body: field.schema.clone(),
+                            metadata: field.metadata.clone(),
+                        })
+                        .collect(),
+                );
+                (
+                    &agent_type.schema,
+                    root,
+                    method_input.as_ref().expect("method input was decoded"),
+                    PersistedInvocationTarget::AgentMethod {
+                        method_name: method_name.clone(),
+                    },
+                    false,
+                    false,
+                    method.uses_streams(&agent_type.schema),
+                )
+            }
+            AgentInvocation::ExternalTool {
+                tool_name,
+                command_path,
+                stdout,
+                stderr,
+                ..
+            } => {
+                let input = tool_input
+                    .as_ref()
+                    .expect("tool input envelope was constructed");
+                (
+                    input.graph(),
+                    input.root_type().clone(),
+                    input.value(),
+                    PersistedInvocationTarget::ExternalTool {
+                        tool_name: tool_name.to_string(),
+                        command_path: command_path.clone(),
+                    },
+                    *stdout,
+                    *stderr,
+                    true,
+                )
+            }
+            _ => {
+                return Err(WorkerExecutorError::invalid_request(
+                    "durable session requires a method or external tool invocation",
+                ));
+            }
+        };
     let session_key = StreamInvocationId {
         callee_environment_id: environment_id,
         callee,
@@ -185,7 +301,9 @@ pub(crate) fn build_durable_streaming_request(
             SessionStreamRole::Input
         },
     };
-    if input_encoded_len > MAX_DURABLE_STREAM_ITEM_SIZE {
+    // A scalar method also runs in a session, but its input is an ordinary method input, which
+    // has no logical value limit.
+    if uses_streams && input_encoded_len > MAX_DURABLE_STREAM_ITEM_SIZE {
         return Err(WorkerExecutorError::invalid_request(
             "ResourceExhausted: durable invocation input exceeds the 16 MiB logical value limit",
         ));
@@ -309,12 +427,12 @@ pub(crate) fn build_durable_streaming_request(
 
     if let Some(origin) = &request.origin_invocation {
         let invalid = || WorkerExecutorError::invalid_request("invalid executor RPC origin");
-        let _: EnvironmentId = origin
+        let origin_environment_id: EnvironmentId = origin
             .callee_environment_id
             .ok_or_else(invalid)?
             .try_into()
             .map_err(WorkerExecutorError::invalid_request)?;
-        let _: AgentId = origin
+        let origin_callee: AgentId = origin
             .callee
             .ok_or_else(invalid)?
             .try_into()
@@ -329,10 +447,17 @@ pub(crate) fn build_durable_streaming_request(
             .ok_or_else(invalid)?
             .try_into()
             .map_err(WorkerExecutorError::invalid_request)?;
-        if fingerprint.is_nil()
-            || origin.idempotency_key.is_none()
-            || !matches!(&caller.immediate, Principal::Agent(agent) if agent.address == parent)
-        {
+        // The calling code is the agent that made the call, or a tool that this agent hosts. A
+        // tool principal names no host, so the origin must name that agent as its callee: the
+        // origin and the parent then name the same agent.
+        let internal = match &caller.immediate {
+            Principal::Agent(agent) => agent.address == parent,
+            Principal::Tool(tool) => {
+                tool.environment_id == origin_environment_id && origin_callee == parent
+            }
+            _ => false,
+        };
+        if fingerprint.is_nil() || origin.idempotency_key.is_none() || !internal {
             return Err(invalid());
         }
     }
@@ -420,40 +545,7 @@ pub(crate) fn build_durable_streaming_request(
     .encode_to_vec();
     let input_schema = Arc::new(graph.clone());
 
-    let mut execution = request.clone();
-    execution.target = None;
-    execution.constructor = None;
-    execution.component_id = None;
-    execution.method_name = None;
-    execution.input = None;
-    execution.external_tool = None;
-    execution.idempotency_key = None;
-    execution.auth_ctx = None;
-    execution.caller = None;
-    execution.environment_id = None;
-    execution.component_owner_account_id = None;
-    execution.attempt_id = None;
-    execution.expected_callee_fingerprint = None;
-    execution.durable_input_mappings.clear();
-    // The first accepted invocation retains its tracing context; a new attempt's spans do
-    // not change its logical identity. Environment values do, but protobuf HashMap encoding
-    // is not canonical, so encode them separately in key order.
-    let mut environment = execution.context.as_mut().map(|context| {
-        context.tracing = None;
-        std::mem::take(&mut context.env)
-            .into_iter()
-            .collect::<Vec<_>>()
-    });
-    if let Some(environment) = environment.as_mut() {
-        environment.sort();
-    }
-    let execution_config = golem_common::serialization::serialize(&(
-        execution.encode_to_vec(),
-        environment,
-        has_stdout,
-        has_stderr,
-    ))
-    .map_err(WorkerExecutorError::runtime)?;
+    let execution_config = session_execution_config(request)?;
     let effective_identity = effective_session_identity(&request.auth_ctx, &request.caller)?;
     let attempt = StartAttemptDescriptor {
         format_version: DURABLE_STREAM_FORMAT_VERSION,
@@ -490,21 +582,59 @@ pub(crate) fn build_durable_streaming_request(
     })
 }
 
-pub(super) fn resumed_input_schema(
+/// A committed Prepared record whose invocation input does not decode. The record is history of
+/// the callee, so the callee fails with it. The decoder text can hold stored values, so the error
+/// does not keep it.
+#[derive(Debug)]
+pub(crate) struct UndecodablePreparedInput {
+    callee: AgentId,
+}
+
+impl UndecodablePreparedInput {
+    /// The read error of the Prepared record at `index`.
+    pub(crate) fn at(self, index: golem_common::model::oplog::OplogIndex) -> UnreadableOplog {
+        self.read_error(format!(
+            "invalid prepared session input at oplog index {index}"
+        ))
+    }
+
+    fn read_error(&self, detail: String) -> UnreadableOplog {
+        UnreadableOplog::new(
+            &self.callee,
+            OplogReadError::corruption(OplogReadSource::Other("prepared session input"), detail),
+        )
+    }
+}
+
+/// Without the index of its record, the error names only the callee.
+impl From<UndecodablePreparedInput> for WorkerExecutorError {
+    fn from(value: UndecodablePreparedInput) -> Self {
+        value
+            .read_error("invalid prepared session input".to_string())
+            .into()
+    }
+}
+
+pub(crate) fn resumed_input_schema(
     prepared: &golem_common::model::durable_stream::StreamSessionPreparedRecord,
-) -> Result<(SchemaGraph, Vec<(u64, SchemaType)>), WorkerExecutorError> {
+) -> Result<(SchemaGraph, Vec<(u64, SchemaType)>), UndecodablePreparedInput> {
+    decode_prepared_input(prepared).map_err(|_| UndecodablePreparedInput {
+        callee: prepared.attempt.session_key.callee,
+    })
+}
+
+fn decode_prepared_input(
+    prepared: &golem_common::model::durable_stream::StreamSessionPreparedRecord,
+) -> Result<(SchemaGraph, Vec<(u64, SchemaType)>), String> {
     let typed = golem_schema::proto::golem::schema::TypedSchemaValue::decode(
         prepared.attempt.invocation.invocation_value.as_slice(),
     )
-    .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+    .map_err(|error| error.to_string())?;
     let graph: SchemaGraph = typed
         .graph
-        .ok_or_else(|| WorkerExecutorError::runtime("session input has no graph"))?
-        .try_into()
-        .map_err(WorkerExecutorError::runtime)?;
-    let canonical_input = typed
-        .value
-        .ok_or_else(|| WorkerExecutorError::runtime("session input has no value"))?;
+        .ok_or("session input has no graph")?
+        .try_into()?;
+    let canonical_input = typed.value.ok_or("session input has no value")?;
     let input_root = graph.root.clone();
     let input_mappings = prepared
         .stream_mappings
@@ -531,12 +661,11 @@ pub(super) fn resumed_input_schema(
             ));
             Ok(SchemaValueStream::from_host_endpoint(()))
         },
-    )
-    .map_err(WorkerExecutorError::runtime)?;
+    )?;
     if input_element_types.len() != input_mappings.len() {
-        return Err(WorkerExecutorError::runtime(
-            "persisted durable invocation input mappings do not match its schema value",
-        ));
+        return Err(
+            "persisted durable invocation input mappings do not match its schema value".to_string(),
+        );
     }
     Ok((graph, input_element_types))
 }
@@ -720,7 +849,7 @@ pub(super) fn require_expected_callee_fingerprint(
     Ok(())
 }
 
-fn stream_element_schema<'a>(
+pub(crate) fn stream_element_schema<'a>(
     graph: &'a SchemaGraph,
     root: &'a SchemaType,
     path: &[StreamValuePathStep],
@@ -798,21 +927,6 @@ fn stream_element_schema<'a>(
 
 fn replace_streams_for_persistence(invocation: AgentInvocation) -> AgentInvocation {
     match invocation {
-        AgentInvocation::AgentMethod {
-            idempotency_key,
-            method_name,
-            input,
-            invocation_context,
-            caller,
-            scope_card,
-        } => AgentInvocation::AgentMethod {
-            idempotency_key,
-            method_name,
-            input: erase_streams(input),
-            invocation_context,
-            caller,
-            scope_card,
-        },
         AgentInvocation::ExternalTool {
             idempotency_key,
             tool_name,

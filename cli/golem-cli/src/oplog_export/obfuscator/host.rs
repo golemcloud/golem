@@ -25,12 +25,13 @@ use super::value::{
 use crate::oplog_export::model::{HostPayloadDirection, ReportField, ReportNode, TupleNode};
 use golem_common::model::AgentFingerprint;
 use golem_common::model::oplog::host_functions::{self, HostFunctionName};
+use golem_common::model::oplog::payload::types::PublicRpcResponse;
 use golem_common::model::oplog::{
     HostPayloadPair, HostRequestGolemAgentGetConfigValue, HostRequestGolemApiForkAgent,
     HostRequestGolemRpcBindSelf, HostRequestGolemRpcInvoke, HostRequestGolemRpcScheduledInvocation,
     HostRequestRandomBytes, HostResponseGolemAgentAgentType, HostResponseGolemAgentAgentTypes,
     HostResponseGolemApiPromiseId, HostResponseGolemRpcCreate, HostResponseGolemRpcCreated,
-    HostResponseGolemRpcInvokeAndAwait, HostResponseGolemRpcPrepareInvocation,
+    HostResponseGolemRpcPrepareInvocation,
 };
 use golem_common::schema::{
     FromSchema, IntoSchema, SchemaGraph, SchemaType, SchemaValue, TypeId, TypedSchemaValue,
@@ -70,7 +71,13 @@ where
         .then(|| try_into_schema_graph::<P::Req>().ok())
         .flatten();
     let response = matches!(bare, Bare::Neither | Bare::Request)
-        .then(|| try_into_schema_graph::<P::Resp>().ok())
+        .then(|| {
+            if P::Resp::type_id() == PublicRpcResponse::type_id() {
+                try_into_schema_graph::<PublicRpcResponse>().ok()
+            } else {
+                try_into_schema_graph::<P::Resp>().ok()
+            }
+        })
         .flatten();
     Some(PairGraphs { request, response })
 }
@@ -283,6 +290,9 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
         }
         HostFunctionName::GolemNetworkDnsResolve => {
             pair::<host_functions::GolemNetworkDnsResolve>(Bare::Neither)
+        }
+        HostFunctionName::GolemFileLockAcquire => {
+            pair::<host_functions::GolemFileLockAcquire>(Bare::Neither)
         }
         HostFunctionName::GolemAgentGetAllAgentTypes => {
             pair::<host_functions::GolemAgentGetAllAgentTypes>(Bare::Neither)
@@ -501,15 +511,6 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
         HostFunctionName::GolemApiInstallCard => {
             pair::<host_functions::GolemApiInstallCard>(Bare::Neither)
         }
-        HostFunctionName::FilesystemInputStreamRead => {
-            pair::<host_functions::FilesystemInputStreamRead>(Bare::Neither)
-        }
-        HostFunctionName::FilesystemInputStreamSkip => {
-            pair::<host_functions::FilesystemInputStreamSkip>(Bare::Neither)
-        }
-        HostFunctionName::FilesystemOutputStreamCheckWrite => {
-            pair::<host_functions::FilesystemOutputStreamCheckWrite>(Bare::Neither)
-        }
         HostFunctionName::GolemPermissionsDerivePersist => {
             pair::<host_functions::GolemPermissionsDerivePersist>(Bare::Neither)
         }
@@ -666,6 +667,51 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
         HostFunctionName::SocketsUdpPermissionCheck => {
             pair::<host_functions::SocketsUdpPermissionCheck>(Bare::Neither)
         }
+        HostFunctionName::SocketsTcpStartBind => {
+            pair::<host_functions::SocketsTcpStartBind>(Bare::Neither)
+        }
+        HostFunctionName::SocketsTcpStartConnect => {
+            pair::<host_functions::SocketsTcpStartConnect>(Bare::Neither)
+        }
+        HostFunctionName::SocketsTcpFinishConnect => {
+            pair::<host_functions::SocketsTcpFinishConnect>(Bare::Neither)
+        }
+        HostFunctionName::SocketsTcpInputStreamRead => {
+            pair::<host_functions::SocketsTcpInputStreamRead>(Bare::Neither)
+        }
+        HostFunctionName::SocketsTcpInputStreamBlockingRead => {
+            pair::<host_functions::SocketsTcpInputStreamBlockingRead>(Bare::Neither)
+        }
+        HostFunctionName::SocketsTcpInputStreamSkip => {
+            pair::<host_functions::SocketsTcpInputStreamSkip>(Bare::Neither)
+        }
+        HostFunctionName::SocketsTcpInputStreamBlockingSkip => {
+            pair::<host_functions::SocketsTcpInputStreamBlockingSkip>(Bare::Neither)
+        }
+        HostFunctionName::SocketsTcpOutputStreamCheckWrite => {
+            pair::<host_functions::SocketsTcpOutputStreamCheckWrite>(Bare::Neither)
+        }
+        HostFunctionName::SocketsTcpOutputStreamWriteReady => {
+            pair::<host_functions::SocketsTcpOutputStreamWriteReady>(Bare::Neither)
+        }
+        HostFunctionName::SocketsTcpOutputStreamWrite => {
+            pair::<host_functions::SocketsTcpOutputStreamWrite>(Bare::Neither)
+        }
+        HostFunctionName::SocketsTcpOutputStreamBlockingWriteAndFlush => {
+            pair::<host_functions::SocketsTcpOutputStreamBlockingWriteAndFlush>(Bare::Neither)
+        }
+        HostFunctionName::SocketsTcpOutputStreamWriteZeroes => {
+            pair::<host_functions::SocketsTcpOutputStreamWriteZeroes>(Bare::Neither)
+        }
+        HostFunctionName::SocketsTcpOutputStreamBlockingWriteZeroesAndFlush => {
+            pair::<host_functions::SocketsTcpOutputStreamBlockingWriteZeroesAndFlush>(Bare::Neither)
+        }
+        HostFunctionName::SocketsTcpOutputStreamFlush => {
+            pair::<host_functions::SocketsTcpOutputStreamFlush>(Bare::Neither)
+        }
+        HostFunctionName::SocketsTcpOutputStreamBlockingFlush => {
+            pair::<host_functions::SocketsTcpOutputStreamBlockingFlush>(Bare::Neither)
+        }
         HostFunctionName::SocketsUdpStartBind => {
             pair::<host_functions::SocketsUdpStartBind>(Bare::Neither)
         }
@@ -730,7 +776,7 @@ static RULE_IDS: LazyLock<RuleIds> = LazyLock::new(|| RuleIds {
     config_value: <HostRequestGolemAgentGetConfigValue as IntoSchema>::type_id(),
     fork_agent: <HostRequestGolemApiForkAgent as IntoSchema>::type_id(),
     random_bytes: <HostRequestRandomBytes as IntoSchema>::type_id(),
-    invoke_and_await: <HostResponseGolemRpcInvokeAndAwait as IntoSchema>::type_id(),
+    invoke_and_await: <PublicRpcResponse as IntoSchema>::type_id(),
     agent_types: <HostResponseGolemAgentAgentTypes as IntoSchema>::type_id(),
     agent_type: <HostResponseGolemAgentAgentType as IntoSchema>::type_id(),
     created_promise: <HostResponseGolemApiPromiseId as IntoSchema>::type_id(),

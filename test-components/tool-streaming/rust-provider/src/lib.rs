@@ -270,6 +270,66 @@ impl NapFetchOwner for NapFetchOwnerImpl {
     }
 }
 
+/// Both roles of a caller: `<original>|<immediate>`, each as `<kind> <pair text>` or `anonymous`.
+fn caller_text(caller: &golem_rust::agentic::Caller) -> String {
+    format!("{}|{}", caller.original(), caller.immediate())
+}
+
+/// An agent that reports the caller of each of its invocations and counts its bumps.
+#[agent_definition]
+pub trait CallerReport {
+    fn new(name: String) -> Self;
+
+    async fn report(&self, context: InvocationContext) -> String;
+
+    fn bump(&mut self);
+
+    fn count(&self) -> u32;
+
+    /// Counts the call as a bump and reports its caller.
+    async fn report_and_bump(&mut self, context: InvocationContext) -> String;
+}
+
+struct CallerReportImpl {
+    count: u32,
+}
+
+#[agent_implementation]
+impl CallerReport for CallerReportImpl {
+    fn new(_name: String) -> Self {
+        Self { count: 0 }
+    }
+
+    async fn report(&self, context: InvocationContext) -> String {
+        caller_text(context.caller())
+    }
+
+    fn bump(&mut self) {
+        self.count += 1;
+    }
+
+    fn count(&self) -> u32 {
+        self.count
+    }
+
+    async fn report_and_bump(&mut self, context: InvocationContext) -> String {
+        self.count += 1;
+        caller_text(context.caller())
+    }
+}
+
+/// Two seconds from now, for a scheduled call.
+fn two_seconds_from_now() -> golem_rust::bindings::golem::agent::host::Datetime {
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is after the epoch")
+        + std::time::Duration::from_secs(2);
+    golem_rust::bindings::golem::agent::host::Datetime {
+        seconds: at.as_secs() as i64,
+        nanoseconds: at.subsec_nanos(),
+    }
+}
+
 #[derive(Debug, Clone, ToolError)]
 pub enum ClockRaceError {
     #[tool_error(kind = "runtime-error", exit_code = 1)]
@@ -501,9 +561,10 @@ pub trait Artifact {
 
 struct MatrixArtifactImpl;
 
-/// `"<kind> <pair text>"`, or `"anonymous"`.
-fn matrix_principal(principal: &Principal) -> String {
-    principal.to_string()
+/// Both roles of the caller: `"<original>|<immediate>"`, each `"<kind> <pair text>"` or
+/// `"anonymous"`.
+fn matrix_principal(caller: &golem_rust::agentic::Caller) -> String {
+    caller_text(caller)
 }
 
 #[tool_implementation]
@@ -536,7 +597,7 @@ impl Artifact for MatrixArtifactImpl {
                 .rev()
                 .collect::<Vec<_>>()
                 .join("|"),
-            principal: matrix_principal(&principal),
+            principal: matrix_principal(context.caller()),
             owner_agent_id: metadata.agent_id.uuid.to_string(),
         })
     }
@@ -655,7 +716,7 @@ impl MatrixPermissionIssuer for MatrixPermissionIssuerImpl {
         PermissionIssue {
             card,
             issuer: "rust".to_string(),
-            principal: matrix_principal(context.caller().immediate()),
+            principal: matrix_principal(context.caller()),
             owner_agent_id,
         }
     }
@@ -702,7 +763,7 @@ impl MatrixResource for MatrixResourceImpl {
     }
 }
 
-fn matrix_resource_evidence(principal: &Principal) -> (String, String, String) {
+fn matrix_resource_evidence(caller: &golem_rust::agentic::Caller) -> (String, String, String) {
     let owner_agent_id = golem_rust::get_self_metadata()
         .expect("matrix resource owner metadata")
         .agent_id
@@ -710,7 +771,7 @@ fn matrix_resource_evidence(principal: &Principal) -> (String, String, String) {
         .to_string();
     (
         "rust".to_string(),
-        matrix_principal(principal),
+        matrix_principal(caller),
         owner_agent_id,
     )
 }
@@ -734,7 +795,7 @@ impl Secret for SecretImpl {
         context: InvocationContext,
     ) -> SecretExchange {
         let (provider, principal, owner_agent_id) =
-            matrix_resource_evidence(context.caller().immediate());
+            matrix_resource_evidence(context.caller());
         let revealed = reveal_string(&secret)
             .map(|value| value == "matrix-secret-value")
             .unwrap_or(false);
@@ -767,7 +828,7 @@ impl Quota for QuotaImpl {
         context: InvocationContext,
     ) -> QuotaExchange {
         let (provider, principal, owner_agent_id) =
-            matrix_resource_evidence(context.caller().immediate());
+            matrix_resource_evidence(context.caller());
         let reserved = token
             .0
             .reserve(1)
@@ -804,7 +865,7 @@ impl Permissions for PermissionsImpl {
         // Panics unless the received card is present and known to the host.
         let _ = card.id();
         let (provider, principal, owner_agent_id) =
-            matrix_resource_evidence(context.caller().immediate());
+            matrix_resource_evidence(context.caller());
         PermissionExchange {
             provider,
             principal,
@@ -1209,6 +1270,63 @@ struct RawCapableInput {
     path: String,
 }
 
+/// The canonical input of `bash run`: the positional script, then the options.
+#[derive(IntoSchema)]
+struct RawBashInput {
+    script: String,
+    cwd: String,
+    timeout: u32,
+}
+
+#[derive(FromSchema)]
+struct BashOutput {
+    stdout: String,
+    stderr: String,
+    exit_code: u8,
+    #[allow(dead_code)]
+    cwd: String,
+}
+
+/// Runs `script` with the built-in `bash` tool and returns what the script wrote to stdout.
+async fn run_bash(script: &str) -> String {
+    let input = RawBashInput {
+        script: script.to_string(),
+        cwd: String::new(),
+        timeout: 60,
+    }
+    .into_typed_schema_value()
+    .expect("encode bash input");
+    let result = ToolRpc::create("bash")
+        .expect("bash tool RPC creation failed")
+        .invoke_and_await(
+            vec!["run".to_string()],
+            golem_rust::encode_typed_schema_value(&input).expect("encode bash wire input"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("bash result");
+    let value = golem_rust::decode_typed_schema_value_owned(
+        result.result.expect("bash returns its output"),
+    )
+    .expect("decode bash output");
+    let output = BashOutput::from_value(value.value()).expect("bash output record");
+    assert_eq!(output.exit_code, 0, "bash failed: {}", output.stderr);
+    output.stdout
+}
+
+/// Writes `text` to stdout and finishes it.
+async fn write_text(mut stdout: OutputStream, text: String) -> Result<StreamSummary, StreamingError> {
+    let output_closed = !write_chunk(&mut stdout, text.into_bytes()).await;
+    let _ = stdout.finish().await;
+    Ok(StreamSummary {
+        chunks_read: 0,
+        bytes_read: 0,
+        output_closed,
+    })
+}
+
 #[tool_definition(version = "1.0.0")]
 pub trait Streaming {
     async fn run(
@@ -1220,6 +1338,8 @@ pub trait Streaming {
     ) -> Result<StreamSummary, StreamingError>;
 
     async fn no_stream(&self, value: String) -> Result<String, StreamingError>;
+
+    async fn invocation_id(&self, rpc_name: Option<String>) -> String;
 
     async fn echo_secret(
         &self,
@@ -1267,6 +1387,8 @@ pub trait CapableStreaming {
         stdout: OutputStream,
         diagnostics: OutputStream,
     ) -> Result<StreamSummary, StreamingError>;
+
+    async fn sqlite(&self, path: String, mode: String) -> Result<String, StreamingError>;
 }
 
 struct StreamingImpl;
@@ -1549,6 +1671,33 @@ async fn run_nested_principal(
     })
 }
 
+/// Runs the `caller` mode of this tool as a nested tool call and returns what it wrote.
+async fn run_nested_caller() -> String {
+    use futures_concurrency::prelude::*;
+
+    let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
+    let (nested_target, nested_stdout) = tool_host::create_output();
+    let nested = rpc.invoke_and_await(
+        vec!["run".to_string()],
+        raw_run_input("caller"),
+        Some(pump_tool_stdin(nested_input(Vec::new()))),
+        Some(nested_target),
+        None,
+    );
+    let (nested_result, nested_output) = (nested, async move {
+        let mut output = Vec::new();
+        let mut nested_stdout = nested_stdout;
+        while let Some(item) = nested_stdout.next().await {
+            output.extend(item.expect("nested caller stdout failed"));
+        }
+        output
+    })
+        .join()
+        .await;
+    nested_result.expect("nested caller tool result");
+    String::from_utf8(nested_output).expect("caller text is UTF-8")
+}
+
 async fn run_nested_capable(bytes: Vec<u8>) -> Vec<u8> {
     use futures_concurrency::prelude::*;
 
@@ -1690,6 +1839,122 @@ async fn run_nested_capable_parent_end(
         bytes_read: 0,
         output_closed,
     })
+}
+
+// Connects a WebSocket to `WEBSOCKET_HOLD_PORT`, whose peer never sends, and keeps a `receive` in
+// flight. Pauses at a promise checkpoint, then writes one stdout chunk and waits without further
+// host calls until the caller cancels the tool invocation.
+async fn run_open_websocket_receive_wait(
+    mut stdout: OutputStream,
+) -> Result<StreamSummary, StreamingError> {
+    use futures_concurrency::prelude::*;
+
+    let port = std::env::var("WEBSOCKET_HOLD_PORT").expect("WEBSOCKET_HOLD_PORT is configured");
+    let connection = golem_rust::websocket::WebsocketConnection::connect(
+        &format!("ws://127.0.0.1:{port}/hold"),
+        None,
+        None,
+    )
+    .expect("connect the held WebSocket");
+    let receive = async {
+        let message = connection.receive().await;
+        panic!("the held WebSocket received {message:?}");
+    };
+    let checkpoint = async {
+        wait_at_promise_checkpoint("open-call-held").await;
+        assert!(write_chunk(&mut stdout, b"open-call-held".to_vec()).await);
+        std::future::pending::<()>().await;
+    };
+    (receive, checkpoint).join().await;
+    unreachable!("the open receive wait returns only through cancellation")
+}
+
+// Sends a POST to `HTTP_HOLD_PORT`, whose peer answers with response headers at once and then
+// holds the connection. The body writes one request-body chunk and keeps the request body open,
+// so the request-body transmission stays in flight after `send` returns. Once `send` returned,
+// pauses at a promise checkpoint, then writes one stdout chunk and waits until the caller cancels.
+async fn run_open_request_body_transmit_wait(
+    mut stdout: OutputStream,
+) -> Result<StreamSummary, StreamingError> {
+    use futures_concurrency::prelude::*;
+    use golem_rust::wasip3::http::{client, types};
+    use golem_rust::wasip3::{wit_future, wit_stream};
+
+    let port = std::env::var("HTTP_HOLD_PORT").expect("HTTP_HOLD_PORT is configured");
+    let headers = types::Fields::from_list(&[]).expect("valid HTTP fields");
+    let (mut body_tx, body_rx) = wit_stream::new();
+    let (_trailers_tx, trailers_rx) = wit_future::new(|| Ok(None));
+    let (request, transmit) = types::Request::new(headers, Some(body_rx), trailers_rx, None);
+    request
+        .set_method(&types::Method::Post)
+        .expect("set HTTP method");
+    request
+        .set_scheme(Some(&types::Scheme::Http))
+        .expect("set HTTP scheme");
+    request
+        .set_authority(Some(&format!("127.0.0.1:{port}")))
+        .expect("set HTTP authority");
+    request
+        .set_path_with_query(Some("/hold"))
+        .expect("set HTTP path");
+    let send_then_checkpoint = async {
+        let _response = client::send(request)
+            .await
+            .expect("send the held HTTP request");
+        wait_at_promise_checkpoint("open-call-held").await;
+        assert!(write_chunk(&mut stdout, b"open-call-held".to_vec()).await);
+        std::future::pending::<()>().await;
+    };
+    let upload = async {
+        assert!(body_tx.write_all(b"open".to_vec()).await.is_empty());
+        std::future::pending::<()>().await;
+    };
+    let transmit = async {
+        let outcome = transmit.await;
+        panic!("the held request body finished transmitting: {outcome:?}");
+    };
+    (send_then_checkpoint, upload, transmit).join().await;
+    unreachable!("the open transmission wait returns only through cancellation")
+}
+
+// Holds a nested `marker-echo` tool call whose stdin stays open. Pauses at a promise checkpoint,
+// then writes one stdout chunk and waits until the caller cancels.
+async fn run_open_nested_invoke_wait(
+    mut stdout: OutputStream,
+) -> Result<StreamSummary, StreamingError> {
+    use futures_concurrency::prelude::*;
+
+    let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
+    let (writer, nested_stdin, _closed) = tool_host::create_stdin();
+    let (nested_target, mut nested_stdout) = tool_host::create_output();
+    let nested = rpc.async_invoke_and_await(
+        &["run".to_string()],
+        raw_run_input("marker-echo"),
+        Some(nested_stdin),
+        Some(nested_target),
+        None,
+    );
+    writer
+        .write(b"open".to_vec())
+        .await
+        .expect("write nested stdin");
+    let drain = async {
+        while let Some(item) = nested_stdout.next().await {
+            item.expect("nested marker-echo stdout failed");
+        }
+        std::future::pending::<()>().await;
+    };
+    let result = async {
+        let result = nested.get().await;
+        panic!("the nested call with open stdin returned {result:?}");
+    };
+    let checkpoint = async {
+        wait_at_promise_checkpoint("open-call-held").await;
+        assert!(write_chunk(&mut stdout, b"open-call-held".to_vec()).await);
+        std::future::pending::<()>().await;
+    };
+    (drain, result, checkpoint).join().await;
+    unreachable!("the open nested invoke wait returns only through cancellation")
 }
 
 fn write_owner_file(path: &str, bytes: &[u8]) -> Result<(), String> {
@@ -2000,6 +2265,15 @@ impl Streaming for StreamingImpl {
         if mode.starts_with("http-") {
             return stream_through_http(mode, stdin, stdout).await;
         }
+        if mode == "open-receive-wait" {
+            return run_open_websocket_receive_wait(stdout).await;
+        }
+        if mode == "open-transmit-wait" {
+            return run_open_request_body_transmit_wait(stdout).await;
+        }
+        if mode == "open-nested-invoke-wait" {
+            return run_open_nested_invoke_wait(stdout).await;
+        }
         if let Some(size) = mode.strip_prefix("piped-unread-source:") {
             let size: usize = size.parse().expect("source chunk size");
             for byte in [0x13, 0xa7, 0x42] {
@@ -2030,6 +2304,54 @@ impl Streaming for StreamingImpl {
                 bytes_read: 0,
                 output_closed,
             });
+        }
+        if mode == "caller" {
+            return write_text(stdout, caller_text(context.caller())).await;
+        }
+        if mode == "nested-caller" {
+            let nested = run_nested_caller().await;
+            return write_text(
+                stdout,
+                format!("{}\n{nested}", caller_text(context.caller())),
+            )
+            .await;
+        }
+        if let Some(name) = mode.strip_prefix("call-agent:") {
+            let report = CallerReportClient::upsert(name.to_string()).report().await;
+            return write_text(stdout, report).await;
+        }
+        let after_denied_fork = mode.strip_prefix("call-agent-bump-after-denied-fork:");
+        if let Some(name) = after_denied_fork.or_else(|| mode.strip_prefix("call-agent-bump:")) {
+            if after_denied_fork.is_some() {
+                assert!(matches!(
+                    golem_rust::fork(),
+                    Err(golem_rust::AgentOperationError::PermissionDenied)
+                ));
+            }
+            let report = CallerReportClient::upsert(name.to_string())
+                .report_and_bump()
+                .await;
+            return write_text(
+                stdout,
+                format!("{}\n{report}", caller_text(context.caller())),
+            )
+            .await;
+        }
+        if let Some(name) = mode.strip_prefix("schedule-bump:") {
+            CallerReportClient::upsert(name.to_string())
+                .schedule_bump(two_seconds_from_now())
+                .expect("schedule bump");
+            return write_text(stdout, "scheduled".to_string()).await;
+        }
+        if let Some(name) = mode.strip_prefix("schedule-and-cancel-bump:") {
+            let token = CallerReportClient::upsert(name.to_string())
+                .schedule_cancelable_bump(two_seconds_from_now())
+                .expect("schedule cancelable bump");
+            token.cancel();
+            return write_text(stdout, "cancelled".to_string()).await;
+        }
+        if let Some(script) = mode.strip_prefix("bash:") {
+            return write_text(stdout, run_bash(script).await).await;
         }
         if mode == "nested-principal" {
             return run_nested_principal(context.caller().immediate(), stdout).await;
@@ -2274,8 +2596,36 @@ impl Streaming for StreamingImpl {
                 wait_at_crash_checkpoint(&stdout, "capable-terminal-retained-child").await;
             }
             "atomic-idempotency-child" => {
-                let _ = golem_rust::generate_idempotency_key();
-                send_idempotent_effect().await;
+                let error_mode = std::env::var("HTTP_ERROR_MODE").ok();
+                let error = async {
+                    if error_mode.is_some() {
+                        use golem_rust::wasip3::http::{client, types};
+                        use golem_rust::wasip3::wit_future;
+
+                        let fields = types::Fields::from_list(&[]).unwrap();
+                        let (_, trailers) = wit_future::new(|| Ok(None));
+                        let (request, _transmit) =
+                            types::Request::new(fields, None, trailers, None);
+                        request.set_scheme(Some(&types::Scheme::Https)).unwrap();
+                        let port = std::env::var("IDEMPOTENCY_EFFECT_PORT").unwrap();
+                        request
+                            .set_authority(Some(&format!("127.0.0.1:{port}")))
+                            .unwrap();
+                        request.set_path_with_query(Some("/unsupported")).unwrap();
+                        assert!(matches!(
+                            client::send(request).await,
+                            Err(types::ErrorCode::TlsProtocolError)
+                        ));
+                    }
+                };
+                if error_mode.as_deref() == Some("overlap") {
+                    let _ = golem_rust::generate_idempotency_key();
+                    (send_idempotent_effect(), error).join().await;
+                } else {
+                    error.await;
+                    let _ = golem_rust::generate_idempotency_key();
+                    send_idempotent_effect().await;
+                }
             }
             "historical-reconstruction-gate" => {
                 while let Some(item) = stdin.next().await {
@@ -2357,6 +2707,25 @@ impl Streaming for StreamingImpl {
         Ok(summary)
     }
 
+    async fn invocation_id(&self, rpc_name: Option<String>) -> String {
+        let id = golem_rust::golem_agentic::golem::agent::invocation_context::invocation_id()
+            .expect("tool runs inside an invocation");
+        if let Some(name) = rpc_name {
+            let _report = CallerReportClient::upsert(name).report().await;
+        }
+        let owner = match id.owner {
+            wire::InvocationOwner::Agent(agent) => {
+                golem_rust::Uuid::from_u64_pair(agent.uuid.high_bits, agent.uuid.low_bits)
+                    .to_string()
+            }
+            wire::InvocationOwner::Tool(name) => name,
+        };
+        format!(
+            "{owner}.{}",
+            golem_rust::Uuid::from_u64_pair(id.id.high_bits, id.id.low_bits)
+        )
+    }
+
     async fn no_stream(&self, value: String) -> Result<String, StreamingError> {
         if value == "first" || value == "second" {
             golem_rust::oplog_commit(0);
@@ -2369,10 +2738,24 @@ impl Streaming for StreamingImpl {
                 .expect("append native declared-error invocation order");
             return Err(StreamingError::Declared { bytes_read: 0 });
         }
-        if value == "native-order" {
+        if value == "standalone-before-effect" {
+            wait_at_crash_checkpoint(&value, "standalone-before-effect").await;
+        }
+        if value == "standalone-promise" {
+            wait_at_promise_checkpoint("standalone-promise").await;
+        }
+        if value == "native-order"
+            || value == "standalone-before-effect"
+            || value == "standalone-after-effect"
+            || value == "standalone-promise"
+            || value == "standalone-held-effect"
+        {
             record_native_order_external_effect().await;
             append_owner_file("/native-tool-order.log", b"T")
                 .expect("append native external tool invocation order");
+        }
+        if value == "standalone-after-effect" {
+            wait_at_crash_checkpoint(&value, "standalone-after-effect").await;
         }
         Ok(format!("no-stream:{value}"))
     }
@@ -2644,9 +3027,24 @@ impl CapableStreaming for CapableStreamingImpl {
             stdout
                 .write(bytes.clone())
                 .await
-                .expect("buffer capable output before lane return");
+                .expect("write capable output while the body runs");
             wait_at_crash_checkpoint(&stdout, "provider-capable-before-publication").await;
             Vec::new()
+        } else if let Some(rest) = path.strip_prefix("file-view:") {
+            let (own, other) = rest
+                .split_once(':')
+                .expect("a file view path names its own file and the other file");
+            write_owner_file(&format!("/{own}.view"), own.as_bytes())
+                .expect("file view body must share the owner filesystem");
+            golem_rust::oplog_commit(0);
+            wait_at_crash_checkpoint(&stdout, &format!("file-view-{own}")).await;
+            std::fs::read(format!("/{other}.view")).unwrap_or_else(|_| b"missing".to_vec())
+        } else if let Some(path) = path.strip_prefix("file-write-hold:") {
+            write_owner_file(path, &bytes)
+                .expect("file write body must share the owner filesystem");
+            golem_rust::oplog_commit(0);
+            wait_at_crash_checkpoint(&stdout, "file-write-hold").await;
+            bytes.clone()
         } else if let Some(path) = path.strip_prefix("hold-terminal:") {
             write_owner_file(path, &bytes)
                 .expect("capable terminal checkpoint must share the owner filesystem");
@@ -2713,5 +3111,67 @@ impl CapableStreaming for CapableStreamingImpl {
             bytes_read: output_size,
             output_closed: false,
         })
+    }
+
+    async fn sqlite(&self, path: String, mode: String) -> Result<String, StreamingError> {
+        Ok(sqlite_step(&path, &mode).await)
+    }
+}
+
+/// The outcome of a SQLite statement: `ok`, or `busy` when the database was locked.
+fn sqlite_outcome(result: rusqlite::Result<usize>) -> String {
+    match result {
+        Ok(_) => "ok".to_string(),
+        Err(rusqlite::Error::SqliteFailure(error, _))
+            if error.code == rusqlite::ErrorCode::DatabaseBusy =>
+        {
+            "busy".to_string()
+        }
+        Err(error) => panic!("SQLite statement failed: {error}"),
+    }
+}
+
+/// Runs `mode` on the SQLite database at `path`, whose table `t (v TEXT)` exists:
+/// `insert:<v>` inserts a row; `hold:<ms>:<v>` inserts in a transaction that stays open for
+/// `ms`; `cross:<ms>:<other>:<v>` inserts in a transaction, waits `ms`, inserts into the database
+/// at `other` and then commits, returning the outcome of the second insert; `trap:<v>` inserts in
+/// a transaction and traps.
+async fn sqlite_step(path: &str, mode: &str) -> String {
+    let connection = rusqlite::Connection::open(path).expect("open the SQLite database");
+    let (kind, argument) = mode.split_once(':').expect("SQLite mode has an argument");
+    let begin = || sqlite_outcome(connection.execute("BEGIN IMMEDIATE", ()));
+    let insert = |value: &str| sqlite_outcome(connection.execute("INSERT INTO t VALUES (?1)", [value]));
+    let commit = || sqlite_outcome(connection.execute("COMMIT", ()));
+    match kind {
+        "insert" => insert(argument),
+        "hold" => {
+            let (millis, value) = argument.split_once(':').expect("hold has a value");
+            let outcome = begin();
+            if outcome != "ok" {
+                return outcome;
+            }
+            assert_eq!(insert(value), "ok");
+            sleep_ms(millis.parse().expect("hold time")).await;
+            commit()
+        }
+        "cross" => {
+            let mut parts = argument.splitn(3, ':');
+            let millis = parts.next().expect("cross wait").parse().expect("cross wait");
+            let other = parts.next().expect("cross path");
+            let value = parts.next().expect("cross value");
+            assert_eq!(begin(), "ok");
+            assert_eq!(insert(value), "ok");
+            sleep_ms(millis).await;
+            let other = rusqlite::Connection::open(other).expect("open the other database");
+            let outcome = sqlite_outcome(other.execute("INSERT INTO t VALUES (?1)", [value]));
+            assert_eq!(commit(), "ok");
+            outcome
+        }
+        "trap" => {
+            assert_eq!(begin(), "ok");
+            assert_eq!(insert(argument), "ok");
+            panic!("the tool traps with a transaction open");
+        }
+        _ => panic!("unknown SQLite mode {mode}"),
     }
 }

@@ -125,7 +125,11 @@ pub(crate) fn calculate_entity_replay_progress(
             OplogEntry::End { start_index, .. }
             | OplogEntry::Cancelled { start_index, .. }
             | OplogEntry::CompletionDelivered { start_index, .. }
-            | OplogEntry::CompletionDiscarded { start_index, .. } => Some(*start_index),
+            | OplogEntry::CompletionDiscarded { start_index, .. }
+            | OplogEntry::FilesystemOrderingPoint {
+                anchor: start_index,
+                ..
+            } => Some(*start_index),
             OplogEntry::HostStreamFrame {
                 parent_start_index, ..
             }
@@ -178,13 +182,9 @@ pub(crate) fn calculate_entity_replay_progress(
                         bytes,
                         cached: None,
                     } => {
-                        decoded = try_deserialize::<StreamSessionRecord>(bytes)
-                            .map_err(|error| {
-                                format!("failed to decode consumer observation: {error}")
-                            })?
-                            .ok_or_else(|| {
-                                "unsupported consumer observation serialization".to_string()
-                            })?;
+                        decoded = decode::<StreamSessionRecord>(bytes).map_err(|error| {
+                            format!("failed to decode consumer observation: {error}")
+                        })?;
                         &decoded
                     }
                     OplogPayload::External { cached: None, .. } => {
@@ -206,7 +206,10 @@ pub(crate) fn calculate_entity_replay_progress(
             }
             _ => None,
         };
-        if let Some(StreamConsumerObservation::Guest { parent_start_index }) = observation {
+        if let Some(StreamConsumerObservation::Guest {
+            parent_start_index, ..
+        }) = observation
+        {
             let consumer = parent_start_index.and_then(|start| enclosing(&progress, start));
             advance(&mut progress, consumer, index);
             advance(&mut progress, entity, index);
@@ -377,6 +380,7 @@ mod tests {
             format_version: STREAM_CONSUMER_RECORD_FORMAT_VERSION,
             observation: StreamConsumerObservation::Guest {
                 parent_start_index: Some(idx(2)),
+                invocation: None,
             },
             reobserves: None,
             session_key: StreamRegistrationInvocation::Local(InvocationId(Uuid::from_u128(1))),

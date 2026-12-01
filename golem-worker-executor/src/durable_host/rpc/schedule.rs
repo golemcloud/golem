@@ -38,7 +38,6 @@ use golem_common::model::AgentInvocation;
 use golem_common::model::InvocationRequestKey;
 use golem_common::model::OwnedAgentId;
 use golem_common::model::agent::InvocationFreshnessDisposition;
-use golem_common::model::caller::Caller;
 use golem_common::model::invocation_context::InvocationContextSpan;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::oplog::DurableFunctionType;
@@ -49,7 +48,7 @@ use golem_common::model::oplog::HostResponseGolemRpcUnit;
 use golem_common::model::oplog::host_functions::GolemRpcCancellationTokenCancel;
 use golem_common::model::oplog::host_functions::GolemRpcWasmRpcScheduleInvocation;
 use golem_common::model::oplog::types::SerializableScheduleId;
-use golem_common::serialization::deserialize;
+use golem_common::serialization::decode;
 use golem_common::serialization::serialize;
 use golem_schema::schema::wit::PermissionCardHandleRep;
 use golem_schema::schema::wit::decode_value_with;
@@ -88,8 +87,8 @@ impl<Ctx: WorkerCtx> HostCancellationToken for DurableWorkerCtx<Ctx> {
         let invocation_key = golem_common::model::InvocationId::from(uuid::Uuid::from(
             entry.metadata.invocation_id.id,
         ));
-        let serialized_schedule_id: SerializableScheduleId = deserialize(&entry.schedule_id)
-            .map_err(|err| {
+        let serialized_schedule_id: SerializableScheduleId =
+            decode(&entry.schedule_id).map_err(|err| {
                 anyhow::Error::from(WorkerExecutorError::runtime(format!(
                     "Failed to deserialize cancellation token: {err}"
                 )))
@@ -114,12 +113,13 @@ impl<Ctx: WorkerCtx> HostCancellationToken for DurableWorkerCtx<Ctx> {
             }
 
             let schedule_id = serialized_schedule_id.into_domain();
+            let canceller = self.outgoing_caller().immediate;
             self.rpc()
                 .cancel_scheduled_invocation(
                     &recipient,
                     invocation_key,
                     schedule_id,
-                    &current_agent.agent_id(),
+                    &canceller,
                     handle.agent_auth_ctx(),
                 )
                 .await
@@ -212,7 +212,9 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 "live streams cannot be used in scheduled invocations"
             ));
         }
-        let scheduled_at = chrono::DateTime::from_timestamp(datetime.seconds, datetime.nanoseconds)
+        let scheduled_at = i32::try_from(datetime.nanoseconds)
+            .ok()
+            .and_then(|nanos| jiff::Timestamp::new(datetime.seconds, nanos).ok())
             .ok_or_else(|| {
                 anyhow::Error::from(WorkerExecutorError::runtime(format!(
                     "Received invalid datetime from wasi: seconds={}, nanoseconds={}",
@@ -255,7 +257,11 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                     };
                     let remote_agent_id = OwnedAgentId::new(
                         self.owned_agent_id().environment_id,
-                        invocation_id.agent_id(),
+                        invocation_id.agent_id().ok_or_else(|| {
+                            WorkerExecutorError::runtime(
+                                "agent RPC schedule has a tool-owned invocation ID",
+                            )
+                        })?,
                     );
                     let schedule_id = serialize(&schedule_id).map_err(|err| {
                         anyhow::Error::from(WorkerExecutorError::runtime(format!(
@@ -267,7 +273,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                         .table()
                         .push(CancellationTokenEntry {
                             schedule_id,
-                            metadata: invocation_metadata(&invocation_id),
+                            metadata: invocation_metadata(&invocation_id)?,
                             owner,
                             recipient: remote_agent_id,
                         })
@@ -352,11 +358,16 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 .create_demand(
                     dispatch_target(&remote_agent_id, ephemeral.as_ref()),
                     &method_name,
+                    Some(crate::worker::invocation::native_invocation_start(
+                        &method_name,
+                        &input_value,
+                        false,
+                    )?),
                     self.created_by(),
                     self.agent_id(),
                     &env,
                     self.clone_as_inherited_stack(&span_id),
-                    &Caller::entry(self.self_principal()),
+                    &self.outgoing_caller(),
                     config,
                     handle.agent_auth_ctx(),
                     Some(idempotency_key),
@@ -381,9 +392,12 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         let invocation = AgentInvocation::AgentMethod {
             idempotency_key: invocation_id.id(),
             method_name,
-            input: input_value,
+            allow_streams: false,
+            input: input_value
+                .try_into()
+                .map_err(|error: String| handle.trap(anyhow::anyhow!(error)))?,
             invocation_context: stack,
-            caller: Caller::entry(self.self_principal()),
+            caller: self.outgoing_caller(),
             scope_card: None,
         };
         let result = self
@@ -394,6 +408,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 request_key,
                 invocation,
                 scheduled_at,
+                self.agent_id(),
                 handle.agent_auth_ctx(),
             )
             .await
@@ -420,7 +435,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         })?;
         let cancellation_token = CancellationTokenEntry {
             schedule_id: serialized_result,
-            metadata: invocation_metadata(&invocation_id),
+            metadata: invocation_metadata(&invocation_id)?,
             owner: self.owned_agent_id().clone(),
             recipient: remote_agent_id,
         };

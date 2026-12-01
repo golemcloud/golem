@@ -11,6 +11,71 @@ use test_r::{test, timeout};
 
 #[test]
 #[timeout("5 minutes")]
+async fn standalone_host_result_is_readable_on_tag_zero() {
+    let mut ctx = TestContext::new();
+    ctx.enable_native_conformance_tool();
+    ctx.start_server().await;
+    let wasm = crate::workspace_path()
+        .join("test-components/golem_it_tool_streaming_rust_caller_release.wasm");
+    fs::write_str(
+        ctx.cwd_path_join("golem.yaml"),
+        formatdoc! {r#"
+        manifestVersion: {version}
+        app: tag-zero-results
+        environments:
+          local:
+            server: local
+            tools:
+              defaults: []
+        components:
+          tag-zero-results:owner:
+            componentWasm: {wasm}
+            tools:
+              native-conformance: {{}}
+        "#, version = versions::sdk::MANIFEST, wasm = wasm.display()},
+    )
+    .unwrap();
+    assert!(ctx.cli([flag::YES, cmd::DEPLOY]).await.success_or_dump());
+    let output = ctx
+        .cli_with_input(
+            [
+                flag::YES,
+                "--format",
+                "json",
+                "tool",
+                "invoke",
+                "--component",
+                "tag-zero-results:owner",
+                "--idempotency-key",
+                "tag-zero-read-control",
+                "native-conformance",
+                "--",
+                "structured",
+                "host-asymmetric",
+                "17",
+            ],
+            &[],
+        )
+        .await;
+    assert!(output.success(), "{}", output.stderr_text());
+    let document: Value = serde_json::from_slice(output.stdout()).unwrap();
+    let receipt = &document["response"];
+    let owner: golem_common::model::AgentId =
+        serde_json::from_value(receipt["agentId"].clone()).unwrap();
+    assert!(owner.type_id().is_none(), "{receipt}");
+    let id = format!("{owner}.{}", receipt["idempotencyKey"].as_str().unwrap());
+    let found = ctx
+        .cli(["--format", "json", "invocation", "get", &id])
+        .await;
+    assert!(found.success_or_dump());
+    let found = found.stdout_json::<Value>().pop().unwrap();
+    assert_eq!(found["summary"]["invocationId"], id);
+    assert_eq!(found["result"]["result"], receipt["result"]);
+    assert!(found.to_string().contains("host-asymmetric"), "{found}");
+}
+
+#[test]
+#[timeout("5 minutes")]
 async fn mcp_import_selectors_target_the_matching_deployment() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -239,7 +304,7 @@ async fn exported_native_tool_roundtrips_through_import_middleware_and_replays_o
                 let result = match body["method"].as_str() {
                     Some("tools/list") => projected_tools.lock().unwrap().clone().unwrap(),
                     Some("tools/call") => {
-                        let item_id = body["params"]["arguments"]["item-id"]
+                        let item_id = body["params"]["arguments"]["item_id"]
                             .as_str()
                             .unwrap()
                             .to_string();
@@ -250,7 +315,7 @@ async fn exported_native_tool_roundtrips_through_import_middleware_and_replays_o
                         if item_id == "reject" {
                             json!({
                                 "isError":true,
-                                "content":[{"type":"text","text":"{\"name\":\"rejected\",\"payload\":\"reject\"}"}]
+                                "content":[{"type":"text","text":"{\"error\":\"rejected\",\"payload\":\"reject\"}"}]
                             })
                         } else {
                             json!({
@@ -331,9 +396,10 @@ async fn exported_native_tool_roundtrips_through_import_middleware_and_replays_o
         .find(|tool| tool["name"] == "artifact_render")
         .unwrap();
     assert_eq!(
-        render["inputSchema"]["properties"]["item-id"]["type"],
+        render["inputSchema"]["properties"]["item_id"]["type"],
         "string"
     );
+    assert!(render["inputSchema"]["properties"].get("item-id").is_none());
     assert_eq!(
         render["inputSchema"]["properties"]["_stdin"]["type"],
         "string"
@@ -357,7 +423,7 @@ async fn exported_native_tool_roundtrips_through_import_middleware_and_replays_o
         &client,
         &mcp_url,
         "tools/call",
-        json!({"name":"artifact_render","arguments":{"item-id":"direct","_stdin":"AAEC/w=="}}),
+        json!({"name":"artifact_render","arguments":{"item_id":"direct","_stdin":"AAEC/w=="}}),
     )
     .await;
     assert_exported_result(&direct, "direct", "AAEC/w==");
@@ -365,13 +431,14 @@ async fn exported_native_tool_roundtrips_through_import_middleware_and_replays_o
         &client,
         &mcp_url,
         "tools/call",
-        json!({"name":"artifact_render","arguments":{"item-id":"reject","_stdin":""}}),
+        json!({"name":"artifact_render","arguments":{"item_id":"reject","_stdin":""}}),
     )
     .await;
     assert_eq!(rejected["isError"], true);
     let mapped: Value =
         serde_json::from_str(rejected["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(mapped["name"], "rejected");
+    assert_eq!(mapped["error"], "rejected");
+    assert!(mapped.get("name").is_none(), "{mapped}");
     assert_eq!(mapped["payload"], "reject");
 
     for (command, expected_fragments) in [
@@ -461,10 +528,10 @@ async fn exported_native_tool_roundtrips_through_import_middleware_and_replays_o
     assert_eq!(
         observed_effects
             .iter()
-            .filter(|path| path.as_str() == "/middleware/artifact-touch/account")
+            .filter(|path| path.as_str() == "/middleware/artifact-touch/agent")
             .count(),
         2,
-        "the authenticated importing identity is visible to middleware before the MCP boundary: {:?}",
+        "the importing agent is the immediate caller that middleware sees before the MCP boundary: {:?}",
         observed_effects
     );
     assert_eq!(
@@ -529,6 +596,91 @@ async fn exported_native_tool_roundtrips_through_import_middleware_and_replays_o
         "a failed fresh invocation must not manufacture provider or middleware effects"
     );
     effect_server.shutdown().await;
+}
+
+#[test]
+#[timeout("10 minutes")]
+async fn deploy_fails_for_an_exported_command_with_an_idempotency_key_option() {
+    let mut ctx = TestContext::new();
+    ctx.start_server().await;
+    let mcp_port = ctx.mcp_port();
+    fs::create_dir_all(ctx.cwd_path_join("mcp-roundtrip")).unwrap();
+    ctx.cd("mcp-roundtrip");
+    let new_component = |component: &'static str| {
+        ctx.cli([
+            flag::YES,
+            cmd::NEW,
+            ".",
+            flag::TEMPLATE,
+            "rust",
+            flag::COMPONENT_NAME,
+            component,
+        ])
+    };
+    assert!(
+        new_component("mcp-roundtrip:provider")
+            .await
+            .success_or_dump()
+    );
+    assert!(
+        new_component("mcp-roundtrip:export-owner")
+            .await
+            .success_or_dump()
+    );
+    write_roundtrip_manifest(&ctx, mcp_port, 0, true, false);
+    fs::write_str(
+        ctx.cwd_path_join("provider/src/counter_agent.rs"),
+        indoc! {r#"
+            use golem_rust::{tool_definition, tool_implementation};
+
+            #[tool_definition(version = "1.0.0")]
+            pub trait Artifact {
+                /// Render one artifact.
+                #[arg(idempotency_key = "option", required = true)]
+                fn render(&self, idempotency_key: String) -> String;
+
+                /// Touch one artifact.
+                fn touch(&self) -> String;
+            }
+
+            struct ArtifactImpl;
+
+            #[tool_implementation]
+            impl Artifact for ArtifactImpl {
+                fn render(&self, idempotency_key: String) -> String {
+                    idempotency_key
+                }
+
+                fn touch(&self) -> String {
+                    "touched".into()
+                }
+            }
+        "#},
+    )
+    .unwrap();
+
+    let built = ctx
+        .cli([flag::YES, "--environment", "export", cmd::BUILD])
+        .await;
+    assert!(built.success_or_dump());
+    let deployed = ctx
+        .cli([flag::YES, "--environment", "export", cmd::DEPLOY])
+        .await;
+    assert!(!deployed.success());
+    [
+        "`artifact render`",
+        "`idempotency-key`",
+        "`idempotency_key`",
+    ]
+    .into_iter()
+    .for_each(|fragment| {
+        assert!(
+            says(&deployed, fragment),
+            "deploy output does not name {fragment}: {}\n{}",
+            deployed.stdout_text(),
+            deployed.stderr_text()
+        )
+    });
 }
 
 // What the MCP server of a test does after its first tool lists.
@@ -773,18 +925,20 @@ async fn typescript_mcp_client_projects_contract_and_runs_imported_middleware() 
                             "type":"object",
                             "properties":{
                                 "item-id":{"type":"string","minLength":3},
-                                "includeHistory":{"type":"boolean","default":false}
+                                "includeHistory":{"type":"boolean","default":false},
+                                "payload":{}
                             },
-                            "required":["item-id"],
+                            "required":["item-id","payload"],
                             "additionalProperties":false
                         },
                         "outputSchema":{
                             "type":"object",
                             "properties":{
                                 "id":{"type":"string"},
-                                "revision":{"type":"integer","minimum":0}
+                                "revision":{"type":"integer","minimum":0},
+                                "payload":{}
                             },
-                            "required":["id","revision"],
+                            "required":["id","revision","payload"],
                             "additionalProperties":false
                         }
                     }]}),
@@ -801,6 +955,7 @@ async fn typescript_mcp_client_projects_contract_and_runs_imported_middleware() 
                         let Some(item_id) = arguments["item-id"].as_str().map(str::to_owned) else {
                             return StatusCode::BAD_REQUEST.into_response();
                         };
+                        let payload = arguments["payload"].clone();
                         calls.lock().unwrap().push(arguments);
                         if item_id == "error" {
                             json!({
@@ -825,7 +980,7 @@ async fn typescript_mcp_client_projects_contract_and_runs_imported_middleware() 
                                 _ => json!([{"type":"text","text":format!("stdout:{item_id}")}]),
                             };
                             json!({
-                                "structuredContent":{"id":item_id,"revision":7},
+                                "structuredContent":{"id":item_id,"revision":7,"payload":payload},
                                 "content":content
                             })
                         }
@@ -927,7 +1082,7 @@ async fn typescript_mcp_client_projects_contract_and_runs_imported_middleware() 
           methods: {
             async call({ itemId, includeHistory }) {
               try {
-                const invocation = CatalogLookupClient.newClient().catalog_lookup(includeHistory, itemId);
+                const invocation = CatalogLookupClient.newClient().catalog_lookup(includeHistory, itemId, { b: [1, null, { x: 'y' }], a: 1.5 });
                 const collected = await invocation.collect();
                 if (collected.result.status === 'rejected') throw collected.result.reason;
                 if (collected.stdout.status === 'rejected') throw collected.stdout.reason;
@@ -994,7 +1149,8 @@ async fn typescript_mcp_client_projects_contract_and_runs_imported_middleware() 
             "text",
             false,
             vec![
-                "\"structured\":{\"id\":\"text\",\"revision\":\"7\"}",
+                "\"id\":\"text\"",
+                "\"revision\":\"7\"",
                 "\"tag\":\"streamed\"",
                 "stdout:text",
             ],
@@ -1002,10 +1158,7 @@ async fn typescript_mcp_client_projects_contract_and_runs_imported_middleware() 
         (
             "none",
             false,
-            vec![
-                "\"structured\":{\"id\":\"none\",\"revision\":\"7\"}",
-                "\"tag\":\"none\"",
-            ],
+            vec!["\"id\":\"none\"", "\"revision\":\"7\"", "\"tag\":\"none\""],
         ),
         ("blocks", true, vec!["\"tag\":\"blocks\"", "left", "right"]),
         (
@@ -1048,16 +1201,23 @@ async fn typescript_mcp_client_projects_contract_and_runs_imported_middleware() 
                 "missing {fragment} for {item_id}: {observed}"
             );
         }
+        if item_id != "error" {
+            let projected: Value = serde_json::from_str(observed.lines().next().unwrap()).unwrap();
+            assert_eq!(
+                projected["structured"],
+                json!({"id":item_id,"revision":"7","payload":{"b":[1,null,{"x":"y"}],"a":1.5}})
+            );
+        }
     }
     assert_eq!(
         *calls.lock().unwrap(),
         vec![
-            json!({"item-id":"text","includeHistory":false}),
-            json!({"item-id":"none","includeHistory":false}),
-            json!({"item-id":"blocks","includeHistory":true}),
-            json!({"item-id":"resource","includeHistory":false}),
-            json!({"item-id":"error","includeHistory":false}),
-            json!({"item-id":"middleware","includeHistory":true}),
+            json!({"item-id":"text","includeHistory":false,"payload":{"b":[1,null,{"x":"y"}],"a":1.5}}),
+            json!({"item-id":"none","includeHistory":false,"payload":{"b":[1,null,{"x":"y"}],"a":1.5}}),
+            json!({"item-id":"blocks","includeHistory":true,"payload":{"b":[1,null,{"x":"y"}],"a":1.5}}),
+            json!({"item-id":"resource","includeHistory":false,"payload":{"b":[1,null,{"x":"y"}],"a":1.5}}),
+            json!({"item-id":"error","includeHistory":false,"payload":{"b":[1,null,{"x":"y"}],"a":1.5}}),
+            json!({"item-id":"middleware","includeHistory":true,"payload":{"b":[1,null,{"x":"y"}],"a":1.5}}),
         ]
     );
     upstream.shutdown().await;
@@ -1194,7 +1354,7 @@ async fn rust_mcp_clients_use_registry_credentials_and_replay_offline() {
     let mut ctx = TestContext::new();
     // Keep periodic discovery outside the explicit refresh request count.
     ctx.add_env_var(
-        "GOLEM__REGISTRY_SERVICE__MCP_IMPORT__REFRESH_INTERVAL",
+        "GOLEM_ADVANCED__REGISTRY_SERVICE__MCP_IMPORT__REFRESH_INTERVAL",
         "1h",
     );
     ctx.start_server().await;
@@ -1972,28 +2132,13 @@ async fn mcp_response(client: &reqwest::Client, url: &str, method: &str, params:
         .send()
         .await
         .unwrap();
-    let session = initialize
-        .headers()
-        .get("mcp-session-id")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string();
     assert!(initialize.status().is_success());
+    assert!(!initialize.headers().contains_key("mcp-session-id"));
     parse_mcp_sse(&initialize.text().await.unwrap());
-    let initialized = client
-        .post(url)
-        .header("Accept", "application/json, text/event-stream")
-        .header("mcp-session-id", &session)
-        .json(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
-        .send()
-        .await
-        .unwrap();
-    assert!(initialized.status().is_success());
     let response = client
         .post(url)
         .header("Accept", "application/json, text/event-stream")
-        .header("mcp-session-id", session)
+        .header("MCP-Protocol-Version", "2025-03-26")
         .json(&json!({"jsonrpc":"2.0","id":2,"method":method,"params":params}))
         .send()
         .await

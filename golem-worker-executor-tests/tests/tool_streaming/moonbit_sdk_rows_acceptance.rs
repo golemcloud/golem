@@ -82,7 +82,6 @@ async fn assert_moonbit_owner_resources_clean(
                 .await
                 .is_none_or(|active| {
                     active.tool_operations.operations.is_empty()
-                        && active.lane.holder.is_none()
                         && active.lane.active_invocation_count == 0
                         && active.slots.iter().all(|slot| slot.invocations.is_empty())
                 })
@@ -130,6 +129,8 @@ async fn moonbit_generated_and_definition_owned_proxy_match_nested_error_princip
     let context = TestContext::new(last_unique_id);
     let environment_state = Arc::new(TestEnvironmentStateService::default());
     environment_state.set_agent_secret(AgentSecret {
+        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+        destinations: vec![],
         id: AgentSecretId::new(),
         environment_id: context.default_environment_id,
         path: CanonicalAgentSecretPath(vec!["secret".to_string()]),
@@ -193,7 +194,7 @@ async fn moonbit_generated_and_definition_owned_proxy_match_nested_error_princip
         assert_eq!(observation.label_summary, "south|east|north");
         assert_eq!(
             observation.principal,
-            callers::user_text("https://moonbit-sdk-acceptance.test", subject)
+            moonbit_caller_text(&executor, &context, &agent_id, &worker_id, subject).await?
         );
         assert_eq!(observation.owner_agent_id, owner_agent_id);
         assert_eq!(observation.error_field, "request.source");
@@ -276,7 +277,17 @@ async fn moonbit_reflected_and_generated_runtime_match_success_error_principal_a
         .into_typed()?;
 
     assert_eq!(observation.generated_provider, "moonbit");
-    assert_eq!(observation.generated_principal, "oidc:reflection-principal");
+    assert_eq!(
+        observation.generated_principal,
+        moonbit_caller_text(
+            &executor,
+            &context,
+            &agent_id,
+            &worker_id,
+            "reflection-caller"
+        )
+        .await?
+    );
     assert_eq!(
         observation.generated_owner_agent_id,
         worker_id.agent_id.to_string()
@@ -301,13 +312,37 @@ async fn moonbit_reflected_and_generated_runtime_match_success_error_principal_a
     Ok(())
 }
 
+/// What a MoonBit provider reports as its caller when the user `subject` calls the agent
+/// `worker_id` (with the key `agent_id`) and the agent calls the provider: the user as the
+/// original caller and the agent as the immediate one.
+async fn moonbit_caller_text(
+    executor: &TestWorkerExecutor,
+    context: &TestContext,
+    agent_id: &golem_common::model::agent::ParsedAgentKey,
+    worker_id: &OwnedAgentId,
+    subject: &str,
+) -> anyhow::Result<String> {
+    let agent = callers::agent_in(
+        worker_id.agent_id,
+        agent_id.agent_type.clone(),
+        executor.get_worker_metadata(worker_id).await?.fingerprint,
+        context.default_environment_id,
+    )
+    .immediate;
+    Ok(format!(
+        "{}|{}",
+        callers::user_text("https://moonbit-sdk-acceptance.test", subject),
+        callers::principal_text(&agent)
+    ))
+}
+
 async fn check_moonbit_resource_observation(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     component: &PrecompiledComponent,
     scenario: &str,
     method: &str,
-    check: impl FnOnce(&MoonBitResourceObservation, &str),
+    check: impl FnOnce(&MoonBitResourceObservation, &str, &str),
 ) -> anyhow::Result<()> {
     use golem_common::model::agent_secret::{
         AgentSecretId, AgentSecretRevision, CanonicalAgentSecretPath,
@@ -317,6 +352,8 @@ async fn check_moonbit_resource_observation(
     let context = TestContext::new(last_unique_id);
     let environment_state = Arc::new(TestEnvironmentStateService::default());
     environment_state.set_agent_secret(AgentSecret {
+        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+        destinations: vec![],
         id: AgentSecretId::new(),
         environment_id: context.default_environment_id,
         path: CanonicalAgentSecretPath(vec!["secret".to_string()]),
@@ -380,7 +417,15 @@ async fn check_moonbit_resource_observation(
     assert!(!observation.permission_original_consumed);
     assert_eq!(observation.permission_principal, "");
     assert_eq!(observation.permission_owner_agent_id, "");
-    check(&observation, &owner_agent_id);
+    let principal = moonbit_caller_text(
+        &executor,
+        &context,
+        &agent_id,
+        &worker_id,
+        "resource-caller",
+    )
+    .await?;
+    check(&observation, &owner_agent_id, &principal);
     assert_moonbit_owner_clean(&executor, &owned_agent_id, scenario).await?;
 
     Ok(())
@@ -401,15 +446,12 @@ async fn moonbit_resource_secret_returned_handle_runtime(
         component,
         "MoonBit secret",
         "matrix_secret_observation",
-        |o, owner| {
+        |o, owner, principal| {
             assert_eq!(o.secret_first_provider, "moonbit");
             assert_eq!(o.secret_second_provider, "moonbit");
             assert!(o.secret_first_revealed);
             assert!(o.secret_second_revealed);
-            assert_eq!(
-                o.secret_principal,
-                callers::user_text("https://moonbit-sdk-acceptance.test", "resource-caller")
-            );
+            assert_eq!(o.secret_principal, principal);
             assert_eq!(o.secret_owner_agent_id, owner);
         },
     )
@@ -431,15 +473,12 @@ async fn moonbit_resource_quota_returned_handle_runtime(
         component,
         "MoonBit quota",
         "matrix_quota_observation",
-        |o, owner| {
+        |o, owner, principal| {
             assert_eq!(o.quota_provider, "moonbit");
             assert!(o.quota_reserved);
             assert!(o.quota_returned_usable);
             assert!(o.quota_original_consumed);
-            assert_eq!(
-                o.quota_principal,
-                callers::user_text("https://moonbit-sdk-acceptance.test", "resource-caller")
-            );
+            assert_eq!(o.quota_principal, principal);
             assert_eq!(o.quota_owner_agent_id, owner);
         },
     )
@@ -461,7 +500,7 @@ async fn moonbit_resource_typed_stream_runtime(
         component,
         "MoonBit typed stream",
         "matrix_typed_stream_observation",
-        |o, _| {
+        |o, _, _| {
             assert_eq!(o.typed_values, [7, 16, 28]);
         },
     )
@@ -489,6 +528,8 @@ async fn check_moonbit_existing_terminal_case(
     let context = TestContext::new(last_unique_id);
     let environment_state = Arc::new(TestEnvironmentStateService::default());
     environment_state.set_agent_secret(AgentSecret {
+        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+        destinations: vec![],
         id: AgentSecretId::new(),
         environment_id: context.default_environment_id,
         path: CanonicalAgentSecretPath(vec!["secret".to_string()]),

@@ -71,7 +71,7 @@ pub(super) async fn p3_is_immutable_initial_file<Ctx: WorkerCtx, U: 'static>(
 
 pub(super) async fn p3_stable_initial_file_stat(
     call: impl Future<
-        Output = wasmtime::Result<Result<types::DescriptorStat, SerializableP3FileSystemError>>,
+        Output = wasmtime::Result<Result<SerializableFileStat, SerializableP3FileSystemError>>,
     >,
 ) -> FilesystemResult<types::DescriptorStat> {
     let mut stat = call
@@ -84,7 +84,46 @@ pub(super) async fn p3_stable_initial_file_stat(
         })?;
     stat.data_access_timestamp = None;
     stat.data_modification_timestamp = None;
-    Ok(stat)
+    Ok(descriptor_stat(stat))
+}
+
+/// The stat that a durable stat records: all of it, so a replay gives the guest the recorded
+/// stat whatever the filesystem holds when it replays.
+fn recorded_stat(attributes: AgentAttributes) -> FilesystemResult<SerializableFileStat> {
+    Ok(SerializableFileStat {
+        kind: match attributes.kind {
+            ObjectKind::File => SerializableFileKind::RegularFile,
+            ObjectKind::Directory => SerializableFileKind::Directory,
+            ObjectKind::Symlink => SerializableFileKind::SymbolicLink,
+        },
+        link_count: attributes.link_count,
+        size: attributes.size,
+        data_access_timestamp: attributes
+            .accessed
+            .map(p3_agent_datetime)
+            .transpose()?
+            .map(Into::into),
+        data_modification_timestamp: attributes
+            .modified
+            .map(p3_agent_datetime)
+            .transpose()?
+            .map(Into::into),
+    })
+}
+
+fn descriptor_stat(stat: SerializableFileStat) -> types::DescriptorStat {
+    types::DescriptorStat {
+        type_: match stat.kind {
+            SerializableFileKind::RegularFile => types::DescriptorType::RegularFile,
+            SerializableFileKind::Directory => types::DescriptorType::Directory,
+            SerializableFileKind::SymbolicLink => types::DescriptorType::SymbolicLink,
+        },
+        link_count: stat.link_count,
+        size: stat.size,
+        data_access_timestamp: stat.data_access_timestamp.map(Into::into),
+        data_modification_timestamp: stat.data_modification_timestamp.map(Into::into),
+        status_change_timestamp: None,
+    }
 }
 
 fn serialize_stat_error(error: &FilesystemError) -> SerializableP3FileSystemError {
@@ -107,19 +146,10 @@ fn deserialize_stat_error(error: SerializableP3FileSystemError) -> FilesystemErr
     }
 }
 
-pub(super) fn serialize_stat_result(
-    stat: &Result<types::DescriptorStat, SerializableP3FileSystemError>,
-) -> Result<SerializableFileTimes, SerializableP3FileSystemError> {
-    stat.clone().map(|stat| SerializableFileTimes {
-        data_access_timestamp: stat.data_access_timestamp.map(Into::into),
-        data_modification_timestamp: stat.data_modification_timestamp.map(Into::into),
-    })
-}
-
 pub(super) async fn run_local_stat<Ctx, U>(
     store: &Accessor<U, DurableP3<Ctx>>,
     fd: Resource<Descriptor>,
-) -> wasmtime::Result<Result<types::DescriptorStat, SerializableP3FileSystemError>>
+) -> wasmtime::Result<Result<SerializableFileStat, SerializableP3FileSystemError>>
 where
     Ctx: WorkerCtx,
     U: Send + 'static,
@@ -148,7 +178,7 @@ where
         .map_err(wasmtime::Error::from)?;
     Ok(result
         .map_err(p3_agent_error)
-        .and_then(p3_agent_stat)
+        .and_then(recorded_stat)
         .map_err(|error| serialize_stat_error(&error)))
 }
 
@@ -157,7 +187,7 @@ pub(super) async fn run_local_stat_at<Ctx, U>(
     fd: Resource<Descriptor>,
     path_flags: types::PathFlags,
     path: String,
-) -> wasmtime::Result<Result<types::DescriptorStat, SerializableP3FileSystemError>>
+) -> wasmtime::Result<Result<SerializableFileStat, SerializableP3FileSystemError>>
 where
     Ctx: WorkerCtx,
     U: Send + 'static,
@@ -199,21 +229,15 @@ where
         .map_err(wasmtime::Error::from)?;
     Ok(result
         .map_err(p3_agent_error)
-        .and_then(p3_agent_stat)
+        .and_then(recorded_stat)
         .map_err(|error| serialize_stat_error(&error)))
 }
 
-pub(super) async fn apply_stat_response(
-    stat: Result<types::DescriptorStat, SerializableP3FileSystemError>,
+pub(super) fn apply_stat_response(
     response: HostResponseP3FileSystemStat,
 ) -> FilesystemResult<types::DescriptorStat> {
-    match response.result {
-        Ok(times) => {
-            let mut stat = stat.unwrap();
-            stat.data_access_timestamp = times.data_access_timestamp.map(Into::into);
-            stat.data_modification_timestamp = times.data_modification_timestamp.map(Into::into);
-            Ok(stat)
-        }
-        Err(error) => Err(deserialize_stat_error(error)),
-    }
+    response
+        .result
+        .map(descriptor_stat)
+        .map_err(deserialize_stat_error)
 }

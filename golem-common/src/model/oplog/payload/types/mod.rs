@@ -18,9 +18,12 @@ use std::ops::Bound;
 
 use bigdecimal::BigDecimal;
 use bit_vec::BitVec;
-use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use desert_rust::BinaryCodec;
 use golem_schema::schema::wit::wire::ValueNodeIndex as NodeIndex;
+use jiff::{
+    Timestamp,
+    civil::{Date, DateTime, Time},
+};
 use mac_address::MacAddress;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -239,9 +242,30 @@ pub struct SerializableDateTime {
     golem_schema_derive::FromSchema,
 )]
 #[desert(evolution())]
-pub struct SerializableFileTimes {
+pub struct SerializableFileStat {
+    pub kind: SerializableFileKind,
+    pub link_count: u64,
+    pub size: u64,
     pub data_access_timestamp: Option<SerializableDateTime>,
     pub data_modification_timestamp: Option<SerializableDateTime>,
+}
+
+/// The kind of a node in an agent's filesystem.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum SerializableFileKind {
+    RegularFile,
+    Directory,
+    SymbolicLink,
 }
 
 #[derive(
@@ -344,6 +368,43 @@ pub enum SerializableSocketError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SerializableSocketErrorCode(SocketErrorCode);
+
+/// The error of a P2 TCP stream operation. A trap is never recorded.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum SerializableTcpStreamError {
+    Closed,
+    LastOperationFailed(SerializableTcpStreamFailure),
+}
+
+/// The failure of a P2 TCP stream operation, kept so that replay gives the guest the same error,
+/// with the same `network-error-code`.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub struct SerializableTcpStreamFailure {
+    /// The errno of an I/O error that the OS reported.
+    pub os_error: Option<i32>,
+    /// The socket error code of an I/O error without an errno, or the socket error code that a
+    /// native P2 TCP stream failed with; `None` if the error is neither.
+    pub code: Option<SerializableSocketErrorCode>,
+    pub message: String,
+}
 
 #[derive(
     Debug,
@@ -709,22 +770,6 @@ pub struct AgentMetadataForGuests {
     pub environment_id: EnvironmentId,
 }
 
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Eq,
-    BinaryCodec,
-    golem_schema_derive::IntoSchema,
-    golem_schema_derive::FromSchema,
-)]
-#[desert(evolution())]
-pub enum SerializableStreamError {
-    Closed,
-    LastOperationFailed(String),
-    Trap(String),
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, BinaryCodec)]
 #[desert(evolution())]
 pub enum SerializableIpAddress {
@@ -936,6 +981,21 @@ pub enum SerializableDnsError {
     golem_schema_derive::FromSchema,
 )]
 #[desert(evolution())]
+pub enum SerializableFileLockError {
+    Cycle,
+    Timeout,
+}
+
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
 pub enum SerializableP3SocketErrorCode {
     AccessDenied,
     NotSupported,
@@ -1062,6 +1122,57 @@ pub struct SerializableToolStructuredResult {
     pub result: Option<SerializableToolResultValue>,
 }
 
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub struct RemoteResultReference {
+    pub index: crate::model::OplogIndex,
+    pub session_key: StreamRegistrationInvocation,
+}
+
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum RecordedRpcResult {
+    Inline(Result<SchemaValue, SerializableRpcError>),
+    Remote(RemoteResultReference),
+}
+
+#[derive(Debug, Clone, PartialEq, golem_schema_derive::FromSchema)]
+pub struct PublicRpcResponse {
+    pub result: Result<SchemaValue, SerializableRpcError>,
+}
+
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum RecordedToolResult {
+    Inline(Result<SerializableToolStructuredResult, SerializableToolRpcError>),
+    Remote {
+        reference: RemoteResultReference,
+        graph: crate::schema::SchemaGraph,
+        custom_error: Option<String>,
+    },
+}
+
 /// Schema-native terminal of the generic tool entity invocation. Stdout is deliberately absent:
 /// attachment events and their terminal are owned by the live operation rather than the oplog
 /// response.
@@ -1075,6 +1186,14 @@ pub struct SerializableToolStructuredResult {
 )]
 #[desert(evolution())]
 pub struct SerializableToolOperationTerminal {
+    pub body_execution: SerializableEntityBodyExecution,
+    pub result: RecordedToolResult,
+    pub admission_refusal: Option<SerializableToolAdmissionRefusal>,
+}
+
+/// The public oplog projects result references to stripped values.
+#[derive(Debug, Clone, PartialEq, golem_schema_derive::FromSchema)]
+pub struct PublicToolOperationTerminal {
     pub body_execution: SerializableEntityBodyExecution,
     pub result: Result<SerializableToolStructuredResult, SerializableToolRpcError>,
     pub admission_refusal: Option<SerializableToolAdmissionRefusal>,
@@ -1310,11 +1429,11 @@ pub enum SerializableDbValueNode {
     Float(f32),
     Double(f64),
     Decimal(BigDecimal),
-    Date(NaiveDate),
-    Datetimetz(DateTime<Utc>),
-    Timestamp(NaiveDateTime),
-    Timestamptz(DateTime<Utc>),
-    Time(chrono::NaiveTime),
+    Date(Date),
+    Datetimetz(Timestamp),
+    Timestamp(DateTime),
+    Timestamptz(Timestamp),
+    Time(Time),
     Timetz(TimeTz),
     Interval(Interval),
     Year(u16),
@@ -1344,9 +1463,9 @@ pub enum SerializableDbValueNode {
     Int4range(ValuesRange<i32>),
     Int8range(ValuesRange<i64>),
     Numrange(ValuesRange<BigDecimal>),
-    Tsrange(ValuesRange<NaiveDateTime>),
-    Tstzrange(ValuesRange<DateTime<Utc>>),
-    Daterange(ValuesRange<NaiveDate>),
+    Tsrange(ValuesRange<DateTime>),
+    Tstzrange(ValuesRange<Timestamp>),
+    Daterange(ValuesRange<Date>),
     Money(i64),
     Oid(u32),
     Enumeration(Enumeration),
@@ -1404,7 +1523,7 @@ pub struct Interval {
 )]
 #[desert(evolution())]
 pub struct TimeTz {
-    pub time: chrono::NaiveTime,
+    pub time: Time,
     pub offset: i32,
 }
 

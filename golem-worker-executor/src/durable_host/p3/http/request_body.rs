@@ -16,6 +16,7 @@ use super::response_body::{HttpFutureDelivery, HttpFutureDeliveryGuard};
 use super::serialization::{
     deserialize_error_code, deserialize_headers, serialize_error_code, serialize_headers,
 };
+use crate::durable_host::attribution::with_import_access;
 use crate::durable_host::concurrent::{
     AccessClaimOptions, DeferredCallReplayOutcome, DurableCallSession, InvocationIdSource,
     LeaveIncompleteOnDrop, import_invocation_id, resolve_current_observational_owner,
@@ -30,6 +31,7 @@ use crate::durable_host::tail_work::TailActivity;
 use crate::services::oplog::{Oplog, OplogError, OplogFence, OplogOps};
 use crate::workerctx::WorkerCtx;
 use bytes::Bytes;
+use golem_common::model::InterruptKind;
 use golem_common::model::oplog::host_functions::P3HttpClientRequestBodyTransmission;
 use golem_common::model::oplog::payload::types::{
     SerializableHttpErrorCode, SerializableP3HttpRequestBodyFrame,
@@ -1444,7 +1446,7 @@ where
             activity,
             false,
         );
-        let captured = store.with(|mut access| {
+        let captured = with_import_access(store, |mut access| {
             durable_worker_ctx::<Ctx, U>(access.data_mut())
                 .attribution
                 .capture()
@@ -1488,6 +1490,9 @@ pub(super) fn fail_transmission_task(
 /// a closed channel means the wiring was dropped, which the built-in
 /// machinery treats as success), records it as the `body-transmission`
 /// `Start`/`End`, and resolves the guest future with the recorded value.
+/// The cancellation of an entity body ends the live wait for the raw result
+/// and leaves the `Start` incomplete: the body may hold the request body open,
+/// so the result could otherwise arrive only after its Store unwinds.
 /// Replay: claims the recorded `Start` and resolves the guest future from the
 /// recorded `End`; an incomplete `Start` re-executes against the raw channel,
 /// which on replay carries [`consume_replayed_request`]'s drain-derived
@@ -1643,7 +1648,37 @@ where
                 // durable. A consume-body recipient has already waited for its input.
                 let raw = match input {
                     Some(raw) => raw,
-                    None => raw_rx.unwrap().await.unwrap_or(Ok(())),
+                    None => {
+                        // A tool body may hold the request body open, so the result can arrive
+                        // only after the body's Store unwinds. The body's cancellation token
+                        // therefore ends the wait, and `abandon_for_trap` leaves the `Start`
+                        // incomplete under the body's `Cancelled`, as `websocket::client::receive`
+                        // does. Other interrupts keep waiting for the network result.
+                        let cancellation = accessor.with(|mut access| {
+                            durable_worker_ctx::<Ctx, U>(access.data_mut()).entity_cancellation()
+                        });
+                        let cancelled = async {
+                            match &cancellation {
+                                Some(cancellation) => cancellation.cancelled().await,
+                                None => std::future::pending().await,
+                            }
+                        };
+                        tokio::select! {
+                            biased;
+                            raw = raw_rx.unwrap() => raw.unwrap_or(Ok(())),
+                            () = cancelled => {
+                                accessor.with(|mut access| {
+                                    durable_worker_ctx::<Ctx, U>(access.data_mut())
+                                        .tool_trap_disposal
+                                        .store(true, std::sync::atomic::Ordering::Release);
+                                });
+                                handle.abandon_for_trap();
+                                return Err(wasmtime::Error::from_anyhow(
+                                    InterruptKind::EntityCancellation.into(),
+                                ));
+                            }
+                        }
+                    }
                 };
                 recovery.settle_recordings().await;
                 if let Some(error) = recovery.error() {

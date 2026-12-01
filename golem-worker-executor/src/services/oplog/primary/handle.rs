@@ -40,13 +40,10 @@ impl PrimaryOplog {
         last_oplog_idx: OplogIndex,
         owned_agent_id: OwnedAgentId,
         agent_mode: AgentMode,
-        account_id: AccountId,
         fingerprint: AgentFingerprint,
         stream_session_index: Option<Arc<crate::services::oplog::StreamSessionIndexService>>,
         close: Box<dyn FnOnce() + Send + Sync>,
     ) -> Self {
-        let account_id_label = account_id.to_string();
-        let environment_id_label = owned_agent_id.environment_id().to_string();
         let fence = Arc::new(match fence {
             Some(fence) => std::sync::OnceLock::from(fence),
             None => std::sync::OnceLock::new(),
@@ -72,10 +69,7 @@ impl PrimaryOplog {
             last_oplog_idx,
             owned_agent_id,
             agent_mode,
-            account_id,
             fingerprint,
-            account_id_label,
-            environment_id_label,
             last_added_non_hint_entry: None,
             pending_uploads: Vec::new(),
             durable_stream_sessions: crate::services::oplog::raw_session::RawSessionCache::default(
@@ -254,12 +248,14 @@ impl PrimaryOplog {
                             level => state.commit(level).await,
                         };
                         let result = match committed {
-                            Ok(committed) => Ok(state
-                                .committed_since_last_report(
-                                    previously_committed_through,
-                                    committed,
-                                )
-                                .await),
+                            Ok(committed) => {
+                                state
+                                    .committed_since_last_report(
+                                        previously_committed_through,
+                                        committed,
+                                    )
+                                    .await
+                            }
                             Err(error) => Err(error),
                         };
                         let _ = done.send(result);
@@ -267,11 +263,10 @@ impl PrimaryOplog {
                     OplogJob::Flush { done } => {
                         // The job has no error to reply with. A fence is latched on the state,
                         // where `wait_for_replicas` reads it after this job, so a fenced flush is
-                        // reported as not durable rather than lost; every subsequent write fails on
-                        // it without asking the storage again. A transient storage failure is fatal
-                        // here as everywhere else.
+                        // reported as not durable rather than lost; every later add, commit and
+                        // flush fails on it without asking the storage again.
                         match state.auto_commit().await {
-                            Ok(()) | Err(OplogError::Fenced(_)) => {}
+                            Ok(()) | Err(OplogError::Fenced(_) | OplogError::Unreadable(_)) => {}
                             Err(error) => panic!("oplog write: {error}"),
                         }
                         let _ = done.send(());
@@ -281,20 +276,20 @@ impl PrimaryOplog {
                         done,
                     } => {
                         let result = async {
-                            let before = state.reader().try_length().await?;
+                            let before = state
+                                .reader()
+                                .length()
+                                .await
+                                .map_err(|error| error.to_string())?;
                             state.try_drop_prefix(last_dropped_id).await?;
-                            let remaining = state.reader().try_length().await?;
+                            let remaining = state
+                                .reader()
+                                .length()
+                                .await
+                                .map_err(|error| error.to_string())?;
                             let dropped = before - remaining;
                             if dropped > 0 {
-                                let account_id = state.account_id.to_string();
-                                let environment_id =
-                                    state.owned_agent_id.environment_id().to_string();
-                                record_storage_objects_deleted(
-                                    STORAGE_TYPE_OPLOG,
-                                    &account_id,
-                                    &environment_id,
-                                    dropped,
-                                );
+                                record_storage_objects_deleted(STORAGE_TYPE_OPLOG, dropped);
                             }
                             Ok(dropped)
                         }
@@ -307,7 +302,7 @@ impl PrimaryOplog {
                     OplogJob::RawDurableStreamSessionStatus { session_key, done } => {
                         let cached = state
                             .durable_stream_sessions
-                            .cached(&session_key)
+                            .cached(&state.owned_agent_id.agent_id, &session_key)
                             .transpose();
                         let _ = done.send(RawSessionLookup {
                             watermark: state.last_oplog_idx,
@@ -355,7 +350,6 @@ impl PrimaryOplog {
                             blob_storage: state.blob_storage.clone(),
                             owned_agent_id: state.owned_agent_id.clone(),
                             agent_mode: state.agent_mode,
-                            account_id: state.account_id,
                             max_payload_size: state.max_payload_size,
                         });
                     }
@@ -416,6 +410,7 @@ impl Debug for PrimaryOplog {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl Oplog for PrimaryOplog {
     fn executor_shutdown_handle(&self) -> crate::services::oplog::OplogShutdownHandle {
         let jobs = self.jobs.clone();
@@ -611,7 +606,10 @@ impl Oplog for PrimaryOplog {
         let unreadable = |error| UnreadableOplog::new(&self.owned_agent_id.agent_id, error);
         checked_range_end(oplog_index, n).map_err(unreadable)?;
         let reader = self.run_job(|done| OplogJob::Reader { done }).await;
-        let entries = reader.read_source(oplog_index, n).await;
+        let entries = reader
+            .read_source(oplog_index, n)
+            .await
+            .map_err(unreadable)?;
         exact_from_source(OplogReadSource::Primary, oplog_index, n, entries).map_err(unreadable)
     }
 
@@ -621,7 +619,10 @@ impl Oplog for PrimaryOplog {
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         let reader = self.run_job(|done| OplogJob::Reader { done }).await;
-        Ok(reader.read_source(oplog_index, n).await)
+        reader
+            .read_source(oplog_index, n)
+            .await
+            .map_err(|error| UnreadableOplog::new(&self.owned_agent_id.agent_id, error))
     }
 
     async fn try_read_source(
@@ -630,22 +631,26 @@ impl Oplog for PrimaryOplog {
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, String> {
         let reader = self.run_job(|done| OplogJob::Reader { done }).await;
-        reader.try_read_source(oplog_index, n).await
+        reader
+            .read_source(oplog_index, n)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     async fn read(&self, oplog_index: OplogIndex) -> Result<OplogEntry, UnreadableOplog> {
         let reader = self.run_job(|done| OplogJob::Reader { done }).await;
-        Ok(reader.read(oplog_index).await)
+        reader
+            .read(oplog_index)
+            .await
+            .map_err(|error| UnreadableOplog::new(&self.owned_agent_id.agent_id, error))
     }
 
     async fn length(&self) -> Result<u64, UnreadableOplog> {
         let reader = self.run_job(|done| OplogJob::Reader { done }).await;
-        Ok(reader.length().await)
-    }
-
-    async fn try_length(&self) -> Result<u64, String> {
-        let reader = self.run_job(|done| OplogJob::Reader { done }).await;
-        reader.try_length().await
+        reader
+            .length()
+            .await
+            .map_err(|error| UnreadableOplog::new(&self.owned_agent_id.agent_id, error))
     }
 
     async fn upload_raw_payload(&self, data: Vec<u8>) -> Result<RawOplogPayload, String> {
@@ -665,12 +670,7 @@ impl Oplog for PrimaryOplog {
         .await;
         if let Ok(RawOplogPayload::External { .. }) = &result {
             // Only count bytes that were actually uploaded externally
-            record_storage_bytes_written(
-                STORAGE_TYPE_OPLOG,
-                &ctx.account_id.to_string(),
-                &ctx.owned_agent_id.environment_id().to_string(),
-                data_len,
-            );
+            record_storage_bytes_written(STORAGE_TYPE_OPLOG, data_len);
         }
         result
     }

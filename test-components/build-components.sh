@@ -192,12 +192,13 @@ should_clean() {
 
 restore_fixture() {
   [ -n "${GOLEM_FIXTURE_CACHE:-}" ] && [ "$clean_only" = false ] && [ "$check_only" = false ] &&
-    python3 "${REPO_ROOT}/.github/main-validation/fixture-cache.py" restore "$1" "$2"
+    bun "${REPO_ROOT}/.github/main-validation/fixture-cache.ts" restore "$1" "$2"
 }
 
 stage_fixture() {
   if [ -n "${GOLEM_FIXTURE_CACHE:-}" ] && [ "$clean_only" = false ] && [ "$check_only" = false ]; then
-    python3 "${REPO_ROOT}/.github/main-validation/fixture-cache.py" stage "$1" "$2"
+    bun "${REPO_ROOT}/.github/main-validation/fixture-cache.ts" stage "$1" "$2" ||
+      echo "Fixture cache stage unavailable: $1 ($2); continuing without reuse" >&2
   fi
 }
 
@@ -293,14 +294,14 @@ build_retention_fixtures() {
   if [ "$clean_only" = true ] || [ "$check_only" = true ]; then
     return 0
   fi
-  # Named, unstripped components for the reflection retention test in golem-size-analysis.
+  # Named, unstripped components for the retention test in golem-size-analysis.
   echo "Building retention fixtures..."
   local manifest="${SCRIPT_DIR}/size-analysis/fixtures/Cargo.toml"
   cargo build --locked --manifest-path "$manifest" --target wasm32-wasip2 --release \
-    -p retention-empty -p retention-non-reflective -p retention-reflection
+    -p retention-canonical-floor -p retention-empty -p retention-non-reflective -p retention-reflection
   local release_dir
   release_dir="$(resolve_target_dir "${SCRIPT_DIR}/size-analysis/fixtures")/wasm32-wasip2/release"
-  for fixture in retention_empty retention_non_reflective retention_reflection; do
+  for fixture in retention_canonical_floor retention_empty retention_non_reflective retention_reflection; do
     cp "${release_dir}/${fixture}.wasm" "${SCRIPT_DIR}/${fixture}.wasm"
   done
 }
@@ -429,6 +430,9 @@ build_sdk_apps() {
           ;;
         agent-sdk-moonbit)
           test -s ../golem_it_agent_sdk_moonbit.wasm
+          "$GOLEM_CLI" --preset release-gc build --yes --skip-check
+          "$GOLEM_CLI" --preset release-gc exec copy
+          test -s ../golem_it_agent_sdk_moonbit_gc.wasm
           ;;
         fault-matrix-moonbit)
           test -s ../golem_it_fault_matrix_moonbit.wasm

@@ -6,6 +6,23 @@ fn round_trip(v : SchemaValue) -> SchemaValue raise {
 }
 
 ///|
+test "JSON native and public projections preserve values and reject invalid payloads" {
+  let codec = public_value_codec("{\"root\":{\"kind\":\"json\",\"value\":{}}}")
+  for text in ["{\"b\":[1,null],\"a\":false}", "[null,true]", "\"text\"", "1.5", "false", "null"] {
+    let value = JsonValue(text)
+    let expected = @json.parse(text)
+    @debug.assert_eq(as_json(value), expected)
+    @debug.assert_eq(codec.encode_application(value), expected)
+    @debug.assert_eq(codec.decode(codec.encode(value)), value)
+  }
+  for text in ["{", "", "null trailing"] {
+    try as_json(JsonValue(text)) catch { _ => () } noraise { _ => fail("invalid JSON accepted") }
+    try codec.encode(JsonValue(text)) catch { _ => () } noraise { _ => fail("invalid JSON projected") }
+  }
+  try as_json(StringValue("{}")) catch { _ => () } noraise { _ => fail("wrong tag accepted") }
+}
+
+///|
 test "direct writer preserves all optional payloads and numeric tokens" {
   let cases : Array[SchemaValue] = [
     F32Value(-0.0),
@@ -15,6 +32,7 @@ test "direct writer preserves all optional payloads and numeric tokens" {
     F64Value(-1.0 / 0.0),
     F64Value(0.0 / 0.0),
     StringValue("\"\\\n\t\u0001é😀"),
+    JsonValue(" {\"b\": [1, null], \"a\": false} "),
     UuidValue(Uuid::from_bits(0x0123456789abcdefUL, 0xfedcba9876543210UL)),
     FixedListValue([U8Value(7)]),
     VariantValue(1, None),
@@ -279,7 +297,8 @@ test "REST results validate the returned graph before the local expected schema"
   let expected = public_value_codec(
     "{\"root\":{\"kind\":\"u32\",\"value\":{\"restrictions\":{\"min\":{\"kind\":\"unsigned\",\"value\":10}}}}}",
   )
-  assert_true(raises(() => ignore(expected.encode(decoded))))
+  // Only the server checks restrictions.
+  assert_eq(expected.decode(expected.encode(decoded)), decoded)
 }
 
 ///|
@@ -432,9 +451,7 @@ test "schema resolution observes changed definitions and diagnoses aliases afres
   )
   let unrestricted = codec.defs["n"]
   ignore(codec.encode(U8Value(7)))
-  codec.defs["n"] = @json.parse(
-    "{\"kind\":\"u8\",\"value\":{\"restrictions\":{\"max\":{\"kind\":\"unsigned\",\"value\":\"6\"}}}}",
-  )
+  codec.defs["n"] = @json.parse("{\"kind\":\"string\",\"value\":{}}")
   assert_true(raises(() => ignore(codec.encode(U8Value(7)))))
   codec.defs["n"] = @json.parse("{\"kind\":\"ref\",\"value\":{\"id\":\"n\"}}")
   assert_true(raises(() => ignore(codec.encode(U8Value(7)))))
@@ -563,16 +580,19 @@ fn rejects(f : () -> Unit raise) -> Bool {
 }
 
 ///|
-test "public codec checks binary MIME restrictions like the server" {
+test "public codec leaves binary MIME restrictions to the server" {
   let codec = public_value_codec(
     "{\"root\":{\"kind\":\"binary\",\"value\":{\"restrictions\":{\"mimeTypes\":[\"image/png\"]}}}}",
   )
-  for value in [BinaryValue(b"\x01", None), BinaryValue(b"\x01", Some("image/png"))] {
+  for value in [
+    BinaryValue(b"\x01", None),
+    BinaryValue(b"\x01", Some("image/png")),
+    BinaryValue(b"\x01", Some("image/gif")),
+  ] {
     assert_eq(codec.decode(codec.encode(value)), value)
   }
-  let foreign = BinaryValue(b"\x01", Some("image/gif"))
-  assert_true(rejects(() => ignore(codec.encode(foreign))))
-  assert_true(rejects(() => ignore(codec.decode(schema_value_to_json(foreign)))))
+  let malformed = BinaryValue(b"\x01", Some("not a MIME type"))
+  assert_true(rejects(() => ignore(codec.encode(malformed))))
 }
 
 ///|
