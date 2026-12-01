@@ -61,6 +61,9 @@ message InvocationStart {
   // Set by a call that returns an invocation handle: a new key is admitted with its own durable
   // record even when the read-only cache holds a matching result, so its ID can be looked up.
   bool requires_own_record = 26;
+  // The call-tree ancestry of the invocation. Accepted only from trusted internal callers; the
+  // worker service clears it for any other caller.
+  golem.worker.InvocationAncestors ancestors = 27;
 }
 
 message ExternalToolInvocation {

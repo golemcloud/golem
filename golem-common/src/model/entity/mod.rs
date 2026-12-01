@@ -963,6 +963,11 @@ pub struct EntityInvocationScope {
     /// The agent invocation that encloses this invocation, as the calling Store reports it.
     #[serde(skip)]
     enclosing_invocation_id: Option<OwnedInvocationId>,
+    /// The call-tree ancestry that a call made by this invocation carries: the calling Store's
+    /// outgoing ancestry when the invocation started. Like the enclosing invocation, the calling
+    /// Store reports it again during replay.
+    #[serde(skip)]
+    outgoing_ancestors: crate::base_model::InvocationAncestors,
     /// Resident tracing context restored from the immutable entity invocation `Start`.
     #[serde(skip)]
     span_started: Option<ResidentEntitySpan>,
@@ -1021,6 +1026,7 @@ impl EntityInvocationScope {
             authority_wallet: Vec::new(),
             invocation_scope_card: None,
             enclosing_invocation_id: None,
+            outgoing_ancestors: Default::default(),
             span_started: None,
         })
     }
@@ -1053,6 +1059,18 @@ impl EntityInvocationScope {
 
     pub fn enclosing_invocation_id(&self) -> Option<&OwnedInvocationId> {
         self.enclosing_invocation_id.as_ref()
+    }
+
+    pub fn with_outgoing_ancestors(
+        mut self,
+        outgoing_ancestors: crate::base_model::InvocationAncestors,
+    ) -> Self {
+        self.outgoing_ancestors = outgoing_ancestors;
+        self
+    }
+
+    pub fn outgoing_ancestors(&self) -> &crate::base_model::InvocationAncestors {
+        &self.outgoing_ancestors
     }
 
     pub fn owner_id(&self) -> &OwnedAgentId {

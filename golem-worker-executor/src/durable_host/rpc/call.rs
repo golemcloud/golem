@@ -36,6 +36,7 @@ use crate::preview2::golem::agent::host::RpcError;
 use crate::services::rpc::RpcError as InternalRpcError;
 use crate::worker::target::ResolvedTarget;
 use crate::workerctx::WorkerCtx;
+use golem_common::base_model::InvocationAncestors;
 use golem_common::model::RetryProperties;
 use golem_common::model::agent::InvocationFreshnessDisposition;
 use golem_common::model::card::ScopeCard;
@@ -122,6 +123,8 @@ pub struct RpcCall {
     known_fingerprint: Option<AgentFingerprint>,
     /// The scope card that a live call lends. A replay or repair reads the recorded one.
     scope_card: Option<ScopeCard>,
+    /// The call-tree ancestry that the call carries to its target, which its `Start` records.
+    ancestors: InvocationAncestors,
 }
 
 /// What the call's synchronous step validated and captured, before its first await.
@@ -132,6 +135,7 @@ struct RpcCallRequest<SpanBuilder> {
     call_target: RpcCallTarget,
     scope_card: Option<ScopeCard>,
     streaming_origin: Option<StreamInvocationId>,
+    ancestors: InvocationAncestors,
 }
 
 pub async fn open_rpc_call<U, Ctx, Pair>(
@@ -162,6 +166,7 @@ where
         call_target,
         scope_card,
         streaming_origin,
+        ancestors,
     } = request;
 
     let (permission_check, decision) = AccessPermissionCheck::new(Ok(vec![target]));
@@ -172,6 +177,7 @@ where
     let request_prepared = prepared.clone();
     let request_target = call_target.clone();
     let request_scope_card = scope_card.clone();
+    let request_ancestors = ancestors.clone();
     let mut handle =
         DurableCallSession::<Pair, Cancellable>::start_access_with_agent_authority_and_indexed_request(
             accessor,
@@ -198,6 +204,7 @@ where
                         &idempotency_key,
                         request_scope_card.as_ref(),
                         streaming_origin,
+                        request_ancestors.clone(),
                     )
                 };
                 Ok((request, Some(started)))
@@ -233,6 +240,7 @@ where
                     started_live,
                     known_fingerprint,
                     scope_card,
+                    ancestors,
                 },
             }
         }
@@ -296,6 +304,12 @@ fn rpc_call_request<Ctx: WorkerCtx>(
     } else {
         None
     };
+    // A scheduled call runs on its own, after the caller: it descends from no running call.
+    let ancestors = if kind == RpcCallKind::Scheduled {
+        InvocationAncestors::default()
+    } else {
+        ctx.outgoing_ancestors()
+    };
     Ok(Ok(RpcCallRequest {
         prepared,
         target,
@@ -303,6 +317,7 @@ fn rpc_call_request<Ctx: WorkerCtx>(
         call_target,
         scope_card,
         streaming_origin,
+        ancestors,
     }))
 }
 
@@ -453,6 +468,11 @@ impl RpcCall {
     /// The target that the executor dispatches the call to.
     pub fn dispatch_target(&self) -> ResolvedTarget {
         dispatch_target(&self.remote_agent_id, self.prepared.ephemeral.as_ref())
+    }
+
+    /// The call-tree ancestry that the call carries to its target.
+    pub fn ancestors(&self) -> &InvocationAncestors {
+        &self.ancestors
     }
 
     /// How the call retries a transient failure of its dispatch.
@@ -621,6 +641,7 @@ impl RpcCall {
                     &self.span_id,
                     freshness,
                     self.kind.verb(),
+                    &self.ancestors,
                 )
                 .await
             }

@@ -149,6 +149,19 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.state.loop_invocation_state_mut().ancestors = ancestors;
     }
 
+    /// The ancestry that an outgoing call of the invocation this host call is attributed to
+    /// carries to its target. A tool body's call carries what its owner invocation's calls
+    /// carry: the owner invocation's ancestry with the owner and that invocation added.
+    pub(crate) fn outgoing_ancestors(&self) -> InvocationAncestors {
+        match &self.entity_invocation_scope {
+            Some(scope) => scope.outgoing_ancestors().clone(),
+            None => self
+                .state
+                .invocation_state()
+                .outgoing_ancestors(*self.agent_id()),
+        }
+    }
+
     /// Installs the tool that the running middleware layer wraps, whose identity the layer's own
     /// calls carry.
     pub(crate) fn set_middleware_wrapped_tool(

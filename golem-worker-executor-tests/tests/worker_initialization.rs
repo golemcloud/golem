@@ -509,6 +509,7 @@ async fn fresh_ephemeral_streaming_preparation_skips_the_existence_lookup(
             &[],
             InvocationContextStack::fresh(),
             &callers::anonymous(),
+            &Default::default(),
             vec![],
             &AuthCtx::System,
             Some(key.clone()),
@@ -541,6 +542,7 @@ async fn fresh_ephemeral_streaming_preparation_skips_the_existence_lookup(
                     .clone()
                     .unwrap(),
             ),
+            &Default::default(),
             vec![],
             &AuthCtx::System,
             Some(key.clone()),
@@ -580,6 +582,7 @@ async fn fresh_ephemeral_streaming_preparation_skips_the_existence_lookup(
                     .clone()
                     .unwrap(),
             ),
+            &Default::default(),
             vec![],
             &AuthCtx::System,
             Some(key),
@@ -718,6 +721,7 @@ async fn grpc_ephemeral_streaming_preparation_validates_freshness_and_reuses_the
                     .clone()
                     .unwrap(),
             ),
+            &Default::default(),
             vec![],
             &AuthCtx::System,
             Some(child_key),
@@ -2123,6 +2127,7 @@ impl std::ops::Deref for Target {
 impl Target {
     fn invocation(&self) -> CreateIntent {
         CreateIntent::Invocation {
+            ancestors: Default::default(),
             owner: self.owner.clone(),
             idempotency_key: None,
             invocation: Some(Box::new(increment_invocation())),
@@ -2131,6 +2136,7 @@ impl Target {
 
     fn create(&self, exclusive: bool, idempotency_key: Option<IdempotencyKey>) -> CreateIntent {
         CreateIntent::Create {
+            ancestors: Default::default(),
             owner: self.owner.clone(),
             exclusive,
             idempotency_key,
@@ -2238,6 +2244,7 @@ async fn rejected_fresh_initializer_does_not_reject_its_valid_follower(
                     callers::anonymous(),
                     InvocationFreshnessDisposition::MayExist,
                     CreateIntent::Invocation {
+                        ancestors: Default::default(),
                         owner: id.owner.clone(),
                         idempotency_key: None,
                         invocation: Some(Box::new(invocation)),

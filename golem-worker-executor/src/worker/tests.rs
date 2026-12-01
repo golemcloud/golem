@@ -2387,6 +2387,13 @@ fn create_admission_compares_callers_as_records() {
 #[test]
 fn create_intent_records_the_kind_and_only_the_key_that_identifies_the_create() {
     let key = IdempotencyKey::new("create-key".to_string());
+    let creator = golem_common::model::AgentId::from_parts(9, 1);
+    let ancestors: golem_common::base_model::InvocationAncestors = [(
+        creator,
+        golem_common::base_model::AncestorInvocation::Invocation(InvocationId(Uuid::from_u128(3))),
+    )]
+    .into_iter()
+    .collect();
     let caller = Caller::anonymous();
     let context = InvocationContextStack::fresh();
     let component_id = ComponentId(Uuid::from_u128(1));
@@ -2405,11 +2412,13 @@ fn create_intent_records_the_kind_and_only_the_key_that_identifies_the_create() 
         owner: owner.clone(),
         idempotency_key: Some(key.clone()),
         invocation: None,
+        ancestors: ancestors.clone(),
     };
     let create = |owner: &NewOwner, exclusive| CreateIntent::Create {
         owner: owner.clone(),
         exclusive,
         idempotency_key: Some(key.clone()),
+        ancestors: ancestors.clone(),
     };
 
     assert_eq!(
@@ -2440,8 +2449,15 @@ fn create_intent_records_the_kind_and_only_the_key_that_identifies_the_create() 
     );
     assert_eq!(
         recorded(create(&unkeyed, true)),
-        (CreateRequestKind::Unkeyed, Some(key))
+        (CreateRequestKind::Unkeyed, Some(key.clone()))
     );
+    // The Create entry records the ancestry of the creating call, which its constructor runs
+    // with. A caller that only reaches an existing owner creates nothing.
+    let recorded_ancestors =
+        |intent: CreateIntent| intent.request(caller.clone(), &context).ancestors;
+    assert_eq!(recorded_ancestors(invocation(&keyed)), ancestors);
+    assert_eq!(recorded_ancestors(create(&unkeyed, true)), ancestors);
+    assert!(recorded_ancestors(CreateIntent::Existing).is_empty());
 }
 
 fn pending(key: &InvocationId, not_before: Option<Timestamp>) -> PendingInvocationRef {

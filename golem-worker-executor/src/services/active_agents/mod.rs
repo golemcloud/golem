@@ -415,6 +415,7 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
                     owner: NewOwner::untyped(component_id),
                     exclusive: false,
                     idempotency_key: None,
+                    ancestors: Default::default(),
                 },
             )
             .in_current_span()
@@ -492,6 +493,7 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
                     owner: NewOwner::untyped(component_id),
                     exclusive: false,
                     idempotency_key: Some(idempotency_key.clone()),
+                    ancestors: Default::default(),
                 },
             )
             .in_current_span()
@@ -533,6 +535,7 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
                     owner,
                     exclusive: false,
                     idempotency_key: Some(key),
+                    ancestors: Default::default(),
                 },
             )
             .await?;

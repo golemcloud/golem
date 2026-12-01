@@ -528,6 +528,22 @@ impl InvocationExecutionState {
         }
         self.caller = caller;
     }
+
+    /// The ancestry that a call made by the running export call carries to its target: the
+    /// export call's own ancestry, with `agent` and the export call's invocation added. Work
+    /// without an invocation ID, a snapshot save or load, adds the agent's own work.
+    pub fn outgoing_ancestors(
+        &self,
+        agent: golem_common::model::AgentId,
+    ) -> golem_common::base_model::InvocationAncestors {
+        let own = match &self.invocation_id {
+            Some(invocation_id) => {
+                golem_common::base_model::AncestorInvocation::Invocation(invocation_id.id())
+            }
+            None => golem_common::base_model::AncestorInvocation::AgentWork,
+        };
+        self.ancestors.extended_with(agent, own)
+    }
 }
 
 impl Default for InvocationExecutionState {
@@ -869,6 +885,51 @@ mod tests {
             invocations.get(None).start_index,
             Some(OplogIndex::from_u64(9))
         );
+    }
+
+    #[test]
+    fn a_call_carries_the_callers_ancestry_with_the_running_work_added() {
+        use golem_common::base_model::{AncestorInvocation, InvocationAncestors};
+        use golem_common::model::{AgentFingerprint, IdempotencyKey, OwnedInvocationId};
+
+        let agent = golem_common::model::AgentId::from_parts(1, 1);
+        let upstream = golem_common::model::AgentId::from_parts(1, 2);
+        let upstream_call = AncestorInvocation::Invocation(InvocationId(uuid::Uuid::from_u128(7)));
+        // The agent is already listed once: an earlier invocation of it is up the tree.
+        let earlier = AncestorInvocation::Invocation(InvocationId(uuid::Uuid::from_u128(8)));
+        let running = OwnedInvocationId::internal(
+            agent,
+            AgentFingerprint(uuid::Uuid::from_u128(9)),
+            "run",
+            &IdempotencyKey::from("running"),
+        );
+        let mut state = InvocationExecutionState {
+            ancestors: [(upstream, upstream_call), (agent, earlier)]
+                .into_iter()
+                .collect(),
+            invocation_id: Some(running.clone()),
+            ..Default::default()
+        };
+
+        let expected: InvocationAncestors = [
+            (upstream, upstream_call),
+            (agent, earlier),
+            (agent, AncestorInvocation::Invocation(running.id())),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(state.outgoing_ancestors(agent), expected);
+
+        // Work without an invocation ID, a snapshot save or load, adds the agent's own work.
+        state.invocation_id = None;
+        let expected: InvocationAncestors = [
+            (upstream, upstream_call),
+            (agent, earlier),
+            (agent, AncestorInvocation::AgentWork),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(state.outgoing_ancestors(agent), expected);
     }
 
     #[test]

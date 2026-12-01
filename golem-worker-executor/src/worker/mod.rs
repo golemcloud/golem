@@ -352,12 +352,17 @@ pub enum CreateIntent {
         owner: NewOwner,
         idempotency_key: Option<IdempotencyKey>,
         invocation: Option<Box<golem_api_grpc::proto::golem::worker::InvocationStart>>,
+        /// The ancestry of the invocation, which the Create entry records for the
+        /// initialization it starts.
+        ancestors: golem_common::base_model::InvocationAncestors,
     },
     /// An explicit create request.
     Create {
         owner: NewOwner,
         exclusive: bool,
         idempotency_key: Option<IdempotencyKey>,
+        /// The ancestry of the creating call, which the Create entry records.
+        ancestors: golem_common::base_model::InvocationAncestors,
     },
 }
 
@@ -398,7 +403,13 @@ impl CreateIntent {
                 ..
             } => (CreateRequestKind::GetOrCreate, idempotency_key.clone()),
         };
-        CreateRequest::new(kind, idempotency_key, caller, invocation_context)
+        let request = CreateRequest::new(kind, idempotency_key, caller, invocation_context);
+        match self {
+            Self::Existing => request,
+            Self::Invocation { ancestors, .. } | Self::Create { ancestors, .. } => {
+                request.with_ancestors(ancestors.clone())
+            }
+        }
     }
 }
 

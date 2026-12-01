@@ -202,6 +202,7 @@ where
     let created_by = ctx.created_by();
     let agent_id = *ctx.agent_id();
     let caller = ctx.outgoing_caller();
+    let ancestors = ctx.outgoing_ancestors();
     let stack = ctx.clone_as_inherited_stack(span.span_id());
     let key = handle
         .idempotency_key_position(ctx)
@@ -234,6 +235,7 @@ where
                 env,
                 stack,
                 &caller,
+                &ancestors,
                 config.clone(),
                 &auth_ctx,
                 key,
@@ -357,6 +359,7 @@ pub async fn activate_rpc_target(
     created_by: AccountId,
     agent_id: &AgentId,
     caller: &Caller,
+    ancestors: &golem_common::base_model::InvocationAncestors,
     env: &[(String, String)],
     stack: InvocationContextStack,
     config: Vec<AgentConfigEntryDto>,
@@ -377,6 +380,7 @@ pub async fn activate_rpc_target(
             env,
             stack,
             caller,
+            ancestors,
             config,
             auth_ctx,
             idempotency_key,

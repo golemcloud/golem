@@ -191,6 +191,10 @@ oplog_payload! {
             remote_agent_parameters: Option<TypedSchemaValue>, // enriched field, only filled when exposed as public oplog entry
             #[schema(skip)]
             scope_card: Option<ScopeCard>,
+            /// The call-tree ancestry that the call carries to its target. Empty for a call that
+            /// creates no invocation, such as a lookup.
+            #[schema(skip)]
+            ancestors: crate::base_model::InvocationAncestors,
         },
         GolemRpcScheduledInvocation {
             remote_agent_id: AgentId,

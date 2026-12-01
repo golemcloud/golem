@@ -320,6 +320,18 @@ pub(crate) fn extract_caller(
     })
 }
 
+/// The call-tree ancestry of a request. A request without one descends from no running call.
+pub(crate) fn extract_ancestors(
+    proto_ancestors: &Option<golem_api_grpc::proto::golem::worker::InvocationAncestors>,
+) -> Result<golem_common::base_model::InvocationAncestors, WorkerExecutorError> {
+    golem_common::base_model::InvocationAncestors::try_from(
+        proto_ancestors.clone().unwrap_or_default(),
+    )
+    .map_err(|error| {
+        WorkerExecutorError::invalid_request(format!("ancestors do not decode: {error}"))
+    })
+}
+
 fn extract_owned_agent_id<T>(
     request: &T,
     get_agent_id: impl FnOnce(&T) -> &Option<golem::worker::AgentId>,

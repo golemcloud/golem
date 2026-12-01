@@ -135,6 +135,7 @@ async fn create_keyed(
         callers::anonymous(),
         InvocationFreshnessDisposition::MayExist,
         CreateIntent::Create {
+            ancestors: Default::default(),
             owner: owner.clone(),
             exclusive: true,
             idempotency_key: Some(key.clone()),

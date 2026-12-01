@@ -462,6 +462,7 @@ fn string_value(text: &str) -> TypedSchemaValue {
 
 fn rpc_invoke_start(index: u64) -> FakeEntry {
     let request = HostRequest::GolemRpcInvoke(HostRequestGolemRpcInvoke {
+        ancestors: Default::default(),
         remote_agent_id: root_agent(),
         request_key: InvocationRequestKey::Internal(IdempotencyKey::new("key".into())),
         method_name: "do-it".into(),

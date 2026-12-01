@@ -179,6 +179,8 @@ message CreateWorkerRequest {
   // For invocation-driven creation, validate this request against the creation component before
   // writing Create. Existing owners still validate when execution selects their component.
   optional golem.worker.InvocationStart invocation = 15;
+  // The call-tree ancestry of the creating call, which the constructor runs with.
+  golem.worker.InvocationAncestors ancestors = 16;
 }
 
 message CreateWorkerSuccessResponse {

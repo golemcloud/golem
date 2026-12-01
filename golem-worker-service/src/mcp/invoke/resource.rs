@@ -136,6 +136,7 @@ pub async fn invoke_resource(
                 proto_caller,
                 None,
                 None,
+                None,
                 false,
             )
             .await

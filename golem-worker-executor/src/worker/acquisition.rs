@@ -1339,7 +1339,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     AgentInvocation::AgentInitialization {
                         idempotency_key,
                         input: agent_id.parameters.value().clone(),
-                        ancestors: Default::default(),
+                        ancestors: create_request.ancestors.clone(),
                         invocation_context,
                         caller,
                     },

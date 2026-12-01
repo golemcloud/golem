@@ -296,6 +296,7 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
                     call.span_id(),
                     scope_card.clone(),
                     auth_ctx.clone(),
+                    call.ancestors().clone(),
                 ),
                 None => spawn_invoke_and_await_task(
                     ctx,
@@ -314,6 +315,7 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
                     InvocationFreshnessDisposition::MayExist,
                     scope_card.clone(),
                     auth_ctx.clone(),
+                    call.ancestors().clone(),
                 ),
             }
         })

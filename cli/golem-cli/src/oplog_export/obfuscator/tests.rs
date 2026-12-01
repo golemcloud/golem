@@ -1711,6 +1711,7 @@ fn schema_types_in_customer_data_stay_data() {
 
 fn rpc_invoke(input: SchemaValue) -> HostRequest {
     HostRequest::GolemRpcInvoke(HostRequestGolemRpcInvoke {
+        ancestors: Default::default(),
         remote_agent_id: agent_id("callee(\"MARKERID\")"),
         request_key: InvocationRequestKey::Internal(IdempotencyKey::new("MARKERKEY".into())),
         method_name: "do-it".into(),
