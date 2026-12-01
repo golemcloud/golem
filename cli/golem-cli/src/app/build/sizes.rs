@@ -1,0 +1,432 @@
+// Copyright 2024-2026 Golem Cloud
+//
+// Licensed under the Golem Source License v1.1 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://license.golem.cloud/LICENSE
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use crate::model::app::{Application, BuildComponentSize, BuildPreset, BuildResult};
+use anyhow::Context;
+use golem_common::model::component::ComponentName;
+use golem_size_analysis::gzip::gzip_size;
+use std::collections::BTreeSet;
+use std::io::{ErrorKind, Write};
+
+/// Records only the artifacts of a fully successful explicit build command.
+pub async fn record(
+    application: &Application,
+    completed: &BTreeSet<ComponentName>,
+) -> anyhow::Result<BuildResult> {
+    let inputs = completed
+        .iter()
+        .map(|name| {
+            let component = application.component(name);
+            let preset = component
+                .applied_layers()
+                .iter()
+                .filter(|(layer, _)| !layer.is_environment_preset())
+                .filter_map(|(layer, selection)| {
+                    selection.as_ref().map(|selection| BuildPreset {
+                        layer: layer.to_string(),
+                        selections: selection.split(", ").map(str::to_owned).collect(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            (name.clone(), preset, component.wasm())
+        })
+        .collect::<Vec<_>>();
+    let baseline = application
+        .app_root_dir()
+        .join(application.temp_dir())
+        .join("build-sizes.json");
+
+    tokio::task::spawn_blocking(move || {
+        if inputs.is_empty() {
+            return Ok(BuildResult {
+                built: true,
+                components: Vec::new(),
+            });
+        }
+        let mut previous: Vec<BuildComponentSize> = match std::fs::read(&baseline) {
+            Ok(bytes) => serde_json::from_slice(&bytes).with_context(|| {
+                format!("Failed to read build sizes from {}", baseline.display())
+            })?,
+            Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Failed to read {}", baseline.display()));
+            }
+        };
+        let mut components = Vec::with_capacity(inputs.len());
+        for (component_name, preset, path) in inputs {
+            let bytes = std::fs::read(&path).with_context(|| {
+                format!("Failed to measure {component_name} at {}", path.display())
+            })?;
+            let raw_bytes = bytes.len() as u64;
+            let position = previous
+                .iter()
+                .position(|entry| entry.component_name == component_name && entry.preset == preset);
+            let delta_bytes = position
+                .map(|position| {
+                    i64::try_from(i128::from(raw_bytes) - i128::from(previous[position].raw_bytes))
+                        .with_context(|| {
+                            format!("Size change for {component_name} exceeds signed byte range")
+                        })
+                })
+                .transpose()?;
+            let row = BuildComponentSize {
+                component_name,
+                preset,
+                raw_bytes,
+                gzip_bytes: gzip_size(&bytes),
+                delta_bytes,
+            };
+            if let Some(position) = position {
+                previous[position] = row.clone();
+            } else {
+                previous.push(row.clone());
+            }
+            components.push(row);
+        }
+
+        let directory = baseline.parent().unwrap();
+        std::fs::create_dir_all(directory)
+            .with_context(|| format!("Failed to create {}", directory.display()))?;
+        let mut temporary = tempfile::NamedTempFile::new_in(directory)
+            .with_context(|| format!("Failed to prepare {}", baseline.display()))?;
+        serde_json::to_writer(&mut temporary, &previous)
+            .with_context(|| format!("Failed to write {}", baseline.display()))?;
+        temporary.flush()?;
+        temporary
+            .persist(&baseline)
+            .with_context(|| format!("Failed to replace {}", baseline.display()))?;
+        Ok(BuildResult {
+            built: true,
+            components,
+        })
+    })
+    .await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::app::{ApplicationPreload, ComponentPresetSelector};
+    use crate::model::app_raw;
+    use std::path::Path;
+    use test_r::test;
+
+    fn application(root: &Path, presets: &[&str]) -> Application {
+        let manifest = root.join("golem.yaml");
+        let raw = vec![app_raw::ApplicationWithSource::from_yaml_file(&manifest).unwrap()];
+        let (preload, _, errors) = Application::preload_from_raw_apps(&raw).into_product();
+        assert!(errors.is_empty(), "{errors:?}");
+        let ApplicationPreload {
+            application_name,
+            environments,
+            local_server,
+            ..
+        } = preload.unwrap();
+        let (app, _, errors) = Application::from_raw_apps(
+            root.to_path_buf(),
+            application_name,
+            environments,
+            local_server,
+            ComponentPresetSelector {
+                environment: "local".parse().unwrap(),
+                presets: presets.iter().map(|p| p.parse().unwrap()).collect(),
+            },
+            raw,
+        )
+        .into_product();
+        assert!(errors.is_empty(), "{errors:?}");
+        app.unwrap()
+    }
+
+    fn manifest(root: &Path) {
+        std::fs::write(
+            root.join("golem.yaml"),
+            r#"
+app: sizes
+environments:
+  local:
+    server: local
+componentTemplates:
+  base:
+    presets:
+      app-env:local:
+        componentWasm: wrong-intermediate.wasm
+      optimized:
+        default: true
+        componentWasm: final-optimized.wasm
+      quick:
+        componentWasm: final-quick.wasm
+components:
+  app:zeta:
+    templates: base
+  app:alpha:
+    templates: base
+"#,
+        )
+        .unwrap();
+    }
+
+    fn names(values: &[&str]) -> BTreeSet<ComponentName> {
+        values
+            .iter()
+            .map(|name| ComponentName((*name).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    async fn build_sizes_preserve_preset_and_component_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        manifest(root);
+        std::fs::write(root.join("final-optimized.wasm"), vec![42; 2000]).unwrap();
+        std::fs::write(root.join("final-quick.wasm"), vec![13; 9000]).unwrap();
+        let optimized = application(root, &[]);
+        let quick = application(root, &["quick"]);
+        let all = names(&["app:zeta", "app:alpha"]);
+        let first = record(&optimized, &all).await.unwrap();
+        assert_eq!(
+            first
+                .components
+                .iter()
+                .map(|r| r.component_name.as_str())
+                .collect::<Vec<_>>(),
+            ["app:alpha", "app:zeta"]
+        );
+        assert!(
+            first
+                .components
+                .iter()
+                .all(|r| r.delta_bytes.is_none() && r.raw_bytes == 2000)
+        );
+        assert_eq!(first.components[0].gzip_bytes, gzip_size(&vec![42; 2000]));
+        assert_eq!(
+            first.components[0].preset,
+            vec![BuildPreset {
+                layer: "template:base:custom-presets".into(),
+                selections: vec!["optimized".into()]
+            }]
+        );
+        let text = first.render();
+        assert!(text.contains("Built 2 components (preset: optimized)"));
+        assert!(text.contains("2 KB"));
+        assert!(text.contains("new"));
+        assert!(
+            record(&optimized, &all)
+                .await
+                .unwrap()
+                .components
+                .iter()
+                .all(|r| r.delta_bytes == Some(0))
+        );
+        assert!(
+            record(&quick, &all)
+                .await
+                .unwrap()
+                .components
+                .iter()
+                .all(|r| r.delta_bytes.is_none())
+        );
+        std::fs::write(root.join("final-optimized.wasm"), vec![42; 3000]).unwrap();
+        let alpha = names(&["app:alpha"]);
+        assert_eq!(
+            record(&optimized, &alpha).await.unwrap().components[0].delta_bytes,
+            Some(1000)
+        );
+        assert_eq!(
+            record(&optimized, &names(&["app:zeta"]))
+                .await
+                .unwrap()
+                .components[0]
+                .delta_bytes,
+            Some(1000)
+        );
+        assert!(record(&quick, &alpha).await.unwrap().components[0].delta_bytes == Some(0));
+        std::fs::write(root.join("final-optimized.wasm"), vec![42; 999]).unwrap();
+        let reduced = record(&optimized, &alpha).await.unwrap();
+        assert_eq!(reduced.components[0].delta_bytes, Some(-2001));
+        assert!(reduced.render().contains("-2"));
+        let yaml = std::fs::read_to_string(root.join("golem.yaml"))
+            .unwrap()
+            .replace("app:alpha:", "app:renamed:");
+        std::fs::write(root.join("golem.yaml"), yaml).unwrap();
+        let renamed = record(&application(root, &[]), &names(&["app:renamed"]))
+            .await
+            .unwrap();
+        assert_eq!(renamed.components[0].delta_bytes, None);
+    }
+
+    #[test]
+    async fn build_sizes_failures_and_partial_steps_leave_history_untouched() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        manifest(root);
+        let manifest_path = root.join("golem.yaml");
+        let yaml = std::fs::read_to_string(&manifest_path).unwrap().replace(
+            "  app:zeta:\n    templates: base",
+            "  app:zeta:\n    templates: base\n    componentWasm: zeta.wasm",
+        );
+        std::fs::write(&manifest_path, yaml).unwrap();
+        std::fs::write(root.join("final-optimized.wasm"), [1, 2, 3]).unwrap();
+        std::fs::write(root.join("zeta.wasm"), [4, 5]).unwrap();
+        let app = application(root, &[]);
+        let all = names(&["app:alpha", "app:zeta"]);
+        record(&app, &all).await.unwrap();
+        let baseline = root.join(app.temp_dir()).join("build-sizes.json");
+        let original = std::fs::read(&baseline).unwrap();
+        std::fs::write(root.join("final-optimized.wasm"), [1, 2, 3, 4]).unwrap();
+        std::fs::remove_file(root.join("zeta.wasm")).unwrap();
+        assert!(record(&app, &all).await.is_err());
+        assert_eq!(std::fs::read(&baseline).unwrap(), original);
+        let app_ctx = crate::app::context::ApplicationContext::for_test(app);
+        let config = crate::model::app::BuildConfig::new().with_steps_filter(
+            [crate::model::app::AppBuildStep::Build]
+                .into_iter()
+                .collect(),
+        );
+        let ctx = crate::app::context::BuildContext::new(&app_ctx, &config);
+        assert!(super::super::build_app(&ctx).await.is_err());
+        assert_eq!(std::fs::read(&baseline).unwrap(), original);
+        let config = crate::model::app::BuildConfig::new().with_steps_filter(
+            [crate::model::app::AppBuildStep::Check]
+                .into_iter()
+                .collect(),
+        );
+        let ctx = crate::app::context::BuildContext::new(&app_ctx, &config);
+        let completed = super::super::build_app(&ctx).await.unwrap();
+        assert!(completed.is_empty());
+        let app = app_ctx.application();
+        assert!(record(app, &completed).await.unwrap().render().is_empty());
+        assert_eq!(std::fs::read(&baseline).unwrap(), original);
+        std::fs::write(&baseline, b"corrupt history").unwrap();
+        assert!(
+            record(app, &all)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("build-sizes.json")
+        );
+        assert_eq!(std::fs::read(&baseline).unwrap(), b"corrupt history");
+    }
+
+    #[test]
+    async fn build_sizes_display_mixed_and_no_presets() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(
+            root.join("golem.yaml"),
+            r#"
+app: sizes
+environments:
+  local:
+    server: local
+components:
+  app:plain:
+    componentWasm: plain.wasm
+  app:custom:
+    presets:
+      optimized:
+        componentWasm: custom.wasm
+"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("plain.wasm"), vec![0; 999]).unwrap();
+        std::fs::write(root.join("custom.wasm"), vec![0; 1000]).unwrap();
+        let app = application(root, &[]);
+        let result = record(&app, &names(&["app:plain", "app:custom"]))
+            .await
+            .unwrap();
+        let text = result.render();
+        assert!(text.starts_with("Built 2 components (preset: mixed)"));
+        assert!(text.contains("app:custom (preset: optimized)  1 KB"));
+        assert!(text.contains("app:plain (preset: none)  999 B"));
+        assert!(text.find("app:custom").unwrap() < text.find("app:plain").unwrap());
+        let plain = record(&app, &names(&["app:plain"])).await.unwrap();
+        assert!(plain.components[0].preset.is_empty());
+        assert!(
+            plain
+                .render()
+                .starts_with("Built 1 components (preset: none)")
+        );
+    }
+
+    #[test]
+    async fn build_sizes_multiple_presets_keep_application_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        manifest(root);
+        std::fs::write(root.join("final-optimized.wasm"), vec![0; 1_000_000]).unwrap();
+        std::fs::write(root.join("final-quick.wasm"), [1, 2, 3]).unwrap();
+        let alpha = names(&["app:alpha"]);
+        for presets in [["quick", "optimized"], ["optimized", "quick"]] {
+            let app = application(root, &presets);
+            let result = record(&app, &alpha).await.unwrap();
+            assert!(result.components[0].delta_bytes.is_none());
+            assert_eq!(result.components[0].preset[0].selections, presets);
+            let expected = if presets[1] == "optimized" {
+                1_000_000
+            } else {
+                3
+            };
+            assert_eq!(result.components[0].raw_bytes, expected);
+        }
+        let result = record(&application(root, &["optimized"]), &alpha)
+            .await
+            .unwrap();
+        assert_eq!(result.components[0].preset[0].selections, ["optimized"]);
+        assert!(result.render().contains("1 MB"));
+    }
+
+    #[test]
+    async fn build_sizes_same_preset_on_independent_components_is_not_mixed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(
+            root.join("golem.yaml"),
+            r#"
+app: sizes
+environments:
+  local:
+    server: local
+components:
+  app:alpha:
+    presets:
+      optimized:
+        componentWasm: alpha.wasm
+  app:zeta:
+    presets:
+      optimized:
+        componentWasm: zeta.wasm
+"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("alpha.wasm"), [1, 2, 3]).unwrap();
+        std::fs::write(root.join("zeta.wasm"), [4, 5, 6]).unwrap();
+        let app = application(root, &["optimized"]);
+        let result = record(&app, &names(&["app:alpha", "app:zeta"]))
+            .await
+            .unwrap();
+        assert!(
+            result
+                .components
+                .iter()
+                .all(|row| { row.preset.len() == 1 && row.preset[0].selections == ["optimized"] })
+        );
+        let text = result.render();
+        assert!(
+            text.starts_with("Built 2 components (preset: optimized)"),
+            "Both components use optimized, but the summary says: {text}"
+        );
+    }
+}

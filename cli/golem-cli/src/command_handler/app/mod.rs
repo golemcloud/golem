@@ -509,22 +509,28 @@ impl AppCommandHandler {
             build_config
         };
 
-        let result = self
-            .build(
-                &build_config,
-                component_name.component_name,
-                &ApplicationComponentSelectMode::CurrentDir,
-            )
-            .await;
+        let result = async {
+            let completed = self
+                .build(
+                    &build_config,
+                    component_name.component_name,
+                    &ApplicationComponentSelectMode::CurrentDir,
+                )
+                .await?;
+            let app_ctx = self.ctx.app_context_lock().await;
+            let app_ctx = app_ctx.some_or_err()?;
+            crate::app::build::sizes::record(app_ctx.application(), &completed).await
+        }
+        .await;
 
         logln("");
-        let outcome = logged_finished_or_failed_to(result, "building", "build application");
-        if outcome.is_ok() {
-            self.ctx
-                .log_handler()
-                .log_output(crate::model::app::BuildResult { built: true })?;
+        match result {
+            Ok(summary) => {
+                logged_finished_or_failed_to(Ok(()), "building", "build application")?;
+                self.ctx.log_handler().log_output(summary)
+            }
+            Err(error) => logged_finished_or_failed_to(Err(error), "building", "build application"),
         }
-        outcome
     }
 
     pub async fn cmd_clean(&self, component_name: OptionalComponentNames) -> anyhow::Result<()> {
@@ -3789,7 +3795,7 @@ impl AppCommandHandler {
         build_config: &BuildConfig,
         component_names: Vec<ComponentName>,
         default_component_select_mode: &ApplicationComponentSelectMode,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<BTreeSet<ComponentName>> {
         self.must_select_components(component_names, default_component_select_mode)
             .await?;
         let mut demanded_tools = BTreeSet::new();
@@ -3872,7 +3878,7 @@ impl AppCommandHandler {
                 )
                 .await;
             match result {
-                Ok(()) => return Ok(()),
+                Ok(completed) => return Ok(completed),
                 Err(error) => {
                     // Compilation can reveal owner bindings and middleware dependencies.
                     // Resume preparation only for a new requirement, never for a repeated failure.
@@ -3913,6 +3919,7 @@ impl AppCommandHandler {
             None,
         )
         .await
+        .map(|_| ())
     }
 
     async fn build_selected(
@@ -3921,7 +3928,7 @@ impl AppCommandHandler {
         resolved_tool_grants: &ResolvedToolGrants,
         resolved_tool_middleware_grants: &ResolvedToolMiddlewareGrants,
         environment_tool_names: Option<&BTreeSet<String>>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<BTreeSet<ComponentName>> {
         let environment_tools = self
             .resolve_build_environment_tools(build_config, environment_tool_names)
             .await?;

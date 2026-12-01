@@ -294,6 +294,10 @@ pub fn format_binary_size(size: &u64) -> String {
     humansize::format_size(*size, humansize::BINARY)
 }
 
+pub fn format_decimal_size(size: &u64) -> String {
+    humansize::format_size(*size, humansize::DECIMAL).replace("kB", "KB")
+}
+
 static BUILTIN_TYPES: phf::Set<&'static str> = phf::phf_set! {
     // WIT primitives
     "bool",

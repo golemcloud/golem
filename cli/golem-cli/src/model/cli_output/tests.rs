@@ -3724,7 +3724,34 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
 }
 
 fn arb_build_result() -> OutputDocumentStrategy {
-    serialized_output(any::<bool>().prop_map(|built| crate::model::app::BuildResult { built }))
+    use crate::model::app::{BuildComponentSize, BuildPreset, BuildResult};
+    use golem_common::model::component::ComponentName;
+
+    let preset = prop::collection::vec(
+        ("[a-z-]{1,12}", prop::collection::vec("[a-z-]{1,12}", 1..4))
+            .prop_map(|(layer, selections)| BuildPreset { layer, selections }),
+        0..4,
+    );
+    let component = (
+        "[a-z]{1,8}:[a-z]{1,8}",
+        preset,
+        any::<u64>(),
+        any::<u64>(),
+        prop_oneof![Just(None), Just(Some(0)), any::<i64>().prop_map(Some)],
+    )
+        .prop_map(
+            |(name, preset, raw_bytes, gzip_bytes, delta_bytes)| BuildComponentSize {
+                component_name: ComponentName(name),
+                preset,
+                raw_bytes,
+                gzip_bytes,
+                delta_bytes,
+            },
+        );
+    serialized_output(
+        (any::<bool>(), prop::collection::vec(component, 0..5))
+            .prop_map(|(built, components)| BuildResult { built, components }),
+    )
 }
 
 fn arb_clean_result() -> OutputDocumentStrategy {

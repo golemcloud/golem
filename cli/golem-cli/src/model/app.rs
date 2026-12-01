@@ -6498,10 +6498,95 @@ impl StructuredOutput for CleanResult {
 #[serde(rename_all = "camelCase")]
 pub struct BuildResult {
     pub built: bool,
+    pub components: Vec<BuildComponentSize>,
 }
 
-impl NoTextOutput for BuildResult {}
-impl TextOutput for BuildResult {}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildPreset {
+    pub layer: String,
+    pub selections: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildComponentSize {
+    pub component_name: ComponentName,
+    pub preset: Vec<BuildPreset>,
+    pub raw_bytes: u64,
+    pub gzip_bytes: u64,
+    pub delta_bytes: Option<i64>,
+}
+
+impl BuildComponentSize {
+    fn preset_label(&self) -> String {
+        let selections = self
+            .preset
+            .iter()
+            .map(|preset| preset.selections.join(", "));
+        let labels = selections.unique().collect::<Vec<_>>();
+        if labels.is_empty() {
+            "none".to_string()
+        } else {
+            labels.join(" + ")
+        }
+    }
+}
+
+impl BuildResult {
+    pub fn render(&self) -> String {
+        use crate::model::text_format::format_decimal_size;
+        use std::fmt::Write;
+
+        let Some(first) = self.components.first() else {
+            return String::new();
+        };
+        let label = first.preset_label();
+        let mixed = self
+            .components
+            .iter()
+            .any(|row| row.preset_label() != label);
+        let preset = if mixed { "mixed".to_string() } else { label };
+        let mut text = format!(
+            "Built {} components (preset: {preset})\n",
+            self.components.len()
+        );
+        for row in &self.components {
+            let change = match row.delta_bytes {
+                None => "new".to_string(),
+                Some(0) => "unchanged".to_string(),
+                Some(delta) => format!(
+                    "{}{} since last build",
+                    if delta < 0 { "-" } else { "+" },
+                    format_decimal_size(&delta.unsigned_abs()),
+                ),
+            };
+            let preset = if mixed {
+                format!(" (preset: {})", row.preset_label())
+            } else {
+                String::new()
+            };
+            writeln!(
+                text,
+                "  {}{preset}  {}  ({})  {change}",
+                row.component_name,
+                format_decimal_size(&row.raw_bytes),
+                format_decimal_size(&row.gzip_bytes)
+            )
+            .unwrap();
+        }
+        text
+    }
+}
+
+impl TextOutput for BuildResult {
+    fn log(&self) {
+        let text = self.render();
+        if !text.is_empty() {
+            crate::log::logln(text.trim_end());
+        }
+    }
+}
 
 impl StructuredOutput for BuildResult {
     const KIND: &'static str = "build";

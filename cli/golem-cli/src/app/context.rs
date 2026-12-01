@@ -790,7 +790,7 @@ impl ApplicationContext {
         resolved_tool_grants: &ResolvedToolGrants,
         resolved_tool_middleware_grants: &ResolvedToolMiddlewareGrants,
         environment_tools: Option<&ResolvedEnvironmentTools>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<BTreeSet<ComponentName>> {
         let ctx =
             BuildContext::new_with_resolved_tool_grants(self, build_config, resolved_tool_grants)
                 .with_tool_middleware_grants(resolved_tool_middleware_grants);
