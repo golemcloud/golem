@@ -418,7 +418,7 @@ export const TsCancelTester = defineAgent({
       input: { blockerName: z.string() },
       returns: z.object({
         runningStatus: z.string(),
-        cancelError: z.string(),
+        cancelAnswer: z.string(),
         completed: z.boolean(),
         result: z.number(),
         finalStatus: z.string(),
@@ -541,9 +541,9 @@ export const TsCancelTesterImpl = TsCancelTester.implement({
     },
 
     /**
-     * Triggers TsBlockingAgent.doBlock, waits until it started, and checks that
-     * cancelling the running invocation fails with cannot-cancel-running. Then
-     * completes the promise it waits for and awaits its result.
+     * Triggers TsBlockingAgent.doBlock, waits until it started, and requests
+     * the cancellation of the running invocation, which ignores the request.
+     * Then completes the promise it waits for and awaits its result.
      */
     async testCancelRunning({ blockerName }) {
       const blocker = TsBlockingAgent.client.upsert({ name: blockerName });
@@ -556,13 +556,14 @@ export const TsCancelTesterImpl = TsCancelTester.implement({
         runningStatus = await running.status();
       }
 
-      let cancelError = "unexpected:cancelled";
+      let cancelAnswer: string;
       try {
-        const cancelled = await running.cancel();
-        cancelError = `unexpected:${String(cancelled)}`;
+        cancelAnswer = (await running.cancel())
+          ? "requested"
+          : "unexpected:not-pending";
       } catch (error) {
-        cancelError = isRemoteCallError(error)
-          ? error.cause.tag
+        cancelAnswer = isRemoteCallError(error)
+          ? `unexpected:${error.cause.tag}`
           : `unexpected:error:${String(error)}`;
       }
 
@@ -573,7 +574,7 @@ export const TsCancelTesterImpl = TsCancelTester.implement({
       const result = await running.awaitResult();
       return {
         runningStatus,
-        cancelError,
+        cancelAnswer,
         completed,
         result,
         finalStatus: await running.status(),
