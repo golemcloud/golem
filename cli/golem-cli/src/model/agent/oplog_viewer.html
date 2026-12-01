@@ -751,7 +751,8 @@ function snapshotText(s) {
 function dft(d) { if (!d) return ''; const t = d.type || ''; return t.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase() + (d.index != null ? ' #' + d.index : ''); }
 const span = (cls, ...k) => h('span', { class: cls }, ...k);
 // Who requested a control: its original principal, and its immediate principal when another one.
-function principalText(pr) { if (!pr) return ''; if (isReportNode(pr)) return fieldText(pr, 60); return pr.kind + (pr.pair ? ' ' + pr.pair.subject : ''); }
+// A principal is its kind and its issuer and subject pair, so the text names the whole identity.
+function principalText(pr) { if (!pr) return ''; if (isReportNode(pr)) return fieldText(pr, 60); return pr.kind + (pr.pair ? ` ${pr.pair.subject} (${pr.pair.issuer})` : ''); }
 function requesterText(r) {
   if (!r) return '';
   if (isReportNode(r)) return ' · requested by ' + fieldText(r, 80);
