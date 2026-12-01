@@ -29,8 +29,8 @@
 //!
 //! ### The choreography
 //!
-//! 1. **Warm up** the quota agents, the durable agents and the schedule
-//!    targets, so the skew lands on a live population.
+//! 1. **Warm up** by reading the quota agents and attempting to warm scheduled
+//!    emitters and targets. Durable agents enter the mixed workload at baseline.
 //! 2. **Select** the executor owning the largest share of the *quota* agents,
 //!    and name it for the workflow. Classify schedule targets against that
 //!    executor separately.
@@ -304,7 +304,8 @@ pub async fn run(
     ownership.push(sample_ownership(deps, "before-fault", ownership.last(), false).await);
 
     // Archive baseline readings for diagnosis. Only readable fault-window
-    // offsets contribute to the medians that verify the fault.
+    // offsets contribute to the group medians used to check whether the
+    // measurements are consistent with the configured offset.
     info!("S19: baseline clock probes, which should read about zero on both executors");
     probes.extend(skew::probe_round(&ctx, &split, skew_config.probes_per_round).await);
 

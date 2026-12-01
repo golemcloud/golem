@@ -118,9 +118,8 @@ pub struct ClockProbe {
     /// `stamped_at - asked_at`, in milliseconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offset_ms: Option<i64>,
-    /// Why the probe produced nothing. An unreadable probe is not an offset of
-    /// zero, and conflating the two would let a broken read pass as proof that
-    /// the fault was inert.
+    /// Why the probe has no offset. Zero is a readable offset and by itself
+    /// does not establish why the probe measured zero.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -173,21 +172,19 @@ pub struct SkewReport {
     /// What the suite asked Chaos Mesh for, in milliseconds. Negative for a
     /// clock set behind.
     pub injected_offset_ms: i64,
-    /// How far the measured offset may sit from the injected one before the run
-    /// is treated as having failed to inject anything.
+    /// Maximum absolute error from the configured offset before the report
+    /// marks the offset unconfirmed.
     pub tolerance_ms: i64,
-    /// Percentage of its own baseline the quota stream's post-fault p50 may
-    /// reach before the run is called unrecovered.
+    /// Threshold for reporting elevated post-fault quota p50 in the faulted
+    /// group, as a percentage of that group's baseline p50.
     pub recovery_floor_percent: f64,
-    /// Every reading taken, including the ones that failed. Archived in full
-    /// because the whole verdict rests on them.
+    /// All probe attempts, including baseline probes and read failures.
     pub probes: Vec<ClockProbe>,
-    /// Median offset over the probes on the skewed executor.
+    /// Median of readable fault-window offsets in the faulted placement group.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observed_offset_ms: Option<i64>,
-    /// Median offset over the probes on every other executor: the reading that
-    /// says how much of the number above is ordinary driver-to-cluster skew
-    /// rather than the fault.
+    /// Median of readable fault-window offsets in the control placement group.
+    /// The comparison uses zero when this median is missing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub control_offset_ms: Option<i64>,
     pub cells: Vec<SkewCell>,
@@ -220,11 +217,9 @@ impl SkewReport {
 
     /// Context a reader needs to judge the numbers, findings or not.
     ///
-    /// The measured offset goes here rather than into
-    /// [`Self::attention_lines`], on every run including the good ones. It is
-    /// the only line that says the experiment happened at all, and this
-    /// scenario is the one where a clean report and a report of nothing look
-    /// identical.
+    /// When a report is attached, the notes give the offset comparison or
+    /// indicate that the faulted group has no readable offset. Findings go in
+    /// [`Self::attention_lines`]. The comparison does not prove fault activation.
     pub fn note_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
 
@@ -346,12 +341,11 @@ fn median_offset(probes: &[ClockProbe], group: Group) -> Option<i64> {
 fn findings(report: &SkewReport) -> Vec<SkewFinding> {
     let mut findings = Vec::new();
 
-    // ── Did the clock actually move? ────────────────────────────────────────
-    //
-    // The control offset is subtracted rather than ignored. The driver runs on
-    // a GitHub runner and the cluster on EC2; neither is guaranteed to agree
-    // with the other to the millisecond, and the fault is the *difference*
-    // between the two executors, not the absolute reading of either.
+    // Check whether the measured difference is within tolerance of the
+    // configured offset. Subtracting the control median can account for timing
+    // differences shared by the two groups, but does not isolate the fault.
+    // Without a control median, the comparison uses zero; without a faulted
+    // median, the offset is unconfirmed.
     let readable = report
         .probes
         .iter()
@@ -531,12 +525,11 @@ fn entry_timestamp(entry: &PublicOplogEntry) -> Option<jiff::Timestamp> {
     str::parse::<jiff::Timestamp>(raw).ok()
 }
 
-/// Takes up to `per_group` readings from each side of the split in one round.
+/// Attempts up to `per_group` probes from each side of the split in one round.
 ///
-/// Both sides, always. The skewed executor's reading on its own cannot say how
-/// much of itself is the fault: the driver runs on a GitHub runner and the
-/// cluster on EC2, and nothing makes those two agree. The healthy executor's
-/// reading is what subtracts that out.
+/// Either group can have no readable offset. Even when both groups have
+/// readings, the comparison does not separate clock skew from all variation
+/// in oplog entry timing.
 pub async fn probe_round(
     ctx: &WorkloadContext,
     split: &PodSplit,
@@ -655,11 +648,8 @@ mod tests {
         )
     }
 
-    /// The baseline round reads about zero by construction, so averaging it in
-    /// with the fault round would halve the measured offset and put a correctly
-    /// injected skew outside its own tolerance.
-    ///
-    /// This is the test that stops the scenario failing every good run.
+    /// The fixture supplies zero offsets for two baseline probes. Their
+    /// readings stay in the report without changing the fault-window median.
     #[test]
     fn baseline_probes_are_archived_without_diluting_the_measurement() {
         let report = build_with(
@@ -720,8 +710,9 @@ mod tests {
         );
     }
 
-    /// An unreadable probe is not a reading of zero. Conflating the two would
-    /// let a broken oplog read pass as proof that the fault was inert.
+    /// With an unreadable faulted probe and a measured zero in the control
+    /// group, the report leaves the faulted median missing and records an
+    /// unconfirmed offset without comparing offsets.
     #[test]
     fn an_unreadable_probe_is_not_an_offset_of_zero() {
         let report = build_with(

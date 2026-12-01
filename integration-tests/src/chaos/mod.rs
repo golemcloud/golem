@@ -735,24 +735,13 @@ pub struct RelayConfig {
     pub expectation: relay::RelayExpectation,
 }
 
-/// Shape of the clock-skew scenario.
-///
-/// Three numbers and a count, and every one of them exists to stop the run
-/// passing for the wrong reason. A clock skew is the least self-evident fault in
-/// the suite: it changes nothing a pod can see about itself, so a run whose
-/// injection silently failed looks exactly like a run whose injection landed and
-/// did no harm. The tolerance and the probe count are what separate those two.
+/// Settings for the clock-offset comparison and quota latency report.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkewConfig {
-    /// What the workflow asks Chaos Mesh to do to the pod's clock, in
-    /// milliseconds. Negative for a clock set behind, which is the only
-    /// direction that produces a disagreement — see [`skew`].
-    ///
-    /// Mirrored here rather than read from the manifest because the driver never
-    /// touches Kubernetes. It is what the report is judged against, so a value
-    /// that disagrees with the manifest fails the run on
-    /// [`skew::SkewViolation::ClockNeverMoved`] rather than passing quietly.
+    /// Expected backward step of the faulted executor's wall clock, in
+    /// milliseconds. The report compares the measurement with this configured
+    /// value. The driver does not check it against the Chaos Mesh manifest.
     pub injected_offset_ms: i64,
     /// Maximum absolute difference, in milliseconds, between the measured and
     /// configured offsets. Allows for variation in the timing of the first
@@ -763,12 +752,10 @@ pub struct SkewConfig {
     /// comparing offsets. Otherwise it measures the faulted median minus the
     /// control median, using zero if the control median is missing.
     pub tolerance_ms: i64,
-    /// Percentage of its own baseline the quota stream's post-fault p50 may
-    /// reach before the run reports
-    /// [`skew::SkewViolation::QuotaDidNotRecover`].
-    ///
-    /// Losing a lease under skew is a legitimate response and is only recorded.
-    /// Never getting it back is not.
+    /// Threshold for the faulted group's post-fault quota p50 as a percentage
+    /// of its baseline p50. When the ratio is available and meets or exceeds
+    /// this threshold, the report records [`skew::SkewViolation::QuotaDidNotRecover`]
+    /// without failing the run. The ratio does not track individual leases.
     #[serde(default = "default_recovery_floor_percent")]
     pub recovery_floor_percent: f64,
     /// Maximum clock probes per group in each round.
@@ -1947,11 +1934,9 @@ impl ScenarioConfig {
                 self.code
             )
         })?;
-        // A skew of zero is a run with no fault in it. The direction matters
-        // just as much: a clock that runs *fast* makes an executor renew its
-        // lease early, which costs an extra RPC and produces no disagreement at
-        // all. Only a clock set behind can make a pod act on a lease the
-        // granting authority has already retired.
+        // S19 uses a backward wall-clock step, which can delay scheduled work.
+        // The holder checks expiry and periodic renewal eligibility against its
+        // monotonic clock for both bounded and unlimited leases.
         if config.injected_offset_ms >= 0 {
             anyhow::bail!(
                 "chaos scenario {}: skew.injectedOffsetMs is {}, and a clock set forward (or not \
@@ -1988,9 +1973,8 @@ impl ScenarioConfig {
                 self.code
             );
         }
-        // The quota lease is the only cross-clock contract on this platform, so
-        // a skew run that drives no quota agents has nothing the fault can
-        // reach and no cell to judge.
+        // The scenario uses quota agents to select the faulted executor, take
+        // clock probes and measure quota latency.
         if !self.drives_stream(Stream::Quota) {
             anyhow::bail!(
                 "chaos scenario {}: a `skew` block with no quota agents in the workload, and the \
