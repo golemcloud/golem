@@ -16,7 +16,6 @@ pub mod audit;
 mod compatibility;
 #[cfg(test)]
 mod compatibility_tests;
-pub mod surface;
 #[cfg(test)]
 mod tests;
 
