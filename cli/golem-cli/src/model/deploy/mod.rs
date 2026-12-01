@@ -2124,10 +2124,38 @@ impl Serialize for EnvironmentSetupPlanView<'_> {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComponentUploadSize {
+    pub wasm_bytes: u64,
+    pub agent_file_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadSizes {
+    pub components: BTreeMap<String, ComponentUploadSize>,
+    pub total_bytes: u64,
+}
+
+impl From<BTreeMap<String, ComponentUploadSize>> for UploadSizes {
+    fn from(components: BTreeMap<String, ComponentUploadSize>) -> Self {
+        let total_bytes = components
+            .values()
+            .map(|size| size.wasm_bytes + size.agent_file_bytes)
+            .sum();
+        Self {
+            components,
+            total_bytes,
+        }
+    }
+}
+
 pub struct DeployPlanView<'a> {
     pub deployment_diff: &'a DeploymentDiff,
     pub tool_publications: &'a ToolPublicationPlan,
     pub environment_setup: Option<&'a EnvironmentSetupPlan>,
+    pub upload_sizes: &'a UploadSizes,
 }
 
 #[derive(Serialize)]
@@ -2136,6 +2164,7 @@ struct DeployPlanFields<'a> {
     deployment_diff: &'a DeploymentDiff,
     tool_publications: &'a ToolPublicationPlan,
     environment_setup: Option<&'a EnvironmentSetupDisplay>,
+    upload_sizes: &'a UploadSizes,
 }
 
 impl Serialize for DeployPlanView<'_> {
@@ -2153,6 +2182,7 @@ impl Serialize for DeployPlanView<'_> {
             deployment_diff: &deployment_diff,
             tool_publications: self.tool_publications,
             environment_setup: self.environment_setup.map(|setup| &setup.display),
+            upload_sizes: self.upload_sizes,
         }
         .serialize(serializer)
     }
@@ -2170,6 +2200,20 @@ impl TextOutput for DeployPlanView<'_> {
         if has_deployment_request_changes {
             self.deployment_diff.log();
         }
+
+        logln(
+            "Upload sizes (raw content):"
+                .log_color_help_group()
+                .to_string(),
+        );
+        for (component, size) in &self.upload_sizes.components {
+            logln(format!(
+                "  - {component}: Wasm {} bytes, Agent files {} bytes",
+                size.wasm_bytes, size.agent_file_bytes
+            ));
+        }
+        logln(format!("  Total: {} bytes", self.upload_sizes.total_bytes));
+        logln("");
 
         if !self.tool_publications.entries.is_empty() {
             logln("Tool publication plan:".log_color_help_group().to_string());
@@ -2225,6 +2269,7 @@ impl StructuredOutput for DeployPlanView<'_> {
             deployment_diff: &deployment_diff,
             tool_publications: self.tool_publications,
             environment_setup: self.environment_setup.map(|setup| &setup.display),
+            upload_sizes: self.upload_sizes,
         }
         .serialize(serializer)
     }

@@ -38,6 +38,7 @@ use crate::command_handler::app::tool_middleware::{
     ResolvedToolMiddlewareGrants, grant_execution_decision,
 };
 use crate::command_handler::app::version_strategy::{ResolvedAppVersionSource, compute_version};
+use crate::command_handler::component::staging::ComponentStager;
 use crate::command_handler::template::EnvVarRenderer;
 use crate::context::Context;
 use crate::error::service::{MapServiceError, ServiceError};
@@ -67,7 +68,9 @@ use crate::model::deploy::{
     PostDeployError, PostDeployResult, PostDeploySummary, ToolPublicationPlan,
     UpdateStagedComponentError, build_environment_setup_plan, preferred_source_language_for_setup,
 };
-use crate::model::deploy::{DeployPlanView, log_unified_diff, log_unified_diff_for_path};
+use crate::model::deploy::{
+    DeployPlanView, UploadSizes, log_unified_diff, log_unified_diff_for_path,
+};
 use crate::model::deploy::{DeploymentListView, DeploymentNewView};
 use crate::model::environment::{EnvironmentResolveMode, ResolvedEnvironmentIdentity};
 use crate::model::help::AvailableComponentNamesHelp;
@@ -1440,6 +1443,35 @@ impl AppCommandHandler {
             return Ok(None);
         }
 
+        let mut component_upload_sizes = BTreeMap::new();
+        if let Some(diff_stage) = &deploy_diff.diff_stage {
+            for (name, change) in &diff_stage.components {
+                let component_diff = match change {
+                    diff::BTreeMapDiffValue::Create => None,
+                    diff::BTreeMapDiffValue::Update(diff) => Some(diff),
+                    diff::BTreeMapDiffValue::Delete => continue,
+                };
+                let component_name = ComponentName(name.clone());
+                let stager = ComponentStager::new(
+                    self.ctx.file_download_client().clone(),
+                    deploy_diff.deployable_manifest_component(&component_name),
+                    HashMap::new(),
+                    component_diff,
+                )?;
+                let current = deploy_diff
+                    .diffable_staged_deployment
+                    .components
+                    .get(name)
+                    .and_then(|component| component.as_value());
+                if let Some(size) = stager.upload_size(current).await.with_context(|| {
+                    format!("Failed to calculate upload sizes for component {name}")
+                })? {
+                    component_upload_sizes.insert(name.clone(), size);
+                }
+            }
+        }
+        let upload_sizes = UploadSizes::from(component_upload_sizes);
+
         let deployment_version = self.compute_deploy_version().await?;
 
         let (stage_is_same_as_current, deploy_diff) = {
@@ -1538,6 +1570,7 @@ impl AppCommandHandler {
                         deployment_diff: &deploy_diff.diff,
                         tool_publications: &deploy_diff.tool_publication_plan,
                         environment_setup: deploy_diff.environment_setup.as_ref(),
+                        upload_sizes: &upload_sizes,
                     })?;
                 }
                 if deploy_diff.has_deployment_request_changes() && !deployment_version.0.is_empty()

@@ -4488,6 +4488,29 @@
       },
       "additionalProperties": false
     },
+    "ComponentUploadSize": {
+      "type": "object",
+      "description": "Raw content bytes selected for upload to the staging area. Counts Wasm only for new or changed hashes, not package-metadata-only resends. Agent files include inherited component defaults and exclude files present only in component, tool or middleware configs, ZIP and transport overhead.",
+      "required": ["wasmBytes", "agentFileBytes"],
+      "properties": {
+        "wasmBytes": { "type": "integer", "minimum": 0 },
+        "agentFileBytes": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "UploadSizes": {
+      "type": "object",
+      "description": "Staging-relative Wasm and agent-file content sizes. Qualifying file changes can have zero bytes. The total sums only these two categories, not all transferred bytes.",
+      "required": ["components", "totalBytes"],
+      "properties": {
+        "components": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/definitions/ComponentUploadSize" }
+        },
+        "totalBytes": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
     "deploy.plan": {
       "type": "object",
       "description": "May be emitted by `golem deploy` when planning includes deployment or environment setup changes. Other deploy output documents may also appear in the same command run.",
@@ -4497,7 +4520,8 @@
         "$type",
         "deploymentDiff",
         "environmentSetup",
-        "toolPublications"
+        "toolPublications",
+        "uploadSizes"
       ],
       "properties": {
         "$type": {
@@ -4508,6 +4532,9 @@
         },
         "toolPublications": {
           "$ref": "#/definitions/ToolPublicationPlan"
+        },
+        "uploadSizes": {
+          "$ref": "#/definitions/UploadSizes"
         },
         "environmentSetup": {
           "oneOf": [

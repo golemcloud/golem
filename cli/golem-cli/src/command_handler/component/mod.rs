@@ -97,7 +97,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 pub mod ifs;
-mod staging;
+pub(super) mod staging;
 
 pub struct ComponentCommandHandler {
     ctx: Arc<Context>,
@@ -2592,7 +2592,7 @@ impl ComponentCommandHandler {
         let _indent = LogIndent::new();
 
         let component_stager = ComponentStager::new(
-            self.ctx.clone(),
+            self.ctx.file_download_client().clone(),
             component_deploy_properties,
             self.ctx
                 .environment_handler()
@@ -2697,7 +2697,7 @@ impl ComponentCommandHandler {
         let _indent = LogIndent::new();
 
         let component_stager = ComponentStager::new(
-            self.ctx.clone(),
+            self.ctx.file_download_client().clone(),
             component_deploy_properties,
             self.ctx
                 .environment_handler()
