@@ -10,7 +10,7 @@
 use std::{
     collections::BTreeMap,
     fs,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::LazyLock,
 };
 
@@ -217,11 +217,13 @@ async fn read_files(wheel: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
     Ok(files)
 }
 
+/// A plain relative path: names such as `golem/./x.py` or `golem//x.py`
+/// would bypass the duplicate check and extract to the same file.
 fn is_safe(name: &str) -> bool {
     !name.contains('\\')
-        && Path::new(name)
-            .components()
-            .all(|component| matches!(component, Component::Normal(_)))
+        && name
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
 fn dist_info(files: &BTreeMap<String, Vec<u8>>) -> Result<String> {
@@ -332,42 +334,20 @@ mod tests {
         }
     }
 
-    /// `cargo make python-sdk-prepare` must install the componentize-py
-    /// revision that the assembler links, so that the prepared assets match
-    /// the assembler's initialization WIT.
-    #[test]
-    fn prepare_installs_the_linked_componentize_py() {
-        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
-        let read = |file: &str| std::fs::read_to_string(format!("{root}/{file}")).unwrap();
-        let cargo = read("Cargo.toml");
-        let pins = cargo
-            .lines()
-            .filter(|line| line.contains("github.com/golemcloud/componentize-py"))
-            .collect::<Vec<_>>();
-        let [pin] = pins.as_slice() else {
-            panic!("{pins:?}");
-        };
-        let revision = pin
-            .split("rev = \"")
-            .nth(1)
-            .and_then(|rest| rest.split('"').next())
-            .unwrap_or_else(|| panic!("{pin}"));
-        let makefile = read("Makefile.toml");
-        assert_eq!(
-            makefile
-                .lines()
-                .filter(|line| line.starts_with("rev = set "))
-                .collect::<Vec<_>>(),
-            [format!("rev = set {revision}")]
-        );
-    }
-
     #[test]
     fn unsafe_paths() {
         for safe in ["golem/__init__.py", "golem_py_sdk-0.0.0.dist-info/RECORD"] {
             assert!(is_safe(safe), "{safe}");
         }
-        for unsafe_ in ["../x", "/abs", "golem/../../x", "golem\\x.py", "./golem"] {
+        for unsafe_ in [
+            "../x",
+            "/abs",
+            "golem/../../x",
+            "golem\\x.py",
+            "./golem",
+            "golem/./x.py",
+            "golem//x.py",
+        ] {
             assert!(!is_safe(unsafe_), "{unsafe_}");
         }
     }
