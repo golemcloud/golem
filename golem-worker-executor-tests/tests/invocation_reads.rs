@@ -16,14 +16,18 @@
 
 use crate::Tracing;
 
+use anyhow::anyhow;
 use golem_api_grpc::proto::golem::worker::Cursor;
+use golem_api_grpc::proto::golem::worker::v1::worker_execution_error;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     InvocationKind, InvocationLifecycleState, InvocationSummary, ListInvocationsRequest,
 };
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::AgentTypeName;
+use golem_common::model::caller::{ClaimVisibility, PublicCaller};
 use golem_common::model::invocation_context::InvocationContextStack;
-use golem_common::model::{AgentInvocation, IdempotencyKey, InvocationId};
+use golem_common::model::{AgentInvocation, AgentStatus, IdempotencyKey, InvocationId, PromiseId};
+use golem_common::schema::FromSchema;
 use golem_common::{agent_key, data_value};
 use golem_service_base::model::auth::AuthCtx;
 use golem_test_framework::dsl::TestDsl;
@@ -31,6 +35,7 @@ use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, WorkerExecutorTestDependencies, callers, start,
 };
 use pretty_assertions::assert_eq;
+use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
@@ -420,5 +425,168 @@ async fn a_finished_ephemeral_invocation_is_listed_after_its_instance_is_gone(
         .await?
         .map_err(|error| anyhow::anyhow!("{error:?}"))?;
     assert_eq!(found, vec![inc.clone()]);
+    Ok(())
+}
+
+/// How long the test waits for the agent to block and for the queued call to be pending.
+const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A shown-claims read names the request entry that the reader may read. A pending
+/// invocation's request entry changes when it starts: a read that names the pending entry then
+/// gets no caller and the started entry, and a read that names the started entry gets the
+/// claims. A shown-claims read without a named entry is an invalid request.
+#[test]
+#[timeout("4m")]
+async fn a_shown_claims_read_gets_the_caller_only_of_the_named_request_entry(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let agent = agent_key!("RpcBlockingCounter", "request-entry-pin");
+    let target = executor.start_agent(&component.id, agent.clone()).await?;
+    let env = component.environment_id;
+    let caller = callers::user_with_claims(
+        "https://pin.test",
+        "pin-user",
+        r#"{"email":"pin-user@example.com"}"#,
+    );
+
+    // `await_promise` blocks the agent, so the call of the user stays pending behind it.
+    let promise = executor
+        .invoke_and_await_agent(&component, &agent, "create_promise", data_value!())
+        .await?
+        .into_return_value()
+        .ok_or_else(|| anyhow!("expected a promise ID"))?;
+    let blocking = tokio::spawn({
+        let (executor, component, agent) = (executor.clone(), component.clone(), agent.clone());
+        let params = crate::raw_params(vec![promise.clone()]);
+        async move {
+            executor
+                .invoke_and_await_agent(&component, &agent, "await_promise", params)
+                .await
+        }
+    });
+    executor
+        .wait_for_status(&target, AgentStatus::Suspended, WAIT_TIMEOUT)
+        .await?;
+    let queued = tokio::spawn({
+        let (executor, component, agent) = (executor.clone(), component.clone(), agent.clone());
+        let caller = caller.clone();
+        async move {
+            executor
+                .invoke_and_await_agent_as_caller(
+                    &component,
+                    &agent,
+                    caller,
+                    "get_value",
+                    data_value!(),
+                )
+                .await
+        }
+    });
+    let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+    let invocation_id = loop {
+        let pending = executor
+            .list_invocations(
+                &target.agent_id,
+                env,
+                ListInvocationsRequest {
+                    page_size: 100,
+                    states: vec![InvocationLifecycleState::Pending as i32],
+                    ..Default::default()
+                },
+            )
+            .await?
+            .map_err(|error| anyhow!("{error:?}"))?;
+        if let Some(summary) = pending
+            .invocations
+            .iter()
+            .find(|summary| summary.operation.as_deref() == Some("get_value"))
+        {
+            break id_of(summary);
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the call of the user never became pending"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let read = |claims: ClaimVisibility, expected_request_index: Option<u64>| {
+        executor.get_invocation_with_caller(
+            &target.agent_id,
+            env,
+            invocation_id,
+            true,
+            claims,
+            expected_request_index,
+        )
+    };
+
+    // The pending invocation: its request entry is its `PendingAgentInvocation` entry.
+    let pending = read(ClaimVisibility::Hidden, None)
+        .await?
+        .map_err(|error| anyhow!("{error:?}"))?;
+    let pending_index = pending
+        .request_index
+        .ok_or_else(|| anyhow!("a pending invocation has a request entry"))?;
+    let hidden = PublicCaller::try_from(
+        pending
+            .caller
+            .ok_or_else(|| anyhow!("the pending entry records the caller"))?,
+    )
+    .map_err(anyhow::Error::msg)?;
+    assert_eq!(hidden, PublicCaller::new(&caller, ClaimVisibility::Hidden));
+
+    // The invocation starts: its request entry is now its `AgentInvocationStarted` entry.
+    executor
+        .complete_promise(&env, &PromiseId::from_value(&promise)?, vec![42])
+        .await?;
+    blocking.await??;
+    queued.await??;
+
+    let stale = read(ClaimVisibility::Shown, Some(pending_index))
+        .await?
+        .map_err(|error| anyhow!("{error:?}"))?;
+    assert_eq!(
+        stale.caller, None,
+        "a read that names the pending entry gets no caller"
+    );
+    let started_index = stale
+        .request_index
+        .ok_or_else(|| anyhow!("a started invocation has a request entry"))?;
+    assert!(
+        started_index > pending_index,
+        "{started_index} after {pending_index}"
+    );
+
+    let shown = read(ClaimVisibility::Shown, Some(started_index))
+        .await?
+        .map_err(|error| anyhow!("{error:?}"))?;
+    assert_eq!(shown.request_index, Some(started_index));
+    let shown = PublicCaller::try_from(
+        shown
+            .caller
+            .ok_or_else(|| anyhow!("a read that names the started entry gets the caller"))?,
+    )
+    .map_err(anyhow::Error::msg)?;
+    assert_eq!(shown, PublicCaller::new(&caller, ClaimVisibility::Shown));
+    assert!(shown.original.claims().is_some());
+
+    let refused = read(ClaimVisibility::Shown, None)
+        .await?
+        .expect_err("a shown-claims read must name a request entry");
+    assert!(
+        matches!(
+            refused.error,
+            Some(worker_execution_error::Error::InvalidRequest(_))
+        ),
+        "{refused:?}"
+    );
     Ok(())
 }

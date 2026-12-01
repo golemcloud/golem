@@ -197,6 +197,36 @@ impl TestWorkerExecutor {
             golem_api_grpc::proto::golem::worker::v1::WorkerExecutionError,
         >,
     > {
+        Ok(self
+            .get_invocation_with_caller(
+                agent_id,
+                environment_id,
+                invocation_id,
+                false,
+                golem_common::model::caller::ClaimVisibility::Hidden,
+                None,
+            )
+            .await?
+            .map(|success| success.invocation))
+    }
+
+    /// The executor's whole `GetInvocation` answer. With `include_caller`, it reads the caller
+    /// from the request entry with `claims`; a shown-claims read names the authorized request
+    /// entry in `expected_request_index`.
+    pub async fn get_invocation_with_caller(
+        &self,
+        agent_id: &AgentId,
+        environment_id: EnvironmentId,
+        invocation_id: golem_common::model::InvocationId,
+        include_caller: bool,
+        claims: golem_common::model::caller::ClaimVisibility,
+        expected_request_index: Option<u64>,
+    ) -> anyhow::Result<
+        Result<
+            golem_api_grpc::proto::golem::workerexecutor::v1::GetInvocationSuccess,
+            golem_api_grpc::proto::golem::worker::v1::WorkerExecutionError,
+        >,
+    > {
         use golem_api_grpc::proto::golem::workerexecutor::v1::{
             GetInvocationRequest, get_invocation_response,
         };
@@ -208,14 +238,14 @@ impl TestWorkerExecutor {
                 environment_id: Some(environment_id.into()),
                 auth_ctx: Some(self.auth_ctx().into()),
                 invocation_id: Some(invocation_id.into()),
-                claims: golem_common::model::caller::ClaimVisibility::Hidden.to_protobuf(),
-                expected_request_index: None,
-                include_caller: false,
+                claims: claims.to_protobuf(),
+                expected_request_index,
+                include_caller,
             })
             .await?
             .into_inner();
         match response.result {
-            Some(get_invocation_response::Result::Success(success)) => Ok(Ok(success.invocation)),
+            Some(get_invocation_response::Result::Success(success)) => Ok(Ok(success)),
             Some(get_invocation_response::Result::Failure(error)) => Ok(Err(error)),
             None => Err(anyhow!("Empty get invocation response")),
         }

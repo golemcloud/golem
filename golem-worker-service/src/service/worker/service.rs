@@ -11876,7 +11876,7 @@ mod tests {
                         .lock()
                         .unwrap(),
                     vec![
-                        InvocationCallerRead::Hidden,
+                        InvocationCallerRead::Skip,
                         InvocationCallerRead::Shown { request_index: 6 },
                         InvocationCallerRead::Shown { request_index: 9 },
                     ]

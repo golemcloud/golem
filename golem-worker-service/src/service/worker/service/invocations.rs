@@ -101,9 +101,10 @@ impl WorkerService {
                 &agent_id,
                 &invocation_id.id(),
                 environment_id,
+                // A shown-claims read takes its caller from the authorized reads below.
                 match caller_claims {
-                    Some(_) => InvocationCallerRead::Hidden,
-                    None => InvocationCallerRead::Skip,
+                    Some(ClaimVisibility::Hidden) => InvocationCallerRead::Hidden,
+                    Some(ClaimVisibility::Shown) | None => InvocationCallerRead::Skip,
                 },
                 auth_ctx.clone(),
             )
