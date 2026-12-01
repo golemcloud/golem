@@ -502,6 +502,18 @@ describe('schema markers', () => {
     expect(codec.fromValue(wire)[0]).not.toHaveProperty('metadata');
   });
 
+  it('keeps a `__proto__` metadata key as an own key', () => {
+    const codec = compileSchema(s.multimodal());
+    const metadata = JSON.parse('{"__proto__":{"isAdmin":true},"source":"crm"}');
+    const wire = schemaValueFromWit(
+      schemaValueToWit(codec.toValue([Multimodal.text('x', { metadata })])),
+    );
+    const decoded = codec.fromValue(wire)[0].metadata!;
+    expect(Object.keys(decoded)).toEqual(['__proto__', 'source']);
+    expect(Object.getPrototypeOf(decoded)).toBe(Object.prototype);
+    expect((decoded as { isAdmin?: unknown }).isAdmin).toBeUndefined();
+  });
+
   it('rejects a standard multimodal value with a malformed part', async () => {
     const schema = s.multimodal();
     const bad = [

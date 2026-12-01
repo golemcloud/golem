@@ -252,7 +252,13 @@ function partFromValue(value: SchemaValue): Part {
   if (metadata !== undefined) {
     const record: Record<string, JsonValue> = {}
     for (const entry of expect(metadata, "map").entries) {
-      record[expect(entry.key, "string").value] = parseJsonValue(expect(entry.value, "json").value)
+      // A plain assignment of `__proto__` would replace the prototype instead of adding a key.
+      Object.defineProperty(record, expect(entry.key, "string").value, {
+        value: parseJsonValue(expect(entry.value, "json").value),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      })
     }
     annotations.metadata = record
   }

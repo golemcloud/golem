@@ -1237,7 +1237,13 @@ function standardPartFromValue(sv: SchemaValue): StandardPart {
     const record: Record<string, JsonValue> = {};
     for (const entry of entries) {
       const key = (entry.key as Extract<SchemaValue, { tag: 'string' }>).value;
-      record[key] = parseJsonValue((entry.value as Extract<SchemaValue, { tag: 'json' }>).value);
+      // A plain assignment of `__proto__` would replace the prototype instead of adding a key.
+      Object.defineProperty(record, key, {
+        value: parseJsonValue((entry.value as Extract<SchemaValue, { tag: 'json' }>).value),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     annotations.metadata = record;
   }

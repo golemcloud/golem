@@ -40,6 +40,17 @@ describe("standard multimodal value", () => {
     }),
   )
 
+  it.effect("keeps a `__proto__` metadata key as an own key", () =>
+    Effect.gen(function* () {
+      const metadata = JSON.parse('{"__proto__":{"isAdmin":true},"source":"crm"}')
+      const decoded = yield* roundTrip(Multimodal.standard(), [Multimodal.text("x", { metadata })])
+      const record = (decoded[0] as { metadata: Record<string, unknown> }).metadata
+      expect(Object.keys(record)).toEqual(["__proto__", "source"])
+      expect(Object.getPrototypeOf(record)).toBe(Object.prototype)
+      expect((record as { isAdmin?: unknown }).isAdmin).toBeUndefined()
+    }),
+  )
+
   it.effect("rejects a malformed part", () =>
     Effect.gen(function* () {
       const codec = yield* toWitCodec(Multimodal.standard())

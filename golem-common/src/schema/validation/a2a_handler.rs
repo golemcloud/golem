@@ -291,6 +291,18 @@ fn count_streams<'a>(
             .iter()
             .map(|element| count_streams(graph, element, visiting))
             .sum(),
+        SchemaType::List { element, .. } | SchemaType::FixedList { element, .. } => {
+            count_streams(graph, element, visiting)
+        }
+        SchemaType::Map { key, value, .. } => {
+            count_streams(graph, key, visiting) + count_streams(graph, value, visiting)
+        }
+        SchemaType::Union { spec, .. } => spec
+            .branches
+            .iter()
+            .map(|branch| count_streams(graph, &branch.body, visiting))
+            .sum(),
+        SchemaType::Secret { spec, .. } => count_streams(graph, &spec.inner, visiting),
         SchemaType::Option { inner, .. } => count_streams(graph, inner, visiting),
         SchemaType::Result { spec, .. } => spec
             .ok

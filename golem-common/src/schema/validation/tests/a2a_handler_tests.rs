@@ -20,7 +20,9 @@ use crate::schema::agent::{
 use crate::schema::graph::{SchemaGraph, SchemaTypeDef};
 use crate::schema::metadata::{Role, TypeId};
 use crate::schema::multimodal::{standard_multimodal_schema_type, task_update_schema_type};
-use crate::schema::schema_type::{ResultSpec, SchemaType, VariantCaseType};
+use crate::schema::schema_type::{
+    DiscriminatorRule, ResultSpec, SchemaType, UnionBranch, UnionSpec, VariantCaseType,
+};
 use crate::schema::unstructured::unstructured_text_schema_type;
 use crate::schema::validation::a2a_handler::{
     A2aHandlerError, A2aHandlerOutput, rejected_case_of, validate_a2a_handler,
@@ -271,6 +273,70 @@ fn each_handler_contract_violation_has_its_own_error() {
     }
     let distinct: std::collections::HashSet<_> = messages.iter().collect();
     assert_eq!(distinct.len(), messages.len(), "{messages:#?}");
+}
+
+/// A stream that a list, fixed list, map or union branch holds is still a
+/// stream of the handler output.
+#[test]
+fn streams_behind_collections_and_unions_are_found() {
+    let cases = vec![
+        (
+            handler(Some(result(
+                Some(standard_multimodal_schema_type()),
+                Some(SchemaType::list(stream(SchemaType::string()))),
+            ))),
+            A2aHandlerError::StreamInError,
+        ),
+        (
+            handler(Some(result(
+                Some(standard_multimodal_schema_type()),
+                Some(SchemaType::fixed_list(stream(SchemaType::string()), 2)),
+            ))),
+            A2aHandlerError::StreamInError,
+        ),
+        (
+            handler(Some(result(
+                Some(standard_multimodal_schema_type()),
+                Some(SchemaType::map(
+                    SchemaType::string(),
+                    stream(SchemaType::string()),
+                )),
+            ))),
+            A2aHandlerError::StreamInError,
+        ),
+        (
+            handler(Some(result(
+                Some(standard_multimodal_schema_type()),
+                Some(SchemaType::union(UnionSpec {
+                    branches: vec![UnionBranch {
+                        tag: "streamed".into(),
+                        body: SchemaType::record_from_fields([(
+                            "items",
+                            stream(SchemaType::string()),
+                        )]),
+                        discriminator: DiscriminatorRule::Prefix {
+                            prefix: "s:".into(),
+                        },
+                        metadata: Default::default(),
+                    }],
+                })),
+            ))),
+            A2aHandlerError::StreamInError,
+        ),
+        (
+            handler(Some(SchemaType::record_from_fields([
+                ("updates", stream(task_update_schema_type())),
+                ("more", SchemaType::list(stream(task_update_schema_type()))),
+            ]))),
+            A2aHandlerError::SeveralStreams {
+                count: 2,
+                in_result: false,
+            },
+        ),
+    ];
+    for (agent_type, expected) in cases {
+        assert_eq!(error_of(&agent_type), expected);
+    }
 }
 
 #[test]
