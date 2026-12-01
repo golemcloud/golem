@@ -3798,6 +3798,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             }),
         }),
         PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+            ancestors: Default::default(),
             timestamp: timestamp(),
             invocation_id: InvocationId(Uuid::from_u128(5)),
             invocation: method_invocation(),
@@ -3860,6 +3861,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             timestamp: timestamp(),
         }),
         PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
+            ancestors: Default::default(),
             timestamp: timestamp(),
             not_before: Some(timestamp()),
             invocation: PublicAgentInvocation::AgentInitialization(AgentInitializationParameters {
@@ -4184,6 +4186,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             awaits_settlement: true,
         }),
         PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
+            ancestors: Default::default(),
             timestamp: timestamp(),
             not_before: None,
             invocation: PublicAgentInvocation::LoadSnapshot(LoadSnapshotParameters {
@@ -4192,6 +4195,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             }),
         }),
         PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
+            ancestors: Default::default(),
             timestamp: timestamp(),
             not_before: None,
             invocation: PublicAgentInvocation::SaveSnapshot(
@@ -4201,6 +4205,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             ),
         }),
         PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
+            ancestors: Default::default(),
             timestamp: timestamp(),
             not_before: None,
             invocation: PublicAgentInvocation::ProcessOplogEntries(ProcessOplogEntriesParameters {
@@ -4209,6 +4214,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             }),
         }),
         PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
+            ancestors: Default::default(),
             timestamp: timestamp(),
             not_before: None,
             invocation: PublicAgentInvocation::ManualUpdate(ManualUpdateParameters {

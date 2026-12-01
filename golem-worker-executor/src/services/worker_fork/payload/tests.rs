@@ -71,8 +71,10 @@ async fn shared_pending_and_started_payloads_rehome_independently() {
             context.trace_id.clone(),
             context.trace_states.clone(),
             context.to_oplog_data(),
+            Default::default(),
         ),
         OplogEntry::AgentInvocationStarted {
+            ancestors: Default::default(),
             timestamp: Timestamp::now_utc(),
             invocation_id: test_invocation_id("shared".to_string()),
             operation: Box::new(operation),

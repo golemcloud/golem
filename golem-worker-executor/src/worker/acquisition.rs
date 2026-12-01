@@ -1342,6 +1342,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     AgentInvocation::AgentInitialization {
                         idempotency_key,
                         input: agent_id.parameters.value().clone(),
+                        ancestors: Default::default(),
                         invocation_context,
                         caller,
                     },
@@ -1696,6 +1697,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 });
                 // Note: Keep this in sync with the logic in crate::services::worker::WorkerService::get
                 let initial_status = AgentStatusRecord {
+                    agent_id: Some(owned_agent_id.agent_id),
                     component_revision: component.revision,
                     component_revision_for_replay: component.revision,
                     component_size: if host_primary {

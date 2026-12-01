@@ -2484,6 +2484,7 @@ async fn append_pending_invocation(oplog: &dyn Oplog, key: &InvocationId) -> Opl
             TraceId::generate(),
             Vec::new(),
             Vec::new(),
+            Default::default(),
         ))
         .await
         .expect("oplog write")

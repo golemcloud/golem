@@ -104,6 +104,7 @@ async fn complete_cancel_and_evict(
         .get_initial_worker_metadata()
         .fingerprint;
     let invocation = |key, amount| AgentInvocation::AgentMethod {
+        ancestors: Default::default(),
         idempotency_key: key,
         method_name: "inc_global_by".to_string(),
         input: data_value!(amount).into_parts().1.try_into().unwrap(),
@@ -280,6 +281,7 @@ async fn a_handle_in_another_real_environment_cannot_find_or_create_the_original
     worker
         .clone()
         .invoke_and_await(AgentInvocation::AgentMethod {
+            ancestors: Default::default(),
             idempotency_key: key,
             method_name: "get_global_value".to_string(),
             input: data_value!().into_parts().1.try_into().unwrap(),
@@ -390,6 +392,7 @@ async fn cancellation_racing_start_reports_withdrawal_only_without_a_method_effe
             .await?;
         let worker = executor.active_agent(&target).await.unwrap().primary();
         let invocation = |key, method: &str, promise| AgentInvocation::AgentMethod {
+            ancestors: Default::default(),
             idempotency_key: key,
             method_name: method.to_string(),
             input: data_value!(promise).into_parts().1.try_into().unwrap(),
@@ -572,6 +575,7 @@ async fn fail_and_evict(
         .get_initial_worker_metadata()
         .fingerprint;
     let invocation = |key| AgentInvocation::AgentMethod {
+        ancestors: Default::default(),
         idempotency_key: key,
         method_name: "inc_after_stdout".to_string(),
         input: data_value!("retained-failure-counter", "invalid-mode")
@@ -1210,6 +1214,7 @@ async fn a_withdrawal_written_again_keeps_the_starters_authority(
         starter.environment_id,
     );
     let invocation = |key: InvocationId| AgentInvocation::AgentMethod {
+        ancestors: Default::default(),
         idempotency_key: key,
         method_name: "inc_global_by".to_string(),
         input: data_value!(1u64).into_parts().1.try_into().unwrap(),

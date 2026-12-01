@@ -1995,6 +1995,7 @@ async fn append_prepared_pending(
             TraceId::generate(),
             Vec::new(),
             Vec::new(),
+            Default::default(),
         ))
         .await
         .expect("oplog write")
@@ -11107,6 +11108,7 @@ async fn detach_resume_and_takeover_advance_authority_and_fence_old_epochs() {
             TraceId::generate(),
             Vec::new(),
             Vec::new(),
+            Default::default(),
         ))
         .await
         .unwrap();
@@ -11788,6 +11790,7 @@ async fn forwarded_topology_is_committed_before_visibility_and_replays_exactly()
             TraceId::generate(),
             Vec::new(),
             Vec::new(),
+            Default::default(),
         ))
         .await
         .unwrap();
@@ -12333,6 +12336,7 @@ async fn local_topology_cannot_activate_before_exact_session_attachment() {
             TraceId::generate(),
             Vec::new(),
             Vec::new(),
+            Default::default(),
         ))
         .await
         .unwrap();
@@ -12817,6 +12821,7 @@ async fn packed_output_keeps_an_unanswered_batch_read_transient_and_resumes_with
             TraceId::generate(),
             Vec::new(),
             Vec::new(),
+            Default::default(),
         ))
         .await
         .unwrap();
@@ -13050,6 +13055,7 @@ async fn output_catch_up_persists_a_missing_nested_transport_mapping_before_emit
             TraceId::generate(),
             Vec::new(),
             Vec::new(),
+            Default::default(),
         ))
         .await
         .unwrap();
@@ -13598,6 +13604,7 @@ async fn resumed_foreign_parent_and_nested_output_cursors_use_the_accepted_epoch
             TraceId::generate(),
             Vec::new(),
             Vec::new(),
+            Default::default(),
         ))
         .await
         .unwrap();

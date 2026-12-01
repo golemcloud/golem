@@ -8387,6 +8387,28 @@ components:
           format: uuid
         authentication:
           $ref: '#/components/schemas/AccountAuthentication'
+    PublicAgentAncestors:
+      type: object
+      title: PublicAgentAncestors
+      description: |-
+        The invocations on one agent that an invocation descends from: one agent of its call-tree
+        ancestry.
+      required:
+      - agentId
+      - invocationIds
+      - agentWork
+      properties:
+        agentId:
+          type: string
+          format: uuid
+        invocationIds:
+          type: array
+          items:
+            type: string
+            format: uuid
+        agentWork:
+          type: boolean
+          description: A snapshot save, a snapshot load or one of their hooks of the agent is listed.
     PublicAgentEntity:
       type: object
       title: PublicAgentEntity
@@ -13356,6 +13378,7 @@ components:
       - invocationId
       - invocation
       - walletPin
+      - ancestors
       properties:
         timestamp:
           type: string
@@ -13367,6 +13390,10 @@ components:
           $ref: '#/components/schemas/PublicAgentInvocation'
         walletPin:
           $ref: '#/components/schemas/PublicInvocationWalletPin'
+        ancestors:
+          type: array
+          items:
+            $ref: '#/components/schemas/PublicAgentAncestors'
     r#BeginRemoteTransactionParams:
       type: object
       title: r#BeginRemoteTransactionParams
@@ -14004,6 +14031,7 @@ components:
       required:
       - timestamp
       - invocation
+      - ancestors
       properties:
         timestamp:
           type: string
@@ -14013,6 +14041,10 @@ components:
         notBefore:
           type: string
           format: date-time
+        ancestors:
+          type: array
+          items:
+            $ref: '#/components/schemas/PublicAgentAncestors'
     r#PendingUpdateParams:
       type: object
       title: r#PendingUpdateParams

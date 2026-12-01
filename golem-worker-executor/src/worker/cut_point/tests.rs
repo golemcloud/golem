@@ -325,6 +325,7 @@ fn a_cut_between_a_manual_admission_and_its_failure_without_a_pending_update_is_
         (
             idx(2),
             OplogEntry::PendingAgentInvocation {
+                ancestors: Default::default(),
                 timestamp: Timestamp::now_utc(),
                 not_before: None,
                 invocation_id: InvocationId(Uuid::new_v4()),
@@ -369,6 +370,7 @@ fn a_cut_between_a_manual_admission_and_its_failure_without_a_pending_update_is_
 fn a_manual_admission_does_not_change_the_boundaries_of_a_snapshot_based_update() {
     let update = snapshot_update(2);
     let admission = OplogEntry::PendingAgentInvocation {
+        ancestors: Default::default(),
         timestamp: Timestamp::now_utc(),
         not_before: None,
         invocation_id: InvocationId(Uuid::new_v4()),

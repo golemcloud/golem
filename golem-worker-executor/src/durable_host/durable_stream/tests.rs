@@ -4321,6 +4321,7 @@ async fn session_record_commit_folds_a_pending_invocation_added_immediately_befo
             TraceId::generate(),
             Vec::new(),
             Vec::new(),
+            Default::default(),
         ))
         .await
         .unwrap();
@@ -6360,6 +6361,7 @@ async fn prepared_input_registration_batch_recovers_without_duplicate_registrati
         TraceId::generate(),
         Vec::new(),
         Vec::new(),
+        Default::default(),
     );
     let (committed, committed_rx) = oneshot::channel();
     let preparation = tokio::spawn({
@@ -6562,6 +6564,7 @@ async fn prepared_foreign_inputs_recover_the_winning_invocation_and_topology() {
         TraceId::generate(),
         vec!["winner-trace".into()],
         Vec::new(),
+        Default::default(),
     );
     let (committed, committed_rx) = oneshot::channel();
     let preparation = tokio::spawn({

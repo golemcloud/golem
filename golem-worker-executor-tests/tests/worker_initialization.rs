@@ -2816,6 +2816,7 @@ async fn restart_initializes_a_partially_created_agent_as_its_recorded_creator(
             )),
             payload.clone(),
             creator_context.clone(),
+            Default::default(),
         );
         assert!(
             invocation.scope_card().is_none(),
@@ -3205,6 +3206,7 @@ async fn prepare_session(
                 trace_id.clone(),
                 trace_states.clone(),
                 invocation_context.clone(),
+                Default::default(),
             ))
             .await?,
         pending_index
@@ -3234,6 +3236,7 @@ async fn prepare_session(
     if completed {
         worker
             .add_and_commit_oplog(OplogEntry::AgentInvocationStarted {
+                ancestors: Default::default(),
                 timestamp: Timestamp::now_utc(),
                 invocation_id: idempotency_key,
                 operation: Box::new(operation),
@@ -3310,11 +3313,13 @@ async fn completion_receipt_precedes_fifo_status_fold(
             context.trace_id.clone(),
             context.trace_states.clone(),
             invocation_context.clone(),
+            Default::default(),
         ))
         .await
         .unwrap();
     worker
         .add_and_commit_oplog(OplogEntry::AgentInvocationStarted {
+            ancestors: Default::default(),
             timestamp: Timestamp::now_utc(),
             invocation_id: idempotency_key,
             operation: Box::new(operation),
@@ -3470,6 +3475,7 @@ async fn pending_failure_waits_for_completion_projection_without_blocking_succes
         .await?;
     worker
         .add_to_oplog(OplogEntry::AgentInvocationStarted {
+            ancestors: Default::default(),
             timestamp: Timestamp::now_utc(),
             invocation_id: key,
             operation: Box::new(InvocationRequestOperation::AgentMethod {
@@ -3638,6 +3644,7 @@ async fn revert_projection_finishes_without_its_producer(
         let context = InvocationContextStack::fresh();
         let started = worker
             .add_and_commit_oplog(OplogEntry::AgentInvocationStarted {
+                ancestors: Default::default(),
                 timestamp: Timestamp::now_utc(),
                 invocation_id: key,
                 operation: Box::new(InvocationRequestOperation::AgentMethod {

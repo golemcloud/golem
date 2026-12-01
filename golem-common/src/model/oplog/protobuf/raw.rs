@@ -625,6 +625,7 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 trace_states,
                 invocation_context,
                 wallet_pin,
+                ancestors,
                 ..
             } => Entry::AgentInvocationStarted(RawAgentInvocationStartedParameters {
                 invocation_id: Some(invocation_id.into()),
@@ -637,6 +638,7 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                     .map(span_data_to_proto)
                     .collect(),
                 wallet_pin: Some(invocation_wallet_pin_to_proto(*wallet_pin)),
+                ancestors: Some(ancestors.as_ref().into()),
             }),
             OplogEntry::AgentInvocationReturned {
                 invocation_id, result, method_name, component_revision, ..
@@ -740,6 +742,7 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 trace_id,
                 trace_states,
                 invocation_context,
+                ancestors,
                 ..
             } => Entry::PendingAgentInvocation(RawPendingAgentInvocationParameters {
                 not_before: not_before.map(Into::into),
@@ -752,6 +755,7 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                     .into_iter()
                     .map(span_data_to_proto)
                     .collect(),
+                ancestors: Some(ancestors.as_ref().into()),
             }),
             OplogEntry::PendingUpdate {
                 timestamp: _,
@@ -1414,6 +1418,8 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                     wallet_pin: Box::new(invocation_wallet_pin_from_proto(
                         p.wallet_pin.ok_or("Missing wallet_pin")?,
                     )?),
+
+                    ancestors: Box::new(p.ancestors.ok_or("Missing ancestors")?.try_into()?),
                 })
             }
             Entry::AgentInvocationReturned(p) => Ok(OplogEntry::AgentInvocationReturned {
@@ -1528,6 +1534,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                     trace_id,
                     trace_states: p.trace_states,
                     invocation_context,
+                    ancestors: Box::new(p.ancestors.ok_or("Missing ancestors")?.try_into()?),
                 })
             }
             Entry::PendingUpdate(p) => {
@@ -2025,6 +2032,7 @@ fn create_request_to_proto(
         trace_id,
         trace_states,
         invocation_context,
+        ancestors,
     } = value;
     golem_api_grpc::proto::golem::worker::RawCreateRequest {
         kind: match kind {
@@ -2041,6 +2049,7 @@ fn create_request_to_proto(
             .into_iter()
             .map(span_data_to_proto)
             .collect(),
+        ancestors: Some((&ancestors).into()),
     }
 }
 
@@ -2071,6 +2080,10 @@ fn create_request_from_proto(
             .into_iter()
             .map(span_data_from_proto)
             .collect::<Result<Vec<_>, _>>()?,
+        ancestors: value
+            .ancestors
+            .ok_or("Missing create request ancestors")?
+            .try_into()?,
     })
 }
 

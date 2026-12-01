@@ -18,6 +18,7 @@ use golem_common::model::InvocationId;
 
 use crate::worker::*;
 
+use golem_common::base_model::InvocationAncestors;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::{IdempotencyKey, ScheduleId, ScheduledAction};
 
@@ -489,6 +490,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             stdout,
             stderr,
             activation,
+            ancestors: Default::default(),
             invocation_context,
             caller,
             scope_card,
@@ -1307,6 +1309,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 trace_id,
                 trace_states,
                 invocation_context,
+                ancestors,
                 ..
             } => {
                 let operation = *operation;
@@ -1326,8 +1329,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     trace_states,
                     invocation_context,
                 );
-                let invocation =
-                    AgentInvocation::from_parts(idempotency_key, agent_payload, invocation_context);
+                let invocation = AgentInvocation::from_parts(
+                    idempotency_key,
+                    agent_payload,
+                    invocation_context,
+                    *ancestors,
+                );
                 Ok(HydratedInvocation {
                     invocation,
                     operation,
@@ -1377,7 +1384,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         invocation: AgentInvocation,
         not_before: Option<Timestamp>,
     ) -> Result<(Option<InvocationId>, OplogEntry), WorkerExecutorError> {
-        let (semantic_key, idempotency_key, invocation_payload, invocation_context) =
+        let (semantic_key, idempotency_key, invocation_payload, invocation_context, ancestors) =
             into_pending_invocation_parts(invocation);
         let invocation_context = invocation_context
             .limit_depth(self.deps.config().limits.max_invocation_context_stack_depth);
@@ -1400,6 +1407,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 invocation_context.trace_id,
                 invocation_context.trace_states,
                 invocation_context_spans,
+                Box::new(ancestors),
             ),
         ))
     }
@@ -2034,14 +2042,16 @@ pub(in crate::worker) fn into_pending_invocation_parts(
     InvocationId,
     AgentInvocationPayload,
     InvocationContextStack,
+    InvocationAncestors,
 ) {
     let semantic_idempotency_key = invocation.idempotency_key().cloned();
-    let (storage_idempotency_key, payload, invocation_context) = invocation.into_parts();
+    let (storage_idempotency_key, payload, invocation_context, ancestors) = invocation.into_parts();
     (
         semantic_idempotency_key,
         storage_idempotency_key,
         payload,
         invocation_context,
+        ancestors,
     )
 }
 
