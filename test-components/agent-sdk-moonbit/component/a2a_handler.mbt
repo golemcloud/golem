@@ -16,7 +16,7 @@ pub(all) enum HandlerError {
 #derive.a2a(handler="on_message", accepts("text/plain"), produces("text/plain", "application/json"), skill(id="echo", name="Echo", tags("test"), examples("hello")))
 struct MoonBitA2aHandler {
   name : String
-  mut handled : UInt
+  mut handled : UInt32
 }
 
 ///|
@@ -54,7 +54,7 @@ pub fn MoonBitA2aHandler::updates(
   @schema.AgentStream::produce(async fn(writer) {
     for i = 0U; i < count; i = i + 1U {
       if delay_ms != 0 {
-        @clock.wait_for(delay_ms * 1000000)
+        @monotonicClock.wait_for(delay_ms * 1000000)
       }
       let update = @multimodal.TaskUpdate::progress([
         @multimodal.Part::text("step-\{i}"),
