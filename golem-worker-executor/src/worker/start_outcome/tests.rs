@@ -2211,7 +2211,6 @@ fn host_call(function_name: &str, request: Option<&str>) -> ReplayStep {
         parent_start_index: None,
         invocation_id: None,
         observational_owner: None,
-        driver: None,
         carries_request: true,
         request: request
             .map(|request| Box::new(request.to_string().into_typed_schema_value().unwrap())),
@@ -2588,6 +2587,7 @@ async fn an_unreadable_replayed_invocation_payload_keeps_an_automatic_update_pen
             crate::durable_host::tool::operation::OwnerToolOperations::new(),
             horizon,
             None,
+            crate::durable_host::replay_state::ReplayOverlap::SERIAL,
         )
         .await
         .unwrap();

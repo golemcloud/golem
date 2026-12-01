@@ -550,8 +550,8 @@ pub(crate) async fn cancel_dropped_durable_input_initiation<Ctx: WorkerCtx>(
         .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))
 }
 
-/// Waits for the natural end of replay and for an invocation that drives the live work
-/// ([`ReplayState::await_driving_invocation`]), and switches the Store to live there, so a
+/// Waits for the natural end of replay and for an invocation that the recorded history did not
+/// close ([`ReplayState::await_unclosed_invocation`]), and switches the Store to live there, so a
 /// guest drop whose cancellation the recorded run never persisted can record it live.
 pub(crate) async fn continue_live_at_natural_tail_end_access<T, D, Ctx>(
     store: &(impl DurableAccess<T, D> + ?Sized),
@@ -571,7 +571,7 @@ where
     loop {
         replay.await_natural_tail_end(Some(activity)).await?;
         if primary {
-            replay.await_driving_invocation(activity).await;
+            replay.await_unclosed_invocation(activity).await;
         }
         let transition = store.with(|mut access| {
             get_ctx(access.data_mut())
@@ -887,6 +887,7 @@ pub(super) mod tests {
             timestamp: Timestamp::now_utc(),
             entity_parent_start_index: None,
             name: "test-policy".to_string(),
+            invocation_id: None,
         }
     }
 
@@ -917,6 +918,7 @@ pub(super) mod tests {
             crate::durable_host::tool::operation::OwnerToolOperations::new(),
             oplog.current_oplog_index().await,
             None,
+            crate::durable_host::replay_state::ReplayOverlap::SERIAL,
         )
         .await
         .unwrap();
@@ -966,7 +968,6 @@ pub(super) mod tests {
                 function_name: golem_common::model::oplog::host_functions::P3HttpClientSend::HOST_FUNCTION_NAME,
                 invocation_id: None,
                 observational_owner: None,
-                driver: None,
                 request: Some(OplogPayload::Inline(Box::new(golem_common::model::oplog::HostRequestNoInput {}.into()))),
                 durable_function_type: DurableFunctionType::WriteRemote,
                 span_started: None,
@@ -1099,7 +1100,6 @@ pub(super) mod tests {
                 timestamp: Timestamp::now_utc(),
                 parent_start_index: None,
                 observational_owner: None,
-                driver: None,
                 function_name: other_name.clone(),
                 invocation_id: None,
                 request: Some(OplogPayload::Inline(Box::new(

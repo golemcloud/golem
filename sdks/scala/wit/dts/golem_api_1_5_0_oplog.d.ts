@@ -186,11 +186,6 @@ declare module 'golem:api/oplog@1.5.0' {
    * variants for the payload shapes.
    * `denial` is the reason the host denied the call before it ran. A denied
    * call never runs its operation, and its `end` holds the denied response.
-   * `driver` is the oplog index of the agent invocation whose settlement waits
-   * for this call. It is present in two cases: a store task that records after
-   * its spawning invocation closed records the invocation that resumed it, and
-   * agent-level work recorded while an invocation runs records that invocation,
-   * even when the call's invocation id is anchored at the same invocation.
    */
   export type StartParameters = {
     timestamp: Datetime;
@@ -198,7 +193,6 @@ declare module 'golem:api/oplog@1.5.0' {
     functionName: string;
     invocationId?: DurableInvocationId;
     observationalOwner?: OplogIndex;
-    driver?: OplogIndex;
     request?: TypedSchemaValue;
     durableFunctionType: WrappedFunctionType;
     spanStarted?: SpanStarted;
@@ -263,6 +257,18 @@ declare module 'golem:api/oplog@1.5.0' {
   export type CompletionDeliveredParameters = {
     timestamp: Datetime;
     startIndex: OplogIndex;
+  };
+  /**
+   * Parameters of a `filesystem-ordering-point` entry: the ordering point `point` of the
+   * filesystem operation anchored at the `start` at `anchor` (its effect on the agent's
+   * shared filesystem, or the delivery of its result) took place here. No file data is
+   * recorded; replay runs the ordering point at this position, so effects on the shared
+   * filesystem keep their recorded order across overlapping invocations.
+   */
+  export type FilesystemOrderingPointParameters = {
+    timestamp: Datetime;
+    anchor: OplogIndex;
+    point: bigint;
   };
   export type LocalSpanData = {
     spanId: SpanId;
@@ -344,6 +350,8 @@ declare module 'golem:api/oplog@1.5.0' {
    */
   export type SetRetryPolicyParameters = {
     timestamp: Datetime;
+    /** The durable invocation id of the guest import that made the change */
+    invocationId?: DurableInvocationId;
     policy: NamedRetryPolicy;
   };
   /**
@@ -351,6 +359,8 @@ declare module 'golem:api/oplog@1.5.0' {
    */
   export type RemoveRetryPolicyParameters = {
     timestamp: Datetime;
+    /** The durable invocation id of the guest import that made the change */
+    invocationId?: DurableInvocationId;
     name: string;
   };
   export type QueuedCardEventInstall = {
@@ -712,8 +722,6 @@ declare module 'golem:api/oplog@1.5.0' {
     parentStartIndex?: OplogIndex;
     invocationId?: DurableInvocationId;
     observationalOwner?: OplogIndex;
-    /** The invocation that drives the call when it is not the invocation the call belongs to */
-    driver?: OplogIndex;
     /** Whether the call carries a request: true for a durable call, false for a durable scope */
     carriesRequest: boolean;
     /** The request of the call, when it is known */
@@ -744,7 +752,7 @@ declare module 'golem:api/oplog@1.5.0' {
   /**
    * An identity field of a recorded `Start`, which a replayed host call must match
    */
-  export type StartIdentityField = "function-name" | "function-type" | "invocation-id" | "observational-owner" | "request-presence" | "parent" | "driver";
+  export type StartIdentityField = "function-name" | "function-type" | "invocation-id" | "observational-owner" | "request-presence" | "parent";
   /**
    * The first entry at which a replay did not reproduce the recorded execution
    */
@@ -1095,7 +1103,6 @@ declare module 'golem:api/oplog@1.5.0' {
     functionName: string;
     invocationId?: DurableInvocationId;
     observationalOwner?: OplogIndex;
-    driver?: OplogIndex;
     request?: OplogPayload;
     durableFunctionType: WrappedFunctionType;
     spanStarted?: SpanStarted;
@@ -1122,6 +1129,11 @@ declare module 'golem:api/oplog@1.5.0' {
   export type RawCompletionDeliveredParameters = {
     timestamp: Datetime;
     startIndex: OplogIndex;
+  };
+  export type RawFilesystemOrderingPointParameters = {
+    timestamp: Datetime;
+    anchor: OplogIndex;
+    point: bigint;
   };
   /**
    * Parameters for a host-stream-frame oplog entry, with the frame payload in raw
@@ -1699,6 +1711,11 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'span-closed'
     val: RawSpanClosedParameters
+  } |
+  /** An ordering point of a filesystem operation took place at this point in the recorded execution */
+  {
+    tag: 'filesystem-ordering-point'
+    val: RawFilesystemOrderingPointParameters
   };
   export type PublicOplogEntry =
   /** The initial agent oplog entry */
@@ -1991,6 +2008,11 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'span-closed'
     val: SpanClosedParameters
+  } |
+  /** An ordering point of a filesystem operation took place at this point in the recorded execution */
+  {
+    tag: 'filesystem-ordering-point'
+    val: FilesystemOrderingPointParameters
   };
   export type OplogReadError =
   {

@@ -286,7 +286,6 @@ fn tool_call_start(request: OplogPayload<HostRequest>) -> OplogEntry {
         function_name: HostFunctionName::Custom("golem::entity::invoke".to_string()),
         invocation_id: None,
         observational_owner: None,
-        driver: None,
         request: Some(request),
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,

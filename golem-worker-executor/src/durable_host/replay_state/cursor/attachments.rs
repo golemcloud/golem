@@ -586,7 +586,6 @@ mod read_error_tests {
                     function_name: HostFunctionName::GolemToolOutputWrite,
                     invocation_id: None,
                     observational_owner: None,
-                    driver: None,
                     request: Some(OplogPayload::Inline(Box::new(request.into()))),
                     durable_function_type: DurableFunctionType::ReadLocal,
                     span_started: None,
@@ -613,6 +612,7 @@ mod read_error_tests {
                         logical_invocation: uuid::Uuid::from_u128(4).into(),
                         observation: StreamConsumerObservation::Guest {
                             parent_start_index: None,
+                            invocation: None,
                         },
                         ordinal: 0,
                         read_attempt_ordinal: 2,
@@ -637,6 +637,7 @@ mod read_error_tests {
             crate::durable_host::tool::operation::OwnerToolOperations::new(),
             oplog.current_oplog_index().await,
             None,
+            crate::durable_host::replay_state::ReplayOverlap::SERIAL,
         )
         .await
         .unwrap();

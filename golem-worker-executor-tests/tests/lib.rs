@@ -62,6 +62,7 @@ pub mod key_value_storage;
 pub mod keyvalue;
 pub mod mcp_stdout;
 pub mod namespace_routed_key_value_storage;
+pub mod non_serial;
 pub mod observability;
 pub mod oplog_archive_schedule;
 pub mod oplog_blob_archive;

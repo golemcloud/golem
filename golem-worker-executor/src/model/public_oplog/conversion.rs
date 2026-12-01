@@ -378,7 +378,6 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 function_name,
                 invocation_id,
                 observational_owner,
-                driver,
                 request,
                 durable_function_type,
                 span_started,
@@ -404,7 +403,6 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     function_name: function_name.to_string(),
                     invocation_id,
                     observational_owner,
-                    driver,
                     request: request_value,
                     durable_function_type: durable_function_type.into(),
                     span_started: span_started.map(|span| public_span_started(*span)),
@@ -501,6 +499,17 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 CompletionDeliveredParams {
                     timestamp,
                     start_index,
+                },
+            )),
+            OplogEntry::FilesystemOrderingPoint {
+                timestamp,
+                anchor,
+                point,
+            } => Ok(PublicOplogEntry::FilesystemOrderingPoint(
+                FilesystemOrderingPointParams {
+                    timestamp,
+                    anchor,
+                    point,
                 },
             )),
             OplogEntry::AgentInvocationStarted {
@@ -1121,15 +1130,26 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 ))
             }
             OplogEntry::SetRetryPolicy {
-                timestamp, policy, ..
+                timestamp,
+                invocation_id,
+                policy,
+                ..
             } => Ok(PublicOplogEntry::SetRetryPolicy(SetRetryPolicyParams {
                 timestamp,
+                invocation_id,
                 policy: (*policy).into(),
             })),
             OplogEntry::RemoveRetryPolicy {
-                timestamp, name, ..
+                timestamp,
+                invocation_id,
+                name,
+                ..
             } => Ok(PublicOplogEntry::RemoveRetryPolicy(
-                RemoveRetryPolicyParams { timestamp, name },
+                RemoveRetryPolicyParams {
+                    timestamp,
+                    invocation_id,
+                    name,
+                },
             )),
             OplogEntry::CardRevoked {
                 timestamp,

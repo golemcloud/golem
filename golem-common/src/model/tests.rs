@@ -2135,7 +2135,31 @@ fn agent_status_record_agent_mode_is_not_serialized() {
             updated_millis: 1200,
             credit_millis: Some(900),
         },
-        settling_invocation: Some(invocation_id(11)),
+        running: {
+            let mut running = crate::model::RunningInvocations::default();
+            let request = |index| crate::model::InvocationRequestRef {
+                index: OplogIndex::from_u64(index),
+                accepted_at: crate::model::Timestamp::from(1_000),
+                operation: None,
+            };
+            running.start(
+                invocation_id(11),
+                request(3),
+                crate::model::Timestamp::from(1_100),
+            );
+            running.start(
+                invocation_id(12),
+                request(4),
+                crate::model::Timestamp::from(1_200),
+            );
+            running.end(&invocation_id(11), Some(result_at(5)));
+            running.record_change(
+                &invocation_id(12),
+                OplogIndex::from_u64(6),
+                crate::model::Timestamp::from(1_300),
+            );
+            running
+        },
         agent_mode: AgentMode::Ephemeral,
         ..AgentStatusRecord::default()
     };

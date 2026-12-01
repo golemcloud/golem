@@ -596,6 +596,7 @@ object SchemaRefSpec extends ZIOSpecDefault {
         "",
         "scala",
         AgentMode.Durable,
+        true,
         SchemaRef(graph),
         Nil,
         List(

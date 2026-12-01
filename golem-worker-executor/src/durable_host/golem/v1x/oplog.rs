@@ -294,6 +294,7 @@ fn without_installation_parameters(mut entry: PublicOplogEntry) -> PublicOplogEn
         | PublicOplogEntry::Error(_)
         | PublicOplogEntry::Exited(_)
         | PublicOplogEntry::FailedUpdate(_)
+        | PublicOplogEntry::FilesystemOrderingPoint(_)
         | PublicOplogEntry::GrowMemory(_)
         | PublicOplogEntry::HostStreamFrame(_)
         | PublicOplogEntry::Interrupted(_)

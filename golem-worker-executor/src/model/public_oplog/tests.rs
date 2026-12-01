@@ -116,6 +116,7 @@ fn tool_attachment_read_contract_roundtrips() {
             logical_invocation: uuid::Uuid::new_v4().into(),
             observation: StreamConsumerObservation::Guest {
                 parent_start_index: Some(OplogIndex::from_u64(8)),
+                invocation: None,
             },
             ordinal: 1,
             read_attempt_ordinal: 4,
@@ -1359,6 +1360,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
     let agent_entry = oplog
         .add(OplogEntry::remove_retry_policy(
             None,
+            None,
             "test-policy".to_string(),
         ))
         .await
@@ -1370,7 +1372,6 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             function_name: HostFunctionName::Custom("agent-custom-owner".to_string()),
             invocation_id: None,
             observational_owner: None,
-            driver: None,
             request: None,
             durable_function_type: DurableFunctionType::WriteLocal,
             span_started: None,
@@ -1398,7 +1399,6 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             function_name: HostFunctionName::GolemEntityInvoke,
             invocation_id: None,
             observational_owner: None,
-            driver: None,
             request: Some(OplogPayload::Inline(Box::new(middleware_request))),
             durable_function_type: DurableFunctionType::WriteLocal,
             span_started: None,
@@ -1409,6 +1409,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
 
     let interleaved_agent_entry = oplog
         .add(OplogEntry::remove_retry_policy(
+            None,
             None,
             "test-policy".to_string(),
         ))
@@ -1425,7 +1426,6 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             function_name: HostFunctionName::Custom("entity-child".to_string()),
             invocation_id: None,
             observational_owner: None,
-            driver: None,
             request: Some(OplogPayload::Inline(Box::new(HostRequestNoInput {}.into()))),
             durable_function_type: DurableFunctionType::ReadLocal,
             span_started: None,
@@ -1479,7 +1479,6 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             function_name: HostFunctionName::GolemEntityInvoke,
             invocation_id: None,
             observational_owner: None,
-            driver: None,
             request: Some(OplogPayload::Inline(Box::new(tool_request))),
             durable_function_type: DurableFunctionType::WriteLocal,
             span_started: Some(Box::new(SpanStarted {
@@ -1512,6 +1511,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
     let entity_marker = oplog
         .add(OplogEntry::remove_retry_policy(
             Some(tool_start),
+            None,
             "test-policy".to_string(),
         ))
         .await
@@ -1584,7 +1584,6 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             function_name: HostFunctionName::Custom("observational-call".to_string()),
             invocation_id: None,
             observational_owner: Some(observational_owner),
-            driver: None,
             request: None,
             durable_function_type: DurableFunctionType::ReadLocal,
             span_started: None,
@@ -1621,7 +1620,6 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             function_name: HostFunctionName::Custom("transaction".to_string()),
             invocation_id: None,
             observational_owner: None,
-            driver: None,
             request: None,
             durable_function_type: DurableFunctionType::WriteRemote,
             span_started: None,
@@ -1698,7 +1696,6 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             function_name: HostFunctionName::GolemToolInvocationRejected,
             invocation_id: None,
             observational_owner: None,
-            driver: None,
             request: Some(OplogPayload::Inline(Box::new(rejected_request))),
             durable_function_type: DurableFunctionType::WriteLocal,
             span_started: None,
@@ -2013,7 +2010,6 @@ async fn explicit_entity_attribution_rejects_non_start_and_non_entity_anchors() 
             function_name: HostFunctionName::Custom("not-an-entity".to_string()),
             invocation_id: None,
             observational_owner: None,
-            driver: None,
             request: None,
             durable_function_type: DurableFunctionType::WriteLocal,
             span_started: None,
@@ -2035,7 +2031,6 @@ async fn explicit_entity_attribution_rejects_non_start_and_non_entity_anchors() 
             function_name: HostFunctionName::GolemEntityInvoke,
             invocation_id: None,
             observational_owner: None,
-            driver: None,
             request: Some(OplogPayload::Inline(Box::new(entity_request))),
             durable_function_type: DurableFunctionType::WriteLocal,
             span_started: None,
@@ -2046,6 +2041,7 @@ async fn explicit_entity_attribution_rejects_non_start_and_non_entity_anchors() 
     let valid = oplog
         .add(OplogEntry::remove_retry_policy(
             Some(entity_start),
+            None,
             "test-policy".to_string(),
         ))
         .await
@@ -2053,6 +2049,7 @@ async fn explicit_entity_attribution_rejects_non_start_and_non_entity_anchors() 
     let invalid_non_start = oplog
         .add(OplogEntry::remove_retry_policy(
             Some(non_start),
+            None,
             "test-policy".to_string(),
         ))
         .await
@@ -2060,6 +2057,7 @@ async fn explicit_entity_attribution_rejects_non_start_and_non_entity_anchors() 
     let invalid_non_entity = oplog
         .add(OplogEntry::remove_retry_policy(
             Some(non_entity_start),
+            None,
             "test-policy".to_string(),
         ))
         .await
@@ -2426,7 +2424,6 @@ async fn p3_payloads_render_through_public_oplog_api_and_wit() {
             function_name: HostFunctionName::P3HttpClientConsumeBodyChunk,
             invocation_id: None,
             observational_owner: None,
-            driver: None,
             request: Some(cancelled_request_payload),
             durable_function_type: DurableFunctionType::WriteRemote,
             span_started: None,
@@ -2756,7 +2753,6 @@ async fn referring_host_responses_resolve_the_journal_and_keep_the_public_shape(
                 },
                 invocation_id: None,
                 observational_owner: None,
-                driver: None,
                 request: None,
                 durable_function_type: DurableFunctionType::WriteRemote,
                 span_started: None,
@@ -3004,7 +3000,6 @@ async fn remote_public_projection_matches_inline_for_nested_rpc_and_custom_error
                     },
                     invocation_id: None,
                     observational_owner: None,
-                    driver: None,
                     request: None,
                     durable_function_type: DurableFunctionType::WriteRemote,
                     span_started: None,
@@ -4724,7 +4719,6 @@ async fn the_public_enrich_request_holds_no_raw_entries() {
             durable_function_type: DurableFunctionType::ReadLocal,
             span_started: None,
             denial: None,
-            driver: None,
         })
         .await
         .unwrap();

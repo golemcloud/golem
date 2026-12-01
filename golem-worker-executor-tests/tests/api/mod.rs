@@ -666,6 +666,48 @@ async fn wait_for_invocation_pair(
     .map_err(|_| anyhow!("timed out waiting for the pending invocation to finish"))?
 }
 
+/// Waits until the agent waits for the promise it created last, as
+/// `Counter.increment_after_promise` and a blocking `ConstructorProbe` constructor do, and
+/// returns the ID of that promise.
+async fn wait_for_promise_wait(
+    executor: &TestWorkerExecutor,
+    worker_id: &AgentId,
+) -> anyhow::Result<golem_common::model::PromiseId> {
+    let owned = OwnedAgentId::new(executor.context.default_environment_id, worker_id);
+    let created_at = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            // A waiting guest can hold a buffered Start; oplog reads only see commits.
+            executor.commit_oplog(worker_id).await?;
+            let oplog = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
+            let created = oplog.iter().rev().find_map(|entry| match &entry.entry {
+                PublicOplogEntry::Start(parameters)
+                    if parameters.function_name == "golem::api::create_promise" =>
+                {
+                    Some((entry.oplog_index, parameters.parent_start_index))
+                }
+                _ => None,
+            });
+            if let Some((created_at, parent)) = created
+                && oplog.iter().any(|entry| {
+                    entry.oplog_index > created_at
+                        && matches!(
+                            &entry.entry,
+                            PublicOplogEntry::Start(parameters)
+                                if parameters.function_name == "golem::api::get_promise_result"
+                                    && parameters.parent_start_index == parent
+                        )
+                })
+            {
+                return Ok::<_, anyhow::Error>(created_at);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow!("timed out waiting for the invocation to wait for its promise"))??;
+    executor.promise_id(&owned, created_at).await
+}
+
 inherit_test_dep!(
     #[tagged_as("agent_rpc")]
     PrecompiledComponent
@@ -1331,12 +1373,13 @@ async fn ephemeral_reads_after_a_delete_failed_before_removing_state_keep_the_de
     Ok(())
 }
 
-/// A read, listing or wallet read that waits behind guest work when a delete claims the agent
-/// answers as for a missing agent, not with the deletion's failure.
+/// A wallet read that waits behind guest work when a delete claims the agent answers as for a
+/// missing agent, not with the deletion's failure. A file read and a listing do not wait behind the
+/// guest work, and answer the same way once the delete claimed the agent.
 #[test]
 #[tracing::instrument]
 #[timeout("4m")]
-async fn reads_waiting_behind_guest_work_when_a_delete_starts_find_no_agent(
+async fn a_wallet_read_waiting_behind_guest_work_when_a_delete_starts_finds_no_agent(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     _tracing: &Tracing,
@@ -1348,6 +1391,7 @@ async fn reads_waiting_behind_guest_work_when_a_delete_starts_find_no_agent(
     use golem_api_grpc::proto::golem::workerexecutor::v1::{
         GetAgentWalletRequest, get_agent_wallet_response,
     };
+    use golem_common::model::agent::AgentFileSystemNodeKind;
     use golem_common::model::oplog::PublicAgentInvocation;
 
     let context = TestContext::new(last_unique_id);
@@ -1396,16 +1440,26 @@ async fn reads_waiting_behind_guest_work_when_a_delete_starts_find_no_agent(
     })
     .await?;
 
-    let read = tokio::spawn({
-        let executor = executor.clone();
-        let agent = agent.clone();
-        async move { assert_read_agent_not_found(&executor, &agent, "/a.txt").await }
-    });
-    let listing = tokio::spawn({
-        let executor = executor.clone();
-        let agent = agent.clone();
-        async move { file_system_node_is_not_found(&executor, &agent, "/").await }
-    });
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            executor.get_file_contents(&agent, "/a.txt")
+        )
+        .await??
+        .as_ref(),
+        b"abc"
+    );
+    let listing = tokio::time::timeout(
+        Duration::from_secs(10),
+        executor.get_file_system_node(&agent, "/"),
+    )
+    .await??;
+    assert!(
+        listing
+            .iter()
+            .any(|node| node.name == "a.txt" && node.kind == AgentFileSystemNodeKind::File),
+        "{listing:?}"
+    );
     let wallet = tokio::spawn({
         let executor = executor.clone();
         let agent = agent.clone();
@@ -1429,20 +1483,20 @@ async fn reads_waiting_behind_guest_work_when_a_delete_starts_find_no_agent(
         .await
         .expect("the agent is resident");
     tokio::time::timeout(Duration::from_secs(10), async {
-        while worker.queued_command_count_for_test().await < 3 {
+        while worker.queued_command_count_for_test().await < 1 {
             tokio::task::yield_now().await;
         }
     })
     .await?;
     assert!(
-        !read.is_finished() && !listing.is_finished() && !wallet.is_finished(),
-        "the reads must wait behind the blocking invocation"
+        !wallet.is_finished(),
+        "the wallet read must wait behind the blocking invocation"
     );
 
     executor.delete_worker(&agent).await?;
 
-    read.await??;
-    assert!(listing.await??);
+    assert_read_agent_not_found(&executor, &agent, "/a.txt").await?;
+    assert!(file_system_node_is_not_found(&executor, &agent, "/").await?);
     let wallet = wallet.await??.into_inner();
     let Some(get_agent_wallet_response::Result::Failure(error)) = wallet.result else {
         panic!("expected a wallet failure, got {:?}", wallet.result);

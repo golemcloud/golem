@@ -730,6 +730,7 @@ impl DurableStreamStore {
                 .await
         })
         .await
+        .inspect(|_| self.wake_for_input())
     }
 
     /// Resolves an attached source offset to its committed producer sequence.

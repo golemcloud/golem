@@ -483,8 +483,9 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
             RawDeactivatePluginParameters, RawDropResourceParameters,
             RawDurableStreamRecordParameters, RawEndParameters, RawEnvVar, RawErrorParameters,
             RawFailedSnapshotAssistedUpdateDetails, RawFailedUpdateParameters,
-            RawGrowMemoryParameters, RawHostStreamFrameParameters, RawJumpParameters,
-            RawLogParameters, RawOplogProcessorCheckpointParameters, RawOplogRegion,
+            RawFilesystemOrderingPointParameters, RawGrowMemoryParameters,
+            RawHostStreamFrameParameters, RawJumpParameters, RawLogParameters,
+            RawOplogProcessorCheckpointParameters, RawOplogRegion,
             RawPendingAgentInvocationParameters, RawPendingUpdateParameters,
             RawRemoteTransactionParameters, RawRemoveRetryPolicyParameters, RawResourceTypeId,
             RawRevertParameters, RawSetRetryPolicyParameters, RawSnapshotAssistedUpdateDetails,
@@ -562,7 +563,6 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 function_name,
                 invocation_id,
                 observational_owner,
-                driver,
                 request,
                 durable_function_type,
                 span_started,
@@ -573,7 +573,6 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 function_name: function_name.to_string(),
                 invocation_id: invocation_id.map(Into::into),
                 observational_owner: observational_owner.map(|id| id.as_u64()),
-                driver: driver.map(|id| id.as_u64()),
                 request: request.map(oplog_payload_to_proto).transpose()?,
                 durable_function_type: Some(durable_function_type_to_proto(durable_function_type)),
                 span_started: span_started.map(|span| raw_span_started_to_proto(*span)),
@@ -611,6 +610,12 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
             OplogEntry::CompletionDelivered { start_index, .. } => {
                 Entry::CompletionDelivered(RawCompletionDeliveredParameters {
                     start_index: start_index.as_u64(),
+                })
+            }
+            OplogEntry::FilesystemOrderingPoint { anchor, point, .. } => {
+                Entry::FilesystemOrderingPoint(RawFilesystemOrderingPointParameters {
+                    anchor: anchor.as_u64(),
+                    point,
                 })
             }
             OplogEntry::AgentInvocationStarted {
@@ -944,14 +949,22 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 last_batch_start: last_batch_start.into(),
                 delivery,
             }),
-            OplogEntry::SetRetryPolicy { policy, .. } => {
-                Entry::SetRetryPolicy(RawSetRetryPolicyParameters {
-                    policy: Some((*policy).into()),
-                })
-            }
-            OplogEntry::RemoveRetryPolicy { name, .. } => {
-                Entry::RemoveRetryPolicy(RawRemoveRetryPolicyParameters { name })
-            }
+            OplogEntry::SetRetryPolicy {
+                policy,
+                invocation_id,
+                ..
+            } => Entry::SetRetryPolicy(RawSetRetryPolicyParameters {
+                policy: Some((*policy).into()),
+                invocation_id: invocation_id.map(Into::into),
+            }),
+            OplogEntry::RemoveRetryPolicy {
+                name,
+                invocation_id,
+                ..
+            } => Entry::RemoveRetryPolicy(RawRemoveRetryPolicyParameters {
+                name,
+                invocation_id: invocation_id.map(Into::into),
+            }),
             OplogEntry::CardRevoked {
                 timestamp,
                 queued_event_index,
@@ -1270,7 +1283,6 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                     observational_owner: p
                         .observational_owner
                         .map(crate::base_model::OplogIndex::from_u64),
-                    driver: p.driver.map(crate::base_model::OplogIndex::from_u64),
                     request,
                     durable_function_type,
                     span_started: p
@@ -1317,6 +1329,11 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
             Entry::CompletionDelivered(p) => Ok(OplogEntry::CompletionDelivered {
                 timestamp,
                 start_index: crate::base_model::OplogIndex::from_u64(p.start_index),
+            }),
+            Entry::FilesystemOrderingPoint(p) => Ok(OplogEntry::FilesystemOrderingPoint {
+                timestamp,
+                anchor: crate::base_model::OplogIndex::from_u64(p.anchor),
+                point: p.point,
             }),
             Entry::AgentInvocationStarted(p) => {
                 let invocation_id = p.invocation_id.ok_or("Missing invocation_id")?.into();
@@ -1700,12 +1717,14 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                 Ok(OplogEntry::SetRetryPolicy {
                     timestamp,
                     entity_parent_start_index,
+                    invocation_id: p.invocation_id.map(Into::into),
                     policy: Box::new(policy),
                 })
             }
             Entry::RemoveRetryPolicy(p) => Ok(OplogEntry::RemoveRetryPolicy {
                 timestamp,
                 entity_parent_start_index,
+                invocation_id: p.invocation_id.map(Into::into),
                 name: p.name,
             }),
             Entry::CardRevoked(p) => Ok(OplogEntry::CardRevoked {

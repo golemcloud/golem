@@ -14,10 +14,10 @@
 
 use super::state::TerminalSelection;
 use super::{
-    Arc, CancellationEffect, EntityInvocationId, LaneOwnership, Ordering, OwnerFailureCleanupOwner,
+    Arc, CancellationEffect, EntityInvocationId, Ordering, OwnerFailureCleanupOwner,
     OwnerFailureCleanupToken, OwnerFailureWinner, OwnerToolOperation, OwnerToolOperationContext,
     ProvisionalOwnerToolOperation, SerializableToolOperationTerminal, TerminalResolution,
-    ToolOperationWinner, TrapType, WorkerExecutorError, drain_lane_ownerships, watch,
+    ToolOperationWinner, TrapType, WorkerExecutorError, watch,
 };
 
 impl ProvisionalOwnerToolOperation {
@@ -93,7 +93,6 @@ impl Drop for OwnerToolOperation {
         let mut state = self.owner.state.lock().unwrap();
         let removable = state.operations.get(&self.id).is_some_and(|operation| {
             operation.state.winner().is_terminal()
-                && matches!(operation.state.lane(), LaneOwnership::None)
                 && operation.lease.handles.load(Ordering::Acquire) == 0
         });
         if removable {
@@ -399,27 +398,8 @@ impl OwnerToolOperation {
         }
         self.owner.changed.notify_waiters();
         // The durable terminal already chose the result. Cleanup must not elect against
-        // its own selecting state, but it still owns the lane until parent preparation
-        // completes. On failure the owner-failure cleanup drains that lane instead.
+        // its own selecting state.
         cleanup.await?;
-        let lane = {
-            let mut state = self.owner.state.lock().unwrap();
-            state
-                .operations
-                .get_mut(&self.id)
-                .map_or(LaneOwnership::None, |operation| {
-                    if terminal_committed {
-                        operation.state.take_lane_for_drain()
-                    } else {
-                        LaneOwnership::None
-                    }
-                })
-        };
-        drain_lane_ownerships(vec![lane]).await;
-        tracing::debug!(
-            operation_id = self.id,
-            "Drained tool terminal lane ownership"
-        );
         self.owner.changed.notify_waiters();
         Ok(())
     }
@@ -439,7 +419,7 @@ impl OwnerToolOperation {
     }
 
     pub(crate) async fn settle(self) -> Result<(), WorkerExecutorError> {
-        let lane = {
+        {
             let mut state = self.owner.state.lock().unwrap();
             let Some(operation) = state.operations.get_mut(&self.id) else {
                 return Ok(());
@@ -449,16 +429,13 @@ impl OwnerToolOperation {
                     "an owner tool operation can only settle after terminal selection",
                 ));
             }
-            let lane = operation.state.take_lane_for_drain();
             state.operations.remove(&self.id);
             #[cfg(test)]
             self.owner
                 .operation_removals
                 .fetch_add(1, Ordering::Relaxed);
-            lane
-        };
+        }
         self.owner.changed.notify_waiters();
-        drain_lane_ownerships(vec![lane]).await;
         tracing::debug!(operation_id = self.id, "Settled tool operation resources");
         Ok(())
     }
