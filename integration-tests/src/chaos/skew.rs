@@ -90,16 +90,12 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// One driver-versus-executor clock reading.
 ///
-/// The driver notes its own clock, invokes an agent, then reads back the
-/// timestamp the executor wrote on the oplog entry that invocation produced.
-/// `offsetMs` is `stamped - asked`, so a pod running half a minute behind
-/// reports about `-30000`.
-///
-/// The reading is not exact and does not need to be: it carries the invocation's
-/// own round trip, which is milliseconds against an offset of tens of seconds.
-/// What it has to distinguish is "the clock moved by roughly what we asked for"
-/// from "the clock never moved", and it separates those by three orders of
-/// magnitude.
+/// After `count` succeeds, the driver reads from the saved oplog index plus
+/// one. If the first returned entry has a readable stamp, `offset_ms` is
+/// `stamped_at - asked_at` in milliseconds. The entry can come from concurrent
+/// quota work, and its stamp can precede `asked_at` even if the clocks agree.
+/// The report compares group medians with a tolerance for variation in these
+/// readings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClockProbe {
@@ -463,8 +459,9 @@ pub async fn probe_clock(ctx: &WorkloadContext, agent: &str, group: Group) -> Cl
             }
         };
 
-    // Taken as late as possible, so the interval this reading has to absorb is
-    // the invocation alone rather than the invocation plus the read before it.
+    // Sample the driver clock after saving the index and before invoking `count`.
+    // Concurrent quota work after the saved index can stamp the first returned
+    // entry before this sample.
     let asked_at = jiff::Timestamp::now();
     let parsed = golem_common::agent_key!(QUOTA_COUNTER_AGENT, agent.to_string());
     if let Err(e) = tokio::time::timeout(

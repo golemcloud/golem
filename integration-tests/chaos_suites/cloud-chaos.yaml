@@ -1019,10 +1019,11 @@ scenarios:
       # A negative offset puts the faulted executor's wall clock behind the
       # driver's clock and can delay scheduled actions.
       injectedOffsetMs: -30000
-      # What the measured offset may be out by before the run is called one that
-      # injected nothing. Generous against the number it guards — the probe
-      # carries its own invocation round trip, which is milliseconds — and far
-      # enough below 30000 that a clock which never moved cannot pass.
+      # Allow the measured offset to differ from the configured offset by this
+      # many milliseconds. Probe readings vary with the timing of the first
+      # returned oplog entry, whose stamp can precede the driver's sample if it
+      # came from concurrent quota work. The tolerance is smaller than the
+      # configured skew, so a measured offset of zero is outside it.
       toleranceMs: 5000
       # How far above its own baseline the quota stream's p50 may still sit once
       # the clock is corrected. 150 rather than the 110 the relay scenario uses,
