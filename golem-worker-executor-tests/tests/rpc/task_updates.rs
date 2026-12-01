@@ -24,6 +24,14 @@ inherit_test_dep!(
     #[tagged_as("agent_sdk_rust")]
     PrecompiledComponent
 );
+inherit_test_dep!(
+    #[tagged_as("agent_sdk_moonbit")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("tool_streaming_scala")]
+    PrecompiledComponent
+);
 
 const PROGRESS_UPDATES: u32 = 6;
 const UPDATES_BEFORE_RESTART: usize = 2;
@@ -104,13 +112,47 @@ async fn task_updates_reach_the_caller_intact_across_an_executor_restart(
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_rust")] fixture: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
+    task_updates_across_a_restart(last_unique_id, deps, fixture, "A2aHandlerAgent").await
+}
+
+#[test]
+#[timeout("3 minutes")]
+async fn moonbit_task_updates_reach_the_caller_intact_across_an_executor_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("agent_sdk_moonbit")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    task_updates_across_a_restart(last_unique_id, deps, fixture, "MoonBitA2aHandler").await
+}
+
+#[test]
+#[timeout("3 minutes")]
+async fn scala_task_updates_reach_the_caller_intact_across_an_executor_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("tool_streaming_scala")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    task_updates_across_a_restart(last_unique_id, deps, fixture, "ScalaA2aHandler").await
+}
+
+/// Reads the first updates of `agent_type.updates`, restarts the executor
+/// while the producer still runs, and takes the invocation over from the last
+/// observed update. Every update must arrive once, in order.
+async fn task_updates_across_a_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    fixture: &PrecompiledComponent,
+    agent_type: &str,
+) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
     let component = executor
         .component_dep(&context.default_environment_id, fixture)
         .store()
         .await?;
-    let agent = agent_key!("A2aHandlerAgent", "task-updates");
+    let agent = agent_key!(agent_type, "task-updates");
     let worker = executor.start_agent(&component.id, agent).await?;
     let metadata = executor.get_worker_metadata(&worker).await?;
     let idempotency_key = IdempotencyKey::fresh();

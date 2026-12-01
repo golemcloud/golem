@@ -93,6 +93,14 @@ inherit_test_dep!(
     PrecompiledComponent
 );
 inherit_test_dep!(
+    #[tagged_as("agent_sdk_moonbit")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("tool_streaming_scala")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
     #[tagged_as("agent_rpc")]
     PrecompiledComponent
 );

@@ -79,6 +79,10 @@ inherit_test_dep!(
     PrecompiledComponent
 );
 inherit_test_dep!(
+    #[tagged_as("agent_sdk_moonbit")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
     #[tagged_as("agent_sdk_ts")]
     PrecompiledComponent
 );
@@ -203,6 +207,13 @@ fn a2a_message(text: &str) -> TypedSchemaValue {
     .unwrap()
 }
 
+/// The names an A2A handler fixture gives its agent type and methods.
+struct A2aHandlerNames {
+    agent_type: &'static str,
+    on_message: &'static str,
+    handled: &'static str,
+}
+
 #[test]
 #[timeout("2m")]
 async fn a2a_handler_rejection_completes_its_invocation_without_a_retry(
@@ -211,13 +222,77 @@ async fn a2a_handler_rejection_completes_its_invocation_without_a_retry(
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_rust")] fixture: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
+    a2a_handler_rejection(
+        last_unique_id,
+        deps,
+        fixture,
+        A2aHandlerNames {
+            agent_type: "A2aHandlerAgent",
+            on_message: "on_message",
+            handled: "handled",
+        },
+    )
+    .await
+}
+
+#[test]
+#[timeout("2m")]
+async fn moonbit_a2a_handler_rejection_completes_its_invocation_without_a_retry(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("agent_sdk_moonbit")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    a2a_handler_rejection(
+        last_unique_id,
+        deps,
+        fixture,
+        A2aHandlerNames {
+            agent_type: "MoonBitA2aHandler",
+            on_message: "on_message",
+            handled: "handled",
+        },
+    )
+    .await
+}
+
+#[test]
+#[timeout("2m")]
+async fn scala_a2a_handler_rejection_completes_its_invocation_without_a_retry(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("tool_streaming_scala")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    a2a_handler_rejection(
+        last_unique_id,
+        deps,
+        fixture,
+        A2aHandlerNames {
+            agent_type: "ScalaA2aHandler",
+            on_message: "onMessage",
+            handled: "handled",
+        },
+    )
+    .await
+}
+
+/// A rejection is the declared `rejected` error of a completed invocation: it
+/// starts no retry, the agent serves the next message, and lookup by the same
+/// idempotency key after a restart returns it without running the handler.
+async fn a2a_handler_rejection(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    fixture: &PrecompiledComponent,
+    names: A2aHandlerNames,
+) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let mut executor = start(deps, &context).await?;
     let component = executor
         .component_dep(&context.default_environment_id, fixture)
         .store()
         .await?;
-    let agent = agent_key!("A2aHandlerAgent", "rejection");
+    let agent = agent_key!(names.agent_type, "rejection");
     let worker = executor.start_agent(&component.id, agent.clone()).await?;
     let rejected = SchemaValue::Result(ResultValuePayload::Err {
         value: Some(Box::new(SchemaValue::Variant(VariantValuePayload {
@@ -234,7 +309,7 @@ async fn a2a_handler_rejection_completes_its_invocation_without_a_retry(
             &component,
             &agent,
             &key,
-            "on_message",
+            names.on_message,
             a2a_message("reject"),
         )
         .await?;
@@ -254,14 +329,14 @@ async fn a2a_handler_rejection_completes_its_invocation_without_a_retry(
     );
     assert_eq!(
         executor
-            .invoke_and_await_agent(&component, &agent, "handled", data_value!())
+            .invoke_and_await_agent(&component, &agent, names.handled, data_value!())
             .await?
             .into_typed::<u32>()?,
         0
     );
 
     let accepted = executor
-        .invoke_and_await_agent(&component, &agent, "on_message", a2a_message("hello"))
+        .invoke_and_await_agent(&component, &agent, names.on_message, a2a_message("hello"))
         .await?
         .into_return_value()
         .ok_or_else(|| anyhow::anyhow!("the handler returned no value"))?;
@@ -285,7 +360,7 @@ async fn a2a_handler_rejection_completes_its_invocation_without_a_retry(
             &component,
             &agent,
             &key,
-            "on_message",
+            names.on_message,
             a2a_message("reject"),
         )
         .await?;
