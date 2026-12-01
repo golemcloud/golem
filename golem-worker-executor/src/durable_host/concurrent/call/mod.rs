@@ -182,11 +182,6 @@ pub(super) struct BegunCallExecutionScope {
     /// Invocation id of the guest call, recorded in every `Start` of the call; see
     /// [`InvocationIdSource`].
     pub(super) invocation_id: Option<DurableInvocationId>,
-    /// The `AgentInvocationStarted` index of the invocation that drives the call when it is not
-    /// the invocation the call's records are numbered under: a store task of an earlier
-    /// invocation resumed by a later one. Recorded in the `Start` as its `driver`, and checked
-    /// against the recorded `driver` on replay.
-    pub(super) driver: Option<OplogIndex>,
     /// The entity logical position of the call's idempotency key. A Store-holding call takes it
     /// when it begins, in guest call order, so live execution and replay agree on it. `None`
     /// outside an entity Store with logical key positions, and for accessor calls.
@@ -637,17 +632,13 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 format!("Start with request at {}", self.start_idx),
             ));
         };
-        let request = ctx
-            .state
-            .oplog
-            .download_payload(request)
-            .await
-            .map_err(|error| {
-                WorkerExecutorError::runtime(format!(
-                    "failed to load durable call request at {}: {error}",
-                    self.start_idx
-                ))
-            })?;
+        let request = download_recorded_request(
+            &*ctx.state.oplog,
+            &ctx.state.owned_agent_id.agent_id,
+            self.start_idx,
+            request,
+        )
+        .await?;
         Pair::Req::try_from(request).map_err(|actual| {
             WorkerExecutorError::unexpected_oplog_entry(
                 self.start_idx,
@@ -669,7 +660,10 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         Ctx: WorkerCtx,
         Pair::Req: TryFrom<HostRequest, Error = String>,
     {
-        let oplog = store.with(|mut access| get_ctx(access.data_mut()).state.oplog.clone());
+        let (oplog, agent_id) = store.with(|mut access| {
+            let ctx = get_ctx(access.data_mut());
+            (ctx.state.oplog.clone(), ctx.state.owned_agent_id.agent_id)
+        });
         let entry = oplog.read(self.start_idx).await?;
         let OplogEntry::Start {
             request: Some(request),
@@ -682,12 +676,8 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 format!("Start with request at {}", self.start_idx),
             ));
         };
-        let request = oplog.download_payload(request).await.map_err(|error| {
-            WorkerExecutorError::runtime(format!(
-                "failed to load durable call request at {}: {error}",
-                self.start_idx
-            ))
-        })?;
+        let request =
+            download_recorded_request(&*oplog, &agent_id, self.start_idx, request).await?;
         Pair::Req::try_from(request).map_err(|actual| {
             WorkerExecutorError::unexpected_oplog_entry(
                 self.start_idx,
@@ -871,6 +861,25 @@ pub(super) enum ReplayedResolution {
 }
 
 type EncodedResponse<Resp> = Box<(Box<Resp>, Vec<u8>)>;
+
+/// Reads the request of the durable call whose `Start` is at `start_idx` in the oplog of
+/// `agent_id`. A request that does not read makes that oplog unreadable at `start_idx`, with its
+/// read class.
+async fn download_recorded_request(
+    oplog: &dyn Oplog,
+    agent_id: &golem_common::model::AgentId,
+    start_idx: OplogIndex,
+    request: OplogPayload<HostRequest>,
+) -> Result<HostRequest, WorkerExecutorError> {
+    use crate::services::oplog::UnreadableOplog;
+
+    oplog
+        .download_payload_classified(request)
+        .await
+        .map_err(|error| {
+            UnreadableOplog::of_payload(agent_id, "durable call request", start_idx, error).into()
+        })
+}
 
 #[cfg(test)]
 mod response_encoding_tests;

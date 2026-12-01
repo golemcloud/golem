@@ -8,6 +8,7 @@ use super::concurrent::{DropEvent, LiveCallPermit, MarkerReceipt};
 use super::durability::DurableCallTrapContext;
 use super::replay_state::{GuestReadOrder, ReplayState};
 use super::tail_work::TailActivity;
+use crate::worker::suspension::GuestBlockWaiter;
 use futures::future::BoxFuture;
 use golem_common::model::OplogIndex;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -31,6 +32,8 @@ pub(super) struct InputObservationDelivery {
     pub guest_order: Option<GuestReadOrder>,
     pub runtime: Option<Arc<crate::worker::suspension::RuntimeStore>>,
     pub activity: TailActivity,
+    /// The incomplete entity body that must claim its recorded calls before a live observation.
+    pub incomplete_body: Option<OplogIndex>,
     pub runtime_teardown: Arc<dyn Fn() -> bool + Send + Sync>,
     pub cleanup_sink: mpsc::UnboundedSender<DropEvent>,
     pub trap_context: DurableCallTrapContext,
@@ -94,12 +97,19 @@ impl InputObservationDelivery {
                 self.replay
                     .await_natural_tail_end(Some(&self.activity))
                     .await?;
+                if let Some(body) = self.incomplete_body {
+                    self.activity
+                        .park(self.replay.await_body_records_claimed(body))
+                        .await?;
+                }
                 (None, Some(prepare_live.await?))
             };
             if completed.is_none()
                 && let Some(runtime) = &self.runtime
             {
-                self.activity.park(runtime.await_guest_blocked()).await;
+                self.activity
+                    .park(runtime.await_guest_blocked(GuestBlockWaiter::Input))
+                    .await;
             }
             Ok::<_, WorkerExecutorError>(prepared)
         };

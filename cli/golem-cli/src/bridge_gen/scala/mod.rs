@@ -4440,6 +4440,7 @@ mod tests {
             methods: vec![],
             dependencies: vec![],
             mode: AgentMode::Ephemeral,
+            serial: true,
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: vec![],

@@ -5345,11 +5345,12 @@ async fn malformed_request_after_streaming_result_terminalizes_open_streams(
     anyhow::bail!("invocation response closed without InvocationFinished")
 }
 
-fn origin_observer_start(
+pub fn origin_observer_start(
     executor: &TestWorkerExecutor,
     component: &ComponentDto,
     target: &OwnedAgentId,
     caller: &OwnedAgentId,
+    caller_type: &str,
     fingerprint: uuid::Uuid,
     key: &IdempotencyKey,
     method: &str,
@@ -5381,7 +5382,7 @@ fn origin_observer_start(
         caller: Some(
             callers::agent(
                 caller.agent_id,
-                golem_common::model::agent::AgentTypeName("StreamingRpcCaller".to_string()),
+                golem_common::model::agent::AgentTypeName(caller_type.to_string()),
             )
             .into(),
         ),
@@ -5425,7 +5426,7 @@ async fn await_session_readiness(
     }
 }
 
-async fn open_raw_session(
+pub async fn open_raw_session(
     executor: &TestWorkerExecutor,
     start: InvocationStart,
 ) -> anyhow::Result<(
@@ -5562,6 +5563,7 @@ async fn session_failure_causes_survive_executor_restart(
             &component,
             &target,
             &target,
+            "StreamingRpcCaller",
             metadata.fingerprint.0,
             &key,
             method,
@@ -5798,10 +5800,10 @@ async fn session_failure_causes_survive_executor_restart(
                 assert!(
                     matches!(
                         &lookup,
-                        LookupResult::Complete(Err(WorkerExecutorError::InvocationFailed {
+                        Ok(LookupResult::Complete(Err(WorkerExecutorError::InvocationFailed {
                             error: golem_common::model::oplog::AgentError::EphemeralCannotSuspend(error),
                             ..
-                        })) if error.reason == "suspended while an invocation was active"
+                        }))) if error.reason == "suspended while an invocation was active"
                     ),
                     "{lookup:?}"
                 );
@@ -5989,6 +5991,7 @@ async fn queued_stream_sessions_accept_before_preparation_and_deliver_selected_o
             &component,
             &target,
             &caller,
+            "StreamingRpcCaller",
             fingerprint,
             &IdempotencyKey::fresh(),
             method,
@@ -6157,6 +6160,7 @@ async fn handle_await_of_a_queued_streaming_invocation_keeps_its_stream_handles(
             &component,
             &target,
             &caller,
+            "StreamingRpcCaller",
             fingerprint,
             &IdempotencyKey::fresh(),
             method,
@@ -6286,6 +6290,7 @@ async fn joined_origin_observer_receives_result_before_original_protocol_failure
         &component,
         &target,
         &caller,
+        "StreamingRpcCaller",
         fingerprint,
         &IdempotencyKey::fresh(),
         "transform",
@@ -6449,6 +6454,7 @@ async fn joined_origin_observer_promptly_receives_failure_without_result(
         &component,
         &target,
         &caller,
+        "StreamingRpcCaller",
         fingerprint,
         &IdempotencyKey::fresh(),
         "hold_input",
@@ -6506,6 +6512,7 @@ async fn joined_origin_observer_disconnect_and_control_do_not_detach_original(
             &component,
             &target,
             &caller,
+            "StreamingRpcCaller",
             fingerprint,
             &IdempotencyKey::fresh(),
             "consume",
@@ -7029,6 +7036,144 @@ async fn consumed_nested_input_survives_automatic_unload(
     consumed_input_boundary(last_unique_id, deps, fixture, "nested").await
 }
 
+/// A serial agent whose invocation waits for stream input suspends, but stays busy: a second call
+/// waits until the invocation returns.
+#[test]
+#[timeout("2 minutes")]
+async fn a_stream_input_wait_on_a_serial_agent_keeps_a_second_call_pending(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            configure: Some(Arc::new(|config| {
+                config.suspend.suspend_after = Duration::from_secs(1);
+                config.suspend.wait_suspend_check_interval = Duration::from_millis(100);
+            })),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let parsed = agent_key!("StreamingRpcTarget", "stream-wait-pending");
+    let target = executor.start_agent(&component.id, parsed.clone()).await?;
+    let caller = crate::agent::keyed_agent_id(
+        component.environment_id,
+        &agent_key!("StreamingRpcCaller", "stream-wait-pending"),
+    );
+    let fingerprint = executor.get_worker_metadata(&target).await?.fingerprint.0;
+    let (frames, mut responses, accepted) = open_raw_session(
+        &executor,
+        origin_observer_start(
+            &executor,
+            &component,
+            &target,
+            &caller,
+            "StreamingRpcCaller",
+            fingerprint,
+            &IdempotencyKey::fresh(),
+            "consume",
+        ),
+    )
+    .await?;
+    let loads = executor.instance_load_count(&target.agent_id);
+    executor
+        .wait_for_status(&target, AgentStatus::Suspended, Duration::from_secs(10))
+        .await?;
+
+    let ping = tokio::spawn({
+        let executor = executor.clone();
+        let component = component.clone();
+        async move {
+            executor
+                .invoke_and_await_agent(&component, &parsed, "ping", data_value!())
+                .await?
+                .into_typed::<u64>()
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while executor.instance_load_count(&target.agent_id) == loads {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !ping.is_finished(),
+        "the second call ran during the input wait"
+    );
+
+    let stream_id = accepted.stream_mappings[0]
+        .handle
+        .as_ref()
+        .unwrap()
+        .stream_id;
+    for frame in [
+        invocation_request::Request::InputItem(InputStreamItem {
+            transport_stream_id: 1,
+            sequence: 0,
+            durable_stream_id: stream_id,
+            epoch: accepted.epoch,
+            payload: Some(input_stream_item::Payload::Value(
+                SchemaValue::U32(37)
+                    .try_into()
+                    .map_err(anyhow::Error::msg)?,
+            )),
+        }),
+        invocation_request::Request::StreamEnd(StreamEnd {
+            transport_stream_id: 1,
+            producer_sequence: 1,
+            direction: StreamDirection::Input as i32,
+            authored_by: StreamTerminalAuthor::Guest as i32,
+            outcome: Some(StreamTerminal::Finished.try_into().unwrap()),
+            durable_stream_id: stream_id,
+            epoch: accepted.epoch,
+            ..Default::default()
+        }),
+    ] {
+        frames
+            .send(InvocationRequest {
+                request: Some(frame),
+            })
+            .await?;
+    }
+    let mut output = None;
+    while let Some(response) =
+        tokio::time::timeout(Duration::from_secs(30), responses.message()).await??
+    {
+        match response.response {
+            Some(invocation_response::Response::Result(result)) => {
+                let Some(invocation_session_result::Result::MethodResult(value)) = result.result
+                else {
+                    anyhow::bail!("missing method result");
+                };
+                output = Some(SchemaValue::try_from(value).map_err(anyhow::Error::msg)?);
+            }
+            Some(invocation_response::Response::Finished(_)) => break,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        output,
+        Some(SchemaValue::List {
+            elements: vec![SchemaValue::U32(37)]
+        })
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(30), ping).await???,
+        42
+    );
+    Ok(())
+}
+
 #[test]
 #[timeout("2 minutes")]
 async fn generated_input_source_timer_suspends_in_flight_transfer(
@@ -7490,28 +7635,39 @@ async fn consumed_input_boundary(
                     }
                 })
                 .await??;
-                // Outstanding external input is Unknown and must remain resident.
-                tokio::time::sleep(Duration::from_secs(3)).await;
-                assert!(
-                    executor
+                // A wait for outstanding external input is passive: the agent suspends, and
+                // the next item wakes it.
+                executor
+                    .wait_for_status(&id, AgentStatus::Suspended, Duration::from_secs(10))
+                    .await?;
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while executor
                         .worker_is_loaded(&OwnedAgentId::new(
                             context.default_environment_id,
-                            &id.agent_id
+                            &id.agent_id,
                         ))
                         .await
-                );
+                    {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await?;
                 assert_eq!(executor.instance_load_count(&id.agent_id), loads);
-                assert_eq!(
-                    executor.get_worker_metadata(&id).await?.status,
-                    AgentStatus::Running
-                );
                 assert!(
-                    !executor
+                    executor
                         .get_oplog(&id, OplogIndex::INITIAL)
                         .await?
                         .iter()
                         .any(|entry| matches!(entry.entry, PublicOplogEntry::Suspend(_)))
                 );
+            }
+            if index == 0 && sequence == 1 {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while executor.instance_load_count(&id.agent_id) == loads {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await?;
             }
         }
         let end = InvocationRequest {
@@ -7651,6 +7807,7 @@ async fn consumed_input_boundary(
     );
     let oplog = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
     assert_eq!(input_consumer_history(&oplog)?, consumed);
+    let mut consumed_at_suspend = Vec::new();
     let mut consumed_count = 0;
     for entry in &oplog {
         if let PublicOplogEntry::StreamSession(session) = &entry.entry {
@@ -7665,13 +7822,12 @@ async fn consumed_input_boundary(
             }
         }
         if matches!(entry.entry, PublicOplogEntry::Suspend(_)) {
-            assert_eq!(
-                consumed_count,
-                acknowledged.len(),
-                "suspended with outstanding external input"
-            );
+            consumed_at_suspend.push(consumed_count);
         }
     }
+    // The first suspension waits for the second input item; the last one waits for the timer.
+    assert_eq!(consumed_at_suspend.first(), Some(&1));
+    assert_eq!(consumed_at_suspend.last(), Some(&acknowledged.len()));
     assert!(
         !oplog
             .iter()

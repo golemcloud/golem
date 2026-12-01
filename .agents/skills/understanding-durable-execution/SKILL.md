@@ -15,7 +15,7 @@ Deeper material lives in `reference/`: `timelines.md` (worked oplog timelines), 
 (what recovery does for each crash window), `testing-patterns.md` (tests that fail under a wrong
 model), `streams.md` (durable streams and streaming invocations), `tools.md` (tool invocations
 and entity bodies), `retries.md` (in-function versus trap-based retries), and
-`filesystem-inspection.md` (exact-path live reads, shared scheduling and generation-pinned production).
+`filesystem-inspection.md` (exact-path live reads beside invocations and generation-pinned production).
 
 ## Three axioms
 
@@ -250,11 +250,11 @@ executor took over, and no record at all refuses too. An append only buffers, so
 `commit_oplog_and_update_state` and `add_and_commit_oplog` surface the refusal rather than
 swallowing it, so a refused `PendingAgentInvocation` commit is not acknowledged as accepted and a
 refused `AgentInvocationFinished` commit is not published to waiters. The first refusal latches:
-every later add or commit on that handle is refused locally, without reaching storage, and the
-agent is retired for its lost shard instead of retried. The refusal travels as a typed error
-(`OplogError::Fenced`, `StreamStoreError::Fenced`, `SessionError::Fenced`,
-`WorkerExecutorError::OplogFenced`) to whoever acts on it; nothing re-reads the latch to
-reinterpret a failure that already happened.
+every later add, commit and flush on that handle is refused locally, without reaching storage, a
+later prefix drop does nothing, and the agent is retired for its lost shard instead of retried.
+The refusal travels as a typed error (`OplogError::Fenced`, `StreamStoreError::Fenced`,
+`SessionError::Fenced`, `WorkerExecutorError::OplogFenced`) to whoever acts on it; nothing
+re-reads the latch to reinterpret a failure that already happened.
 
 The shared direct and accessor durable-call start paths commit `WriteRemote` with
 `CommitLevel::DurableOnly` after appending the actual `Start` and before returning the session
@@ -272,7 +272,24 @@ which writes only through the compressed archive levels. The blob archive layer 
 through its manifest in indexed storage, since blob storage has no conditional write. One write
 stays outside the fence: blob uploads of large payloads.
 
-`worker/state_actor.rs::commit_and_update_state` samples the appended tip before its explicit
+A primary oplog read returns a decode error as `UnreadableOplog`, as an archive read does. A missing, unknown or unsupported codec version never means that an entry is absent. The diagnostic gives the agent ID, the entry index and the decode cause. It does not show the payload. A permanent failure of the agent's own history becomes `OplogFailed`. It fails only the agent of the oplog: the agent records its `Recovery` error and gets the `Failed` status. The stored entries stay as they are. A permanent failure of another agent's history is the error of the call that made the read. A temporary storage failure becomes `RecoveryRequired`, and the agent tries again later. `OplogReadError::is_transient()` is the only rule that separates the two kinds. This is also true during stream-index lineage discovery and scratch refolding. A suffix payload read failure returns typed `UnreadableOplog` instead of triggering full lineage discovery. When a commit report cannot read its missing prefix, it keeps the report watermark and clears the retained batches. The next report reads the whole unreported range, including the explicit commit. When a stream-index cache row does not decode, the reader rebuilds it from the oplog. When another writer wins the publication, the reader takes another snapshot and repairs it if necessary. Status reconstruction discards a cached baseline whose processor delivery snapshot does not decode. An unreadable delivery snapshot in retained oplog history gives `UnreadableOplog` with the index of its checkpoint.
+
+A commit report can fail after storage or ordered writer handoff succeeded. Then the status actor answers the receipt as committed and returns `Unreadable` to the full transaction. Before it returns, it detaches the status and waits until the flusher invalidates its baseline. Admission repairs that status before it checks a key, so a retry cannot append a second `PendingAgentInvocation` for stored work that the failed report did not include. `Fenced` and `ArchiveWrite` refuse the receipt.
+
+On the durable primary oplog, `ReportOnly` reports the earlier commits and does not store the buffered tail. On an ephemeral oplog it returns an empty report.
+
+`AppendInvocationIfVersion` keeps a refusal before storage apart from
+`InvocationAppendOutcome::Appended(StoredAppend::Unreported)`, which follows the append and
+commit of the job itself. After it releases its guards, the immediate admission owner requests a
+normal startup for the stored work and reports the read error. A scheduled admission registers
+the wake at the stored deadline instead. Scheduled delivery repairs a detached status before it
+decides whether the key is still pending. If the repair fails, the wake stays retryable.
+
+Lazy hydration of a `Finished` result keeps a backend error apart from a corrupt payload, names the requested agent and the terminal index, and leaves the result lazy when it fails. Revert preflight computes its deletion mask before it hydrates retained payloads, including processor delivery snapshots. A corrupt nested delivery in the deleted suffix does not reject a warm revert, but corruption in retained history does. An unreadable outer entry can fail the revert before preflight has a decoded history.
+
+An older invocation result can need the persisted result index to catch up from the oplog. A permanent read failure returns `OplogFailed`. A temporary failure, or an index that is still unavailable, returns `RecoveryRequired`. These are lookup errors, not a recorded failure of the invocation. The invocation loop takes the recovery path of the agent and does not withdraw the queued key as a duplicate. A permanent failure records the `Recovery` error that fails the agent. An unreadable execution configuration in a retained attachment or preparation reports its oplog index and version, not an idempotency conflict. A failed read of a local session ends that stream maintenance pass.
+
+`worker/state_actor/mod.rs::commit_and_update_state` samples the appended tip before its explicit
 commit and ignores receipt entries already folded into the published status. Primary/ephemeral
 threshold flushes and replica waits commit outside an explicit commit. After such a commit the
 primary oplog calls its auto-commit listener (`Oplog::set_auto_commit_listener`, held weakly),
@@ -359,7 +376,7 @@ Rules that follow from it:
 | Attribution | `durable_host/attribution.rs` | `InvocationKey`, the task-group hook, Golem's scoped value, arming of export calls |
 | Per-invocation state | `durable_host/execution_state.rs` | `Invocations` entries keyed by `InvocationKey`, `InvocationAuthority`, the loop-key fallback |
 | Tail work | `durable_host/tail_work.rs` | Keeps store tasks running until no durable work is active before the invocation settles: before `AgentInvocationSettled` after a result recorded at the return, before `AgentInvocationFinished` on the settled path |
-| Settlement | `worker/invocation.rs` | `record_at_return_and_drain`, `ReturnRecorder`, `SettlementDeadline::AfterResult`: the result at the export's return, then the unbounded drain and `AgentInvocationSettled` |
+| Settlement | `worker/invocation.rs` | `InFlightInvocation` (`step`, `continue_at_return`), `ReturnRecorder`, `run_until_settled`, `run_until_idle`, `run_busy_period`: the result at the export's return, the unbounded drain until the invocation's own work ended or the agent is idle (D8), `AgentInvocationSettled`, then the serial gate until idle on a serial agent; on an agent that is not serial, the busy period drives every invocation in flight in one event-loop run |
 | RPC | `durable_host/rpc/mod.rs` | Key derivation, first dispatch vs `MayExist`, replay claims, ephemeral target identity |
 | Worker | `worker/{mod.rs,invocation_loop.rs,lifecycle.rs,instance/mod.rs,status.rs}` | Queue persistence, dedupe, interrupt/resume/update decisions, eviction, retry decisions |
 | Owner wallet | `worker/owner_wallet.rs`, `worker/instance/mod.rs` | Generation-bound live wallet, recorded replay baseline and shared cursor installation |
@@ -950,14 +967,28 @@ object names add no backend wait.
 
 P2/P3 filesystem descriptor calls select guest observation of each admitted operation. Open selects
 its attributes and open calls separately. Stat interruption escapes as a typed trap before error
-serialization; completed stat history and replay timestamp restoration remain authoritative. Direct
-P2 file read/skip, flush readiness and completed-record file readiness/read revalidation use the
-existing file maps. Blocking splice observes known file outputs with file or TCP inputs, as described
-below. Live multi-poll retains its existing Worker subscriber. Unknown stream pairs keep their paths.
+serialization; completed stat history and replay timestamp restoration remain authoritative. A P2
+file stream read, skip, write or write-zeroes runs in its own host call, at the next ordering point
+of the stream's open call (`FileInputStream`, `FileOutputStream` in `wasi_filesystem/p2/types.rs`),
+and observes the same signal; file stream pollables are ready at once and do no effect. A splice
+with a file stream on either side runs as the durable host calls of its parts. Live multi-poll retains its existing Worker subscriber. Unknown stream pairs keep their paths.
 
-P3 file prefetch, subsequent producer demand and result-future observation use the composed signal.
-An interrupted read traps instead of reporting EOF. Streaming chunk effects and task completion are
-not selected. `FilesystemCall` Drop keeps already-started work and its generation lease under the
+A file stream, P2 or P3, holds no generation handle and no lease between its operations: each
+operation takes the Store's current filesystem generation handle (`FileStreamOperation` in P2,
+`filesystem_generation` in P3) and leases only while its effect runs. So a stream that replay
+opened keeps working after replay hands its invocation over to the invocation loop, which
+replaces the Store's reconstruction handle with the resident one, and an open stream does not
+delay the hand-over.
+
+A P3 file stream runs in a task of the Store (`FilesystemReadTask`, `FilesystemWriteTask` in
+`wasi_filesystem/p3/{read,write}`): each read or write of a chunk is an effect at the next ordering
+point of the open call's `Start` (`StreamOrder`), and the read chunk or write acknowledgement
+reaches the guest at the ordering point after it (`FilesystemOrder::delivery`). The first chunk of a
+read is the open call's own effect and reaches the guest with the call's return; the stream's
+result resolves in the release of its end, or in a release of its own when the guest ends or drops
+the stream first. P3 file prefetch, subsequent reads and result-future observation use the composed
+signal. An interrupted read traps instead of reporting EOF. Write chunk effects and task completion
+are not selected. `FilesystemCall` Drop keeps already-started work and its generation lease under the
 filesystem module until completion. Guest observation can therefore stop while flush or write still
 runs; unload must drain that work before deletion and actual permit release. Known-local synchronous
 syscalls cannot be preempted inside a future poll, and started blocking tasks may delay drain. Cleanup
@@ -1597,7 +1628,8 @@ For a resident owner, retained module-owned unload destroys the primary runtime,
 filesystem, settles final metering and releases the scheduler permit, then waits for the current
 `OwnerToolOperations` registry to become empty before deleting the filesystem and reporting
 successful unload. `wait_owner_settled` observes registry settlement; it does not join every
-supervisor. Entity Store destruction and lane drainage remain separate, necessary barriers.
+supervisor. Entity Store destruction and the filesystem close of each body remain separate,
+necessary barriers.
 `begin_generation` still rejects active operations rather than clearing them. Do not put this wait
 in `EntityFence::drain`: its caller can hold an operation and would wait on itself. The existing
 unload deadline observer may report `CleanupFailed` while retained final cleanup keeps waiting;
@@ -1876,8 +1908,8 @@ not skip parent closure or child settlement. Failure election and settlement run
 driver, retaining their futures across secondary Store-task errors. Settlement waits for election;
 the Store still drives terminal continuations that a pending election needs. An already committed
 entity terminal is published before retained-resource cleanup, so cleanup cannot wait for its own
-terminal selection. Its filesystem lane stays held until cleanup succeeds or owner-failure cleanup
-drains it. Classify retained error chains before transport conversion; preserve the original body
+terminal selection. Its call-graph registration stays until cleanup succeeds or owner-failure
+cleanup drains it. Classify retained error chains before transport conversion; preserve the original body
 failure and its retry metadata over secondary cleanup errors. Shard loss remains authoritative
 over later cancellation and an earlier ordinary owner failure. A typed snapshot divergence must
 remain recognizable after the old generation's deferred admissions have settled.
@@ -2379,12 +2411,12 @@ entitled to nothing it did not record. Kind and owner are validated before consu
   `tests/rpc/gc_timed_cleanup.rs` require rejection and full replay without duplicate effects.
 - **Owners come from recorded fields only** (`replay_state/owners.rs`, `OwnerMap`). Every
   committed `Start` gets a `RecordOwner` (an invocation, or `AgentLevel`, plus its nearest
-  enclosing entity `Start`) from one function of its fields and of earlier entries: its `driver`
-  when recorded; else the anchor of its invocation id, resolved through entity and custom `Start`s
-  to an invocation; else its `parent_start_index` or `observational_owner`; else `AgentLevel`.
+  enclosing entity `Start`) from one function of its fields and of earlier entries: the anchor of
+  its invocation id, resolved through entity and custom `Start`s to an invocation, which may
+  already have closed; else its `parent_start_index` or `observational_owner`; else `AgentLevel`.
   A reference to no earlier committed entry (a forward, deleted or beyond-target index) is an
   `Orphan`, a divergence wherever it is classified and whenever a `Start` whose owner resolves
-  through it is committed, with or without `driver`; no producer records a forward reference, and
+  through it is committed; no producer records a forward reference, and
   a debug assertion in the primary writer (`primary/state.rs` `push`) checks it. One rule covers a
   parent or observational owner that resolves to no owner: it counts as pruned only when it is a
   committed `Start` whose owner a close dropped; any other entry, such as the creation entry or an
@@ -2395,9 +2427,11 @@ entitled to nothing it did not record. Kind and owner are validated before consu
   committed one. The cursor caches the last `Start` it confirmed this way
   (`CursorState::pruned_start`), because a store task resumed after its spawner settled records
   every request-body chunk under the same pruned send. A pruned reference gives way to a resolved
-  invocation id, or, when the `Start` records no invocation id, to its `driver`. That invocation
-  closed, so every entity body on the reference's chain ended, and the driven `Start` has no
-  enclosing body. The map is resident state
+  invocation id, or, when the `Start` records no invocation id, to agent-level work. That
+  invocation closed, so every entity body on the reference's chain ended, and the `Start` has no
+  enclosing body. A close of another invocation keeps a retained `Start` of a closed invocation,
+  and one that agent-level work recorded after the closing invocation started (`Class::Keep`):
+  that work holds only idle, so the live end checks it against its own invocation. The map is resident state
   derived from the prefix: each cursor rebuilds it, and `set_replay_target` truncates it. It holds
   the one record of each invocation the cursor started: open from its `AgentInvocationStarted`
   (with the return signal of an invocation that records its result at the export's return) until
@@ -2415,29 +2449,17 @@ entitled to nothing it did not record. Kind and owner are validated before consu
   invocation started or closed beyond it, which a debug assertion checks. The owner of a `Start`
   is validated before a reader commits or retains it (`validate_start_owner`); a `Start` that a
   scan-ahead claim finds is validated when the cursor reaches it. So a divergent `Start` is the
-  same divergence on every read. Committing a `Start` without `driver` whose owner invocation
-  already closed, or a root `Start` with no id or driver inside an invocation, or a `Start` whose
-  enclosing entity body's recorded `Cancelled` precedes it, is a divergence. So is any claim whose
-  `driver` (`None` unless `StartClaim::with_driver` sets one) differs from the recorded `driver`.
-  On the producer side, every oplog writer's `push` (primary and ephemeral,
-  `services/oplog/owned_starts.rs`) has a debug assertion that no `Start` without a driver, id,
-  parent or observer is appended between an `AgentInvocationStarted` and its close. It is a
-  debug-build aid, not a guarantee: release builds skip it, a writer reopened in the middle of an
-  invocation checks nothing until the next `AgentInvocationStarted`, and it cannot see whether a
-  recorded parent resolves (an orphan parent or a parent the map never pruned), which only replay
-  detects. A producer inside a custom durable invocation, where a direct call records no id,
+  same divergence on every read. Committing a `Start` whose enclosing entity body's recorded
+  `Cancelled` precedes it is a divergence. A `Start` of an invocation that already closed, and a
+  root `Start` with no id inside an invocation, are work that outlived its invocation and
+  agent-level work: they replay where the live run recorded them. Whether a recorded parent
+  resolves (an orphan parent or a parent the map never pruned) only replay detects. A producer
+  inside a custom durable invocation, where a direct call records no id,
   records the custom root as `observational_owner` (`resolve_current_observational_owner`), as the
   RDBMS `<scope:transaction>` `Start` does; the fork copy in the target repeats the owner fields
-  of the source's fork `Start` (`ForkCallOwner`: parent, invocation id, observer, driver), so an
+  of the source's fork `Start` (`ForkCallOwner`: parent, invocation id, observer), so an
   entity body that called `fork` claims the copy under its entity `Start`. The parent precedes the
   fork `Start`, so it lies in the copied prefix.
-- **`Start.driver`** names the invocation whose settlement waits for the call in two cases: a
-  store task that records after its spawning invocation closed, parked across a settlement and
-  resumed under a later invocation (see "Spawned tasks may park across invocation settlement"),
-  and agent-level work recorded while an invocation runs, which records that invocation even
-  when the call's invocation id is anchored at the same invocation. It is written by
-  `recording_driver()` only when attribution differs from the loop key, and never in
-  snapshotting mode, so it is sparse; it is part of the raw and public oplog.
 - **One predicate decides whether a body can still consume its records**
   (`body_can_still_consume`): an entity body can while it replays or its `Start` is claimed ahead,
   and while its `Start` is retained and its dispatcher can still run (the nearest enclosing body,
@@ -2460,7 +2482,9 @@ entitled to nothing it did not record. Kind and owner are validated before consu
 - **At the live invocation end** (at its terminal on the settled path, at
   `AgentInvocationSettled` when the result was recorded at the export's return),
   `release_retained_starts_at_live_invocation_end` classifies the retained `Start`s against the
-  ending invocation. It releases `Own` ones that are closed by a recorded `End`/`Cancelled`, with
+  ending invocation (`CursorState::classify_retained_at_live_end`). The caller passes the ending
+  Store's invocation anchor, not the last invocation the cursor consumed, so an invocation that
+  ends while a later one overlaps it keeps that one's `Start`s retained. It releases `Own` ones that are closed by a recorded `End`/`Cancelled`, with
   a warning; an unclosed `Own` is a divergence error, so that entry is never appended after an
   open `Start`. `Wait` and `Keep` records stay retained; the invocation closes in the owner map
   once nothing waits. Releasing another owner's `Start` would make its late claim re-execute
@@ -2511,7 +2535,10 @@ reported if nobody claims it.
 Positional operations (retry-policy entries) use
 `get_oplog_entry_or_continue_live` and `prepare_live_continuation_at_replay_tail` in
 `durable_host/mod.rs`. The positional read waits out reserved completion-delivery gates and
-distinguishes an entry from `ReplayEnded`. Continuation is allowed only for the primary agent
+distinguishes an entry from `ReplayEnded`. A retry-policy entry records the `DurableInvocationId`
+of the guest import that made it; replay rejects a recorded change of another guest call
+(`retry_api.rs::check_recorded_change`), and the primary Store's reader leaves a change of another
+invocation at the head (see "Overlapping invocations"). Continuation is allowed only for the primary agent
 at `ReplayEnded` or an incomplete entity;
 a `ReplayingCompleted` entity is rejected. The helper returns `None` when already live or after
 the guarded transition finishes, and retries replay on `ReplayResumed`. A wrong recorded entry
@@ -2654,26 +2681,50 @@ ends in its first poll, such as one Wasmtime refused to enter, ran no guest code
 
 Per-invocation state lives in `InvocationExecutionState` entries of `Invocations`
 (`durable_host/execution_state.rs`): start index, invocation ID, caller, invocation context and
-current span, read-only strictness, retry point, per-invocation call counters, a tail-work count,
-the guest-trap retry scopes, and the invocation's `InvocationAuthority`. The `AgentLevel` entry
-always exists. The loop runs one invocation at a time. `set_current_idempotency_key` calls
-`Invocations::begin`, which carries the previous entry to the new key (it copies the `AgentLevel`
-entry, but moves its authority), clears its tail-work count and trap retry scopes, and resets a
-reached final outcome; other fields persist until the loop overwrites them. Removing an entity
-scope begins `AgentLevel` again (`clear_current_idempotency_key`), which moves the authority back.
+current span, read-only strictness, whether the operator authorizes an oplog-processor batch,
+retry point, per-invocation call counters, a tail-work count, the guest-trap retry scopes, and the
+invocation's `InvocationAuthority`. The `AgentLevel` entry
+always exists. An entry is open from `Invocations::begin` to `Invocations::close`, which runs at
+the invocation's `AgentInvocationSettled` or at a terminal that settles it
+(`close_loop_invocation`); closing folds the entry into the `AgentLevel` entry, which then holds
+the state of the invocation that closed last. An entry is *in flight* from the start of its export
+call until the call ends (`set_invocation_in_flight`, set by `InFlightInvocation::start` in
+`worker/invocation.rs`). `set_current_idempotency_key` calls `Invocations::begin`, which closes
+every other open entry that is not in flight (an invocation that ended without a settlement that
+closed it), keeps the entries in flight open, and starts the new key from the `AgentLevel` entry
+(it copies the entry, but moves
+its authority), clears its tail-work count and trap retry scopes, and resets a reached final
+outcome; other fields persist until the loop overwrites them. Beginning the loop's key again after
+it closed reopens its folded state unchanged. Removing an entity scope begins `AgentLevel` again
+(`clear_current_idempotency_key`), which moves the authority back. The loop's key names the
+invocation the loop acts on now: before the loop continues an invocation in flight at its
+export's return, or ends its call, it focuses that invocation (`focus_invocation`).
 `get_current_idempotency_key` returns the key of the entry the running code reads.
-`Invocations::key` falls back to the loop's key for unattributed work, agent-level work and work of
-a replaced invocation, which keeps the serial loop's behaviour. `own_mut` gives no entry to
+`Invocations::key` falls back to the loop's key for unattributed work and work of a closed
+invocation; agent-level work reads the agent-level entry, never the entry of the invocation the
+loop focuses. Host work that the event loop polls outside any task, such as the consumption
+observer of a native stream read, is unattributed: it runs as the invocation the loop runs. `own_mut` gives no entry to
 unattributed work or to a replaced invocation, for state only the invocation's own work may write.
+The entry also holds the invocation's open replay anchor, the terminal replay consumed at its
+export's return, whether it recorded its result at the return, and the ordinals of its guest
+import calls (`ImportOrdinals`, which the call hook hands to `GuestImportNumbering` with each
+import's numbering). Like the authority, the anchor moves to the new entry at `begin`, because
+replay opens it before it begins the invocation; `begin` clears the replayed terminal of a new
+entry and gives it its own copy of the ordinals.
 Loop-owned writers write the loop's entry explicitly. Custom-durability maps stay Store-level,
 keyed by start index and scope ID, and each record names its owner key.
 
-- **Tail work.** Settlement and the idle check read only the per-worker `TailWorkTracker`
-  (`tail_work.rs`). Each entry also counts the activities of trackers obtained while it was
-  attributed (`tail_work_tracker()` returns a tracker `counting_on` the entry's count). A task
-  that parks across a settlement and resumes while the loop runs a later invocation counts on
-  that later invocation from then on (`set_loop_invocation_start_index` sets the tracker's
-  current invocation), and the `Start`s it records carry that invocation as `driver`.
+- **Tail work.** Each entry counts the activities of trackers obtained while it was attributed
+  (`tail_work_tracker()` returns a tracker `counting_on` the entry's count, `tail_work.rs`). A task
+  that parks across a settlement keeps its spawner's attribution and count when it resumes in a
+  later invocation. The entry's counter closes when the invocation settles
+  (`Invocations::close`): work that starts or resumes on it later is agent-level work. The drain
+  settles on the invocation's own count, once its export task group exited, or at idle
+  (`TailWorkCounts`, `RuntimeStore::idle_or`); agent-level work and another invocation's work
+  never hold it. The serial gate after `Settled` runs the Store until the per-worker total is
+  zero and the agent is idle. The tracker's current invocation
+  (`set_loop_invocation_start_index`) only tells a parked task that waits for an invocation the
+  recorded history did not close (`park_until_invocation`) when one runs.
 - **Retry policy scopes.** `golem:api/retry-scope` `retry-policy-scope` opens a named policy for the
   calling task (`golem/retry_scope.rs`). It lives in the task's `GuestTaskContext`, so subtasks
   created while it is open and host calls started while it is open keep it. Policy resolution
@@ -2765,6 +2816,12 @@ which also pins the read-only/cache/principal policy. A mismatch or failed owner
 unpersisted follower through its own cache-bypassing durable admission; recheck its own key first.
 Do not copy an owner's failure or durable identity to a follower. Release lifecycle exclusion
 before waiting for admission or completion. Cache hits/followers persist no invocation or alias.
+On an agent that is not serial a miss starts like any other invocation, alongside writers. A
+writer's changes reach the epoch only when it records its result, and its background work can
+change the state after that, so a miss is cached only if it also ran alone: no writer was in
+flight at any point while it ran and no background work of a settled invocation was alive at its
+start (`read_only_cache/misses.rs`). The Store reports each start from its own state
+(`InvocationCall::begin`), live and in replay; only a live result ends the miss's window.
 
 ### Cancelled invocations and the invocation listing
 
@@ -2883,18 +2940,85 @@ offline-replay controls, and `tests/tool_streaming/mod.rs` Git partial-download 
 ### Settlement at the export's return
 
 A successful constructor and agent methods whose declared result contains no stream record their result at the
-export's return (`worker/invocation.rs::record_at_return_and_drain`, `ReturnRecorder`).
-`run_guest_call_until_return` drives the export call until the guest calls `task.return`; the invocation deadline is disarmed,
-and `AgentInvocationFinished` (or `AgentInvocationFailed`) is appended with `awaits_settlement`,
+export's return (`worker/invocation.rs::InFlightInvocation`, `ReturnRecorder`).
+The call is split in two. `InFlightInvocation::start` prepares the call (`InvocationCall::begin`:
+the primary body, the invocation deadline, read-only strictness, the operator flag, the caller)
+and spawns the export as a task of the Store (`spawn_export`), which runs only when the event loop
+runs. `InFlightInvocation::continue_at_return` runs the event loop until the guest calls
+`task.return` (`run_until_export_returns`); the export's task and its work stay in the Store, so
+the drain, a later event-loop run, continues them, and `InvocationCall::end` removes what the
+start installed. A busy period of the agent is a series of such runs, with
+the result recording, the `Settled` commit and admission done between them. A new invocation
+joins a busy period with others in flight only at a guest block: before its
+`AgentInvocationStarted` is recorded, the loop runs the Store until the first blocked poll after
+the start was decided (`run_until_guest_blocks`, `RuntimeStore::next_guest_block`), and consumes
+that block's edge, so a start is one async event per block, like a completion. Replay waits for
+the `AgentInvocationStarted` at the cursor's head and then for the next guest block. A run that
+stops when a call arrives, or at another invocation's return, is not at a block: guest tasks may
+still be ready, and an export started there would join them at a point the oplog does not fix.
+A guest that only yields never blocks, so it delays the start. The busy period ends at the
+agent's idle: after its settlement, the last invocation in flight waits until the agent is idle
+(`InFlightPhase::AwaitingIdle`, `Waited::Idle`), and ends at once when another invocation is in
+flight. Without that wait, agent-level work of an agent that is not serial (a background future
+woken after its invocation settled) would not run until the next invocation arrived. Between the
+runs, the loop runs resident requests that only read the Store
+(`QueuedWorkerInvocation::waits_for_idle` is false for all but a guest snapshot); a guest
+snapshot and a pending update wait for the busy period's end, and admission stops while an update
+waits, so the period ends instead of starving the update. Each run also polls the interrupt
+signal first (`Stop::Interrupted`): exports that all wait on in-guest state (a channel, an async
+mutex) make no host call that could see the interrupt, so the run itself must stop, and the loop
+starts nothing while the interrupt is pending. A run that fails
+stops every invocation of the busy period: the step of the invocation whose code trapped
+(`InvocationAttribution::trapped`, from the fork's `TaskGroupHook::handle_trap`) takes the
+failure, or the oldest one when that is not known; replay picks the same one
+(`InvocationAttribution::trapped_among`). Each invocation without a result then shows
+`retrying` under the agent's one retry state (the `Error` retries from the oldest invocation's
+`AgentInvocationStarted`), and a give-up fails all of them. The export's task
+certifies its runtime activity as a root (`RuntimeStore::certify_root`), so suspension and the
+deadlock check treat it as the root of the run. Then the invocation deadline is disarmed. Each
+invocation arms its own deadline (`InvocationDeadline`, a small `Armed`/`Fired`/`Disarmed` state
+machine); the Store counts the fired deadlines whose guards live, so arming or dropping one
+invocation's deadline never clears another's, and a fired one stops the agent like a trap.
+`AgentInvocationFinished` (or `AgentInvocationFailed`) is appended with `awaits_settlement`,
 committed and published. Same-key callers get the result now. Then the invocation's background
-work drains: spawned guest tasks, active store tasks and retained durable calls
-(`SettlementDeadline::AfterResult`). Tool children that already run, or need no admission,
+work drains: spawned guest tasks, active store tasks and retained durable calls. The drain
+(`run_until_settled`) runs the event loop until the invocation's own work ended (no export task of
+it, or subtask of one, is left, `InvocationAttribution::has_task_group`, and none of its own store
+tasks is active), or until the agent is idle (D8): a blocked poll of the run finds no running
+export and no active import, host transfer, queued guest call, worker function or
+Store-retaining fiber in the Store, no open activity in another Store of the owner, and no active
+tail work (`RuntimeStore::idle_or`). The run checks both at every blocked poll and wakes the drain
+only at one that ends it, never at a busy one: a drain woken at every block polls again, which invalidates the
+blocked run, and then the suspension policy never suspends a draining agent that waits on a
+timer or an RPC. At an idle block the driver polls once more at once, so the drain ends in that
+poll, with no scheduler round trip between the result and `Settled`. The end of work outside the
+Store (an outside wait, an external or delegated activity, an activity in another Store) does not
+poll the run, so it wakes a draining run to check again, as it does for the deadlock check
+(`outside_recheck`). A guest task that is still alive then waits only
+on in-guest state, such as a waiter nothing wakes: it keeps its task group, so the invocation
+settles at idle and the task stays parked in the Store. Before D8 such a drain trapped with
+`AsyncDeadlock`. Agent-level work, and work of an earlier invocation that this one wakes, keep
+their own attribution and never hold this invocation's `Settled`: they hold only idle. The serial
+gate (`run_until_idle`) runs the Store until the agent is idle after `Settled` and before the next
+`AgentInvocationStarted`, so their entries lie before the next start, and replay runs them there
+too. A trap in that run fails the agent without replacing the settled result. A
+Store without a runtime observer drains every guest task (`SettlementDeadline::AfterResult`). Tool children
 settle before the result is recorded (`settle_tool_children_before_result`), and their failure
-fails the invocation; capable children staged until their parent ends are admitted at the end of
-the drain (`end_tool_parent`) and settle before `AgentInvocationSettled`. Neither
+fails the invocation; tool children that the drain starts settle at its end (`end_tool_parent`),
+before `AgentInvocationSettled`. Neither
 `max_invocation_duration` nor `tail_work_settle_timeout` bounds the drain. Its end appends the hint
-`AgentInvocationSettled { invocation_id, consumed_fuel }` (`on_agent_invocation_settled`), and
-only then does the loop start the next invocation. When a live invocation of a durable agent
+`AgentInvocationSettled { invocation_id, consumed_fuel }` (`on_agent_invocation_settled`); after
+the serial gate the loop starts the next invocation. The admission policy picks it
+(`invocation_loop/admission.rs`): the first due pending invocation in arrival order decides, and
+while it waits no later one starts. A non-serial agent starts it while fewer than
+`limits.max_running_invocations_per_agent` run; a serial agent, and a manual update on any agent,
+only while the agent is idle. The constructor run holds the admission gate on every agent,
+serial or not: nothing starts while it has no result, and after its result its background work
+follows the ordinary rules (a constructor error is recorded after its background work, so that
+work holds the gate too). A snapshot load holds the gate as well, without a rule in the policy:
+it runs while the instance is prepared, on recovery or for a snapshot-based manual update, before
+the loop selects any work. The serial loop selects only between invocations, so it always
+finds the agent idle. Monthly caps are checked when the selected invocation starts. When a live invocation of a durable agent
 ends its drain and the loop's next work is a due queued invocation, the hint stays in the oplog
 buffer and the `AgentInvocationStarted` commit of that invocation stores both, with one status
 fold that covers both in order (`Worker::defer_settlement_commit`). Until then the status shows
@@ -2913,7 +3037,23 @@ constructor and agent methods whose declared result contains no stream can recor
 (`records_result_at_return`): methods whose declared result contains a stream, snapshot save and load
 (including a manual update's), oplog-processor batches and external-tool invocations keep the
 settled path: their work settles before their terminal, and they write no
-`AgentInvocationSettled`. Of a constructor, only a success is recorded at the return. On a
+`AgentInvocationSettled`. On an agent that is not serial, methods that use streams do not take
+the settled path, which runs the whole Store until every guest task exited: they run in the busy
+period. After the export's return, `InFlightPhase::Draining` waits until the
+invocation's own work ended (its export task group, which holds the guest tasks that produce its
+streams, and its own store tasks) or the agent is idle; an agent error waits there first, so the
+producers of streams in the error run before it is mapped. `InFlightPhase::Materializing` then
+materializes the result in the invocation's streaming session as a task of the Store, and a result
+with streams produces again before `settle_after_own_work` settles the invocation's own schema
+producers and checks its schema outputs. The producers and output tasks are per invocation
+(`InvocationStreams` in `InvocationExecutionState`), so one invocation's settlement never settles a
+sibling's. A trap stops every invocation in flight, so it settles the producers of each of them as
+trapped, and the producers that agent-level work registered settle with the next settlement of an
+invocation (`Invocations::settle_producers`). In replay the terminal is read at that point
+(`ReplayState::get_oplog_entry_agent_invocation_terminal_in_open_anchor` with
+`TerminalRead::AfterOwnWork`), which waits while the head belongs to another open invocation. That
+wait for the invocation's own work is bounded by the agent's idle, not by
+`tail_work_settle_timeout`; on a serial agent the settled path keeps that bound. Of a constructor, only a success is recorded at the return. On a
 constructor error, `dispatch_call` first drains the background work through
 `run_guest_call_settled`, within the invocation deadline and `tail_work_settle_timeout`; the error
 then takes the constructor's fatal path (`unrecorded_at_return`) with no `awaits_settlement`
@@ -2936,16 +3076,70 @@ precedence over the Store's liveness in `on_agent_invocation_success` and
 `close_invocation_anchor` closes it at the recorded `AgentInvocationSettled`
 (`SettledAt::Recorded`) or at the replay tail (`SettledAt::ReplayTail`), where the Store goes
 live, releases the retained `Start`s it owns and appends `AgentInvocationSettled` itself. The
+walk runs inside an event-loop run (`SettlementWalk`), because entries before the recorded
+`Settled` may belong to other work of the agent that must still replay. After `Settled` replay
+runs the Store until the agent is idle, as the live serial gate does, before it reads the next
+`AgentInvocationStarted`. The
 abandoned-`Start` check (`replay_state/abandoned.rs`) runs at the anchor's close, not at the
 terminal: the close classifies each retained `Start` by its recorded owner (see "Entry
-ownership"), folds only its own, keeps another open invocation's, and waits for an enclosing body
-that can still consume one. The close moves the anchor to the owner map's `closed_invocations`; a
-later `Start` of that invocation is a divergence unless it records a `driver`. A settled-path
+ownership"), folds only its own, keeps another invocation's and agent-level work recorded after
+the closing invocation started, and waits for an enclosing body that can still consume one. The
+close moves the anchor to the owner map's `closed_invocations`; a later `Start` of that invocation
+is work that outlived it, and the live end checks it. A settled-path
 terminal closes its invocation the same way, except that a retained `Start` that would wait is a
 divergence.
 
-The status fold keeps the agent `Running` from a terminal with `awaits_settlement` until its
-`AgentInvocationSettled` (`AgentStatusRecord::settling_invocation`), so interrupts,
+**Overlapping invocations.** Replay of an agent whose agent type is not `serial` runs in overlap
+mode (`InvocationOverlap::Overlapping`). The `serial` flag can change in a component update, so
+`worker/runtime.rs` resolves the mode of the revision replay starts at
+(`component_metadata_for_replay`) and of the target of every update in `successful_updates`, and
+passes them to `ReplayState::new_for_owner` as a `ReplayOverlap`. The cursor starts in the first
+mode and switches at every `SuccessfulUpdate` it consumes to the target revision's mode: the history
+after an update was recorded under that revision's flag. A new replay generation keeps the previous
+generation's `ReplayOverlap`.
+In overlap mode the replay driver may open the next invocation's anchor while earlier anchors are
+open, and the readers of one invocation wait at the head for an entry that another open invocation
+can still consume (`CursorTx::head_waits_for_another_invocation`) instead of reporting a
+divergence: an `AgentInvocationStarted` waits for the replay driver; a terminal, `End`,
+`Cancelled`, delivery marker or host stream frame waits for the invocation that owns its `Start`;
+an `AgentInvocationFinished` or `AgentInvocationFailed` waits for its own open invocation. An
+invocation's terminal read and its settlement walk pass another invocation's
+`AgentInvocationSettled`, which only that invocation's close consumes. "Can still consume" ends
+when the other invocation's close begins (`OpenInvocation::begin_close`): an entry it left
+behind is then a divergence. Two recorded fields name the invocation of entries that are not `Start`s: the
+retry-policy entries (`SetRetryPolicy`, `RemoveRetryPolicy`) record the `DurableInvocationId` of
+the guest import that made the change, and a guest stream observation of the primary Store
+(`StreamConsumerObservation::Guest`) records the `AgentInvocationStarted` of the reading invocation
+in `invocation` (`DurableWorkerCtx::guest_stream_observation`; entity bodies record none, their
+scope tells their reads apart). A tool attachment read that the guest starts in one invocation and
+finishes in a later one records the invocation that consumes it: the delivering read sets it
+before its observer is registered (`tool/input.rs`), and replay checks the recorded value there.
+Preparation compares only the boundary (`StreamConsumerObservation::same_read_boundary`). A
+durable-session receive that a guest read starts in one invocation and completes in a later one
+also records the consuming invocation: the read that completes the receive sets the record's
+observation (`PendingConsumerObservation::consumed_by`), preparation compares only the boundary,
+and the read that delivers it checks the recorded value (`RecordedDelivery`, in
+`durable_session/`), because replay can complete the receive from the journal before the read
+that consumed it in the recorded run. A positional reader of the primary Store refuses a retry-policy
+entry that records another invocation (`PositionalInvocation::refuses`): it waits for it in overlap
+mode while that invocation can still consume it and reports a divergence otherwise, also for a
+serial agent. A serial agent keeps the strict order: another invocation's boundary at the head of
+an open invocation's reader is a divergence. Unit tests: `replay_state/tests.rs`
+(`overlapping_invocations_read_their_own_terminals_and_settlements`,
+`a_serial_agent_reading_another_invocations_terminal_is_a_divergence`,
+`invocations_overlap_after_an_update_that_makes_the_agent_type_not_serial`,
+`invocations_after_an_update_that_makes_the_agent_type_serial_must_not_overlap`,
+`a_retry_policy_change_of_another_overlapping_invocation_waits_for_it`,
+`a_retry_policy_change_of_an_exited_invocation_is_a_divergence`,
+`a_serial_agent_rejects_a_retry_policy_change_of_another_invocation`,
+`a_guest_stream_read_of_another_overlapping_invocation_holds_the_settlement_walk`), and
+`retry_api.rs::a_replayed_change_of_another_guest_call_is_a_divergence`.
+
+The status fold keeps every invocation that started and has not settled in one set
+(`AgentStatusRecord::running`, a `RunningInvocations` keyed by the `AgentInvocationStarted`
+index), each `Executing` until its terminal and `Settling` from a terminal with
+`awaits_settlement` until its `AgentInvocationSettled`. The agent is `Running` while the set is
+not empty, so interrupts,
 `simulated_crash`, assignment recovery after an executor crash and retirement treat a draining
 agent as running; after a restart the drain resumes without an outside activation. Lifecycle
 predicates for "a result is recorded and the drain has not settled" use that status, not the
@@ -2953,10 +3147,12 @@ Store's `result_recorded_at_return` flag, which stays set after `Settled`.
 
 A give-up during the drain never replaces the recorded result, but it is visible. The trap handler
 records the give-up `Error` with an exhausted retry state (`drain_give_up_retry_state`). The
-invocation result fold keeps the settling result (`InvocationRequests::settling`, mirrored as
-`AgentStatusRecord::settling_result` and in the persisted result index metadata) and turns a
-`Completed` result into `InvocationEnd::BackgroundFailed { failure }` at an exhausted `Error` that
-names no invocation and no entity body, or at an `Exited`, while no invocation runs. `terminal`
+invocation result fold keeps each settling result in the same set (`InvocationRequests::running`,
+stored as `AgentStatusRecord::running` and in the persisted result index metadata) and turns every
+`Completed` result that settles into `InvocationEnd::BackgroundFailed { failure }` at an exhausted
+`Error` that names no invocation and no entity body, or at an `Exited`. A rejection ends the
+executing invocation it names; an `Exited` fails the executing invocations and keeps them in the
+set. `terminal`
 stays the `AgentInvocationFinished`, so every reader of the recorded result still finds it. The
 background failure stays when a revived agent later writes `Settled`: every result changes at the
 entry being folded, and the recent results (`InvocationResultMembership`) are ordered by that last
@@ -3095,9 +3291,14 @@ Owned async RPC activities become eligible after their grace period; the owner r
 other work vetoes. Owned timers (including the narrow P2 timer-only poll/block dispatcher) and
 promises provide deadline/activation evidence. This is not general P2 readiness adaptation.
 Durable source reads bind to their exact runtime transfer activity and retain the read future.
-Only an established source wait can be passive: locally registered external inline input and
-its descendants veto suspension; agent-hosted input, invocation output and attached downstream
-waits can qualify with a durable timed recheck. Active journaling, publication and settlement
+Only an established source wait can be passive. A wait for locally registered external inline
+input and its descendants (session-protocol input over gRPC or WebSocket, Durable Streams input
+slots) is a promise-like wait with no deadline of its own (`SourceWaitWake::OnInput`): every
+accepted external append wakes the owner through `DurableStreamStore::set_input_wake` and
+`ExactExistingDelivery::Resume`, and replay reads the committed input. Agent-hosted input,
+invocation output and attached downstream waits qualify with a durable timed recheck
+(`SourceWaitWake::Recheck`). The invocation has not returned, so a serial agent stays busy and its
+other calls stay pending. Active journaling, publication and settlement
 are not passive waits. Root/result return alone is not idle.
 `RuntimeStore::drive` persists the earliest timed wake, then revalidates the same activity revision
 and eligibility before committing timestamped suspension. Activity changes invalidate stale
@@ -4007,6 +4208,21 @@ Before the blocked-wait gate, a replayed native read waits for every earlier ret
 its invocation, including host-internal descendants, to be claimed or adopted as replay-inert;
 reserving an import's ordinal alone does not release the read.
 
+A block during a synchronous call releases only that call's own work. An import that its guest
+caller lowered synchronously (every P2 call, P3 `read-directory`, any import a guest keeps sync)
+holds the whole instance until it returns, yet the host still sees blocked polls while it awaits.
+Wasmtime reports such a block with `RuntimeObservation::ImportHoldsCaller`; the runtime activity
+records it (`holds_caller`) and `GuestBlocks` numbers every blocked poll, remembering the imports
+that held the last one and the last block that no import held. `await_guest_blocked` takes a
+`GuestBlockWaiter`: `Input` (a completion of another call, a stream observation, an invocation
+start through `next_guest_block`) uses only a free block; `Import(activity)` (the import's own
+filesystem effect and the delivery of its own result) may also use a block that this import holds.
+Without this rule, live could release B's completion during A's synchronous call; B receives it
+only after A's call returns, so the oplog records the receipt, not the release, and replay waits for
+both at once and hangs. Unit test
+`a_block_that_a_synchronous_call_holds_releases_only_the_call_s_own_work`; integration test
+`non_serial::a_synchronous_listing_beside_async_effects_replays_after_a_restart`.
+
 `Accessor` host calls run concurrently inside one `Store`; direct `&mut self` calls retain
 the Store while awaiting (`concurrent/mod.rs`). P2 wall-clock reads and monotonic `now` remain
 exclusive because concurrent bindings cannot run during synchronous core initialization.
@@ -4049,21 +4265,19 @@ owners; collecting a response does not create a second durable call.
 Spawned tasks may park across invocation settlement at guest-driven waits, passive markerless
 replay-tail waits after durable finalization, or a destructor's passive wait for sibling history.
 Cursor operations and recorded-marker waits stay active (`tail_work.rs`). A missing destructor
-terminal can repair only after the natural replay-to-live transition, and only while an open
-invocation drives the primary Store (`ReplayState::await_driving_invocation`). The invocation the
-loop runs is not open once the recorded history closed it (its `AgentInvocationSettled` or the
-next `AgentInvocationStarted` is recorded), nor after its live `AgentInvocationSettled` or its
-settled-path terminal, recorded or replayed (`close_loop_invocation`): a destructor that reaches
-the natural tail while recovery still drains or completes such an invocation parks again.
-Recovery then returns before the parked Store task resumes; a subsequent invocation drives the
-repair after its own `AgentInvocationStarted`. The task restores
-activity before effects or terminal recording, and the restored activity counts on the invocation
-the loop runs then, not on the one that spawned the task, so that invocation's settlement waits
-for the repair. The original Start retains the effect's identity. A `Start` the resumed task
-records carries `driver` = that invocation's `AgentInvocationStarted`, so replay assigns it to the
-driving invocation instead of the closed spawner; a replayed claim checks the recorded `driver`
-against the invocation it counts on. The repair terminal may land between the driving invocation's `AgentInvocationFinished` and its
-`AgentInvocationSettled`.
+terminal can repair only after the natural replay-to-live transition, and only once the loop runs
+an invocation that the recorded history did not close (`ReplayState::await_unclosed_invocation`).
+The invocation the loop runs does not count once the recorded history closed it (its
+`AgentInvocationSettled` or the next `AgentInvocationStarted` is recorded), nor after its live
+`AgentInvocationSettled` or its settled-path terminal, recorded or replayed
+(`close_loop_invocation`): a destructor that reaches the natural tail while recovery still drains
+or completes such an invocation parks again. Recovery then returns before the parked Store task
+resumes; the repair runs after a subsequent invocation's `AgentInvocationStarted`. The task
+restores activity before effects or terminal recording. It keeps the attribution of the
+invocation that spawned it, and its activity counts as agent-level work, because that invocation
+settled: it holds only idle, never the settlement of the invocation that runs. The original Start
+retains the effect's identity. The repair terminal lies after the running invocation's
+`AgentInvocationStarted` and, through the serial gate, before the next one's.
 Test: `completed_invocation_cache_drops_repair_inside_next_invocation`.
 
 A replayed websocket handle is reconstructed per handle while concurrent accessor calls race to
@@ -4129,6 +4343,82 @@ Rust takes `Option<golem_rust::websocket::WebSocketReconstructionPolicy>` and re
 `SocketError` / `SocketReadError` or `SocketWriteError` tags and the plain payloadless
 `{ _tag: "SessionLost" }` in `reason.cause`. Explicit Effect writer close propagates loss and
 fails the reader deferred with the same error; the scope finalizer remains best-effort.
+
+### Filesystem effects in recorded order
+
+The invocations and tool bodies of one agent share its filesystem (entity Stores attach to the
+owner's generation), and replay applies every effect again on the real files, so the order of
+effects is a guest input. Each effect of a file operation and each delivery of a file stream result
+to the guest is an *ordering point* of the operation's permission-check `Start` (the anchor),
+numbered from 0 in the order the operation reaches them, and recorded by the hint
+`FilesystemOrderingPoint { anchor, point }`. No file data is recorded.
+
+- **The primitive.** `DurableWorkerCtx::filesystem_order(release).run(anchor, point, history,
+  effect)` (`durable_host/filesystem.rs`). `EffectHistory::Live`: wait for the release (a guest
+  block for an accessor call, `EffectRelease::AtGuestBlock`; nothing for a Store-holding call,
+  `EffectRelease::InStoreHoldingCall`), take the generation's effect lock
+  (`FilesystemGenerationHandle::effect_order`), enqueue the marker and run the effect as an owned
+  task that waits for the append and releases the lock when the effect ends, so a P2 caller that
+  holds the Store cannot deadlock live. `EffectHistory::Recorded`: wait for the release, then for
+  the marker at the cursor head (`ReplayState::await_filesystem_ordering_point`, which returns a
+  `ReplayDeliveryBarrier` acknowledged by the host, not the guest); the task takes the lock, runs
+  the effect and acknowledges the barrier. A marker missing at the natural replay tail continues
+  live. `EffectHistory::Unpersisted` (snapshot work) takes the lock only.
+  `FilesystemOrder::delivery` is the same for a delivery point: live, a guest block, then the
+  marker; replay, the marker at the head, then a guest block, then the release.
+- **Cursor rules.** The recovery scan indexes visible markers by (anchor, point); duplicates are
+  corruption. A marker is never auto-skipped: at the head it is reserved for its anchor's owner, so
+  no positional reader or other owner takes or passes it. A marker whose anchor lies in a deleted
+  region or a completed custom subtree is inert.
+- **P3 single operations** (`run_ordered_effect`, `wasi_filesystem/p3/access.rs`): the permission
+  check, its `End`, the ordering point with the effect, then `CompletionDelivered`. The effect sits
+  between the `End` and the delivery marker so that replay, which waits for the marker first,
+  cannot deadlock. A check that the descriptor has the right kind runs inside the effect, after the
+  permission check, so a denied guest always gets `NotPermitted`.
+- **P2 operations** (`P2Permit`, `wasi_filesystem/p2/types.rs`): the check returns a permit whose
+  effects run at points of its `Start` without a guest block. P2 file streams run each read, skip
+  and write in the host call that asks for it; their pollables are ready at once and do no effect.
+- **P3 streams** (`StreamOrder`): each chunk read or write is an effect at the next point of the
+  open call's `Start`, and its delivery (the read chunk, the write acknowledgement) is the point
+  after it, released at a block that no import holds, because the stream runs in a Store task. The
+  first read chunk is the open call's own effect and reaches the guest with the call's return.
+- **Stat** results are recorded in full (`SerializableFileStat`): replay never stats a local file
+  that another invocation may have changed.
+- **Unordered:** `sync`, `sync-data`, `advise`, `get-flags`, `get-type`, `is-same-object`, a
+  descriptor drop and the stat of an immutable initial file; none reads state that another
+  invocation can change. File effects inside a completed custom invocation body are not executed
+  again.
+
+Tests: `non_serial::overlapping_filesystem_effects_replay_in_their_recorded_order`,
+`preview2_stream_reads_beside_async_effects_replay_after_a_restart`,
+`preview3_stream_reads_and_writes_replay_in_their_recorded_order`,
+`a_recovered_invocation_keeps_writing_through_its_open_file_streams`, and the
+constructed-oplog units in `replay_state`.
+
+### File locks between Stores
+
+WASI has no file locks, so an embedded database in two Stores of one agent (the agent and a tool
+body, or two tool bodies) would corrupt a shared file. `golem:file-lock/locks` gives them locks
+that the Golem SQLite VFS in the rusqlite fork (`sqlite3/golem/golem_vfs.c`) takes where SQLite
+takes an operating-system lock: acquire at the first SHARED lock of a file, release at the last
+unlock. Inside one Store the VFS keeps SQLite's own lock levels, as the unix VFS does between
+threads, so a second connection of the same Store gets `SQLITE_BUSY` at once.
+
+- **The table.** `OwnerFileLocks` (`worker/file_locks.rs`) in `OwnerExecution`: one exclusive
+  lock per normalized path, granted in arrival order. A request whose wait would close a cycle of
+  Stores that each wait for a lock another one holds gets `Cycle` at once. Only lock waits form
+  such cycles: a lock wait is a synchronous import, so the waiting Store runs no guest code.
+- **The call.** `acquire` is a `ReadLocal` accessor call (`durable_host/file_lock.rs`). Live, it
+  waits in the table up to `file_lock_wait_timeout` and records `Granted`, `Cycle` or `Timeout`;
+  replay returns the recorded result without waiting. A grant then makes the Store a holder in
+  both cases (`FileLockHolder::restore`), so a recovered Store holds what its history holds and a
+  live repair of an incomplete acquire waits for it. `release` records nothing.
+- **Lifetime.** A Store's `FileLockHolder` releases its locks when it is dropped, and
+  `dispose_trapped_guest_resources` drops it when a trapped body's Store is destroyed while its
+  `Ctx` is retained. A Store that holds a lock is not at a snapshot boundary
+  (`SnapshotBoundaryBlocker::HeldFileLock`).
+
+Tests: `tool_streaming::file_locks`, and the units in `worker::file_locks`.
 
 ## Streaming invocations
 
@@ -4272,8 +4562,8 @@ cursor (`OwnerExecution`, `worker/instance/mod.rs`).
   effect, but a second guest call. The body is re-executed rather than replaced by its recorded
   result because the entity Store shares the agent's filesystem (attached to the owner's
   `AgentFilesystem` generation via `OwnerRuntimeResources`): files the body wrote are agent
-  state and must be reapplied for the agent's own replay to see them; `OwnerLane` therefore
-  serializes filesystem-capable bodies. Exception: a terminal recorded with
+  state and must be reapplied for the agent's own replay to see them, in the recorded order of
+  their file operations. Exception: a terminal recorded with
   `body_execution: Skipped` is returned without invoking the export.
 - `HistoricalReconstruction` fences keep the primary's `PendingReplayToLive` fail-closed until
   every completed body has validated (`primary_publication_requires_completed_reconstruction_validation`).
@@ -4328,11 +4618,10 @@ cursor (`OwnerExecution`, `worker/instance/mod.rs`).
 - Middleware can start its next layer repeatedly and concurrently. Each result has independent
   `get`/`cancel`; dropping the observer does not cancel execution. Handler return revokes new
   admissions, while already admitted children remain owned until full operation settlement.
-  A parent body terminal may precede child settlement so nested filesystem lanes can progress.
+  A parent body terminal may precede child settlement.
 - Typed stream mappings are materialized durably while the producer/session remains alive, but a
   result is exposed only through the entity completion. Underlying stdout is an ordinary writer.
-  Actual result awaits scope their causal lane edges, so later capable work cannot overlap a
-  resumed caller.
+  Only actual result awaits add call-graph edges, which `WouldDeadlock` checks.
   Store or executor loss stops resident drains without recording EOF; reconstruction resumes
   from durable input offsets. Normal settlement finalizes the session and cancels unread inputs.
 - Entity admission does not modify history. Reconstruction repairs eligible incomplete calls
@@ -4360,7 +4649,7 @@ cursor (`OwnerExecution`, `worker/instance/mod.rs`).
   recordings and custom-call initiation coordinators. A transport-held old body cannot append
   after sealing. Destructive cuts also fence and drain the durable-stream producer, then reload
   it from repaired history. Tool failure election keeps driving Store tasks across secondary
-  task errors until cancellation selections and lane drainage finish.
+  task errors until cancellation selections and body drainage finish.
 - The status actor retains the committed prefix preceding the current invocation in memory.
   Detached repair tries it through ordinary baseline validation before the persisted checkpoint;
   Revert invalidation or a missed receipt falls back without changing correctness. Retention

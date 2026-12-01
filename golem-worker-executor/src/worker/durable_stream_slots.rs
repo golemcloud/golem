@@ -1084,7 +1084,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     content_status.session_key.unwrap_or(*session_key),
                 )
                 .await
-                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+                .map_err(|error| {
+                    crate::durable_host::durable_stream::SessionError::from(error)
+                        .into_worker_executor_error(WorkerExecutorError::runtime)
+                })?;
             if schema.is_stream {
                 let mappings = self
                     .durable_stream_producer()

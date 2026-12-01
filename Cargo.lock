@@ -2152,7 +2152,7 @@ dependencies = [
 [[package]]
 name = "cranelift-assembler-x64"
 version = "0.137.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "cranelift-assembler-x64-meta",
 ]
@@ -2160,7 +2160,7 @@ dependencies = [
 [[package]]
 name = "cranelift-assembler-x64-meta"
 version = "0.137.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "cranelift-srcgen",
 ]
@@ -2168,7 +2168,7 @@ dependencies = [
 [[package]]
 name = "cranelift-bforest"
 version = "0.137.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "cranelift-entity",
  "wasmtime-internal-core",
@@ -2177,7 +2177,7 @@ dependencies = [
 [[package]]
 name = "cranelift-bitset"
 version = "0.137.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "serde",
  "serde_derive",
@@ -2187,7 +2187,7 @@ dependencies = [
 [[package]]
 name = "cranelift-codegen"
 version = "0.137.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "bumpalo",
  "cranelift-assembler-x64",
@@ -2217,7 +2217,7 @@ dependencies = [
 [[package]]
 name = "cranelift-codegen-meta"
 version = "0.137.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "cranelift-assembler-x64-meta",
  "cranelift-codegen-shared",
@@ -2229,12 +2229,12 @@ dependencies = [
 [[package]]
 name = "cranelift-codegen-shared"
 version = "0.137.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 
 [[package]]
 name = "cranelift-control"
 version = "0.137.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "arbitrary",
 ]
@@ -2242,7 +2242,7 @@ dependencies = [
 [[package]]
 name = "cranelift-entity"
 version = "0.137.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "cranelift-bitset",
  "serde",
@@ -2253,7 +2253,7 @@ dependencies = [
 [[package]]
 name = "cranelift-frontend"
 version = "0.137.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "cranelift-codegen",
  "hashbrown 0.17.2",
@@ -2265,12 +2265,12 @@ dependencies = [
 [[package]]
 name = "cranelift-isle"
 version = "0.137.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 
 [[package]]
 name = "cranelift-native"
 version = "0.137.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "cranelift-codegen",
  "libc",
@@ -2281,7 +2281,7 @@ dependencies = [
 [[package]]
 name = "cranelift-srcgen"
 version = "0.137.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 
 [[package]]
 name = "crc"
@@ -8995,7 +8995,7 @@ dependencies = [
 [[package]]
 name = "pulley-interpreter"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "cranelift-bitset",
  "log",
@@ -9006,7 +9006,7 @@ dependencies = [
 [[package]]
 name = "pulley-macros"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -12879,9 +12879,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-rquickjs"
-version = "0.5.6"
+version = "0.5.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12182612a8e529893ef170c9ea7281a046006a1be9e6c922b9bed9d2c735ce80"
+checksum = "049d964ac8c3138995a2434be8eb69fc1d854491d421d48a4bebc9e514695d52"
 dependencies = [
  "anyhow",
  "bytes",
@@ -13037,7 +13037,7 @@ dependencies = [
 [[package]]
 name = "wasmtime"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "addr2line 0.26.1",
  "async-trait",
@@ -13090,7 +13090,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-environ"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "anyhow",
  "cpp_demangle 0.5.1",
@@ -13119,7 +13119,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-cache"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "base64 0.22.1",
  "directories-next",
@@ -13138,7 +13138,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-component-macro"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "anyhow",
  "proc-macro2",
@@ -13152,12 +13152,12 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-component-util"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 
 [[package]]
 name = "wasmtime-internal-core"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "anyhow",
  "hashbrown 0.17.2",
@@ -13168,7 +13168,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-cranelift"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "cranelift-codegen",
  "cranelift-control",
@@ -13193,7 +13193,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-fiber"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "cc",
  "libc",
@@ -13206,7 +13206,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-jit-debug"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "cc",
  "object 0.40.0",
@@ -13217,7 +13217,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-jit-icache-coherence"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "libc",
  "wasmtime-internal-core",
@@ -13227,7 +13227,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-unwinder"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "cranelift-codegen",
  "log",
@@ -13238,7 +13238,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-versioned-export-macros"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -13248,7 +13248,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-wit-bindgen"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
@@ -13261,7 +13261,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-wasi"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "async-trait",
  "bitflags 2.13.2",
@@ -13282,7 +13282,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-wasi-http"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "async-trait",
  "bytes",
@@ -13309,7 +13309,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-wasi-io"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "async-trait",
  "bytes",
@@ -13321,7 +13321,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-wizer"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "log",
  "rayon",

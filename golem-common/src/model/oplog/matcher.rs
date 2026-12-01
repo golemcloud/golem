@@ -309,6 +309,10 @@ impl PublicOplogEntry {
                 Self::string_match("CompletionDelivered", &[], query_path, query)
                     || Self::string_match("completion-delivered", &[], query_path, query)
             }
+            PublicOplogEntry::FilesystemOrderingPoint(_) => {
+                Self::string_match("FilesystemOrderingPoint", &[], query_path, query)
+                    || Self::string_match("filesystem-ordering-point", &[], query_path, query)
+            }
             PublicOplogEntry::AgentInvocationStarted(params) => {
                 Self::string_match("agentinvocationstarted", &[], query_path, query)
                     || Self::string_match("invoke", &[], query_path, query)

@@ -491,6 +491,10 @@ impl AgentType {
         &self.raw.snapshotting
     }
 
+    pub fn serial(&self) -> bool {
+        self.raw.serial
+    }
+
     pub fn config(&self) -> &[wire_common::AgentConfigDeclaration] {
         &self.raw.config
     }

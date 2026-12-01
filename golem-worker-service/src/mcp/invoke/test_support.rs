@@ -1237,6 +1237,7 @@ impl InvocationHarness {
             methods,
             dependencies: vec![],
             mode: agent_mode,
+            serial: true,
             http_mount: None,
             snapshotting: Snapshotting::Disabled(golem_schema::Empty {}),
             config: vec![],

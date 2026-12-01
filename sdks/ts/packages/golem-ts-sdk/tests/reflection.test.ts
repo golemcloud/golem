@@ -83,6 +83,7 @@ function registeredType(mode: 'durable' | 'ephemeral' = 'durable'): RegisteredAg
       ],
       dependencies: [],
       mode,
+      serial: true,
       snapshotting: { tag: 'disabled' },
       config: [],
     },
@@ -179,6 +180,14 @@ describe('agent reflection', () => {
   it('returns undefined when an optional type lookup misses', () => {
     vi.mocked(hostGetAgentType).mockReturnValueOnce(undefined);
     expect(getAgentType('Missing')).toBeUndefined();
+  });
+
+  it('reports the serial flag of the registered type', () => {
+    const nonSerial = registeredType();
+    nonSerial.agentType.serial = false;
+    vi.mocked(hostGetAgentType).mockReturnValueOnce(registeredType()).mockReturnValueOnce(nonSerial);
+    expect(getAgentType('ReflectedEcho')!.serial).toBe(true);
+    expect(getAgentType('ReflectedEcho')!.serial).toBe(false);
   });
 
   it('rejects malformed reflected schema graphs', () => {

@@ -241,8 +241,8 @@ fn starts_named<'a>(
 }
 
 /// The settled-history rules every test in this file checks: no `wasm-rpc::drop` call, every
-/// `Start` has a terminal, every `SpanClosed` refers to a `wasm-rpc::upsert` span, and nothing
-/// positional follows the last `AgentInvocationFinished`.
+/// `Start` has a terminal, every `SpanClosed` refers to a `wasm-rpc::upsert` span, and after the
+/// last settlement only the terminals of earlier `Start`s follow.
 fn assert_settled_history(oplog: &[PublicOplogEntryWithIndex]) {
     assert_eq!(
         starts_named(oplog, WASM_RPC_DROP).count(),
@@ -283,7 +283,8 @@ fn assert_settled_history(oplog: &[PublicOplogEntryWithIndex]) {
         .map(|entry| entry.oplog_index)
         .expect("the history has a finished invocation");
     // The background work of an invocation that records its result at the export's return lies
-    // between its terminal and its `AgentInvocationSettled`.
+    // after its terminal. A deferred cleanup of an earlier invocation is that invocation's work,
+    // which holds only idle, so its terminal may follow the last settlement; it opens no new call.
     let last_settled = oplog
         .iter()
         .filter(|entry| {
@@ -295,13 +296,13 @@ fn assert_settled_history(oplog: &[PublicOplogEntryWithIndex]) {
         .unwrap_or(last_finished);
     assert!(
         !oplog.iter().any(|entry| entry.oplog_index > last_settled
-            && matches!(
-                &entry.entry,
-                PublicOplogEntry::Start(_)
-                    | PublicOplogEntry::End(_)
-                    | PublicOplogEntry::Cancelled(_)
-            )),
-        "no positional entry may follow the last invocation's settlement"
+            && match &entry.entry {
+                PublicOplogEntry::Start(_) => true,
+                PublicOplogEntry::End(end) => end.start_index > last_settled,
+                PublicOplogEntry::Cancelled(cancelled) => cancelled.start_index > last_settled,
+                _ => false,
+            }),
+        "only terminals of earlier Starts may follow the last invocation's settlement"
     );
 }
 
@@ -1568,9 +1569,10 @@ async fn completed_invocation_cache_drops_repair_inside_next_invocation(
             .restart(deps, &context, snapshot_every_nth_invocation(1_000))
             .await?;
         assert!(caller.inspect().await?.restored);
-        // B returns its result before its drain, which drives the parked cleanup. The caller's
-        // next invocation, C, starts only after B settled, so the history before C's start holds
-        // B's whole drain and its `AgentInvocationSettled`.
+        // The parked cleanup is A's work. It repairs live only once B, an invocation that the
+        // recorded history did not close, runs; B's settlement does not wait for it. The serial
+        // gate waits for it before the caller's next invocation, C, starts, so the history
+        // before C's start holds the repair and B's `AgentInvocationSettled`.
         caller.inspect().await?;
         let oplog = caller.oplog().await?;
         let c_started = oplog
@@ -1636,9 +1638,10 @@ async fn completed_invocation_cache_drops_repair_inside_next_invocation(
                 "{name}: exactly one terminal for original Start {start}"
             );
             assert!(
-                b_started[0] < terminals[0].oplog_index && terminals[0].oplog_index < b_settled,
-                "{name}: fresh B drives the parked cleanup before its settlement \
-                 (terminal at {}, B started at {}, finished at {}, settled at {b_settled})",
+                b_started[0] < terminals[0].oplog_index && terminals[0].oplog_index < c_started,
+                "{name}: the parked cleanup repairs after B starts and before C starts \
+                 (terminal at {}, B started at {}, finished at {}, settled at {b_settled}, \
+                 C started at {c_started})",
                 terminals[0].oplog_index,
                 b_started[0],
                 b_finished[0]

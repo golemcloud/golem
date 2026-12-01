@@ -132,7 +132,7 @@ Crash after `#20`, before `#21`: reconstruction folds status from the oplog, see
 invocation, and runs it. Crash between `#21` and `#41`: `replay` replays the recorded prefix
 of this invocation, then the guest continues live from the tail; a recorded `#41` that names
 another invocation is a divergence. Crash between `#41` and `#42`: the status fold keeps the
-agent `Running` (`settling_invocation = I`), so recovery restarts it without an outside call;
+agent `Running` (`I` is `Settling` in `AgentStatusRecord::running`), so recovery restarts it without an outside call;
 replay consumes `#41` at the return without a new result, and the drain continues live and
 appends `#42`. Crash after `#41`, in either window: a repeated call with key `K`, the same
 method and the same caller finalizes to `I`, hits `lookup_invocation_result` and returns `R`

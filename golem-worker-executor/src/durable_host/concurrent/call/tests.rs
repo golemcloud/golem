@@ -655,7 +655,6 @@ async fn direct_claim_with_a_wrong_invocation_id_does_not_consume_the_start() {
                         function_name: HostFunctionName::MonotonicClockNow,
                         invocation_id: Some(parent_invocation_id),
                         observational_owner: None,
-                        driver: None,
                         request: Some(OplogPayload::Inline(Box::new(
                             golem_common::model::oplog::HostRequestNoInput {}.into(),
                         ))),
@@ -676,7 +675,6 @@ async fn direct_claim_with_a_wrong_invocation_id_does_not_consume_the_start() {
                 function_name: GolemContextSpanFinish::HOST_FUNCTION_NAME,
                 invocation_id: Some(recorded_invocation_id),
                 observational_owner: None,
-                driver: None,
                 request: Some(OplogPayload::Inline(Box::new(request.clone().into()))),
                 durable_function_type: DurableFunctionType::ReadLocal,
                 span_started: None,
@@ -706,6 +704,7 @@ async fn direct_claim_with_a_wrong_invocation_id_does_not_consume_the_start() {
             crate::durable_host::tool::operation::OwnerToolOperations::new(),
             oplog.current_oplog_index().await,
             None,
+            crate::durable_host::replay_state::ReplayOverlap::SERIAL,
         )
         .await
         .unwrap();
@@ -739,7 +738,6 @@ async fn direct_claim_with_a_wrong_invocation_id_does_not_consume_the_start() {
                     entity_parent_start_index: parent_start_index,
                     parent_start_index,
                     observational_owner: None,
-                    driver: None,
                     invocation_id: Some(invocation_id),
                     logical_key_position: None,
                     agent_invocation: None,
@@ -845,6 +843,7 @@ async fn replay_state_with(
         crate::durable_host::tool::operation::OwnerToolOperations::new(),
         oplog.current_oplog_index().await,
         None,
+        crate::durable_host::replay_state::ReplayOverlap::SERIAL,
     )
     .await
     .unwrap()
@@ -859,7 +858,6 @@ fn clock_start(
         function_name,
         invocation_id: None,
         observational_owner: None,
-        driver: None,
         request: Some(OplogPayload::Inline(Box::new(HostRequest::NoInput(
             golem_common::model::oplog::HostRequestNoInput {},
         )))),
@@ -927,6 +925,7 @@ async fn a_required_claim_of_a_locally_live_store_names_the_surviving_history() 
                 timestamp: Timestamp::now_utc(),
                 entity_parent_start_index: None,
                 name: "replay-policy".to_string(),
+                invocation_id: None,
             },
             clock_start(HostFunctionName::MonotonicClockResolution),
             clock_end(7),
@@ -1039,6 +1038,7 @@ async fn a_required_claim_of_a_deleted_start_keeps_its_index() {
                 timestamp: Timestamp::now_utc(),
                 entity_parent_start_index: None,
                 name: "replay-policy".to_string(),
+                invocation_id: None,
             },
         ],
         DeletedRegions::from_regions([OplogRegion::from_range(2..=3)]),
@@ -1073,4 +1073,39 @@ async fn a_required_claim_of_a_deleted_start_keeps_its_index() {
             HostFunctionName::MonotonicClockNow.to_string()
         );
     }
+}
+
+#[test]
+async fn an_undecodable_recorded_request_is_unreadable_at_its_start() {
+    use crate::durable_host::durable_stream::tests::TestOplog;
+
+    let agent_id = crate::test_agent_id("durable-call-request-unreadable");
+    let oplog = TestOplog::default();
+
+    let error = download_recorded_request(
+        &oplog,
+        &agent_id,
+        OplogIndex::from_u64(9),
+        OplogPayload::SerializedInline {
+            bytes: vec![255, 7, 7],
+            cached: None,
+        },
+    )
+    .await
+    .expect_err("an undecodable request must fail");
+
+    let WorkerExecutorError::OplogFailed {
+        agent_id: failed,
+        details,
+        ..
+    } = &error
+    else {
+        panic!("expected an unreadable oplog, got {error:?}");
+    };
+    assert_eq!(*failed, agent_id);
+    assert!(details.contains("at oplog index 9:"), "{details}");
+    assert!(
+        details.contains("unknown serialization version: 255"),
+        "{details}"
+    );
 }
