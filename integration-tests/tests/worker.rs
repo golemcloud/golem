@@ -1908,7 +1908,7 @@ async fn rest_controls_record_the_requesting_user(
             },
         )
         .await?;
-    let as_admin = golem_test_framework::config::TestUserContext {
+    let as_admin = golem_test_framework::config::dsl_impl::TestUserContext {
         token: impersonation.secret,
         ..owner.clone()
     };
