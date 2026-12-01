@@ -116,11 +116,18 @@ fn evaluated_config_errors_do_not_echo_values() {
             private_value,
         ),
         (
-            tool,
+            tool.clone(),
             json!({"target": "test", "middleware": [{"name": "audit", "parameters": {
                 "credential": {"$secret": "privateUnknownCatalog"}
             }}]}),
             "privateUnknownCatalog",
+        ),
+        (
+            tool.clone(),
+            json!({"target": "test", "middleware": [{"name": "audit", "parameters": {
+                (private_value): {"$secret": "unknownCatalog"}
+            }}]}),
+            private_value,
         ),
     ] {
         let error = schema
@@ -134,6 +141,115 @@ fn evaluated_config_errors_do_not_echo_values() {
         assert!(!error.to_string().contains(private_value), "{error}");
         assert_eq!(error.origin, origin("layer0").child("setting"));
         assert!(error.to_string().contains("invalid"));
+    }
+
+    for private_value in [private_value, "privateUnknownCatalog"] {
+        let renderer = crate::command_handler::template::EnvVarRenderer::with_env_vars(
+            [("PRIVATE_ENV".into(), private_value.into())].into(),
+        );
+        let error = tool
+            .resolve_with(
+                &ConfigCatalogSources::default(),
+                &layers(vec![json!({"setting": {
+                    "target": "test",
+                    "middleware": [
+                        {"name": "audit", "parameters": {}},
+                        {"name": "policy", "parameters": {
+                            "credential": {"$secret": "{{ PRIVATE_ENV }}"}
+                        }}
+                    ]
+                }})]),
+                &origin("code"),
+                &|value, origin| {
+                    renderer
+                        .render_json_value(value)
+                        .map_err(|error| origin.error(error.to_string()))
+                },
+            )
+            .unwrap_err();
+        assert!(!error.to_string().contains(private_value), "{error}");
+        assert_eq!(
+            error.origin,
+            origin("layer0")
+                .child("setting")
+                .child("middleware")
+                .child("1")
+                .child("parameters")
+                .child("credential")
+        );
+        assert_eq!(error.message, "invalid descriptor dependency");
+    }
+
+    tool.fields[0].value_type = record(vec![
+        ("operation", tool.fields[0].value_type.clone()),
+        ("label", SchemaType::string()),
+    ]);
+    let descriptor = json!({"target": "test", "middleware": [
+        {"name": "audit", "parameters": {}},
+        {"name": "policy", "parameters": {
+            "credential": {"$secret": "{{ PRIVATE_ENV }}"}
+        }}
+    ]});
+    let renderer = crate::command_handler::template::EnvVarRenderer::with_env_vars(
+        [("PRIVATE_ENV".into(), private_value.into())].into(),
+    );
+    let catalog_origin = ConfigOrigin {
+        package: Some(
+            golem_common::model::component_metadata::ConfigPackageOrigin {
+                source: "https://example.test/config-package".into(),
+                package_digest: "package-digest".into(),
+            },
+        ),
+        ..origin("catalog")
+    };
+    let mut sources = ConfigCatalogSources::default();
+    sources
+        .add(
+            &serde_json::from_value(json!({"tools": {"operation": "{{ TOOL_DESCRIPTOR }}"}}))
+                .unwrap(),
+            &catalog_origin,
+        )
+        .unwrap();
+    for selected in [false, true] {
+        let operation = if selected {
+            json!({"$config": "tools.operation"})
+        } else {
+            descriptor.clone()
+        };
+        let error = tool
+            .resolve_with(
+                &sources,
+                &layers(vec![
+                    json!({"setting": {"operation": operation, "label": "base"}}),
+                    json!({"setting": {"label": "override"}}),
+                ]),
+                &origin("code"),
+                &|value, origin| {
+                    let value = if value == &json!("{{ TOOL_DESCRIPTOR }}") {
+                        &descriptor
+                    } else {
+                        value
+                    };
+                    renderer
+                        .render_json_value(value)
+                        .map_err(|error| origin.error(error.to_string()))
+                },
+            )
+            .unwrap_err();
+        let expected = if selected {
+            catalog_origin.child("tools").child("operation")
+        } else {
+            origin("layer0")
+                .child("setting")
+                .child("operation")
+                .child("middleware")
+                .child("1")
+                .child("parameters")
+                .child("credential")
+        };
+        assert_eq!(error.origin, expected);
+        assert_eq!(error.message, "invalid descriptor dependency");
+        assert!(!error.to_string().contains(private_value), "{error}");
     }
 }
 

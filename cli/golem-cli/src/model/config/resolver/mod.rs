@@ -386,7 +386,21 @@ impl ConfigSchemaResolution for ConfigSchema {
                     )?;
                     catalogs
                         .validate_dependencies(&value, value_origin, &mut vec![])
-                        .map_err(|_| value_origin.error("invalid descriptor dependency"))?;
+                        .map_err(|error| {
+                            let mut path = field.path.clone();
+                            if let Some(relative) =
+                                error.origin.path.strip_prefix(value_origin.path.as_slice())
+                            {
+                                path.extend_from_slice(relative);
+                            }
+                            origins
+                                .iter()
+                                .filter(|(member, _)| path.starts_with(member))
+                                .max_by_key(|(member, _)| member.len())
+                                .map(|(_, origin)| origin)
+                                .unwrap_or(value_origin)
+                                .error("invalid descriptor dependency")
+                        })?;
                     ConfigSourcePlan::Descriptor(value)
                 }
                 (ConfigFieldKind::Static, Some(value)) => {
