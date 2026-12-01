@@ -12086,7 +12086,6 @@ mod status_baseline {
             },
             invocation_id: None,
             observational_owner: None,
-            driver: None,
             request: None,
             durable_function_type: DurableFunctionType::WriteRemote,
             span_started: None,
@@ -12406,6 +12405,7 @@ mod status_baseline {
             Generated::SetRetryPolicy(second) => OplogEntry::SetRetryPolicy {
                 timestamp,
                 entity_parent_start_index: None,
+                invocation_id: None,
                 policy: Box::new(golem_common::model::retry_policy::NamedRetryPolicy {
                     name: retry_policy_names[usize::from(*second)].to_string(),
                     priority: 1,
@@ -12416,6 +12416,7 @@ mod status_baseline {
             Generated::RemoveRetryPolicy(second) => OplogEntry::RemoveRetryPolicy {
                 timestamp,
                 entity_parent_start_index: None,
+                invocation_id: None,
                 name: retry_policy_names[usize::from(*second)].to_string(),
             },
             Generated::ProcessorCheckpoint(second, confirmed) => {
@@ -12482,7 +12483,6 @@ mod status_baseline {
                     function_name: HostFunctionName::SocketsIpNameLookupResolveAddresses,
                     invocation_id: None,
                     observational_owner: None,
-                    driver: None,
                     request: Some(OplogPayload::Inline(Box::new(
                         HostRequest::SocketsResolveName(HostRequestSocketsResolveName {
                             name: format!("host-{}", choice % 3),
