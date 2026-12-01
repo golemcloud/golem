@@ -21,7 +21,8 @@
 //! holds the installation's parameters. For the same reason, the batch request in a processor's
 //! own oplog loses its `config`, the parameters of that processor's installation, and the
 //! processor installations that a tool's activation pins lose their parameters, in a standalone
-//! tool's `create` entry and in every `external-tool` invocation.
+//! tool's `create` entry, in every `external-tool` invocation, and in the root plan of every tool
+//! call. Each activation of that plan gets a fingerprint over its cleaned policy.
 //!
 //! This is an interim rule. Today every processor passes every permission check, and installation
 //! parameters can hold plain access values. Once delivery needs the installation's permission to
@@ -32,7 +33,7 @@
 mod tests;
 
 use crate::model::StoredAgentInvocationPayload;
-use crate::model::entity::EntityInvocationRequest;
+use crate::model::entity::{EntityInvocationPlanReference, EntityInvocationRequest};
 use crate::model::oplog::{HostRequest, OplogEntry, OplogPayload};
 use crate::model::tool::ToolActivationSnapshot;
 use crate::serialization::{decode, serialize};
@@ -234,8 +235,9 @@ fn remove_claims_from_invocation(
     }
 }
 
-/// Removes a user's verified claims from the caller that a tool-call request records. No other
-/// host request records a caller.
+/// Removes a user's verified claims from the caller that a tool-call request records, and the
+/// parameters of the processor installations that the activations of its root plan pin. No other
+/// host request records a caller or a plan.
 fn remove_claims_from_host_request(request: &mut HostRequest) -> Result<bool, String> {
     let HostRequest::EntityInvocation(request) = request else {
         return Ok(false);
@@ -243,7 +245,21 @@ fn remove_claims_from_host_request(request: &mut HostRequest) -> Result<bool, St
     // The entity code encodes this record without the version byte of `serialize`.
     let mut metadata: EntityInvocationRequest = desert_rust::deserialize(&request.metadata)
         .map_err(|error| format!("failed to decode entity invocation metadata: {error}"))?;
-    if !metadata.caller.remove_claims() {
+    let caller = metadata.caller.remove_claims();
+    // Only the root `Start` of a tool call holds the plan. A descendant refers to that entry.
+    let plan = match &mut metadata.plan {
+        EntityInvocationPlanReference::Root { plan } => {
+            match plan.without_installation_parameters()? {
+                Some(cleaned) => {
+                    *plan = cleaned;
+                    true
+                }
+                None => false,
+            }
+        }
+        EntityInvocationPlanReference::Descendant { .. } => false,
+    };
+    if !(caller || plan) {
         return Ok(false);
     }
     request.metadata = desert_rust::serialize_to_byte_vec(&metadata)

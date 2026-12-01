@@ -21,8 +21,9 @@ use crate::model::card::{InvocationWalletPin, WalletVersionToken};
 use crate::model::component::{ComponentRevision, InstalledPlugin, PluginPriority};
 use crate::model::deployment::DeploymentRevision;
 use crate::model::entity::{
-    AgentEntity, EntityCallMode, EntityInvocationDescriptor, EntityInvocationPlanReference,
-    EntityInvocationRequest, FilesystemCapability, ToolInvocationDescriptor, ToolOutputContract,
+    AgentEntity, EntityActivation, EntityCallMode, EntityInvocationDescriptor,
+    EntityInvocationPlan, EntityInvocationPlanReference, EntityInvocationRequest,
+    FilesystemCapability, ToolInvocationDescriptor, ToolOutputContract,
 };
 use crate::model::environment::EnvironmentId;
 use crate::model::invocation_context::{InvocationContextStack, TraceId};
@@ -805,6 +806,190 @@ fn a_standalone_tool_reaches_a_processor_without_its_pinned_installation_paramet
             activation.registered_tool.provision.env,
             BTreeMap::from([("LEVEL".to_string(), "debug".to_string())])
         );
+    }
+}
+
+/// The request of a tool call whose root plan is `plan`, as the root entity `Start` records it.
+fn root_tool_call_request(plan: EntityInvocationPlan) -> HostRequest {
+    let HostRequest::EntityInvocation(mut request) =
+        tool_call_request(Caller::entry(account_principal()))
+    else {
+        unreachable!()
+    };
+    let mut metadata: EntityInvocationRequest =
+        desert_rust::deserialize(&request.metadata).unwrap();
+    metadata.plan = EntityInvocationPlanReference::Root { plan };
+    request.metadata = desert_rust::serialize_to_byte_vec(&metadata).unwrap();
+    HostRequest::EntityInvocation(request)
+}
+
+/// The root plan inside the tool-call request of a `Start` or `HostStreamFrame` entry.
+fn root_plan(entry: &OplogEntry) -> EntityInvocationPlan {
+    let request = match entry {
+        OplogEntry::Start {
+            request: Some(request),
+            ..
+        } => request,
+        OplogEntry::HostStreamFrame { payload, .. } => payload,
+        other => panic!("expected a tool call entry, got {other:?}"),
+    };
+    let HostRequest::EntityInvocation(request) = inline_value(request) else {
+        panic!("expected a tool-call request")
+    };
+    let metadata: EntityInvocationRequest = desert_rust::deserialize(&request.metadata).unwrap();
+    let EntityInvocationPlanReference::Root { plan } = metadata.plan else {
+        panic!("expected a root plan")
+    };
+    plan
+}
+
+/// Every kind of entry that carries a tool's activation: a standalone tool's `create` entry, an
+/// `external-tool` invocation, and the `Start` and `HostStreamFrame` of a tool call with its root
+/// plan. A new carrier of the same activation fails here.
+#[test]
+fn every_carrier_of_a_tool_activation_reaches_a_processor_without_its_pinned_installation_parameters()
+ {
+    const TOOL_MARKER: &[u8] = b"pinned-tool-parameter-3b9d";
+    const MIDDLEWARE_MARKER: &[u8] = b"pinned-middleware-parameter-5e1c";
+    let holds =
+        |bytes: &[u8], marker: &[u8]| bytes.windows(marker.len()).any(|window| window == marker);
+    // The stored encoding, which the processor's own oplog keeps, and the gRPC form.
+    let forms = |entry: &OplogEntry| {
+        let proto: golem_api_grpc::proto::golem::worker::RawOplogEntry =
+            entry.clone().try_into().unwrap();
+        [
+            crate::serialization::serialize(entry).unwrap(),
+            proto.encode_to_vec(),
+        ]
+    };
+    let activation = activation_with_pinned_processors(
+        pinned_processor(0x31, TOOL_MARKER),
+        pinned_processor(0x32, MIDDLEWARE_MARKER),
+    );
+    let plan = activation.runtime_plan().unwrap();
+    let external_tool = || StoredAgentInvocationPayload::ExternalTool {
+        input: Box::new(TypedSchemaValue::new(
+            SchemaGraph::anonymous(SchemaType::tuple(Vec::new())),
+            SchemaValue::Tuple {
+                elements: Vec::new(),
+            },
+        )),
+        stdin: false,
+        stdout: true,
+        stderr: false,
+        activation: Box::new(activation.clone()),
+        caller: Caller::entry(account_principal()),
+        scope_card: None,
+    };
+    let frame = |payload| OplogEntry::HostStreamFrame {
+        timestamp: Timestamp::now_utc().rounded(),
+        parent_start_index: OplogIndex::from_u64(3),
+        kind: HostStreamKind::P3HttpRequestBody,
+        payload,
+    };
+    let carriers = [
+        (
+            "create",
+            create_entry(
+                Caller::entry(account_principal()),
+                Some(Box::new(StandaloneToolInvocation {
+                    tool_name: ToolName::try_from("grep").unwrap(),
+                    command_path: vec!["search".to_string()],
+                    invocation_id: InvocationId(Uuid::from_u128(0x7)),
+                    caller: Caller::entry(account_principal()),
+                    activation: activation.clone(),
+                })),
+            ),
+        ),
+        (
+            "agent-invocation-started",
+            started(serialized_inline(external_tool())),
+        ),
+        (
+            "pending-agent-invocation",
+            pending(serialized_inline(external_tool())),
+        ),
+        (
+            "start, inline",
+            tool_call_start(inline(root_tool_call_request(plan.clone()))),
+        ),
+        (
+            "start, serialized",
+            tool_call_start(serialized_inline(root_tool_call_request(plan.clone()))),
+        ),
+        (
+            "host-stream-frame, inline",
+            frame(inline(root_tool_call_request(plan.clone()))),
+        ),
+        (
+            "host-stream-frame, serialized",
+            frame(serialized_inline(root_tool_call_request(plan.clone()))),
+        ),
+    ];
+
+    for (kind, entry) in carriers {
+        for bytes in forms(&entry) {
+            assert!(
+                holds(&bytes, TOOL_MARKER) && holds(&bytes, MIDDLEWARE_MARKER),
+                "{kind}: the entry holds both parameters before the cleaning"
+            );
+        }
+
+        let received = entry.for_oplog_processor().unwrap();
+
+        for bytes in forms(&received) {
+            assert!(!holds(&bytes, TOOL_MARKER), "{kind}: {received:?}");
+            assert!(!holds(&bytes, MIDDLEWARE_MARKER), "{kind}: {received:?}");
+        }
+    }
+}
+
+#[test]
+fn a_tool_calls_root_plan_reaches_a_processor_with_valid_activations() {
+    let plan = activation_with_pinned_processors(
+        pinned_processor(0x31, b"pinned-tool-parameter-3b9d"),
+        pinned_processor(0x32, b"pinned-middleware-parameter-5e1c"),
+    )
+    .runtime_plan()
+    .unwrap();
+    let entry = tool_call_start(serialized_inline(root_tool_call_request(plan.clone())));
+
+    let received = root_plan(&entry.for_oplog_processor().unwrap());
+
+    assert_eq!(received.len(), plan.len());
+    received.validate().unwrap();
+    for position in 0..plan.len() as u32 {
+        let before = plan.layer(position).unwrap().activation();
+        let after = received.layer(position).unwrap().activation();
+        let grants = |activation: &EntityActivation| {
+            activation
+                .policy()
+                .provision()
+                .plugins
+                .iter()
+                .map(|plugin| plugin.environment_plugin_grant_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(grants(after), grants(before));
+        assert!(
+            after
+                .policy()
+                .provision()
+                .plugins
+                .iter()
+                .all(|plugin| plugin.parameters.is_empty())
+        );
+        assert_eq!(after.source(), before.source());
+        assert_eq!(after.deployment_revision(), before.deployment_revision());
+        assert_ne!(after.fingerprint(), before.fingerprint());
+        // The fingerprint matches the cleaned contents: both checked decodings accept it.
+        let json = serde_json::to_string(after).unwrap();
+        assert_eq!(
+            &serde_json::from_str::<EntityActivation>(&json).unwrap(),
+            after
+        );
+        let proto: golem_api_grpc::proto::golem::worker::EntityActivation = after.clone().into();
+        assert_eq!(&EntityActivation::try_from(proto).unwrap(), after);
     }
 }
 
