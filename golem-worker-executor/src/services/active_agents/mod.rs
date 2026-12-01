@@ -66,7 +66,6 @@ use crate::services::golem_config::{
 use crate::services::resource_limits::AtomicResourceEntry;
 use crate::worker::entity_invocation::{
     EntityBodyOutcome, EntityInvocationHandle, RetainedEntityStore, start_entity_invocation,
-    start_native_entity_invocation, start_pre_acquired_entity_invocation,
     start_registered_entity_invocation, start_registered_native_entity_invocation,
 };
 use crate::worker::entity_slot::ActiveEntityInvocationMetadata;
@@ -74,7 +73,7 @@ use crate::worker::entity_slot::EntitySlot;
 use crate::worker::instance::{
     EntityInvocationBody, InstanceHost, OwnerExecution, OwnerRuntimeResources,
 };
-use crate::worker::owner_lane::{EntityCallMode, OwnerInvocationId, OwnerInvocationTicket};
+use crate::worker::owner_lane::{EntityCallMode, OwnerInvocationId, OwnerInvocationRegistration};
 use crate::worker::status_flusher::AgentStatusFlushQueue;
 use crate::worker::{CreateIntent, NewOwner, RetirementReason, Worker, WorkerCreationMode};
 use crate::worker::{

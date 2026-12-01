@@ -1321,15 +1321,15 @@ async fn an_interrupt_during_the_drain_keeps_the_result(
 }
 
 /// The URL of a [`FlakyHttpServer`] and what it saw.
-struct FlakyHttpServer {
-    url: String,
-    connections: Arc<AtomicUsize>,
-    answered: Arc<AtomicUsize>,
+pub struct FlakyHttpServer {
+    pub url: String,
+    pub connections: Arc<AtomicUsize>,
+    pub answered: Arc<AtomicUsize>,
 }
 
 /// Starts an HTTP server that drops each of the first `failures` connections without a response,
 /// which is a transient failure of the request, and answers every later request with `200 OK`.
-async fn start_flaky_http_server(failures: usize) -> FlakyHttpServer {
+pub async fn start_flaky_http_server(failures: usize) -> FlakyHttpServer {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let connections = Arc::new(AtomicUsize::new(0));
@@ -1369,7 +1369,7 @@ async fn start_flaky_http_server(failures: usize) -> FlakyHttpServer {
 
 /// A fixed retry delay of `delay`, above the in-function retry limit, so that every transient
 /// failure falls back to a trap and a reconstruction.
-fn trap_retry_overrides(delay: Duration) -> TestExecutorOverrides {
+pub fn trap_retry_overrides(delay: Duration) -> TestExecutorOverrides {
     TestExecutorOverrides {
         configure: Some(Arc::new(move |config| {
             config.retry = RetryConfig {
@@ -1764,6 +1764,142 @@ async fn a_method_that_deadlocks_before_its_return_fails(
         format!("{error:#}").contains("deadlock detected"),
         "the method fails with the async deadlock: {error:#}"
     );
+
+    drop(executor);
+    Ok(())
+}
+
+/// A method whose background work waits only on in-guest state settles when the agent is idle,
+/// instead of failing with the async deadlock of its drain, and the next invocation of the
+/// serial agent starts. A later invocation wakes the waiter, which then calls the host. The waker
+/// settles at its own end, while the waiter's timer still runs: the waiter is the work of the
+/// invocation that spawned it. The serial gate waits for the waiter before the next invocation
+/// starts. A restart replays all of it.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn background_work_waiting_on_guest_state_settles_at_idle(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agents = Agents::new(&executor, component, &context, "guest-waiter").await?;
+    let invoke = async |executor: &TestWorkerExecutor, method: &str| {
+        tokio::time::timeout(
+            RESULT_WAIT,
+            executor.invoke_and_await_agent(
+                &agents.component,
+                &agents.worker,
+                method,
+                data_value!(),
+            ),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("{method} did not return within {RESULT_WAIT:?}"))?
+    };
+
+    assert_eq!(
+        invoke(&executor, "leave_waiter")
+            .await?
+            .into_typed::<String>()?,
+        "returned"
+    );
+    let oplog = agents.await_settled(&executor, "leave_waiter").await?;
+    let left = method_starts(&oplog, "leave_waiter")[0];
+    assert_eq!(
+        agents.completions(&executor).await?,
+        0,
+        "the next invocation starts while the waiter waits"
+    );
+
+    assert_eq!(
+        invoke(&executor, "wake_waiters")
+            .await?
+            .into_typed::<u64>()?,
+        1
+    );
+    assert_eq!(
+        agents.completions(&executor).await?,
+        1,
+        "the woken waiter ran to its end before the next invocation started"
+    );
+    let oplog = executor
+        .get_oplog(&agents.worker_id, OplogIndex::INITIAL)
+        .await?;
+    let started_of = |invocation_id| {
+        oplog
+            .iter()
+            .find(|entry| {
+                matches!(
+                    &entry.entry,
+                    PublicOplogEntry::AgentInvocationStarted(params) if matches!(
+                        &params.invocation,
+                        PublicAgentInvocation::AgentMethodInvocation(call)
+                            if call.invocation_id == invocation_id
+                    )
+                )
+            })
+            .map(|entry| entry.oplog_index)
+            .expect("the invocation is started")
+    };
+    let woke = method_starts(&oplog, "wake_waiters")[0];
+    let woke_started = started_of(woke);
+    let counted_started = started_of(*method_starts(&oplog, "completions").last().unwrap());
+    assert!(
+        settled_of(&oplog, &left)[0] < woke_started,
+        "leave_waiter settles before the next invocation starts"
+    );
+    assert!(
+        open_starts(&oplog, "monotonic-clock").is_empty(),
+        "the timer of the woken waiter has its terminal"
+    );
+    let woke_settled = settled_of(&oplog, &woke)[0];
+    let timer_starts = oplog
+        .iter()
+        .filter(|entry| match &entry.entry {
+            PublicOplogEntry::Start(params) => params.function_name.contains("monotonic-clock"),
+            _ => false,
+        })
+        .map(|entry| entry.oplog_index)
+        .collect::<Vec<_>>();
+    let timer_ends = oplog
+        .iter()
+        .filter(|entry| match &entry.entry {
+            PublicOplogEntry::End(end) => timer_starts.contains(&end.start_index),
+            _ => false,
+        })
+        .map(|entry| entry.oplog_index)
+        .collect::<Vec<_>>();
+    assert!(
+        !timer_starts.is_empty()
+            && timer_starts
+                .iter()
+                .chain(&timer_ends)
+                .all(|index| *index > woke_started && *index < counted_started),
+        "the woken waiter's calls lie after the start of wake_waiters and before the next \
+         invocation starts at {counted_started}: {timer_starts:?}, {timer_ends:?}"
+    );
+    assert!(
+        timer_ends.iter().all(|end| woke_settled < *end),
+        "wake_waiters settles at its own end, before the waiter's timer ends: settled at \
+         {woke_settled}, timer ends at {timer_ends:?}"
+    );
+
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    assert_eq!(
+        agents.completions(&executor).await?,
+        1,
+        "the restarted agent replays the waiter and its timer"
+    );
+    assert_each_settled_once(&executor, &agents.worker_id).await?;
 
     drop(executor);
     Ok(())

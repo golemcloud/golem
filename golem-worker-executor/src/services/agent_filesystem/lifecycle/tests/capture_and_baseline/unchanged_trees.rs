@@ -276,7 +276,7 @@ async fn a_live_stat_and_a_change_of_the_access_time_only_are_no_change() {
     let mark = first_mark(&filesystem).await;
     let times = times_of(&generation_handle, "a.txt").await;
 
-    // A live stat restores the times that it read, which the file already has.
+    // A replayed stat restores the times that it recorded, which the file already has.
     restore_times_of(
         &generation_handle,
         "a.txt",

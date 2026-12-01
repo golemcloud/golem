@@ -238,7 +238,7 @@ async fn monthly_stop_keeps_typed_signal_and_one_pending_tcp_result(
 
 #[test]
 #[timeout("2m")]
-async fn quota_before_guest_and_user_stop_after_selection_keep_one_result(
+async fn quota_during_a_guest_wait_and_user_stop_after_selection_keep_one_result(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
@@ -265,7 +265,11 @@ async fn quota_before_guest_and_user_stop_after_selection_keep_one_result(
             deps,
             &context,
             limits.clone(),
-            Arc::new(move |config| config.resource_usage_metering = metering),
+            Arc::new(move |config| {
+                config.resource_usage_metering = metering;
+                // The quota stop must find the invocation in its promise wait, not suspended by it.
+                config.suspend.wait_suspend_grace = Duration::from_secs(3600);
+            }),
         )
         .await?;
         let component = executor
@@ -281,12 +285,6 @@ async fn quota_before_guest_and_user_stop_after_selection_keep_one_result(
             .unwrap()
             .primary();
         let owned = id.clone();
-        let lane = worker.owner_execution().lane();
-        let prebody = if after_selection {
-            None
-        } else {
-            Some(lane.acquire_exclusive().await)
-        };
         let mut selected_write = if after_selection {
             Some(
                 executor
@@ -295,6 +293,11 @@ async fn quota_before_guest_and_user_stop_after_selection_keep_one_result(
             )
         } else {
             None
+        };
+        let function = if after_selection {
+            "increment"
+        } else {
+            "increment_after_promise"
         };
         let key = IdempotencyKey::fresh();
         let invocation = tokio::spawn({
@@ -308,22 +311,18 @@ async fn quota_before_guest_and_user_stop_after_selection_keep_one_result(
                         &component,
                         &name,
                         &key,
-                        "increment",
+                        function,
                         data_value!(),
                     )
                     .await
             }
         });
-        if prebody.is_some() {
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while lane.metadata().active_invocation_count == 0 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await?;
-        } else {
+        let promise = if after_selection {
             (&mut selected_write.as_mut().unwrap().0).await?;
-        }
+            None
+        } else {
+            Some(wait_for_promise_wait(&executor, &id.agent_id).await?)
+        };
         let mut raw = after_selection.then(|| worker.raw_interrupt_for_test());
         let receipt;
         let mut expected = None;
@@ -361,13 +360,11 @@ async fn quota_before_guest_and_user_stop_after_selection_keep_one_result(
                 worker.selected_owner_failure_for_test().await,
                 Some(ToolOwnerFailureMetadata::Lifecycle)
             );
-            // Started precedes Running. This stop exposes driver completion, not a signal receipt.
+            // The quota stop is internal and publishes no receipt.
             receipt = None;
         }
-        if let Some(prebody) = prebody {
-            drop(prebody);
-        } else {
-            selected_write.take().unwrap().1.send(false).unwrap();
+        if let Some(selected_write) = selected_write.take() {
+            selected_write.1.send(false).unwrap();
         }
         if let Some(raw) = &mut raw {
             assert_eq!(Some(raw.recv().await?), expected);
@@ -397,6 +394,11 @@ async fn quota_before_guest_and_user_stop_after_selection_keep_one_result(
             registry.set_policy(policy);
             limits.run_batch_for_test().await;
             executor.resume(&id, false).await?;
+            if let Some(promise) = &promise {
+                executor
+                    .complete_promise(&context.default_environment_id, promise, Vec::new())
+                    .await?;
+            }
         } else {
             // The receipt reports the Store's acknowledgement after the selected outcome. The
             // generation records `Interrupted` only after it unloads, so a resume before that
@@ -420,7 +422,7 @@ async fn quota_before_guest_and_user_stop_after_selection_keep_one_result(
             (2, 2)
         );
         let same_result = executor
-            .invoke_and_await_agent_with_key(&component, &name, &key, "increment", data_value!())
+            .invoke_and_await_agent_with_key(&component, &name, &key, function, data_value!())
             .await?;
         assert_eq!(
             same_result.into_return_value(),

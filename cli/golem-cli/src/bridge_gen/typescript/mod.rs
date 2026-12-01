@@ -4835,6 +4835,7 @@ mod streaming_tests {
             }],
             dependencies: vec![],
             mode: AgentMode::Durable,
+            serial: true,
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: vec![],

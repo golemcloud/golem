@@ -4175,6 +4175,7 @@ impl InitialComponentFileSource {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginInstallation {
+    pub installation_name: String,
     pub account: Option<String>,
     pub name: String,
     pub version: String,
@@ -4188,6 +4189,7 @@ impl PluginInstallation {
         file: app_raw::PluginInstallation,
     ) -> Option<PluginInstallation> {
         Some(PluginInstallation {
+            installation_name: file.installation_name,
             account: file.account,
             name: file.name,
             version: file.version,

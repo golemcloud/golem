@@ -699,13 +699,17 @@ impl EnvBasedTestDependencies {
         registry_service: Arc<dyn RegistryService>,
         temp_dir: &Path,
     ) -> Arc<dyn ShardManager> {
+        // The shard manager stops by design when a lease state write fails or times out, because
+        // the store may or may not hold the write. A deployment restarts it and the new process
+        // reloads the stored state; the restart monitor does the same here, so one slow write on
+        // a loaded runner does not leave the remaining tests without a shard manager.
         if let Some(launch) =
             Self::supported_launch(config, temp_dir, "shard_manager", rdb.as_ref(), 0)
         {
             return Arc::new(
                 SpawnedShardManager::new_supported(
                     launch,
-                    false,
+                    true,
                     config.default_stdout_level(),
                     config.default_stderr_level(),
                 )
@@ -718,7 +722,7 @@ impl EnvBasedTestDependencies {
                 &config.golem_repo_root.join("golem-shard-manager"),
                 config.number_of_shards_override,
                 None,
-                false,
+                true,
                 config.shard_manager_http_port,
                 config.shard_manager_grpc_port,
                 rdb,

@@ -50,11 +50,11 @@ use crate::model::oplog::public_oplog_entry::{
     CardRevokedParams, CardTransferConfirmedParams, CardTransferStartedParams,
     CardTransferredParams, CommittedRemoteTransactionParams, CompletionDeliveredParams,
     CompletionDiscardedParams, CreateParams, CreateResourceParams, DeactivatePluginParams,
-    DropResourceParams, EndParams, ErrorParams, ExitedParams, FailedUpdateParams, GrowMemoryParams,
-    HostStreamFrameParams, InterruptedParams, JumpParams, LogParams,
-    OplogProcessorCheckpointParams, PendingAgentInvocationParams, PendingUpdateParams,
-    PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams, RecoverySucceededParams,
-    RemoveRetryPolicyParams, RestartParams, ResumedParams, RevertParams,
+    DropResourceParams, EndParams, ErrorParams, ExitedParams, FailedUpdateParams,
+    FilesystemOrderingPointParams, GrowMemoryParams, HostStreamFrameParams, InterruptedParams,
+    JumpParams, LogParams, OplogProcessorCheckpointParams, PendingAgentInvocationParams,
+    PendingUpdateParams, PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams,
+    RecoverySucceededParams, RemoveRetryPolicyParams, RestartParams, ResumedParams, RevertParams,
     RolledBackRemoteTransactionParams, SetRetryPolicyParams, SnapshotConfirmedParams,
     SnapshotParams, SpanClosedParams, StartParams, StreamItemsParams, StreamRegisteredParams,
     StreamSessionParams, StreamTerminalParams, SuccessfulUpdateParams, SuspendParams,
@@ -178,7 +178,6 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                 observational_owner: start
                     .observational_owner
                     .map(crate::base_model::OplogIndex::from_u64),
-                driver: start.driver.map(crate::base_model::OplogIndex::from_u64),
                 request: start.request.map(TryInto::try_into).transpose()?,
                 durable_function_type: start
                     .durable_function_type
@@ -235,6 +234,16 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                     start_index: crate::base_model::OplogIndex::from_u64(
                         completion_delivered.start_index,
                     ),
+                }),
+            ),
+            oplog_entry::Entry::FilesystemOrderingPoint(ordering_point) => Ok(
+                PublicOplogEntry::FilesystemOrderingPoint(FilesystemOrderingPointParams {
+                    timestamp: ordering_point
+                        .timestamp
+                        .ok_or("Missing timestamp field")?
+                        .into(),
+                    anchor: crate::base_model::OplogIndex::from_u64(ordering_point.anchor),
+                    point: ordering_point.point,
                 }),
             ),
             oplog_entry::Entry::AgentInvocationStarted(agent_invocation_started) => Ok(
@@ -654,12 +663,14 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                     named_policy.try_into()?;
                 Ok(PublicOplogEntry::SetRetryPolicy(SetRetryPolicyParams {
                     timestamp: params.timestamp.ok_or("Missing timestamp field")?.into(),
+                    invocation_id: params.invocation_id.map(Into::into),
                     policy: internal.into(),
                 }))
             }
             oplog_entry::Entry::RemoveRetryPolicy(params) => Ok(
                 PublicOplogEntry::RemoveRetryPolicy(RemoveRetryPolicyParams {
                     timestamp: params.timestamp.ok_or("Missing timestamp field")?.into(),
+                    invocation_id: params.invocation_id.map(Into::into),
                     name: params.policy_name,
                 }),
             ),
@@ -911,7 +922,6 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                         function_name: start.function_name.clone(),
                         invocation_id: start.invocation_id.map(Into::into),
                         observational_owner: start.observational_owner.map(|id| id.as_u64()),
-                        driver: start.driver.map(|id| id.as_u64()),
                         request: start.request.map(TryInto::try_into).transpose()?,
                         durable_function_type: Some(start.durable_function_type.into()),
                         span_started: start.span_started.map(public_span_started_to_proto),
@@ -961,6 +971,17 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                         golem_api_grpc::proto::golem::worker::CompletionDeliveredParameters {
                             timestamp: Some(completion_delivered.timestamp.into()),
                             start_index: completion_delivered.start_index.as_u64(),
+                        },
+                    )),
+                }
+            }
+            PublicOplogEntry::FilesystemOrderingPoint(ordering_point) => {
+                golem_api_grpc::proto::golem::worker::OplogEntry {
+                    entry: Some(oplog_entry::Entry::FilesystemOrderingPoint(
+                        golem_api_grpc::proto::golem::worker::FilesystemOrderingPointParameters {
+                            timestamp: Some(ordering_point.timestamp.into()),
+                            anchor: ordering_point.anchor.as_u64(),
+                            point: ordering_point.point,
                         },
                     )),
                 }
@@ -1436,6 +1457,7 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                         golem_api_grpc::proto::golem::worker::SetRetryPolicyParameters {
                             timestamp: Some(params.timestamp.into()),
                             named_policy: Some(internal.into()),
+                            invocation_id: params.invocation_id.map(Into::into),
                         },
                     )),
                 }
@@ -1446,6 +1468,7 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                         golem_api_grpc::proto::golem::worker::RemoveRetryPolicyParameters {
                             timestamp: Some(params.timestamp.into()),
                             policy_name: params.name,
+                            invocation_id: params.invocation_id.map(Into::into),
                         },
                     )),
                 }
@@ -2022,7 +2045,7 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
                     initial_active_plugins: create
                         .initial_active_plugins
                         .into_iter()
-                        .map(|p| p.environment_plugin_grant_id)
+                        .map(|p| p.installation_id)
                         .collect(),
                     instance_id: create.instance_id,
                     never_live: create.never_live,
@@ -2051,7 +2074,6 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
                     function_name: HostFunctionName::from(start.function_name.as_str()),
                     invocation_id: start.invocation_id,
                     observational_owner: start.observational_owner,
-                    driver: start.driver,
                     request,
                     durable_function_type,
                     span_started: start
@@ -2102,6 +2124,13 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
                 Ok(OplogEntry::CompletionDelivered {
                     timestamp: completion_delivered.timestamp,
                     start_index: completion_delivered.start_index,
+                })
+            }
+            PublicOplogEntry::FilesystemOrderingPoint(ordering_point) => {
+                Ok(OplogEntry::FilesystemOrderingPoint {
+                    timestamp: ordering_point.timestamp,
+                    anchor: ordering_point.anchor,
+                    point: ordering_point.point,
                 })
             }
             PublicOplogEntry::AgentInvocationStarted(_) => {
@@ -2180,7 +2209,7 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
                 let new_active_plugins = p
                     .new_active_plugins
                     .iter()
-                    .map(|plugin| plugin.environment_plugin_grant_id)
+                    .map(|plugin| plugin.installation_id)
                     .collect();
                 Ok(OplogEntry::SuccessfulUpdate {
                     timestamp: p.timestamp,
@@ -2258,11 +2287,11 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
             }),
             PublicOplogEntry::ActivatePlugin(p) => Ok(OplogEntry::ActivatePlugin {
                 timestamp: p.timestamp,
-                plugin_grant_id: p.plugin.environment_plugin_grant_id,
+                installation_id: p.plugin.installation_id,
             }),
             PublicOplogEntry::DeactivatePlugin(p) => Ok(OplogEntry::DeactivatePlugin {
                 timestamp: p.timestamp,
-                plugin_grant_id: p.plugin.environment_plugin_grant_id,
+                installation_id: p.plugin.installation_id,
             }),
             PublicOplogEntry::Revert(p) => Ok(OplogEntry::Revert {
                 timestamp: p.timestamp,
@@ -2374,7 +2403,7 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
             PublicOplogEntry::OplogProcessorCheckpoint(p) => {
                 Ok(OplogEntry::OplogProcessorCheckpoint {
                     timestamp: p.timestamp,
-                    plugin_grant_id: p.plugin.environment_plugin_grant_id,
+                    installation_id: p.plugin.installation_id,
                     source_component_revision: p.source_component_revision,
                     target_agent_id: p.target_agent_id,
                     confirmed_up_to: p.confirmed_up_to,
@@ -2386,11 +2415,13 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
             PublicOplogEntry::SetRetryPolicy(p) => Ok(OplogEntry::SetRetryPolicy {
                 timestamp: p.timestamp,
                 entity_parent_start_index: None,
+                invocation_id: p.invocation_id,
                 policy: Box::new(p.policy.into()),
             }),
             PublicOplogEntry::RemoveRetryPolicy(p) => Ok(OplogEntry::RemoveRetryPolicy {
                 timestamp: p.timestamp,
                 entity_parent_start_index: None,
+                invocation_id: p.invocation_id,
                 name: p.name,
             }),
             PublicOplogEntry::CardRevoked(p) => Ok(OplogEntry::CardRevoked {

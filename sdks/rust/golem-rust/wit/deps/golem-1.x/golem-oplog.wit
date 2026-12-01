@@ -59,7 +59,7 @@ interface oplog {
         right: state-node-index,
     }
 
-    record environment-plugin-grant-id {
+    record plugin-installation-id {
         uuid: uuid,
     }
 
@@ -76,7 +76,8 @@ interface oplog {
     }
 
     record plugin-installation-description {
-        environment-plugin-grant-id: environment-plugin-grant-id,
+        installation-id: plugin-installation-id,
+        installation-name: string,
         plugin-priority: s32,
         plugin-name: string,
         plugin-version: string,
@@ -150,19 +151,12 @@ interface oplog {
     ///
     /// `denial` is the reason the host denied the call before it ran. A denied
     /// call never runs its operation, and its `end` holds the denied response.
-    ///
-    /// `driver` is the oplog index of the agent invocation whose settlement waits
-    /// for this call. It is present in two cases: a store task that records after
-    /// its spawning invocation closed records the invocation that resumed it, and
-    /// agent-level work recorded while an invocation runs records that invocation,
-    /// even when the call's invocation id is anchored at the same invocation.
     record start-parameters {
         timestamp: datetime,
         parent-start-index: option<oplog-index>,
         function-name: string,
         invocation-id: option<durable-invocation-id>,
         observational-owner: option<oplog-index>,
-        driver: option<oplog-index>,
         request: option<typed-schema-value>,
         durable-function-type: wrapped-function-type,
         span-started: option<span-started>,
@@ -254,6 +248,17 @@ interface oplog {
     record completion-delivered-parameters {
         timestamp: datetime,
         start-index: oplog-index,
+    }
+
+    /// Parameters of a `filesystem-ordering-point` entry: the ordering point `point` of the
+    /// filesystem operation anchored at the `start` at `anchor` (its effect on the agent's
+    /// shared filesystem, or the delivery of its result) took place here. No file data is
+    /// recorded; replay runs the ordering point at this position, so effects on the shared
+    /// filesystem keep their recorded order across overlapping invocations.
+    record filesystem-ordering-point-parameters {
+        timestamp: datetime,
+        anchor: oplog-index,
+        point: u64,
     }
 
     record local-span-data {
@@ -360,12 +365,16 @@ interface oplog {
     /// Parameters for a set-retry-policy oplog entry.
     record set-retry-policy-parameters {
         timestamp: datetime,
+        /// The durable invocation id of the guest import that made the change
+        invocation-id: option<durable-invocation-id>,
         policy: named-retry-policy,
     }
 
     /// Parameters for a remove-retry-policy oplog entry.
     record remove-retry-policy-parameters {
         timestamp: datetime,
+        /// The durable invocation id of the guest import that made the change
+        invocation-id: option<durable-invocation-id>,
         name: string,
     }
 
@@ -760,8 +769,6 @@ interface oplog {
         parent-start-index: option<oplog-index>,
         invocation-id: option<durable-invocation-id>,
         observational-owner: option<oplog-index>,
-        /// The invocation that drives the call when it is not the invocation the call belongs to
-        driver: option<oplog-index>,
         /// Whether the call carries a request: true for a durable call, false for a durable scope
         carries-request: bool,
         /// The request of the call, when it is known
@@ -776,7 +783,6 @@ interface oplog {
         observational-owner,
         request-presence,
         parent,
-        driver,
     }
 
     record failed-snapshot-assisted-update-details {
@@ -977,7 +983,7 @@ interface oplog {
         parent: option<agent-id>,
         component-size: u64,
         initial-total-linear-memory-size: u64,
-        initial-active-plugins: list<environment-plugin-grant-id>,
+        initial-active-plugins: list<plugin-installation-id>,
         local-agent-config: list<raw-local-agent-config-entry>,
         instance-id: uuid,
         /// Whether the agent is a never-live sandbox. A marked agent reports the
@@ -999,7 +1005,6 @@ interface oplog {
         function-name: string,
         invocation-id: option<durable-invocation-id>,
         observational-owner: option<oplog-index>,
-        driver: option<oplog-index>,
         request: option<oplog-payload>,
         durable-function-type: wrapped-function-type,
         span-started: option<span-started>,
@@ -1030,6 +1035,12 @@ interface oplog {
     record raw-completion-delivered-parameters {
         timestamp: datetime,
         start-index: oplog-index,
+    }
+
+    record raw-filesystem-ordering-point-parameters {
+        timestamp: datetime,
+        anchor: oplog-index,
+        point: u64,
     }
 
     /// Parameters for a host-stream-frame oplog entry, with the frame payload in raw
@@ -1227,7 +1238,8 @@ interface oplog {
         description: raw-update-description,
         update-attempt-index: option<oplog-index>,
         /// Who requested the update, in the oplog's binary encoding, as an `oplog-payload` holds the
-        /// caller of an invocation. `enrich-oplog-entries` gives it as a `public-caller`.
+        /// caller of an invocation, without a user's verified claims. `enrich-oplog-entries` gives
+        /// it as a `public-caller`.
         requester: list<u8>,
     }
 
@@ -1235,7 +1247,7 @@ interface oplog {
         timestamp: datetime,
         target-revision: component-revision,
         new-component-size: u64,
-        new-active-plugins: list<environment-plugin-grant-id>,
+        new-active-plugins: list<plugin-installation-id>,
         snapshot-assisted-details: option<snapshot-assisted-update-details>,
         /// The entries of the durable calls that the target revision's initializer made, if any
         bootstrap: option<oplog-region>,
@@ -1260,12 +1272,12 @@ interface oplog {
 
     record raw-activate-plugin-parameters {
         timestamp: datetime,
-        plugin-grant-id: environment-plugin-grant-id
+        installation-id: plugin-installation-id
     }
 
     record raw-deactivate-plugin-parameters {
         timestamp: datetime,
-        plugin-grant-id: environment-plugin-grant-id
+        installation-id: plugin-installation-id
     }
 
     record raw-begin-remote-transaction-parameters {
@@ -1287,7 +1299,7 @@ interface oplog {
 
     record raw-oplog-processor-checkpoint-parameters {
         timestamp: datetime,
-        plugin-grant-id: environment-plugin-grant-id,
+        installation-id: plugin-installation-id,
         source-component-revision: component-revision,
         target-agent-id: agent-id,
         confirmed-up-to: oplog-index,
@@ -1410,7 +1422,9 @@ interface oplog {
         /// The store holds the named filesystem snapshot; the `snapshot` entry with the same name is usable
         snapshot-confirmed(snapshot-confirmed-parameters),
         /// The agent released a host resource and its span closed; the release is not a durable call
-        span-closed(raw-span-closed-parameters)
+        span-closed(raw-span-closed-parameters),
+        /// An ordering point of a filesystem operation took place at this point in the recorded execution
+        filesystem-ordering-point(raw-filesystem-ordering-point-parameters)
     }
 
     variant public-oplog-entry {
@@ -1527,7 +1541,9 @@ interface oplog {
         /// The store holds the named filesystem snapshot; the `snapshot` entry with the same name is usable
         snapshot-confirmed(snapshot-confirmed-parameters),
         /// The agent released a host resource and its span closed; the release is not a durable call
-        span-closed(span-closed-parameters)
+        span-closed(span-closed-parameters),
+        /// An ordering point of a filesystem operation took place at this point in the recorded execution
+        filesystem-ordering-point(filesystem-ordering-point-parameters)
     }
 
     /// Enriches raw oplog entries into public oplog entries by resolving oplog payloads

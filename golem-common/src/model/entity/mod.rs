@@ -611,6 +611,37 @@ impl EntityActivation {
     pub fn fingerprint(&self) -> EntityActivationFingerprint {
         self.fingerprint
     }
+
+    /// This activation without the parameters of the processor installations that its policy's
+    /// provision pins, with a fingerprint over the changed policy, so the activation stays valid.
+    /// `None` when no pinned installation has parameters.
+    ///
+    /// Only the copy of an entry that an oplog processor receives uses it. The stored oplog keeps
+    /// the activation as it ran.
+    pub(crate) fn without_installation_parameters(&self) -> Result<Option<Self>, String> {
+        let mut policy = self.policy.clone();
+        let (EntityActivationPolicy::Tool { provision, .. }
+        | EntityActivationPolicy::ToolMiddleware { provision, .. }) = &mut policy;
+        let mut changed = false;
+        for plugin in provision
+            .plugins
+            .iter_mut()
+            .filter(|plugin| !plugin.parameters.is_empty())
+        {
+            plugin.parameters.clear();
+            changed = true;
+        }
+        if !changed {
+            return Ok(None);
+        }
+        Self::new_with_source(
+            self.source.clone(),
+            self.deployment_revision,
+            policy,
+            self.filesystem,
+        )
+        .map(Some)
+    }
 }
 
 #[derive(Deserialize)]
@@ -766,6 +797,26 @@ impl EntityInvocationPlan {
 
     pub fn is_empty(&self) -> bool {
         self.layers.is_empty()
+    }
+
+    /// This plan with each layer's activation without the parameters of the processor
+    /// installations that it pins (see [`EntityActivation::without_installation_parameters`]).
+    /// `None` when no layer changes.
+    pub(crate) fn without_installation_parameters(&self) -> Result<Option<Self>, String> {
+        let mut layers = self.layers.clone();
+        let mut changed = false;
+        for layer in &mut layers {
+            let (EntityInvocationPlanLayer::Middleware { activation, .. }
+            | EntityInvocationPlanLayer::Tool { activation }) = layer;
+            if let Some(cleaned) = activation.without_installation_parameters()? {
+                *activation = cleaned;
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(None);
+        }
+        Self::new(layers).map(Some)
     }
 }
 

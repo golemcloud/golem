@@ -34,6 +34,7 @@ pub struct ExtendedAgentType {
     pub methods: Vec<EnrichedAgentMethod>,
     pub dependencies: Vec<AgentDependency>,
     pub mode: AgentMode,
+    pub serial: bool,
     pub http_mount: Option<HttpMountDetails>,
     pub snapshotting: Snapshotting,
     pub config: Vec<ExtendedAgentConfigDeclaration>,
@@ -115,6 +116,7 @@ impl ExtendedAgentType {
             methods,
             dependencies: agent.dependencies,
             mode: agent.mode,
+            serial: agent.serial,
             http_mount: agent.http_mount,
             snapshotting: agent.snapshotting,
             config: agent
@@ -156,6 +158,7 @@ impl ExtendedAgentType {
                 .collect(),
             dependencies: self.dependencies.clone(),
             mode: self.mode,
+            serial: self.serial,
             http_mount: self.http_mount.clone(),
             snapshotting: self.snapshotting,
             config: self
@@ -409,6 +412,7 @@ mod tests {
             }],
             dependencies: vec![],
             mode: AgentMode::Ephemeral,
+            serial: true,
             http_mount: Some(HttpMountDetails {
                 path_prefix: vec![],
                 auth_details: Some(AuthDetails { required: false }),

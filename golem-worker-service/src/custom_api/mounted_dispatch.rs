@@ -18,8 +18,8 @@ use super::raw_handler::RawHandler;
 use super::route_resolver::ResolvedRouteEntry;
 use super::{ResponseBody, RichRequest, RichRouteBehaviour, RouteExecutionResult};
 use crate::api::agents::CreateAgentRequest;
+use golem_common::model::AgentId;
 use golem_common::model::agent::ParsedAgentKey;
-use golem_common::model::{AgentId, IdempotencyKey};
 use golem_common::schema::ExternalSchemaValue;
 use golem_schema::http::{FileMapping, FileResponseHeader};
 use golem_schema::schema::render::json_value::from_untrusted_json_value;
@@ -114,11 +114,7 @@ impl MountedDispatch {
                 errors: vec![error],
             }
         })?;
-        let key = request
-            .headers()
-            .get("idempotency-key")
-            .and_then(|value| value.to_str().ok())
-            .map(|value| IdempotencyKey::new(value.to_owned()));
+        let key = request.idempotency_key()?;
         let agent = self
             .worker_service
             .create_mounted_agent(

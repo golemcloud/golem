@@ -1847,14 +1847,13 @@ pub mod worker {
             scan_cursor: Option<AgentListCursor>,
             /// The maximum number of returned agents; returns all values if not specified.
             /// When multiple agent types are listed, the limit is applied to each separately.
-            /// With `--page`, the limit is the size of the page; see `--page` for Redis.
+            /// With `--page`, the limit is the size of the page.
             #[arg(long, short)]
             max_count: Option<u64>,
             /// Read one page of agents: at most `--max-count` agents (default: the HTTP batch
-            /// size, 50), from the selected components in the order of their names. On a server
-            /// whose indexed storage is Redis, `--max-count` is a target: Redis `SCAN` treats its
-            /// count as a hint, so a page can have more agents. The output has the `cursor` of the
-            /// next page when there can be more agents; pass it back as `--scan-cursor`. One page
+            /// size, 50), from the selected components in the order of their names. The output
+            /// has the `cursor` of the next page when there can be more agents; pass it back as
+            /// `--scan-cursor`. One page
             /// shares one scan budget of the server across its agent types: it makes at most the
             /// server's configured number of page calls, each with a share of the keys of the
             /// budget, within the server's scan time. So a page with a cursor can have fewer

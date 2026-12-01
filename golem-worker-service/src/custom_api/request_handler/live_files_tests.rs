@@ -86,6 +86,7 @@ fn live_files_harness() -> InvocationHarness {
             methods: vec![],
             dependencies: vec![],
             mode: AgentMode::Durable,
+            serial: true,
             http_mount: None,
             snapshotting: golem_common::model::agent::Snapshotting::Disabled(Empty {}),
             config: vec![],
