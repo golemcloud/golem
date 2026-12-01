@@ -187,11 +187,11 @@ const valibotWalker: SchemaWalker = (schema, recurse, context): SchemaCodec => {
     // definitions, so we pass `undefined`.
     if (typeof getter !== 'function') throw new Error('Valibot lazy schema has no getter thunk');
     const codec = recurse(getter(undefined));
-    if (!validateContainer || !codec.validateConfigContainer) return codec;
+    if (!validateContainer || (!codec.validateConfigContainer && !codec.resolveRef)) return codec;
     return {
       ...codec,
       validateConfigContainer: (value) => {
-        codec.validateConfigContainer!(value);
+        codec.validateConfigContainer?.(value);
         validateContainer(value);
       },
     };

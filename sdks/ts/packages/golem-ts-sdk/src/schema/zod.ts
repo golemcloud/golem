@@ -237,11 +237,11 @@ const zodWalker: SchemaWalker = (schema, recurse, context): SchemaCodec => {
     ? (value: unknown) => validateConfigContainer(schema, value)
     : undefined;
   const withWrapperChecks = (codec: SchemaCodec): SchemaCodec => {
-    if (!validateContainer || !codec.validateConfigContainer) return codec;
+    if (!validateContainer || (!codec.validateConfigContainer && !codec.resolveRef)) return codec;
     return {
       ...codec,
       validateConfigContainer: (value) => {
-        codec.validateConfigContainer!(value);
+        codec.validateConfigContainer?.(value);
         validateContainer(value);
       },
     };

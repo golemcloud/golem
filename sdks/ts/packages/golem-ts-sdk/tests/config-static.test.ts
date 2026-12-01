@@ -218,6 +218,59 @@ describe('static config', () => {
     ).toThrow(/Invalid static config default/);
   });
 
+  it.each([
+    [
+      'Zod',
+      () => {
+        const Node: z.ZodType = z.object({
+          count: z.number(),
+          children: z.array(z.lazy(() => Node).refine((node: any) => node.count > 10)),
+        });
+        return Node;
+      },
+    ],
+    [
+      'Zod 3',
+      () => {
+        const Node: z3.ZodType = z3.object({
+          count: z3.number(),
+          children: z3.array(z3.lazy(() => Node).refine((node: any) => node.count > 10)),
+        });
+        return Node;
+      },
+    ],
+    [
+      'Valibot',
+      () => {
+        const Node: any = valibot.object({
+          count: valibot.number(),
+          children: valibot.array(
+            valibot.pipe(
+              valibot.lazy(() => Node),
+              valibot.check((node: any) => node.count > 10),
+            ),
+          ),
+        });
+        return Node;
+      },
+    ],
+  ] as const)('%s retains refinements on recursive child wrappers', (_, schema) => {
+    const Node = schema();
+    const leaf = { count: 12, children: [] };
+    const child = { count: 11, children: [leaf] };
+    const data = { count: 1, children: [child] };
+    const [declaration] = compileConfig({ node: s.default(Node, data) });
+    expect(declaration.codec.fromValue(declaration.defaultValue!)).toEqual(data);
+    for (const invalidChild of [
+      { ...child, count: 10 },
+      { ...child, children: [{ ...leaf, count: 10 }] },
+    ]) {
+      expect(() =>
+        compileConfig({ node: s.default(Node, { ...data, children: [invalidChild] }) }),
+      ).toThrow(/Invalid static config default/);
+    }
+  });
+
   it('retains inner and lazy-wrapper Valibot checks on static defaults', () => {
     let calls = 0;
     const scalar = valibot.pipe(
