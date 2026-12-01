@@ -37,24 +37,14 @@ impl FromStr for AccountPattern {
     type Err = ParseError;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        if text == "?account" {
-            return Ok(Self::Holder);
+        let invalid = || ParseError::InvalidOwner(text.into());
+        match text.strip_suffix("/**") {
+            None if text == "?account" => Ok(Self::Holder),
+            None => text.parse().map(Self::Exact).map_err(|_| invalid()),
+            Some("") => Ok(Self::Subtree(AccountPath::root())),
+            Some("/") => Err(invalid()),
+            Some(path) => path.parse().map(Self::Subtree).map_err(|_| invalid()),
         }
-        if text == "/**" {
-            return Ok(Self::Subtree(AccountPath::root()));
-        }
-        if let Some(path) = text.strip_suffix("/**") {
-            if path == "/" {
-                return Err(ParseError::InvalidOwner(text.into()));
-            }
-            return path
-                .parse()
-                .map(Self::Subtree)
-                .map_err(|_| ParseError::InvalidOwner(text.into()));
-        }
-        text.parse()
-            .map(Self::Exact)
-            .map_err(|_| ParseError::InvalidOwner(text.into()))
     }
 }
 
@@ -166,11 +156,10 @@ impl FromStr for OwnerPattern {
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let invalid = || ParseError::InvalidOwner(text.into());
-        if text == "?agent" {
-            return Ok(Self::HolderAgent);
-        }
-        if text == "{ self }" {
-            return Ok(Self::ToolSelf);
+        match text {
+            "?agent" => return Ok(Self::HolderAgent),
+            "{ self }" => return Ok(Self::ToolSelf),
+            _ => {}
         }
         if let Some(field) = text
             .strip_prefix("{ field: ")
@@ -202,23 +191,24 @@ impl FromStr for OwnerPattern {
         if let Some((environment, leaf)) = text.rsplit_once('/')
             && let Ok(environment) = environment.parse::<EnvironmentPattern>()
         {
-            if let Some(name) = leaf.strip_suffix("(*)") {
-                if name.is_empty()
-                    || name
-                        .chars()
-                        .any(|c| c.is_whitespace() || c.is_control() || "?*()@:{}[]".contains(c))
+            return match leaf.strip_suffix("(*)") {
+                Some(name)
+                    if name.is_empty()
+                        || name.chars().any(|c| {
+                            c.is_whitespace() || c.is_control() || "?*()@:{}[]".contains(c)
+                        }) =>
                 {
-                    return Err(invalid());
+                    Err(invalid())
                 }
-                return Ok(Self::AgentType {
+                Some(name) => Ok(Self::AgentType {
                     environment,
                     agent_type: AgentTypeName(name.into()),
-                });
-            }
-            return Ok(Self::Tool {
-                environment,
-                tool_name: ToolName::try_from(leaf).map_err(|_| invalid())?,
-            });
+                }),
+                None => Ok(Self::Tool {
+                    environment,
+                    tool_name: ToolName::try_from(leaf).map_err(|_| invalid())?,
+                }),
+            };
         }
         text.parse().map(Self::Account)
     }

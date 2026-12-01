@@ -54,12 +54,11 @@ pub(super) fn split_at_top_level(
     let mut escaped = false;
     for (index, c) in text.char_indices() {
         if quoted {
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                quoted = false;
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => quoted = false,
+                _ => {}
             }
             continue;
         }

@@ -93,14 +93,12 @@ impl FromStr for PrincipalPattern {
         if text.starts_with('(') {
             return text.parse().map(Self::Pair);
         }
-        let selector: OwnerPattern = text.parse()?;
-        if matches!(
-            selector,
-            OwnerPattern::ToolSelf | OwnerPattern::ToolField(_) | OwnerPattern::Entity(_)
-        ) {
-            return Err(ParseError::InvalidRecipient(text.into()));
+        match text.parse()? {
+            OwnerPattern::ToolSelf | OwnerPattern::ToolField(_) | OwnerPattern::Entity(_) => {
+                Err(ParseError::InvalidRecipient(text.into()))
+            }
+            selector => Ok(Self::Selector(selector)),
         }
-        Ok(Self::Selector(selector))
     }
 }
 
@@ -124,23 +122,23 @@ pub enum Recipient {
 impl FromStr for Recipient {
     type Err = ParseError;
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        if text == "*" {
-            return Ok(Self::Any);
-        }
-        if let Some(inner) = text.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            let mut patterns = Vec::new();
-            let mut rest = inner;
-            while let Some((part, tail)) = super::parsing::split_at_top_level(rest, ',')? {
-                patterns.push(part.trim().parse()?);
-                rest = tail;
+        match text.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            None if text == "*" => Ok(Self::Any),
+            None => Ok(Self::Set(vec![text.parse()?])),
+            Some(inner) => {
+                let mut patterns = Vec::new();
+                let mut rest = inner;
+                while let Some((part, tail)) = super::parsing::split_at_top_level(rest, ',')? {
+                    patterns.push(part.trim().parse()?);
+                    rest = tail;
+                }
+                patterns.push(rest.trim().parse()?);
+                if patterns.len() < 2 {
+                    return Err(ParseError::InvalidRecipient(text.into()));
+                }
+                Ok(Self::Set(patterns))
             }
-            patterns.push(rest.trim().parse()?);
-            if patterns.len() < 2 {
-                return Err(ParseError::InvalidRecipient(text.into()));
-            }
-            return Ok(Self::Set(patterns));
         }
-        Ok(Self::Set(vec![text.parse()?]))
     }
 }
 
