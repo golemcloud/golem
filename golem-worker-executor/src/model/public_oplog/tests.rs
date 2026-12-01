@@ -713,7 +713,7 @@ async fn checkpoint_after_plugin_removal_uses_recorded_source_revision() {
     let plugin = InstalledPlugin {
         environment_plugin_grant_id: EnvironmentPluginGrantId::new(),
         priority: PluginPriority(0),
-        parameters: BTreeMap::new(),
+        parameters: BTreeMap::from([("mode".to_string(), "full".to_string())]),
         plugin_registration_id: PluginRegistrationId::new(),
         plugin_name: "removed-plugin".to_string(),
         plugin_version: "1.0".to_string(),
@@ -830,6 +830,9 @@ async fn checkpoint_after_plugin_removal_uses_recorded_source_revision() {
         plugin.environment_plugin_grant_id
     );
     assert_eq!(params.plugin.plugin_name, plugin.plugin_name);
+    // A REST oplog read and `golem agent oplog` show this form, with the installation's
+    // parameters. Only the guest functions of `golem:api/oplog` remove them.
+    assert_eq!(params.plugin.parameters, plugin.parameters);
 
     let proto: golem_api_grpc::proto::golem::worker::OplogEntry =
         public.clone().try_into().unwrap();
