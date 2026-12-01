@@ -116,11 +116,11 @@ func TestControlAndRevertKeepTheirActionAndBothRoles(t *testing.T) {
 		}),
 	}
 	entries := []Entry{
-		oplogwit.MakePublicOplogEntryControl(oplogwit.ControlParameters{
+		oplogwit.MakePublicOplogEntryControl(ControlParameters{
 			Requester: requester,
 			Action:    oplogwit.MakeControlActionResume(true),
 		}),
-		oplogwit.MakePublicOplogEntryRevert(oplogwit.RevertParameters{
+		oplogwit.MakePublicOplogEntryRevert(RevertParameters{
 			DroppedRegion:    oplogwit.OplogRegion{Start: 3, End: 9},
 			RestoredRevision: 4,
 			Requester:        requester,
@@ -131,9 +131,16 @@ func TestControlAndRevertKeepTheirActionAndBothRoles(t *testing.T) {
 		var caller oplogwit.PublicCaller
 		switch e.Tag() {
 		case Control:
-			action := e.Control().Action
-			if action.Tag() != oplogwit.ControlActionResume || !action.Resume() {
-				t.Fatalf("action = %+v, want a forced resume", action)
+			var action ControlAction = e.Control().Action
+			switch action.Tag() {
+			case ControlActionInterrupt, ControlActionSimulateCrash, ControlActionCancelInvocation:
+				t.Fatalf("action = %+v, want a resume", action)
+			case ControlActionResume:
+				if !action.Resume() {
+					t.Fatalf("action = %+v, want a forced resume", action)
+				}
+			default:
+				t.Fatalf("unexpected action tag %d", action.Tag())
 			}
 			caller = e.Control().Requester
 			got = append(got, "control")
