@@ -1,8 +1,12 @@
 // Regression coverage for standalone tool routing and authorization during discovery outages.
 mod provisional_dynamic_retry_tests {
     use super::*;
+    use crate::service::worker::test_audit::{TestAuditSink, audit_into};
+    use golem_common::model::authority::CatalogOperation;
     use golem_common::model::mcp_import::McpImportSource;
     use golem_mcp_import::tool::{Limits, ProjectedTool};
+    use golem_service_base::model::auth::AuthorizationError;
+    use golem_service_base::model::auth::audit::AuditOutcome;
     use golem_service_base::model::mcp_import::McpImportObservation;
     use std::sync::atomic::Ordering;
     use test_r::test;
@@ -10,7 +14,9 @@ mod provisional_dynamic_retry_tests {
     #[test]
     async fn accepted_dynamic_tool_retry_survives_unavailable_discovery() {
         for named in [false, true] {
-            let (harness, registry) = mcp_description_harness(false, false).await;
+            let (mut harness, registry) = mcp_description_harness(false, false).await;
+            let sink = TestAuditSink::keeping();
+            harness.worker_service.audit = audit_into(sink.clone());
             *harness
                 .worker_client
                 .metadata_component_revision
@@ -139,10 +145,15 @@ mod provisional_dynamic_retry_tests {
                     request.clone(),
                     Some(key.clone()),
                     auth.clone(),
+                    Surface::Rest,
                 )
                 .await
                 .expect("first invocation must be accepted");
             assert_eq!(decisions() - before, 1, "one decision for a fresh call");
+            assert!(
+                sink.records().is_empty(),
+                "allowed invocations are not audited"
+            );
             assert_eq!(
                 harness
                     .worker_client
@@ -213,6 +224,7 @@ mod provisional_dynamic_retry_tests {
                         .unwrap()
                         .remove(&owner)
                 };
+                let records_before = sink.records().len();
                 let rest_error = harness
                     .worker_service
                     .invoke_tool_rest(
@@ -220,9 +232,18 @@ mod provisional_dynamic_retry_tests {
                         request.clone(),
                         Some(key.clone()),
                         view_only.clone(),
+                        Surface::Rest,
                     )
                     .await
                     .expect_err("View alone cannot invoke a missing or retained tool owner");
+                let records = sink.records();
+                assert_eq!(records.len(), records_before + 1);
+                assert_eq!(
+                    records.last().unwrap().operation,
+                    CatalogOperation::InvokeTool.name()
+                );
+                assert_eq!(records.last().unwrap().surface, "rest");
+                assert_ne!(records.last().unwrap().outcome, AuditOutcome::Allowed);
                 let session_error = harness
                     .worker_service
                     .invoke_agent_session(
@@ -230,10 +251,19 @@ mod provisional_dynamic_retry_tests {
                         Box::pin(stream::empty()),
                         false,
                         view_only.clone(),
+                        Surface::Attach,
                     )
                     .await
                     .err()
                     .expect("View alone cannot start a missing or retained tool session");
+                let records = sink.records();
+                assert_eq!(records.len(), records_before + 2);
+                assert_eq!(
+                    records.last().unwrap().operation,
+                    CatalogOperation::InvokeTool.name()
+                );
+                assert_eq!(records.last().unwrap().surface, "attach");
+                assert_ne!(records.last().unwrap().outcome, AuditOutcome::Allowed);
                 for error in [rest_error, session_error] {
                     assert!(
                         matches!(
@@ -277,6 +307,37 @@ mod provisional_dynamic_retry_tests {
                     1
                 );
             }
+            harness.worker_service.audit = audit_into(TestAuditSink::failing());
+            let error = harness
+                .worker_service
+                .invoke_tool_rest(
+                    harness.environment_id,
+                    request.clone(),
+                    Some(key.clone()),
+                    view_only,
+                    Surface::Rest,
+                )
+                .await
+                .unwrap_err();
+            let WorkerServiceError::AuthError(AuthServiceError::Unauthorized(error)) = error else {
+                panic!("a failed denial audit must preserve the denial: {error:?}");
+            };
+            assert!(!matches!(error, AuthorizationError::AuditUnavailable(_)));
+            assert_eq!(
+                registry.mcp_requests.lock().unwrap().len(),
+                discovery_requests
+            );
+            assert_eq!(
+                harness
+                    .worker_client
+                    .invocation_session_starts
+                    .lock()
+                    .unwrap()
+                    .len(),
+                1
+            );
+            harness.worker_service.audit = audit_into(sink.clone());
+            let records_before_retry = sink.records().len();
             let before = decisions();
             let retry = harness
                 .worker_service
@@ -285,6 +346,7 @@ mod provisional_dynamic_retry_tests {
                     request.clone(),
                     Some(key.clone()),
                     auth.clone(),
+                    Surface::Rest,
                 )
                 .await;
             assert!(
@@ -304,6 +366,7 @@ mod provisional_dynamic_retry_tests {
                     Box::pin(stream::empty()),
                     false,
                     auth.clone(),
+                    Surface::Attach,
                 )
                 .await
                 .expect("the public session retry must also route to the accepted owner");
@@ -311,6 +374,11 @@ mod provisional_dynamic_retry_tests {
                 decisions() - before,
                 1,
                 "one decision for a retained session"
+            );
+            assert_eq!(
+                sink.records().len(),
+                records_before_retry,
+                "allowed retries are not audited"
             );
             assert_eq!(
                 registry.mcp_requests.lock().unwrap().len(),
@@ -337,7 +405,8 @@ mod provisional_dynamic_retry_tests {
                         harness.environment_id,
                         request.clone(),
                         Some(IdempotencyKey::fresh()),
-                        auth.clone()
+                        auth.clone(),
+                        Surface::Rest,
                     )
                     .await
                     .is_err(),
@@ -369,7 +438,13 @@ mod provisional_dynamic_retry_tests {
                 assert!(
                     harness
                         .worker_service
-                        .invoke_tool_rest(harness.environment_id, request, Some(key), auth)
+                        .invoke_tool_rest(
+                            harness.environment_id,
+                            request,
+                            Some(key),
+                            auth,
+                            Surface::Rest
+                        )
                         .await
                         .is_err(),
                     "a remapped alias must not reach the old retained owner during an outage"
@@ -402,6 +477,7 @@ mod provisional_dynamic_retry_tests {
                 request.clone(),
                 Some(key.clone()),
                 auth.clone(),
+                Surface::Rest,
             )
             .await
             .unwrap();
@@ -463,13 +539,20 @@ mod provisional_dynamic_retry_tests {
                 request.clone(),
                 Some(key.clone()),
                 auth.clone(),
+                Surface::Rest,
             )
             .await
             .unwrap();
         request.command_path = vec!["forecast".into()];
         harness
             .worker_service
-            .invoke_tool_rest(harness.environment_id, request, Some(key), auth)
+            .invoke_tool_rest(
+                harness.environment_id,
+                request,
+                Some(key),
+                auth,
+                Surface::Rest,
+            )
             .await
             .unwrap();
 
@@ -539,6 +622,7 @@ mod provisional_dynamic_retry_tests {
                 request.clone(),
                 Some(key.clone()),
                 auth.clone(),
+                Surface::Rest,
             )
             .await
             .expect("a fresh static root needs no environment View grant");
@@ -577,7 +661,13 @@ mod provisional_dynamic_retry_tests {
         let before = decisions();
         harness
             .worker_service
-            .invoke_tool_rest(harness.environment_id, request, Some(key), auth)
+            .invoke_tool_rest(
+                harness.environment_id,
+                request,
+                Some(key),
+                auth,
+                Surface::Rest,
+            )
             .await
             .expect("an accepted root authorizes against its recorded owner");
         assert_eq!(
@@ -592,6 +682,7 @@ mod provisional_dynamic_retry_tests {
                 Box::pin(stream::empty()),
                 false,
                 auth_ctx_with_permissions(vec![]),
+                Surface::Attach,
             )
             .await
             .err()

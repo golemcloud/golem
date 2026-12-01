@@ -37,6 +37,7 @@ use golem_common::model::{
 };
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
+use golem_service_base::model::auth::surface::Surface;
 use jiff::Timestamp;
 use std::time::SystemTime;
 use tracing::warn;
@@ -59,6 +60,7 @@ impl WorkerService {
         environment_id: EnvironmentId,
         invocation_id: &OwnedInvocationId,
         auth_ctx: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<Invocation> {
         let agent_id = self
             .invocation_address(environment_id, invocation_id, &auth_ctx)
@@ -73,6 +75,7 @@ impl WorkerService {
                     invocation_id,
                     AgentPermission::Agent(AgentVerb::View, AgentResourcePattern::Any),
                 ),
+                surface,
             )
             .await?;
         let summary = self
@@ -82,7 +85,7 @@ impl WorkerService {
             InvocationState::Completed
             | InvocationState::BackgroundFailed
             | InvocationState::Failed => {
-                self.invocation_outcome(&agent, invocation_id, &summary, auth_ctx)
+                self.invocation_outcome(&agent, invocation_id, &summary, auth_ctx, surface)
                     .await?
             }
             _ => None,
@@ -96,12 +99,14 @@ impl WorkerService {
         agent_id: &AgentId,
         query: InvocationListQuery,
         auth_ctx: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<InvocationPage> {
         self.require_agent_address(
             &OwnedAgentId::new(environment_id, agent_id),
             &auth_ctx,
             AgentVerb::View,
             AgentResourcePattern::Any,
+            surface,
         )
         .await?;
         self.agent_for_invocation_read(
@@ -116,6 +121,7 @@ impl WorkerService {
                     AgentResourcePattern::Any,
                 )],
             ),
+            surface,
         )
         .await?;
         let request = executor::ListInvocationsRequest {
@@ -165,6 +171,7 @@ impl WorkerService {
         tool_name: Option<&ToolName>,
         command: Option<&str>,
         auth_ctx: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<Vec<InvocationSummary>> {
         if let Some(tool_name) = tool_name {
             if let Some(agent_id) = agent_id {
@@ -173,6 +180,7 @@ impl WorkerService {
                     &auth_ctx,
                     AgentVerb::View,
                     AgentResourcePattern::Any,
+                    surface,
                 )
                 .await?;
             }
@@ -215,6 +223,7 @@ impl WorkerService {
                                 AgentVerb::View,
                                 AgentResourcePattern::Any,
                             )]),
+                            surface,
                         )
                         .await?;
                     let agent_type_name = agent
@@ -282,6 +291,7 @@ impl WorkerService {
                             idempotency_key,
                             Some(operation),
                             auth_ctx.clone(),
+                            surface,
                         )
                         .await
                     {
@@ -303,7 +313,7 @@ impl WorkerService {
                     let id =
                         OwnedInvocationId::new(InvocationOwner::Tool(tool_name.clone()), unique);
                     match self
-                        .get_invocation(environment_id, &id, auth_ctx.clone())
+                        .get_invocation(environment_id, &id, auth_ctx.clone(), surface)
                         .await
                     {
                         Ok(found) => matches.push(found.summary),
@@ -335,6 +345,7 @@ impl WorkerService {
             idempotency_key,
             operation,
             auth_ctx,
+            surface,
         )
         .await
     }
@@ -346,12 +357,14 @@ impl WorkerService {
         idempotency_key: &IdempotencyKey,
         operation: Option<String>,
         auth_ctx: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<Vec<InvocationSummary>> {
         self.require_agent_address(
             &OwnedAgentId::new(environment_id, agent_id),
             &auth_ctx,
             AgentVerb::View,
             AgentResourcePattern::Any,
+            surface,
         )
         .await?;
         self.agent_for_invocation_read(
@@ -366,6 +379,7 @@ impl WorkerService {
                     AgentResourcePattern::Any,
                 )],
             ),
+            surface,
         )
         .await?;
         // A caller without a scope never started an invocation with a key.
@@ -402,6 +416,7 @@ impl WorkerService {
         environment_id: EnvironmentId,
         invocation_id: &OwnedInvocationId,
         auth_ctx: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<InvocationSummary> {
         let agent_id = self
             .invocation_address(environment_id, invocation_id, &auth_ctx)
@@ -426,6 +441,7 @@ impl WorkerService {
                         )),
                     ),
                 ),
+                surface,
             )
             .await?;
         // The executor rejects an unknown ID as an invalid request, so the ID is resolved first.
@@ -484,12 +500,14 @@ impl WorkerService {
         agent_id: &AgentId,
         auth_ctx: &AuthCtx,
         access: &AgentAccess,
+        surface: Surface,
     ) -> WorkerResult<ManagedAgent> {
         self.managed_agent(
             &OwnedAgentId::new(environment_id, agent_id),
             None,
             auth_ctx,
             access,
+            surface,
         )
         .await
     }
@@ -518,6 +536,7 @@ impl WorkerService {
         invocation_id: &OwnedInvocationId,
         summary: &InvocationSummary,
         auth_ctx: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<Option<InvocationOutcome>> {
         let agent_id = &agent.agent_id.agent_id;
         let start = InvocationStart {
@@ -534,7 +553,7 @@ impl WorkerService {
             attempt_id: Some(uuid::Uuid::new_v4().into()),
             ..Default::default()
         };
-        let output = match self.lookup_agent_invocation(start, auth_ctx).await {
+        let output = match self.lookup_agent_invocation(start, auth_ctx, surface).await {
             Ok(output) => output,
             Err(error) => {
                 if summary.state == InvocationState::Failed
