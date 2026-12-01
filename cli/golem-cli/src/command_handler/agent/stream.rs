@@ -18,9 +18,8 @@ use crate::model::agent::AgentLogStreamOptions;
 use crate::model::format::Format;
 use anyhow::{Context, anyhow};
 use bytes::Bytes;
-use futures_util::future::Either;
 use futures_util::stream::{SplitSink, SplitStream};
-use futures_util::{SinkExt, StreamExt, TryStreamExt, future, pin_mut};
+use futures_util::{SinkExt, StreamExt, TryStreamExt};
 use golem_common::model::auth::TokenSecret;
 use golem_common::model::component::ComponentId;
 use golem_common::model::{AgentEvent, AgentId, IdempotencyKey, LogLevel, Timestamp};
@@ -33,7 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
-use tokio::{task, time};
+use tokio::time;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::handshake::client::Request;
@@ -182,33 +181,28 @@ impl AgentConnection {
             _ => anyhow!("Websocket connect failed, error: {}", e),
         })?;
 
-        let (write, read) = ws_stream.split();
-
-        let ping_interval = self.ping_interval;
-        let pings = task::spawn(async move { Self::ping_loop(write, ping_interval).await });
-
-        let output = self.output.clone();
-        let active_target_idempotency_key = self.active_target_idempotency_key.clone();
-        let idempotency_key = self.idempotency_key.clone();
-        let goal_reached = self.goal_reached.clone();
-        let read_messages = task::spawn(async move {
-            Self::read_loop(
-                read,
-                output,
-                active_target_idempotency_key,
-                idempotency_key,
-                goal_reached,
-            )
-            .await;
-        });
-
-        pin_mut!(pings, read_messages);
-        match future::select(pings, read_messages).await {
-            Either::Left((Ok(result), _)) => Err(result),
-            Either::Left((Err(err), _)) => Err(anyhow!(err)),
-            Either::Right((Ok(_), _)) => Ok(()),
-            Either::Right((Err(err), _)) => Err(anyhow!(err)),
-        }
+        let (mut write, mut read) = ws_stream.split();
+        // Poll both halves in this task, so neither can outlive the connection or keep sending
+        // pings after the invocation finishes.
+        let result = tokio::select! {
+            error = Self::ping_loop(&mut write, self.ping_interval) => Err(error),
+            () = Self::read_loop(
+                &mut read, self.output.clone(), self.active_target_idempotency_key.clone(),
+                self.idempotency_key.clone(), self.goal_reached.clone(),
+            ) => Ok(()),
+        };
+        // A missing peer close must not delay a completed invocation indefinitely.
+        let _ = time::timeout(Duration::from_secs(1), async {
+            write.close().await?;
+            while let Some(message) = read.next().await {
+                if matches!(message?, Message::Close(_)) {
+                    break;
+                }
+            }
+            Ok::<_, tungstenite::Error>(())
+        })
+        .await;
+        result
     }
 
     fn create_request(
@@ -258,7 +252,7 @@ impl AgentConnection {
     }
 
     async fn ping_loop(
-        mut write: SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>,
+        write: &mut SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>,
         ping_interval: Duration,
     ) -> anyhow::Error {
         let mut interval = time::interval(ping_interval);
@@ -281,7 +275,7 @@ impl AgentConnection {
     }
 
     async fn read_loop(
-        read: SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
+        read: &mut SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
         output: AgentStreamOutput,
         active_target_idempotency_key: Arc<Mutex<Option<IdempotencyKey>>>,
         idempotency_key_to_look_for: Option<IdempotencyKey>,
@@ -294,6 +288,10 @@ impl AgentConnection {
                 let active_target_idempotency_key = active_target_idempotency_key.clone();
                 let goal_reached = goal_reached.clone();
                 async move {
+                    if matches!(message, Message::Close(_)) {
+                        let _ = Self::parse_websocket_message(message);
+                        return Err(tungstenite::error::Error::ConnectionClosed);
+                    }
                     let mut active_target_idempotency_key = active_target_idempotency_key.lock().await;
                     let matching = match &idempotency_key_to_look_for {
                         Some(idempotency_key_to_look_for) => {
@@ -518,6 +516,48 @@ mod tests {
     use tokio_tungstenite::accept_async;
 
     #[test]
+    async fn peer_initiated_close_is_acknowledged() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let connection = AgentConnection::new(
+            url,
+            TokenSecret::new(),
+            &ComponentId(Uuid::new_v4()),
+            "test-agent".into(),
+            AgentLogStreamOptions {
+                colors: false,
+                show_timestamp: false,
+                show_level: false,
+                logs_only: false,
+            },
+            false,
+            Format::Json,
+            Duration::from_secs(60),
+            None,
+        )
+        .await
+        .unwrap();
+
+        time::timeout(Duration::from_secs(5), async {
+            let (result, ()) = tokio::join!(connection.run(), async {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut websocket = accept_async(socket).await.unwrap();
+                websocket.close(None).await.unwrap();
+                loop {
+                    match websocket.next().await {
+                        Some(Ok(Message::Close(_))) => break,
+                        Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                        other => panic!("expected the peer close acknowledgement, got {other:?}"),
+                    }
+                }
+            });
+            result.unwrap();
+        })
+        .await
+        .expect("the client must flush its reply to a peer-initiated close");
+    }
+
+    #[test]
     async fn invocation_stream_waits_for_target_finish_after_nested_calls() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
@@ -591,7 +631,14 @@ mod tests {
                     .await
                     .unwrap();
             }
-            websocket.close(None).await.unwrap();
+            loop {
+                match websocket.next().await {
+                    Some(Ok(Message::Close(_))) => break,
+                    Some(Ok(_)) => {}
+                    other => panic!("expected the client close handshake, got {other:?}"),
+                }
+            }
+            websocket.flush().await.unwrap();
         };
         let connection = AgentConnection::new(
             url,

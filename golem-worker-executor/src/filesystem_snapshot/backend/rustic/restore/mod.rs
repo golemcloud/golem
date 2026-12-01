@@ -173,8 +173,8 @@ impl RestoreRun {
         }
     }
 
-    /// Clears the directory when it is not empty. A failed clear ends the run: on unix a new run
-    /// clears again, and elsewhere no run can clear.
+    /// Clears the directory when it is not empty. A failed clear ends the run; a new run on Unix
+    /// or Windows clears again before it writes.
     fn clear_if_written(&self) -> Result<(), Ended> {
         match destination::is_empty(&self.into) {
             Ok(true) => Ok(()),

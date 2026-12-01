@@ -17,6 +17,223 @@ use pretty_assertions::assert_eq;
 use test_r::test;
 
 #[test]
+fn the_windows_clear_accepts_only_canonical_local_drive_paths() {
+    use super::windows::require_local_path;
+    use std::path::Path;
+
+    for path in [r"\\?\C:\", r"\\?\z:\some dir\restore", r"\\?\D:\UNC\share"] {
+        require_local_path(
+            &path.encode_utf16().collect::<Vec<_>>(),
+            Path::new("restore"),
+        )
+        .unwrap();
+    }
+    for path in [
+        r"\\?\UNC\server\share\restore",
+        r"\\server\share\restore",
+        r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\restore",
+        r"\Device\HarddiskVolume1\restore",
+        r"\\.\C:\restore",
+        r"C:\restore",
+        r"\\?\C:restore",
+        r"\\?\1:\restore",
+        r"\\?\C:/restore",
+        r"\\?\C:",
+        "",
+    ] {
+        let error = require_local_path(
+            &path.encode_utf16().collect::<Vec<_>>(),
+            Path::new("requested-root"),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        assert!(error.to_string().contains("requested-root"));
+        assert!(
+            error
+                .to_string()
+                .contains("only local paths are supported on Windows")
+        );
+    }
+}
+
+#[cfg(any(unix, windows))]
+mod capabilities {
+    use crate::filesystem_snapshot::backend::rustic::restore::destination::{
+        ClearHook, Hooks, MOST_CLEAR_DEPTH, NoHook, is_empty, windows::walk,
+    };
+    use pretty_assertions::assert_eq;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use test_r::test;
+
+    struct FailAfterOne(AtomicUsize);
+
+    impl ClearHook for FailAfterOne {
+        fn after_entry(&self) -> std::io::Result<()> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(std::io::Error::other("interrupted clear"))
+        }
+    }
+
+    #[test]
+    fn the_capability_clear_retries_a_partial_clear_and_keeps_the_root() {
+        let into = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(into.path().join("nested/below")).unwrap();
+        std::fs::write(into.path().join("nested/below/file"), b"partial").unwrap();
+        std::fs::write(into.path().join("other"), b"leftover").unwrap();
+        let hook = FailAfterOne(AtomicUsize::new(0));
+
+        let interrupted = walk(into.path(), Hooks { hook: &hook }).unwrap_err();
+        assert_eq!(interrupted.to_string(), "interrupted clear");
+        assert_eq!(hook.0.load(Ordering::SeqCst), 1);
+        assert!(!is_empty(into.path()).unwrap());
+        walk(into.path(), Hooks { hook: &NoHook }).unwrap();
+        assert!(into.path().is_dir());
+        assert!(is_empty(into.path()).unwrap());
+        walk(into.path(), Hooks { hook: &NoHook }).unwrap();
+    }
+
+    #[test]
+    fn the_capability_clear_enforces_the_depth_limit() {
+        for depth in [MOST_CLEAR_DEPTH, MOST_CLEAR_DEPTH + 1] {
+            let into = tempfile::tempdir().unwrap();
+            let deepest = (0..depth).fold(into.path().to_path_buf(), |path, _| path.join("d"));
+            std::fs::create_dir_all(deepest).unwrap();
+            let cleared = walk(into.path(), Hooks { hook: &NoHook });
+            if depth == MOST_CLEAR_DEPTH {
+                cleared.unwrap();
+                assert!(is_empty(into.path()).unwrap());
+            } else {
+                assert_eq!(
+                    cleared.unwrap_err().to_string(),
+                    format!("the tree of the restore is deeper than {MOST_CLEAR_DEPTH} levels")
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_capability_clear_removes_links_without_touching_their_targets() {
+        let parent = tempfile::tempdir().unwrap();
+        let into = parent.path().join("into");
+        let outside = parent.path().join("outside");
+        std::fs::create_dir(&into).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("kept"), b"unchanged").unwrap();
+        std::os::unix::fs::symlink(&outside, into.join("directory-link")).unwrap();
+        std::os::unix::fs::symlink(outside.join("kept"), into.join("file-link")).unwrap();
+        std::os::unix::fs::symlink(outside.join("missing"), into.join("dangling-link")).unwrap();
+
+        walk(&into, Hooks { hook: &NoHook }).unwrap();
+
+        assert!(is_empty(&into).unwrap());
+        assert_eq!(std::fs::read(outside.join("kept")).unwrap(), b"unchanged");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_clear_validates_the_opened_root_not_the_requested_path() {
+        let into = tempfile::tempdir().unwrap();
+        let root =
+            cap_std::fs::Dir::open_ambient_dir(into.path(), cap_std::ambient_authority()).unwrap();
+
+        super::super::windows::require_local_root(
+            &root,
+            std::path::Path::new(r"\\server\share\diagnostic-path"),
+        )
+        .unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_clear_removes_readonly_files_and_directories() {
+        let into = tempfile::tempdir().unwrap();
+        let nested = into.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let file = nested.join("file");
+        std::fs::write(&file, b"partial").unwrap();
+        for path in [&file, &nested] {
+            let mut permissions = std::fs::metadata(path).unwrap().permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(path, permissions).unwrap();
+        }
+
+        super::super::clear(into.path()).unwrap();
+
+        assert!(is_empty(into.path()).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_clear_preserves_readonly_attributes_of_an_outside_hard_link() {
+        let parent = tempfile::tempdir().unwrap();
+        let into = parent.path().join("into");
+        std::fs::create_dir(&into).unwrap();
+        let outside = parent.path().join("outside");
+        std::fs::write(&outside, b"unchanged").unwrap();
+        std::fs::hard_link(&outside, into.join("link")).unwrap();
+        let mut permissions = std::fs::metadata(&outside).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&outside, permissions).unwrap();
+
+        super::super::clear(&into).unwrap();
+
+        assert!(is_empty(&into).unwrap());
+        let file = std::fs::File::open(&outside).unwrap();
+        assert!(file.metadata().unwrap().permissions().readonly());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"unchanged");
+        let mut permissions = file.metadata().unwrap().permissions();
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&outside, permissions).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_clear_removes_links_without_touching_their_targets() {
+        let parent = tempfile::tempdir().unwrap();
+        let into = parent.path().join("into");
+        let outside = parent.path().join("outside");
+        std::fs::create_dir(&into).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("kept"), b"unchanged").unwrap();
+        std::os::windows::fs::symlink_dir(&outside, into.join("directory-link")).unwrap();
+        std::os::windows::fs::symlink_file(outside.join("kept"), into.join("file-link")).unwrap();
+        std::os::windows::fs::symlink_file(outside.join("missing"), into.join("dangling-link"))
+            .unwrap();
+
+        super::super::clear(&into).unwrap();
+
+        assert!(is_empty(&into).unwrap());
+        assert_eq!(std::fs::read(outside.join("kept")).unwrap(), b"unchanged");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_clear_pins_open_directories_against_a_rename() {
+        use std::ffi::OsStr;
+        use std::path::Path;
+
+        struct Rename;
+        impl ClearHook for Rename {
+            fn before_mode(&self, parent: &Path, name: &OsStr) {
+                std::fs::rename(parent.join(name), parent.join("moved")).unwrap_err();
+                assert!(parent.join(name).is_dir());
+                assert!(!parent.join("moved").exists());
+            }
+        }
+        let into = tempfile::tempdir().unwrap();
+        std::fs::create_dir(into.path().join("nested")).unwrap();
+        std::fs::write(into.path().join("nested/file"), b"partial").unwrap();
+
+        super::super::clear_with(into.path(), &Rename).unwrap();
+
+        assert!(is_empty(into.path()).unwrap());
+    }
+}
+
+#[test]
 fn the_clear_enters_only_a_directory_of_the_same_device_and_unlinks_each_other_entry() {
     assert_eq!(
         [

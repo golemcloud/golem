@@ -569,7 +569,7 @@ async fn a_restore_of_a_name_deleted_during_it_gives_not_found() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 #[timeout("60s")]
 async fn a_run_after_a_clear_that_failed_partway_clears_before_it_loads() {
