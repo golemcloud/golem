@@ -10826,3 +10826,61 @@ async fn successful_session_finishes_agent_writers_but_abandons_tool_writers() {
         assert!(reader.next().await.unwrap().is_none());
     }
 }
+
+/// The session `RemoteResult` of a non-method target whose payload does not decode is corrupt
+/// history of the producer at that entry. The error names the producer, the entry and the
+/// version byte, and does not show the stored bytes.
+#[test]
+async fn an_undecodable_session_result_payload_names_the_producer_and_its_entry() {
+    use crate::services::oplog::OplogReadError;
+    use golem_common::model::Timestamp;
+
+    let identity = identity();
+    let oplog = Arc::new(TestOplog::default());
+    let store = DurableStreamStore::load(
+        oplog.clone(),
+        identity.environment_id,
+        identity.agent_id,
+        identity.fingerprint,
+        None,
+    )
+    .await
+    .unwrap();
+    let index = oplog
+        .add(OplogEntry::StreamSession {
+            timestamp: Timestamp::now_utc(),
+            entity_parent_start_index: None,
+            summary: None,
+            record: OplogPayload::SerializedInline {
+                bytes: vec![255, 0xA5, 0x5A],
+                cached: None,
+            },
+        })
+        .await
+        .unwrap();
+
+    let error = store
+        .read_invocation_result_value(index, identity.invocation.idempotency_key)
+        .await
+        .expect_err("an undecodable session result must fail the read");
+
+    let StreamStoreError::Unreadable(unreadable) = &error else {
+        panic!("expected an unreadable oplog, got {error:?}");
+    };
+    assert_eq!(unreadable.agent_id, identity.agent_id);
+    assert!(
+        matches!(unreadable.error, OplogReadError::Corruption { .. }),
+        "a payload that does not decode is permanent: {unreadable:?}"
+    );
+    let text = unreadable.to_string();
+    assert!(text.contains(&format!("at oplog index {index}:")), "{text}");
+    assert!(text.contains("invocation result"), "{text}");
+    assert!(
+        text.contains("unknown serialization version: 255"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("165, 90") && !text.contains("a55a"),
+        "the stored bytes stay out of the error: {text}"
+    );
+}
