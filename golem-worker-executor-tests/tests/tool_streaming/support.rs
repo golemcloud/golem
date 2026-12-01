@@ -39,7 +39,10 @@ use golem_common::schema::tool::{ToolMiddleware, ToolMiddlewareScope};
 use golem_common::schema::{FromSchema, SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue};
 use golem_common::{
     data_value,
-    model::{AgentId, AgentInvocationResult, IdempotencyKey, OwnedAgentId, RetryConfig},
+    model::{
+        AgentFingerprint, AgentId, AgentInvocationOutput, AgentInvocationResult, IdempotencyKey,
+        OwnedAgentId, RetryConfig,
+    },
 };
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, spin_until, within};
@@ -1644,6 +1647,45 @@ pub(super) fn merge_deployment(into: &mut ToolDeploymentState, other: ToolDeploy
             .or_default()
             .extend(bindings);
     }
+}
+
+/// Calls `streaming no-stream` with `input` from outside `agent_id`, with a fresh invocation
+/// context and no scope card.
+pub(super) async fn invoke_no_stream(
+    executor: &TestWorkerExecutor,
+    agent_id: &AgentId,
+    fingerprint: AgentFingerprint,
+    idempotency_key: IdempotencyKey,
+    input: TypedSchemaValue,
+    caller: golem_common::model::caller::Caller,
+) -> Result<AgentInvocationOutput, WorkerExecutorError> {
+    executor
+        .invoke_external_tool(
+            agent_id,
+            fingerprint,
+            idempotency_key,
+            ToolName::try_from("streaming").unwrap(),
+            vec!["no-stream".to_string()],
+            input,
+            InvocationContextStack::fresh(),
+            caller,
+            None,
+        )
+        .await
+}
+
+/// The string of a successful external tool result. Fails with `what` otherwise.
+pub(super) fn expect_string_tool_result(
+    output: AgentInvocationOutput,
+    what: &str,
+) -> anyhow::Result<String> {
+    let AgentInvocationResult::ExternalTool { result: Ok(result) } = output.result else {
+        anyhow::bail!("expected {what} external tool result, got {output:?}");
+    };
+    let Some(SchemaValue::String(value)) = result.result.map(|value| value.into_parts().1) else {
+        anyhow::bail!("expected a {what} string result");
+    };
+    Ok(value)
 }
 
 /// Awaits `call` for at most [`SETTLE_TIMEOUT`]. On a timeout, fails with `what` and the active

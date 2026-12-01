@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::standalone_fixture::rebind_to_baseline;
+use super::standalone_fixture::{
+    BaselineOwnerComponentService, BaselineOwnerPlugins, rebind_to_baseline,
+};
 use super::support::{
     ReorderedToolActivationService, empty_middleware_parameters, incomplete_starts_before,
     install_middleware_chain_from_source, parameterized_middleware_parameters,
@@ -285,7 +287,7 @@ async fn standalone_middleware_waits_survive_restarts_before_and_after_leaf(
         SchemaValue::String("leaf(lifecycle-effect(hosted))".into())
     );
     assert_eq!(
-        tokio::time::timeout(CHECKPOINT_TIMEOUT, effects.recv())
+        tokio::time::timeout(SETTLE_TIMEOUT, effects.recv())
             .await?
             .expect("hosted leaf effect"),
         "lifecycle-effect(hosted)"
@@ -767,7 +769,7 @@ async fn admitted_processor_batch_survives_unconfirmed_restart(
     fixture.effect_gate.hold_next.store(true, Ordering::SeqCst);
     let call = fixture.call(&executor, "processor-unconfirmed-restart", "native-order")?;
     let session = call.attach(&executor).await?;
-    tokio::time::timeout(CHECKPOINT_TIMEOUT, fixture.effect_gate.arrived.notified()).await?;
+    tokio::time::timeout(SETTLE_TIMEOUT, fixture.effect_gate.arrived.notified()).await?;
     let pin = accepted_activation(&executor, &call.owned).await?;
     assert_eq!(
         pin.processor_plugins().cloned().collect::<Vec<_>>(),
@@ -777,7 +779,7 @@ async fn admitted_processor_batch_survives_unconfirmed_restart(
     effects
         .wait_for_any_batch(&call.owned, &["tool", "middleware"])
         .await?;
-    let target = tokio::time::timeout(CHECKPOINT_TIMEOUT, async {
+    let target = tokio::time::timeout(SETTLE_TIMEOUT, async {
         loop {
             let entries = executor.stored_oplog(&call.owned.agent_id).await;
             if let Some(OplogEntry::OplogProcessorCheckpoint {
@@ -807,7 +809,7 @@ async fn admitted_processor_batch_survives_unconfirmed_restart(
         })
         .await;
     fixture.effect_gate.release.notify_one();
-    tokio::time::timeout(CHECKPOINT_TIMEOUT, admission.entered()).await?;
+    tokio::time::timeout(SETTLE_TIMEOUT, admission.entered()).await?;
 
     // The existing append gate commits the target's Pending before withholding its receipt.
     // The real source forwarder is still awaiting enqueue, so it cannot confirm this batch.
@@ -893,7 +895,7 @@ async fn admitted_processor_batch_survives_unconfirmed_restart(
     effects
         .wait_for(&call.owned, &["tool", "middleware"])
         .await?;
-    tokio::time::timeout(CHECKPOINT_TIMEOUT, async {
+    tokio::time::timeout(SETTLE_TIMEOUT, async {
         loop {
             if executor
                 .stored_oplog(&call.owned.agent_id)
@@ -1210,7 +1212,7 @@ impl ProcessorEffects {
 
     async fn wait_for(&mut self, owner: &OwnedAgentId, labels: &[&str]) -> anyhow::Result<()> {
         let source = owner.agent_id.to_string();
-        tokio::time::timeout(CHECKPOINT_TIMEOUT, async {
+        tokio::time::timeout(SETTLE_TIMEOUT, async {
             while !labels.iter().all(|label| {
                 self.observed.iter().any(|(seen, body)| {
                     seen == label
@@ -1238,7 +1240,7 @@ impl ProcessorEffects {
         owner: &OwnedAgentId,
         labels: &[&str],
     ) -> anyhow::Result<()> {
-        tokio::time::timeout(CHECKPOINT_TIMEOUT, async {
+        tokio::time::timeout(SETTLE_TIMEOUT, async {
             while !labels.iter().all(|label| {
                 self.observed.iter().any(|(seen, body)| {
                     seen == label && body["source_worker_id"] == owner.agent_id.to_string()
@@ -1315,7 +1317,7 @@ async fn wait_for_accepted_middleware_to_suspend(
 ) -> anyhow::Result<PromiseId> {
     let checkpoint = promises.reach(checkpoint_name).await?;
     executor
-        .wait_for_status(owner, AgentStatus::Suspended, CHECKPOINT_TIMEOUT)
+        .wait_for_status(owner, AgentStatus::Suspended, SETTLE_TIMEOUT)
         .await?;
     let fingerprint = executor.get_worker_metadata(owner).await?.fingerprint;
     // Before each restart → acceptance pins the original baseline parameters.

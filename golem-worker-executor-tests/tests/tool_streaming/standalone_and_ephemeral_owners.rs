@@ -14,8 +14,20 @@
 
 //! Standalone tool owners, the guest invocation ID of a tool, and ephemeral external tool owners.
 
+use super::standalone_fixture::BaselineOwnerComponentService;
+use super::support::{
+    expect_string_tool_result, extracted_metadata, invoke_no_stream, string_input,
+};
 use super::*;
+use golem_common::model::{AgentId, AgentInvocation};
+use golem_test_framework::oplog::OplogView;
+use golem_worker_executor::services::golem_config::SnapshotPolicy;
+use golem_worker_executor_test_utils::Teardown;
 use test_r::{test, timeout};
+
+/// How long a call to an external owner may take to end after the owner lost its Store or its
+/// core initialization.
+const LOST_OWNER_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[test]
 #[tracing::instrument]
@@ -150,7 +162,12 @@ async fn standalone_tool_owner_converges_and_recovers_without_repeating_effects(
     let (first_session, second_session) =
         tokio::join!(call.attach(&executor), call.attach(&executor));
     let sessions = [first_session?, second_session?];
-    tokio::time::timeout(CHECKPOINT_TIMEOUT, effect_gate.arrived.notified()).await?;
+    within(
+        SETTLE_TIMEOUT,
+        "the held effect to reach its gate",
+        effect_gate.arrived.notified(),
+    )
+    .await?;
     effect_gate.release.notify_one();
     let mut results = Vec::new();
     // Observe responses in reverse caller order while both sessions remain attached.
@@ -236,44 +253,33 @@ async fn standalone_tool_owner_converges_and_recovers_without_repeating_effects(
         before,
         executor.get_oplog(&owned, OplogIndex::INITIAL).await?
     );
-    drop(executor);
-    verify_completed_standalone_after_restart(deps, &fixture, &call, first).await
+    let executor = executor.restart(Teardown::Drop).await?;
+    verify_completed_standalone_after_restart(&executor, &fixture, &call, first).await
 }
 
 async fn verify_completed_standalone_after_restart(
-    deps: &WorkerExecutorTestDependencies,
+    executor: &TestWorkerExecutor,
     fixture: &StandaloneFixture,
     call: &StandaloneToolCall,
     first: InvocationSessionResult,
 ) -> anyhow::Result<()> {
-    let executor = start_with_overrides(deps, &fixture.context, fixture.overrides.clone()).await?;
     let owned = &call.owned;
     let effects = &fixture.effects;
     let effect_gate = &fixture.effect_gate;
     // Completed replay after executor restart → same result, one Started/Finished and no new effect.
-    assert_eq!(first, call.result(&executor).await?);
+    assert_eq!(first, call.result(executor).await?);
     assert_eq!(effects.load(Ordering::SeqCst), 1);
     assert_eq!(effect_gate.attempts.load(Ordering::SeqCst), 1);
     let oplog = executor.get_oplog(owned, OplogIndex::INITIAL).await?;
     assert_eq!(
-        oplog
-            .iter()
-            .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
-            .count(),
+        oplog.count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationStarted(_))),
         1
     );
     assert_eq!(
-        oplog
-            .iter()
-            .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
-            .count(),
+        oplog.count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_))),
         1
     );
-    assert!(
-        !oplog
-            .iter()
-            .any(|entry| matches!(entry.entry, PublicOplogEntry::Snapshot(_)))
-    );
+    assert!(oplog.snapshot_indexes().is_empty());
     OplogShape::of(&oplog).assert_settled();
     Ok(())
 }
@@ -332,17 +338,10 @@ async fn standalone_scheduled_and_cancelled_invocations_survive_restart(
     for owner in [&scheduled_owner, &pending_owner, &cancelled_owner] {
         let oplog = executor.get_oplog(owner, OplogIndex::INITIAL).await?;
         assert_eq!(
-            oplog
-                .iter()
-                .filter(|entry| matches!(entry.entry, PublicOplogEntry::PendingAgentInvocation(_)))
-                .count(),
+            oplog.count_of(|entry| matches!(entry, PublicOplogEntry::PendingAgentInvocation(_))),
             1
         );
-        assert!(
-            !oplog
-                .iter()
-                .any(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
-        );
+        assert!(oplog.invocation_starts().is_empty());
     }
     // Schedule pending entry; restart before due → no execution before the deadline.
     assert_eq!(effects.load(Ordering::SeqCst), 0);
@@ -352,9 +351,9 @@ async fn standalone_scheduled_and_cancelled_invocations_survive_restart(
         fixture.tools.component.revision,
         None,
     );
-    drop(executor);
+    let executor = executor.restart(Teardown::Drop).await?;
     verify_scheduled_and_cancelled_after_restart(
-        deps,
+        &executor,
         &fixture,
         ScheduledInvocations {
             scheduled,
@@ -382,7 +381,7 @@ struct ScheduledInvocations {
 }
 
 async fn verify_scheduled_and_cancelled_after_restart(
-    deps: &WorkerExecutorTestDependencies,
+    executor: &TestWorkerExecutor,
     fixture: &StandaloneFixture,
     calls: ScheduledInvocations,
 ) -> anyhow::Result<()> {
@@ -396,10 +395,7 @@ async fn verify_scheduled_and_cancelled_after_restart(
         cancelled,
         due_after_restart,
     } = calls;
-    let context = &fixture.context;
-    let overrides = &fixture.overrides;
     let effects = &fixture.effects;
-    let executor = start_with_overrides(deps, context, overrides.clone()).await?;
     assert!(
         jiff::Timestamp::now() < due_after_restart,
         "restart must precede the scheduled deadline"
@@ -436,40 +432,24 @@ async fn verify_scheduled_and_cancelled_after_restart(
             .await?
             .expect("invocation lookup")
             .expect("cancelled invocation remains readable");
-        assert_eq!(
-            summary.state,
-            golem_api_grpc::proto::golem::workerexecutor::v1::InvocationLifecycleState::Cancelled
-                as i32
-        );
+        assert_eq!(summary.state, InvocationLifecycleState::Cancelled as i32);
     }
     let pending_oplog = executor
         .get_oplog(&pending_owner, OplogIndex::INITIAL)
         .await?;
-    assert!(
-        !pending_oplog
-            .iter()
-            .any(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
-    );
+    assert!(pending_oplog.invocation_starts().is_empty());
     assert_eq!(
         pending_oplog
-            .iter()
-            .filter(|entry| matches!(entry.entry, PublicOplogEntry::CancelPendingInvocation(_)))
-            .count(),
+            .count_of(|entry| matches!(entry, PublicOplogEntry::CancelPendingInvocation(_))),
         1
     );
     let cancelled_oplog = executor
         .get_oplog(&cancelled_owner, OplogIndex::INITIAL)
         .await?;
-    assert!(
-        !cancelled_oplog
-            .iter()
-            .any(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
-    );
+    assert!(cancelled_oplog.invocation_starts().is_empty());
     assert_eq!(
         cancelled_oplog
-            .iter()
-            .filter(|entry| matches!(entry.entry, PublicOplogEntry::CancelPendingInvocation(_)))
-            .count(),
+            .count_of(|entry| matches!(entry, PublicOplogEntry::CancelPendingInvocation(_))),
         1
     );
 
@@ -726,7 +706,12 @@ async fn standalone_accepted_revision_precedence_running_and_reconstructed(
     let call = fixture.call(&executor, "revision-precedence", "native-order")?;
     fixture.effect_gate.hold_next.store(true, Ordering::SeqCst);
     let original = call.attach(&executor).await?;
-    tokio::time::timeout(CHECKPOINT_TIMEOUT, fixture.effect_gate.arrived.notified()).await?;
+    within(
+        SETTLE_TIMEOUT,
+        "the held effect to reach its gate",
+        fixture.effect_gate.arrived.notified(),
+    )
+    .await?;
     let mut retry = call.request.clone();
     retry
         .external_tool
@@ -741,9 +726,7 @@ async fn standalone_accepted_revision_precedence_running_and_reconstructed(
     assert_eq!(follower.result().await?, result);
     assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
 
-    executor.shutdown_and_wait_for_invocation_loops().await?;
-    drop(executor);
-    let executor = start_with_overrides(deps, &fixture.context, fixture.overrides.clone()).await?;
+    let executor = executor.restart(Teardown::Shutdown).await?;
     assert_eq!(executor.invoke_agent_session(retry.clone()).await?, result);
     assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
 
@@ -835,17 +818,11 @@ async fn standalone_tool_checkpoint_crashes_do_not_repeat_effects(
         );
         let oplog = executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?;
         assert_eq!(
-            oplog
-                .iter()
-                .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
-                .count(),
+            oplog.count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationStarted(_))),
             1
         );
         assert_eq!(
-            oplog
-                .iter()
-                .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
-                .count(),
+            oplog.count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_))),
             1
         );
         OplogShape::of(&oplog).assert_settled();
@@ -898,8 +875,7 @@ async fn standalone_tool_promise_completion_survives_restart(
     } = StandaloneFixture::start(last_unique_id, deps, provider, caller).await?;
     let call = fixture.call(&executor, "standalone-promise", "standalone-promise")?;
     let promise = suspend_standalone_at_promise(&mut fixture, &executor, &call).await?;
-    drop(executor);
-    executor = start_with_overrides(deps, &fixture.context, fixture.overrides.clone()).await?;
+    executor = executor.restart(Teardown::Drop).await?;
     complete_standalone_promise_after_restart(&fixture, &executor, &call, promise).await
 }
 
@@ -973,14 +949,22 @@ async fn commit_effect_without_http_response(
     let effect_gate = &fixture.effect_gate;
     effect_gate.hold_next.store(true, Ordering::SeqCst);
     call.start(executor).await?;
-    tokio::time::timeout(CHECKPOINT_TIMEOUT, effect_gate.arrived.notified()).await?;
+    within(
+        SETTLE_TIMEOUT,
+        "the held effect to reach its gate",
+        effect_gate.arrived.notified(),
+    )
+    .await?;
     assert_eq!(effects.load(Ordering::SeqCst), 1);
     let attempts_before_crash = effect_gate.attempts.load(Ordering::SeqCst);
     let before_response = executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?;
-    assert!(before_response.iter().any(|entry| {
-        matches!(&entry.entry, PublicOplogEntry::Start(start) if start.function_name == "http::client::send")
-            && !before_response.iter().any(|terminal| matches!(&terminal.entry, PublicOplogEntry::End(end) if end.start_index == entry.oplog_index))
-    }), "effect happened while its HTTP Start still had no End");
+    assert!(
+        before_response
+            .starts_of("http::client::send")
+            .iter()
+            .any(|start| before_response.call(start.oplog_index).ends.is_empty()),
+        "effect happened while its HTTP Start still had no End"
+    );
     Ok(attempts_before_crash)
 }
 
@@ -1005,10 +989,7 @@ async fn verify_ambiguous_retry_after_restart(
     );
     let recovered = executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?;
     assert_eq!(
-        recovered
-            .iter()
-            .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
-            .count(),
+        recovered.count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_))),
         1
     );
     assert!(incomplete_starts_before(&recovered, OplogIndex::from_u64(u64::MAX)).is_empty());
@@ -1082,7 +1063,12 @@ async fn commit_terminal_before_retention_timer_insert(
     let mut trigger = timer_crash.clone();
     trigger.mode = ProtoInvocationMode::Schedule as i32;
     executor.invoke_agent_session(trigger).await?;
-    tokio::time::timeout(CHECKPOINT_TIMEOUT, retention_insert.arrived.notified()).await?;
+    within(
+        SETTLE_TIMEOUT,
+        "the retention timer insert to reach its gate",
+        retention_insert.arrived.notified(),
+    )
+    .await?;
     // Terminal persisted, timer insertion lost → cold load must repair deletion.
     assert!(
         executor
@@ -1176,11 +1162,19 @@ async fn repair_retention_timers_after_restart(
             .map_err(anyhow::Error::msg)?,
         )
         .await?;
-    tokio::time::timeout(CHECKPOINT_TIMEOUT, async {
-        while storage.get_action(&archive_id).await.unwrap().is_some() {
-            tokio::task::yield_now().await;
-        }
-    })
+    spin_until(
+        SETTLE_TIMEOUT,
+        "the archive action of the deleted owner to reach its acknowledgement",
+        || async {
+            Ok(
+                if storage.get_action(&archive_id).await.unwrap().is_some() {
+                    Err("the archive action is still scheduled".to_string())
+                } else {
+                    Ok(())
+                },
+            )
+        },
+    )
     .await
     .expect("archive action for a deleted owner was not acknowledged");
     assert!(
@@ -1263,11 +1257,17 @@ async fn verify_old_timer_cannot_delete_replacement(
         )
         .await?;
     release_replacement_deletion.cancel();
-    tokio::time::timeout(CHECKPOINT_TIMEOUT, async {
-        while storage.count_due(now, &assignment).await.unwrap() != 0 {
-            tokio::task::yield_now().await;
-        }
-    })
+    spin_until(
+        SETTLE_TIMEOUT,
+        "the stale retention action to reach its acknowledgement",
+        || async {
+            Ok(if storage.count_due(now, &assignment).await.unwrap() != 0 {
+                Err("a retention action is still due".to_string())
+            } else {
+                Ok(())
+            })
+        },
+    )
     .await
     .expect("stale retention action was not acknowledged");
     assert_eq!(
@@ -1357,7 +1357,7 @@ async fn standalone_tool_retains_startup_failure_and_reschedules_deletion(
     let executor = start_with_overrides(deps, context, short_retention.clone()).await?;
     executor.invoke_agent_session(failed_start.clone()).await?;
     executor
-        .wait_for_status(&failed_owner, AgentStatus::Failed, CHECKPOINT_TIMEOUT)
+        .wait_for_status(&failed_owner, AgentStatus::Failed, SETTLE_TIMEOUT)
         .await?;
     let failed_history = executor.stored_oplog(&failed_owner.agent_id).await;
     // Primary instantiation refused → retained Error, no invocation Started, deletion timer present.
@@ -1369,11 +1369,7 @@ async fn standalone_tool_retains_startup_failure_and_reschedules_deletion(
     let failed_oplog = executor
         .get_oplog(&failed_owner, OplogIndex::INITIAL)
         .await?;
-    assert!(
-        !failed_oplog
-            .iter()
-            .any(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
-    );
+    assert!(failed_oplog.invocation_starts().is_empty());
     assert!(
         storage
             .get_action(&ScheduleId::for_finished_invocation(&failed_owner))
@@ -1460,8 +1456,9 @@ async fn verify_retained_startup_failure_after_restart(
     );
     // Same-key lookup after restart → same typed failure, unchanged retained history.
     failed_start.mode = ProtoInvocationMode::Await as i32;
-    let failure = tokio::time::timeout(
+    let failure = within(
         FAILURE_LOOKUP_TIMEOUT,
+        "the same-key lookup of the retained failure to reach its result",
         executor.invoke_agent_session(failed_start),
     )
     .await
@@ -1489,7 +1486,12 @@ async fn verify_retained_startup_failure_after_restart(
     );
     // Old retention deadline → rescheduled deletion, not premature removal.
     hold_deletion.cancel();
-    tokio::time::timeout(CHECKPOINT_TIMEOUT, retention_insert.rescheduled.notified()).await?;
+    within(
+        SETTLE_TIMEOUT,
+        "the retention deletion to reach its reschedule",
+        retention_insert.rescheduled.notified(),
+    )
+    .await?;
     assert_eq!(
         executor.get_worker_metadata(&failed_owner).await?.status,
         AgentStatus::Failed
@@ -1527,10 +1529,7 @@ async fn ephemeral_external_tool_owner_converges_and_uses_component_baseline(
     let loads = owner_loads.clone();
     let overrides = TestExecutorOverrides {
         configure: Some(Arc::new(|config| {
-            config.oplog.default_snapshotting =
-                golem_worker_executor::services::golem_config::SnapshotPolicy::EveryNInvocation {
-                    count: 1,
-                };
+            config.oplog.default_snapshotting = SnapshotPolicy::EveryNInvocation { count: 1 };
         })),
         environment_state_service: Some(environment_state.clone()),
         wrap_component_service: Some(Arc::new(move |inner| {
@@ -1544,7 +1543,7 @@ async fn ephemeral_external_tool_owner_converges_and_uses_component_baseline(
         })),
         ..Default::default()
     };
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    let executor = start_with_overrides(deps, &context, overrides).await?;
     let provider_component = executor
         .component_dep(&context.default_environment_id, provider)
         .store()
@@ -1554,14 +1553,7 @@ async fn ephemeral_external_tool_owner_converges_and_uses_component_baseline(
         .name("virtual-native-policy")
         .store()
         .await?;
-    let metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", provider.wasm_name)),
-        false,
-        true,
-    )
-    .await?;
+    let metadata = extracted_metadata(deps, &provider.wasm_name).await?;
     let mut deployment =
         rust_provider_deployment(context.account_id, &provider_component, metadata.tools)
             .bound_to("ToolStreamingCaller")
@@ -1617,11 +1609,7 @@ async fn ephemeral_external_tool_owner_converges_and_uses_component_baseline(
     let owner_owned = OwnedAgentId::new(context.default_environment_id, &owner_id);
     assert_eq!(
         owner_id,
-        golem_common::model::AgentId::external_tool_owner(
-            context.default_environment_id,
-            caller_component.id,
-            &key
-        )
+        AgentId::external_tool_owner(context.default_environment_id, caller_component.id, &key)
     );
     let owner_metadata = first.get_latest_worker_metadata().await;
     assert_eq!(owner_metadata.owner_kind, OwnerKind::EphemeralExternalTool);
@@ -1632,29 +1620,15 @@ async fn ephemeral_external_tool_owner_converges_and_uses_component_baseline(
         second.get_latest_worker_metadata().await.fingerprint
     );
 
-    let input = TypedSchemaValue::new(
-        SchemaGraph::anonymous(SchemaType::record(vec![
-            golem_common::schema::NamedFieldType {
-                name: "value".to_string(),
-                body: SchemaType::string(),
-                metadata: Default::default(),
-            },
-        ])),
-        SchemaValue::Record {
-            fields: vec![SchemaValue::String("native-order".to_string())],
-        },
-    );
+    let input = filesystem_tool_input(vec![string_input("value", "native-order")]);
     let invoke = || {
-        executor.invoke_external_tool(
+        invoke_no_stream(
+            &executor,
             &owner_id,
             owner_metadata.fingerprint,
             key.clone(),
-            ToolName::try_from("streaming").unwrap(),
-            vec!["no-stream".to_string()],
             input.clone(),
-            InvocationContextStack::fresh(),
             caller.clone(),
-            None,
         )
     };
     let mut initializer = first
@@ -1666,30 +1640,20 @@ async fn ephemeral_external_tool_owner_converges_and_uses_component_baseline(
             .get_oplog(&owner_owned, OplogIndex::INITIAL)
             .await?;
         assert_eq!(
-            oplog
-                .iter()
-                .filter(|entry| matches!(entry.entry, PublicOplogEntry::PendingAgentInvocation(_)))
-                .count(),
+            oplog.count_of(|entry| matches!(entry, PublicOplogEntry::PendingAgentInvocation(_))),
             1
         );
-        assert!(
-            !oplog
-                .iter()
-                .any(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
-        );
+        assert!(oplog.invocation_starts().is_empty());
         assert_eq!(effects.load(Ordering::SeqCst), 0);
         initializer.release();
-        Ok::<_, golem_service_base::error::worker_executor::WorkerExecutorError>(())
+        Ok::<_, WorkerExecutorError>(())
     };
     let (output, retry, ()) = tokio::try_join!(invoke(), invoke(), check_initialization)?;
     assert_eq!(output, retry);
-    let AgentInvocationResult::ExternalTool { result: Ok(result) } = output.result else {
-        anyhow::bail!("expected successful baseline external tool result, got {output:?}");
-    };
-    let Some(SchemaValue::String(value)) = result.result.map(|value| value.into_parts().1) else {
-        anyhow::bail!("expected baseline external tool string result");
-    };
-    assert_eq!(value, "no-stream:native-order");
+    assert_eq!(
+        expect_string_tool_result(output, "successful baseline")?,
+        "no-stream:native-order"
+    );
     assert_eq!(effects.load(Ordering::SeqCst), 1);
     assert_eq!(owner_loads.load(Ordering::SeqCst), 1);
     assert!(
@@ -1710,16 +1674,9 @@ async fn ephemeral_external_tool_owner_converges_and_uses_component_baseline(
     assert!(oplog.iter().take_while(|entry| !matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
         .any(|entry| matches!(&entry.entry, PublicOplogEntry::Start(params) if params.function_name == "monotonic_clock::now")),
         "the real component's core initializer must run before tool dispatch");
-    assert!(
-        !oplog
-            .iter()
-            .any(|entry| matches!(entry.entry, PublicOplogEntry::Snapshot(_)))
-    );
+    assert!(oplog.snapshot_indexes().is_empty());
     assert_eq!(
-        oplog
-            .iter()
-            .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
-            .count(),
+        oplog.count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationStarted(_))),
         1
     );
 
@@ -1738,28 +1695,26 @@ async fn ephemeral_external_tool_owner_converges_and_uses_component_baseline(
     let interrupted_fingerprint = interrupted.get_latest_worker_metadata().await.fingerprint;
     let mut interrupted_gate = executor.gate_next_entity_body_start(&interrupted_id);
     let interrupted_call = || {
-        executor.invoke_external_tool(
+        invoke_no_stream(
+            &executor,
             &interrupted_id,
             interrupted_fingerprint,
             interrupted_key.clone(),
-            ToolName::try_from("streaming").unwrap(),
-            vec!["no-stream".to_string()],
             input.clone(),
-            InvocationContextStack::fresh(),
             caller.clone(),
-            None,
         )
     };
     let crash = async {
         interrupted_gate.entered().await;
         executor.simulated_crash(&interrupted_owned).await
     };
-    let (interrupted_result, crash_result) =
-        tokio::time::timeout(std::time::Duration::from_secs(15), async {
-            tokio::join!(interrupted_call(), crash)
-        })
-        .await
-        .expect("losing an external owner's Store must terminate its accepted invocation");
+    let (interrupted_result, crash_result) = within(
+        LOST_OWNER_TIMEOUT,
+        "the interrupted call and the crash to reach their results",
+        async { tokio::join!(interrupted_call(), crash) },
+    )
+    .await
+    .expect("losing an external owner's Store must terminate its accepted invocation");
     crash_result?;
     interrupted_result.expect_err("ephemeral execution cannot restart after losing its Store");
     interrupted_call()
@@ -1788,25 +1743,24 @@ async fn ephemeral_external_tool_owner_converges_and_uses_component_baseline(
         .owner_execution()
         .test_gate_next_monotonic_clock_start();
     let startup_call = || {
-        executor.invoke_external_tool(
+        invoke_no_stream(
+            &executor,
             &startup_id,
             startup_fingerprint,
             startup_key.clone(),
-            ToolName::try_from("streaming").unwrap(),
-            vec!["no-stream".to_string()],
             input.clone(),
-            InvocationContextStack::fresh(),
             caller.clone(),
-            None,
         )
     };
     let interrupt_initialization = async {
         initializer.entered().await;
         initializer.abort_as_restart();
     };
-    let (startup_result, ()) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
-        tokio::join!(startup_call(), interrupt_initialization)
-    })
+    let (startup_result, ()) = within(
+        LOST_OWNER_TIMEOUT,
+        "the interrupted initialization and its call to reach their results",
+        async { tokio::join!(startup_call(), interrupt_initialization) },
+    )
     .await
     .expect("interrupted core initialization must terminate the accepted tool call");
     startup_result.expect_err("core initialization must not restart an external owner");
@@ -1818,15 +1772,11 @@ async fn ephemeral_external_tool_owner_converges_and_uses_component_baseline(
     let startup_oplog = executor
         .get_oplog(&startup_owned, OplogIndex::INITIAL)
         .await?;
-    assert!(
-        !startup_oplog
-            .iter()
-            .any(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
-    );
+    assert!(startup_oplog.invocation_starts().is_empty());
     assert!(
         startup_oplog
-            .iter()
-            .any(|entry| matches!(entry.entry, PublicOplogEntry::Interrupted(_)))
+            .first_index_of(|entry| matches!(entry, PublicOplogEntry::Interrupted(_)))
+            .is_some()
     );
     executor.delete_worker(&startup_owned).await?;
     drop(startup);
@@ -1845,17 +1795,14 @@ async fn ephemeral_external_tool_owner_converges_and_uses_component_baseline(
 
     // Agent exports exist, but an external owner must not construct or update any agent type.
     first
-        .enqueue_manual_update(
-            caller_component.revision,
-            golem_common::model::caller::Caller::anonymous(),
-        )
+        .enqueue_manual_update(caller_component.revision, Caller::anonymous())
         .await
         .expect_err("virtual owners cannot update a primary guest");
     first
         .clone()
-        .invoke(golem_common::model::AgentInvocation::ManualUpdate {
+        .invoke(AgentInvocation::ManualUpdate {
             target_revision: caller_component.revision,
-            requester: golem_common::model::caller::Caller::anonymous(),
+            requester: Caller::anonymous(),
         })
         .await
         .err()
@@ -1866,16 +1813,13 @@ async fn ephemeral_external_tool_owner_converges_and_uses_component_baseline(
     let lost_fingerprint = fresh.get_latest_worker_metadata().await.fingerprint;
     let mut body_gate = executor.gate_next_entity_body_start(&lost_id);
     {
-        let pending = executor.invoke_external_tool(
+        let pending = invoke_no_stream(
+            &executor,
             &lost_id,
             lost_fingerprint,
             fresh_key.clone(),
-            ToolName::try_from("streaming").unwrap(),
-            vec!["no-stream".to_string()],
             input.clone(),
-            InvocationContextStack::fresh(),
             caller.clone(),
-            None,
         );
         tokio::pin!(pending);
         tokio::select! {
@@ -1887,7 +1831,10 @@ async fn ephemeral_external_tool_owner_converges_and_uses_component_baseline(
             .await
             .expect_err("automatic update must not interrupt a virtual owner's invocation");
         assert!(
-            update_error.to_string().contains("NotAnAgent"),
+            matches!(
+                update_error.downcast_ref::<WorkerExecutorError>(),
+                Some(WorkerExecutorError::NotAnAgent { .. })
+            ),
             "unexpected update rejection: {update_error}"
         );
         assert!(
@@ -1903,21 +1850,16 @@ async fn ephemeral_external_tool_owner_converges_and_uses_component_baseline(
     drop(first);
     drop(second);
     drop(fresh);
-    drop(executor);
-    let executor = start_with_overrides(deps, &context, overrides).await?;
-    let observed = executor
-        .invoke_external_tool(
-            &owner_id,
-            owner_metadata.fingerprint,
-            key,
-            ToolName::try_from("streaming").unwrap(),
-            vec!["no-stream".to_string()],
-            input.clone(),
-            InvocationContextStack::fresh(),
-            caller.clone(),
-            None,
-        )
-        .await?;
+    let executor = executor.restart(Teardown::Drop).await?;
+    let observed = invoke_no_stream(
+        &executor,
+        &owner_id,
+        owner_metadata.fingerprint,
+        key,
+        input.clone(),
+        caller.clone(),
+    )
+    .await?;
     assert!(matches!(
         observed.result,
         AgentInvocationResult::ExternalTool { result: Ok(_) }
@@ -1925,21 +1867,23 @@ async fn ephemeral_external_tool_owner_converges_and_uses_component_baseline(
     assert_eq!(effects.load(Ordering::SeqCst), 1);
     assert_eq!(owner_loads.load(Ordering::SeqCst), 4);
 
-    let failed = executor
-        .invoke_external_tool(
-            &lost_id,
-            lost_fingerprint,
-            fresh_key,
-            ToolName::try_from("streaming").unwrap(),
-            vec!["no-stream".to_string()],
-            input,
-            InvocationContextStack::fresh(),
-            caller,
-            None,
-        )
-        .await
-        .expect_err("accepted ephemeral execution must not restart after executor loss");
-    assert!(failed.to_string().contains("ephemeral"), "{failed}");
+    let failed = invoke_no_stream(
+        &executor,
+        &lost_id,
+        lost_fingerprint,
+        fresh_key,
+        input,
+        caller,
+    )
+    .await
+    .expect_err("accepted ephemeral execution must not restart after executor loss");
+    assert!(
+        matches!(
+            &failed,
+            WorkerExecutorError::InvalidRequest { details } if details.contains("ephemeral")
+        ),
+        "{failed}"
+    );
     assert_eq!(effects.load(Ordering::SeqCst), 1);
     assert_eq!(owner_loads.load(Ordering::SeqCst), 4);
     executor.delete_worker(&lost_owned).await?;

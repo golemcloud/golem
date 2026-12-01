@@ -17,14 +17,13 @@ use super::support::{
     start_native_order_http_server,
 };
 use super::*;
-use golem_common::model::component::{ComponentDto, ComponentId};
+use golem_common::model::component::{ComponentDto, ComponentId, InstalledPlugin};
 use golem_common::schema::{IntoSchema, IntoTypedSchemaValue};
 use golem_test_framework::local_http::LocalHttpServer;
 use golem_worker_executor::storage::scheduler::SchedulerStorage;
 use golem_worker_executor_test_utils::standalone_tool::StandaloneToolCall;
 use tokio_util::sync::CancellationToken;
 
-pub(super) const CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const REJECTED_OPERATION_CUT: OplogIndex = OplogIndex::from_u64(2);
 pub(super) const ARCHIVE_LAST_INDEX: OplogIndex = OplogIndex::from_u64(100);
 pub(super) const INITIAL_FAILURE_RETENTION: Duration = Duration::from_secs(1);
@@ -45,6 +44,110 @@ pub(super) struct InvocationIdInput {
 #[derive(IntoSchema)]
 pub(super) struct ToolModeInput {
     pub mode: String,
+}
+
+#[derive(Default)]
+pub(super) struct BaselineOwnerPlugins {
+    pub(super) baseline: Vec<InstalledPlugin>,
+    pub(super) agent: Vec<InstalledPlugin>,
+}
+
+pub(super) struct BaselineOwnerComponentService {
+    pub(super) inner: Arc<dyn ComponentService>,
+    pub(super) owner_loads: Arc<AtomicUsize>,
+    pub(super) http_port: u16,
+    pub(super) extra_env: BTreeMap<String, String>,
+    pub(super) plugins: Arc<std::sync::RwLock<BaselineOwnerPlugins>>,
+}
+
+#[async_trait::async_trait]
+impl ComponentService for BaselineOwnerComponentService {
+    async fn get(
+        &self,
+        engine: &Engine,
+        id: ComponentId,
+        revision: ComponentRevision,
+    ) -> Result<(Component, ComponentMetadata), WorkerExecutorError> {
+        let metadata = self.inner.get_metadata(id, Some(revision)).await?;
+        if metadata.component_name.0 == "virtual-native-policy" {
+            self.owner_loads.fetch_add(1, Ordering::SeqCst);
+        }
+        if metadata.component_name.0 == "virtual-native-policy-failed" {
+            return Err(WorkerExecutorError::InvalidRequest {
+                details: "primary instantiation refused".into(),
+            });
+        }
+        let (component, _) = self.inner.get(engine, id, revision).await?;
+        Ok((component, self.get_metadata(id, Some(revision)).await?))
+    }
+
+    async fn get_metadata(
+        &self,
+        id: ComponentId,
+        revision: Option<ComponentRevision>,
+    ) -> Result<ComponentMetadata, WorkerExecutorError> {
+        let mut component = self.inner.get_metadata(id, revision).await?;
+        if component
+            .component_name
+            .0
+            .starts_with("virtual-native-policy")
+        {
+            let permissions = component
+                .metadata
+                .agent_type_provision_configs()
+                .get(&AgentTypeName("ToolStreamingCaller".to_string()))
+                .unwrap()
+                .initial_permissions
+                .clone();
+            component.metadata = component.metadata.with_component_config(
+                Default::default(),
+                ComponentProvisionConfig {
+                    initial_permissions: permissions,
+                    plugins: self.plugins.read().unwrap().baseline.clone(),
+                    env: BTreeMap::from([
+                        (
+                            "NATIVE_ORDER_HTTP_PORT".to_string(),
+                            self.http_port.to_string(),
+                        ),
+                        ("FORBID_AGENT_CONSTRUCTION".to_string(), "true".to_string()),
+                    ])
+                    .into_iter()
+                    .chain(self.extra_env.clone())
+                    .collect(),
+                    ..Default::default()
+                },
+            );
+            let mut provisions = component.metadata.agent_type_provision_configs().clone();
+            provisions
+                .get_mut(&AgentTypeName("ToolStreamingCaller".into()))
+                .unwrap()
+                .plugins = self.plugins.read().unwrap().agent.clone();
+            component.metadata = component.metadata.with_provision_configs(provisions);
+        }
+        Ok(component)
+    }
+
+    async fn resolve_component(
+        &self,
+        reference: String,
+        environment: EnvironmentId,
+        application: ApplicationId,
+        account: AccountId,
+    ) -> Result<Option<ComponentId>, WorkerExecutorError> {
+        self.inner
+            .resolve_component(reference, environment, application, account)
+            .await
+    }
+
+    async fn all_cached_metadata(&self) -> Vec<ComponentMetadata> {
+        self.inner.all_cached_metadata().await
+    }
+
+    async fn invalidate_all_metadata_for_environment(&self, environment: EnvironmentId) {
+        self.inner
+            .invalidate_all_metadata_for_environment(environment)
+            .await
+    }
 }
 
 pub(super) struct BaselineToolDeployment {
@@ -280,7 +383,7 @@ pub(super) async fn wait_for_retention_deletion(
     executor: &TestWorkerExecutor,
     owner: &OwnedAgentId,
 ) -> Result<(), tokio::time::error::Elapsed> {
-    tokio::time::timeout(CHECKPOINT_TIMEOUT, async {
+    tokio::time::timeout(SETTLE_TIMEOUT, async {
         while executor.get_worker_metadata(owner).await.is_ok() {
             tokio::task::yield_now().await;
         }
