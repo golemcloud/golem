@@ -2081,6 +2081,11 @@ pub trait RpcBlockingCounter {
     async fn await_promise_async(&self, promise_id: PromiseId);
     /// Sleeps inside a synchronous host import
     fn sleep_sync(&self, millis: u64);
+    /// Waits until the cancel request of this invocation reaches it
+    async fn await_cancel_request(&self) -> String;
+    /// Polls for a cancel request of this invocation every `interval_ms` without waiting for
+    /// its delivery, adds the number of polls that saw no request to the value and returns it
+    async fn poll_cancel_request(&mut self, interval_ms: u64) -> u32;
     fn inc_after_promise(&mut self, promise_id: PromiseId) -> u64;
     /// Grows the linear memory by one page
     fn grow_memory(&self);
@@ -2122,6 +2127,23 @@ impl RpcBlockingCounter for RpcBlockingCounterImpl {
 
     fn sleep_sync(&self, millis: u64) {
         std::thread::sleep(std::time::Duration::from_millis(millis));
+    }
+
+    async fn await_cancel_request(&self) -> String {
+        golem_rust::bindings::golem::agent::invocation_context::cancel_requested().await;
+        // A future taken after the request reached the invocation resolves at once.
+        golem_rust::bindings::golem::agent::invocation_context::cancel_requested().await;
+        "cancel request received".to_string()
+    }
+
+    async fn poll_cancel_request(&mut self, interval_ms: u64) -> u32 {
+        let mut polls = 0;
+        while !golem_rust::bindings::golem::agent::invocation_context::is_cancel_requested() {
+            polls += 1;
+            golem_rust::wasip3::clocks::monotonic_clock::wait_for(interval_ms * 1_000_000).await;
+        }
+        self.value += u64::from(polls);
+        polls
     }
 
     fn inc_after_promise(&mut self, promise_id: PromiseId) -> u64 {

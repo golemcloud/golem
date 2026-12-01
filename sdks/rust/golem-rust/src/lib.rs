@@ -179,7 +179,9 @@ pub mod bindings {
         }
 
         pub mod agent {
-            pub use crate::raw_bindings::golem::agent::{common, durable_streams, host};
+            pub use crate::raw_bindings::golem::agent::{
+                common, durable_streams, host, invocation_context,
+            };
         }
 
         pub mod permissions {
