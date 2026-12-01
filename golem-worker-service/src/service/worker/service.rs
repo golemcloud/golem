@@ -59,9 +59,9 @@ use golem_common::model::agent::{
 };
 use golem_common::model::application::ApplicationName;
 use golem_common::model::authority::{
-    AgentTarget as DecisionAgentTarget, AuthorizationRequest, CatalogOperation, EntityIdText,
-    EnvironmentTarget, Grantors, InvocationOwner as DecisionInvocationOwner, InvocationTarget,
-    Operation, OperationShapeError, PromiseOwner, PromiseTarget, Resource,
+    AgentTarget as DecisionAgentTarget, AuthorizationRequest, CatalogOperation, DesignatedKind,
+    EntityIdText, EnvironmentTarget, Grantors, InvocationOwner as DecisionInvocationOwner,
+    InvocationTarget, Operation, OperationShapeError, PromiseOwner, PromiseTarget, Resource,
     Target as DecisionTarget, ToolTarget,
 };
 use golem_common::model::caller::{Caller, ClaimVisibility};
@@ -91,7 +91,7 @@ use golem_common::model::tool::{ToolBindingOwner, ToolName, ToolSource};
 use golem_common::model::type_id::TypeId;
 use golem_common::model::{
     AgentFilter, AgentFingerprint, AgentId, IdempotencyKey, IdempotencyScope, InvocationId,
-    InvocationRequestKey, OwnedAgentId, PageScanRequest, PromiseId, ScanCursor,
+    InvocationRequestKey, OwnedAgentId, OwnedInvocationId, PageScanRequest, PromiseId, ScanCursor,
     StandaloneToolInvocation,
 };
 use golem_common::schema::ExternalSchemaValue;
@@ -108,6 +108,7 @@ use golem_common::schema::{
 };
 use golem_service_base::clients::registry::RegistryServiceError;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_service_base::model::auth::denial::UnknownId;
 use golem_service_base::model::auth::{
     AuthCtx, AuthorizationError, Authorizer, CompatibilityAuthorizer, decide_with_todays_checks,
 };
@@ -499,7 +500,12 @@ pub(crate) struct AgentAccess {
 enum AccessTarget {
     Agent,
     Promise(PromiseId),
-    Invocation(golem_common::model::InvocationId),
+    /// An invocation. `owner` is its owner as the request names it, which the answer of an unknown
+    /// invocation names; without one, the invocation is the agent's own.
+    Invocation {
+        id: InvocationId,
+        owner: Option<golem_common::model::InvocationOwner>,
+    },
     /// The tool part of a hosted exec. It has no card check today.
     HostedExec {
         tool: ToolName,
@@ -657,11 +663,30 @@ impl AgentAccess {
     /// An operation on one invocation of the agent.
     fn on_invocation(
         operation: CatalogOperation,
-        invocation_id: golem_common::model::InvocationId,
+        invocation_id: InvocationId,
         permission: AgentPermission,
     ) -> Self {
         Self {
-            other: AccessTarget::Invocation(invocation_id),
+            other: AccessTarget::Invocation {
+                id: invocation_id,
+                owner: None,
+            },
+            ..Self::new(operation, Resource::None, [permission])
+        }
+    }
+
+    /// An operation on an invocation that the request names with its owner, as the invocation
+    /// API does: the agent, or the tool of a standalone invocation.
+    fn on_named_invocation(
+        operation: CatalogOperation,
+        invocation: &OwnedInvocationId,
+        permission: AgentPermission,
+    ) -> Self {
+        Self {
+            other: AccessTarget::Invocation {
+                id: invocation.id(),
+                owner: Some(invocation.owner().clone()),
+            },
             ..Self::new(operation, Resource::None, [permission])
         }
     }
@@ -687,6 +712,25 @@ impl AgentAccess {
                 AgentResourcePattern::Any,
             )
         }
+    }
+
+    /// The error of a denial of this access on `agent_id`. Its target is the target that the
+    /// request names, so that REST answers as for a missing target of that kind: a promise, an
+    /// invocation, or else the agent (5.3 Rule 21, D27).
+    fn denied(&self, agent_id: AgentId) -> WorkerServiceError {
+        let target = match &self.other {
+            AccessTarget::Promise(promise_id) => {
+                UnknownId::new(DesignatedKind::Promise, promise_id)
+            }
+            AccessTarget::Invocation { id, owner } => UnknownId::new(
+                DesignatedKind::Invocation,
+                OwnedInvocationId::new(owner.clone().unwrap_or_else(|| agent_id.into()), *id),
+            ),
+            AccessTarget::Agent | AccessTarget::HostedExec { .. } | AccessTarget::Unclassified => {
+                UnknownId::new(DesignatedKind::Agent, agent_id)
+            }
+        };
+        WorkerServiceError::AgentAccessDenied { agent_id, target }
     }
 
     /// The decision's operation on `agent`, and today's checks for each of its parts.
@@ -720,12 +764,12 @@ impl AgentAccess {
                 )?,
                 vec![checks.into()],
             )),
-            AccessTarget::Invocation(invocation_id) => Ok((
+            AccessTarget::Invocation { id, .. } => Ok((
                 Operation::single(
                     self.operation,
                     self.resource.clone(),
                     DecisionTarget::Invocation(InvocationTarget {
-                        invocation_id: *invocation_id,
+                        invocation_id: *id,
                         owner: DecisionInvocationOwner::Agent(agent),
                     }),
                 )?,
@@ -1086,7 +1130,7 @@ impl WorkerService {
     }
 
     /// Decides `access` on an agent that a request names by its ID. A denial has the same text
-    /// as the denial of a missing agent.
+    /// as the denial of a missing agent, and names the access's target.
     async fn authorize_managed(
         &self,
         agent: &ManagedAgent,
@@ -1095,7 +1139,7 @@ impl WorkerService {
     ) -> WorkerResult<()> {
         self.decide_on_agent(auth_ctx, agent.decided(), access)
             .await
-            .map_err(|_| WorkerServiceError::AgentAccessDenied(agent.agent_id.agent_id))
+            .map_err(|_| access.denied(agent.agent_id.agent_id))
     }
 
     /// Decides `access` on the agent of a request that names it by its key or creates it, against
@@ -1253,7 +1297,7 @@ impl WorkerService {
         if auth_ctx.is_system() {
             return Ok(());
         }
-        let denied = || WorkerServiceError::AgentAccessDenied(agent_id.agent_id);
+        let denied = || access.denied(agent_id.agent_id);
         self.agent_types
             .authorize_environment(agent_id.environment_id, auth_ctx)
             .await
@@ -4910,7 +4954,7 @@ impl WorkerService {
                 self.authorize_missing(id, auth, &access).await?;
                 // No Create entry exists against which to authorize the non-agent address.
                 if !auth.is_system() {
-                    return Err(WorkerServiceError::AgentAccessDenied(id.agent_id));
+                    return Err(access.denied(id.agent_id));
                 }
             }
             Err(error) => return Err(error),
@@ -8378,7 +8422,7 @@ mod tests {
             .revert_worker(&owned, target(), None, unauthorized.clone())
             .await;
         assert!(
-            matches!(missing, Err(WorkerServiceError::AgentAccessDenied(_))),
+            matches!(missing, Err(WorkerServiceError::AgentAccessDenied { .. })),
             "missing agent: {missing:?}"
         );
 
@@ -8395,7 +8439,7 @@ mod tests {
             .revert_worker(&owned, target(), None, unauthorized)
             .await;
         assert!(
-            matches!(existing, Err(WorkerServiceError::AgentAccessDenied(_))),
+            matches!(existing, Err(WorkerServiceError::AgentAccessDenied { .. })),
             "an unauthorized caller learns that the agent exists: {existing:?}"
         );
 
@@ -9919,7 +9963,10 @@ mod tests {
             Ok(_) => panic!("an empty permission surface must reject resume"),
         };
 
-        assert!(matches!(error, WorkerServiceError::AgentAccessDenied(_)));
+        assert!(matches!(
+            error,
+            WorkerServiceError::AgentAccessDenied { .. }
+        ));
         assert_eq!(harness.worker_client.invocation_session_resume_count(), 0);
     }
 
@@ -11282,7 +11329,7 @@ mod tests {
                         continue;
                     }
                     assert!(
-                        matches!(&error, WorkerServiceError::AgentAccessDenied(id) if *id == agent.agent_id)
+                        matches!(&error, WorkerServiceError::AgentAccessDenied { agent_id, .. } if *agent_id == agent.agent_id)
                             || matches!(
                                 error,
                                 WorkerServiceError::RegistryServiceError(
@@ -11312,7 +11359,7 @@ mod tests {
                         );
                     } else {
                         assert!(
-                            matches!(error, WorkerServiceError::AgentAccessDenied(_)),
+                            matches!(error, WorkerServiceError::AgentAccessDenied { .. }),
                             "tag={tag}: {error:?}"
                         );
                     }
@@ -11334,7 +11381,7 @@ mod tests {
                 .await;
             for error in [read.unwrap_err(), delete.unwrap_err()] {
                 assert!(
-                    matches!(error, WorkerServiceError::AgentAccessDenied(id) if id == missing_environment_agent.agent_id),
+                    matches!(error, WorkerServiceError::AgentAccessDenied { agent_id, .. } if agent_id == missing_environment_agent.agent_id),
                     "{error:?}"
                 );
             }
@@ -11347,6 +11394,100 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// A denied read or cancel of an invocation, or completion of a promise, gets the REST answer
+    /// of an unknown ID of that kind, with the ID that the request names, whether the agent exists
+    /// or not; an operation on the agent keeps the answer of an unknown agent (5.3 Rule 21, D27).
+    #[test]
+    async fn a_denied_invocation_or_promise_id_gets_the_answer_of_an_unknown_one() {
+        use crate::api::common::{ApiEndpointError, RestDenials};
+        use golem_common::model::authority::DesignatedKind;
+        use golem_common::model::card::owner::EnvironmentOwnerPattern;
+        use golem_common::model::card::{EnvironmentResourcePattern, EnvironmentVerb};
+        use golem_common::model::{InvocationId, OwnedInvocationId, PromiseId};
+        use golem_service_base::model::auth::denial::{DenialRenderer, UnknownId};
+
+        /// The code and text of the REST answer.
+        fn answer(error: ApiEndpointError) -> (String, String) {
+            match error {
+                ApiEndpointError::NotFound(body) => (body.0.code, body.0.error),
+                other => panic!("expected a not-found answer, got {other:?}"),
+            }
+        }
+
+        let environment_only =
+            auth_ctx_with_permissions(vec![PermissionTarget::Environment(ClassPermissionTarget {
+                owner: EnvironmentOwnerPattern::AnyEnvironments,
+                verb: Some(EnvironmentVerb::View),
+                resource: EnvironmentResourcePattern::Any,
+            })]);
+        let agent_only =
+            auth_ctx_with_permissions(vec![PermissionTarget::Agent(ClassPermissionTarget {
+                owner: AgentOwnerPattern::AnyAgents,
+                verb: None,
+                resource: AgentResourcePattern::Any,
+            })]);
+        for exists in [false, true] {
+            let harness = RestHarness::new(AgentMode::Durable);
+            if exists {
+                harness
+                    .worker_client
+                    .set_metadata_component_revision(harness.component_revision);
+            }
+            let agent = harness.some_agent_id();
+            let invocation = OwnedInvocationId::new(agent.agent_id, InvocationId(Uuid::new_v4()));
+            let promise = PromiseId {
+                agent_id: agent.agent_id,
+                fingerprint: AgentFingerprint::new(),
+                oplog_idx: OplogIndex::from_u64(7),
+            };
+            // A caller with a grant on every agent may act on an existing one, so it is denied
+            // only for a missing agent, where the environment decides.
+            let mut denied = vec![auth_ctx_with_permissions(vec![]), environment_only.clone()];
+            if !exists {
+                denied.push(agent_only.clone());
+            }
+            for (caller, auth) in denied.into_iter().enumerate() {
+                let service = &harness.worker_service;
+                let case = format!("exists={exists}, caller={caller}");
+                let unknown_invocation = answer(
+                    RestDenials.unknown(&UnknownId::new(DesignatedKind::Invocation, &invocation)),
+                );
+                let read = service
+                    .get_invocation(agent.environment_id, &invocation, auth.clone())
+                    .await
+                    .unwrap_err();
+                assert_eq!(answer(read.into()), unknown_invocation, "read, {case}");
+                let cancel = service
+                    .cancel_invocation_by_id(agent.environment_id, &invocation, auth.clone())
+                    .await
+                    .unwrap_err();
+                assert_eq!(answer(cancel.into()), unknown_invocation, "cancel, {case}");
+                let complete = service
+                    .complete_promise(
+                        agent.environment_id,
+                        promise.clone(),
+                        Vec::new(),
+                        auth.clone(),
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    answer(complete.into()),
+                    answer(RestDenials.unknown(&UnknownId::new(DesignatedKind::Promise, &promise))),
+                    "complete, {case}"
+                );
+                let delete = service.delete(&agent, None, auth).await.unwrap_err();
+                assert_eq!(
+                    answer(delete.into()),
+                    answer(
+                        RestDenials.unknown(&UnknownId::new(DesignatedKind::Agent, agent.agent_id))
+                    ),
+                    "delete, {case}"
+                );
+            }
+        }
     }
 
     /// #3133's answer survives the routing layer, which is the whole point of

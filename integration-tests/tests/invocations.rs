@@ -768,15 +768,15 @@ async fn invocation_api_reads_and_cancels_invocations(
         .0,
         404
     );
-    // A caller cannot read agents in an environment it cannot view, including a missing one.
+    // An environment that the caller cannot view, including a missing one, gives the answer of an
+    // unknown invocation, the target that the request names (5.3 Rule 21).
     assert_eq!(
         error_code(
             client
                 .get_invocation(&Uuid::new_v4(), &waiting.invocation_id)
                 .await
-        )
-        .0,
-        403
+        ),
+        (404, error_code::INVOCATION_NOT_FOUND.to_string())
     );
     assert_eq!(
         error_code(
@@ -802,7 +802,8 @@ async fn invocation_api_reads_and_cancels_invocations(
         400
     );
 
-    // Another account without a grant on the environment is forbidden.
+    // Another account without a grant on the environment gets the answer of an unknown invocation
+    // (5.3 Rule 21), so it cannot tell that the invocation or its agent exists.
     let other = deps.user().await?;
     let other_client = other
         .deps
@@ -814,9 +815,8 @@ async fn invocation_api_reads_and_cancels_invocations(
             other_client
                 .get_invocation(&env_id, &waiting.invocation_id)
                 .await
-        )
-        .0,
-        403
+        ),
+        (404, error_code::INVOCATION_NOT_FOUND.to_string())
     );
 
     user.complete_promise(&env.id, &promise, Vec::new()).await?;
