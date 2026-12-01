@@ -234,13 +234,14 @@ async function exercise() {
   await client.recursive({ tag: 'branch', val: [{ tag: 'leaf', val: await client.produce() }] });
   for await (const item of await client.produce()) { const label: string = item.label; void label; }
   await client.consume.abortable(new AbortController().signal, base.AgentStream.from(['x']));
-  client.status.trigger();
+  const status = await client.status.trigger();
+  void status.id;
   // @ts-expect-error native streams only support awaited RPC
   client.consume.trigger(base.AgentStream.from(['x']));
   // @ts-expect-error native stream outputs cannot be scheduled
   client.produce.schedule({ seconds: 0n, nanoseconds: 0 });
   // @ts-expect-error recursive stream methods cannot be scheduled
-  client.recursive.scheduleCancelable({ seconds: 0n, nanoseconds: 0 }, { tag: 'branch', val: [] });
+  client.recursive.schedule({ seconds: 0n, nanoseconds: 0 }, { tag: 'branch', val: [] });
 }
 void exercise;
 "#,
@@ -424,6 +425,74 @@ void exercise;
     )
     .unwrap();
     install_and_build(&package_dir);
+}
+
+#[test]
+fn native_json_clients_compile_in_both_modes() {
+    for mode in [
+        TypeScriptBridgeMode::ExternalRest,
+        TypeScriptBridgeMode::GuestWasmRpc,
+    ] {
+        let dir = TempDir::new().unwrap();
+        generate_and_compile_with_mode(
+            crate::bridge_gen::fixtures::json_agent("typescript"),
+            Utf8Path::from_path(dir.path()).unwrap(),
+            mode,
+        );
+        if mode == TypeScriptBridgeMode::GuestWasmRpc {
+            let package = Utf8Path::from_path(dir.path())
+                .unwrap()
+                .join("json-agent-guest-client");
+            let client = package.join("json-agent-guest-client.js");
+            let source = std::fs::read_to_string(&client).unwrap();
+            std::fs::write(
+                &client,
+                source.replace("@golemcloud/golem-ts-sdk", "./guest-runtime.mjs"),
+            )
+            .unwrap();
+            let json_runtime = std::fs::canonicalize(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../sdks/ts/packages/golem-ts-sdk/dist/runtime/internal/schema-model/json.mjs"
+            ))
+            .unwrap();
+            std::fs::write(
+                package.join("guest-runtime.mjs"),
+                format!(
+                    r#"import {{ assertJsonValue, parseJsonValue, stringifyJsonValue }} from {};
+let response;
+export function setResponse(value) {{ response = value; }}
+export const bridge = {{
+  assertJsonValue, parseJsonValue, stringifyJsonValue,
+  withCapabilityAdoptionTransaction: (body) => body(),
+  upsertRemoteAgent: () => ({{
+    invokeAndAwait: async (_method, input) => response ?? input.fields[0],
+  }}),
+}};
+"#,
+                    serde_json::to_string(&json_runtime).unwrap(),
+                ),
+            )
+            .unwrap();
+            run_node_script(
+                &package,
+                "json-round-trip.mjs",
+                r#"import assert from 'node:assert/strict';
+import { JsonAgent } from './json-agent-guest-client.js';
+import { setResponse } from './guest-runtime.mjs';
+const client = JsonAgent.upsert({ initial: true });
+for (const value of [{ b: [1, null, { x: 'y' }], a: 1.5 }, [null, false], null, 'text', 3.5, true]) {
+  assert.deepEqual(await client.echo(value), value);
+  const nested = { payload: value, maybe: value, items: [value] };
+  assert.deepEqual(await client.nested(nested), nested);
+}
+for (const response of [{ tag: 'string', value: '{}' }, { tag: 'json', value: '{' }]) {
+  setResponse(response);
+  await assert.rejects(client.echo(null));
+}
+"#,
+            );
+        }
+    }
 }
 
 fn uuid_agent() -> AgentTypeSchema {
@@ -992,10 +1061,11 @@ fn guest_durable_generation_uses_sdk_runtime_surface() {
     assert!(!source.contains("WithConfig"));
     assert!(source.contains("invokeAndAwait("));
     assert!(source.contains("abortable(signal: AbortSignal"));
-    assert!(source.contains("this.resolved.invoke("));
-    assert!(!source.contains("this.resolved.schedule("));
-    assert!(source.contains("return this.resolved.scheduleCancelable("));
-    assert!(source.contains("this.resolved.scheduleCancelable("));
+    assert!(source.contains("base.mapInvocation(await this.resolved.trigger("));
+    assert!(source.contains("base.mapInvocation(await this.resolved.schedule(at, "));
+    assert!(source.contains("Promise<base.Invocation<"));
+    assert!(!source.contains("this.resolved.invoke("));
+    assert!(!source.contains("scheduleCancelable"));
     assert!(source.contains("const __golemSchemaGraphs = {"));
     assert!(source.contains("graph: __golemSchemaGraphs.graph0()"));
     assert!(source.contains("reachable-config"));
@@ -1457,9 +1527,11 @@ fn guest_ephemeral_generation_uses_metadata_runtime_calls() {
     assert!(!source.contains("static async getById("));
     assert!(!source.contains("agentId("));
     assert!(source.contains("invokeAndAwaitWithMetadata("));
-    assert!(source.contains("invokeWithMetadata("));
+    assert!(source.contains(".trigger(\"run\", __encode(__args))"));
+    assert!(source.contains(".schedule(at, \"run\", __encode(__args))"));
+    assert!(!source.contains("invokeWithMetadata("));
     assert!(!source.contains("scheduleWithMetadata("));
-    assert!(source.contains("scheduleCancelableWithMetadata("));
+    assert!(!source.contains("scheduleCancelable"));
     assert!(source.contains(
         "const resolved = base.upsertRemoteAgent(\"EphemeralGuest\", constructorPayload);"
     ));

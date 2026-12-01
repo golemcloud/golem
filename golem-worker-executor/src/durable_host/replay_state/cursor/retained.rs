@@ -1,4 +1,5 @@
 use super::super::ResolutionOutcome;
+use super::super::owners::LiveEndWait;
 use super::*;
 use tokio::sync::oneshot;
 
@@ -664,11 +665,13 @@ impl ReplayState {
     /// a warning, because appending `AgentInvocationFinished` after it would make the next
     /// reconstruction's boundary read reject the history deterministically.
     ///
-    /// A `Start` under an entity body that can still claim it, and a `Start` of another open
-    /// invocation, stays retained. An unclaimed fork is a divergence, and its deferred
+    /// `ending` is the anchor of the invocation that ends, the `AgentInvocationStarted` it replayed
+    /// or appended live. A `Start` under an entity body that can still claim it, and a `Start` of
+    /// another open invocation, stays retained. An unclaimed fork is a divergence, and its deferred
     /// `ForkReplayed` is never published.
     pub(crate) async fn release_retained_starts_at_live_invocation_end(
         &self,
+        ending: Option<OplogIndex>,
     ) -> Result<(), WorkerExecutorError> {
         if !self.has_unclaimed_retained_starts() {
             return Ok(());
@@ -676,21 +679,12 @@ impl ReplayState {
         let owned_agent_id = self.cursor.owned_agent_id.clone();
         self.run_owned_cursor_op(move |state| async move {
             let mut st = state.cursor.state.lock().await;
-            let ending = st.owners.last_invocation();
-            let mut waiting = false;
-            let own = st.classify_retained(
-                &state.cursor.reconstruction_claims,
-                ending,
-                None,
-                |_| {
-                    waiting = true;
-                    Ok(())
-                },
-            )?;
+            let (own, wait) =
+                st.classify_retained_at_live_end(&state.cursor.reconstruction_claims, ending)?;
             for index in &own {
                 reject_unclaimed_replay_effect(*index, &st.starts.get_retained(index).unwrap().entry)?;
             }
-            if waiting {
+            if wait != LiveEndWait::None {
                 tracing::debug!(
                     retained = st.starts.retained_len(),
                     "Keeping retained Starts under entity bodies that can still claim them across a live invocation end"
@@ -763,7 +757,7 @@ impl ReplayState {
                 .publish(st.starts.retained_summary());
             match ending {
                 Some(ending) if st.owners.is_open(ending) => {
-                    if !waiting {
+                    if wait != LiveEndWait::Ending {
                         // The live run appends the terminal or the settlement after the replay
                         // target.
                         st.close_invocation(ending, replay_target.next());

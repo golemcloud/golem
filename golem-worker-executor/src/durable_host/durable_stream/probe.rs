@@ -14,6 +14,29 @@
 
 use super::*;
 
+/// Reads the stream session record of the entry at `index` in the oplog of `consumer`. A record
+/// that does not read is an unreadable oplog of `consumer` at `index`, for a time or for good as
+/// its read error is.
+async fn consumer_record(
+    oplog_service: &dyn OplogService,
+    consumer: &OwnedAgentId,
+    agent_mode: AgentMode,
+    index: OplogIndex,
+    record: OplogPayload<StreamSessionRecord>,
+) -> Result<StreamSessionRecord, StreamStoreError> {
+    oplog_service
+        .download_payload(consumer, agent_mode, record)
+        .await
+        .map_err(|error| {
+            StreamStoreError::Unreadable(UnreadableOplog::of_payload(
+                &consumer.agent_id,
+                "consumer journal record",
+                index,
+                error,
+            ))
+        })
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 /// Durable consumer evidence used when reconciling a producer attachment.
 pub enum ConsumerAttachmentStatus {
@@ -362,7 +385,7 @@ impl StreamAttachmentConsumerProbe for DbDirectStreamAttachmentConsumerProbe {
             current,
         )
         .await
-        .map_err(StreamStoreError::CorruptHistory)?;
+        .map_err(StreamStoreError::from)?;
         let mut inspections = readers
             .into_iter()
             .map(|reader_id| {
@@ -387,11 +410,14 @@ impl StreamAttachmentConsumerProbe for DbDirectStreamAttachmentConsumerProbe {
             let OplogEntry::StreamSession { record, .. } = entry else {
                 continue;
             };
-            let record = self
-                .oplog_service
-                .download_payload(&consumer, agent_mode, record)
-                .await
-                .map_err(|error| StreamStoreError::Oplog(error.into()))?;
+            let record = consumer_record(
+                self.oplog_service.as_ref(),
+                &consumer,
+                agent_mode,
+                index,
+                record,
+            )
+            .await?;
             if let Some(original_index) = record.reobserves() {
                 let original = self
                     .oplog_service
@@ -405,11 +431,14 @@ impl StreamAttachmentConsumerProbe for DbDirectStreamAttachmentConsumerProbe {
                         "consumer re-observation has no original record".into(),
                     ));
                 };
-                let original = self
-                    .oplog_service
-                    .download_payload(&consumer, agent_mode, original.clone())
-                    .await
-                    .map_err(|error| StreamStoreError::Oplog(error.into()))?;
+                let original = consumer_record(
+                    self.oplog_service.as_ref(),
+                    &consumer,
+                    agent_mode,
+                    original_index,
+                    original.clone(),
+                )
+                .await?;
                 if original_index >= index
                     || !record.has_supported_format()
                     || !record.matches_reobserved(&original)
@@ -649,5 +678,97 @@ impl StreamAttachmentConsumerProbe for DbDirectStreamAttachmentConsumerProbe {
         .await
         .map_err(|error| StreamStoreError::Oplog(error.to_string()))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod read_error_tests {
+    use super::*;
+    use crate::services::oplog::PrimaryOplogService;
+    use crate::services::oplog::tests::{
+        default_execution_status, default_last_known_status, make_agent_metadata,
+    };
+    use crate::storage::indexed::memory::InMemoryIndexedStorage;
+    use golem_common::model::account::AccountId;
+    use golem_common::model::{RetryConfig, Timestamp};
+    use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
+    use test_r::test;
+
+    #[test]
+    async fn an_undecodable_consumer_record_is_an_error_that_names_its_entry() {
+        let service = PrimaryOplogService::new(
+            Arc::new(InMemoryIndexedStorage::new()),
+            Arc::new(InMemoryBlobStorage::new()),
+            1,
+            1,
+            100,
+            32,
+            RetryConfig::default(),
+        )
+        .await;
+        let agent_id = crate::test_agent_id("probe-journal-unreadable");
+        let environment_id = EnvironmentId::new();
+        let consumer = OwnedAgentId::new(environment_id, &agent_id);
+        let oplog = service
+            .open(
+                &mut service.lock_lifecycle(&agent_id).await,
+                &consumer,
+                AgentMode::Durable,
+                None,
+                make_agent_metadata(agent_id, AccountId::new(), environment_id),
+                default_last_known_status(),
+                default_execution_status(AgentMode::Durable),
+                None,
+            )
+            .await
+            .unwrap();
+        use futures::{StreamExt, TryStreamExt};
+        futures::stream::iter(1..=5)
+            .then(|size| oplog.add(OplogEntry::grow_memory(size)))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        oplog
+            .add(OplogEntry::StreamSession {
+                timestamp: Timestamp::now_utc(),
+                entity_parent_start_index: None,
+                record: OplogPayload::SerializedInline {
+                    bytes: vec![255, 7, 7],
+                    cached: None,
+                },
+                summary: None,
+            })
+            .await
+            .unwrap();
+        oplog.commit(CommitLevel::Always).await.unwrap();
+        let index = OplogIndex::from_u64(6);
+        let Some(OplogEntry::StreamSession { record, .. }) = service
+            .read_exact(&consumer, AgentMode::Durable, index, 1)
+            .await
+            .unwrap()
+            .remove(&index)
+        else {
+            panic!("entry 6 is the stream session record");
+        };
+
+        let error = consumer_record(&service, &consumer, AgentMode::Durable, index, record)
+            .await
+            .expect_err("an undecodable record must fail the read");
+
+        let StreamStoreError::Unreadable(unreadable) = &error else {
+            panic!("a record that does not decode is an unreadable oplog, got {error:?}");
+        };
+        assert_eq!(unreadable.agent_id, agent_id);
+        assert!(
+            !unreadable.is_transient(),
+            "a record that does not decode does not read for good"
+        );
+        let text = unreadable.to_string();
+        assert!(text.contains(&agent_id.to_string()), "{text}");
+        assert!(text.contains("at oplog index 6:"), "{text}");
+        assert!(
+            text.contains("unknown serialization version: 255"),
+            "{text}"
+        );
     }
 }

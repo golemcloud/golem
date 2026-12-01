@@ -344,6 +344,7 @@ mod tests {
             methods: Vec::new(),
             dependencies: Vec::new(),
             mode: AgentMode::Durable,
+            serial: true,
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: vec![AgentConfigDeclarationSchema {
@@ -426,6 +427,7 @@ mod tests {
             methods: Vec::new(),
             dependencies: Vec::new(),
             mode: AgentMode::Durable,
+            serial: true,
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: vec![AgentConfigDeclarationSchema {
@@ -524,6 +526,7 @@ mod tests {
             methods: Vec::new(),
             dependencies: Vec::new(),
             mode: AgentMode::Durable,
+            serial: true,
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: vec![AgentConfigDeclarationSchema {

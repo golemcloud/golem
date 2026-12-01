@@ -121,7 +121,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -230,7 +230,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -327,7 +327,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -435,7 +435,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -530,7 +530,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -631,7 +631,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -794,7 +794,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -918,7 +918,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -1020,7 +1020,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -1118,7 +1118,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -1221,7 +1221,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -1328,7 +1328,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -1435,7 +1435,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -1537,7 +1537,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -1641,7 +1641,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -1732,7 +1732,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -1834,7 +1834,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -1980,7 +1980,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -2073,7 +2073,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -2168,7 +2168,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -2285,7 +2285,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -2404,7 +2404,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -2512,7 +2512,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -2597,7 +2597,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -2684,7 +2684,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -2834,7 +2834,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -2961,7 +2961,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -3047,7 +3047,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -3138,7 +3138,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -5660,6 +5660,17 @@ components:
           kind:
             type: string
             enum:
+            - json
+          value:
+            type: string
+      - type: object
+        required:
+        - kind
+        - value
+        properties:
+          kind:
+            type: string
+            enum:
             - uuid
           value:
             type: string
@@ -6150,6 +6161,23 @@ components:
         env_var:
           type: string
           nullable: true
+    ForbiddenErrorBody:
+      type: object
+      title: ForbiddenErrorBody
+      description: |-
+        The body of a `403`. It names the missing grant only when the authorizer gives one, which it
+        does only for a target that the caller may view (5.3 Rule 21).
+      required:
+      - code
+      - error
+      properties:
+        code:
+          type: string
+        error:
+          type: string
+        missingGrant:
+          type: string
+          description: The grant that would allow the request, in its text form.
     ForbidsC:
       type: object
       required:
@@ -7357,15 +7385,18 @@ components:
       type: object
       title: PluginInstallationDescription
       required:
-      - environmentPluginGrantId
+      - installationId
+      - installationName
       - pluginPriority
       - pluginName
       - pluginVersion
       - parameters
       properties:
-        environmentPluginGrantId:
+        installationId:
           type: string
           format: uuid
+        installationName:
+          type: string
         pluginPriority:
           type: integer
           format: int32
@@ -8016,7 +8047,6 @@ components:
       - $ref: '#/components/schemas/PublicOplogEntry_r#SuspendParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#ErrorParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#RecoverySucceededParams'
-      - $ref: '#/components/schemas/PublicOplogEntry_r#JumpParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#InterruptedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#ExitedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#PendingAgentInvocationParams'
@@ -8062,6 +8092,7 @@ components:
       - $ref: '#/components/schemas/PublicOplogEntry_r#StreamSessionParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#CompletionDiscardedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#CompletionDeliveredParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#FilesystemOrderingPointParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#SnapshotConfirmedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#SpanClosedParams'
       discriminator:
@@ -8079,7 +8110,6 @@ components:
           Suspend: '#/components/schemas/PublicOplogEntry_r#SuspendParams'
           Error: '#/components/schemas/PublicOplogEntry_r#ErrorParams'
           RecoverySucceeded: '#/components/schemas/PublicOplogEntry_r#RecoverySucceededParams'
-          Jump: '#/components/schemas/PublicOplogEntry_r#JumpParams'
           Interrupted: '#/components/schemas/PublicOplogEntry_r#InterruptedParams'
           Exited: '#/components/schemas/PublicOplogEntry_r#ExitedParams'
           PendingAgentInvocation: '#/components/schemas/PublicOplogEntry_r#PendingAgentInvocationParams'
@@ -8125,6 +8155,7 @@ components:
           StreamSession: '#/components/schemas/PublicOplogEntry_r#StreamSessionParams'
           CompletionDiscarded: '#/components/schemas/PublicOplogEntry_r#CompletionDiscardedParams'
           CompletionDelivered: '#/components/schemas/PublicOplogEntry_r#CompletionDeliveredParams'
+          FilesystemOrderingPoint: '#/components/schemas/PublicOplogEntry_r#FilesystemOrderingPointParams'
           SnapshotConfirmed: '#/components/schemas/PublicOplogEntry_r#SnapshotConfirmedParams'
           SpanClosed: '#/components/schemas/PublicOplogEntry_r#SpanClosedParams'
     PublicOplogEntryAttribution:
@@ -8536,6 +8567,18 @@ components:
             - FailedUpdate
             example: FailedUpdate
       - $ref: '#/components/schemas/r#FailedUpdateParams'
+    PublicOplogEntry_r#FilesystemOrderingPointParams:
+      allOf:
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - FilesystemOrderingPoint
+            example: FilesystemOrderingPoint
+      - $ref: '#/components/schemas/r#FilesystemOrderingPointParams'
     PublicOplogEntry_r#GrowMemoryParams:
       allOf:
       - type: object
@@ -8572,18 +8615,6 @@ components:
             - Interrupted
             example: Interrupted
       - $ref: '#/components/schemas/r#InterruptedParams'
-    PublicOplogEntry_r#JumpParams:
-      allOf:
-      - type: object
-        required:
-        - type
-        properties:
-          type:
-            type: string
-            enum:
-            - Jump
-            example: Jump
-      - $ref: '#/components/schemas/r#JumpParams'
     PublicOplogEntry_r#LogParams:
       allOf:
       - type: object
@@ -9929,10 +9960,6 @@ components:
         observationalOwner:
           type: integer
           format: uint64
-        driver:
-          type: integer
-          format: uint64
-          description: The invocation that drives the call when it is not the invocation the call belongs to.
         carriesRequest:
           type: boolean
           description: |-
@@ -10203,6 +10230,22 @@ components:
             type: string
             enum:
             - unstructured-binary
+      - type: object
+        required:
+        - tag
+        properties:
+          tag:
+            type: string
+            enum:
+            - standard-multimodal
+      - type: object
+        required:
+        - tag
+        properties:
+          tag:
+            type: string
+            enum:
+            - task-update
       - type: object
         required:
         - tag
@@ -10787,6 +10830,20 @@ components:
           kind:
             type: string
             enum:
+            - json
+          value:
+            type: object
+            properties:
+              metadata:
+                $ref: '#/components/schemas/MetadataEnvelope'
+      - type: object
+        required:
+        - kind
+        - value
+        properties:
+          kind:
+            type: string
+            enum:
             - datetime
           value:
             type: object
@@ -11348,6 +11405,17 @@ components:
           kind:
             type: string
             enum:
+            - json
+          value:
+            type: string
+      - type: object
+        required:
+        - kind
+        - value
+        properties:
+          kind:
+            type: string
+            enum:
             - datetime
           value:
             type: object
@@ -11676,7 +11744,6 @@ components:
       - observational-owner
       - request-presence
       - parent
-      - driver
     StoredCard:
       type: object
       oneOf:
@@ -12791,6 +12858,23 @@ components:
           $ref: '#/components/schemas/UpdateFailureClass'
         divergence:
           $ref: '#/components/schemas/ReplayDivergence'
+    r#FilesystemOrderingPointParams:
+      type: object
+      title: r#FilesystemOrderingPointParams
+      required:
+      - timestamp
+      - anchor
+      - point
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        anchor:
+          type: integer
+          format: uint64
+        point:
+          type: integer
+          format: uint64
     r#GrowMemoryParams:
       type: object
       title: r#GrowMemoryParams
@@ -12832,18 +12916,6 @@ components:
         timestamp:
           type: string
           format: date-time
-    r#JumpParams:
-      type: object
-      title: r#JumpParams
-      required:
-      - timestamp
-      - jump
-      properties:
-        timestamp:
-          type: string
-          format: date-time
-        jump:
-          $ref: '#/components/schemas/OplogRegion'
     r#LogParams:
       type: object
       title: r#LogParams
@@ -12992,6 +13064,8 @@ components:
         timestamp:
           type: string
           format: date-time
+        invocationId:
+          $ref: '#/components/schemas/DurableInvocationId'
         name:
           type: string
     r#RestartParams:
@@ -13047,6 +13121,8 @@ components:
         timestamp:
           type: string
           format: date-time
+        invocationId:
+          $ref: '#/components/schemas/DurableInvocationId'
         policy:
           $ref: '#/components/schemas/PublicNamedRetryPolicy'
     r#SnapshotConfirmedParams:
@@ -13111,9 +13187,6 @@ components:
         invocationId:
           $ref: '#/components/schemas/DurableInvocationId'
         observationalOwner:
-          type: integer
-          format: uint64
-        driver:
           type: integer
           format: uint64
         request:

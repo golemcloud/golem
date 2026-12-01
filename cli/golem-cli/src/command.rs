@@ -1852,14 +1852,13 @@ pub mod worker {
             scan_cursor: Option<AgentListCursor>,
             /// The maximum number of returned agents; returns all values if not specified.
             /// When multiple agent types are listed, the limit is applied to each separately.
-            /// With `--page`, the limit is the size of the page; see `--page` for Redis.
+            /// With `--page`, the limit is the size of the page.
             #[arg(long, short)]
             max_count: Option<u64>,
             /// Read one page of agents: at most `--max-count` agents (default: the HTTP batch
-            /// size, 50), from the selected components in the order of their names. On a server
-            /// whose indexed storage is Redis, `--max-count` is a target: Redis `SCAN` treats its
-            /// count as a hint, so a page can have more agents. The output has the `cursor` of the
-            /// next page when there can be more agents; pass it back as `--scan-cursor`. One page
+            /// size, 50), from the selected components in the order of their names. The output
+            /// has the `cursor` of the next page when there can be more agents; pass it back as
+            /// `--scan-cursor`. One page
             /// shares one scan budget of the server across its agent types: it makes at most the
             /// server's configured number of page calls, each with a share of the keys of the
             /// budget, within the server's scan time. So a page with a cursor can have fewer
@@ -2282,7 +2281,7 @@ pub mod api {
     }
 
     pub mod secret {
-        use crate::args::parse_secret_path;
+        use crate::args::{parse_secret_destination, parse_secret_path};
         use clap::Subcommand;
         use golem_common::model::agent_secret::{AgentSecretId, AgentSecretPath};
 
@@ -2324,6 +2323,11 @@ pub mod api {
                 /// Create the secret without a value
                 #[arg(long, conflicts_with_all = ["value", "value_stdin"])]
                 no_value: bool,
+                /// Allowed destination for the secret. Repeat to supply multiple destinations.
+                /// With `--update-existing`, replaces destinations when supplied; otherwise keeps them.
+                /// New secrets default to no destinations.
+                #[arg(long = "destination", value_parser = parse_secret_destination)]
+                destinations: Vec<String>,
                 /// If a secret already exists at the path, update its value instead of failing.
                 /// Fails if the existing secret has a different type, unless
                 /// `--replace-on-type-change` is also given.
@@ -2336,7 +2340,7 @@ pub mod api {
                 replace_on_type_change: bool,
             },
 
-            /// Get Secret by path or ID
+            /// Get Secret metadata by path or ID. Secret values are never returned.
             #[command(after_help = crate::command_examples::SECRET_GET)]
             Get {
                 /// Path of the secret (dot-separated). Mutually exclusive with `--id`.
@@ -2347,7 +2351,7 @@ pub mod api {
                 id: Option<AgentSecretId>,
             },
 
-            /// Update Secret value
+            /// Update Secret value or destinations
             #[command(after_help = crate::command_examples::SECRET_UPDATE)]
             Update {
                 /// Path of the secret (dot-separated). Mutually exclusive with `--id`.
@@ -2357,8 +2361,8 @@ pub mod api {
                 #[arg(long, required_unless_present = "path", conflicts_with = "path")]
                 id: Option<AgentSecretId>,
                 /// New value of the secret (e.g. "my-key" for strings, 42 for numbers). Uses the
-                /// project's language syntax or JSON. When no value option is given, the value is
-                /// prompted for with hidden input.
+                /// project's language syntax or JSON. When neither a value option nor
+                /// `--destination` is given, the value is prompted for with hidden input.
                 #[arg(long, conflicts_with_all = ["value_stdin", "unset"])]
                 value: Option<String>,
                 /// Read the new value of the secret from STDIN (one trailing newline is removed)
@@ -2367,6 +2371,11 @@ pub mod api {
                 /// Remove the value of the secret
                 #[arg(long, conflicts_with_all = ["value", "value_stdin"])]
                 unset: bool,
+                /// Replace the allowed destinations. Repeat to supply multiple destinations.
+                /// Without a value option, keeps the current value and does not prompt.
+                /// If omitted, keeps the current destinations.
+                #[arg(long = "destination", value_parser = parse_secret_destination)]
+                destinations: Vec<String>,
             },
 
             /// DESTRUCTIVE: Permanently deletes the secret. Any agent or API binding referencing it will start failing. This action is irreversible. Use `-Y/--yes` to skip the interactive confirmation.
@@ -3430,16 +3439,16 @@ pub mod server {
 
     #[derive(Debug, Args, Default)]
     pub struct RunArgs {
-        /// TOML configuration file for the server. It has a `router` section and one section per
-        /// service (`registry_service`, `shard_manager`, `worker_service`, `worker_executor`,
-        /// `component_compilation_service`) with the same shape as that service's own config.
-        /// `GOLEM__<SECTION>__<FIELD>` environment variables override the file, and the flags
-        /// below override both.
+        /// TOML configuration file with the common server settings. Unsupported settings go
+        /// under `advanced.<service>`, with their service paths unchanged.
+        /// `GOLEM__<SETTING>` and `GOLEM_ADVANCED__<SERVICE>__<PATH>` environment variables
+        /// override the file within their channel. Advanced settings override supported settings,
+        /// even when the advanced value comes from the file. The flags below override both.
         #[clap(long, value_name = "FILE")]
         pub config: Option<PathBuf>,
 
         /// Override detected system memory for agent admission and eviction (e.g. 2GiB or 500MB).
-        /// Overrides worker_executor.memory.system_memory_override and
+        /// Overrides advanced.worker_executor.memory.system_memory_override and
         /// localServer.systemMemoryOverride. The executor reserves 20% for host overhead. This is
         /// not a hard RSS limit.
         #[clap(long, value_parser = golem_common::config::byte_size::parse_positive)]

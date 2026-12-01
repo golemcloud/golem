@@ -170,7 +170,7 @@ where
     })
 }
 
-trait RenderFragment {
+pub(super) trait RenderFragment {
     fn render_fragment(&self) -> Result<String, String>;
 }
 
@@ -597,11 +597,18 @@ pub fn permission_class_metadata() -> Vec<PermissionClassMetadata> {
 
 macro_rules! render_verb {
     ($ty:ty { $($variant:ident => $name:literal),+ $(,)? }) => {
+        impl $ty {
+            /// The verb's name in the card syntax, for example `connect`.
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)+
+                }
+            }
+        }
+
         impl RenderFragment for $ty {
             fn render_fragment(&self) -> Result<String, String> {
-                Ok(match self {
-                    $(Self::$variant => $name,)+
-                }.to_string())
+                Ok(self.as_str().to_string())
             }
         }
 

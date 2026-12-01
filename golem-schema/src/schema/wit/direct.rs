@@ -295,6 +295,7 @@ impl WireSchemaBuilder {
                 | PathType(_)
                 | UrlType(_)
                 | UuidType
+                | JsonType
                 | DatetimeType
                 | DurationType
                 | QuantityType(_)
@@ -822,6 +823,8 @@ wire_schema_tuple!(A, B, C, D, E, F, G, H);
 pub enum WireError {
     #[error("expected wire {0}")]
     Shape(&'static str),
+    #[error("invalid JSON: {0}")]
+    InvalidJson(String),
     #[error("wire value index {0} is out of bounds")]
     OutOfBounds(ValueNodeIndex),
     #[error("wire value index {0} is referenced more than once")]
@@ -1117,6 +1120,7 @@ fn clone_value_node(node: &wire::SchemaValueNode) -> wire::SchemaValueNode {
         wire::SchemaValueNode::PathValue(v) => wire::SchemaValueNode::PathValue(v.clone()),
         wire::SchemaValueNode::UrlValue(v) => wire::SchemaValueNode::UrlValue(v.clone()),
         wire::SchemaValueNode::UuidValue(v) => wire::SchemaValueNode::UuidValue(*v),
+        wire::SchemaValueNode::JsonValue(v) => wire::SchemaValueNode::JsonValue(v.clone()),
         wire::SchemaValueNode::DatetimeValue(v) => wire::SchemaValueNode::DatetimeValue(*v),
         wire::SchemaValueNode::DurationValue(v) => wire::SchemaValueNode::DurationValue(*v),
         wire::SchemaValueNode::QuantityValueNode(v) => {
@@ -1267,7 +1271,6 @@ scalar! {
     feature = "bigdecimal",
     feature = "rust_decimal",
     feature = "num_bigint",
-    feature = "serde_json_types",
     feature = "jiff"
 ))]
 macro_rules! wire_string {
@@ -1317,7 +1320,6 @@ macro_rules! wire_string {
     feature = "bigdecimal",
     feature = "rust_decimal",
     feature = "num_bigint",
-    feature = "serde_json_types",
     feature = "jiff"
 ))]
 pub(crate) use wire_string;

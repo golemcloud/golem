@@ -1176,21 +1176,7 @@ impl TypeScriptBridgeGenerator {
             "});
             return Ok(());
         }
-        let trigger_result = if ephemeral {
-            "base.RemoteInvocationResult['metadata']"
-        } else {
-            "void"
-        };
-        let cancel_result = if ephemeral {
-            "ReturnType<base.RemoteAgentHandle['scheduleCancelableWithMetadata']>"
-        } else {
-            "ReturnType<base.RemoteAgentHandle['scheduleCancelable']>"
-        };
-        let schedule_result = if ephemeral {
-            "ReturnType<base.RemoteAgentHandle['scheduleCancelableWithMetadata']>"
-        } else {
-            "ReturnType<base.RemoteAgentHandle['scheduleCancelable']>"
-        };
+        let handle_result = format!("Promise<base.Invocation<{result}>>");
         let await_call = if ephemeral {
             format!(
                 "const __result = await {remote}.invokeAndAwaitWithMetadata({method_name}, __encode(__args), signal, scopeCard); return {{ metadata: __result.metadata, value: __decode(__result.value) }};"
@@ -1200,27 +1186,14 @@ impl TypeScriptBridgeGenerator {
                 "const __result = await {remote}.invokeAndAwait({method_name}, __encode(__args), signal, scopeCard); return __decode(__result);"
             )
         };
-        let trigger_call = if ephemeral {
-            format!("return {remote}.invokeWithMetadata({method_name}, __encode(__args));")
-        } else {
-            format!("{remote}.invoke({method_name}, __encode(__args));")
-        };
-        let cancel_call = if ephemeral {
-            format!(
-                "return {remote}.scheduleCancelableWithMetadata(at, {method_name}, __encode(__args));"
-            )
-        } else {
-            format!("return {remote}.scheduleCancelable(at, {method_name}, __encode(__args));")
-        };
-        let schedule_call = if ephemeral {
-            format!(
-                "return {remote}.scheduleCancelableWithMetadata(at, {method_name}, __encode(__args));"
-            )
-        } else {
-            format!("return {remote}.scheduleCancelable(at, {method_name}, __encode(__args));")
-        };
+        let trigger_call = format!(
+            "return base.mapInvocation(await {remote}.trigger({method_name}, __encode(__args)), __decode);"
+        );
+        let schedule_call = format!(
+            "return base.mapInvocation(await {remote}.schedule(at, {method_name}, __encode(__args)), __decode);"
+        );
         writer.write_doc(&format!(
-            "{}\n\nUse withScopeCard(scopeCard, ...) to borrow a scope card for one awaited call; null sends no scope card. Trigger and schedule never send a scope card.",
+            "{}\n\nUse withScopeCard(scopeCard, ...) to borrow a scope card for one awaited call; null sends no scope card. Trigger and schedule never send a scope card, and resolve to the invocation's handle once the target has durably accepted it. Its ID only locates the invocation and is not authority: only the starter or a manager may read its status, await it or cancel it. Dropping the handle or aborting its await only detaches; cancelling a running invocation fails with cannot-cancel-running.",
             method.description
         ));
         writer.write_line(formatdoc! {"
@@ -1228,9 +1201,8 @@ impl TypeScriptBridgeGenerator {
               (...args: [{args}]): Promise<{await_result}>;
               abortable(signal: AbortSignal, ...args: [{args}]): Promise<{await_result}>;
               withScopeCard(scopeCard: base.ScopeCard | null, ...args: [{args}]): Promise<{await_result}>;
-              trigger(...args: [{args}]): {trigger_result};
-              schedule(at: Parameters<base.RemoteAgentHandle['schedule']>[0], ...args: [{args}]): {schedule_result};
-              scheduleCancelable(at: Parameters<base.RemoteAgentHandle['schedule']>[0], ...args: [{args}]): {cancel_result};
+              trigger(...args: [{args}]): {handle_result};
+              schedule(at: Parameters<base.RemoteAgentHandle['schedule']>[0], ...args: [{args}]): {handle_result};
             }} = (() => {{
               const __encode = {encode};
               const __decode = {decode};
@@ -1239,9 +1211,8 @@ impl TypeScriptBridgeGenerator {
               return Object.assign(__call, {{
                 abortable: (signal: AbortSignal, ...__args: [{args}]) => __await(signal, this.scopeCard, ...__args),
                 withScopeCard: (scopeCard: base.ScopeCard | null, ...__args: [{args}]) => __await(undefined, scopeCard ?? undefined, ...__args),
-                trigger: (...__args: [{args}]): {trigger_result} => {{ {trigger_call} }},
-                schedule: (at: Parameters<base.RemoteAgentHandle['schedule']>[0], ...__args: [{args}]): {schedule_result} => {{ {schedule_call} }},
-                scheduleCancelable: (at: Parameters<base.RemoteAgentHandle['schedule']>[0], ...__args: [{args}]): {cancel_result} => {{ {cancel_call} }},
+                trigger: async (...__args: [{args}]): {handle_result} => {{ {trigger_call} }},
+                schedule: async (at: Parameters<base.RemoteAgentHandle['schedule']>[0], ...__args: [{args}]): {handle_result} => {{ {schedule_call} }},
               }});
             }})();
         "});
@@ -2024,6 +1995,7 @@ impl TypeScriptBridgeGenerator {
             return Ok(format!("base.UnstructuredBinary.toSchemaValue({value})"));
         }
         Ok(match typ {
+            SchemaType::Json { .. } => format!("({{ kind: 'json', value: base.stringifyJsonValue({value}) }})"),
             SchemaType::S64 { .. } => format!("({{ kind: 's64', value: ({value}).toString() }})"),
             SchemaType::U64 { .. } => format!("({{ kind: 'u64', value: ({value}).toString() }})"),
             SchemaType::Bool { .. }
@@ -2372,6 +2344,7 @@ impl TypeScriptBridgeGenerator {
                 "((n: any): number => typeof n.value === 'number' ? n.value : n.value.$float === 'nan' ? Number.NaN : n.value.$float === 'positive-infinity' ? Number.POSITIVE_INFINITY : Number.NEGATIVE_INFINITY)({value})"
             ),
             SchemaType::Bool { .. } => format!("(({value} as any).value as boolean)"),
+            SchemaType::Json { .. } => format!("base.parseJsonValue(({value} as any).value)"),
             SchemaType::S8 { .. }
             | SchemaType::S16 { .. }
             | SchemaType::S32 { .. }
@@ -3001,6 +2974,9 @@ impl TypeScriptBridgeGenerator {
             ));
         }
         let rendered = match typ {
+            SchemaType::Json { .. } => format!(
+                "((n: any) => {{ if (n.tag !== 'json') throw new TypeError('Expected a JSON schema value'); return base.parseJsonValue(n.value); }})({value})"
+            ),
             SchemaType::String { .. } | SchemaType::Char { .. } => {
                 format!("((n: any) => n.value as string)({value})")
             }
@@ -3222,6 +3198,9 @@ impl TypeScriptBridgeGenerator {
             ));
         }
         let rendered = match typ {
+            SchemaType::Json { .. } => format!(
+                "((n: any) => {{ if (n.kind !== 'json') throw new TypeError('Expected a JSON schema value'); return base.parseJsonValue(n.value); }})({value})"
+            ),
             SchemaType::String { .. } | SchemaType::Char { .. } => {
                 format!("((n: any) => n.value as string)({value})")
             }
@@ -3501,6 +3480,9 @@ impl TypeScriptBridgeGenerator {
             SchemaType::F64 { .. } => format!("{{ tag: 'f64', value: {value} }}"),
             SchemaType::Char { .. } => format!("{{ tag: 'char', value: {value} }}"),
             SchemaType::String { .. } => format!("{{ tag: 'string', value: {value} }}"),
+            SchemaType::Json { .. } => {
+                format!("({{ tag: 'json', value: base.stringifyJsonValue({value}) }})")
+            }
             SchemaType::Option { inner, .. } => format!(
                 "((v: any) => ({{ tag: 'option', value: v === undefined ? undefined : {} }}))({value})",
                 self.encode_schema_value("v", inner)?
@@ -3690,6 +3672,9 @@ impl TypeScriptBridgeGenerator {
             ),
             SchemaType::Char { .. } => format!("{{ kind: 'char', value: {value} }}"),
             SchemaType::String { .. } => format!("{{ kind: 'string', value: {value} }}"),
+            SchemaType::Json { .. } => {
+                format!("({{ kind: 'json', value: base.stringifyJsonValue({value}) }})")
+            }
             SchemaType::Option { inner, .. } => {
                 let inner_encode = self.encode_schema_value("item", inner)?;
                 format!("base.encodeOption({value}, (item) => ({inner_encode}))")
@@ -4173,6 +4158,7 @@ impl TypeScriptBridgeGenerator {
             return Ok(self.unstructured_binary_type(restrictions));
         }
         Ok(match typ {
+            SchemaType::Json { .. } => "base.JsonValue".to_string(),
             SchemaType::String { .. }
             | SchemaType::Char { .. }
             | SchemaType::Path { .. }
@@ -4367,6 +4353,7 @@ impl TypeScriptBridgeGenerator {
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?
                 .join(" | "),
+            SchemaType::Json { .. } => "base.JsonValue".to_string(),
             SchemaType::String { .. }
             | SchemaType::Char { .. }
             | SchemaType::Path { .. }
@@ -4422,6 +4409,7 @@ impl TypeScriptBridgeGenerator {
                     return Ok(self.unstructured_binary_type(restrictions));
                 }
                 match typ {
+                    SchemaType::Json { .. } => Ok("base.JsonValue".to_string()),
                     SchemaType::String { .. } => Ok("string".to_string()),
                     SchemaType::Char { .. } => Ok("string".to_string()),
                     SchemaType::F64 { .. } => Ok("number".to_string()),
@@ -4640,6 +4628,7 @@ impl TypeScriptBridgeGenerator {
                     Ok(format!("{}[]", inner_type))
                 }
             }
+            SchemaType::Json { .. } => Ok("base.JsonValue".to_string()),
             SchemaType::String { .. } => Ok("string".to_string()),
             SchemaType::Char { .. } => Ok("string".to_string()),
             SchemaType::F64 { .. } => Ok("number".to_string()),
@@ -4817,6 +4806,7 @@ mod streaming_tests {
             }],
             dependencies: vec![],
             mode: AgentMode::Durable,
+            serial: true,
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: vec![],

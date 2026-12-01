@@ -18,6 +18,9 @@ mod compatibility_tests;
 #[cfg(test)]
 mod tests;
 
+pub mod denial;
+pub mod surface;
+
 pub use compatibility::{CompatibilityAuthorizer, decide_with_todays_checks};
 
 use async_trait::async_trait;
@@ -186,9 +189,15 @@ impl<'a> poem::FromRequest<'a> for WrappedGolemSecuritySchema {
 pub enum AuthorizationError {
     #[error("The system-only action {0} is not allowed")]
     SystemOnlyActionNotAllowed(String),
-    #[error("The permission target {0:?} is not allowed")]
+    /// The message names no owner, account or resource of the target: a 1.6 target holds the
+    /// account and the names of the owner (5.3 Rule 21). For a host resource it names the class
+    /// and the verb, which the agent sent in its own call (`denial::denied_permission_message`).
+    /// `Debug` keeps the target, and the services' check logs it at `info`.
+    #[error("{}", denial::denied_permission_message(.0))]
     PermissionNotAllowed(Box<PermissionTarget>),
-    #[error("Failed to evaluate permission target {target:?}: {error}")]
+    /// The message names neither the target nor the evaluation error, whose text can hold an
+    /// account. `Debug` keeps both, and the services' check logs them at `warn`.
+    #[error("{}", denial::FORBIDDEN_MESSAGE)]
     PermissionEvaluationFailed {
         target: Box<PermissionTarget>,
         error: CardAlgebraError,
@@ -197,6 +206,8 @@ pub enum AuthorizationError {
     AuthContextHasNoCards(String),
 }
 
+/// No message names the owner, an account or the resource of a permission target (5.3 Rule 21),
+/// so the safe text is the message.
 impl SafeDisplay for AuthorizationError {
     fn to_safe_string(&self) -> String {
         self.to_string()
@@ -280,19 +291,27 @@ impl AuthCtx {
         AuthCtx::System
     }
 
-    /// The authenticated caller namespace for external invocation idempotency.
-    /// System requests have no caller scope and must not gain internal trust here.
-    pub fn idempotency_scope(&self) -> Option<golem_common::model::IdempotencyScope> {
+    /// The caller scope of the idempotency keys of a request with this authority, where
+    /// `caller` is the caller that the entry point built for the request: the scope of the
+    /// caller's original principal. The authority alone never gives a scope, so a request
+    /// without a known original caller has none, and its keys never deduplicate.
+    ///
+    /// An admin that acts as another account has a scope of its own, because the request
+    /// records the other account as its caller.
+    ///
+    /// `caller` must come from the verified authority of the request, never from a field that
+    /// the client sends: the scope decides whose invocation a key finds.
+    pub fn idempotency_scope(
+        &self,
+        caller: &golem_common::model::caller::Caller,
+    ) -> Option<golem_common::model::IdempotencyScope> {
         use golem_common::model::IdempotencyScope;
 
         match self {
-            Self::System => None,
-            Self::User(ctx) => Some(IdempotencyScope::User(ctx.account_id)),
-            Self::Agent(ctx) => Some(IdempotencyScope::Agent(ctx.account_id)),
-            Self::AdminImpersonation(ctx) => Some(IdempotencyScope::AdminImpersonation {
-                admin: ctx.admin_account_id,
-                target: ctx.target_account_id,
-            }),
+            Self::AdminImpersonation(ctx) => {
+                IdempotencyScope::admin_impersonation(ctx.admin_account_id, caller)
+            }
+            Self::System | Self::User(_) | Self::Agent(_) => IdempotencyScope::of(caller),
         }
     }
 
@@ -446,6 +465,11 @@ fn authorize_effective_surface_permission(
     target: &PermissionTarget,
 ) -> Result<(), AuthorizationError> {
     if effective_surface.authorize(target).map_err(|error| {
+        tracing::warn!(
+            permission = ?target,
+            error = ?error,
+            "Failed to evaluate a permission"
+        );
         AuthorizationError::PermissionEvaluationFailed {
             target: Box::new(target.clone()),
             error,
@@ -453,6 +477,7 @@ fn authorize_effective_surface_permission(
     })? {
         Ok(())
     } else {
+        tracing::info!(permission = ?target, "Permission denied");
         Err(AuthorizationError::PermissionNotAllowed(Box::new(
             target.clone(),
         )))
@@ -463,11 +488,12 @@ fn authorize_effective_surface_permission(
 mod invocation_scope_tests {
     use super::*;
     use golem_common::model::IdempotencyScope;
+    use golem_common::model::caller::{AccountAuthentication, AccountPrincipal, Caller, Principal};
     use test_r::test;
     use uuid::Uuid;
 
     #[test]
-    fn invocation_id_auth_scope_mapping() {
+    fn the_idempotency_scope_comes_from_the_caller_and_not_from_the_authority() {
         let account = AccountId(Uuid::from_u128(10));
         let target = AccountId(Uuid::from_u128(11));
         let surface = EffectiveSurface {
@@ -493,21 +519,91 @@ mod invocation_scope_tests {
             PlanId(Uuid::nil()),
             surface,
         );
-        assert_eq!(AuthCtx::system().idempotency_scope(), None);
+        let caller = Caller::entry(Principal::Account(AccountPrincipal {
+            issuer: "https://issuer.example".to_string(),
+            account_id: target,
+            authentication: AccountAuthentication::ApiToken,
+        }));
+        let of_the_caller = IdempotencyScope::of(&caller);
+        assert!(of_the_caller.is_some());
+        // The kind of authority is not part of the scope.
+        for auth in [&AuthCtx::system(), &user, &agent] {
+            assert_eq!(auth.idempotency_scope(&caller), of_the_caller);
+        }
+        // Without a known original caller there is no scope, whatever the authority is.
+        for auth in [&AuthCtx::system(), &user, &agent, &admin] {
+            assert_eq!(auth.idempotency_scope(&Caller::anonymous()), None);
+        }
+        // An admin that acts as the account never shares the keys of the account.
         assert_eq!(
-            user.idempotency_scope(),
-            Some(IdempotencyScope::User(account))
+            admin.idempotency_scope(&caller),
+            IdempotencyScope::admin_impersonation(account, &caller)
         );
-        assert_eq!(
-            agent.idempotency_scope(),
-            Some(IdempotencyScope::Agent(account))
+        assert_ne!(admin.idempotency_scope(&caller), of_the_caller);
+    }
+}
+
+#[cfg(test)]
+mod denial_log_tests {
+    use super::*;
+    use golem_common::model::card::owner::EmptyOwnerPattern;
+    use golem_common::model::card::{
+        ClassPermissionTarget, NetworkResourcePattern, NetworkVerb, PortPattern,
+    };
+    use std::sync::{Arc, Mutex};
+    use test_r::test;
+
+    #[derive(Clone, Default)]
+    struct LogText(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogText {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A service log at the `info` level, as the deployments set it, keeps the line of a denial
+    /// with its target. The subscriber needs no process-wide default: creating it rebuilds the
+    /// interest of each callsite, also of a callsite that fired before on a thread without one.
+    #[test]
+    fn a_denial_is_logged_at_info_with_its_target() {
+        let log = LogText::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || writer.clone())
+            .finish();
+        let surface = EffectiveSurface {
+            source_card_ids: Vec::new(),
+            lower: Vec::new(),
+            upper: Vec::new(),
+        };
+        let target = PermissionTarget::Network(ClassPermissionTarget {
+            owner: EmptyOwnerPattern,
+            verb: Some(NetworkVerb::Connect),
+            resource: NetworkResourcePattern::HostPort {
+                host: "denied.example.com".to_string(),
+                ports: PortPattern::Single(443),
+            },
+        });
+
+        let result = tracing::subscriber::with_default(subscriber, || {
+            authorize_effective_surface_permission(&surface, &target)
+        });
+
+        assert!(
+            matches!(result, Err(AuthorizationError::PermissionNotAllowed(_))),
+            "{result:?}"
         );
-        assert_eq!(
-            admin.idempotency_scope(),
-            Some(IdempotencyScope::AdminImpersonation {
-                admin: account,
-                target
-            })
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            text.contains("Permission denied") && text.contains("denied.example.com"),
+            "{text:?}"
         );
     }
 }

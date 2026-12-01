@@ -26,10 +26,10 @@ import scala.scalajs.js.typedarray.Uint8Array
 // golem:api/oplog@1.5.0  –  JS facade traits
 // ---------------------------------------------------------------------------
 
-// --- EnvironmentPluginGrantId ---
+// --- PluginInstallationId ---
 
 @js.native
-sealed trait JsEnvironmentPluginGrantId extends js.Object {
+sealed trait JsPluginInstallationId extends js.Object {
   def uuid: JsUuid = js.native
 }
 
@@ -45,11 +45,12 @@ sealed trait JsLocalAgentConfigEntry extends js.Object {
 
 @js.native
 sealed trait JsPluginInstallationDescription extends js.Object {
-  def environmentPluginGrantId: JsEnvironmentPluginGrantId = js.native
-  def pluginPriority: Int                                  = js.native
-  def pluginName: String                                   = js.native
-  def pluginVersion: String                                = js.native
-  def parameters: js.Array[js.Tuple2[String, String]]      = js.native
+  def installationId: JsPluginInstallationId          = js.native
+  def installationName: String                        = js.native
+  def pluginPriority: Int                             = js.native
+  def pluginName: String                              = js.native
+  def pluginVersion: String                           = js.native
+  def parameters: js.Array[js.Tuple2[String, String]] = js.native
 }
 
 // --- CreateParameters ---
@@ -98,7 +99,6 @@ sealed trait JsStartParameters extends js.Object {
   def functionName: String                            = js.native
   def invocationId: js.UndefOr[JsDurableInvocationId] = js.native
   def observationalOwner: js.UndefOr[js.BigInt]       = js.native
-  def driver: js.UndefOr[js.BigInt]                   = js.native
   def request: js.UndefOr[JsTypedSchemaValue]         = js.native
   def durableFunctionType: JsWrappedFunctionType      = js.native
   def spanStarted: js.UndefOr[JsSpanStarted]          = js.native
@@ -227,28 +227,22 @@ sealed trait JsOplogRegion extends js.Object {
   def end: js.BigInt   = js.native
 }
 
-// --- JumpParameters ---
-
-@js.native
-sealed trait JsJumpParameters extends js.Object {
-  def timestamp: JsDatetime = js.native
-  def jump: JsOplogRegion   = js.native
-}
-
 // --- SetRetryPolicyParameters ---
 
 @js.native
 sealed trait JsSetRetryPolicyParameters extends js.Object {
-  def timestamp: JsDatetime      = js.native
-  def policy: JsNamedRetryPolicy = js.native
+  def timestamp: JsDatetime                           = js.native
+  def invocationId: js.UndefOr[JsDurableInvocationId] = js.native
+  def policy: JsNamedRetryPolicy                      = js.native
 }
 
 // --- RemoveRetryPolicyParameters ---
 
 @js.native
 sealed trait JsRemoveRetryPolicyParameters extends js.Object {
-  def timestamp: JsDatetime = js.native
-  def name: String          = js.native
+  def timestamp: JsDatetime                           = js.native
+  def invocationId: js.UndefOr[JsDurableInvocationId] = js.native
+  def name: String                                    = js.native
 }
 
 // --- EndRemoteWriteParameters ---
@@ -721,6 +715,15 @@ sealed trait JsSpanClosedParameters extends js.Object {
   def timestamp: JsDatetime                     = js.native
   def resourceStartIndex: js.UndefOr[js.BigInt] = js.native
   def spanFinished: JsSpanFinished              = js.native
+}
+
+// --- FilesystemOrderingPointParameters ---
+
+@js.native
+sealed trait JsFilesystemOrderingPointParameters extends js.Object {
+  def timestamp: JsDatetime = js.native
+  def anchor: js.BigInt     = js.native
+  def point: js.BigInt      = js.native
 }
 
 // --- OplogProcessorCheckpointParameters ---

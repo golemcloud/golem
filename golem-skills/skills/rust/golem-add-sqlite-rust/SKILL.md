@@ -5,8 +5,9 @@ description: "Use embedded SQLite from a Rust Golem agent with rusqlite and the 
 
 # Using Embedded SQLite from Rust
 
-Use the same patched `rusqlite` and lock-free WASI VFS that back `node:sqlite` in the TypeScript
-runtime. The crates.io release alone is not sufficient for this configuration.
+Use Golem's patched `rusqlite`. Its `wasm32-wasi-vfs` feature installs the Golem SQLite VFS, which
+shares file locks through the executor. The crates.io release alone is not sufficient for this
+configuration.
 
 ## Add the dependency
 
@@ -17,8 +18,8 @@ Add this to the component's `Cargo.toml`:
 rusqlite = { version = "0.38.0", default-features = false, features = ["bundled", "wasm32-wasi-vfs"] }
 
 [patch.crates-io]
-rusqlite = { git = "https://github.com/golemcloud/rusqlite", rev = "40024c3f7a2e1dfc2b36aac33e3d84ee04bfb700" }
-libsqlite3-sys = { git = "https://github.com/golemcloud/rusqlite", rev = "40024c3f7a2e1dfc2b36aac33e3d84ee04bfb700" }
+rusqlite = { git = "https://github.com/golemcloud/rusqlite", rev = "a7b98c0ba4537935e5cdf1def8ec6c3cff8f6461" }
+libsqlite3-sys = { git = "https://github.com/golemcloud/rusqlite", rev = "a7b98c0ba4537935e5cdf1def8ec6c3cff8f6461" }
 ```
 
 Add the optional `functions`, `session`, `backup`, or `serialize` features only when the agent uses
@@ -97,8 +98,14 @@ snapshot-based manual update. See `golem-custom-snapshot-rust` for executor setu
   linear memory and count toward the account's per-agent memory limit.
 - Database files, journals, and other SQLite files count toward the per-agent filesystem limit.
   Inspect the effective values with `golem account limits show`; do not assume a fixed cloud limit.
-- The database belongs to one agent. Keep exactly one connection open per file: the WASI VFS has no
-  file locking and is compiled without thread safety.
+- The database belongs to one agent. The agent and the bodies of its tool calls can open their own
+  connections to the same file; SQLite's file locks are shared through the executor, so they use
+  the file one at a time. A connection waits at most the executor's file lock wait bound (5 seconds
+  by default) and then gets `SQLITE_BUSY`; a wait that would close a cycle of waits gets
+  `SQLITE_BUSY` at once. Connections of one call follow SQLite's rules (a second writer gets
+  `SQLITE_BUSY` at once). Handle `SQLITE_BUSY` as on any SQLite database: roll back and retry the
+  transaction.
+- SQLite is compiled without thread safety. Do not share one `Connection` between concurrent tasks.
 - The VFS has no temporary-file support. Keep temporary storage in memory.
 - Do not use `journal_mode=TRUNCATE`; file truncation is not implemented. Avoid
   `journal_mode=PERSIST` with attached databases.
