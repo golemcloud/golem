@@ -827,10 +827,14 @@ declare module 'golem:api/oplog@1.5.0' {
   export type ActivatePluginParameters = {
     timestamp: Datetime;
     plugin: PluginInstallationDescription;
+    /** Who requested the activation */
+    requester: PublicCaller;
   };
   export type DeactivatePluginParameters = {
     timestamp: Datetime;
     plugin: PluginInstallationDescription;
+    /** Who requested the deactivation */
+    requester: PublicCaller;
   };
   export type RevertParameters = {
     timestamp: Datetime;
@@ -840,6 +844,42 @@ declare module 'golem:api/oplog@1.5.0' {
      * revision in effect at the end of the retained history.
      */
     restoredRevision: ComponentRevision;
+    /** Who requested the revert */
+    requester: PublicCaller;
+  };
+  /**
+   * What an accepted management control asked for
+   */
+  export type ControlAction =
+  /** Interrupt the agent */
+  {
+    tag: 'interrupt'
+  } |
+  /** Restart the agent as after a crash */
+  {
+    tag: 'simulate-crash'
+  } |
+  /**
+   * Resume the agent; `true` when the resume was forced past a failed or exited previous
+   * invocation
+   */
+  {
+    tag: 'resume'
+    val: boolean
+  } |
+  /** Cancel the pending invocation with this ID */
+  {
+    tag: 'cancel-invocation'
+    val: Uuid
+  };
+  /**
+   * An accepted management control and who requested it. The entries that follow record its
+   * effect.
+   */
+  export type ControlParameters = {
+    timestamp: Datetime;
+    requester: PublicCaller;
+    action: ControlAction;
   };
   export type CancelPendingInvocationParameters = {
     timestamp: Datetime;
@@ -1398,10 +1438,31 @@ declare module 'golem:api/oplog@1.5.0' {
   export type RawActivatePluginParameters = {
     timestamp: Datetime;
     installationId: PluginInstallationId;
+    /** Who requested the activation, in the oplog's binary encoding of a caller */
+    requester: Uint8Array;
   };
   export type RawDeactivatePluginParameters = {
     timestamp: Datetime;
     installationId: PluginInstallationId;
+    /** Who requested the deactivation, in the oplog's binary encoding of a caller */
+    requester: Uint8Array;
+  };
+  export type RawRevertParameters = {
+    timestamp: Datetime;
+    droppedRegion: OplogRegion;
+    /**
+     * The component revision that the agent runs the entries after the revert with: the
+     * revision in effect at the end of the retained history.
+     */
+    restoredRevision: ComponentRevision;
+    /** Who requested the revert, in the oplog's binary encoding of a caller */
+    requester: Uint8Array;
+  };
+  export type RawControlParameters = {
+    timestamp: Datetime;
+    /** Who requested the control, in the oplog's binary encoding of a caller */
+    requester: Uint8Array;
+    action: ControlAction;
   };
   export type RawBeginRemoteTransactionParameters = {
     timestamp: Datetime;
@@ -1578,7 +1639,7 @@ declare module 'golem:api/oplog@1.5.0' {
   /** Revert an agent to a previous state */
   {
     tag: 'revert'
-    val: RevertParameters
+    val: RawRevertParameters
   } |
   /** Cancel a pending invocation */
   {
@@ -1726,6 +1787,11 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'secret-stand-in-created'
     val: RawSecretStandInCreatedParameters
+  } |
+  /** An accepted management control and who requested it */
+  {
+    tag: 'control'
+    val: RawControlParameters
   };
   export type PublicOplogEntry =
   /** The initial agent oplog entry */
@@ -2017,6 +2083,11 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'secret-stand-in-created'
     val: SecretStandInCreatedParameters
+  } |
+  /** An accepted management control and who requested it */
+  {
+    tag: 'control'
+    val: ControlParameters
   };
   /**
    * The kind of an entity that runs inside an agent

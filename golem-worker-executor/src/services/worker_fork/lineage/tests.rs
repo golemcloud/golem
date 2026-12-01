@@ -246,6 +246,7 @@ async fn revert_marker_requires_adjacent_matching_revert() {
                 .add(OplogEntry::revert(
                     OplogRegion::from_range(2..=if matching { 3 } else { 2 }),
                     ComponentRevision::INITIAL,
+                    Box::new(golem_common::model::caller::Caller::anonymous()),
                 ))
                 .await
                 .unwrap();
@@ -279,6 +280,7 @@ async fn bare_revert_remains_valid_lineage_history() {
         .add(OplogEntry::revert(
             OplogRegion::from_range(2..=2),
             ComponentRevision::INITIAL,
+            Box::new(golem_common::model::caller::Caller::anonymous()),
         ))
         .await
         .unwrap();
@@ -411,6 +413,7 @@ async fn lineage_skips_deleted_stream_payloads_without_downloading_them() {
         .add(OplogEntry::revert(
             region.clone(),
             ComponentRevision::INITIAL,
+            Box::new(golem_common::model::caller::Caller::anonymous()),
         ))
         .await
         .unwrap();
@@ -860,6 +863,7 @@ async fn a_fork_cut_search_reads_from_the_retained_start() {
     use crate::services::oplog::retention::test_oplog::{RetainedOplog, dated_entry, idx};
 
     let revert = |index: u64| OplogEntry::Revert {
+        requester: Box::new(golem_common::model::caller::Caller::anonymous()),
         timestamp: Timestamp::from(index),
         dropped_region: OplogRegion {
             start: idx(index - 1),
@@ -910,6 +914,7 @@ async fn a_lineage_load_reads_from_the_retained_start() {
         .add((1..=10).map(|index| {
             if index == 3 {
                 OplogEntry::Revert {
+                    requester: Box::new(golem_common::model::caller::Caller::anonymous()),
                     timestamp: Timestamp::from(index),
                     dropped_region: OplogRegion::from_range(2..=2),
                     restored_revision: ComponentRevision::INITIAL,

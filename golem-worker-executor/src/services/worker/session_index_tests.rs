@@ -1135,7 +1135,11 @@ async fn the_stream_session_suffix_fold_needs_the_fork_marker_in_the_index() {
     .into_inline_entry();
     oplog
         .add_pair(
-            OplogEntry::revert(region, ComponentRevision::INITIAL),
+            OplogEntry::revert(
+                region,
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
             Box::new(move |_| marker),
         )
         .await
@@ -1817,7 +1821,11 @@ async fn recovery_cache_refolds_a_cut_committed_after_its_snapshot() {
     .into_inline_entry();
     oplog
         .add_pair(
-            OplogEntry::revert(region, ComponentRevision::INITIAL),
+            OplogEntry::revert(
+                region,
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
             Box::new(move |_| marker),
         )
         .await
@@ -1927,7 +1935,11 @@ async fn reverted_session_is_absent_from_warm_and_cold_indexes_across_empty_chun
                 DurableStreamOplogRecord::Session(None, Box::new(cut)).into_inline_entry();
             oplog
                 .add_pair(
-                    OplogEntry::revert(region, ComponentRevision::INITIAL),
+                    OplogEntry::revert(
+                        region,
+                        ComponentRevision::INITIAL,
+                        Box::new(golem_common::model::caller::Caller::anonymous()),
+                    ),
                     Box::new(move |_| marker_entry),
                 )
                 .await
@@ -2156,7 +2168,11 @@ async fn self_revert_retains_foreign_consumer_prefix_across_partial_page_and_rep
     let marker = DurableStreamOplogRecord::Session(None, Box::new(cut)).into_inline_entry();
     oplog
         .add_pair(
-            OplogEntry::revert(region, ComponentRevision::INITIAL),
+            OplogEntry::revert(
+                region,
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
             Box::new(move |_| marker),
         )
         .await
@@ -2395,7 +2411,11 @@ async fn concurrent_index_services_refold_same_paired_revert_without_stale_rows(
     let marker = DurableStreamOplogRecord::Session(None, Box::new(cut)).into_inline_entry();
     oplog
         .add_pair(
-            OplogEntry::revert(region, ComponentRevision::INITIAL),
+            OplogEntry::revert(
+                region,
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
             Box::new(move |_| marker),
         )
         .await
@@ -4001,7 +4021,11 @@ async fn self_revert_preserves_retained_public_binding_in_warm_and_cold_indexes(
     .into_inline_entry();
     oplog
         .add_pair(
-            OplogEntry::revert(region, ComponentRevision::INITIAL),
+            OplogEntry::revert(
+                region,
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
             Box::new(move |_| marker),
         )
         .await
@@ -5583,7 +5607,11 @@ async fn stream_free_results_skip_session_reads_and_control_rows_across_chunks()
     .into_inline_entry();
     oplog
         .add_pair(
-            OplogEntry::revert(region, ComponentRevision::INITIAL),
+            OplogEntry::revert(
+                region,
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
             Box::new(move |_| marker),
         )
         .await

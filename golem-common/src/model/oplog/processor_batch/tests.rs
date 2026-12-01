@@ -31,10 +31,11 @@ use crate::model::json::NormalizedJsonValue;
 use crate::model::oplog::host_functions::HostFunctionName;
 use crate::model::oplog::payload::types::AgentMetadataForGuests;
 use crate::model::oplog::{
-    CreateParameters, CreateRequest, CreateRequestKind, DurableFunctionType, HostRequest,
-    HostRequestEntityInvocation, HostStreamKind, OplogEntry, OplogPayload, PayloadId,
+    ControlAction, CreateParameters, CreateRequest, CreateRequestKind, DurableFunctionType,
+    HostRequest, HostRequestEntityInvocation, HostStreamKind, OplogEntry, OplogPayload, PayloadId,
     RawSnapshotData, StandaloneToolInvocation, UpdateDescription,
 };
+use crate::model::regions::OplogRegion;
 use crate::model::tool::{
     CompiledToolBinding, ToolActivationSnapshot, ToolBindingOwner, ToolFilesystemAccess,
     ToolProvisionConfig, ToolRegistration, ToolSource,
@@ -548,6 +549,53 @@ fn an_update_requester_reaches_a_processor_without_the_users_claims() {
         panic!("expected a pending update, got {received:?}")
     };
     assert_same_record(requester, &sample_caller_without_claims());
+}
+
+#[test]
+fn a_control_requester_reaches_a_processor_without_the_users_claims() {
+    let timestamp = Timestamp::now_utc().rounded();
+    let requester = Box::new(sample_caller());
+    let installation_id = PluginInstallationId(Uuid::from_u128(0x77));
+    let entries = [
+        OplogEntry::Control {
+            timestamp,
+            requester: requester.clone(),
+            action: ControlAction::Interrupt(golem_schema::Empty {}),
+        },
+        OplogEntry::Revert {
+            timestamp,
+            dropped_region: OplogRegion {
+                start: OplogIndex::from_u64(2),
+                end: OplogIndex::from_u64(3),
+            },
+            requester: requester.clone(),
+        },
+        OplogEntry::ActivatePlugin {
+            timestamp,
+            installation_id,
+            requester: requester.clone(),
+        },
+        OplogEntry::DeactivatePlugin {
+            timestamp,
+            installation_id,
+            requester,
+        },
+    ];
+    for entry in entries {
+        assert!(holds_claims(&entry));
+
+        let received = entry.for_oplog_processor().unwrap();
+
+        assert!(!holds_claims(&received), "{received:?}");
+        let (OplogEntry::Control { requester, .. }
+        | OplogEntry::Revert { requester, .. }
+        | OplogEntry::ActivatePlugin { requester, .. }
+        | OplogEntry::DeactivatePlugin { requester, .. }) = &received
+        else {
+            panic!("expected a control record, got {received:?}")
+        };
+        assert_same_record(requester, &sample_caller_without_claims());
+    }
 }
 
 #[test]

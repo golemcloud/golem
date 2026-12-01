@@ -211,7 +211,7 @@ use golem_worker_executor::storage::keyvalue::KeyValueStorage;
 use golem_worker_executor::storage::scheduler::SchedulerStorage;
 use golem_worker_executor::worker::target::ResolvedTarget;
 use golem_worker_executor::worker::{
-    InvocationFailureDecision, RetryDecision, Worker, WorkerDeletionHook,
+    InvocationFailureDecision, ManagementControlHook, RetryDecision, Worker, WorkerDeletionHook,
 };
 pub use golem_worker_executor::workerctx::ReplayAdmissionStage;
 use golem_worker_executor::workerctx::{
@@ -673,6 +673,7 @@ pub struct TestWorkerExecutor {
     caller: Option<AuthCtx>,
     /// The start function that created this executor, which `restart` calls again.
     started_with: Option<restart::StartedWith>,
+    requester: Option<Caller>,
 }
 
 impl TestWorkerExecutor {
@@ -973,6 +974,16 @@ impl TestWorkerExecutor {
     /// executor, so it works when the shard of the agent is no longer assigned here. It works with
     /// the test worker context and with the production worker context.
     pub async fn stored_oplog(&self, agent_id: &AgentId) -> Vec<OplogEntry> {
+        self.stored_oplog_in_mode(agent_id, AgentMode::Durable)
+            .await
+    }
+
+    /// The stored oplog of an agent of `agent_mode`, which selects the storage the entries are in.
+    pub async fn stored_oplog_in_mode(
+        &self,
+        agent_id: &AgentId,
+        agent_mode: AgentMode,
+    ) -> Vec<OplogEntry> {
         use golem_worker_executor::services::HasOplogService;
 
         let owned_agent_id = OwnedAgentId::new(self.context.default_environment_id, agent_id);
@@ -982,13 +993,13 @@ impl TestWorkerExecutor {
             (None, None) => panic!("the executor has no captured oplog service"),
         };
         let last = oplog
-            .get_last_index(&owned_agent_id, AgentMode::Durable)
+            .get_last_index(&owned_agent_id, agent_mode)
             .await
             .expect("the oplog of the test agent reads");
         oplog
             .read_exact(
                 &owned_agent_id,
-                AgentMode::Durable,
+                agent_mode,
                 OplogIndex::INITIAL,
                 last.as_u64(),
             )
@@ -1183,6 +1194,20 @@ impl TestWorkerExecutor {
             caller: Some(caller),
             ..self.clone()
         }
+    }
+
+    /// The same executor, whose management controls (interrupt, resume, revert, cancel and update)
+    /// carry `requester` as their caller instead of the anonymous caller.
+    pub fn as_requester(&self, requester: Caller) -> Self {
+        Self {
+            requester: Some(requester),
+            ..self.clone()
+        }
+    }
+
+    /// The caller that the management controls of this executor handle carry.
+    pub fn requester(&self) -> Caller {
+        self.requester.clone().unwrap_or_else(Caller::anonymous)
     }
 
     pub fn auth_ctx(&self) -> AuthCtx {
@@ -1735,6 +1760,14 @@ impl TestWorkerExecutor {
 
     pub fn set_worker_deletion_hook(&self, hook: Arc<dyn WorkerDeletionHook>) {
         self.additional_test_deps.set_worker_deletion_hook(hook);
+    }
+
+    pub fn set_management_control_hook(&self, hook: Arc<dyn ManagementControlHook>) {
+        *self
+            .additional_test_deps
+            .management_control_hook
+            .lock()
+            .unwrap() = Some(hook);
     }
 
     /// Rejects one linear-memory growth after the next RPC creation completes.
@@ -3948,6 +3981,7 @@ async fn start_executor_with_config(
                 leak_detector,
                 caller: None,
                 started_with: None,
+                requester: None,
             });
         } else if start.elapsed().as_secs() > 10 {
             break Err(anyhow::anyhow!("Timeout waiting for server to start"));
@@ -4710,6 +4744,12 @@ impl WorkerCtx for TestWorkerCtx {
 
     fn worker_deletion_hook(extra_deps: &Self::ExtraDeps) -> Option<Arc<dyn WorkerDeletionHook>> {
         extra_deps.worker_deletion_hook()
+    }
+
+    fn management_control_hook(
+        extra_deps: &Self::ExtraDeps,
+    ) -> Option<Arc<dyn ManagementControlHook>> {
+        extra_deps.management_control_hook.lock().unwrap().clone()
     }
 
     async fn create(
@@ -5770,6 +5810,7 @@ async fn run_production_context_bootstrap(
                 leak_detector,
                 caller: None,
                 started_with: None,
+                requester: None,
             });
         } else if start.elapsed().as_secs() > 10 {
             return Err(anyhow::anyhow!(timeout_msg));
@@ -7660,6 +7701,7 @@ pub struct AdditionalTestDeps {
     agent_invocation_success_gates:
         Arc<std::sync::Mutex<HashMap<AgentId, Arc<AgentInvocationSuccessGate>>>>,
     worker_deletion_hook: Arc<Mutex<Option<Arc<dyn WorkerDeletionHook>>>>,
+    management_control_hook: Arc<Mutex<Option<Arc<dyn ManagementControlHook>>>>,
     /// Captured once on first call to [`TestWorkerCtx::create`]. Used by the
     /// read-only test helpers (`worker_is_loaded`,
     /// `worker_eviction_class`, `worker_memory_requirement`) to observe
@@ -7737,6 +7779,7 @@ impl AdditionalTestDeps {
             http_contents_write_ready_signals: Arc::default(),
             agent_invocation_success_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             worker_deletion_hook: Arc::new(Mutex::new(None)),
+            management_control_hook: Arc::new(Mutex::new(None)),
             active_agents: Arc::new(std::sync::OnceLock::new()),
             websocket_connection_pool: Arc::new(std::sync::OnceLock::new()),
         }

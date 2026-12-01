@@ -555,6 +555,34 @@ pub enum WorkerDeletionStage {
     CacheRemoved,
 }
 
+/// Test-harness coordination of the management guard and the revert's claim. Every point runs
+/// after the instance lock is released.
+#[doc(hidden)]
+#[async_trait::async_trait]
+pub trait ManagementControlHook: Send + Sync {
+    /// A management control committed its `Control` and claimed its effect, and has not yet
+    /// joined the effect.
+    async fn after_control_claim(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _action: &golem_common::model::oplog::ControlAction,
+    ) {
+    }
+
+    /// A revert claimed the shell, and has not yet interrupted it. The revert still holds
+    /// `owner_cleanup`.
+    async fn after_revert_claim(&self, _owned_agent_id: &OwnedAgentId) {}
+
+    /// A management control found the shell retiring, recorded nothing on it, and is about to
+    /// wait for the claim that retired it.
+    async fn superseded(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _action: &golem_common::model::oplog::ControlAction,
+    ) {
+    }
+}
+
 /// Test-harness coordination at retryable worker-deletion stage boundaries.
 #[doc(hidden)]
 #[async_trait::async_trait]

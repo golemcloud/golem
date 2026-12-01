@@ -1457,3 +1457,124 @@ fn create_agent_config_rejection_drops_owned_stream_and_handles() {
         Some("agent config value must not contain an owned handle: stream at value node 1")
     );
 }
+
+/// The raw WIT forms of the control records carry their requester as the oplog's bytes, and the
+/// public WIT forms carry the public caller. Bytes that do not decode as a caller are refused.
+#[test]
+fn wit_control_records_keep_their_requester() {
+    use golem_common::model::InvocationId;
+    use golem_common::model::component::PluginInstallationId;
+    use golem_common::model::oplog::public_oplog_entry::{ControlParams, RevertParams};
+    use golem_common::model::oplog::{CancelInvocationControl, ControlAction, ResumeControl};
+    use golem_schema::Empty;
+
+    let timestamp = Timestamp::now_utc().rounded();
+    let requester = crate::test_callers::sample_caller();
+    let boxed = || Box::new(requester.clone());
+    let actions = [
+        ControlAction::Interrupt(Empty {}),
+        ControlAction::SimulateCrash(Empty {}),
+        ControlAction::Resume(ResumeControl { force: true }),
+        ControlAction::Resume(ResumeControl { force: false }),
+        ControlAction::CancelInvocation(CancelInvocationControl {
+            invocation_id: InvocationId::new(),
+        }),
+    ];
+    let region = OplogRegion {
+        start: OplogIndex::from_u64(3),
+        end: OplogIndex::from_u64(7),
+    };
+    let mut entries = actions
+        .iter()
+        .map(|action| OplogEntry::Control {
+            timestamp,
+            requester: boxed(),
+            action: action.clone(),
+        })
+        .collect::<Vec<_>>();
+    entries.extend([
+        OplogEntry::Revert {
+            timestamp,
+            dropped_region: region.clone(),
+            requester: boxed(),
+        },
+        OplogEntry::ActivatePlugin {
+            timestamp,
+            installation_id: PluginInstallationId::new(),
+            requester: boxed(),
+        },
+        OplogEntry::DeactivatePlugin {
+            timestamp,
+            installation_id: PluginInstallationId::new(),
+            requester: boxed(),
+        },
+    ]);
+
+    fn requester_bytes(entry: &mut oplog::OplogEntry) -> &mut Vec<u8> {
+        match entry {
+            oplog::OplogEntry::Control(params) => &mut params.requester,
+            oplog::OplogEntry::Revert(params) => &mut params.requester,
+            oplog::OplogEntry::ActivatePlugin(params) => &mut params.requester,
+            oplog::OplogEntry::DeactivatePlugin(params) => &mut params.requester,
+            other => panic!("expected a raw WIT control record, got {other:?}"),
+        }
+    }
+
+    for entry in entries {
+        let mut encoded = oplog::OplogEntry::try_from(entry.clone()).unwrap();
+        assert_eq!(
+            golem_common::serialization::deserialize::<Caller>(requester_bytes(&mut encoded))
+                .unwrap(),
+            requester,
+            "{entry:?}"
+        );
+        assert_eq!(
+            golem_common::model::oplog::OplogEnrichmentEntry::try_from(encoded).unwrap(),
+            entry.clone().into()
+        );
+        for bytes in [Vec::new(), vec![3], vec![99, 1, 2]] {
+            let mut broken = oplog::OplogEntry::try_from(entry.clone()).unwrap();
+            *requester_bytes(&mut broken) = bytes.clone();
+            let error =
+                golem_common::model::oplog::OplogEnrichmentEntry::try_from(broken).unwrap_err();
+            assert!(
+                error.contains("requester does not decode"),
+                "{entry:?} {bytes:?}: {error}"
+            );
+        }
+    }
+
+    let public = PublicCaller::new(&requester, ClaimVisibility::Hidden);
+    let expected = format!(
+        "{:?}",
+        super::public_entries::public_caller_to_wit(public.clone())
+    );
+    for action in actions {
+        let control = PublicOplogEntry::Control(ControlParams {
+            timestamp,
+            requester: public.clone(),
+            action: action.clone(),
+        });
+        let oplog::PublicOplogEntry::Control(params) =
+            oplog::PublicOplogEntry::try_from(control).unwrap()
+        else {
+            panic!("expected a public WIT control");
+        };
+        assert_eq!(format!("{:?}", params.requester), expected);
+        assert_eq!(
+            super::values::control_action_from_wit(params.action),
+            action
+        );
+    }
+    let revert = PublicOplogEntry::Revert(RevertParams {
+        timestamp,
+        dropped_region: region,
+        requester: public,
+    });
+    let oplog::PublicOplogEntry::Revert(params) =
+        oplog::PublicOplogEntry::try_from(revert).unwrap()
+    else {
+        panic!("expected a public WIT revert");
+    };
+    assert_eq!(format!("{:?}", params.requester), expected);
+}

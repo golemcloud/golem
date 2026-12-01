@@ -641,6 +641,7 @@ sealed trait JsLogParameters extends js.Object {
 sealed trait JsActivatePluginParameters extends js.Object {
   def timestamp: JsDatetime                   = js.native
   def plugin: JsPluginInstallationDescription = js.native
+  def requester: JsPublicCaller               = js.native
 }
 
 // --- DeactivatePluginParameters ---
@@ -649,6 +650,7 @@ sealed trait JsActivatePluginParameters extends js.Object {
 sealed trait JsDeactivatePluginParameters extends js.Object {
   def timestamp: JsDatetime                   = js.native
   def plugin: JsPluginInstallationDescription = js.native
+  def requester: JsPublicCaller               = js.native
 }
 
 // --- RevertParameters ---
@@ -658,6 +660,28 @@ sealed trait JsRevertParameters extends js.Object {
   def timestamp: JsDatetime        = js.native
   def droppedRegion: JsOplogRegion = js.native
   def restoredRevision: js.BigInt  = js.native
+  def requester: JsPublicCaller    = js.native
+}
+
+// --- ControlAction  –  tagged union ---
+
+@js.native
+sealed trait JsControlAction extends js.Object {
+  def tag: String = js.native
+}
+
+@js.native
+sealed trait JsControlActionWithValue extends JsControlAction {
+  @JSName("val") def value: js.Any = js.native
+}
+
+// --- ControlParameters ---
+
+@js.native
+sealed trait JsControlParameters extends js.Object {
+  def timestamp: JsDatetime     = js.native
+  def requester: JsPublicCaller = js.native
+  def action: JsControlAction   = js.native
 }
 
 // --- CancelPendingInvocationParameters ---

@@ -3228,7 +3228,8 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
         ..attachment_read.clone()
     };
 
-    let mut entries = vec![
+    let mut entries =
+        vec![
         PublicOplogEntry::ToolAttachmentControl(ToolAttachmentControlParams {
             timestamp: timestamp(),
             attachment: attachment_read
@@ -3563,10 +3564,12 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
         PublicOplogEntry::ActivatePlugin(ActivatePluginParams {
             timestamp: timestamp(),
             plugin: plugin(2),
+            requester: account_caller(),
         }),
         PublicOplogEntry::DeactivatePlugin(DeactivatePluginParams {
             timestamp: timestamp(),
             plugin: plugin(3),
+            requester: relayed_caller(),
         }),
         PublicOplogEntry::Revert(RevertParams {
             timestamp: timestamp(),
@@ -3575,6 +3578,28 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
                 end: OplogIndex::from_u64(10),
             },
             restored_revision: ComponentRevision::new(3).unwrap(),
+            requester: account_caller(),
+        }),
+        PublicOplogEntry::Control(golem_common::model::oplog::public_oplog_entry::ControlParams {
+            timestamp: timestamp(),
+            requester: relayed_caller(),
+            action: golem_common::model::oplog::ControlAction::Interrupt(golem_schema::Empty {}),
+        }),
+        PublicOplogEntry::Control(golem_common::model::oplog::public_oplog_entry::ControlParams {
+            timestamp: timestamp(),
+            requester: account_caller(),
+            action: golem_common::model::oplog::ControlAction::Resume(
+                golem_common::model::oplog::ResumeControl { force: true },
+            ),
+        }),
+        PublicOplogEntry::Control(golem_common::model::oplog::public_oplog_entry::ControlParams {
+            timestamp: timestamp(),
+            requester: tool_caller(),
+            action: golem_common::model::oplog::ControlAction::CancelInvocation(
+                golem_common::model::oplog::CancelInvocationControl {
+                    invocation_id: InvocationId(Uuid::from_u128(8)),
+                },
+            ),
         }),
         PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
             timestamp: timestamp(),

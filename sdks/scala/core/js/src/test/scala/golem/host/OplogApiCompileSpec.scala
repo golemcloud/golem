@@ -143,6 +143,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
     case OplogEntry.SpanClosed(ts, idx, sf)          => s"span-closed($ts,$idx,${sf.outcome})"
     case e: OplogEntry.FilesystemOrderingPoint       => s"filesystem-ordering-point(${e.anchor},${e.point})"
     case OplogEntry.OplogProcessorCheckpoint(p)      => s"checkpoint(${p.confirmedUpTo})"
+    case OplogEntry.Control(p)                       => s"control(${p.action})"
   }
 
   private val mockAgentId = golem.AgentId(java.util.UUID.fromString("0a1b2c3d-4e5f-8a6b-9c7d-0e1f2a3b4c5d"))
@@ -242,9 +243,13 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
       OplogEntry.CreateResource(CreateResourceParameters(ts, BigInt(1), "handle", "golem:api")),
       OplogEntry.DropResource(DropResourceParameters(ts, BigInt(1), "handle", "golem:api")),
       OplogEntry.Log(LogParameters(ts, LogLevel.Info, "main", "started", Some(LogTraceContext("trace-1", "span-1")))),
-      OplogEntry.ActivatePlugin(ActivatePluginParameters(ts, pluginDesc)),
-      OplogEntry.DeactivatePlugin(DeactivatePluginParameters(ts, pluginDesc)),
-      OplogEntry.Revert(RevertParameters(ts, BigInt(0), BigInt(10), BigInt(3))),
+      OplogEntry.ActivatePlugin(ActivatePluginParameters(ts, pluginDesc, sampleCaller)),
+      OplogEntry.DeactivatePlugin(DeactivatePluginParameters(ts, pluginDesc, sampleCaller)),
+      OplogEntry.Revert(RevertParameters(ts, BigInt(0), BigInt(10), BigInt(3), sampleCaller)),
+      OplogEntry.Control(ControlParameters(ts, sampleCaller, ControlAction.Interrupt)),
+      OplogEntry.Control(ControlParameters(ts, sampleCaller, ControlAction.SimulateCrash)),
+      OplogEntry.Control(ControlParameters(ts, sampleCaller, ControlAction.Resume(force = true))),
+      OplogEntry.Control(ControlParameters(ts, sampleCaller, ControlAction.CancelInvocation(invocationUuid))),
       OplogEntry.Start(
         StartParameters(
           ts,
@@ -272,7 +277,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
   def spec = suite("OplogApiCompileSpec")(
     test("all OplogEntry variants constructed") {
       val distinctTags = allEntries.map(describeEntry).map(_.takeWhile(_ != '(')).distinct
-      assertTrue(distinctTags.size == 42)
+      assertTrue(distinctTags.size == 43)
     },
     test("secret stand-in hint decodes its public redaction") {
       val raw = js.Dynamic.literal(

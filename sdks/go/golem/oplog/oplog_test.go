@@ -105,3 +105,58 @@ func TestAttributionNamesTheNestedEntityInvocation(t *testing.T) {
 		t.Fatalf("attributions = %v", got)
 	}
 }
+
+func TestControlAndRevertKeepTheirActionAndBothRoles(t *testing.T) {
+	requester := oplogwit.PublicCaller{
+		Original: oplogwit.MakePublicPrincipalUser(oplogwit.PublicUserPrincipal{
+			Pair: oplogwit.PublicPrincipalRef{Issuer: "http://test-idp.com", Subject: "bob"},
+		}),
+		Immediate: oplogwit.MakePublicPrincipalAccount(oplogwit.PublicAccountPrincipal{
+			Pair: oplogwit.PublicPrincipalRef{Issuer: "https://golem.example", Subject: "account:7"},
+		}),
+	}
+	entries := []Entry{
+		oplogwit.MakePublicOplogEntryControl(oplogwit.ControlParameters{
+			Requester: requester,
+			Action:    oplogwit.MakeControlActionResume(true),
+		}),
+		oplogwit.MakePublicOplogEntryRevert(oplogwit.RevertParameters{
+			DroppedRegion:    oplogwit.OplogRegion{Start: 3, End: 9},
+			RestoredRevision: 4,
+			Requester:        requester,
+		}),
+	}
+	var got []string
+	for _, e := range entries {
+		var caller oplogwit.PublicCaller
+		switch e.Tag() {
+		case Control:
+			action := e.Control().Action
+			if action.Tag() != oplogwit.ControlActionResume || !action.Resume() {
+				t.Fatalf("action = %+v, want a forced resume", action)
+			}
+			caller = e.Control().Requester
+			got = append(got, "control")
+		case Revert:
+			if region := e.Revert().DroppedRegion; region.Start != 3 || region.End != 9 {
+				t.Fatalf("dropped region = %+v", region)
+			}
+			if revision := e.Revert().RestoredRevision; revision != 4 {
+				t.Fatalf("restored revision = %d", revision)
+			}
+			caller = e.Revert().Requester
+			got = append(got, "revert")
+		default:
+			t.Fatalf("unexpected tag %d", e.Tag())
+		}
+		if caller.Original.Tag() != oplogwit.PublicPrincipalUser || caller.Original.User().Pair.Subject != "bob" {
+			t.Fatalf("original = %+v", caller.Original)
+		}
+		if caller.Immediate.Tag() != oplogwit.PublicPrincipalAccount || caller.Immediate.Account().Pair.Subject != "account:7" {
+			t.Fatalf("immediate = %+v", caller.Immediate)
+		}
+	}
+	if !slices.Equal(got, []string{"control", "revert"}) {
+		t.Fatalf("cases = %v", got)
+	}
+}

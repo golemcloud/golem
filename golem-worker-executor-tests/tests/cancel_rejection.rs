@@ -222,7 +222,7 @@ async fn late_rejection_after_cancel(
     worker.schedule_invocation(invocation(&key, 5), due).await?;
     if cancel_first {
         assert_eq!(
-            worker.cancel_invocation(key).await?,
+            worker.cancel_invocation(key, None).await?,
             golem_worker_executor::worker::CancelInvocationOutcome::Withdrawn
         );
     }
@@ -254,7 +254,7 @@ async fn late_rejection_after_cancel(
             .schedule_invocation(invocation(&other, 1), due)
             .await?;
         assert_eq!(
-            worker.cancel_invocation(other).await?,
+            worker.cancel_invocation(other, None).await?,
             golem_worker_executor::worker::CancelInvocationOutcome::Withdrawn
         );
     }
@@ -402,7 +402,7 @@ async fn invocations_are_listed_the_same_after_eviction_and_restart(
         let key = InvocationId(uuid::Uuid::new_v4());
         worker.schedule_invocation(invocation(&key), due).await?;
         assert_eq!(
-            worker.cancel_invocation(key).await?,
+            worker.cancel_invocation(key, None).await?,
             golem_worker_executor::worker::CancelInvocationOutcome::Withdrawn
         );
         cancelled.push(key);
@@ -554,7 +554,7 @@ async fn a_withdrawn_duplicate_of_an_older_result_keeps_that_result(
         let other = InvocationId(uuid::Uuid::new_v4());
         worker.schedule_invocation(invocation(&other), due).await?;
         assert_eq!(
-            worker.cancel_invocation(other).await?,
+            worker.cancel_invocation(other, None).await?,
             golem_worker_executor::worker::CancelInvocationOutcome::Withdrawn
         );
     }

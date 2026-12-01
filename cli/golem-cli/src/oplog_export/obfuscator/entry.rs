@@ -1366,10 +1366,30 @@ impl Walker<'_, '_> {
                 timestamp: _,
                 dropped_region,
                 restored_revision,
+                requester,
             }) => Fields::new()
                 .add("droppedRegion", oplog_region(dropped_region))
                 .add("restoredRevision", number(restored_revision.get()))
+                .add("requester", self.caller(requester))
                 .build(),
+            PublicOplogEntry::Control(ControlParams {
+                timestamp: _,
+                requester,
+                action,
+            }) => {
+                let fields = Fields::new()
+                    .add("action", text(action.name()))
+                    .add("requester", self.caller(requester));
+                match action {
+                    ControlAction::Resume(resume) => {
+                        fields.add("force", self.boolean(resume.force)).build()
+                    }
+                    ControlAction::CancelInvocation(cancel) => fields
+                        .add("invocationId", self.tok(&cancel.invocation_id))
+                        .build(),
+                    ControlAction::Interrupt(_) | ControlAction::SimulateCrash(_) => fields.build(),
+                }
+            }
             PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
                 timestamp: _,
                 invocation,
@@ -1479,11 +1499,16 @@ impl Walker<'_, '_> {
             PublicOplogEntry::ActivatePlugin(ActivatePluginParams {
                 timestamp: _,
                 plugin,
+                requester,
             })
             | PublicOplogEntry::DeactivatePlugin(DeactivatePluginParams {
                 timestamp: _,
                 plugin,
-            }) => Fields::new().add("plugin", self.tok(plugin)).build(),
+                requester,
+            }) => Fields::new()
+                .add("plugin", self.tok(plugin))
+                .add("requester", self.caller(requester))
+                .build(),
             PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
                 timestamp: _,
                 invocation_id,

@@ -86,6 +86,7 @@ message OplogEntry {
     MemorySizeReconciledParameters MemorySizeReconciled = 72;
     FilesystemOrderingPointParameters FilesystemOrderingPoint = 75;
     SecretStandInCreatedParameters SecretStandInCreated = 76;
+    ControlParameters Control = 77;
   }
 }
 
@@ -830,11 +831,15 @@ message TimestampParameter {
 message ActivatePluginParameters {
   google.protobuf.Timestamp timestamp = 1;
   PluginInstallationDescription plugin = 2;
+  // Who requested the activation. Required.
+  golem.component.PublicCaller requester = 3;
 }
 
 message DeactivatePluginParameters {
   google.protobuf.Timestamp timestamp = 1;
   PluginInstallationDescription plugin = 2;
+  // Who requested the deactivation. Required.
+  golem.component.PublicCaller requester = 3;
 }
 
 message RevertParameters {
@@ -842,6 +847,27 @@ message RevertParameters {
   uint64 start = 2;
   uint64 end = 3;
   uint64 restored_revision = 4;
+  // Who requested the revert. Required.
+  golem.component.PublicCaller requester = 5;
+}
+
+// What an accepted management control asked for.
+message ControlAction {
+  oneof action {
+    golem.common.Empty interrupt = 1;
+    golem.common.Empty simulate_crash = 2;
+    // Whether the resume was forced past a failed or exited previous invocation.
+    bool resume_force = 3;
+    golem.common.UUID cancel_invocation = 4;
+  }
+}
+
+// An accepted management control and who requested it.
+message ControlParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  // Required.
+  golem.component.PublicCaller requester = 2;
+  ControlAction action = 3;
 }
 
 message CancelInvocationParameters {

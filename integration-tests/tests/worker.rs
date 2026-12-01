@@ -1875,6 +1875,156 @@ async fn rest_manual_update_records_the_requester(
     Ok(())
 }
 
+/// The account of a control request, as it shows in every control record.
+fn account_of(requester: &PublicCaller) -> AccountId {
+    let PublicPrincipal::Account(account) = &requester.original else {
+        panic!("expected an account as the requester, got {requester:?}");
+    };
+    assert_eq!(requester.immediate, requester.original);
+    account.account_id
+}
+
+/// Two users control one agent through REST: the owner with the owner's token, and an admin
+/// with an impersonation token for the owner. Each control record names the user who sent the
+/// request, also under impersonation.
+#[test]
+#[tracing::instrument]
+#[timeout(300000)]
+async fn rest_controls_record_the_requesting_user(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_common::model::oplog::PublicAgentInvocation;
+
+    let owner = deps.user().await?;
+    let admin = deps.admin().await;
+    let impersonation = admin
+        .registry_service_client()
+        .await
+        .create_impersonation_token(
+            &owner.account_id.0,
+            &golem_common::model::auth::TokenCreation {
+                expires_at: jiff::Timestamp::now() + jiff::SignedDuration::from_mins(10),
+            },
+        )
+        .await?;
+    let as_admin = golem_test_framework::config::TestUserContext {
+        token: impersonation.secret,
+        ..owner.clone()
+    };
+
+    let (_, env) = owner.app_and_env().await?;
+    let component = owner
+        .component(&env.id, "it_agent_counters_release")
+        .name("it:agent-counters")
+        .unique()
+        .store()
+        .await?;
+    let agent = agent_key!("Counter", "rest-control-records");
+    let agent_id = owner.start_agent(&component.id, agent.clone()).await?;
+    owner
+        .invoke_and_await_agent(&component, &agent, "increment", data_value!())
+        .await?;
+
+    let long_call = |millis: u32| {
+        let owner = owner.clone();
+        let component = component.clone();
+        let agent = agent.clone();
+        tokio::spawn(async move {
+            owner
+                .invoke_and_await_agent(
+                    &component,
+                    &agent,
+                    "sleep_and_increment",
+                    data_value!(millis),
+                )
+                .await
+        })
+    };
+
+    // The owner interrupts a call, and the admin resumes it.
+    let call = long_call(3_000);
+    owner
+        .wait_for_status(&agent_id, AgentStatus::Running, Duration::from_secs(30))
+        .await?;
+    owner.interrupt(&agent_id).await?;
+    let _ = call.await?;
+    as_admin.resume(&agent_id, false).await?;
+    owner
+        .wait_for_status(&agent_id, AgentStatus::Idle, Duration::from_secs(60))
+        .await?;
+
+    // The admin simulates a crash during a call, and the owner cancels a call queued behind it.
+    let call = long_call(3_000);
+    owner
+        .wait_for_status(&agent_id, AgentStatus::Running, Duration::from_secs(30))
+        .await?;
+    owner
+        .invoke_agent_with_key(
+            &component,
+            &agent,
+            &IdempotencyKey::fresh(),
+            "increment",
+            data_value!(),
+        )
+        .await?;
+    let queued = owner
+        .get_oplog(&agent_id, OplogIndex::INITIAL)
+        .await?
+        .into_iter()
+        .rev()
+        .find_map(|entry| match entry.entry {
+            PublicOplogEntry::PendingAgentInvocation(params) => match params.invocation {
+                PublicAgentInvocation::AgentMethodInvocation(method) => Some(method.invocation_id),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("a queued call");
+    assert!(owner.cancel_invocation(&agent_id, &queued).await?);
+    as_admin.simulated_crash(&agent_id).await?;
+    call.await??;
+
+    // The owner reverts the last invocation.
+    owner
+        .revert(
+            &agent_id,
+            golem_common::model::agent::RevertWorkerTarget::RevertLastInvocations(
+                golem_common::model::agent::RevertLastInvocations {
+                    number_of_invocations: 1,
+                },
+            ),
+        )
+        .await?;
+
+    let records = owner
+        .get_oplog(&agent_id, OplogIndex::INITIAL)
+        .await?
+        .into_iter()
+        .filter_map(|entry| match entry.entry {
+            PublicOplogEntry::Control(params) => Some((
+                params.action.name().to_string(),
+                account_of(&params.requester),
+            )),
+            PublicOplogEntry::Revert(params) => {
+                Some(("revert".to_string(), account_of(&params.requester)))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        records,
+        vec![
+            ("interrupt".to_string(), owner.account_id),
+            ("resume".to_string(), admin.account_id),
+            ("cancel-invocation".to_string(), owner.account_id),
+            ("simulate-crash".to_string(), admin.account_id),
+            ("revert".to_string(), owner.account_id),
+        ]
+    );
+    Ok(())
+}
+
 #[test]
 #[tracing::instrument]
 #[timeout("4m")]

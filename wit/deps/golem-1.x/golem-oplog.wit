@@ -839,12 +839,16 @@ interface oplog {
 
     record activate-plugin-parameters {
         timestamp: datetime,
-        plugin: plugin-installation-description
+        plugin: plugin-installation-description,
+        /// Who requested the activation
+        requester: public-caller,
     }
 
     record deactivate-plugin-parameters {
         timestamp: datetime,
-        plugin: plugin-installation-description
+        plugin: plugin-installation-description,
+        /// Who requested the deactivation
+        requester: public-caller,
     }
 
     record revert-parameters {
@@ -852,7 +856,30 @@ interface oplog {
         dropped-region: oplog-region,
         /// The component revision that the agent runs the entries after the revert with: the
         /// revision in effect at the end of the retained history.
-        restored-revision: component-revision
+        restored-revision: component-revision,
+        /// Who requested the revert
+        requester: public-caller,
+    }
+
+    /// What an accepted management control asked for
+    variant control-action {
+        /// Interrupt the agent
+        interrupt,
+        /// Restart the agent as after a crash
+        simulate-crash,
+        /// Resume the agent; `true` when the resume was forced past a failed or exited previous
+        /// invocation
+        resume(bool),
+        /// Cancel the pending invocation with this ID
+        cancel-invocation(uuid),
+    }
+
+    /// An accepted management control and who requested it. The entries that follow record its
+    /// effect.
+    record control-parameters {
+        timestamp: datetime,
+        requester: public-caller,
+        action: control-action,
     }
 
     record cancel-pending-invocation-parameters {
@@ -1270,12 +1297,33 @@ interface oplog {
 
     record raw-activate-plugin-parameters {
         timestamp: datetime,
-        installation-id: plugin-installation-id
+        installation-id: plugin-installation-id,
+        /// Who requested the activation, in the oplog's binary encoding of a caller
+        requester: list<u8>,
     }
 
     record raw-deactivate-plugin-parameters {
         timestamp: datetime,
-        installation-id: plugin-installation-id
+        installation-id: plugin-installation-id,
+        /// Who requested the deactivation, in the oplog's binary encoding of a caller
+        requester: list<u8>,
+    }
+
+    record raw-revert-parameters {
+        timestamp: datetime,
+        dropped-region: oplog-region,
+        /// The component revision that the agent runs the entries after the revert with: the
+        /// revision in effect at the end of the retained history.
+        restored-revision: component-revision,
+        /// Who requested the revert, in the oplog's binary encoding of a caller
+        requester: list<u8>,
+    }
+
+    record raw-control-parameters {
+        timestamp: datetime,
+        /// Who requested the control, in the oplog's binary encoding of a caller
+        requester: list<u8>,
+        action: control-action,
     }
 
     record raw-begin-remote-transaction-parameters {
@@ -1371,7 +1419,7 @@ interface oplog {
         /// Deactivates a plugin
         deactivate-plugin(raw-deactivate-plugin-parameters),
         /// Revert an agent to a previous state
-        revert(revert-parameters),
+        revert(raw-revert-parameters),
         /// Cancel a pending invocation
         cancel-pending-invocation(cancel-pending-invocation-parameters),
         /// Begins a transaction operation
@@ -1428,7 +1476,9 @@ interface oplog {
         span-closed(raw-span-closed-parameters),
         /// An ordering point of a filesystem operation took place at this point in the recorded execution
         filesystem-ordering-point(raw-filesystem-ordering-point-parameters),
-        secret-stand-in-created(raw-secret-stand-in-created-parameters)
+        secret-stand-in-created(raw-secret-stand-in-created-parameters),
+        /// An accepted management control and who requested it
+        control(raw-control-parameters)
     }
 
     variant public-oplog-entry {
@@ -1543,7 +1593,9 @@ interface oplog {
         span-closed(span-closed-parameters),
         /// An ordering point of a filesystem operation took place at this point in the recorded execution
         filesystem-ordering-point(filesystem-ordering-point-parameters),
-        secret-stand-in-created(secret-stand-in-created-parameters)
+        secret-stand-in-created(secret-stand-in-created-parameters),
+        /// An accepted management control and who requested it
+        control(control-parameters)
     }
 
     /// The kind of an entity that runs inside an agent

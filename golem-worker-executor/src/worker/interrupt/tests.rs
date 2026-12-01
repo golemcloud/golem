@@ -165,3 +165,52 @@ async fn a_rejected_request_keeps_the_terminal_projection() {
     assert!(*terminal.borrow());
     assert!(!terminal.has_changed().unwrap());
 }
+
+/// An accepted management interrupt replaces a pending internal suspension. No other pending
+/// terminal is replaced: a suspension never undoes an interrupt, and nothing undoes a lost shard
+/// or another interrupt. Once a terminal is claimed, a new terminal is pending again.
+#[test]
+fn only_an_interrupt_replaces_only_a_pending_suspension() {
+    let at = |millis: u64| Timestamp::from(millis);
+    let pending_kind = |state: &WorkerInterruptState| match state {
+        WorkerInterruptState::Pending(pending) => Some(pending.kind),
+        _ => None,
+    };
+
+    let mut state = WorkerInterruptState::Idle;
+    assert!(state.queue(interrupt(InterruptKind::Suspend(at(1)))));
+    assert!(state.queue(interrupt(InterruptKind::Interrupt(at(2)))));
+    assert_eq!(pending_kind(&state), Some(InterruptKind::Interrupt(at(2))));
+    assert_eq!(
+        state.take().map(|taken| taken.kind),
+        Some(InterruptKind::Interrupt(at(2)))
+    );
+    assert!(matches!(state, WorkerInterruptState::TerminalClaimed));
+
+    for (first, second) in [
+        (
+            InterruptKind::Interrupt(at(1)),
+            InterruptKind::Suspend(at(2)),
+        ),
+        (InterruptKind::ShardLost, InterruptKind::Interrupt(at(2))),
+        (
+            InterruptKind::Interrupt(at(1)),
+            InterruptKind::Interrupt(at(2)),
+        ),
+        (InterruptKind::Suspend(at(1)), InterruptKind::Suspend(at(2))),
+        (InterruptKind::Suspend(at(1)), InterruptKind::ShardLost),
+    ] {
+        let mut state = WorkerInterruptState::Idle;
+        assert!(state.queue(interrupt(first)));
+        assert!(!state.queue(interrupt(second)), "{first:?} then {second:?}");
+        assert_eq!(
+            pending_kind(&state),
+            Some(first),
+            "{first:?} then {second:?}"
+        );
+    }
+
+    let mut state = WorkerInterruptState::TerminalClaimed;
+    assert!(state.queue(interrupt(InterruptKind::Interrupt(at(3)))));
+    assert_eq!(pending_kind(&state), Some(InterruptKind::Interrupt(at(3))));
+}

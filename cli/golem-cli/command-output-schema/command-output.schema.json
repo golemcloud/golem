@@ -7793,7 +7793,8 @@
         { "$ref": "#/definitions/PublicOplogEntryCardTransferStarted" },
         { "$ref": "#/definitions/PublicOplogEntryCardTransferred" },
         { "$ref": "#/definitions/PublicOplogEntryCardRevokedCascade" },
-        { "$ref": "#/definitions/PublicOplogEntryCardTransferConfirmed" }
+        { "$ref": "#/definitions/PublicOplogEntryCardTransferConfirmed" },
+        { "$ref": "#/definitions/PublicOplogEntryControl" }
       ]
     },
     "AgentId": {
@@ -8113,21 +8114,35 @@
     },
     "PublicOplogEntryActivatePlugin": {
       "type": "object",
-      "required": ["type", "timestamp", "plugin"],
-      "properties": { "type": { "const": "ActivatePlugin" }, "timestamp": { "type": "string" }, "plugin": { "$ref": "#/definitions/PluginInstallationDescription" } },
+      "required": ["type", "timestamp", "plugin", "requester"],
+      "properties": { "type": { "const": "ActivatePlugin" }, "timestamp": { "type": "string" }, "plugin": { "$ref": "#/definitions/PluginInstallationDescription" }, "requester": { "$ref": "#/definitions/PublicCaller" } },
       "additionalProperties": false
     },
     "PublicOplogEntryDeactivatePlugin": {
       "type": "object",
-      "required": ["type", "timestamp", "plugin"],
-      "properties": { "type": { "const": "DeactivatePlugin" }, "timestamp": { "type": "string" }, "plugin": { "$ref": "#/definitions/PluginInstallationDescription" } },
+      "required": ["type", "timestamp", "plugin", "requester"],
+      "properties": { "type": { "const": "DeactivatePlugin" }, "timestamp": { "type": "string" }, "plugin": { "$ref": "#/definitions/PluginInstallationDescription" }, "requester": { "$ref": "#/definitions/PublicCaller" } },
       "additionalProperties": false
     },
     "PublicOplogEntryRevert": {
       "type": "object",
-      "required": ["type", "timestamp", "droppedRegion", "restoredRevision"],
-      "properties": { "type": { "const": "Revert" }, "timestamp": { "type": "string" }, "droppedRegion": { "$ref": "#/definitions/OplogRegion" }, "restoredRevision": { "type": "integer", "minimum": 0 } },
+      "required": ["type", "timestamp", "droppedRegion", "restoredRevision", "requester"],
+      "properties": { "type": { "const": "Revert" }, "timestamp": { "type": "string" }, "droppedRegion": { "$ref": "#/definitions/OplogRegion" }, "restoredRevision": { "type": "integer", "minimum": 0 }, "requester": { "$ref": "#/definitions/PublicCaller" } },
       "additionalProperties": false
+    },
+    "PublicOplogEntryControl": {
+      "type": "object",
+      "required": ["type", "timestamp", "requester", "action"],
+      "properties": { "type": { "const": "Control" }, "timestamp": { "type": "string" }, "requester": { "$ref": "#/definitions/PublicCaller" }, "action": { "$ref": "#/definitions/ControlAction" } },
+      "additionalProperties": false
+    },
+    "ControlAction": {
+      "oneOf": [
+        { "type": "object", "required": ["type"], "properties": { "type": { "const": "Interrupt" } }, "additionalProperties": false },
+        { "type": "object", "required": ["type"], "properties": { "type": { "const": "SimulateCrash" } }, "additionalProperties": false },
+        { "type": "object", "required": ["type", "force"], "properties": { "type": { "const": "Resume" }, "force": { "type": "boolean" } }, "additionalProperties": false },
+        { "type": "object", "required": ["type", "invocationId"], "properties": { "type": { "const": "CancelInvocation" }, "invocationId": { "type": "string" } }, "additionalProperties": false }
+      ]
     },
     "PublicOplogEntryCancelPendingInvocation": {
       "type": "object",

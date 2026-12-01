@@ -1815,6 +1815,7 @@ async fn independent_catch_up_cannot_publish_over_newer_generation() {
         OplogEntry::revert(
             OplogRegion::from_index_range(OplogIndex::from_u64(2)..=OplogIndex::from_u64(3)),
             ComponentRevision::INITIAL,
+            Box::new(golem_common::model::caller::Caller::anonymous()),
         ),
     );
     invocation_pair(&mut entries, 5, &current);
@@ -2008,6 +2009,7 @@ async fn concurrent_generation_catch_up_clears_reverted_results() {
         OplogEntry::revert(
             OplogRegion::from_index_range(OplogIndex::from_u64(2)..=OplogIndex::from_u64(3)),
             ComponentRevision::INITIAL,
+            Box::new(golem_common::model::caller::Caller::anonymous()),
         ),
     );
     invocation_pair(&mut entries, 5, &current);

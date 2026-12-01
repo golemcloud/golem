@@ -224,7 +224,11 @@ async fn fork_regions_use_the_pinned_horizon_before_later_reverts() {
     let test_case = TestCase::builder(0)
         .add(OplogEntry::grow_memory(0), |status| status)
         .add(
-            OplogEntry::revert(OplogRegion::from_range(2..=2), ComponentRevision::INITIAL),
+            OplogEntry::revert(
+                OplogRegion::from_range(2..=2),
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
             |status| status,
         )
         .add(
@@ -234,6 +238,7 @@ async fn fork_regions_use_the_pinned_horizon_before_later_reverts() {
                     end: OplogIndex::from_u64(3),
                 },
                 ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
             ),
             |status| status,
         )
@@ -412,7 +417,11 @@ fn stream_status_discards_reverted_sessions_and_cancellation_receipts() {
         };
         entries.insert(
             OplogIndex::from_u64(7),
-            OplogEntry::revert(region, ComponentRevision::INITIAL),
+            OplogEntry::revert(
+                region,
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
         );
         let status = update_status_with_new_entries(
             AgentMode::Durable,
@@ -765,7 +774,11 @@ fn the_never_live_mark_survives_folds_and_reports_sandboxed_over_the_folded_stat
             (3, OplogEntry::interrupted()),
             (
                 4,
-                OplogEntry::revert(OplogRegion::from_range(3..=3), ComponentRevision::INITIAL),
+                OplogEntry::revert(
+                    OplogRegion::from_range(3..=3),
+                    ComponentRevision::INITIAL,
+                    Box::new(golem_common::model::caller::Caller::anonymous()),
+                ),
             ),
         ],
     );
@@ -3564,7 +3577,11 @@ fn revert_validation_preserves_prior_revert_while_removing_crossed_snapshot_base
     let entries = BTreeMap::from([
         (
             OplogIndex::from_u64(10),
-            OplogEntry::revert(OplogRegion::from_range(4..=9), ComponentRevision::INITIAL),
+            OplogEntry::revert(
+                OplogRegion::from_range(4..=9),
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
         ),
         (
             OplogIndex::from_u64(20),
@@ -3658,7 +3675,11 @@ fn revert_validation_removes_only_crossed_assisted_promotion() {
             (OplogIndex::from_u64(4), successful_update),
             (
                 OplogIndex::from_u64(5),
-                OplogEntry::revert(OplogRegion::from_range(2..=4), ComponentRevision::INITIAL),
+                OplogEntry::revert(
+                    OplogRegion::from_range(2..=4),
+                    ComponentRevision::INITIAL,
+                    Box::new(golem_common::model::caller::Caller::anonymous()),
+                ),
             ),
         ]),
         &OplogRegion::from_range(3..=5),
@@ -3998,6 +4019,7 @@ fn prospective_revert_keeps_deletions_from_revert_records_it_drops() {
                 end: OplogIndex::from_u64(6),
             },
             ComponentRevision::INITIAL,
+            Box::new(golem_common::model::caller::Caller::anonymous()),
         ),
     );
     let prospective_status = update_status_with_new_entries(
@@ -5916,7 +5938,11 @@ async fn a_rebuild_with_regions_covering_the_empty_baseline_is_corrupt() {
     {
         let mut test_case = TestCase::builder(0).build();
         test_case.entries.push(TestEntry {
-            oplog_entry: OplogEntry::revert(region, ComponentRevision::INITIAL),
+            oplog_entry: OplogEntry::revert(
+                region,
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
             expected_status: AgentStatusRecord::default(),
         });
         let reader = StatusOplogReader::new(
@@ -6332,7 +6358,11 @@ impl TestCaseBuilder {
             .expected_status
             .clone();
         self.add(
-            OplogEntry::revert(region.clone(), ComponentRevision::INITIAL),
+            OplogEntry::revert(
+                region.clone(),
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
             move |mut status| {
                 let revert_generation = status
                     .invocation_results
@@ -7442,6 +7472,7 @@ async fn incremental_fold_does_not_download_payload_reverted_in_later_chunk() {
                 end: OplogIndex::from_u64(3),
             },
             ComponentRevision::INITIAL,
+            Box::new(golem_common::model::caller::Caller::anonymous()),
         ),
         expected_status: baseline.clone(),
     });
@@ -8045,6 +8076,7 @@ fn activate_plugin_initializes_checkpoint() {
         OplogEntry::ActivatePlugin {
             timestamp: Timestamp::now_utc(),
             installation_id: grant_id,
+            requester: Box::new(golem_common::model::caller::Caller::anonymous()),
         },
     )]);
 
@@ -8091,6 +8123,7 @@ fn activate_plugin_does_not_overwrite_existing_checkpoint() {
         OplogEntry::ActivatePlugin {
             timestamp: Timestamp::now_utc(),
             installation_id: grant_id,
+            requester: Box::new(golem_common::model::caller::Caller::anonymous()),
         },
     )]);
 
@@ -8156,6 +8189,7 @@ fn oplog_processor_checkpoints_fold_to_one_result_from_every_baseline_and_in_eve
             OplogEntry::DeactivatePlugin {
                 timestamp: Timestamp::now_utc(),
                 installation_id: grant_id,
+                requester: Box::new(golem_common::model::caller::Caller::anonymous()),
             },
         ),
         (
@@ -8176,6 +8210,7 @@ fn oplog_processor_checkpoints_fold_to_one_result_from_every_baseline_and_in_eve
             OplogEntry::ActivatePlugin {
                 timestamp: Timestamp::now_utc(),
                 installation_id: grant_id,
+                requester: Box::new(golem_common::model::caller::Caller::anonymous()),
             },
         ),
     ]);
@@ -8267,6 +8302,7 @@ fn a_second_activation_keeps_the_progress_of_an_active_plugin() {
     let entries = BTreeMap::from([(
         OplogIndex::from_u64(10),
         OplogEntry::ActivatePlugin {
+            requester: Box::new(golem_common::model::caller::Caller::anonymous()),
             timestamp: Timestamp::now_utc(),
             installation_id: grant_id,
         },
@@ -8391,6 +8427,7 @@ fn a_deactivation_keeps_the_checkpoint_state_of_a_plugin_with_entries_in_flight(
         (
             OplogIndex::from_u64(3),
             OplogEntry::DeactivatePlugin {
+                requester: Box::new(golem_common::model::caller::Caller::anonymous()),
                 timestamp: Timestamp::now_utc(),
                 installation_id: grant_id,
             },
@@ -8471,6 +8508,7 @@ fn an_activation_in_a_deleted_region_is_not_applied() {
     let entries = BTreeMap::from([(
         activation,
         OplogEntry::ActivatePlugin {
+            requester: Box::new(golem_common::model::caller::Caller::anonymous()),
             timestamp: Timestamp::now_utc(),
             installation_id: grant_id,
         },
@@ -8525,6 +8563,7 @@ fn deactivate_then_reactivate_seeds_new_checkpoint() {
             OplogEntry::ActivatePlugin {
                 timestamp: Timestamp::now_utc(),
                 installation_id: grant_id,
+                requester: Box::new(golem_common::model::caller::Caller::anonymous()),
             },
         ),
         (
@@ -8532,6 +8571,7 @@ fn deactivate_then_reactivate_seeds_new_checkpoint() {
             OplogEntry::DeactivatePlugin {
                 timestamp: Timestamp::now_utc(),
                 installation_id: grant_id,
+                requester: Box::new(golem_common::model::caller::Caller::anonymous()),
             },
         ),
         (
@@ -8539,6 +8579,7 @@ fn deactivate_then_reactivate_seeds_new_checkpoint() {
             OplogEntry::ActivatePlugin {
                 timestamp: Timestamp::now_utc(),
                 installation_id: grant_id,
+                requester: Box::new(golem_common::model::caller::Caller::anonymous()),
             },
         ),
     ]);
@@ -8788,6 +8829,7 @@ fn reverted_card_revoked_cascade_still_records_revoked_cards() {
                     end: OplogIndex::from_u64(1),
                 },
                 ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
             ),
         ),
     ]);
@@ -9211,7 +9253,11 @@ fn received_card_transfer_index_is_sticky_across_skipped_and_deleted_regions() {
         ),
         (
             deleted_index.next(),
-            OplogEntry::revert(OplogRegion::from_range(10..=10), ComponentRevision::INITIAL),
+            OplogEntry::revert(
+                OplogRegion::from_range(10..=10),
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
         ),
     ]);
 
@@ -9544,6 +9590,7 @@ fn reverted_card_transfer_confirmation_still_closes_pending_transfer() {
                     end: OplogIndex::from_u64(2),
                 },
                 ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
             ),
         ),
     ]);
@@ -9702,6 +9749,7 @@ fn queued_card_event_survives_deleted_region_without_terminal() {
                     end: OplogIndex::from_u64(2),
                 },
                 ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
             ),
         ),
     ]);
@@ -9743,6 +9791,7 @@ fn terminal_card_event_in_deleted_region_cleans_pending_event() {
                     end: OplogIndex::from_u64(2),
                 },
                 ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
             ),
         ),
     ]);
@@ -9780,6 +9829,7 @@ fn card_revoked_entry_is_recorded_even_in_deleted_region() {
                     end: OplogIndex::from_u64(2),
                 },
                 ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
             ),
         ),
     ]);
@@ -10231,6 +10281,7 @@ mod region_fold {
         OplogEntry::revert(
             OplogRegion::from_index_range(idx(start)..=idx(end)),
             ComponentRevision::INITIAL,
+            Box::new(golem_common::model::caller::Caller::anonymous()),
         )
     }
 
@@ -12356,10 +12407,12 @@ mod status_baseline {
             Generated::Exited => OplogEntry::Exited { timestamp },
             Generated::Restarted => OplogEntry::Restart { timestamp },
             Generated::ActivatePlugin(second) => OplogEntry::ActivatePlugin {
+                requester: Box::new(golem_common::model::caller::Caller::anonymous()),
                 timestamp,
                 installation_id: GRANTS[usize::from(*second)],
             },
             Generated::DeactivatePlugin(second) => OplogEntry::DeactivatePlugin {
+                requester: Box::new(golem_common::model::caller::Caller::anonymous()),
                 timestamp,
                 installation_id: GRANTS[usize::from(*second)],
             },
@@ -12386,10 +12439,16 @@ mod status_baseline {
                 None,
             ),
             Generated::UpdateFailed => failed(index + 1, None),
-            Generated::Revert(choice) => earlier_region(*choice, index)
-                .map_or(OplogEntry::Interrupted { timestamp }, |region| {
-                    OplogEntry::revert(region, ComponentRevision::INITIAL)
-                }),
+            Generated::Revert(choice) => earlier_region(*choice, index).map_or(
+                OplogEntry::Interrupted { timestamp },
+                |region| {
+                    OplogEntry::revert(
+                        region,
+                        ComponentRevision::INITIAL,
+                        Box::new(golem_common::model::caller::Caller::anonymous()),
+                    )
+                },
+            ),
             Generated::StreamSessionPrepared => {
                 let mut key = crate::durable_host::durable_stream::tests::identity().invocation;
                 key.idempotency_key = InvocationId(Uuid::new_v4());
@@ -12781,6 +12840,7 @@ fn retained_test_case() -> TestCase {
                     end: OplogIndex::from_u64(2),
                 },
                 ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
             ),
             |status| status,
         )
@@ -12792,6 +12852,7 @@ fn retained_test_case() -> TestCase {
                     end: OplogIndex::from_u64(4),
                 },
                 ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
             ),
             |status| status,
         )

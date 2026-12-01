@@ -25,10 +25,13 @@ use golem_common::model::InterruptKind;
 use golem_common::model::agent::{AgentMode, ParsedAgentKey};
 use golem_common::model::agent::{ResolvedRevert, RevertWorkerTarget};
 use golem_common::model::component::{ComponentRevision, PluginPriority};
-use golem_common::model::oplog::{OplogEntry, OplogErrorKind, OplogIndex};
+use golem_common::model::oplog::{
+    CancelInvocationControl, ControlAction, OplogEntry, OplogErrorKind, OplogIndex, ResumeControl,
+};
 use golem_common::model::{
     AgentFingerprint, AgentStatus, OwnedAgentId, PendingUpdateKind, Timestamp,
 };
+use golem_schema::Empty;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use tracing::{debug, info, warn};
 
@@ -60,6 +63,48 @@ enum UpdateDecision {
     Queue,
     QueueAndStart,
     QueueAndRestart,
+}
+
+/// A management control that the guard decides under the instance lock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ManagementControl {
+    Interrupt { recover_immediately: bool },
+    Resume { force: bool },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ManagementDecision {
+    Interrupt(InterruptDecision),
+    Resume(ResumeDecision),
+    /// The shell is retiring, claimed by a revert or a retirement. Record nothing on it, wait for
+    /// the claim to end, and decide again on the shell that replaces it.
+    Superseded,
+}
+
+/// Decides a management control on one shell. A lost shard comes first and is the routing miss
+/// that sends the caller to the shard's new owner; a retiring shell is `Superseded`; otherwise
+/// the status decides.
+fn management_decision(
+    control: ManagementControl,
+    status: &AgentStatus,
+    last_error_kind: Option<OplogErrorKind>,
+    retiring: bool,
+    lost_shard: bool,
+) -> Result<ManagementDecision, WorkerExecutorError> {
+    if lost_shard {
+        return Err(WorkerExecutorError::ShardingNotReady);
+    }
+    if retiring {
+        return Ok(ManagementDecision::Superseded);
+    }
+    Ok(match control {
+        ManagementControl::Interrupt {
+            recover_immediately,
+        } => ManagementDecision::Interrupt(interrupt_decision(status, recover_immediately)),
+        ManagementControl::Resume { force } => {
+            ManagementDecision::Resume(resume_decision(status, last_error_kind, force))
+        }
+    })
 }
 
 fn interrupt_decision(status: &AgentStatus, recover_immediately: bool) -> InterruptDecision {
@@ -202,113 +247,307 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
     }
 
+    /// Interrupts the agent, or restarts it as after a crash with `recover_immediately`.
+    ///
+    /// The decision, the `Control` that records `requester`, and the claim of the effect happen
+    /// in one hold of the instance lock, which a revert also holds when it claims the shell. A
+    /// request that finds the shell retiring records nothing on it, waits for the claim that
+    /// retired it, and is decided again on the shell that replaced it.
     pub async fn interrupt<T>(
         deps: &T,
         owned_agent_id: &OwnedAgentId,
         recover_immediately: bool,
         expected_fingerprint: Option<AgentFingerprint>,
+        requester: Caller,
     ) -> Result<(), WorkerExecutorError>
     where
         T: HasAll<Ctx> + Send + Sync + Clone + 'static,
     {
-        let worker = match Self::get_existing_suspended(deps, owned_agent_id).await {
+        let control = ManagementControl::Interrupt {
+            recover_immediately,
+        };
+        let action = if recover_immediately {
+            ControlAction::SimulateCrash(Empty {})
+        } else {
+            ControlAction::Interrupt(Empty {})
+        };
+        let mut worker = match Self::get_existing_suspended(deps, owned_agent_id).await {
             Ok(worker) => worker,
             Err(WorkerExecutorError::AgentNotFound { .. }) => return Ok(()),
             Err(error) => return Err(error),
         };
-        worker
-            .ensure_management_fingerprint(expected_fingerprint)
-            .await?;
-        // A running deletion that already stopped the state actor answers as a missing agent.
-        let metadata = match worker.try_get_latest_worker_metadata().await {
-            Err(_) if worker.answers_as_deleted().await => return Ok(()),
-            metadata => metadata?,
-        };
-        // A deletion that failed before it removed the durable state keeps the agent, and is
-        // refused. A running deletion, or one past that stage, answers as a missing agent below;
-        // a lost shard keeps the routing miss that the read above or the retirement below gives.
-        if !worker.retired_for_lost_shard()
-            && worker.deletion_owns_retirement().await
-            && !worker.answers_as_deleted().await
-        {
-            return Err(WorkerExecutorError::invalid_request(
-                "Worker is being deleted",
-            ));
-        }
-
-        let decision = interrupt_decision(&metadata.last_known_status.status, recover_immediately);
-        if decision == InterruptDecision::Ignore {
-            match metadata.last_known_status.status {
-                AgentStatus::Exited => warn!("Attempted interrupting worker which already exited"),
-                AgentStatus::Idle => warn!("Attempted interrupting worker which is idle"),
-                AgentStatus::Failed => warn!("Attempted interrupting worker which is failed"),
-                AgentStatus::Interrupted => {
-                    warn!("Attempted interrupting worker which is already interrupted")
-                }
-                AgentStatus::Sandboxed => warn!("Attempted interrupting a sandboxed worker"),
-                _ => unreachable!(),
-            }
-            return Ok(());
-        }
-
-        if decision == InterruptDecision::Interrupt {
-            match metadata.last_known_status.status {
-                AgentStatus::Suspended => debug!("Marking suspended worker as interrupted"),
-                AgentStatus::Retrying => {
-                    debug!("Marking worker scheduled to be retried as interrupted")
-                }
-                _ => {}
-            }
-        }
-
-        let interrupt_kind = match decision {
-            InterruptDecision::Interrupt => InterruptKind::Interrupt(Timestamp::now_utc()),
-            InterruptDecision::Restart => InterruptKind::Restart,
-            InterruptDecision::Ignore => unreachable!(),
-        };
-        if decision == InterruptDecision::Interrupt {
+        loop {
             worker
-                .interrupt_and_retire(interrupt_kind, RetirementReason::Requested)
+                .ensure_management_fingerprint(expected_fingerprint)
                 .await?;
-        } else if let Some(mut await_interruption) = worker.set_interrupting(interrupt_kind).await?
-        {
-            await_interruption.recv().await.unwrap();
+            // A running deletion that already stopped the state actor answers as a missing agent.
+            if let Err(error) = worker.try_get_latest_worker_metadata().await {
+                return if worker.answers_as_deleted().await {
+                    Ok(())
+                } else {
+                    Err(error)
+                };
+            }
+            // A deletion that failed before it removed the durable state keeps the agent, and is
+            // refused. A running deletion, or one past that stage, answers as a missing agent
+            // below; a lost shard keeps the routing miss that the guard gives.
+            if !worker.retired_for_lost_shard()
+                && worker.deletion_owns_retirement().await
+                && !worker.answers_as_deleted().await
+            {
+                return Err(WorkerExecutorError::invalid_request(
+                    "Worker is being deleted",
+                ));
+            }
+
+            let instance_guard = worker.lock_non_stopping_worker().await;
+            let status = match worker.state_actor.try_status().await {
+                Ok(status) => status,
+                Err(error) => {
+                    drop(instance_guard);
+                    if worker.answers_as_deleted().await {
+                        return Ok(());
+                    }
+                    return Err(worker.status_read_error(error).await);
+                }
+            };
+            let decision = management_decision(
+                control,
+                &status.status,
+                status.last_error_kind,
+                worker.owner_retirement_requested.is_cancelled(),
+                worker.retired_for_lost_shard(),
+            )?;
+            match decision {
+                ManagementDecision::Superseded => {
+                    drop(instance_guard);
+                    worker = match worker.next_shell(deps, &action).await {
+                        Ok(next) => next,
+                        Err(WorkerExecutorError::AgentNotFound { .. }) => return Ok(()),
+                        Err(error) => return Err(error),
+                    };
+                }
+                ManagementDecision::Interrupt(InterruptDecision::Ignore) => {
+                    match status.status {
+                        AgentStatus::Exited => {
+                            warn!("Attempted interrupting worker which already exited")
+                        }
+                        AgentStatus::Idle => warn!("Attempted interrupting worker which is idle"),
+                        AgentStatus::Failed => {
+                            warn!("Attempted interrupting worker which is failed")
+                        }
+                        AgentStatus::Interrupted => {
+                            warn!("Attempted interrupting worker which is already interrupted")
+                        }
+                        AgentStatus::Sandboxed => {
+                            warn!("Attempted interrupting a sandboxed worker")
+                        }
+                        _ => unreachable!(),
+                    }
+                    return Ok(());
+                }
+                ManagementDecision::Interrupt(InterruptDecision::Interrupt) => {
+                    match status.status {
+                        AgentStatus::Suspended => debug!("Marking suspended worker as interrupted"),
+                        AgentStatus::Retrying => {
+                            debug!("Marking worker scheduled to be retried as interrupted")
+                        }
+                        _ => {}
+                    }
+                    worker
+                        .add_and_commit_oplog_internal(
+                            &instance_guard,
+                            OplogEntry::control(Box::new(requester), action.clone()),
+                            None,
+                        )
+                        .await?;
+                    // The claim: a revert that comes later finds the shell retiring.
+                    let interrupt_kind = InterruptKind::Interrupt(Timestamp::now_utc());
+                    worker.record_retirement(interrupt_kind, RetirementReason::Requested);
+                    drop(instance_guard);
+                    worker.after_control_claim(&action).await;
+                    return worker
+                        .interrupt_and_retire(interrupt_kind, RetirementReason::Requested)
+                        .await;
+                }
+                ManagementDecision::Interrupt(InterruptDecision::Restart) => {
+                    // As `queue_interrupt`: never wait for the interrupt state while holding the
+                    // instance lock. A busy state is decided again from the start.
+                    let Some(mut interrupts) = worker.interrupt_signal.try_lock() else {
+                        drop(instance_guard);
+                        tokio::task::yield_now().await;
+                        continue;
+                    };
+                    worker
+                        .add_and_commit_oplog_internal(
+                            &instance_guard,
+                            OplogEntry::control(Box::new(requester), action.clone()),
+                            None,
+                        )
+                        .await?;
+                    let pending = register_interrupt_request(
+                        &mut interrupts,
+                        &worker.interrupt_establishment_tail,
+                        InterruptKind::Restart,
+                        false,
+                        UnloadRequest::ordinary(UnloadReason::from_interrupt(
+                            InterruptKind::Restart,
+                        )),
+                    );
+                    let was_running = instance_guard.running_runtime().is_some();
+                    drop(interrupts);
+                    drop(instance_guard);
+                    worker.after_control_claim(&action).await;
+                    if let Some(pending) = pending
+                        && let Some(mut await_interruption) = worker
+                            .start_interrupt_establishment(pending, was_running)
+                            .await
+                            .expect("worker interruption establishment task failed")?
+                    {
+                        await_interruption.recv().await.unwrap();
+                    }
+                    return Ok(());
+                }
+                ManagementDecision::Resume(_) => unreachable!("an interrupt decides no resume"),
+            }
         }
-        Ok(())
     }
 
+    /// What a failed status read under the management guard answers, as
+    /// [`Self::try_get_last_known_status`] answers it. Called after the guard is dropped.
+    async fn status_read_error(&self, error: WorkerExecutorError) -> WorkerExecutorError {
+        if self.retired_for_lost_shard() {
+            self.retirement_error()
+        } else if self.deletion_owns_retirement().await {
+            WorkerExecutorError::invalid_request("Worker is being deleted")
+        } else {
+            error
+        }
+    }
+
+    /// The shell that replaces this retiring one, once the claim that retired it has ended: the
+    /// shared stop of a recorded retirement, then a revert's hold of `owner_cleanup`, which it
+    /// keeps until it has removed the shell from `ActiveAgents`. When the cache still gives this
+    /// shell, answers as a retired shell does.
+    async fn next_shell<T>(
+        self: &Arc<Self>,
+        deps: &T,
+        action: &ControlAction,
+    ) -> Result<Arc<Self>, WorkerExecutorError>
+    where
+        T: HasAll<Ctx> + Send + Sync + Clone + 'static,
+    {
+        if let Some(hook) = Ctx::management_control_hook(&self.extra_deps()) {
+            hook.superseded(&self.owned_agent_id, action).await;
+        }
+        if let Some(retirement) = self.owner_retirement.get() {
+            let _ = self
+                .interrupt_and_retire(retirement.kind, RetirementReason::Requested)
+                .await;
+        }
+        drop(self.owner_cleanup.lock().await);
+        let next = Self::get_existing_suspended(deps, &self.owned_agent_id).await?;
+        if Arc::ptr_eq(&next, self) {
+            return Err(self.retirement_error());
+        }
+        Ok(next)
+    }
+
+    async fn after_control_claim(&self, action: &ControlAction) {
+        if let Some(hook) = Ctx::management_control_hook(&self.extra_deps()) {
+            hook.after_control_claim(&self.owned_agent_id, action).await;
+        }
+    }
+
+    /// Resumes the agent. Decided, recorded as a `Control` by `requester`, and started in one
+    /// hold of the instance lock, as [`Self::interrupt`] is.
     pub async fn resume<T>(
         deps: &T,
         owned_agent_id: &OwnedAgentId,
         force: bool,
         expected_fingerprint: Option<AgentFingerprint>,
+        requester: Caller,
     ) -> Result<(), WorkerExecutorError>
     where
         T: HasAll<Ctx> + Send + Sync + Clone + 'static,
     {
-        let worker = Self::get_existing_suspended(deps, owned_agent_id).await?;
-        worker
-            .ensure_management_fingerprint(expected_fingerprint)
-            .await?;
-        worker.ensure_component_agent_ingress("resume")?;
-        let metadata = worker.try_get_latest_worker_metadata().await?;
+        let action = ControlAction::Resume(ResumeControl { force });
+        let mut worker = Self::get_existing_suspended(deps, owned_agent_id).await?;
+        let (worker, status, decision) = loop {
+            worker
+                .ensure_management_fingerprint(expected_fingerprint)
+                .await?;
+            worker.ensure_component_agent_ingress("resume")?;
+            *worker.last_resume_request.lock().await = Timestamp::now_utc();
+            let instance_guard = worker.lock_non_stopping_worker().await;
+            let status = match worker.state_actor.try_status().await {
+                Ok(status) => status,
+                Err(error) => {
+                    drop(instance_guard);
+                    return Err(worker.status_read_error(error).await);
+                }
+            };
+            match management_decision(
+                ManagementControl::Resume { force },
+                &status.status,
+                status.last_error_kind,
+                worker.owner_retirement_requested.is_cancelled(),
+                worker.retired_for_lost_shard(),
+            )? {
+                ManagementDecision::Superseded => {
+                    drop(instance_guard);
+                    worker = worker.next_shell(deps, &action).await?;
+                }
+                ManagementDecision::Resume(
+                    decision @ (ResumeDecision::Start | ResumeDecision::ForceStart),
+                ) => {
+                    match decision {
+                        ResumeDecision::Start => info!(
+                            "Activating {:?} worker {owned_agent_id} due to explicit resume request",
+                            status.status
+                        ),
+                        _ => info!(
+                            "Force activating {:?} worker {owned_agent_id} due to explicit resume request",
+                            status.status
+                        ),
+                    }
+                    // A start that is refused whatever the agent's work records nothing; a
+                    // reconstructed ephemeral agent is never started again.
+                    worker.ensure_may_start(&instance_guard)?;
+                    if let super::WorkerInstance::Inactive(error) = instance_guard.state() {
+                        return Err(error.clone());
+                    }
+                    worker
+                        .add_and_commit_oplog_internal(
+                            &instance_guard,
+                            OplogEntry::control(Box::new(requester), action.clone()),
+                            None,
+                        )
+                        .await?;
+                    Self::start_if_needed_locked(&worker, instance_guard, 0, None).await?;
+                    worker.after_control_claim(&action).await;
+                    return Ok(());
+                }
+                ManagementDecision::Resume(decision) => {
+                    drop(instance_guard);
+                    break (worker, status, decision);
+                }
+                ManagementDecision::Interrupt(_) => unreachable!("a resume decides no interrupt"),
+            }
+        };
 
-        match resume_decision(
-            &metadata.last_known_status.status,
-            metadata.last_known_status.last_error_kind,
-            force,
-        ) {
+        match decision {
             ResumeDecision::PreviousFailed => {
                 // An unreadable history gives its read error, not a prior failure.
                 let error_and_retry_count = Ctx::get_last_error_and_retry_count(
                     deps,
                     owned_agent_id,
-                    metadata.agent_mode,
-                    &metadata.last_known_status,
+                    worker.agent_mode(),
+                    &status,
                 )
                 .await?;
                 if let Some(last_error) = error_and_retry_count {
-                    return if metadata.last_known_status.last_error_kind
+                    return if status.last_error_kind
                         == Some(golem_common::model::oplog::OplogErrorKind::Recovery)
                     {
                         Err(WorkerExecutorError::failed_to_resume_worker(
@@ -329,20 +568,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 ))
             }
             ResumeDecision::PreviousExited => Err(WorkerExecutorError::PreviousInvocationExited),
-            decision @ (ResumeDecision::Start | ResumeDecision::ForceStart) => {
-                match decision {
-                    ResumeDecision::Start => info!(
-                        "Activating {:?} worker {owned_agent_id} due to explicit resume request",
-                        metadata.last_known_status.status
-                    ),
-                    ResumeDecision::ForceStart => info!(
-                        "Force activating {:?} worker {owned_agent_id} due to explicit resume request",
-                        metadata.last_known_status.status
-                    ),
-                    _ => unreachable!(),
-                }
-                Self::start_if_needed(worker).await?;
-                Ok(())
+            ResumeDecision::Start | ResumeDecision::ForceStart => {
+                unreachable!("a start is recorded and started under the guard")
             }
             ResumeDecision::Reject => Err(WorkerExecutorError::invalid_request(format!(
                 "Worker {agent_id} is not suspended, interrupted, idle, or retrying",
@@ -516,6 +743,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         target: RevertWorkerTarget,
         resolved_revert: Option<ResolvedRevert>,
         expected_fingerprint: Option<AgentFingerprint>,
+        requester: Caller,
     ) -> Result<(), WorkerExecutorError>
     where
         T: HasAll<Ctx> + Send + Sync + Clone + 'static,
@@ -525,7 +753,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .ensure_management_fingerprint(expected_fingerprint)
             .await?;
         worker.ensure_component_agent_ingress("revert")?;
-        worker.revert_internal(target, resolved_revert).await
+        worker
+            .revert_internal(target, resolved_revert, requester)
+            .await
     }
 
     pub async fn resolve_revert_last_invocations<T>(
@@ -577,6 +807,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         owned_agent_id: &OwnedAgentId,
         plugin_priority: PluginPriority,
         expected_fingerprint: Option<AgentFingerprint>,
+        requester: Caller,
     ) -> Result<(), WorkerExecutorError>
     where
         T: HasAll<Ctx> + Send + Sync + Clone + 'static,
@@ -587,6 +818,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             plugin_priority,
             true,
             expected_fingerprint,
+            requester,
         )
         .await
     }
@@ -596,6 +828,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         owned_agent_id: &OwnedAgentId,
         plugin_priority: PluginPriority,
         expected_fingerprint: Option<AgentFingerprint>,
+        requester: Caller,
     ) -> Result<(), WorkerExecutorError>
     where
         T: HasAll<Ctx> + Send + Sync + Clone + 'static,
@@ -606,6 +839,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             plugin_priority,
             false,
             expected_fingerprint,
+            requester,
         )
         .await
     }
@@ -616,6 +850,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         plugin_priority: PluginPriority,
         activate: bool,
         expected_fingerprint: Option<AgentFingerprint>,
+        requester: Caller,
     ) -> Result<(), WorkerExecutorError>
     where
         T: HasAll<Ctx> + Send + Sync + Clone + 'static,
@@ -667,9 +902,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
 
         if activate {
-            worker.activate_plugin_internal(installation_id).await
+            worker
+                .activate_plugin_internal(installation_id, requester)
+                .await
         } else {
-            worker.deactivate_plugin_internal(installation_id).await
+            worker
+                .deactivate_plugin_internal(installation_id, requester)
+                .await
         }
     }
 }
@@ -749,6 +988,111 @@ mod tests {
             })),
         });
         assert!(has_duplicate_pending_update(&status, target_revision));
+    }
+
+    /// A lost shard is the routing miss for every control and status, also on a retiring shell;
+    /// a retiring shell is superseded for every control and status, `Running` too; otherwise the
+    /// status decides as the interrupt and resume policies do.
+    #[test]
+    fn management_decision_covers_every_control_status_and_claim() {
+        use InterruptDecision as I;
+        use ManagementDecision as M;
+        use ResumeDecision as R;
+        let controls = [
+            ManagementControl::Interrupt {
+                recover_immediately: false,
+            },
+            ManagementControl::Interrupt {
+                recover_immediately: true,
+            },
+            ManagementControl::Resume { force: false },
+            ManagementControl::Resume { force: true },
+        ];
+        // One row per status, in the order of `STATUSES`; one column per control, in the order
+        // of `controls`. The last error is a recovery error, so a forced resume of a failed agent
+        // starts it.
+        let free: [[ManagementDecision; 4]; 8] = [
+            [
+                M::Interrupt(I::Interrupt),
+                M::Interrupt(I::Restart),
+                M::Resume(R::Reject),
+                M::Resume(R::ForceStart),
+            ],
+            [
+                M::Interrupt(I::Ignore),
+                M::Interrupt(I::Ignore),
+                M::Resume(R::Start),
+                M::Resume(R::Start),
+            ],
+            [
+                M::Interrupt(I::Interrupt),
+                M::Interrupt(I::Restart),
+                M::Resume(R::Start),
+                M::Resume(R::Start),
+            ],
+            [
+                M::Interrupt(I::Ignore),
+                M::Interrupt(I::Ignore),
+                M::Resume(R::Start),
+                M::Resume(R::Start),
+            ],
+            [
+                M::Interrupt(I::Interrupt),
+                M::Interrupt(I::Restart),
+                M::Resume(R::Start),
+                M::Resume(R::Start),
+            ],
+            [
+                M::Interrupt(I::Ignore),
+                M::Interrupt(I::Ignore),
+                M::Resume(R::PreviousFailed),
+                M::Resume(R::ForceStart),
+            ],
+            [
+                M::Interrupt(I::Ignore),
+                M::Interrupt(I::Ignore),
+                M::Resume(R::PreviousExited),
+                M::Resume(R::PreviousExited),
+            ],
+            [
+                M::Interrupt(I::Ignore),
+                M::Interrupt(I::Ignore),
+                M::Resume(R::Reject),
+                M::Resume(R::Reject),
+            ],
+        ];
+        for (status, row) in STATUSES.iter().zip(free) {
+            for (control, expected) in controls.into_iter().zip(row) {
+                let decide = |retiring, lost_shard| {
+                    management_decision(
+                        control,
+                        status,
+                        Some(OplogErrorKind::Recovery),
+                        retiring,
+                        lost_shard,
+                    )
+                };
+                assert_eq!(
+                    decide(false, false).ok(),
+                    Some(expected),
+                    "{status:?} {control:?}"
+                );
+                assert_eq!(
+                    decide(true, false).ok(),
+                    Some(M::Superseded),
+                    "{status:?} {control:?}"
+                );
+                for retiring in [false, true] {
+                    assert!(
+                        matches!(
+                            decide(retiring, true),
+                            Err(WorkerExecutorError::ShardingNotReady)
+                        ),
+                        "{status:?} {control:?} retiring {retiring}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1089,6 +1433,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub(in crate::worker) async fn activate_plugin_internal(
         &self,
         installation_id: PluginInstallationId,
+        requester: Caller,
     ) -> Result<(), WorkerExecutorError> {
         let instance_guard = self.lock_non_stopping_worker().await;
 
@@ -1102,7 +1447,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         // the read-only cache epoch.
         self.add_and_commit_oplog_internal(
             &instance_guard,
-            OplogEntry::activate_plugin(installation_id),
+            OplogEntry::activate_plugin(installation_id, Box::new(requester)),
             Some(WorkerCommand::WorkAvailable),
         )
         .await?;
@@ -1113,6 +1458,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub(in crate::worker) async fn deactivate_plugin_internal(
         &self,
         installation_id: PluginInstallationId,
+        requester: Caller,
     ) -> Result<(), WorkerExecutorError> {
         let instance_guard = self.lock_non_stopping_worker().await;
 
@@ -1126,7 +1472,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         // the read-only cache epoch.
         self.add_and_commit_oplog_internal(
             &instance_guard,
-            OplogEntry::deactivate_plugin(installation_id),
+            OplogEntry::deactivate_plugin(installation_id, Box::new(requester)),
             Some(WorkerCommand::WorkAvailable),
         )
         .await?;
@@ -1143,6 +1489,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         self: &Arc<Self>,
         target: RevertWorkerTarget,
         resolved_revert: Option<ResolvedRevert>,
+        requester: Caller,
     ) -> Result<(), WorkerExecutorError> {
         self.ensure_component_agent_ingress("revert")?;
         match target {
@@ -1152,7 +1499,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         "Resolved revert must only be supplied for a count-based revert",
                     ));
                 }
-                self.revert_to_last_oplog_index(target.last_oplog_index, None)
+                self.revert_to_last_oplog_index(target.last_oplog_index, None, requester)
                     .await
             }
             RevertWorkerTarget::RevertLastInvocations(target) => {
@@ -1164,6 +1511,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 self.revert_to_last_oplog_index(
                     resolved_revert.last_oplog_index,
                     Some(target.number_of_invocations),
+                    requester,
                 )
                 .await
             }
@@ -1218,9 +1566,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// Cancels an invocation that has not started. The decision is taken under the instance
     /// lock, so a start that wins the race is reported as `Running`, never as a cancel. Waiters
     /// of a withdrawn invocation are woken with `InvocationCancelled`.
+    /// `requester` is who asked for the cancel; with one, a withdrawal is recorded as its
+    /// `Control`. Internal cleanup passes none.
     pub async fn cancel_invocation(
         &self,
         idempotency_key: InvocationId,
+        requester: Option<&Caller>,
     ) -> Result<CancelInvocationOutcome, WorkerExecutorError> {
         let instance_guard = self.lock_non_stopping_worker().await;
 
@@ -1250,7 +1601,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
 
         let withdrawn = self
-            .withdraw_pending_invocation(&instance_guard, &status, idempotency_key)
+            .withdraw_pending_invocation(&instance_guard, &status, idempotency_key, requester)
             .await?;
 
         drop(instance_guard);
@@ -1276,7 +1627,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .iter()
             .any(|pending| pending.has_idempotency_key(&idempotency_key))
         {
-            self.withdraw_pending_invocation(&instance_guard, &status, idempotency_key)
+            self.withdraw_pending_invocation(&instance_guard, &status, idempotency_key, None)
                 .await?;
         }
         Ok(())
@@ -1299,15 +1650,29 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// Withdraws validated pending work while its instance is locked against starting. A scheduled
     /// method on a never-started ephemeral target also owns the constructor reservation. Returns
     /// the withdrawn keys, after their cancellation is committed.
+    ///
+    /// With a `requester`, the withdrawal is a cancel that someone asked for: its `Control` comes
+    /// first, in the same commit as every cancellation the withdrawal causes, so no oplog prefix
+    /// holds a cancellation without its requester.
     async fn withdraw_pending_invocation(
         &self,
         instance_guard: &tokio::sync::MutexGuard<'_, WorkerLifecycle>,
         status: &AgentStatusRecord,
         idempotency_key: InvocationId,
+        requester: Option<&Caller>,
     ) -> Result<Vec<InvocationId>, WorkerExecutorError> {
         let initialization_key =
             InvocationId::constructor(self.initial_worker_metadata.fingerprint);
         let mut withdrawn = Vec::new();
+        if let Some(requester) = requester {
+            self.add_to_oplog(OplogEntry::control(
+                Box::new(requester.clone()),
+                ControlAction::CancelInvocation(CancelInvocationControl {
+                    invocation_id: idempotency_key,
+                }),
+            ))
+            .await?;
+        }
         if self.agent_mode() == AgentMode::Ephemeral
             && !status.ephemeral_execution_begun
             && status.pending_invocations.iter().any(|pending| {
@@ -1335,6 +1700,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         self: &Arc<Self>,
         last_oplog_index: OplogIndex,
         number_of_invocations: Option<u64>,
+        requester: Caller,
     ) -> Result<(), WorkerExecutorError> {
         if last_oplog_index == OplogIndex::NONE {
             return Err(WorkerExecutorError::invalid_request(
@@ -1358,13 +1724,22 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     "Cannot revert a deleting worker",
                 ));
             }
-            if *cleanup != OwnerCleanupState::PreRemoval
-                || !worker.is_current_cached_owner().await
-                || worker.owner_retirement_requested.is_cancelled()
+            if *cleanup != OwnerCleanupState::PreRemoval || !worker.is_current_cached_owner().await
             {
                 return Err(WorkerExecutorError::runtime("Worker owner is retiring"));
             }
-            worker.owner_retirement_requested.cancel();
+            // The claim is made under the instance lock, which the management guard holds from
+            // its decision to its own claim, so a control is wholly before or after this claim.
+            {
+                let _instance_guard = worker.lock_non_stopping_worker().await;
+                if worker.owner_retirement_requested.is_cancelled() {
+                    return Err(WorkerExecutorError::runtime("Worker owner is retiring"));
+                }
+                worker.owner_retirement_requested.cancel();
+            }
+            if let Some(hook) = Ctx::management_control_hook(&worker.extra_deps()) {
+                hook.after_revert_claim(&worker.owned_agent_id).await;
+            }
             worker.set_interrupting(InterruptKind::Restart).await?;
             worker.durable_stream_producer.fence();
             let forwarding = downcast_oplog::<ForwardingOplog>(&worker.oplog);
@@ -1399,7 +1774,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
             let instance_guard = worker.lock_non_stopping_worker().await;
             let result = worker
-                .append_revert(last_oplog_index, number_of_invocations)
+                .append_revert(last_oplog_index, number_of_invocations, requester)
                 .await;
             drop(instance_guard);
 
@@ -1432,7 +1807,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         &self,
         last_oplog_index: OplogIndex,
         number_of_invocations: Option<u64>,
+        requester: Caller,
     ) -> Result<Box<[FilesystemSnapshotName]>, WorkerExecutorError> {
+        let requester = Box::new(requester);
         use crate::services::oplog::DurableStreamOplogRecord;
 
         let region_end = self.oplog.current_oplog_index().await;
@@ -1571,7 +1948,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             let mut prospective_entries = entries;
             prospective_entries.insert(
                 region_end.next(),
-                OplogEntry::revert(dropped_region.clone(), restored_revision),
+                OplogEntry::revert(dropped_region.clone(), restored_revision, requester.clone()),
             );
             let prospective_deleted = crate::worker::status::deleted_regions(
                 last_known_status.deleted_regions.clone(),
@@ -1647,6 +2024,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     DurableStreamOplogRecord::InlineEntry(OplogEntry::revert(
                         dropped_region.clone(),
                         restored_revision,
+                        requester,
                     )),
                     DurableStreamOplogRecord::Session(
                         None,
@@ -1688,6 +2066,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 self.add_to_oplog(OplogEntry::revert(
                     dropped_region.clone(),
                     restored_revision,
+                    requester,
                 ))
                 .await?;
             }

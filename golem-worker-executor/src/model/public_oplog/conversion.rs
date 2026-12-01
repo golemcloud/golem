@@ -941,6 +941,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
             OplogEntry::ActivatePlugin {
                 timestamp,
                 installation_id,
+                requester,
             } => {
                 let metadata = components
                     .get_metadata(owner_component_id, Some(component_revision))
@@ -962,11 +963,13 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 Ok(PublicOplogEntry::ActivatePlugin(ActivatePluginParams {
                     timestamp,
                     plugin: desc,
+                    requester: PublicCaller::new(&requester, claims),
                 }))
             }
             OplogEntry::DeactivatePlugin {
                 timestamp,
                 installation_id,
+                requester,
             } => {
                 let metadata = components
                     .get_metadata(owner_component_id, Some(component_revision))
@@ -988,16 +991,28 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 Ok(PublicOplogEntry::DeactivatePlugin(DeactivatePluginParams {
                     timestamp,
                     plugin: desc,
+                    requester: PublicCaller::new(&requester, claims),
                 }))
             }
             OplogEntry::Revert {
                 timestamp,
                 dropped_region,
                 restored_revision,
+                requester,
             } => Ok(PublicOplogEntry::Revert(RevertParams {
                 timestamp,
                 dropped_region,
                 restored_revision,
+                requester: PublicCaller::new(&requester, claims),
+            })),
+            OplogEntry::Control {
+                timestamp,
+                requester,
+                action,
+            } => Ok(PublicOplogEntry::Control(ControlParams {
+                timestamp,
+                requester: PublicCaller::new(&requester, claims),
+                action,
             })),
             OplogEntry::CancelPendingInvocation {
                 timestamp,

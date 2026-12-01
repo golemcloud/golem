@@ -364,6 +364,7 @@ fn without_installation_parameters(mut entry: PublicOplogEntry) -> PublicOplogEn
         | PublicOplogEntry::BeginRemoteTransaction(_)
         | PublicOplogEntry::CancelPendingInvocation(_)
         | PublicOplogEntry::Cancelled(_)
+        | PublicOplogEntry::Control(_)
         | PublicOplogEntry::CardDerived(_)
         | PublicOplogEntry::CardEventQueued(_)
         | PublicOplogEntry::CardExpired(_)
@@ -1274,10 +1275,18 @@ mod tests {
             PublicOplogEntry::ActivatePlugin(ActivatePluginParams {
                 timestamp,
                 plugin: q.clone(),
+                requester: golem_common::base_model::caller::PublicCaller::new(
+                    &golem_common::model::caller::Caller::anonymous(),
+                    ClaimVisibility::Hidden,
+                ),
             }),
             PublicOplogEntry::DeactivatePlugin(DeactivatePluginParams {
                 timestamp,
                 plugin: q.clone(),
+                requester: golem_common::base_model::caller::PublicCaller::new(
+                    &golem_common::model::caller::Caller::anonymous(),
+                    ClaimVisibility::Hidden,
+                ),
             }),
             PublicOplogEntry::OplogProcessorCheckpoint(OplogProcessorCheckpointParams {
                 timestamp,

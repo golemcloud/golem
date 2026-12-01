@@ -143,6 +143,37 @@ pub(super) fn requester_from_wit(
         .map_err(|error| format!("requester does not decode: {error}"))
 }
 
+/// The WIT form of a control's action, which the raw and the public entries share.
+pub(super) fn control_action_to_wit(
+    action: golem_common::model::oplog::ControlAction,
+) -> oplog::ControlAction {
+    use golem_common::model::oplog::ControlAction;
+    match action {
+        ControlAction::Interrupt(_) => oplog::ControlAction::Interrupt,
+        ControlAction::SimulateCrash(_) => oplog::ControlAction::SimulateCrash,
+        ControlAction::Resume(resume) => oplog::ControlAction::Resume(resume.force),
+        ControlAction::CancelInvocation(cancel) => {
+            oplog::ControlAction::CancelInvocation(cancel.invocation_id.0.into())
+        }
+    }
+}
+
+pub(super) fn control_action_from_wit(
+    action: oplog::ControlAction,
+) -> golem_common::model::oplog::ControlAction {
+    use golem_common::model::oplog::{CancelInvocationControl, ControlAction, ResumeControl};
+    match action {
+        oplog::ControlAction::Interrupt => ControlAction::Interrupt(Empty {}),
+        oplog::ControlAction::SimulateCrash => ControlAction::SimulateCrash(Empty {}),
+        oplog::ControlAction::Resume(force) => ControlAction::Resume(ResumeControl { force }),
+        oplog::ControlAction::CancelInvocation(invocation_id) => {
+            ControlAction::CancelInvocation(CancelInvocationControl {
+                invocation_id: uuid::Uuid::from(invocation_id).into(),
+            })
+        }
+    }
+}
+
 fn drain_owned_handles<
     D: QuotaTokenHandleDropper
         + SecretHandleDropper

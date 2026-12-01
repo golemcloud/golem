@@ -841,18 +841,25 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
             OplogEntry::Restart { .. } => Entry::Restart(RawTimestampOnly {}),
             OplogEntry::Resumed { .. } => Entry::Resumed(RawTimestampOnly {}),
             OplogEntry::ActivatePlugin {
-                installation_id, ..
+                installation_id,
+                requester,
+                ..
             } => Entry::ActivatePlugin(RawActivatePluginParameters {
                 installation_id: Some(installation_id.into()),
+                requester: Some((*requester).into()),
             }),
             OplogEntry::DeactivatePlugin {
-                installation_id, ..
+                installation_id,
+                requester,
+                ..
             } => Entry::DeactivatePlugin(RawDeactivatePluginParameters {
                 installation_id: Some(installation_id.into()),
+                requester: Some((*requester).into()),
             }),
             OplogEntry::Revert {
                 dropped_region,
                 restored_revision,
+                requester,
                 ..
             } => Entry::Revert(RawRevertParameters {
                 dropped_region: Some(RawOplogRegion {
@@ -860,6 +867,13 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                     end: dropped_region.end.into(),
                 }),
                 restored_revision: restored_revision.into(),
+                requester: Some((*requester).into()),
+            }),
+            OplogEntry::Control {
+                requester, action, ..
+            } => Entry::Control(golem_api_grpc::proto::golem::worker::RawControlParameters {
+                requester: Some((*requester).into()),
+                action: Some(super::public::control_action_to_proto(&action)),
             }),
             OplogEntry::CancelPendingInvocation { invocation_id, .. } => {
                 Entry::CancelPendingInvocation(RawCancelPendingInvocationParameters {
@@ -1595,6 +1609,11 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                 Ok(OplogEntry::ActivatePlugin {
                     timestamp,
                     installation_id,
+                    requester: Box::new(
+                        p.requester
+                            .ok_or("Missing activation requester")?
+                            .try_into()?,
+                    ),
                 })
             }
             Entry::DeactivatePlugin(p) => {
@@ -1605,6 +1624,11 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                 Ok(OplogEntry::DeactivatePlugin {
                     timestamp,
                     installation_id,
+                    requester: Box::new(
+                        p.requester
+                            .ok_or("Missing deactivation requester")?
+                            .try_into()?,
+                    ),
                 })
             }
             Entry::Revert(p) => {
@@ -1616,8 +1640,14 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                         end: OplogIndex::from_u64(region.end),
                     },
                     restored_revision: p.restored_revision.try_into()?,
+                    requester: Box::new(p.requester.ok_or("Missing revert requester")?.try_into()?),
                 })
             }
+            Entry::Control(p) => Ok(OplogEntry::Control {
+                timestamp,
+                requester: Box::new(p.requester.ok_or("Missing control requester")?.try_into()?),
+                action: super::public::control_action_from_proto(p.action)?,
+            }),
             Entry::CancelPendingInvocation(p) => {
                 let invocation_id = p.invocation_id.ok_or("Missing invocation_id")?.into();
                 Ok(OplogEntry::CancelPendingInvocation {

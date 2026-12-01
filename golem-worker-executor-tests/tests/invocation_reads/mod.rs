@@ -876,7 +876,7 @@ async fn invocations_are_read_by_id_and_listed_in_pages(
         .schedule_invocation(invocation(&cancelled), due)
         .await?;
     assert_eq!(
-        worker.cancel_invocation(cancelled).await?,
+        worker.cancel_invocation(cancelled, None).await?,
         CancelInvocationOutcome::Withdrawn
     );
     let scheduled = InvocationId(uuid::Uuid::new_v4());

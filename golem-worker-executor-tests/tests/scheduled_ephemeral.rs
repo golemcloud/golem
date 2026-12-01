@@ -50,7 +50,7 @@ use golem_worker_executor::storage::scheduler::{ClaimedScheduledAction, Schedule
 use golem_worker_executor::worker::target::ResolvedTarget;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
-    WorkerExecutorTestDependencies, start_with_overrides,
+    WorkerExecutorTestDependencies, callers, start_with_overrides,
 };
 use pretty_assertions::assert_eq;
 use std::sync::{Arc, Mutex};
@@ -673,9 +673,11 @@ async fn cancelled_scheduled_ephemeral_target_case(
         assert!(executor.cancel_invocation(&target, &key).await?);
     } else {
         executor
-            .invoke_and_await_agent(
+            .invoke_and_await_agent_impl(
                 &component,
                 &agent_key!("ScheduledInvocationClient", CLIENT),
+                None,
+                Some(callers::user("https://idp.example", "alice")),
                 "cancel_scheduled",
                 data_value!(),
             )
@@ -710,6 +712,66 @@ async fn cancelled_scheduled_ephemeral_target_case(
     OplogRules::of(&entries)
         .invocation_starts(Count::exactly(0))
         .check();
+
+    // The `Control` of the cancel comes right before both cancellations, which it commits with,
+    // so every prefix that keeps a cancellation also keeps its requester. Of the two resumes,
+    // only the accepted one, before the restart, has a `Control`.
+    let stored = executor
+        .stored_oplog_in_mode(&target.agent_id, AgentMode::Ephemeral)
+        .await;
+    let records = stored
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| match entry {
+            OplogEntry::Control {
+                requester, action, ..
+            } => Some((index, (**requester).clone(), action.clone())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        matches!(
+            records
+                .iter()
+                .map(|(_, _, action)| action.name())
+                .collect::<Vec<_>>()
+                .as_slice(),
+            ["cancel-invocation", "resume"]
+        ),
+        "{records:?}"
+    );
+    let (record, requester, _) = &records[0];
+    assert!(
+        stored[record + 1..record + 3]
+            .iter()
+            .all(|entry| matches!(entry, OplogEntry::CancelPendingInvocation { .. })),
+        "{:?}",
+        &stored[*record..]
+    );
+    if public_cancel {
+        assert_eq!(*requester, executor.requester());
+    } else {
+        // The client agent cancels with its token, in an invocation by alice: alice is the
+        // original requester and the client agent the immediate one.
+        assert!(
+            requester
+                .original
+                .equals(&callers::user("https://idp.example", "alice").original),
+            "{requester:?}"
+        );
+        let client = executor.keyed_agent_id(
+            component.environment_id,
+            &agent_key!("ScheduledInvocationClient", CLIENT),
+        )?;
+        assert!(
+            matches!(
+                &requester.immediate,
+                golem_common::model::caller::Principal::Agent(agent)
+                    if agent.address == client.agent_id
+            ),
+            "{requester:?}"
+        );
+    }
     Ok(())
 }
 
@@ -757,7 +819,7 @@ async fn scheduled_ephemeral_cancellation_behind_its_start_cancels_nothing(
         .await
         .expect("the starting target must be active")
         .primary();
-    let mut cancellation = Box::pin(worker.cancel_invocation(key));
+    let mut cancellation = Box::pin(worker.cancel_invocation(key, None));
     assert!(futures::poll!(&mut cancellation).is_pending());
     drop(restart);
     assert_ne!(

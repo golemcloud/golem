@@ -480,6 +480,16 @@ impl WorkerInterruptState {
                 true
             }
             Self::TerminalClaimed => false,
+            // An accepted management interrupt replaces a pending internal suspension, so the
+            // stop records `Interrupted` and the agent stays interrupted. Every other pending
+            // terminal refuses a new one.
+            Self::Pending(current)
+                if matches!(current.kind, InterruptKind::Suspend(_))
+                    && matches!(interrupt.kind, InterruptKind::Interrupt(_)) =>
+            {
+                *self = Self::Pending(interrupt);
+                true
+            }
             Self::Pending(current) if current.is_terminal() => false,
             Self::Pending(current) => {
                 if matches!(interrupt.kind, InterruptKind::Restart) {

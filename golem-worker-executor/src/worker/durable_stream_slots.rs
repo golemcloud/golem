@@ -1610,7 +1610,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .await?;
             // The method may count as started before its session is prepared, as on an ephemeral
             // target whose execution began; its streams then stay open for it.
-            if self.cancel_invocation(session_key).await? == super::CancelInvocationOutcome::Running
+            if self.cancel_invocation(session_key, None).await?
+                == super::CancelInvocationOutcome::Running
             {
                 return Err(WorkerExecutorError::CannotCancelRunningInvocation);
             }
