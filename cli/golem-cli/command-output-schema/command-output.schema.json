@@ -7749,7 +7749,6 @@
         { "$ref": "#/definitions/PublicOplogEntrySuspend" },
         { "$ref": "#/definitions/PublicOplogEntryError" },
         { "$ref": "#/definitions/PublicOplogEntryRecoverySucceeded" },
-        { "$ref": "#/definitions/PublicOplogEntryJump" },
         { "$ref": "#/definitions/PublicOplogEntryInterrupted" },
         { "$ref": "#/definitions/PublicOplogEntryExited" },
         { "$ref": "#/definitions/PublicOplogEntryPendingAgentInvocation" },
@@ -7992,12 +7991,6 @@
         "retryAt": { "type": ["string", "null"] },
         "retryingStartIndex": { "type": ["integer", "null"], "minimum": 0 }
       },
-      "additionalProperties": false
-    },
-    "PublicOplogEntryJump": {
-      "type": "object",
-      "required": ["type", "timestamp", "jump"],
-      "properties": { "type": { "const": "Jump" }, "timestamp": { "type": "string" }, "jump": { "$ref": "#/definitions/OplogRegion" } },
       "additionalProperties": false
     },
     "PublicOplogEntryPendingAgentInvocation": {

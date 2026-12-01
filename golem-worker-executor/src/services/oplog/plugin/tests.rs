@@ -2402,7 +2402,7 @@ async fn a_processor_batch_holds_no_user_claims_and_the_stored_oplog_keeps_them(
     // caller that created the agent.
     let other_checkpoint = OplogEntry::OplogProcessorCheckpoint {
         timestamp: Timestamp::now_utc(),
-        plugin_grant_id: EnvironmentPluginGrantId::new(),
+        installation_id: PluginInstallationId::new(),
         source_component_revision: ComponentRevision::INITIAL,
         target_agent_id: AgentId::from_parts(7, 9),
         confirmed_up_to: OplogIndex::NONE,
@@ -2413,11 +2413,11 @@ async fn a_processor_batch_holds_no_user_claims_and_the_stored_oplog_keeps_them(
     let stored = vec![report, update, other_checkpoint];
     assert!(stored.iter().all(holds_claims));
 
-    let grant_id = EnvironmentPluginGrantId::new();
-    let (metadata, status_lock) = test_worker_metadata(HashSet::from([grant_id]));
+    let installation_id = PluginInstallationId::new();
+    let (metadata, status_lock) = test_worker_metadata(HashSet::from([installation_id]));
     let recording_plugin = Arc::new(RecordingOplogProcessorPlugin::new());
     let components: Arc<dyn ComponentService> = Arc::new(
-        FakeComponentService::with_one_oplog_processor_plugin(grant_id),
+        FakeComponentService::with_one_oplog_processor_plugin(installation_id),
     );
     let inner: Arc<dyn Oplog> = Arc::new(InMemoryOplog::new());
     for entry in &stored {
@@ -2439,7 +2439,7 @@ async fn a_processor_batch_holds_no_user_claims_and_the_stored_oplog_keeps_them(
         components,
         inner: inner.clone(),
         plugin_state: HashMap::from([(
-            grant_id,
+            installation_id,
             LivePluginState {
                 target_agent_id: None,
                 confirmed_up_to: OplogIndex::NONE,

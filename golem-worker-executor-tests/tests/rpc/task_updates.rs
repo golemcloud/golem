@@ -165,7 +165,7 @@ async fn task_updates_across_a_restart(
             input: Some(input.try_into().map_err(anyhow::Error::msg)?),
             request_key: Some(
                 InvocationRequestKey::external(
-                    executor.auth_ctx().idempotency_scope(),
+                    executor.idempotency_scope(),
                     Some(&idempotency_key),
                 )
                 .into(),

@@ -1045,6 +1045,8 @@ fn entity_scope_refuses_a_calling_principal_that_is_not_its_owner_agent() {
 /// An oplog processor installation with `value` as its one parameter.
 fn pinned_processor(grant: u128, value: &str) -> InstalledPlugin {
     InstalledPlugin {
+        installation_id: Uuid::from_u128(grant).into(),
+        installation_name: format!("processor-{grant}"),
         environment_plugin_grant_id: Uuid::from_u128(grant).into(),
         priority: PluginPriority(0),
         parameters: BTreeMap::from([("callback-url".to_string(), value.to_string())]),

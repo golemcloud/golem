@@ -112,7 +112,6 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
     case OplogEntry.Suspend(t)                      => s"suspend(${t.seconds})"
     case OplogEntry.Error(p)                        => s"error(${p.kind},${p.error})"
     case OplogEntry.RecoverySucceeded(t)            => s"recovery-succeeded(${t.seconds})"
-    case OplogEntry.Jump(p)                         => s"jump(${p.jump.start})"
     case OplogEntry.Interrupted(t)                  => s"interrupted(${t.seconds})"
     case OplogEntry.Exited(t)                       => s"exited(${t.seconds})"
     case OplogEntry.SetRetryPolicy(p)               => s"set-retry(${p.name})"
@@ -175,7 +174,6 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
       OplogEntry.Error(ErrorParameters(ts, OplogErrorKind.Invocation, Some(invocationUuid), "boom", BigInt(5))),
       OplogEntry.Error(ErrorParameters(ts, OplogErrorKind.Recovery, None, "replay failed", BigInt(5))),
       OplogEntry.RecoverySucceeded(ts),
-      OplogEntry.Jump(JumpParameters(ts, oplogRegion)),
       OplogEntry.SetRetryPolicy(
         SetRetryPolicyParameters(ts, None, "default", 0, """{"nodes":[]}""", """{"nodes":[]}""")
       ),
@@ -272,7 +270,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
   def spec = suite("OplogApiCompileSpec")(
     test("all OplogEntry variants constructed") {
       val distinctTags = allEntries.map(describeEntry).map(_.takeWhile(_ != '(')).distinct
-      assertTrue(distinctTags.size == 42)
+      assertTrue(distinctTags.size == 41)
     },
     test("exhaustive OplogEntry match compiles") {
       allEntries.foreach(e => Predef.assert(describeEntry(e).nonEmpty))

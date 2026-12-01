@@ -363,7 +363,7 @@ struct StatusState<Ctx: WorkerCtx> {
     /// before the actor exists); read lock-free everywhere else.
     last_known_status: Arc<ArcSwap<AgentStatusRecord>>,
     /// Last committed prefix preceding the current invocation. Retained in memory only; repair
-    /// validates it through the same Jump/Revert checks as persisted checkpoint baselines.
+    /// validates it through the same Revert checks as persisted checkpoint baselines.
     invocation_start_status: arc_swap::ArcSwapOption<AgentStatusRecord>,
     /// Whether the published status is detached from the oplog (no longer incrementally
     /// foldable). Written only by this task; read lock-free elsewhere.

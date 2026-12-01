@@ -39,7 +39,6 @@ use golem_common::model::card::{InvocationWalletPin, WalletVersionToken};
 use golem_common::model::component::ComponentId;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::oplog::{AgentError, LogLevel, OplogErrorKind};
-use golem_common::model::regions::OplogRegion;
 use golem_common::model::{AgentFingerprint, AgentMetadata, AgentStatusRecord, OwnedAgentId};
 use golem_common::model::{AgentInvocationPayload, RetryConfig};
 use golem_common::schema::{BinaryValuePayload, FromSchema, IntoTypedSchemaValue, SchemaValue};
@@ -2542,13 +2541,7 @@ async fn create_append_reconciliation_oplog_with_epoch(
             &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
             &owned_agent_id,
             AgentMode::Durable,
-            OplogEntry::jump(
-                None,
-                OplogRegion {
-                    start: OplogIndex::NONE,
-                    end: OplogIndex::NONE,
-                },
-            ),
+            OplogEntry::grow_memory(1),
             make_agent_metadata(agent_id, account_id, environment_id),
             default_last_known_status(),
             default_execution_status(AgentMode::Durable),
@@ -2622,14 +2615,7 @@ async fn lifecycle_reader_blocks_delete_and_late_drop_cannot_remove_replacement(
 
     let mut guard = service.lock_lifecycle(&agent_id).await;
     assert!(!service.exists(&id, AgentMode::Durable).await.unwrap());
-    let replacement_entry = OplogEntry::jump(
-        None,
-        OplogRegion {
-            start: OplogIndex::from_u64(3),
-            end: OplogIndex::from_u64(7),
-        },
-    )
-    .rounded();
+    let replacement_entry = OplogEntry::grow_memory(7).rounded();
     let replacement = service
         .create_fresh(
             &mut guard,
@@ -3015,13 +3001,7 @@ async fn archiving_auto_committed_entries_does_not_consume_explicit_commit_repor
             &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
             &owned_agent_id,
             AgentMode::Durable,
-            OplogEntry::jump(
-                None,
-                OplogRegion {
-                    start: OplogIndex::NONE,
-                    end: OplogIndex::NONE,
-                },
-            ),
+            OplogEntry::grow_memory(1),
             make_agent_metadata(agent_id, account_id, environment_id),
             default_last_known_status(),
             default_execution_status(AgentMode::Durable),
@@ -3497,13 +3477,7 @@ async fn direct_identical_append_conflict_from_second_writer_remains_fatal(_trac
             &mut first_service.lock_lifecycle(&owned_agent_id.agent_id).await,
             &owned_agent_id,
             AgentMode::Durable,
-            OplogEntry::jump(
-                None,
-                OplogRegion {
-                    start: OplogIndex::NONE,
-                    end: OplogIndex::NONE,
-                },
-            ),
+            OplogEntry::grow_memory(1),
             make_agent_metadata(agent_id, account_id, environment_id),
             default_last_known_status(),
             default_execution_status(AgentMode::Durable),
@@ -3736,14 +3710,7 @@ async fn open_add_and_read_back(_tracing: &Tracing) {
         .await
         .unwrap();
 
-    let entry1 = OplogEntry::jump(
-        None,
-        OplogRegion {
-            start: OplogIndex::from_u64(5),
-            end: OplogIndex::from_u64(12),
-        },
-    )
-    .rounded();
+    let entry1 = OplogEntry::grow_memory(12).rounded();
     let entry2 = OplogEntry::suspend().rounded();
     let entry3 = OplogEntry::exited().rounded();
 
@@ -4961,14 +4928,7 @@ async fn open_add_and_read_back_many(_tracing: &Tracing) {
         .await
         .unwrap();
 
-    let entry1 = OplogEntry::jump(
-        None,
-        OplogRegion {
-            start: OplogIndex::from_u64(5),
-            end: OplogIndex::from_u64(12),
-        },
-    )
-    .rounded();
+    let entry1 = OplogEntry::grow_memory(12).rounded();
     let entry2 = OplogEntry::suspend().rounded();
     let entry3 = OplogEntry::exited().rounded();
     let entry4 = OplogEntry::interrupted().rounded();
@@ -5086,14 +5046,7 @@ async fn open_add_and_read_back_ephemeral(_tracing: &Tracing) {
         .await
         .unwrap();
 
-    let entry1 = OplogEntry::jump(
-        None,
-        OplogRegion {
-            start: OplogIndex::from_u64(5),
-            end: OplogIndex::from_u64(12),
-        },
-    )
-    .rounded();
+    let entry1 = OplogEntry::grow_memory(12).rounded();
     let entry2 = OplogEntry::suspend().rounded();
     let entry3 = OplogEntry::exited().rounded();
 
@@ -5186,14 +5139,7 @@ async fn open_add_and_read_back_many_ephemeral(_tracing: &Tracing) {
         .await
         .unwrap();
 
-    let entry1 = OplogEntry::jump(
-        None,
-        OplogRegion {
-            start: OplogIndex::from_u64(5),
-            end: OplogIndex::from_u64(12),
-        },
-    )
-    .rounded();
+    let entry1 = OplogEntry::grow_memory(12).rounded();
     let entry2 = OplogEntry::suspend().rounded();
     let entry3 = OplogEntry::exited().rounded();
     let entry4 = OplogEntry::interrupted().rounded();
@@ -11754,13 +11700,7 @@ async fn concurrent_get_or_open_does_not_cause_unique_key_violation(_tracing: &T
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
             &owned_agent_id,
             AgentMode::Durable,
-            OplogEntry::jump(
-                None,
-                OplogRegion {
-                    start: OplogIndex::from_u64(0),
-                    end: OplogIndex::from_u64(0),
-                },
-            ),
+            OplogEntry::grow_memory(1),
             make_agent_metadata(worker_id, account_id, environment_id),
             default_last_known_status(),
             default_execution_status(AgentMode::Durable),
