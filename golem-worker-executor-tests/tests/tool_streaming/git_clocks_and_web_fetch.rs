@@ -14,15 +14,38 @@
 
 //! The built-in git tool, tool-entity clocks and built-in web-fetch.
 
+use super::support::{
+    CALLER_AGENT_TYPE, ENTITY_INVOKE_FN, RESTART_CALL_TIMEOUT, RustProviderFixture,
+    SUSPEND_CHECK_INTERVAL, ToolCallerFixture, bool_input, is_start_of, merge_deployment,
+    optional_u32, set_filesystem_access, string_input,
+};
 use super::*;
+use base64::Engine as _;
+use golem_common::model::AgentId;
+use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::agent_secret::{
+    AgentSecretId, AgentSecretOwner, AgentSecretRevision, CanonicalAgentSecretPath,
+};
+use golem_common::model::component::ComponentDto;
+use golem_common::schema::SecretValuePayload;
+use golem_common::schema::render::from_json_value;
+use golem_common::schema::tool::Tool;
+use golem_service_base::model::agent_secret::AgentSecret;
+use golem_test_framework::dsl::assert_pending_for;
+use golem_test_framework::oplog::OplogView;
+use golem_worker_executor_test_utils::Teardown;
+use std::fmt::Debug;
+use std::future::Future;
 use test_r::{test, timeout};
+use tokio::sync::Notify;
+use tokio_util::task::AbortOnDropHandle;
 
 async fn invoke_git_tool_success(
     executor: &TestWorkerExecutor,
-    worker_id: &golem_common::model::AgentId,
-    fingerprint: golem_common::model::AgentFingerprint,
-    caller: golem_common::model::caller::Caller,
-    definition: &golem_common::schema::tool::Tool,
+    worker_id: &AgentId,
+    fingerprint: AgentFingerprint,
+    caller: Caller,
+    definition: &Tool,
     command: &str,
     fields: BTreeMap<&str, SchemaValue>,
 ) -> anyhow::Result<Option<SchemaValue>> {
@@ -41,11 +64,11 @@ async fn invoke_git_tool_success(
 
 async fn invoke_git_tool_success_with_key(
     executor: &TestWorkerExecutor,
-    worker_id: &golem_common::model::AgentId,
-    fingerprint: golem_common::model::AgentFingerprint,
+    worker_id: &AgentId,
+    fingerprint: AgentFingerprint,
     idempotency_key: IdempotencyKey,
-    caller: golem_common::model::caller::Caller,
-    definition: &golem_common::schema::tool::Tool,
+    caller: Caller,
+    definition: &Tool,
     command: &str,
     mut fields: BTreeMap<&str, SchemaValue>,
 ) -> anyhow::Result<Option<SchemaValue>> {
@@ -88,10 +111,10 @@ async fn invoke_git_tool_success_with_key(
 /// Runs git from a command line, parsed the way the CLI and the bash tool parse it.
 async fn invoke_git_tool_argv_success(
     executor: &TestWorkerExecutor,
-    worker_id: &golem_common::model::AgentId,
-    fingerprint: golem_common::model::AgentFingerprint,
-    caller: golem_common::model::caller::Caller,
-    definition: &golem_common::schema::tool::Tool,
+    worker_id: &AgentId,
+    fingerprint: AgentFingerprint,
+    caller: Caller,
+    definition: &Tool,
     args: &[&str],
 ) -> anyhow::Result<Option<SchemaValue>> {
     let command_line = args.join(" ");
@@ -119,10 +142,10 @@ async fn invoke_git_tool_argv_success(
 
 async fn invoke_git_tool_input(
     executor: &TestWorkerExecutor,
-    worker_id: &golem_common::model::AgentId,
-    fingerprint: golem_common::model::AgentFingerprint,
+    worker_id: &AgentId,
+    fingerprint: AgentFingerprint,
     idempotency_key: IdempotencyKey,
-    caller: golem_common::model::caller::Caller,
+    caller: Caller,
     command_path: Vec<String>,
     input: TypedSchemaValue,
 ) -> anyhow::Result<Option<SchemaValue>> {
@@ -212,18 +235,13 @@ fn web_fetch_input(
 
 async fn invoke_web_fetch(
     executor: &TestWorkerExecutor,
-    worker_id: &golem_common::model::AgentId,
-    fingerprint: golem_common::model::AgentFingerprint,
-    caller: golem_common::model::caller::Caller,
-    definition: &golem_common::schema::tool::Tool,
+    worker_id: &AgentId,
+    fingerprint: AgentFingerprint,
+    caller: Caller,
+    definition: &Tool,
     idempotency_key: IdempotencyKey,
     input: TypedSchemaValue,
-) -> anyhow::Result<
-    Result<
-        Option<SchemaValue>,
-        golem_common::model::oplog::payload::types::SerializableToolRpcError,
-    >,
-> {
+) -> anyhow::Result<Result<Option<SchemaValue>, SerializableToolRpcError>> {
     let command_index = definition
         .command_index_by_path(&[])
         .expect("web-fetch root command exists");
@@ -248,9 +266,19 @@ async fn invoke_web_fetch(
     Ok(result.map(|result| result.result.map(|value| value.into_parts().1)))
 }
 
+/// The fields of a successful web-fetch result.
+#[derive(Debug, PartialEq)]
+struct WebFetchResponse {
+    final_url: String,
+    status: u16,
+    content_type: Option<String>,
+    content: String,
+    truncated: bool,
+}
+
 fn expect_web_fetch_success(
     result: Result<Option<SchemaValue>, SerializableToolRpcError>,
-) -> anyhow::Result<(String, u16, Option<String>, String, bool)> {
+) -> anyhow::Result<WebFetchResponse> {
     let Ok(Some(SchemaValue::Record { fields })) = result else {
         anyhow::bail!("expected successful web-fetch record, got {result:?}");
     };
@@ -273,13 +301,42 @@ fn expect_web_fetch_success(
         },
         None => None,
     };
-    Ok((
-        final_url.clone(),
-        *status,
+    Ok(WebFetchResponse {
+        final_url: final_url.clone(),
+        status: *status,
         content_type,
-        content.clone(),
-        *truncated,
-    ))
+        content: content.clone(),
+        truncated: *truncated,
+    })
+}
+
+/// Calls the web-fetch tool as one agent.
+struct WebFetchClient {
+    executor: TestWorkerExecutor,
+    worker: OwnedAgentId,
+    fingerprint: AgentFingerprint,
+    caller: Caller,
+    definition: Tool,
+}
+
+impl WebFetchClient {
+    /// Calls web-fetch with `input` under `idempotency_key`.
+    async fn fetch(
+        &self,
+        idempotency_key: IdempotencyKey,
+        input: TypedSchemaValue,
+    ) -> anyhow::Result<Result<Option<SchemaValue>, SerializableToolRpcError>> {
+        invoke_web_fetch(
+            &self.executor,
+            &self.worker.agent_id,
+            self.fingerprint,
+            self.caller.clone(),
+            &self.definition,
+            idempotency_key,
+            input,
+        )
+        .await
+    }
 }
 
 struct WebFetchHttpServers {
@@ -289,7 +346,7 @@ struct WebFetchHttpServers {
     source_requests: Arc<AtomicUsize>,
     target_requests: Arc<AtomicUsize>,
     target_server: tokio::task::JoinHandle<()>,
-    bounded_body_gate: Arc<tokio::sync::Notify>,
+    bounded_body_gate: Arc<Notify>,
     timeout_started: tokio::sync::oneshot::Receiver<()>,
     timeout_cancelled: tokio::sync::oneshot::Receiver<()>,
     interrupted_started: tokio::sync::oneshot::Receiver<()>,
@@ -320,7 +377,7 @@ async fn start_web_fetch_http_servers() -> WebFetchHttpServers {
     let cross_host_location = format!("http://127.0.0.1:{target_port}/cross-host-final");
     let source_requests = Arc::new(AtomicUsize::new(0));
     let source_requests_for_routes = source_requests.clone();
-    let bounded_body_gate = Arc::new(tokio::sync::Notify::new());
+    let bounded_body_gate = Arc::new(Notify::new());
     let bounded_body_gate_for_route = bounded_body_gate.clone();
     let (timeout_started_tx, timeout_started) = tokio::sync::oneshot::channel();
     let timeout_started_tx = Arc::new(tokio::sync::Mutex::new(Some(timeout_started_tx)));
@@ -448,7 +505,7 @@ async fn start_web_fetch_http_servers() -> WebFetchHttpServers {
             .route(
                 "/slow-headers",
                 get(|| async {
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
                     Response::builder()
                         .header("content-type", "text/plain")
                         .body(Body::from("too late"))
@@ -555,103 +612,25 @@ async fn builtin_git_tool_persists_local_workflow_across_invocations_and_restart
     #[tagged_as("git_tool")] git_tool: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    let overrides = || TestExecutorOverrides {
-        environment_state_service: Some(environment_state.clone()),
-        ..Default::default()
-    };
-    let executor = start_with_overrides(deps, &context, overrides()).await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
-    let filesystem_component = executor
-        .component_dep(&context.default_environment_id, filesystem_tools)
-        .store()
-        .await?;
-    let git_component = executor
-        .component_dep(&context.default_environment_id, git_tool)
-        .store()
-        .await?;
-    let filesystem_metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", filesystem_tools.wasm_name)),
-        false,
-        true,
+    let mut harness = start_git_tool_harness(
+        last_unique_id,
+        deps,
+        caller,
+        filesystem_tools,
+        git_tool,
+        "git-tool-lifecycle",
     )
     .await?;
-    let git_metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", git_tool.wasm_name)),
-        false,
-        true,
-    )
-    .await?;
-    let git_definition = git_metadata
-        .tools
-        .iter()
-        .find(|definition| definition.name() == Some("git"))
-        .expect("git component exports the git tool")
-        .clone();
-    let filesystem_definitions = filesystem_metadata
-        .tools
-        .iter()
-        .map(|definition| {
-            (
-                ToolName::try_from(definition.name().unwrap()).unwrap(),
-                definition.clone(),
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
-
-    let mut deployment = ToolDeployment::new(context.account_id, &git_component)
-        .tools(git_metadata.tools)
-        .bound_to("ToolStreamingCaller")
-        .build();
-    let filesystem_deployment = ToolDeployment::new(context.account_id, &filesystem_component)
-        .tools(filesystem_metadata.tools)
-        .bound_to("ToolStreamingCaller")
-        .build();
-    deployment
-        .registered_tools
-        .extend(filesystem_deployment.registered_tools);
-    for (owner, bindings) in filesystem_deployment.tool_bindings {
-        deployment
-            .tool_bindings
-            .entry(owner)
-            .or_default()
-            .extend(bindings);
-    }
-    for bindings in deployment.tool_bindings.values_mut() {
-        for binding in bindings.values_mut() {
-            binding.filesystem_access = ToolFilesystemAccess::Allowed;
-        }
-    }
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(deployment),
-    );
-
     let agent_id = agent_key!("ToolStreamingCaller", "git-tool-lifecycle");
-    let worker_id = executor
-        .start_agent(&caller_component.id, agent_id.clone())
-        .await?;
-    let fingerprint = executor.get_worker_metadata(&worker_id).await?.fingerprint;
-    let caller = callers::account(context.account_id);
     let cwd = string_list(&["/workspace/repo"]);
 
     // Optional arguments reach git from a command line both when given and when left out.
     invoke_git_tool_argv_success(
-        &executor,
-        &worker_id.agent_id,
-        fingerprint,
-        caller.clone(),
-        &git_definition,
+        &harness.executor,
+        &harness.worker_id.agent_id,
+        harness.fingerprint,
+        harness.caller.clone(),
+        &harness.git_definition,
         &["init", "-b", "main", "workspace/repo"],
     )
     .await?;
@@ -659,81 +638,53 @@ async fn builtin_git_tool_persists_local_workflow_across_invocations_and_restart
         ("user.name", "Integration Test"),
         ("user.email", "integration@example.com"),
     ] {
-        invoke_git_tool_success(
-            &executor,
-            &worker_id.agent_id,
-            fingerprint,
-            caller.clone(),
-            &git_definition,
-            "config",
-            BTreeMap::from([
-                ("working-directory", cwd.clone()),
-                ("cwd", SchemaValue::String("/".to_string())),
-                ("key", SchemaValue::String(key.to_string())),
-                ("value", optional_string(Some(value))),
-                ("local", SchemaValue::Bool(true)),
+        harness
+            .git(
+                "config",
+                BTreeMap::from([
+                    ("working-directory", cwd.clone()),
+                    ("cwd", SchemaValue::String("/".to_string())),
+                    ("key", SchemaValue::String(key.to_string())),
+                    ("value", optional_string(Some(value))),
+                    ("local", SchemaValue::Bool(true)),
+                ]),
+            )
+            .await?;
+    }
+    harness
+        .filesystem(
+            "write-file",
+            filesystem_tool_input(vec![
+                string_input("path", "workspace/repo/hello.txt"),
+                string_input("content", "hello\n"),
+                bool_input("create-parent-directories", false),
             ]),
         )
         .await?;
-    }
-    invoke_filesystem_tool_success(
-        &executor,
-        &worker_id.agent_id,
-        fingerprint,
-        caller.clone(),
-        &filesystem_definitions,
-        "write-file",
-        filesystem_tool_input(vec![
-            (
-                "path",
-                SchemaType::string(),
-                SchemaValue::String("workspace/repo/hello.txt".to_string()),
-            ),
-            (
-                "content",
-                SchemaType::string(),
-                SchemaValue::String("hello\n".to_string()),
-            ),
-            (
-                "create-parent-directories",
-                SchemaType::bool(),
-                SchemaValue::Bool(false),
-            ),
-        ]),
-    )
-    .await?;
-    invoke_git_tool_success(
-        &executor,
-        &worker_id.agent_id,
-        fingerprint,
-        caller.clone(),
-        &git_definition,
-        "add",
-        BTreeMap::from([
-            ("working-directory", cwd.clone()),
-            ("cwd", SchemaValue::String("/".to_string())),
-            ("paths", string_list(&["hello.txt"])),
-            ("all", SchemaValue::Bool(false)),
-            ("update", SchemaValue::Bool(false)),
-        ]),
-    )
-    .await?;
-    let commit = invoke_git_tool_success(
-        &executor,
-        &worker_id.agent_id,
-        fingerprint,
-        caller.clone(),
-        &git_definition,
-        "commit",
-        BTreeMap::from([
-            ("working-directory", cwd.clone()),
-            ("cwd", SchemaValue::String("/".to_string())),
-            ("message", string_list(&["initial"])),
-            ("author", optional_string(None)),
-            ("allow-empty", SchemaValue::Bool(false)),
-        ]),
-    )
-    .await?;
+    harness
+        .git(
+            "add",
+            BTreeMap::from([
+                ("working-directory", cwd.clone()),
+                ("cwd", SchemaValue::String("/".to_string())),
+                ("paths", string_list(&["hello.txt"])),
+                ("all", SchemaValue::Bool(false)),
+                ("update", SchemaValue::Bool(false)),
+            ]),
+        )
+        .await?;
+    let commit = harness
+        .git(
+            "commit",
+            BTreeMap::from([
+                ("working-directory", cwd.clone()),
+                ("cwd", SchemaValue::String("/".to_string())),
+                ("message", string_list(&["initial"])),
+                ("author", optional_string(None)),
+                ("allow-empty", SchemaValue::Bool(false)),
+            ]),
+        )
+        .await?;
     let Some(SchemaValue::Record {
         fields: commit_fields,
     }) = commit
@@ -745,104 +696,65 @@ async fn builtin_git_tool_persists_local_workflow_across_invocations_and_restart
     };
     assert_eq!(commit_oid.len(), 40);
 
-    invoke_filesystem_tool_success(
-        &executor,
-        &worker_id.agent_id,
-        fingerprint,
-        caller.clone(),
-        &filesystem_definitions,
-        "write-file",
-        filesystem_tool_input(vec![
-            (
-                "path",
-                SchemaType::string(),
-                SchemaValue::String("workspace/repo/hello.txt".to_string()),
-            ),
-            (
-                "content",
-                SchemaType::string(),
-                SchemaValue::String("index\n".to_string()),
-            ),
-            (
-                "create-parent-directories",
-                SchemaType::bool(),
-                SchemaValue::Bool(false),
-            ),
-        ]),
-    )
-    .await?;
-    invoke_git_tool_success(
-        &executor,
-        &worker_id.agent_id,
-        fingerprint,
-        caller.clone(),
-        &git_definition,
-        "add",
-        BTreeMap::from([
-            ("working-directory", cwd.clone()),
-            ("cwd", SchemaValue::String("/".to_string())),
-            ("paths", string_list(&["hello.txt"])),
-            ("all", SchemaValue::Bool(false)),
-            ("update", SchemaValue::Bool(false)),
-        ]),
-    )
-    .await?;
-    invoke_filesystem_tool_success(
-        &executor,
-        &worker_id.agent_id,
-        fingerprint,
-        caller.clone(),
-        &filesystem_definitions,
-        "write-file",
-        filesystem_tool_input(vec![
-            (
-                "path",
-                SchemaType::string(),
-                SchemaValue::String("workspace/repo/hello.txt".to_string()),
-            ),
-            (
-                "content",
-                SchemaType::string(),
-                SchemaValue::String("worktree\n".to_string()),
-            ),
-            (
-                "create-parent-directories",
-                SchemaType::bool(),
-                SchemaValue::Bool(false),
-            ),
-        ]),
-    )
-    .await?;
-
-    let index_before_restart = executor
-        .get_file_contents(&worker_id, "/workspace/repo/.git/index")
+    harness
+        .filesystem(
+            "write-file",
+            filesystem_tool_input(vec![
+                string_input("path", "workspace/repo/hello.txt"),
+                string_input("content", "index\n"),
+                bool_input("create-parent-directories", false),
+            ]),
+        )
+        .await?;
+    harness
+        .git(
+            "add",
+            BTreeMap::from([
+                ("working-directory", cwd.clone()),
+                ("cwd", SchemaValue::String("/".to_string())),
+                ("paths", string_list(&["hello.txt"])),
+                ("all", SchemaValue::Bool(false)),
+                ("update", SchemaValue::Bool(false)),
+            ]),
+        )
+        .await?;
+    harness
+        .filesystem(
+            "write-file",
+            filesystem_tool_input(vec![
+                string_input("path", "workspace/repo/hello.txt"),
+                string_input("content", "worktree\n"),
+                bool_input("create-parent-directories", false),
+            ]),
+        )
         .await?;
 
-    drop(executor);
-    let executor = start_with_overrides(deps, &context, overrides()).await?;
+    let index_before_restart = harness
+        .executor
+        .get_file_contents(&harness.worker_id, "/workspace/repo/.git/index")
+        .await?;
+
+    harness.executor = harness.executor.restart(Teardown::Drop).await?;
     assert_eq!(
-        executor
-            .get_file_contents(&worker_id, "/workspace/repo/.git/index")
+        harness
+            .executor
+            .get_file_contents(&harness.worker_id, "/workspace/repo/.git/index")
             .await?,
         index_before_restart,
         "completed replay must preserve the exact staged index"
     );
-    let config = invoke_git_tool_success(
-        &executor,
-        &worker_id.agent_id,
-        fingerprint,
-        caller.clone(),
-        &git_definition,
-        "config",
-        BTreeMap::from([
-            ("working-directory", cwd.clone()),
-            ("cwd", SchemaValue::String("/".to_string())),
-            ("key", SchemaValue::String("user.name".to_string())),
-            ("value", optional_string(None)),
-            ("local", SchemaValue::Bool(true)),
-        ]),
-    )
-    .await?;
+    let config = harness
+        .git(
+            "config",
+            BTreeMap::from([
+                ("working-directory", cwd.clone()),
+                ("cwd", SchemaValue::String("/".to_string())),
+                ("key", SchemaValue::String("user.name".to_string())),
+                ("value", optional_string(None)),
+                ("local", SchemaValue::Bool(true)),
+            ]),
+        )
+        .await?;
     let Some(SchemaValue::Record {
         fields: config_fields,
     }) = config
@@ -857,23 +769,19 @@ async fn builtin_git_tool_persists_local_workflow_across_invocations_and_restart
     assert_eq!(config_fields[2], SchemaValue::Option { inner: None });
     assert_eq!(config_fields[3], SchemaValue::Bool(false));
 
-    let status = invoke_git_tool_success(
-        &executor,
-        &worker_id.agent_id,
-        fingerprint,
-        caller.clone(),
-        &git_definition,
-        "status",
-        BTreeMap::from([
-            ("working-directory", cwd.clone()),
-            ("cwd", SchemaValue::String("/".to_string())),
-            ("paths", string_list(&[])),
-            ("short", SchemaValue::Bool(false)),
-            ("porcelain", SchemaValue::String("v1".to_string())),
-            ("null", SchemaValue::Bool(false)),
-        ]),
-    )
-    .await?;
+    let status = harness
+        .git(
+            "status",
+            BTreeMap::from([
+                ("working-directory", cwd.clone()),
+                ("cwd", SchemaValue::String("/".to_string())),
+                ("paths", string_list(&[])),
+                ("short", SchemaValue::Bool(false)),
+                ("porcelain", SchemaValue::String("v1".to_string())),
+                ("null", SchemaValue::Bool(false)),
+            ]),
+        )
+        .await?;
     let Some(SchemaValue::Record {
         fields: status_fields,
     }) = status
@@ -898,9 +806,10 @@ async fn builtin_git_tool_persists_local_workflow_across_invocations_and_restart
         status_entry_fields[3],
         SchemaValue::String("MM".to_string())
     );
-    let head: String = executor
+    let head: String = harness
+        .executor
         .invoke_and_await_agent(
-            &caller_component,
+            &harness.caller_component,
             &agent_id,
             "read_owner_file",
             data_value!("/workspace/repo/.git/HEAD"),
@@ -908,9 +817,10 @@ async fn builtin_git_tool_persists_local_workflow_across_invocations_and_restart
         .await?
         .into_typed()?;
     assert_eq!(head, "ref: refs/heads/main\n");
-    let branch_tip: String = executor
+    let branch_tip: String = harness
+        .executor
         .invoke_and_await_agent(
-            &caller_component,
+            &harness.caller_component,
             &agent_id,
             "read_owner_file",
             data_value!("/workspace/repo/.git/refs/heads/main"),
@@ -920,11 +830,11 @@ async fn builtin_git_tool_persists_local_workflow_across_invocations_and_restart
     assert_eq!(branch_tip.trim(), commit_oid);
 
     let log = invoke_git_tool_argv_success(
-        &executor,
-        &worker_id.agent_id,
-        fingerprint,
-        caller.clone(),
-        &git_definition,
+        &harness.executor,
+        &harness.worker_id.agent_id,
+        harness.fingerprint,
+        harness.caller.clone(),
+        &harness.git_definition,
         &["-C", "/workspace/repo", "log", "-n", "1", "--oneline"],
     )
     .await?;
@@ -936,26 +846,22 @@ async fn builtin_git_tool_persists_local_workflow_across_invocations_and_restart
         SchemaValue::String(format!("{} initial\n", &commit_oid[..7]))
     );
 
-    let cached_diff = invoke_git_tool_success(
-        &executor,
-        &worker_id.agent_id,
-        fingerprint,
-        caller.clone(),
-        &git_definition,
-        "diff",
-        BTreeMap::from([
-            ("working-directory", cwd.clone()),
-            ("cwd", SchemaValue::String("/".to_string())),
-            ("from", optional_string(None)),
-            ("to", optional_string(None)),
-            ("paths", string_list(&["hello.txt"])),
-            ("unified", SchemaValue::F64(3.0)),
-            ("cached", SchemaValue::Bool(true)),
-            ("name-only", SchemaValue::Bool(false)),
-            ("stat", SchemaValue::Bool(false)),
-        ]),
-    )
-    .await?;
+    let cached_diff = harness
+        .git(
+            "diff",
+            BTreeMap::from([
+                ("working-directory", cwd.clone()),
+                ("cwd", SchemaValue::String("/".to_string())),
+                ("from", optional_string(None)),
+                ("to", optional_string(None)),
+                ("paths", string_list(&["hello.txt"])),
+                ("unified", SchemaValue::F64(3.0)),
+                ("cached", SchemaValue::Bool(true)),
+                ("name-only", SchemaValue::Bool(false)),
+                ("stat", SchemaValue::Bool(false)),
+            ]),
+        )
+        .await?;
     let Some(SchemaValue::Record {
         fields: cached_diff_fields,
     }) = cached_diff
@@ -967,26 +873,22 @@ async fn builtin_git_tool_persists_local_workflow_across_invocations_and_restart
     };
     assert!(cached_patch.contains("-hello\n+index"));
 
-    let diff = invoke_git_tool_success(
-        &executor,
-        &worker_id.agent_id,
-        fingerprint,
-        caller.clone(),
-        &git_definition,
-        "diff",
-        BTreeMap::from([
-            ("working-directory", cwd.clone()),
-            ("cwd", SchemaValue::String("/".to_string())),
-            ("from", optional_string(None)),
-            ("to", optional_string(None)),
-            ("paths", string_list(&["hello.txt"])),
-            ("unified", SchemaValue::F64(3.0)),
-            ("cached", SchemaValue::Bool(false)),
-            ("name-only", SchemaValue::Bool(false)),
-            ("stat", SchemaValue::Bool(false)),
-        ]),
-    )
-    .await?;
+    let diff = harness
+        .git(
+            "diff",
+            BTreeMap::from([
+                ("working-directory", cwd.clone()),
+                ("cwd", SchemaValue::String("/".to_string())),
+                ("from", optional_string(None)),
+                ("to", optional_string(None)),
+                ("paths", string_list(&["hello.txt"])),
+                ("unified", SchemaValue::F64(3.0)),
+                ("cached", SchemaValue::Bool(false)),
+                ("name-only", SchemaValue::Bool(false)),
+                ("stat", SchemaValue::Bool(false)),
+            ]),
+        )
+        .await?;
     let Some(SchemaValue::Record {
         fields: diff_fields,
     }) = diff
@@ -998,26 +900,23 @@ async fn builtin_git_tool_persists_local_workflow_across_invocations_and_restart
     };
     assert!(patch.contains("-index\n+worktree"));
 
-    invoke_git_tool_success(
-        &executor,
-        &worker_id.agent_id,
-        fingerprint,
-        caller.clone(),
-        &git_definition,
-        "checkout",
-        BTreeMap::from([
-            ("working-directory", cwd.clone()),
-            ("cwd", SchemaValue::String("/".to_string())),
-            ("new-branch", optional_string(Some("persisted-state"))),
-            ("detach", SchemaValue::Bool(false)),
-            ("ref", optional_string(None)),
-            ("paths", string_list(&[])),
-        ]),
-    )
-    .await?;
-    let feature_head: String = executor
+    harness
+        .git(
+            "checkout",
+            BTreeMap::from([
+                ("working-directory", cwd.clone()),
+                ("cwd", SchemaValue::String("/".to_string())),
+                ("new-branch", optional_string(Some("persisted-state"))),
+                ("detach", SchemaValue::Bool(false)),
+                ("ref", optional_string(None)),
+                ("paths", string_list(&[])),
+            ]),
+        )
+        .await?;
+    let feature_head: String = harness
+        .executor
         .invoke_and_await_agent(
-            &caller_component,
+            &harness.caller_component,
             &agent_id,
             "read_owner_file",
             data_value!("/workspace/repo/.git/HEAD"),
@@ -1025,9 +924,10 @@ async fn builtin_git_tool_persists_local_workflow_across_invocations_and_restart
         .await?
         .into_typed()?;
     assert_eq!(feature_head, "ref: refs/heads/persisted-state\n");
-    let preserved_worktree: String = executor
+    let preserved_worktree: String = harness
+        .executor
         .invoke_and_await_agent(
-            &caller_component,
+            &harness.caller_component,
             &agent_id,
             "read_owner_file",
             data_value!("/workspace/repo/hello.txt"),
@@ -1036,26 +936,23 @@ async fn builtin_git_tool_persists_local_workflow_across_invocations_and_restart
         .into_typed()?;
     assert_eq!(preserved_worktree, "worktree\n");
 
-    invoke_git_tool_success(
-        &executor,
-        &worker_id.agent_id,
-        fingerprint,
-        caller.clone(),
-        &git_definition,
-        "checkout",
-        BTreeMap::from([
-            ("working-directory", cwd.clone()),
-            ("cwd", SchemaValue::String("/".to_string())),
-            ("new-branch", optional_string(None)),
-            ("detach", SchemaValue::Bool(false)),
-            ("ref", optional_string(None)),
-            ("paths", string_list(&["hello.txt"])),
-        ]),
-    )
-    .await?;
-    let restored: String = executor
+    harness
+        .git(
+            "checkout",
+            BTreeMap::from([
+                ("working-directory", cwd.clone()),
+                ("cwd", SchemaValue::String("/".to_string())),
+                ("new-branch", optional_string(None)),
+                ("detach", SchemaValue::Bool(false)),
+                ("ref", optional_string(None)),
+                ("paths", string_list(&["hello.txt"])),
+            ]),
+        )
+        .await?;
+    let restored: String = harness
+        .executor
         .invoke_and_await_agent(
-            &caller_component,
+            &harness.caller_component,
             &agent_id,
             "read_owner_file",
             data_value!("/workspace/repo/hello.txt"),
@@ -1064,26 +961,23 @@ async fn builtin_git_tool_persists_local_workflow_across_invocations_and_restart
         .into_typed()?;
     assert_eq!(restored, "index\n");
 
-    invoke_git_tool_success(
-        &executor,
-        &worker_id.agent_id,
-        fingerprint,
-        caller.clone(),
-        &git_definition,
-        "checkout",
-        BTreeMap::from([
-            ("working-directory", cwd.clone()),
-            ("cwd", SchemaValue::String("/".to_string())),
-            ("new-branch", optional_string(None)),
-            ("detach", SchemaValue::Bool(false)),
-            ("ref", optional_string(Some("main"))),
-            ("paths", string_list(&[])),
-        ]),
-    )
-    .await?;
-    let main_head: String = executor
+    harness
+        .git(
+            "checkout",
+            BTreeMap::from([
+                ("working-directory", cwd.clone()),
+                ("cwd", SchemaValue::String("/".to_string())),
+                ("new-branch", optional_string(None)),
+                ("detach", SchemaValue::Bool(false)),
+                ("ref", optional_string(Some("main"))),
+                ("paths", string_list(&[])),
+            ]),
+        )
+        .await?;
+    let main_head: String = harness
+        .executor
         .invoke_and_await_agent(
-            &caller_component,
+            &harness.caller_component,
             &agent_id,
             "read_owner_file",
             data_value!("/workspace/repo/.git/HEAD"),
@@ -1098,12 +992,70 @@ struct GitToolHarness {
     context: TestContext,
     environment_state: Arc<TestEnvironmentStateService>,
     executor: TestWorkerExecutor,
-    caller_component: golem_common::model::component::ComponentDto,
-    worker_id: golem_common::model::OwnedAgentId,
-    fingerprint: golem_common::model::AgentFingerprint,
-    caller: golem_common::model::caller::Caller,
-    git_definition: golem_common::schema::tool::Tool,
-    filesystem_definitions: BTreeMap<ToolName, golem_common::schema::tool::Tool>,
+    caller_component: ComponentDto,
+    worker_id: OwnedAgentId,
+    fingerprint: AgentFingerprint,
+    caller: Caller,
+    git_definition: Tool,
+    filesystem_definitions: BTreeMap<ToolName, Tool>,
+}
+
+impl GitToolHarness {
+    /// Runs the git `command` with `fields` as the harness's agent, under a fresh idempotency key.
+    async fn git(
+        &self,
+        command: &str,
+        fields: BTreeMap<&str, SchemaValue>,
+    ) -> anyhow::Result<Option<SchemaValue>> {
+        invoke_git_tool_success(
+            &self.executor,
+            &self.worker_id.agent_id,
+            self.fingerprint,
+            self.caller.clone(),
+            &self.git_definition,
+            command,
+            fields,
+        )
+        .await
+    }
+
+    /// As [`GitToolHarness::git`], under `idempotency_key`.
+    async fn git_with_key(
+        &self,
+        idempotency_key: IdempotencyKey,
+        command: &str,
+        fields: BTreeMap<&str, SchemaValue>,
+    ) -> anyhow::Result<Option<SchemaValue>> {
+        invoke_git_tool_success_with_key(
+            &self.executor,
+            &self.worker_id.agent_id,
+            self.fingerprint,
+            idempotency_key,
+            self.caller.clone(),
+            &self.git_definition,
+            command,
+            fields,
+        )
+        .await
+    }
+
+    /// Runs the filesystem tool `tool_name` with `input` as the harness's agent.
+    async fn filesystem(
+        &self,
+        tool_name: &str,
+        input: TypedSchemaValue,
+    ) -> anyhow::Result<SchemaValue> {
+        invoke_filesystem_tool_success(
+            &self.executor,
+            &self.worker_id.agent_id,
+            self.fingerprint,
+            self.caller.clone(),
+            &self.filesystem_definitions,
+            tool_name,
+            input,
+        )
+        .await
+    }
 }
 
 async fn start_git_tool_harness(
@@ -1114,52 +1066,24 @@ async fn start_git_tool_harness(
     git_tool: &PrecompiledComponent,
     instance_name: &str,
 ) -> anyhow::Result<GitToolHarness> {
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    let executor = start_with_overrides(
+    let fixture = ToolCallerFixture::start(
         deps,
-        &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            ..Default::default()
-        },
+        last_unique_id,
+        caller,
+        TestExecutorOverrides::default(),
     )
     .await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
-    let filesystem_component = executor
-        .component_dep(&context.default_environment_id, filesystem_tools)
-        .store()
-        .await?;
-    let git_component = executor
-        .component_dep(&context.default_environment_id, git_tool)
-        .store()
-        .await?;
-    let filesystem_metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", filesystem_tools.wasm_name)),
-        false,
-        true,
-    )
-    .await?;
-    let git_metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", git_tool.wasm_name)),
-        false,
-        true,
-    )
-    .await?;
-    let git_definition = git_metadata
+    let filesystem = fixture.store_provider(deps, filesystem_tools).await?;
+    let git = fixture.store_provider(deps, git_tool).await?;
+    let git_definition = git
+        .metadata
         .tools
         .iter()
         .find(|definition| definition.name() == Some("git"))
         .expect("git component exports the git tool")
         .clone();
-    let filesystem_definitions = filesystem_metadata
+    let filesystem_definitions = filesystem
+        .metadata
         .tools
         .iter()
         .map(|definition| {
@@ -1170,35 +1094,19 @@ async fn start_git_tool_harness(
         })
         .collect::<BTreeMap<_, _>>();
 
-    let mut deployment = ToolDeployment::new(context.account_id, &git_component)
-        .tools(git_metadata.tools)
-        .bound_to("ToolStreamingCaller")
-        .build();
-    let filesystem_deployment = ToolDeployment::new(context.account_id, &filesystem_component)
-        .tools(filesystem_metadata.tools)
-        .bound_to("ToolStreamingCaller")
-        .build();
-    deployment
-        .registered_tools
-        .extend(filesystem_deployment.registered_tools);
-    for (owner, bindings) in filesystem_deployment.tool_bindings {
-        deployment
-            .tool_bindings
-            .entry(owner)
-            .or_default()
-            .extend(bindings);
-    }
-    for bindings in deployment.tool_bindings.values_mut() {
-        for binding in bindings.values_mut() {
-            binding.filesystem_access = ToolFilesystemAccess::Allowed;
-        }
-    }
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(deployment),
+    let mut deployment = git.deployment(fixture.context.account_id, CALLER_AGENT_TYPE);
+    merge_deployment(
+        &mut deployment,
+        filesystem.deployment(fixture.context.account_id, CALLER_AGENT_TYPE),
     );
+    set_filesystem_access(&mut deployment, ToolFilesystemAccess::Allowed);
+    fixture.deploy(deployment);
+    let ToolCallerFixture {
+        context,
+        environment_state,
+        executor,
+        caller: caller_component,
+    } = fixture;
 
     let agent_id = agent_key!("ToolStreamingCaller", instance_name);
     let worker_id = executor.start_agent(&caller_component.id, agent_id).await?;
@@ -1218,41 +1126,33 @@ async fn start_git_tool_harness(
 }
 
 async fn initialize_git_harness(harness: &GitToolHarness, branch: &str) -> anyhow::Result<()> {
-    invoke_git_tool_success(
-        &harness.executor,
-        &harness.worker_id.agent_id,
-        harness.fingerprint,
-        harness.caller.clone(),
-        &harness.git_definition,
-        "init",
-        BTreeMap::from([
-            ("working-directory", string_list(&[])),
-            ("cwd", SchemaValue::String("/".to_string())),
-            ("directory", optional_string(Some("workspace/repo"))),
-            ("initial-branch", optional_string(Some(branch))),
-        ]),
-    )
-    .await?;
+    harness
+        .git(
+            "init",
+            BTreeMap::from([
+                ("working-directory", string_list(&[])),
+                ("cwd", SchemaValue::String("/".to_string())),
+                ("directory", optional_string(Some("workspace/repo"))),
+                ("initial-branch", optional_string(Some(branch))),
+            ]),
+        )
+        .await?;
     for (key, value) in [
         ("user.name", "Recovery Test"),
         ("user.email", "recovery@example.com"),
     ] {
-        invoke_git_tool_success(
-            &harness.executor,
-            &harness.worker_id.agent_id,
-            harness.fingerprint,
-            harness.caller.clone(),
-            &harness.git_definition,
-            "config",
-            BTreeMap::from([
-                ("working-directory", string_list(&["/workspace/repo"])),
-                ("cwd", SchemaValue::String("/".to_string())),
-                ("key", SchemaValue::String(key.to_string())),
-                ("value", optional_string(Some(value))),
-                ("local", SchemaValue::Bool(true)),
-            ]),
-        )
-        .await?;
+        harness
+            .git(
+                "config",
+                BTreeMap::from([
+                    ("working-directory", string_list(&["/workspace/repo"])),
+                    ("cwd", SchemaValue::String("/".to_string())),
+                    ("key", SchemaValue::String(key.to_string())),
+                    ("value", optional_string(Some(value))),
+                    ("local", SchemaValue::Bool(true)),
+                ]),
+            )
+            .await?;
     }
     Ok(())
 }
@@ -1294,7 +1194,7 @@ async fn builtin_git_tool_serializes_filesystem_calls_and_cancels_queued_mutatio
         .executor
         .finalized_invocation_key(
             &harness.worker_id.agent_id,
-            &golem_common::model::InvocationRequestKey::Internal(cancelled_key.clone()),
+            &InvocationRequestKey::Internal(cancelled_key.clone()),
             "tool:git/config",
         )
         .await?;
@@ -1303,12 +1203,7 @@ async fn builtin_git_tool_serializes_filesystem_calls_and_cancels_queued_mutatio
         let mut active_git_gate = harness
             .executor
             .gate_next_entity_body_start(&harness.worker_id.agent_id);
-        let active_git = invoke_git_tool_success(
-            &harness.executor,
-            &harness.worker_id.agent_id,
-            harness.fingerprint,
-            harness.caller.clone(),
-            &harness.git_definition,
+        let active_git = harness.git(
             "status",
             BTreeMap::from([
                 ("working-directory", cwd.clone()),
@@ -1325,46 +1220,24 @@ async fn builtin_git_tool_serializes_filesystem_calls_and_cancels_queued_mutatio
             result = &mut active_git => anyhow::bail!("gated git status settled before entering its body: {result:?}"),
         }
 
-        let filesystem_write = invoke_filesystem_tool_success(
-            &harness.executor,
-            &harness.worker_id.agent_id,
-            harness.fingerprint,
-            harness.caller.clone(),
-            &harness.filesystem_definitions,
+        let filesystem_write = harness.filesystem(
             "write-file",
             filesystem_tool_input(vec![
-                (
-                    "path",
-                    SchemaType::string(),
-                    SchemaValue::String("workspace/repo/serialized.txt".to_string()),
-                ),
-                (
-                    "content",
-                    SchemaType::string(),
-                    SchemaValue::String("serialized\n".to_string()),
-                ),
-                (
-                    "create-parent-directories",
-                    SchemaType::bool(),
-                    SchemaValue::Bool(false),
-                ),
+                string_input("path", "workspace/repo/serialized.txt"),
+                string_input("content", "serialized\n"),
+                bool_input("create-parent-directories", false),
             ]),
         );
         tokio::pin!(filesystem_write);
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(200), &mut filesystem_write)
-                .await
-                .is_err(),
-            "filesystem tool must wait behind a filesystem-capable Git body on the same owner"
-        );
+        assert_pending_for(
+            &mut filesystem_write,
+            QUEUED_PENDING_WINDOW,
+            "filesystem tool must wait behind a filesystem-capable Git body on the same owner",
+        )
+        .await;
 
-        let cancelled_config = invoke_git_tool_success_with_key(
-            &harness.executor,
-            &harness.worker_id.agent_id,
-            harness.fingerprint,
+        let cancelled_config = harness.git_with_key(
             cancelled_key.clone(),
-            harness.caller.clone(),
-            &harness.git_definition,
             "config",
             BTreeMap::from([
                 ("working-directory", cwd.clone()),
@@ -1375,12 +1248,12 @@ async fn builtin_git_tool_serializes_filesystem_calls_and_cancels_queued_mutatio
             ]),
         );
         tokio::pin!(cancelled_config);
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(200), &mut cancelled_config)
-                .await
-                .is_err(),
-            "queued Git config must remain pending behind the active Git body"
-        );
+        assert_pending_for(
+            &mut cancelled_config,
+            QUEUED_PENDING_WINDOW,
+            "queued Git config must remain pending behind the active Git body",
+        )
+        .await;
         assert!(
             harness
                 .executor
@@ -1412,22 +1285,18 @@ async fn builtin_git_tool_serializes_filesystem_calls_and_cancels_queued_mutatio
             .as_ref(),
         b"serialized\n"
     );
-    let config = invoke_git_tool_success(
-        &harness.executor,
-        &harness.worker_id.agent_id,
-        harness.fingerprint,
-        harness.caller,
-        &harness.git_definition,
-        "config",
-        BTreeMap::from([
-            ("working-directory", cwd),
-            ("cwd", SchemaValue::String("/".to_string())),
-            ("key", SchemaValue::String("user.name".to_string())),
-            ("value", optional_string(None)),
-            ("local", SchemaValue::Bool(true)),
-        ]),
-    )
-    .await?;
+    let config = harness
+        .git(
+            "config",
+            BTreeMap::from([
+                ("working-directory", cwd),
+                ("cwd", SchemaValue::String("/".to_string())),
+                ("key", SchemaValue::String("user.name".to_string())),
+                ("value", optional_string(None)),
+                ("local", SchemaValue::Bool(true)),
+            ]),
+        )
+        .await?;
     let Some(SchemaValue::Record { fields }) = config else {
         anyhow::bail!("git config after cancellation returned an unexpected result")
     };
@@ -1446,7 +1315,7 @@ async fn builtin_git_tool_commit_recovers_after_body_before_terminal_and_owners_
     #[tagged_as("git_tool")] git_tool: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let harness = start_git_tool_harness(
+    let mut harness = start_git_tool_harness(
         last_unique_id,
         deps,
         caller,
@@ -1459,78 +1328,61 @@ async fn builtin_git_tool_commit_recovers_after_body_before_terminal_and_owners_
     let cwd = string_list(&["/workspace/repo"]);
 
     let baseline_oid = git_commit_oid(
-        invoke_git_tool_success(
-            &harness.executor,
-            &harness.worker_id.agent_id,
-            harness.fingerprint,
-            harness.caller.clone(),
-            &harness.git_definition,
-            "commit",
+        harness
+            .git(
+                "commit",
+                BTreeMap::from([
+                    ("working-directory", cwd.clone()),
+                    ("cwd", SchemaValue::String("/".to_string())),
+                    ("message", string_list(&["baseline"])),
+                    ("author", optional_string(None)),
+                    ("allow-empty", SchemaValue::Bool(true)),
+                ]),
+            )
+            .await?,
+    )?;
+    harness
+        .filesystem(
+            "write-file",
+            filesystem_tool_input(vec![
+                string_input("path", "workspace/repo/recovered.txt"),
+                string_input("content", "recovered\n"),
+                bool_input("create-parent-directories", false),
+            ]),
+        )
+        .await?;
+    harness
+        .git(
+            "add",
             BTreeMap::from([
                 ("working-directory", cwd.clone()),
                 ("cwd", SchemaValue::String("/".to_string())),
-                ("message", string_list(&["baseline"])),
-                ("author", optional_string(None)),
-                ("allow-empty", SchemaValue::Bool(true)),
+                ("paths", string_list(&["recovered.txt"])),
+                ("all", SchemaValue::Bool(false)),
+                ("update", SchemaValue::Bool(false)),
             ]),
         )
-        .await?,
-    )?;
-    invoke_filesystem_tool_success(
-        &harness.executor,
-        &harness.worker_id.agent_id,
-        harness.fingerprint,
-        harness.caller.clone(),
-        &harness.filesystem_definitions,
-        "write-file",
-        filesystem_tool_input(vec![
-            (
-                "path",
-                SchemaType::string(),
-                SchemaValue::String("workspace/repo/recovered.txt".to_string()),
-            ),
-            (
-                "content",
-                SchemaType::string(),
-                SchemaValue::String("recovered\n".to_string()),
-            ),
-            (
-                "create-parent-directories",
-                SchemaType::bool(),
-                SchemaValue::Bool(false),
-            ),
-        ]),
-    )
-    .await?;
-    invoke_git_tool_success(
-        &harness.executor,
-        &harness.worker_id.agent_id,
-        harness.fingerprint,
-        harness.caller.clone(),
-        &harness.git_definition,
-        "add",
-        BTreeMap::from([
-            ("working-directory", cwd.clone()),
-            ("cwd", SchemaValue::String("/".to_string())),
-            ("paths", string_list(&["recovered.txt"])),
-            ("all", SchemaValue::Bool(false)),
-            ("update", SchemaValue::Bool(false)),
-        ]),
-    )
-    .await?;
+        .await?;
 
+    let key = crash_commit_at_completion_gate(&harness, &cwd).await?;
+    harness.executor = harness.executor.restart(Teardown::Drop).await?;
+    recover_commit_after_restart(&harness, key, &cwd, &baseline_oid).await?;
+    check_owner_isolation(&harness).await
+}
+
+/// Holds a git commit at its live body completion, checks that its entity Start has no End and no
+/// Cancelled, then shuts the executor down and drops the gate. Returns the commit's key.
+async fn crash_commit_at_completion_gate(
+    harness: &GitToolHarness,
+    cwd: &SchemaValue,
+) -> anyhow::Result<IdempotencyKey> {
     let mut completion = harness
         .executor
         .gate_next_live_entity_body_completion(&harness.worker_id.agent_id, "git");
     let key = IdempotencyKey::fresh();
     {
-        let mut commit = Box::pin(invoke_git_tool_success_with_key(
-            &harness.executor,
-            &harness.worker_id.agent_id,
-            harness.fingerprint,
+        let mut commit = Box::pin(harness.git_with_key(
             key.clone(),
-            harness.caller.clone(),
-            &harness.git_definition,
             "commit",
             BTreeMap::from([
                 ("working-directory", cwd.clone()),
@@ -1554,14 +1406,7 @@ async fn builtin_git_tool_commit_recovers_after_body_before_terminal_and_owners_
         .get_oplog(&harness.worker_id, OplogIndex::INITIAL)
         .await?;
     let entity_start = oplog
-        .iter()
-        .rev()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(params) if params.function_name == "golem::entity::invoke" => {
-                Some(entry.oplog_index)
-            }
-            _ => None,
-        })
+        .last_index_of(|entry| is_start_of(entry, ENTITY_INVOKE_FN))
         .expect("Git commit has an entity Start");
     assert!(oplog.iter().all(|entry| {
         !matches!(&entry.entry, PublicOplogEntry::End(params) if params.start_index == entity_start)
@@ -1573,37 +1418,23 @@ async fn builtin_git_tool_commit_recovers_after_body_before_terminal_and_owners_
         .shutdown_and_wait_for_invocation_loops()
         .await?;
     drop(completion);
-    let GitToolHarness {
-        context,
-        environment_state,
-        executor,
-        caller_component,
-        worker_id,
-        fingerprint,
-        caller,
-        git_definition,
-        filesystem_definitions,
-    } = harness;
-    drop(executor);
-    let executor = start_with_overrides(
-        deps,
-        &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state),
-            ..Default::default()
-        },
-    )
-    .await?;
+    Ok(key)
+}
+
+/// Retries the crashed commit under its key on the restarted executor and checks the recovered
+/// ref, the committed file and the log.
+async fn recover_commit_after_restart(
+    harness: &GitToolHarness,
+    key: IdempotencyKey,
+    cwd: &SchemaValue,
+    baseline_oid: &str,
+) -> anyhow::Result<()> {
     let recovered_oid = git_commit_oid(
-        tokio::time::timeout(
-            std::time::Duration::from_secs(60),
-            invoke_git_tool_success_with_key(
-                &executor,
-                &worker_id.agent_id,
-                fingerprint,
+        within(
+            RESTART_CALL_TIMEOUT,
+            "the recovered git commit to reach its result",
+            harness.git_with_key(
                 key,
-                caller.clone(),
-                &git_definition,
                 "commit",
                 BTreeMap::from([
                     ("working-directory", cwd.clone()),
@@ -1614,39 +1445,36 @@ async fn builtin_git_tool_commit_recovers_after_body_before_terminal_and_owners_
                 ]),
             ),
         )
-        .await
-        .map_err(|_| anyhow::anyhow!("Git commit recovery timed out"))??,
+        .await??,
     )?;
     let recovered_ref = String::from_utf8(
-        executor
-            .get_file_contents(&worker_id, "/workspace/repo/.git/refs/heads/main")
+        harness
+            .executor
+            .get_file_contents(&harness.worker_id, "/workspace/repo/.git/refs/heads/main")
             .await?
             .to_vec(),
     )?;
     assert_eq!(recovered_oid, recovered_ref.trim());
     assert_eq!(
-        executor
-            .get_file_contents(&worker_id, "/workspace/repo/recovered.txt")
+        harness
+            .executor
+            .get_file_contents(&harness.worker_id, "/workspace/repo/recovered.txt")
             .await?
             .as_ref(),
         b"recovered\n"
     );
-    let log = invoke_git_tool_success(
-        &executor,
-        &worker_id.agent_id,
-        fingerprint,
-        caller.clone(),
-        &git_definition,
-        "log",
-        BTreeMap::from([
-            ("working-directory", cwd.clone()),
-            ("cwd", SchemaValue::String("/".to_string())),
-            ("ref", optional_string(None)),
-            ("max-count", SchemaValue::F64(2.0)),
-            ("oneline", SchemaValue::Bool(true)),
-        ]),
-    )
-    .await?;
+    let log = harness
+        .git(
+            "log",
+            BTreeMap::from([
+                ("working-directory", cwd.clone()),
+                ("cwd", SchemaValue::String("/".to_string())),
+                ("ref", optional_string(None)),
+                ("max-count", SchemaValue::F64(2.0)),
+                ("oneline", SchemaValue::Bool(true)),
+            ]),
+        )
+        .await?;
     let Some(SchemaValue::Record { fields: log_fields }) = log else {
         anyhow::bail!("git log returned an unexpected result")
     };
@@ -1664,22 +1492,29 @@ async fn builtin_git_tool_commit_recovers_after_body_before_terminal_and_owners_
             _ => anyhow::bail!("log entry was not a record"),
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    assert_eq!(commit_oids, [recovered_oid.as_str(), baseline_oid.as_str()]);
+    assert_eq!(commit_oids, [recovered_oid.as_str(), baseline_oid]);
 
+    Ok(())
+}
+
+/// A second owner of the caller component gets its own repository and files.
+async fn check_owner_isolation(harness: &GitToolHarness) -> anyhow::Result<()> {
     let isolated_id = agent_key!("ToolStreamingCaller", "git-tool-other-owner");
-    let isolated_worker = executor
-        .start_agent(&caller_component.id, isolated_id)
+    let isolated_worker = harness
+        .executor
+        .start_agent(&harness.caller_component.id, isolated_id)
         .await?;
-    let isolated_fingerprint = executor
+    let isolated_fingerprint = harness
+        .executor
         .get_worker_metadata(&isolated_worker)
         .await?
         .fingerprint;
     invoke_git_tool_success(
-        &executor,
+        &harness.executor,
         &isolated_worker.agent_id,
         isolated_fingerprint,
-        caller.clone(),
-        &git_definition,
+        harness.caller.clone(),
+        &harness.git_definition,
         "init",
         BTreeMap::from([
             ("working-directory", string_list(&[])),
@@ -1690,39 +1525,29 @@ async fn builtin_git_tool_commit_recovers_after_body_before_terminal_and_owners_
     )
     .await?;
     invoke_filesystem_tool_success(
-        &executor,
+        &harness.executor,
         &isolated_worker.agent_id,
         isolated_fingerprint,
-        caller,
-        &filesystem_definitions,
+        harness.caller.clone(),
+        &harness.filesystem_definitions,
         "write-file",
         filesystem_tool_input(vec![
-            (
-                "path",
-                SchemaType::string(),
-                SchemaValue::String("workspace/repo/isolated.txt".to_string()),
-            ),
-            (
-                "content",
-                SchemaType::string(),
-                SchemaValue::String("isolated\n".to_string()),
-            ),
-            (
-                "create-parent-directories",
-                SchemaType::bool(),
-                SchemaValue::Bool(false),
-            ),
+            string_input("path", "workspace/repo/isolated.txt"),
+            string_input("content", "isolated\n"),
+            bool_input("create-parent-directories", false),
         ]),
     )
     .await?;
     assert!(
-        executor
-            .get_file_contents(&worker_id, "/workspace/repo/isolated.txt")
+        harness
+            .executor
+            .get_file_contents(&harness.worker_id, "/workspace/repo/isolated.txt")
             .await
             .is_err()
     );
     assert!(
-        executor
+        harness
+            .executor
             .get_file_contents(&isolated_worker, "/workspace/repo/recovered.txt")
             .await
             .is_err()
@@ -1793,18 +1618,10 @@ async fn git_network_probe_transfers_authenticated_pack_over_wasi_http(
     #[tagged_as("git_tool")] git_tool: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use anyhow::Context as _;
-    use base64::Engine as _;
-
     #[derive(FromSchema)]
     struct Prepared {
         oid: String,
         pack: String,
-    }
-    #[derive(FromSchema)]
-    struct Transferred {
-        oid: String,
-        contents: String,
     }
 
     fn pkt_line(payload: &str) -> String {
@@ -1851,13 +1668,13 @@ async fn git_network_probe_transfers_authenticated_pack_over_wasi_http(
     let interrupted_push_requests_for_server = interrupted_push_requests.clone();
     let recovery_downloads = Arc::new(AtomicUsize::new(0));
     let recovery_downloads_for_server = recovery_downloads.clone();
-    let recovery_started = Arc::new(tokio::sync::Notify::new());
+    let recovery_started = Arc::new(Notify::new());
     let recovery_started_for_server = recovery_started.clone();
-    let cancelled_started = Arc::new(tokio::sync::Notify::new());
+    let cancelled_started = Arc::new(Notify::new());
     let cancelled_started_for_server = cancelled_started.clone();
-    let recovery_disposed = tokio_util::sync::CancellationToken::new();
+    let recovery_disposed = CancellationToken::new();
     let recovery_disposed_for_server = recovery_disposed.clone();
-    let cancelled_disposed = tokio_util::sync::CancellationToken::new();
+    let cancelled_disposed = CancellationToken::new();
     let cancelled_disposed_for_server = cancelled_disposed.clone();
     let server = tokio::spawn(async move {
         let route = Router::new()
@@ -2076,10 +1893,53 @@ async fn git_network_probe_transfers_authenticated_pack_over_wasi_http(
         axum::serve(listener, route).await.unwrap();
     });
 
+    check_probe_transfer(&executor, &component, &agent_id, &worker_id, port, &oid).await?;
+
+    let harness = start_git_tool_harness(
+        last_unique_id,
+        deps,
+        caller,
+        filesystem_tools,
+        git_tool,
+        "git-tool-pack-transfer",
+    )
+    .await?;
+    initialize_git_harness(&harness, "main").await?;
+    check_clone_and_recovery(
+        &harness,
+        port,
+        &oid,
+        &recovery_started,
+        &recovery_disposed,
+        &recovery_downloads,
+    )
+    .await?;
+    check_clone_cancellation(&harness, port, &cancelled_started, &cancelled_disposed).await?;
+    check_push_and_restart(&harness, port, &pushed, &interrupted_push_requests).await?;
+    server.abort();
+    Ok(())
+}
+
+/// The probe agent fetches the authenticated pack over `wasi:http`: two discovery and transfer
+/// calls, each with an End, and no socket call.
+async fn check_probe_transfer(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    agent_id: &ParsedAgentKey,
+    worker_id: &OwnedAgentId,
+    port: u16,
+    oid: &str,
+) -> anyhow::Result<()> {
+    #[derive(FromSchema)]
+    struct Transferred {
+        oid: String,
+        contents: String,
+    }
+
     let transferred: Transferred = executor
         .invoke_and_await_agent(
-            &component,
-            &agent_id,
+            component,
+            agent_id,
             "transfer",
             data_value!(
                 format!("http://localhost:{port}/authenticated.git"),
@@ -2091,14 +1951,9 @@ async fn git_network_probe_transfers_authenticated_pack_over_wasi_http(
     assert_eq!(transferred.oid, oid);
     assert_eq!(transferred.contents, "actual smart-HTTP pack transfer\n");
 
-    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let oplog = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
     for function_name in ["http::client::send", "http::types::response::consume-body"] {
-        let starts = oplog
-            .iter()
-            .filter(|entry| {
-                matches!(&entry.entry, PublicOplogEntry::Start(params) if params.function_name == function_name)
-            })
-            .collect::<Vec<_>>();
+        let starts = oplog.starts_of(function_name);
         assert_eq!(
             starts.len(),
             2,
@@ -2113,17 +1968,19 @@ async fn git_network_probe_transfers_authenticated_pack_over_wasi_http(
     assert!(oplog.iter().all(|entry| {
         !matches!(&entry.entry, PublicOplogEntry::Start(params) if params.function_name.starts_with("sockets::"))
     }));
+    Ok(())
+}
 
-    let harness = start_git_tool_harness(
-        last_unique_id,
-        deps,
-        caller,
-        filesystem_tools,
-        git_tool,
-        "git-tool-pack-transfer",
-    )
-    .await?;
-    initialize_git_harness(&harness, "main").await?;
+/// The git tool clones the repository, then a clone whose download stops halfway recovers after a
+/// simulated crash and downloads the pack again.
+async fn check_clone_and_recovery(
+    harness: &GitToolHarness,
+    port: u16,
+    oid: &str,
+    recovery_started: &Notify,
+    recovery_disposed: &CancellationToken,
+    recovery_downloads: &AtomicUsize,
+) -> anyhow::Result<()> {
     let clone_fields = |url: String, directory: &str| {
         BTreeMap::from([
             ("cwd", SchemaValue::String("/".to_string())),
@@ -2140,16 +1997,12 @@ async fn git_network_probe_transfers_authenticated_pack_over_wasi_http(
             ("no-tags", SchemaValue::Bool(false)),
         ])
     };
-    invoke_git_tool_success(
-        &harness.executor,
-        &harness.worker_id.agent_id,
-        harness.fingerprint,
-        harness.caller.clone(),
-        &harness.git_definition,
-        "clone",
-        clone_fields(format!("http://localhost:{port}/repo.git"), "clone"),
-    )
-    .await?;
+    harness
+        .git(
+            "clone",
+            clone_fields(format!("http://localhost:{port}/repo.git"), "clone"),
+        )
+        .await?;
     for (file, expected) in [
         ("file.txt", "actual smart-HTTP pack transfer\n".to_string()),
         (".git/refs/heads/main", format!("{oid}\n")),
@@ -2171,27 +2024,27 @@ async fn git_network_probe_transfers_authenticated_pack_over_wasi_http(
     }
     let recovery_url = format!("http://localhost:{port}/recover.git");
     {
-        let recovery = invoke_git_tool_success(
-            &harness.executor,
-            &harness.worker_id.agent_id,
-            harness.fingerprint,
-            harness.caller.clone(),
-            &harness.git_definition,
-            "clone",
-            clone_fields(recovery_url, "recovered"),
-        );
+        let recovery = harness.git("clone", clone_fields(recovery_url, "recovered"));
         tokio::pin!(recovery);
         tokio::select! {
             result = &mut recovery => anyhow::bail!("clone settled before the partial download gate: {result:?}"),
-            started = tokio::time::timeout(Duration::from_secs(30), recovery_started.notified()) => { started?; }
+            started = within(SETTLE_TIMEOUT, "the partial download to reach its gate", recovery_started.notified()) => { started?; }
         }
         harness.executor.simulated_crash(&harness.worker_id).await?;
-        let evidence = tokio::time::timeout(Duration::from_secs(30), &mut recovery)
-            .await
-            .context("clone did not recover from a partial download")??;
+        let evidence = within(
+            SETTLE_TIMEOUT,
+            "the clone to reach its result after a partial download",
+            &mut recovery,
+        )
+        .await??;
         assert!(evidence.is_some());
     }
-    tokio::time::timeout(Duration::from_secs(5), recovery_disposed.cancelled()).await?;
+    within(
+        BODY_DISPOSAL_TIMEOUT,
+        "the partial download body to reach disposal",
+        recovery_disposed.cancelled(),
+    )
+    .await?;
     assert_eq!(recovery_downloads.load(Ordering::SeqCst), 2);
     for (file, expected) in [
         ("file.txt", "actual smart-HTTP pack transfer\n".to_string()),
@@ -2208,7 +2061,16 @@ async fn git_network_probe_transfers_authenticated_pack_over_wasi_http(
             "recovered {file}"
         );
     }
+    Ok(())
+}
 
+/// Cancelling a clone during its download publishes no refs and leaves the agent usable.
+async fn check_clone_cancellation(
+    harness: &GitToolHarness,
+    port: u16,
+    cancelled_started: &Notify,
+    cancelled_disposed: &CancellationToken,
+) -> anyhow::Result<()> {
     let caller_agent = agent_key!("ToolStreamingCaller", "git-tool-pack-transfer");
     let gate = harness
         .executor
@@ -2237,7 +2099,7 @@ async fn git_network_probe_transfers_authenticated_pack_over_wasi_http(
         tokio::pin!(cancellation);
         tokio::select! {
             result = &mut cancellation => anyhow::bail!("clone cancellation settled before the download gate: {result:?}"),
-            started = tokio::time::timeout(Duration::from_secs(30), cancelled_started.notified()) => { started?; }
+            started = within(SETTLE_TIMEOUT, "the cancelled download to reach its gate", cancelled_started.notified()) => { started?; }
         }
         harness
             .executor
@@ -2247,16 +2109,24 @@ async fn git_network_probe_transfers_authenticated_pack_over_wasi_http(
                 vec![],
             )
             .await?;
-        let cancelled: bool = tokio::time::timeout(Duration::from_secs(30), &mut cancellation)
-            .await
-            .context("active clone cancellation did not settle")??
-            .into_typed()?;
+        let cancelled: bool = within(
+            SETTLE_TIMEOUT,
+            "the active clone cancellation to reach its result",
+            &mut cancellation,
+        )
+        .await??
+        .into_typed()?;
         assert!(
             cancelled,
             "active tool cancellation must select the typed RPC Cancelled result"
         );
     }
-    tokio::time::timeout(Duration::from_secs(5), cancelled_disposed.cancelled()).await?;
+    within(
+        BODY_DISPOSAL_TIMEOUT,
+        "the cancelled download body to reach disposal",
+        cancelled_disposed.cancelled(),
+    )
+    .await?;
     for path in ["refs/heads/main", "refs/remotes/origin/main"] {
         assert!(
             harness
@@ -2270,140 +2140,115 @@ async fn git_network_probe_transfers_authenticated_pack_over_wasi_http(
             "a cancelled partial pack must not publish {path}"
         );
     }
-    let usable = invoke_git_tool_success(
-        &harness.executor,
-        &harness.worker_id.agent_id,
-        harness.fingerprint,
-        harness.caller.clone(),
-        &harness.git_definition,
-        "status",
-        BTreeMap::from([
-            ("cwd", SchemaValue::String("/".to_string())),
-            ("working-directory", string_list(&["/workspace/recovered"])),
-            ("paths", string_list(&[])),
-            ("short", SchemaValue::Bool(true)),
-            ("porcelain", SchemaValue::String("v1".to_string())),
-            ("null", SchemaValue::Bool(false)),
-        ]),
-    )
-    .await?;
+    let usable = harness
+        .git(
+            "status",
+            BTreeMap::from([
+                ("cwd", SchemaValue::String("/".to_string())),
+                ("working-directory", string_list(&["/workspace/recovered"])),
+                ("paths", string_list(&[])),
+                ("short", SchemaValue::Bool(true)),
+                ("porcelain", SchemaValue::String("v1".to_string())),
+                ("null", SchemaValue::Bool(false)),
+            ]),
+        )
+        .await?;
     let Some(SchemaValue::Record { fields }) = usable else {
         anyhow::bail!("expected status result after cancellation");
     };
     assert!(matches!(&fields[0], SchemaValue::List { elements } if elements.is_empty()));
-    invoke_filesystem_tool_success(
-        &harness.executor,
-        &harness.worker_id.agent_id,
-        harness.fingerprint,
-        harness.caller.clone(),
-        &harness.filesystem_definitions,
-        "write-file",
-        filesystem_tool_input(vec![
-            (
-                "path",
-                SchemaType::string(),
-                SchemaValue::String("workspace/repo/file.txt".to_string()),
-            ),
-            (
-                "content",
-                SchemaType::string(),
-                SchemaValue::String("pushed over wasi-http\n".to_string()),
-            ),
-            (
-                "create-parent-directories",
-                SchemaType::bool(),
-                SchemaValue::Bool(false),
-            ),
-        ]),
-    )
-    .await?;
-    invoke_git_tool_success(
-        &harness.executor,
-        &harness.worker_id.agent_id,
-        harness.fingerprint,
-        harness.caller.clone(),
-        &harness.git_definition,
-        "add",
-        BTreeMap::from([
-            ("cwd", SchemaValue::String("/".to_string())),
-            ("working-directory", string_list(&["/workspace/repo"])),
-            ("paths", string_list(&["file.txt"])),
-            ("all", SchemaValue::Bool(false)),
-            ("update", SchemaValue::Bool(false)),
-        ]),
-    )
-    .await?;
-    let pushed_oid = git_commit_oid(
-        invoke_git_tool_success(
-            &harness.executor,
-            &harness.worker_id.agent_id,
-            harness.fingerprint,
-            harness.caller.clone(),
-            &harness.git_definition,
-            "commit",
+    Ok(())
+}
+
+/// The git tool pushes a commit and clones it back, then a push whose response is lost fails once
+/// and replays the same failure after a simulated crash without a second POST.
+async fn check_push_and_restart(
+    harness: &GitToolHarness,
+    port: u16,
+    pushed: &std::sync::Mutex<Option<(String, Vec<u8>)>>,
+    interrupted_push_requests: &AtomicUsize,
+) -> anyhow::Result<()> {
+    harness
+        .filesystem(
+            "write-file",
+            filesystem_tool_input(vec![
+                string_input("path", "workspace/repo/file.txt"),
+                string_input("content", "pushed over wasi-http\n"),
+                bool_input("create-parent-directories", false),
+            ]),
+        )
+        .await?;
+    harness
+        .git(
+            "add",
             BTreeMap::from([
                 ("cwd", SchemaValue::String("/".to_string())),
                 ("working-directory", string_list(&["/workspace/repo"])),
-                ("message", string_list(&["push fixture"])),
-                ("author", optional_string(None)),
-                ("allow-empty", SchemaValue::Bool(false)),
+                ("paths", string_list(&["file.txt"])),
+                ("all", SchemaValue::Bool(false)),
+                ("update", SchemaValue::Bool(false)),
             ]),
         )
-        .await?,
+        .await?;
+    let pushed_oid = git_commit_oid(
+        harness
+            .git(
+                "commit",
+                BTreeMap::from([
+                    ("cwd", SchemaValue::String("/".to_string())),
+                    ("working-directory", string_list(&["/workspace/repo"])),
+                    ("message", string_list(&["push fixture"])),
+                    ("author", optional_string(None)),
+                    ("allow-empty", SchemaValue::Bool(false)),
+                ]),
+            )
+            .await?,
     )?;
-    invoke_git_tool_success(
-        &harness.executor,
-        &harness.worker_id.agent_id,
-        harness.fingerprint,
-        harness.caller.clone(),
-        &harness.git_definition,
-        "push",
-        BTreeMap::from([
-            ("cwd", SchemaValue::String("/".to_string())),
-            ("working-directory", string_list(&["/workspace/repo"])),
-            (
-                "remote",
-                optional_string(Some(&format!("http://localhost:{port}/repo.git"))),
-            ),
-            ("refspecs", string_list(&["main:refs/heads/fresh"])),
-            ("set-upstream", SchemaValue::Bool(false)),
-            ("delete", SchemaValue::Bool(false)),
-            ("tags", SchemaValue::Bool(false)),
-            ("all", SchemaValue::Bool(false)),
-            ("force", SchemaValue::Bool(false)),
-            ("force-with-lease", SchemaValue::Bool(false)),
-            ("lease", optional_string(None)),
-            ("atomic", SchemaValue::Bool(false)),
-        ]),
-    )
-    .await?;
+    harness
+        .git(
+            "push",
+            BTreeMap::from([
+                ("cwd", SchemaValue::String("/".to_string())),
+                ("working-directory", string_list(&["/workspace/repo"])),
+                (
+                    "remote",
+                    optional_string(Some(&format!("http://localhost:{port}/repo.git"))),
+                ),
+                ("refspecs", string_list(&["main:refs/heads/fresh"])),
+                ("set-upstream", SchemaValue::Bool(false)),
+                ("delete", SchemaValue::Bool(false)),
+                ("tags", SchemaValue::Bool(false)),
+                ("all", SchemaValue::Bool(false)),
+                ("force", SchemaValue::Bool(false)),
+                ("force-with-lease", SchemaValue::Bool(false)),
+                ("lease", optional_string(None)),
+                ("atomic", SchemaValue::Bool(false)),
+            ]),
+        )
+        .await?;
     assert_eq!(pushed.lock().unwrap().as_ref().unwrap().0, pushed_oid);
-    invoke_git_tool_success(
-        &harness.executor,
-        &harness.worker_id.agent_id,
-        harness.fingerprint,
-        harness.caller.clone(),
-        &harness.git_definition,
-        "clone",
-        BTreeMap::from([
-            ("cwd", SchemaValue::String("/".to_string())),
-            ("working-directory", string_list(&["/workspace"])),
-            (
-                "repository",
-                SchemaValue::String(format!("http://localhost:{port}/pushed.git")),
-            ),
-            ("directory", optional_string(Some("roundtrip"))),
-            ("origin", optional_string(None)),
-            ("branch", optional_string(None)),
-            ("depth", SchemaValue::Option { inner: None }),
-            ("single-branch", SchemaValue::Bool(false)),
-            ("no-single-branch", SchemaValue::Bool(false)),
-            ("no-checkout", SchemaValue::Bool(false)),
-            ("tags", SchemaValue::Bool(false)),
-            ("no-tags", SchemaValue::Bool(false)),
-        ]),
-    )
-    .await?;
+    harness
+        .git(
+            "clone",
+            BTreeMap::from([
+                ("cwd", SchemaValue::String("/".to_string())),
+                ("working-directory", string_list(&["/workspace"])),
+                (
+                    "repository",
+                    SchemaValue::String(format!("http://localhost:{port}/pushed.git")),
+                ),
+                ("directory", optional_string(Some("roundtrip"))),
+                ("origin", optional_string(None)),
+                ("branch", optional_string(None)),
+                ("depth", SchemaValue::Option { inner: None }),
+                ("single-branch", SchemaValue::Bool(false)),
+                ("no-single-branch", SchemaValue::Bool(false)),
+                ("no-checkout", SchemaValue::Bool(false)),
+                ("tags", SchemaValue::Bool(false)),
+                ("no-tags", SchemaValue::Bool(false)),
+            ]),
+        )
+        .await?;
     for (file, expected) in [
         ("file.txt", "pushed over wasi-http\n".to_string()),
         (".git/refs/heads/fresh", format!("{pushed_oid}\n")),
@@ -2453,8 +2298,9 @@ async fn git_network_probe_transfers_authenticated_pack_over_wasi_http(
         },
     );
     let interrupted_key = IdempotencyKey::fresh();
-    let interrupted = tokio::time::timeout(
-        Duration::from_secs(30),
+    let interrupted = within(
+        SETTLE_TIMEOUT,
+        "the interrupted push to reach its result",
         harness.executor.invoke_external_tool(
             &harness.worker_id.agent_id,
             harness.fingerprint,
@@ -2467,8 +2313,7 @@ async fn git_network_probe_transfers_authenticated_pack_over_wasi_http(
             None,
         ),
     )
-    .await
-    .context("interrupted push did not settle")??;
+    .await??;
     let AgentInvocationResult::ExternalTool {
         result: Err(SerializableToolRpcError::RemoteToolError(error)),
     } = &interrupted.result
@@ -2494,27 +2339,20 @@ async fn git_network_probe_transfers_authenticated_pack_over_wasi_http(
         ("porcelain", SchemaValue::String("v1".to_string())),
         ("null", SchemaValue::Bool(false)),
     ]);
-    let status = tokio::time::timeout(
-        Duration::from_secs(30),
-        invoke_git_tool_success(
-            &harness.executor,
-            &harness.worker_id.agent_id,
-            harness.fingerprint,
-            harness.caller.clone(),
-            &harness.git_definition,
-            "status",
-            status_fields.clone(),
-        ),
+    let status = within(
+        SETTLE_TIMEOUT,
+        "the status after the interrupted push to reach its result",
+        harness.git("status", status_fields.clone()),
     )
-    .await
-    .context("status after interrupted push did not settle")??;
+    .await??;
     let Some(SchemaValue::Record { fields }) = status else {
         anyhow::bail!("expected status result");
     };
     assert!(matches!(&fields[0], SchemaValue::List { elements } if elements.is_empty()));
     harness.executor.simulated_crash(&harness.worker_id).await?;
-    let replayed = tokio::time::timeout(
-        Duration::from_secs(30),
+    let replayed = within(
+        SETTLE_TIMEOUT,
+        "the failed push lookup after the restart to reach its result",
         harness.executor.invoke_external_tool(
             &harness.worker_id.agent_id,
             harness.fingerprint,
@@ -2527,23 +2365,14 @@ async fn git_network_probe_transfers_authenticated_pack_over_wasi_http(
             None,
         ),
     )
-    .await
-    .context("failed push lookup after restart did not settle")??;
+    .await??;
     assert_eq!(replayed.result, interrupted.result);
-    let status = tokio::time::timeout(
-        Duration::from_secs(30),
-        invoke_git_tool_success(
-            &harness.executor,
-            &harness.worker_id.agent_id,
-            harness.fingerprint,
-            harness.caller.clone(),
-            &harness.git_definition,
-            "status",
-            status_fields,
-        ),
+    let status = within(
+        SETTLE_TIMEOUT,
+        "the status after the restart to reach its result",
+        harness.git("status", status_fields),
     )
-    .await
-    .context("status after restart did not settle")??;
+    .await??;
     let Some(SchemaValue::Record { fields }) = status else {
         anyhow::bail!("expected status after restart");
     };
@@ -2553,13 +2382,10 @@ async fn git_network_probe_transfers_authenticated_pack_over_wasi_http(
         .executor
         .get_oplog(&harness.worker_id, OplogIndex::INITIAL)
         .await?;
-    assert!(tool_oplog.iter().any(|entry| {
-        matches!(&entry.entry, PublicOplogEntry::Start(params) if params.function_name == "http::client::send")
-    }));
+    assert!(!tool_oplog.starts_of("http::client::send").is_empty());
     assert!(tool_oplog.iter().all(|entry| {
         !matches!(&entry.entry, PublicOplogEntry::Start(params) if params.function_name.starts_with("sockets::"))
     }));
-    server.abort();
     Ok(())
 }
 
@@ -2574,17 +2400,11 @@ async fn builtin_git_remote_secrets_redirects_and_discovery(
     #[tagged_as("git_tool")] git_tool: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::agent_secret::{
-        AgentSecretId, AgentSecretRevision, CanonicalAgentSecretPath,
-    };
-    use golem_common::schema::SecretValuePayload;
-    use golem_service_base::model::agent_secret::AgentSecret;
-
     fn stalled_body(
         bytes: Vec<u8>,
-        disposed: &Arc<std::sync::Mutex<Vec<tokio_util::sync::CancellationToken>>>,
+        disposed: &Arc<std::sync::Mutex<Vec<CancellationToken>>>,
     ) -> Body {
-        let token = tokio_util::sync::CancellationToken::new();
+        let token = CancellationToken::new();
         disposed.lock().unwrap().push(token.clone());
         let stream = futures::stream::unfold(
             (Some(bytes), token.drop_guard()),
@@ -2687,7 +2507,7 @@ async fn builtin_git_remote_secrets_redirects_and_discovery(
             }
         }),
     );
-    let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+    let _server = AbortOnDropHandle::new(tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     }));
 
@@ -2716,14 +2536,14 @@ async fn builtin_git_remote_secrets_redirects_and_discovery(
     };
     let secret_id = AgentSecretId::new();
     let secret_path = vec!["git-auth".to_string()];
-    let secret_value = golem_common::schema::render::from_json_value(
+    let secret_value = from_json_value(
         &secret_type,
         &secret_type.root,
         &serde_json::json!({"origin": base, "bearer": "transport-secret"}),
     )?;
     harness.environment_state.set_agent_secret(AgentSecret {
         id: secret_id,
-        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+        owner: AgentSecretOwner::Environment,
         destinations: vec![],
         environment_id: harness.context.default_environment_id,
         path: CanonicalAgentSecretPath(secret_path.clone()),
@@ -2741,12 +2561,7 @@ async fn builtin_git_remote_secrets_redirects_and_discovery(
         }))),
     };
     let invoke = |repository: &str, heads: bool, tags: bool, symref: bool| {
-        invoke_git_tool_success(
-            &harness.executor,
-            &harness.worker_id.agent_id,
-            harness.fingerprint,
-            harness.caller.clone(),
-            &harness.git_definition,
+        harness.git(
             "ls-remote",
             BTreeMap::from([
                 ("cwd", SchemaValue::String("/".to_string())),
@@ -2813,25 +2628,21 @@ async fn builtin_git_remote_secrets_redirects_and_discovery(
         fields[1],
         SchemaValue::String(format!("{oid}\trefs/heads/main\n"))
     );
-    invoke_git_tool_success(
-        &harness.executor,
-        &harness.worker_id.agent_id,
-        harness.fingerprint,
-        harness.caller.clone(),
-        &harness.git_definition,
-        "config",
-        BTreeMap::from([
-            ("cwd", SchemaValue::String("/".to_string())),
-            ("working-directory", string_list(&["/workspace/repo"])),
-            ("local", SchemaValue::Bool(true)),
-            (
-                "key",
-                SchemaValue::String("http.followRedirects".to_string()),
-            ),
-            ("value", optional_string(Some("false"))),
-        ]),
-    )
-    .await?;
+    harness
+        .git(
+            "config",
+            BTreeMap::from([
+                ("cwd", SchemaValue::String("/".to_string())),
+                ("working-directory", string_list(&["/workspace/repo"])),
+                ("local", SchemaValue::Bool(true)),
+                (
+                    "key",
+                    SchemaValue::String("http.followRedirects".to_string()),
+                ),
+                ("value", optional_string(Some("false"))),
+            ]),
+        )
+        .await?;
     let before = requests.lock().unwrap().len();
     assert!(
         invoke("same", false, false, false)
@@ -2844,13 +2655,56 @@ async fn builtin_git_remote_secrets_redirects_and_discovery(
     let bodies = disposed.lock().unwrap().clone();
     assert!(bodies.len() >= 4);
     for body in bodies {
-        tokio::time::timeout(Duration::from_secs(5), body.cancelled()).await?;
+        within(
+            BODY_DISPOSAL_TIMEOUT,
+            "the unused response body to reach disposal",
+            body.cancelled(),
+        )
+        .await?;
     }
     let oplog = harness
         .executor
         .get_oplog(&harness.worker_id, OplogIndex::INITIAL)
         .await?;
     assert!(oplog.iter().all(|entry| !matches!(&entry.entry, PublicOplogEntry::Start(params) if params.function_name.starts_with("sockets::"))));
+    Ok(())
+}
+
+/// How long a queued tool call must stay pending behind an active body on the same owner.
+const QUEUED_PENDING_WINDOW: Duration = Duration::from_millis(200);
+/// How long a stalled response body may take to be disposed after its call settles.
+const BODY_DISPOSAL_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a clock-waiting owner may take to suspend and unload.
+const CLOCK_UNLOAD_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a clock-waiting owner may take to reach `Suspended`.
+const CLOCK_SUSPEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a suspended clock invocation may take to resume and return.
+const CLOCK_RESULT_TIMEOUT: Duration = Duration::from_secs(45);
+/// How long a web-fetch call or a test server event may take around a bounded fetch.
+const WEB_FETCH_DEADLINE: Duration = Duration::from_secs(2);
+
+/// Waits until `worker` is `Suspended` and unloaded while `invocation` is still pending. Panics
+/// with `what` when the invocation finishes first.
+async fn unload_while_pending<F>(
+    executor: &TestWorkerExecutor,
+    worker: &OwnedAgentId,
+    invocation: &mut F,
+    what: &str,
+) -> anyhow::Result<()>
+where
+    F: Future + Unpin,
+    F::Output: Debug,
+{
+    tokio::select! {
+        result = &mut *invocation => panic!("{what} finished before suspension: {result:?}"),
+        unloaded = tokio::time::timeout(CLOCK_UNLOAD_TIMEOUT, async {
+            executor.wait_for_status(worker, AgentStatus::Suspended, CLOCK_SUSPEND_TIMEOUT).await?;
+            while executor.worker_is_loaded(&worker.clone()).await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok::<(), anyhow::Error>(())
+        }) => { unloaded??; }
+    }
     Ok(())
 }
 
@@ -2864,52 +2718,26 @@ async fn clock_races_complete_through_tool_entity_without_suspending_owner(
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    let executor = start_with_overrides(
+    let fixture = RustProviderFixture::start(
         deps,
-        &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            ..Default::default()
-        },
+        last_unique_id,
+        provider,
+        caller,
+        TestExecutorOverrides::default(),
     )
     .await?;
-    let provider_component = executor
-        .component_dep(&context.default_environment_id, provider)
-        .store()
-        .await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
-    let metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", provider.wasm_name)),
-        false,
-        true,
-    )
-    .await?;
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(
-            rust_provider_deployment(context.account_id, &provider_component, metadata.tools)
-                .bound_to("ToolStreamingCaller")
-                .build(),
-        ),
-    );
+    fixture.deploy(fixture.provider_deployment());
 
     let agent = agent_key!("ToolStreamingCaller", "clock-race-tool-owner");
-    let worker = executor
-        .start_agent(&caller_component.id, agent.clone())
+    let worker = fixture
+        .executor
+        .start_agent(&fixture.caller.id, agent.clone())
         .await?;
-    let boundary = executor.oplog_max_index(&worker).await?;
-    let result = executor
+    let boundary = fixture.executor.oplog_max_index(&worker).await?;
+    let result = fixture
+        .executor
         .invoke_and_await_agent(
-            &caller_component,
+            &fixture.caller,
             &agent,
             "clock_races_through_tool_entity",
             data_value!(),
@@ -2918,7 +2746,7 @@ async fn clock_races_complete_through_tool_entity_without_suspending_owner(
         .into_typed::<Vec<String>>()?;
     assert_eq!(result, ["2", "2", "timer", "flag", "settled"]);
 
-    let interval = executor.get_oplog(&worker, boundary).await?;
+    let interval = fixture.executor.get_oplog(&worker, boundary).await?;
     assert!(
         interval
             .iter()
@@ -2942,53 +2770,27 @@ async fn tool_bodies_read_pending_card_events_without_scanning_the_invocation_op
     const LOCAL_READS: u32 = 500;
     const TOOL_CALLS: u32 = 15;
 
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    let executor = start_with_overrides(
+    let fixture = RustProviderFixture::start(
         deps,
-        &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            ..Default::default()
-        },
+        last_unique_id,
+        provider,
+        caller,
+        TestExecutorOverrides::default(),
     )
     .await?;
-    let provider_component = executor
-        .component_dep(&context.default_environment_id, provider)
-        .store()
-        .await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
-    let metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", provider.wasm_name)),
-        false,
-        true,
-    )
-    .await?;
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(
-            rust_provider_deployment(context.account_id, &provider_component, metadata.tools)
-                .bound_to("ToolStreamingCaller")
-                .build(),
-        ),
-    );
+    fixture.deploy(fixture.provider_deployment());
 
     let agent = agent_key!("ToolStreamingCaller", "card-boundary-tool-owner");
-    let worker = executor
-        .start_agent(&caller_component.id, agent.clone())
+    let worker = fixture
+        .executor
+        .start_agent(&fixture.caller.id, agent.clone())
         .await?;
-    let boundary = executor.oplog_max_index(&worker).await?;
-    let entries_read_before = executor.oplog_entries_read(&worker.agent_id);
-    let completed = executor
+    let boundary = fixture.executor.oplog_max_index(&worker).await?;
+    let entries_read_before = fixture.executor.oplog_entries_read(&worker.agent_id);
+    let completed = fixture
+        .executor
         .invoke_and_await_agent(
-            &caller_component,
+            &fixture.caller,
             &agent,
             "local_clocks_then_tool_clocks",
             data_value!(LOCAL_READS, TOOL_CALLS),
@@ -2996,18 +2798,10 @@ async fn tool_bodies_read_pending_card_events_without_scanning_the_invocation_op
         .await?
         .into_typed::<u32>()?;
     assert_eq!(completed, TOOL_CALLS);
-    let entries_read = executor.oplog_entries_read(&worker.agent_id) - entries_read_before;
+    let entries_read = fixture.executor.oplog_entries_read(&worker.agent_id) - entries_read_before;
 
-    let interval = executor.get_oplog(&worker, boundary).await?;
-    let tool_bodies = interval
-        .iter()
-        .filter(|entry| {
-            matches!(
-                &entry.entry,
-                PublicOplogEntry::Start(params) if params.function_name == "golem::entity::invoke"
-            )
-        })
-        .count();
+    let interval = fixture.executor.get_oplog(&worker, boundary).await?;
+    let tool_bodies = interval.starts_of(ENTITY_INVOKE_FN).len();
     assert_eq!(tool_bodies, TOOL_CALLS as usize);
     let invocation_entries = interval
         .iter()
@@ -3033,77 +2827,45 @@ async fn long_clock_through_tool_entity_suspends_and_reconstructs_owner(
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    let executor = start_with_overrides(
+    let fixture = RustProviderFixture::start(
         deps,
-        &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            configure: Some(Arc::new(|config| {
-                config.suspend.wait_suspend_check_interval = Duration::from_millis(100);
-            })),
-            ..Default::default()
-        },
+        last_unique_id,
+        provider,
+        caller,
+        TestExecutorOverrides::configured(|config| {
+            config.suspend.wait_suspend_check_interval = SUSPEND_CHECK_INTERVAL;
+        }),
     )
     .await?;
-    let provider_component = executor
-        .component_dep(&context.default_environment_id, provider)
-        .store()
-        .await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
-    let metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", provider.wasm_name)),
-        false,
-        true,
-    )
-    .await?;
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(
-            rust_provider_deployment(context.account_id, &provider_component, metadata.tools)
-                .bound_to("ToolStreamingCaller")
-                .build(),
-        ),
-    );
+    fixture.deploy(fixture.provider_deployment());
 
     let agent = agent_key!("ToolStreamingCaller", "long-clock-tool-owner");
-    let worker = executor
-        .start_agent(&caller_component.id, agent.clone())
+    let worker = fixture
+        .executor
+        .start_agent(&fixture.caller.id, agent.clone())
         .await?;
-    let loads = executor.instance_load_count(&worker.agent_id);
-    let invocation = executor.invoke_and_await_agent(
-        &caller_component,
+    let loads = fixture.executor.instance_load_count(&worker.agent_id);
+    let invocation = fixture.executor.invoke_and_await_agent(
+        &fixture.caller,
         &agent,
         "long_clock_through_tool_entity",
         data_value!(),
     );
     tokio::pin!(invocation);
-    tokio::select! {
-        result = &mut invocation => panic!("tool timer finished before suspension: {result:?}"),
-        unloaded = tokio::time::timeout(Duration::from_secs(15), async {
-            executor.wait_for_status(&worker, AgentStatus::Suspended, Duration::from_secs(10)).await?;
-            while executor.worker_is_loaded(&worker.clone()).await {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            Ok::<(), anyhow::Error>(())
-        }) => { unloaded??; }
-    }
-    let result = tokio::time::timeout(Duration::from_secs(45), invocation)
-        .await??
-        .into_typed::<Vec<String>>()?;
+    unload_while_pending(&fixture.executor, &worker, &mut invocation, "tool timer").await?;
+    let result = within(
+        CLOCK_RESULT_TIMEOUT,
+        "the resumed clock invocation to reach its result",
+        invocation,
+    )
+    .await??
+    .into_typed::<Vec<String>>()?;
     assert_eq!(result, ["20", "settled"]);
-    assert!(executor.instance_load_count(&worker.agent_id) > loads);
-    let follow_up = executor
+    assert!(fixture.executor.instance_load_count(&worker.agent_id) > loads);
+    let follow_up = fixture
+        .executor
         .invoke_and_await_agent(
-            &caller_component,
+            &fixture.caller,
             &agent,
             "clock_races_through_tool_entity",
             data_value!(),
@@ -3124,77 +2886,39 @@ async fn aggregate_clocks_through_tool_entities_suspend_after_short_result(
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    let executor = start_with_overrides(
+    let fixture = RustProviderFixture::start(
         deps,
-        &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            configure: Some(Arc::new(|config| {
-                config.suspend.wait_suspend_check_interval = Duration::from_millis(100);
-            })),
-            ..Default::default()
-        },
+        last_unique_id,
+        provider,
+        caller,
+        TestExecutorOverrides::configured(|config| {
+            config.suspend.wait_suspend_check_interval = SUSPEND_CHECK_INTERVAL;
+        }),
     )
     .await?;
-    let provider_component = executor
-        .component_dep(&context.default_environment_id, provider)
-        .store()
-        .await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
-    let metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", provider.wasm_name)),
-        false,
-        true,
-    )
-    .await?;
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(
-            rust_provider_deployment(context.account_id, &provider_component, metadata.tools)
-                .bound_to("ToolStreamingCaller")
-                .build(),
-        ),
-    );
+    fixture.deploy(fixture.provider_deployment());
     let agent = agent_key!("ToolStreamingCaller", "aggregate-clock-tool-owner");
-    let worker = executor
-        .start_agent(&caller_component.id, agent.clone())
+    let worker = fixture
+        .executor
+        .start_agent(&fixture.caller.id, agent.clone())
         .await?;
-    let loads = executor.instance_load_count(&worker.agent_id);
-    let invocation = executor.invoke_and_await_agent(
-        &caller_component,
+    let loads = fixture.executor.instance_load_count(&worker.agent_id);
+    let invocation = fixture.executor.invoke_and_await_agent(
+        &fixture.caller,
         &agent,
         "aggregate_clocks_through_tool_entities",
         data_value!(),
     );
     tokio::pin!(invocation);
-    tokio::select! {
-        result = &mut invocation => panic!("aggregate finished before suspension: {result:?}"),
-        unloaded = tokio::time::timeout(Duration::from_secs(15), async {
-            executor.wait_for_status(&worker, AgentStatus::Suspended, Duration::from_secs(10)).await?;
-            while executor.worker_is_loaded(&worker.clone()).await {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            Ok::<(), anyhow::Error>(())
-        }) => { unloaded??; }
-    }
-    let parked = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    unload_while_pending(&fixture.executor, &worker, &mut invocation, "aggregate").await?;
+    let parked = fixture
+        .executor
+        .get_oplog(&worker, OplogIndex::INITIAL)
+        .await?;
     let entity_starts: Vec<_> = parked
-        .iter()
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(params) if params.function_name == "golem::entity::invoke" => {
-                Some(entry.oplog_index)
-            }
-            _ => None,
-        })
+        .starts_of(ENTITY_INVOKE_FN)
+        .into_iter()
+        .map(|entry| entry.oplog_index)
         .collect();
     assert_eq!(entity_starts.len(), 2);
     assert_eq!(
@@ -3207,14 +2931,19 @@ async fn aggregate_clocks_through_tool_entities_suspend_after_short_result(
         1,
         "the short producer must finish before the remaining aggregate wait unloads"
     );
-    let result = tokio::time::timeout(Duration::from_secs(45), invocation)
-        .await??
-        .into_typed::<Vec<String>>()?;
+    let result = within(
+        CLOCK_RESULT_TIMEOUT,
+        "the resumed clock invocation to reach its result",
+        invocation,
+    )
+    .await??
+    .into_typed::<Vec<String>>()?;
     assert_eq!(result, ["20", "2", "settled"]);
-    assert!(executor.instance_load_count(&worker.agent_id) > loads);
-    let follow_up = executor
+    assert!(fixture.executor.instance_load_count(&worker.agent_id) > loads);
+    let follow_up = fixture
+        .executor
         .invoke_and_await_agent(
-            &caller_component,
+            &fixture.caller,
             &agent,
             "clock_races_through_tool_entity",
             data_value!(),
@@ -3235,34 +2964,16 @@ async fn builtin_web_fetch_has_expected_behavior_and_replays_after_restart(
     #[tagged_as("web_fetch")] web_fetch: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    let executor = start_with_overrides(
+    let fixture = ToolCallerFixture::start(
         deps,
-        &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            ..Default::default()
-        },
+        last_unique_id,
+        caller,
+        TestExecutorOverrides::default(),
     )
     .await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
-    let provider_component = executor
-        .component_dep(&context.default_environment_id, web_fetch)
-        .store()
-        .await?;
-    let metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", web_fetch.wasm_name)),
-        false,
-        true,
-    )
-    .await?;
-    let definition = metadata
+    let provider = fixture.store_provider(deps, web_fetch).await?;
+    let definition = provider
+        .metadata
         .tools
         .iter()
         .find(|definition| definition.name() == Some("web-fetch"))
@@ -3308,23 +3019,25 @@ async fn builtin_web_fetch_has_expected_behavior_and_replays_after_restart(
         conversion_field.body,
         SchemaType::option(SchemaType::bool())
     );
-    let deployment = ToolDeployment::new(context.account_id, &provider_component)
-        .tools(metadata.tools)
-        .bound_to("ToolStreamingCaller")
-        .build();
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(deployment),
-    );
+    fixture.deploy(provider.deployment(fixture.context.account_id, CALLER_AGENT_TYPE));
 
     let agent_id = agent_key!("ToolStreamingCaller", "web-fetch");
-    let worker_id = executor
-        .start_agent(&caller_component.id, agent_id.clone())
+    let worker_id = fixture
+        .executor
+        .start_agent(&fixture.caller.id, agent_id.clone())
         .await?;
-    let fingerprint = executor.get_worker_metadata(&worker_id).await?.fingerprint;
-    let caller = callers::account(context.account_id);
+    let fingerprint = fixture
+        .executor
+        .get_worker_metadata(&worker_id)
+        .await?
+        .fingerprint;
+    let client = WebFetchClient {
+        caller: callers::account(fixture.context.account_id),
+        executor: fixture.executor,
+        worker: worker_id,
+        fingerprint,
+        definition,
+    };
     let WebFetchHttpServers {
         source_port,
         target_port,
@@ -3341,111 +3054,101 @@ async fn builtin_web_fetch_has_expected_behavior_and_replays_after_restart(
     let source_url = |path: &str| format!("http://127.0.0.1:{source_port}{path}");
 
     let html = expect_web_fetch_success(
-        invoke_web_fetch(
-            &executor,
-            &worker_id.agent_id,
-            fingerprint,
-            caller.clone(),
-            &definition,
-            IdempotencyKey::fresh(),
-            web_fetch_input(source_url("/html"), None, None, None, None),
-        )
-        .await?,
+        client
+            .fetch(
+                IdempotencyKey::fresh(),
+                web_fetch_input(source_url("/html"), None, None, None, None),
+            )
+            .await?,
     )?;
-    assert_eq!(html.0, source_url("/html"));
-    assert_eq!(html.1, 200);
-    assert_eq!(html.2.as_deref(), Some("text/html; charset=utf-8"));
+    assert_eq!(html.final_url, source_url("/html"));
+    assert_eq!(html.status, 200);
     assert_eq!(
-        html.3,
+        html.content_type.as_deref(),
+        Some("text/html; charset=utf-8")
+    );
+    assert_eq!(
+        html.content,
         "<html><body><h1>Fetch title</h1><script>hidden()</script><p>Readable body.</p></body></html>"
     );
-    assert!(!html.4);
+    assert!(!html.truncated);
 
     let converted_html = expect_web_fetch_success(
-        invoke_web_fetch(
-            &executor,
-            &worker_id.agent_id,
-            fingerprint,
-            caller.clone(),
-            &definition,
-            IdempotencyKey::fresh(),
-            web_fetch_input(source_url("/html"), None, None, None, Some(true)),
-        )
-        .await?,
+        client
+            .fetch(
+                IdempotencyKey::fresh(),
+                web_fetch_input(source_url("/html"), None, None, None, Some(true)),
+            )
+            .await?,
     )?;
     assert!(
-        converted_html.3.contains("Fetch title"),
+        converted_html.content.contains("Fetch title"),
         "{}",
-        converted_html.3
+        converted_html.content
     );
     assert!(
-        converted_html.3.contains("Readable body."),
+        converted_html.content.contains("Readable body."),
         "{}",
-        converted_html.3
+        converted_html.content
     );
-    assert!(!converted_html.3.contains("hidden"), "{}", converted_html.3);
-    assert!(!converted_html.3.contains("<h1>"), "{}", converted_html.3);
-    assert!(!converted_html.3.contains("<p>"), "{}", converted_html.3);
-    assert!(!converted_html.4);
+    assert!(
+        !converted_html.content.contains("hidden"),
+        "{}",
+        converted_html.content
+    );
+    assert!(
+        !converted_html.content.contains("<h1>"),
+        "{}",
+        converted_html.content
+    );
+    assert!(
+        !converted_html.content.contains("<p>"),
+        "{}",
+        converted_html.content
+    );
+    assert!(!converted_html.truncated);
 
     let missing = expect_web_fetch_success(
-        invoke_web_fetch(
-            &executor,
-            &worker_id.agent_id,
-            fingerprint,
-            caller.clone(),
-            &definition,
-            IdempotencyKey::fresh(),
-            web_fetch_input(source_url("/missing"), None, None, None, None),
-        )
-        .await?,
+        client
+            .fetch(
+                IdempotencyKey::fresh(),
+                web_fetch_input(source_url("/missing"), None, None, None, None),
+            )
+            .await?,
     )?;
-    assert_eq!(missing.1, 404);
-    assert_eq!(missing.3, "missing body");
+    assert_eq!(missing.status, 404);
+    assert_eq!(missing.content, "missing body");
 
     let relative = expect_web_fetch_success(
-        invoke_web_fetch(
-            &executor,
-            &worker_id.agent_id,
-            fingerprint,
-            caller.clone(),
-            &definition,
-            IdempotencyKey::fresh(),
-            web_fetch_input(source_url("/relative"), None, None, None, None),
-        )
-        .await?,
+        client
+            .fetch(
+                IdempotencyKey::fresh(),
+                web_fetch_input(source_url("/relative"), None, None, None, None),
+            )
+            .await?,
     )?;
-    assert_eq!(relative.0, source_url("/relative-final"));
-    assert_eq!(relative.3, "relative target");
+    assert_eq!(relative.final_url, source_url("/relative-final"));
+    assert_eq!(relative.content, "relative target");
 
     let cross_host = expect_web_fetch_success(
-        invoke_web_fetch(
-            &executor,
-            &worker_id.agent_id,
-            fingerprint,
-            caller.clone(),
-            &definition,
-            IdempotencyKey::fresh(),
-            web_fetch_input(source_url("/cross-host"), None, None, None, None),
-        )
-        .await?,
+        client
+            .fetch(
+                IdempotencyKey::fresh(),
+                web_fetch_input(source_url("/cross-host"), None, None, None, None),
+            )
+            .await?,
     )?;
     assert_eq!(
-        cross_host.0,
+        cross_host.final_url,
         format!("http://127.0.0.1:{target_port}/cross-host-final")
     );
-    assert_eq!(cross_host.3, "cross-host target");
+    assert_eq!(cross_host.content, "cross-host target");
     assert_eq!(target_requests.load(Ordering::SeqCst), 1);
 
     let streaming = expect_web_fetch_success(
         tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            invoke_web_fetch(
-                &executor,
-                &worker_id.agent_id,
-                fingerprint,
-                caller.clone(),
-                &definition,
+            WEB_FETCH_DEADLINE,
+            client.fetch(
                 IdempotencyKey::fresh(),
                 web_fetch_input(source_url("/streaming"), None, Some(5), None, None),
             ),
@@ -3454,70 +3157,53 @@ async fn builtin_web_fetch_has_expected_behavior_and_replays_after_restart(
         .expect("bounded fetch must return before the server finishes the body")?,
     )?;
     bounded_body_gate.notify_waiters();
-    assert_eq!(streaming.3, "abcde");
-    assert!(streaming.4);
+    assert_eq!(streaming.content, "abcde");
+    assert!(streaming.truncated);
 
     for (path, expected) in [
         ("/invalid-utf8", "invalid-text-encoding"),
         ("/binary", "unsupported-content-type"),
         ("/cycle", "unsafe-redirect"),
     ] {
-        let result = invoke_web_fetch(
-            &executor,
-            &worker_id.agent_id,
-            fingerprint,
-            caller.clone(),
-            &definition,
-            IdempotencyKey::fresh(),
-            web_fetch_input(source_url(path), None, None, None, None),
-        )
-        .await?;
+        let result = client
+            .fetch(
+                IdempotencyKey::fresh(),
+                web_fetch_input(source_url(path), None, None, None, None),
+            )
+            .await?;
         assert_tool_error(result, expected, "web-fetch")?;
     }
 
-    let no_redirects = invoke_web_fetch(
-        &executor,
-        &worker_id.agent_id,
-        fingerprint,
-        caller.clone(),
-        &definition,
-        IdempotencyKey::fresh(),
-        web_fetch_input(source_url("/relative"), None, None, Some(0), None),
-    )
-    .await?;
+    let no_redirects = client
+        .fetch(
+            IdempotencyKey::fresh(),
+            web_fetch_input(source_url("/relative"), None, None, Some(0), None),
+        )
+        .await?;
     assert_tool_error(no_redirects, "redirect-limit", "web-fetch")?;
 
-    let invalid_limit = invoke_web_fetch(
-        &executor,
-        &worker_id.agent_id,
-        fingerprint,
-        caller.clone(),
-        &definition,
-        IdempotencyKey::fresh(),
-        web_fetch_input(
-            source_url("/html"),
-            None,
-            Some(5 * 1024 * 1024 + 1),
-            None,
-            None,
-        ),
-    )
-    .await?;
+    let invalid_limit = client
+        .fetch(
+            IdempotencyKey::fresh(),
+            web_fetch_input(
+                source_url("/html"),
+                None,
+                Some(5 * 1024 * 1024 + 1),
+                None,
+                None,
+            ),
+        )
+        .await?;
     assert_tool_error(invalid_limit, "invalid-safety-limit", "web-fetch")?;
 
     let timed_out = {
-        let timed_out = invoke_web_fetch(
-            &executor,
-            &worker_id.agent_id,
-            fingerprint,
-            caller.clone(),
-            &definition,
+        let timed_out = client.fetch(
             IdempotencyKey::fresh(),
             web_fetch_input(source_url("/slow-stream"), Some(500), None, None, None),
         );
         let (started, result) = tokio::join!(
-            tokio::time::timeout(std::time::Duration::from_secs(2), timeout_started),
-            tokio::time::timeout(std::time::Duration::from_secs(2), timed_out),
+            tokio::time::timeout(WEB_FETCH_DEADLINE, timeout_started),
+            tokio::time::timeout(WEB_FETCH_DEADLINE, timed_out),
         );
         started
             .expect("slow response body did not start")
@@ -3525,36 +3211,25 @@ async fn builtin_web_fetch_has_expected_behavior_and_replays_after_restart(
         result.expect("web-fetch total deadline did not stop an active response stream")?
     };
     assert_tool_error(timed_out, "timeout", "web-fetch")?;
-    tokio::time::timeout(std::time::Duration::from_secs(2), timeout_cancelled)
+    tokio::time::timeout(WEB_FETCH_DEADLINE, timeout_cancelled)
         .await
         .expect("timed-out web-fetch did not cancel the response body")
         .map_err(|_| anyhow::anyhow!("slow response producer stopped without cancellation"))?;
 
-    let header_timeout = invoke_web_fetch(
-        &executor,
-        &worker_id.agent_id,
-        fingerprint,
-        caller.clone(),
-        &definition,
-        IdempotencyKey::fresh(),
-        web_fetch_input(source_url("/slow-headers"), Some(300), None, None, None),
-    )
-    .await?;
+    let header_timeout = client
+        .fetch(
+            IdempotencyKey::fresh(),
+            web_fetch_input(source_url("/slow-headers"), Some(300), None, None, None),
+        )
+        .await?;
     assert_tool_error(header_timeout, "timeout", "web-fetch")?;
 
     let replay_key = IdempotencyKey::fresh();
     let replay_input = web_fetch_input(source_url("/cross-host"), None, None, None, None);
     let first = expect_web_fetch_success(
-        invoke_web_fetch(
-            &executor,
-            &worker_id.agent_id,
-            fingerprint,
-            caller.clone(),
-            &definition,
-            replay_key.clone(),
-            replay_input.clone(),
-        )
-        .await?,
+        client
+            .fetch(replay_key.clone(), replay_input.clone())
+            .await?,
     )?;
     let target_requests_before_restart = target_requests.load(Ordering::SeqCst);
     assert_eq!(target_requests_before_restart, 2);
@@ -3562,17 +3237,9 @@ async fn builtin_web_fetch_has_expected_behavior_and_replays_after_restart(
     let interrupted_key = IdempotencyKey::fresh();
     let interrupted_input =
         web_fetch_input(source_url("/interrupted"), Some(10_000), None, None, None);
-    let interrupted = invoke_web_fetch(
-        &executor,
-        &worker_id.agent_id,
-        fingerprint,
-        caller.clone(),
-        &definition,
-        interrupted_key.clone(),
-        interrupted_input.clone(),
-    );
+    let interrupted = client.fetch(interrupted_key.clone(), interrupted_input.clone());
     tokio::pin!(interrupted);
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    tokio::time::timeout(WEB_FETCH_DEADLINE, async {
         tokio::select! {
             started = interrupted_started => started
                 .map_err(|_| anyhow::anyhow!("interrupted response producer stopped before starting")),
@@ -3586,13 +3253,13 @@ async fn builtin_web_fetch_has_expected_behavior_and_replays_after_restart(
     assert_eq!(interrupted_requests.load(Ordering::SeqCst), 1);
     let source_requests_before_restart = source_requests.load(Ordering::SeqCst);
 
-    executor.simulated_crash(&worker_id).await?;
+    client.executor.simulated_crash(&client.worker).await?;
     let interrupted_result = expect_web_fetch_success(
-        tokio::time::timeout(std::time::Duration::from_secs(10), &mut interrupted)
+        tokio::time::timeout(Duration::from_secs(10), &mut interrupted)
             .await
             .expect("interrupted web-fetch did not recover after the simulated crash")?,
     )?;
-    assert_eq!(interrupted_result.3, "retried after interruption");
+    assert_eq!(interrupted_result.content, "retried after interruption");
     assert_eq!(
         interrupted_requests.load(Ordering::SeqCst),
         2,
@@ -3608,32 +3275,11 @@ async fn builtin_web_fetch_has_expected_behavior_and_replays_after_restart(
         target_requests_before_restart,
         "component reconstruction must replay completed redirected requests without repeating HTTP"
     );
-    let replayed_interrupted = expect_web_fetch_success(
-        invoke_web_fetch(
-            &executor,
-            &worker_id.agent_id,
-            fingerprint,
-            caller.clone(),
-            &definition,
-            interrupted_key,
-            interrupted_input,
-        )
-        .await?,
-    )?;
+    let replayed_interrupted =
+        expect_web_fetch_success(client.fetch(interrupted_key, interrupted_input).await?)?;
     assert_eq!(replayed_interrupted, interrupted_result);
 
-    let replayed = expect_web_fetch_success(
-        invoke_web_fetch(
-            &executor,
-            &worker_id.agent_id,
-            fingerprint,
-            caller,
-            &definition,
-            replay_key,
-            replay_input,
-        )
-        .await?,
-    )?;
+    let replayed = expect_web_fetch_success(client.fetch(replay_key, replay_input).await?)?;
     assert_eq!(replayed, first);
     assert_eq!(
         target_requests.load(Ordering::SeqCst),
@@ -3651,7 +3297,10 @@ async fn builtin_web_fetch_has_expected_behavior_and_replays_after_restart(
         "retrying recovered and completed fetches must not repeat HTTP"
     );
 
-    executor.shutdown_and_wait_for_invocation_loops().await?;
+    client
+        .executor
+        .shutdown_and_wait_for_invocation_loops()
+        .await?;
     source_server.abort();
     target_server.abort();
     Ok(())

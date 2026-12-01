@@ -18,10 +18,11 @@
 
 use super::support::{
     ATTACHMENT_PRESSURE_TEST_PERMIT, CALLER_AGENT_TYPE, ELECTION_PENDING_WINDOW, ENTITY_INVOKE_FN,
-    IDEMPOTENCY_KEY_FN, RustProviderFixture, StreamEvidence, TOOL_OUTPUT_WRITE_FN, assert_evidence,
-    assert_no_active_tool_work, assert_no_transient_stream_identity, configure_attachment_pool,
-    fast_retry, is_start_of, provider_and_caller_env, reach_awaiting_promise,
-    wait_for_active_tool_operations, wait_for_completed_entity_terminal,
+    IDEMPOTENCY_KEY_FN, RESTART_CALL_TIMEOUT, RustProviderFixture, StreamEvidence,
+    TOOL_OUTPUT_WRITE_FN, assert_evidence, assert_no_active_tool_work,
+    assert_no_transient_stream_identity, configure_attachment_pool, fast_retry, is_start_of,
+    provider_and_caller_env, reach_awaiting_promise, wait_for_active_tool_operations,
+    wait_for_completed_entity_terminal,
 };
 use super::*;
 use crate::active_agents::{ComponentLoadGate, GatedComponentService};
@@ -55,8 +56,6 @@ const MONOTONIC_CLOCK_NOW_FN: &str = "monotonic_clock::now";
 const NO_CHECKPOINT_WINDOW: Duration = Duration::from_millis(200);
 /// How often the caller-initialization and parent-settlement waits read again.
 const CALLER_INIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
-/// How long a call that replays after a restart may take.
-const RESTART_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, FromSchema)]
 struct ClockedStreamEvidence {

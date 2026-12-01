@@ -18,12 +18,12 @@
 use super::support::{
     ATTACHMENT_ACQUIRE_RETRY_DELAY, ATTACHMENT_PRESSURE_TEST_PERMIT, CALLER_AGENT_TYPE,
     ENTITY_INVOKE_FN, RUST_MIDDLEWARE_RECORDED_NAME, ReorderedToolActivationService,
-    RustProviderFixture, StreamEvidence, TOOL_OUTPUT_WRITE_FN, assert_cancelled_open_call_history,
-    assert_each_invocation_finished_once, assert_evidence, describe_public_entry,
-    empty_middleware_parameters, extracted_metadata, install_middleware_chain, is_start_of,
-    native_deployment_state, native_streaming_definition, nearest_entity_body,
-    parameterized_middleware_parameters, rust_provider_deployment, start_held_websocket_peer,
-    start_with_agent_sockets, wait_for_active_tool_operations,
+    RustProviderFixture, SUSPEND_CHECK_INTERVAL, StreamEvidence, TOOL_OUTPUT_WRITE_FN,
+    assert_cancelled_open_call_history, assert_each_invocation_finished_once, assert_evidence,
+    describe_public_entry, empty_middleware_parameters, extracted_metadata,
+    install_middleware_chain, is_start_of, native_deployment_state, native_streaming_definition,
+    nearest_entity_body, parameterized_middleware_parameters, rust_provider_deployment,
+    start_held_websocket_peer, start_with_agent_sockets, wait_for_active_tool_operations,
     wait_for_promise_checkpoint_to_await,
 };
 use super::*;
@@ -67,8 +67,6 @@ const PRODUCER_GATE_WINDOW: Duration = Duration::from_millis(200);
 const CANCELLED_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long the replayed caller must not claim its receive while the body's receive is held.
 const CLAIM_ORDER_WINDOW: Duration = Duration::from_secs(5);
-/// The executor's suspend-check interval in the native veto test.
-const SUSPEND_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 /// How long the native veto test watches the executing native tool keep its owner loaded.
 const VETO_WINDOW: Duration = Duration::from_secs(3);
 /// How often the native veto test samples the owner during [`VETO_WINDOW`].

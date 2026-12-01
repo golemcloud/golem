@@ -261,15 +261,6 @@ inherit_test_dep!(
     PrecompiledComponent
 );
 
-fn optional_u32(value: Option<u32>) -> (SchemaType, SchemaValue) {
-    (
-        SchemaType::option(SchemaType::u32()),
-        SchemaValue::Option {
-            inner: value.map(|value| Box::new(SchemaValue::U32(value))),
-        },
-    )
-}
-
 #[test]
 #[tracing::instrument]
 #[timeout("5m")]

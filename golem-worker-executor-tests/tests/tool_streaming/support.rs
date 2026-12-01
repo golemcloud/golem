@@ -232,6 +232,16 @@ pub(super) fn bool_input(name: &str, value: bool) -> (&str, SchemaType, SchemaVa
     (name, SchemaType::bool(), SchemaValue::Bool(value))
 }
 
+/// An optional `u32` tool input field.
+pub(super) fn optional_u32(value: Option<u32>) -> (SchemaType, SchemaValue) {
+    (
+        SchemaType::option(SchemaType::u32()),
+        SchemaValue::Option {
+            inner: value.map(|value| Box::new(SchemaValue::U32(value))),
+        },
+    )
+}
+
 pub(super) fn filesystem_optional_line(line: Option<u64>) -> (SchemaType, SchemaValue) {
     (
         SchemaType::option(SchemaType::u64()),
@@ -1005,6 +1015,13 @@ pub(super) const ELECTION_PENDING_WINDOW: Duration = Duration::from_millis(250);
 /// How long the executor waits before it retries a memory acquisition in the attachment-pressure
 /// tests.
 pub(super) const ATTACHMENT_ACQUIRE_RETRY_DELAY: Duration = Duration::from_millis(25);
+
+/// The executor's suspend-check interval in the tests that suspend an owner while it waits on a
+/// clock.
+pub(super) const SUSPEND_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How long a call that replays after a restart may take.
+pub(super) const RESTART_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Limits tool attachments to `max_attachment_bytes` and gives the executor a memory pool of
 /// exactly `pool_bytes`, which only the agents' memory requirements fill, with a retry delay of

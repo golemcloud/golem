@@ -16,8 +16,8 @@
 //! the built-in filesystem, node, npm, npx and tsc tools.
 
 use super::support::{
-    CALLER_AGENT_TYPE, ToolCallerFixture, bool_input, merge_deployment, report_active_on_timeout,
-    set_filesystem_access, string_input,
+    CALLER_AGENT_TYPE, ToolCallerFixture, bool_input, merge_deployment, optional_u32,
+    report_active_on_timeout, set_filesystem_access, string_input,
 };
 use super::*;
 use golem_common::model::AgentId;
