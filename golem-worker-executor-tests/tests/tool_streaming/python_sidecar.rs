@@ -257,7 +257,7 @@ async fn exercise_python_session(
                 }),
                 request_key: Some(
                     golem_common::model::InvocationRequestKey::external(
-                        executor.auth_ctx().idempotency_scope(),
+                        executor.idempotency_scope(),
                         Some(&key),
                     )
                     .into(),
@@ -311,7 +311,6 @@ async fn exercise_python_session(
         let owner = worker_id.clone();
         if let Some(active) = executor.active_entity_metadata(&owner).await {
             assert!(active.tool_operations.operations.is_empty());
-            assert!(active.lane.holder.is_none());
             assert_eq!(active.lane.active_invocation_count, 0);
         }
         drop(responses);

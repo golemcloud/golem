@@ -29,7 +29,6 @@ fn opening() -> OplogEntry {
         function_name: P3HttpClientSend::HOST_FUNCTION_NAME,
         invocation_id: None,
         observational_owner: Some(OplogIndex::from_u64(7)),
-        driver: None,
         request: Some(OplogPayload::Inline(Box::new(HostRequestNoInput {}.into()))),
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: Some(Box::new(SpanStarted {
@@ -205,6 +204,7 @@ async fn assert_send_abandonment_after_live_tail(recorded_end: bool, completed_e
                 timestamp: Timestamp::now_utc(),
                 entity_parent_start_index: None,
                 name: "http-tail-sentinel".to_string(),
+                invocation_id: None,
             })
             .await
             .unwrap();
@@ -220,6 +220,7 @@ async fn assert_send_abandonment_after_live_tail(recorded_end: bool, completed_e
         crate::durable_host::tool::operation::OwnerToolOperations::new(),
         oplog.current_oplog_index().await,
         None,
+        crate::durable_host::replay_state::ReplayOverlap::SERIAL,
     )
     .await
     .unwrap();
@@ -347,7 +348,6 @@ async fn send_observer_records_only_positive_guest_consumption() {
                     golem_common::model::oplog::host_functions::HostFunctionName::P3HttpClientSend,
                 invocation_id: None,
                 observational_owner: None,
-                driver: None,
                 request: Some(OplogPayload::Inline(Box::new(HostRequestNoInput {}.into()))),
                 durable_function_type: DurableFunctionType::WriteRemote,
                 span_started: None,

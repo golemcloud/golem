@@ -135,6 +135,7 @@ impl From<&ToolProvisionConfig> for ToolProvision {
                 .plugins
                 .iter()
                 .map(|plugin| PluginInstallation {
+                    installation_name: plugin.installation_name.clone(),
                     priority: plugin.priority.0,
                     name: plugin.plugin_name.clone(),
                     version: plugin.plugin_version.clone(),

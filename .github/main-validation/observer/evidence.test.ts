@@ -263,3 +263,34 @@ test("runner events attribute actual reports instead of console guesses without 
   })
   expect((await run(collectEvidence(directory))).limits.length).toBeGreaterThan(0)
 })
+test("passed tasks record complete test counts; blocked, pending and test-less failed tasks did not run", async () => {
+  await fs.mkdir(resolve(directory, "logs"))
+  const task = (id: string, status: string) => ({ id, name: id, status, exit_code: null, log: `logs/${id}.log` })
+  await write(resolve(directory, "progress.json"), {
+    tasks: [
+      task("tests", "passed"),
+      task("lint", "passed"),
+      task("partial", "passed"),
+      task("crashed", "failed"),
+      task("flaky", "failed"),
+      task("blocked", "blocked"),
+      task("queued", "pending")
+    ]
+  })
+  const logs: Record<string, string> = {
+    tests: "Logging to /runner/ctrf-tests.json\n",
+    lint: "lint ok\n",
+    partial: "Logging to /runner/ctrf-missing.json\n",
+    crashed: "error: build failed\n",
+    flaky: "Logging to /runner/ctrf-flaky.json\n"
+  }
+  for (const [id, log] of Object.entries(logs)) await fs.writeFile(resolve(directory, `logs/${id}.log`), log)
+  const tests = (count: number, status = "passed") => ({
+    results: { tests: Array.from({ length: count }, (_, i) => ({ name: `t${i}`, status })) }
+  })
+  await write(resolve(directory, "ctrf-tests.json"), tests(3))
+  await write(resolve(directory, "ctrf-flaky.json"), tests(2, "failed"))
+  const evidence = await run(collectEvidence(directory))
+  expect(evidence.task_tests).toEqual({ tests: 3, lint: 0 })
+  expect(evidence.not_run).toEqual(["blocked", "crashed", "queued"])
+})

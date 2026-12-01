@@ -1,0 +1,31 @@
+package golem:file-lock@0.1.0;
+
+/// Locks on files, shared by every Store of an agent: the agent's own instance and the instances
+/// of the tool calls it hosts. WASI has no file locks; an embedded database takes this lock where
+/// it would take an operating-system lock on its file. The Golem SQLite VFS takes the lock of a
+/// database file while a connection of its instance holds a lock on it.
+///
+/// A lock is exclusive between Stores and does not count: the Store holds it from a granted
+/// `acquire` until its `release` of the same path, or until the Store ends. Paths name the same
+/// lock when they are equal after making them absolute and removing `.` and `..` segments;
+/// symbolic links are not followed.
+///
+/// Each `acquire` is one durable operation of the agent: a replay returns the recorded result
+/// without waiting. `release` records nothing.
+interface locks {
+  /// Why a lock was not granted.
+  enum lock-error {
+    /// Waiting would close a cycle of Stores that each wait for a lock another one holds.
+    cycle,
+    /// The holder did not release the lock within the executor's wait bound.
+    timeout,
+  }
+
+  /// Waits until no other Store holds the lock of the file at `path`, then holds it. Succeeds at
+  /// once when the caller's Store holds it already.
+  acquire: func(path: string) -> result<_, lock-error>;
+
+  /// Stops holding the lock of the file at `path`. Does nothing when the caller's Store does not
+  /// hold it.
+  release: func(path: string);
+}

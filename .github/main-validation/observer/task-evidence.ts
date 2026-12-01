@@ -112,7 +112,11 @@ type TaskEvidence = {
 export const collectEvidence = Effect.fnUntraced(function*(root: string) {
   const tasks: TaskEvidence[] = [],
     versions: { value: string; log: string | null; artifact: string; line: number }[] = [],
-    limits: string[] = []
+    limits: string[] = [],
+    // Tests each passed task reported with complete coverage; later runs use them to count blocked tests.
+    task_tests: Record<string, number> = {},
+    // Tasks whose tests never started: blocked or never started, or ended before reporting any test.
+    not_run: string[] = []
   const directories = new Set((yield* files(root, "**/progress.json")).map(dirname))
   for (const path of yield* files(root, "**/progress/*.json")) directories.add(dirname(dirname(path)))
   for (const directory of [...directories].sort()) {
@@ -137,8 +141,11 @@ export const collectEvidence = Effect.fnUntraced(function*(root: string) {
       const failed = task.status === "failed",
         interrupted = task.status === "interrupted",
         build = task.name === "build-cli-test-bins"
+      if (task.status === "blocked" || task.status === "pending") {
+        if (task.id) not_run.push(task.id)
+        continue
+      }
       const taskStreams = task.id ? streams.filter((path) => basename(path).startsWith(`${task.id}--`)) : []
-      if (!failed && !interrupted && !build && !taskStreams.length) continue
       const item: TaskEvidence = {
         id: task.id ?? null,
         lane: task.lane ?? null,
@@ -216,11 +223,19 @@ export const collectEvidence = Effect.fnUntraced(function*(root: string) {
         }
       }
       item.log_failures = [...names].sort()
+      const reported = item.reports.reduce((sum, report) => sum + (report.tests ?? 0), 0)
+      const known = item.log_state === "available" || item.runner_invocations.length > 0
+      if (task.id && task.status === "passed" && item.log_state === "available") {
+        if (
+          item.reports.every((report) => report.state === "reported" || report.state === "empty") &&
+          item.runner_invocations.every((runner) => runner.complete)
+        ) task_tests[task.id] = reported
+      } else if (task.id && task.status !== "passed" && known && reported === 0) not_run.push(task.id)
       if (failed || interrupted) tasks.push(item)
     }
   }
   if (!directories.size) limits.push("Retained task progress is unavailable; task coverage cannot be determined.")
-  return { tasks, versions, limits }
+  return { tasks, versions, limits, task_tests, not_run: not_run.sort() }
 })
 if (import.meta.main) {
   cli(

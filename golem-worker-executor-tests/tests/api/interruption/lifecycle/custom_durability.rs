@@ -148,7 +148,7 @@ fn assert_completed(
     assert!(
         !entries
             .values()
-            .any(|entry| matches!(entry, OplogEntry::Jump { .. }))
+            .any(|entry| matches!(entry, OplogEntry::Revert { .. }))
     );
 }
 

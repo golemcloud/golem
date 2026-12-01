@@ -952,11 +952,12 @@ mod tests {
     #[test]
     #[timeout("10s")]
     async fn tool_return_preserves_schema_producer_outcome() {
-        use crate::durable_host::stream_outcome::ProducerOutcomeScope;
+        use crate::durable_host::stream_outcome::{InvocationProducers, ProducerOutcomeScope};
 
         let scope = Arc::new(ToolFrontendScope::default());
         let mut producers = ProducerOutcomeScope::default();
-        let producer = producers.register();
+        let mut producers_body = InvocationProducers::default();
+        let producer = producers.register(&mut producers_body);
         let (consumer, stream) = accounted_output_stream_pair(
             1,
             Arc::new(|| false),
@@ -980,8 +981,8 @@ mod tests {
             LiveStreamEventPayload::Item(SchemaValue::U8(83))
         ));
 
-        producers.settle(Ok(()));
-        producers.release();
+        producers_body.settle(Ok(()));
+        producers_body.release();
         scope.begin_return();
         scope.finish_returned_frontends().await;
         assert!(matches!(

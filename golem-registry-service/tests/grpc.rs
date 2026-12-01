@@ -515,6 +515,50 @@ async fn runtime_card_creation_rejects_an_expired_parent() {
     join_set.abort_all();
 }
 
+#[test]
+#[timeout("120s")]
+async fn an_audit_record_sent_over_grpc_waits_once_in_the_staging_table() {
+    use golem_common::model::account::AccountId;
+    use golem_common::model::application::ApplicationId;
+    use golem_common::model::authority::{
+        AuthorizationRequest, CatalogOperation, Decision, Denial, EnvironmentTarget, Operation,
+        Resource, Target,
+    };
+    use golem_common::model::caller::Caller;
+    use golem_registry_service::repo::audit_staging::{AuditStagingRepo, DbAuditStagingRepo};
+    use golem_service_base::model::auth::audit::{AuditContext, AuditRecord, AuditSink};
+    use golem_service_base::model::auth::surface::Surface;
+
+    let (_temp_dir, db_config, _join_set, port) = start_registry().await;
+    let sink: std::sync::Arc<dyn AuditSink> = std::sync::Arc::new(registry_client(port));
+    let request = AuthorizationRequest::new(
+        Caller::anonymous(),
+        Operation::single(
+            CatalogOperation::ListAgents,
+            Resource::None,
+            Target::Environment(EnvironmentTarget {
+                account_id: AccountId::new(),
+                application_id: ApplicationId::new(),
+                environment_id: EnvironmentId::new(),
+            }),
+        )
+        .unwrap(),
+    );
+    let record = AuditRecord::new(
+        &request,
+        &Decision::Deny(Denial::SignInRequired { scheme: None }),
+        &AuditContext::new(Surface::Rest),
+    );
+
+    sink.record(record.clone()).await.unwrap();
+    // A sender that lost the answer sends the same record again.
+    sink.record(record.clone()).await.unwrap();
+
+    let staging = DbAuditStagingRepo::new(SqlitePool::configured(&db_config).await.unwrap());
+    let row = staging.get(record.event_id).await.unwrap().unwrap();
+    assert_eq!(row.to_audit_record().unwrap(), record);
+}
+
 async fn start_secret_test_registry() -> (
     TempDir,
     RegistryServiceConfig,
@@ -697,15 +741,30 @@ async fn agent_secret_grpc_revision_modes_and_environment_catalog() {
                 current_revision: r2.revision,
                 secret_value: OptionalFieldUpdate::Set(SchemaValue::String("rotated".to_string())),
             },
+            None,
             &auth,
         )
         .await
         .unwrap();
     assert_eq!(r3.destinations, vec![b.clone()]);
+    let r4 = service
+        .update(
+            r1.id,
+            AgentSecretUpdate {
+                current_revision: r3.revision,
+                secret_value: OptionalFieldUpdate::Set(SchemaValue::String("combined".to_string())),
+            },
+            Some(vec![a.clone()]),
+            &writer,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r4.revision, r3.revision.next().unwrap());
     for (revision, value, destinations) in [
-        (r1.revision, "original", vec![a]),
+        (r1.revision, "original", vec![a.clone()]),
         (r2.revision, "original", vec![b.clone()]),
         (r3.revision, "rotated", vec![b.clone()]),
+        (r4.revision, "combined", vec![a.clone()]),
     ] {
         let read = client
             .get_agent_secret_revision(
@@ -739,9 +798,9 @@ async fn agent_secret_grpc_revision_modes_and_environment_catalog() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(current.revision, r3.revision);
-    assert_eq!(current.secret_value, r3.secret_value);
-    assert_eq!(current.destinations, vec![b.clone()]);
+    assert_eq!(current.revision, r4.revision);
+    assert_eq!(current.secret_value, r4.secret_value);
+    assert_eq!(current.destinations, vec![a.clone()]);
 
     let repo = DbAgentSecretRepo::new(pool);
     let agent_id = AgentId::from_parts(7, 19);
@@ -816,7 +875,7 @@ async fn agent_secret_grpc_revision_modes_and_environment_catalog() {
         assert!(matches!(service.update(id, AgentSecretUpdate {
             current_revision: AgentSecretRevision::INITIAL,
             secret_value: OptionalFieldUpdate::Unset,
-        }, &auth).await, Err(AgentSecretError::AgentSecretNotFound(found)) if found == id));
+        }, None, &auth).await, Err(AgentSecretError::AgentSecretNotFound(found)) if found == id));
         assert!(
             matches!(service.update_destinations(id, AgentSecretRevision::INITIAL, vec![], &auth).await,
             Err(AgentSecretError::AgentSecretNotFound(found)) if found == id)
@@ -834,10 +893,10 @@ async fn agent_secret_grpc_revision_modes_and_environment_catalog() {
     let listed = state.agent_secrets.get(&path).unwrap();
     assert_eq!(listed.id, r1.id);
     assert_eq!(listed.owner, AgentSecretOwner::Environment);
-    assert_eq!(listed.destinations, vec![b.clone()]);
-    assert_eq!(listed.secret_value, r3.secret_value);
+    assert_eq!(listed.destinations, vec![a]);
+    assert_eq!(listed.secret_value, r4.secret_value);
 
-    let deleted = service.delete(r1.id, r3.revision, &auth).await.unwrap();
+    let deleted = service.delete(r1.id, r4.revision, &auth).await.unwrap();
     assert!(deleted.destinations.is_empty());
     assert!(
         client

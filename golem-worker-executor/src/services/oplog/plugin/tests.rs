@@ -18,13 +18,13 @@ use golem_common::base_model::component_metadata::KnownExports;
 use golem_common::model::InvocationId;
 use golem_common::model::account::AccountId;
 use golem_common::model::application::ApplicationId;
+use golem_common::model::component::PluginInstallationId;
 use golem_common::model::component::{
     ComponentId, ComponentName, ComponentRevision, InstalledPlugin,
 };
 use golem_common::model::component_metadata::ComponentMetadata;
 use golem_common::model::diff;
 use golem_common::model::environment::EnvironmentId;
-use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
 use golem_common::model::plugin_registration::PluginRegistrationId;
 use golem_common::model::{AgentFingerprint, OplogProcessorCheckpointState, Timestamp};
 use golem_common::read_only_lock;
@@ -38,7 +38,7 @@ use test_r::test;
 #[test]
 fn deterministic_idempotency_key_same_inputs_produce_same_key() {
     let agent_id = AgentId::from_parts(7, 1);
-    let plugin_id = EnvironmentPluginGrantId::new();
+    let plugin_id = PluginInstallationId::new();
     let first = OplogIndex::from_u64(10);
     let last = OplogIndex::from_u64(20);
 
@@ -54,7 +54,7 @@ fn deterministic_idempotency_key_same_inputs_produce_same_key() {
 #[test]
 fn deterministic_idempotency_key_different_batch_range_produces_different_key() {
     let agent_id = AgentId::from_parts(7, 1);
-    let plugin_id = EnvironmentPluginGrantId::new();
+    let plugin_id = PluginInstallationId::new();
 
     let key1 = oplog_processor_idempotency_key(
         env(1),
@@ -81,7 +81,7 @@ fn deterministic_idempotency_key_different_batch_range_produces_different_key() 
 fn deterministic_idempotency_key_different_worker_produces_different_key() {
     let agent_id1 = AgentId::from_parts(7, 1);
     let agent_id2 = AgentId::from_parts(7, 2);
-    let plugin_id = EnvironmentPluginGrantId::new();
+    let plugin_id = PluginInstallationId::new();
     let first = OplogIndex::from_u64(1);
     let last = OplogIndex::from_u64(5);
 
@@ -94,8 +94,8 @@ fn deterministic_idempotency_key_different_worker_produces_different_key() {
 #[test]
 fn deterministic_idempotency_key_different_plugin_produces_different_key() {
     let agent_id = AgentId::from_parts(7, 1);
-    let plugin_id1 = EnvironmentPluginGrantId::new();
-    let plugin_id2 = EnvironmentPluginGrantId::new();
+    let plugin_id1 = PluginInstallationId::new();
+    let plugin_id2 = PluginInstallationId::new();
     let first = OplogIndex::from_u64(1);
     let last = OplogIndex::from_u64(5);
 
@@ -108,7 +108,7 @@ fn deterministic_idempotency_key_different_plugin_produces_different_key() {
 #[test]
 fn deterministic_idempotency_key_different_environment_produces_different_key() {
     let agent_id = AgentId::from_parts(7, 1);
-    let plugin_id = EnvironmentPluginGrantId::new();
+    let plugin_id = PluginInstallationId::new();
     let first = OplogIndex::from_u64(1);
     let last = OplogIndex::from_u64(5);
 
@@ -278,7 +278,7 @@ impl OplogProcessorPlugin for RecordingOplogProcessorPlugin {
 #[test]
 #[test_r::timeout("10s")]
 async fn forwarding_retirement_cancels_send_without_confirming_or_restarting_it() {
-    let grant_id = EnvironmentPluginGrantId::new();
+    let grant_id = PluginInstallationId::new();
     let (metadata, status) = test_worker_metadata(HashSet::from([grant_id]));
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
@@ -328,7 +328,7 @@ async fn forwarding_retirement_cancels_send_without_confirming_or_restarting_it(
 #[test]
 #[test_r::timeout("10s")]
 async fn stale_forwarding_shutdown_fence_does_not_stop_replacement() {
-    let grant_id = EnvironmentPluginGrantId::new();
+    let grant_id = PluginInstallationId::new();
     let (old_metadata, old_status) = test_worker_metadata(HashSet::new());
     let old = Arc::new(
         ForwardingOplog::new(
@@ -385,7 +385,7 @@ async fn stale_forwarding_shutdown_fence_does_not_stop_replacement() {
 #[test_r::timeout("10s")]
 async fn forwarding_drain_preserves_checkpoint_add_and_commit_tails() {
     for gate_add in [true, false] {
-        let grant_id = EnvironmentPluginGrantId::new();
+        let grant_id = PluginInstallationId::new();
         let (metadata, status) = test_worker_metadata(HashSet::from([grant_id]));
         let inner = Arc::new(InMemoryOplog::new());
         let entered = Arc::new(tokio::sync::Notify::new());
@@ -437,7 +437,7 @@ async fn forwarding_drain_preserves_checkpoint_add_and_commit_tails() {
 #[test]
 #[test_r::timeout("10s")]
 async fn executor_shutdown_rejects_post_fence_ticks_and_closes_the_forwarding_generation() {
-    let grant_id = EnvironmentPluginGrantId::new();
+    let grant_id = PluginInstallationId::new();
     let (metadata, status) = test_worker_metadata(HashSet::from([grant_id]));
     let plugin = Arc::new(RecordingOplogProcessorPlugin::new());
     let inner = Arc::new(InMemoryOplog::new());
@@ -473,7 +473,7 @@ async fn executor_shutdown_rejects_post_fence_ticks_and_closes_the_forwarding_ge
 
 #[test]
 async fn ordinary_drain_keeps_forwarding_available_for_the_next_worker() {
-    let grant_id = EnvironmentPluginGrantId::new();
+    let grant_id = PluginInstallationId::new();
     let (metadata, status) = test_worker_metadata(HashSet::from([grant_id]));
     let plugin = Arc::new(RecordingOplogProcessorPlugin::new());
     let oplog = ForwardingOplog::new(
@@ -504,12 +504,14 @@ struct FakeComponentService {
 }
 
 impl FakeComponentService {
-    fn with_one_oplog_processor_plugin(grant_id: EnvironmentPluginGrantId) -> Self {
+    fn with_one_oplog_processor_plugin(grant_id: PluginInstallationId) -> Self {
         Self {
             unavailable: false,
             metadata_calls: std::sync::atomic::AtomicUsize::new(0),
             installed_plugins: vec![InstalledPlugin {
-                environment_plugin_grant_id: grant_id,
+                installation_id: grant_id,
+                installation_name: "test-installation".to_string(),
+                environment_plugin_grant_id: Default::default(),
                 priority: golem_common::model::component::PluginPriority(0),
                 parameters: BTreeMap::new(),
                 plugin_registration_id: PluginRegistrationId::new(),
@@ -888,7 +890,7 @@ impl Oplog for InMemoryOplog {
 }
 
 fn test_worker_metadata(
-    active_plugins: HashSet<EnvironmentPluginGrantId>,
+    active_plugins: HashSet<PluginInstallationId>,
 ) -> (
     AgentMetadata,
     read_only_lock::arc_swap::ReadOnlyView<AgentStatusRecord>,
@@ -937,7 +939,7 @@ fn test_worker_metadata(
 }
 
 fn test_worker_metadata_with_status_writer(
-    active_plugins: HashSet<EnvironmentPluginGrantId>,
+    active_plugins: HashSet<PluginInstallationId>,
 ) -> (
     AgentMetadata,
     read_only_lock::arc_swap::ReadOnlyView<AgentStatusRecord>,
@@ -957,7 +959,7 @@ fn test_worker_metadata_with_status_writer(
 
 #[test]
 async fn no_committed_entries_no_send() {
-    let grant_id = EnvironmentPluginGrantId::new();
+    let grant_id = PluginInstallationId::new();
     let (metadata, status_lock) = test_worker_metadata(HashSet::from([grant_id]));
     let recording_plugin = Arc::new(RecordingOplogProcessorPlugin::new());
     let components: Arc<dyn ComponentService> = Arc::new(
@@ -1012,7 +1014,7 @@ async fn no_committed_entries_no_send() {
 
 #[test]
 async fn a_fenced_checkpoint_stops_later_flushes_before_they_write() {
-    let grant_id = EnvironmentPluginGrantId::new();
+    let grant_id = PluginInstallationId::new();
     let (metadata, status_lock) = test_worker_metadata(HashSet::from([grant_id]));
     let recording_plugin = Arc::new(RecordingOplogProcessorPlugin::new());
     let components: Arc<dyn ComponentService> = Arc::new(
@@ -1141,7 +1143,7 @@ async fn no_active_plugins_no_send() {
 
 #[test]
 async fn active_plugin_receives_buffered_entries() {
-    let grant_id = EnvironmentPluginGrantId::new();
+    let grant_id = PluginInstallationId::new();
     let (metadata, status_lock) = test_worker_metadata(HashSet::from([grant_id]));
     let recording_plugin = Arc::new(RecordingOplogProcessorPlugin::new());
     let components: Arc<dyn ComponentService> = Arc::new(
@@ -1201,7 +1203,7 @@ async fn active_plugin_receives_buffered_entries() {
 
 #[test]
 async fn plugin_monitor_looks_up_status_as_original_worker_owner() {
-    let grant_id = EnvironmentPluginGrantId::new();
+    let grant_id = PluginInstallationId::new();
     let (metadata, status_lock) = test_worker_metadata(HashSet::from([grant_id]));
     let worker_owner = metadata.created_by;
     let recording_plugin = Arc::new(RecordingOplogProcessorPlugin::new());
@@ -1265,7 +1267,7 @@ async fn plugin_monitor_looks_up_status_as_original_worker_owner() {
 
 #[test]
 async fn synchronously_enqueued_add_keeps_position_before_later_async_add() {
-    let grant_id = EnvironmentPluginGrantId::new();
+    let grant_id = PluginInstallationId::new();
     let (metadata, status_lock) = test_worker_metadata(HashSet::new());
     let recording_plugin = Arc::new(RecordingOplogProcessorPlugin::new());
     let components: Arc<dyn ComponentService> = Arc::new(
@@ -1294,7 +1296,7 @@ async fn synchronously_enqueued_add_keeps_position_before_later_async_add() {
 
 #[test]
 async fn abandoned_pair_receipt_keeps_pair_before_later_add() {
-    let grant_id = EnvironmentPluginGrantId::new();
+    let grant_id = PluginInstallationId::new();
     let (metadata, status_lock) = test_worker_metadata(HashSet::new());
     let inner = Arc::new(InMemoryOplog::new());
     let oplog = ForwardingOplog::new(
@@ -1337,7 +1339,7 @@ async fn reserved_start_forwarded_in_initiation_order_and_reaches_plugin() {
     use golem_common::model::oplog::{DurableFunctionType, HostRequest};
     use golem_common::schema::IntoTypedSchemaValue;
 
-    let grant_id = EnvironmentPluginGrantId::new();
+    let grant_id = PluginInstallationId::new();
     let (metadata, status_lock) = test_worker_metadata(HashSet::from([grant_id]));
     let recording_plugin = Arc::new(RecordingOplogProcessorPlugin::new());
     let components: Arc<dyn ComponentService> = Arc::new(
@@ -1365,7 +1367,6 @@ async fn reserved_start_forwarded_in_initiation_order_and_reaches_plugin() {
             function_name,
             invocation_id: None,
             observational_owner: None,
-            driver: None,
             request: Some(request_payload),
             durable_function_type: DurableFunctionType::ReadRemote,
             span_started: None,
@@ -1436,8 +1437,8 @@ fn memory_deltas(entries: &[OplogEntry]) -> Vec<u64> {
 
 fn publish_status(
     status_writer: &arc_swap::ArcSwap<AgentStatusRecord>,
-    active_plugins: HashSet<EnvironmentPluginGrantId>,
-    checkpoint: Option<(EnvironmentPluginGrantId, OplogProcessorCheckpointState)>,
+    active_plugins: HashSet<PluginInstallationId>,
+    checkpoint: Option<(PluginInstallationId, OplogProcessorCheckpointState)>,
 ) {
     let mut status = status_writer.load_full().as_ref().clone();
     status.active_plugins = active_plugins;
@@ -1446,8 +1447,8 @@ fn publish_status(
 }
 
 async fn test_forwarding_oplog(
-    active_plugins: HashSet<EnvironmentPluginGrantId>,
-    grant_id: EnvironmentPluginGrantId,
+    active_plugins: HashSet<PluginInstallationId>,
+    grant_id: PluginInstallationId,
     max_commit_count: usize,
 ) -> (
     ForwardingOplog,
@@ -1481,7 +1482,7 @@ async fn test_forwarding_oplog(
 /// flush that skipped its reset leaves it.
 #[test]
 async fn report_only_commit_does_not_start_a_plugin_flush() {
-    let grant_id = EnvironmentPluginGrantId::new();
+    let grant_id = PluginInstallationId::new();
     let (oplog, inner, recording_plugin, _status_writer) =
         test_forwarding_oplog(HashSet::from([grant_id]), grant_id, 0).await;
 
@@ -1501,7 +1502,7 @@ async fn report_only_commit_does_not_start_a_plugin_flush() {
 
 #[test]
 async fn no_plugin_mixed_appends_allocate_cache_only_after_activation() {
-    let grant_id = EnvironmentPluginGrantId::new();
+    let grant_id = PluginInstallationId::new();
     let (oplog, inner, recording_plugin, status_writer) =
         test_forwarding_oplog(HashSet::new(), grant_id, 1).await;
 
@@ -1569,7 +1570,7 @@ async fn no_plugin_mixed_appends_allocate_cache_only_after_activation() {
 #[test]
 async fn measure_no_plugin_append_against_active_cache_control() {
     const APPENDS: u64 = 10_000;
-    let grant_id = EnvironmentPluginGrantId::new();
+    let grant_id = PluginInstallationId::new();
     let (uncached, _inner, _plugin, _status) =
         test_forwarding_oplog(HashSet::new(), grant_id, usize::MAX).await;
     let started = std::time::Instant::now();
@@ -1600,7 +1601,7 @@ async fn measure_no_plugin_append_against_active_cache_control() {
 
 #[test]
 async fn reactivation_checkpoint_resumes_with_cached_suffix() {
-    let grant_id = EnvironmentPluginGrantId::new();
+    let grant_id = PluginInstallationId::new();
     let (oplog, inner, recording_plugin, status_writer) =
         test_forwarding_oplog(HashSet::new(), grant_id, 1).await;
     oplog.add(grow_memory(1)).await.unwrap();
@@ -1633,7 +1634,7 @@ async fn reactivation_checkpoint_resumes_with_cached_suffix() {
 
 #[test]
 async fn cached_skipped_cached_range_uses_whole_range_fallback() {
-    let grant_id = EnvironmentPluginGrantId::new();
+    let grant_id = PluginInstallationId::new();
     let (oplog, inner, recording_plugin, status_writer) =
         test_forwarding_oplog(HashSet::from([grant_id]), grant_id, 1).await;
     oplog.add(grow_memory(1)).await.unwrap();
@@ -1660,7 +1661,7 @@ async fn cached_skipped_cached_range_uses_whole_range_fallback() {
 
 #[test]
 async fn empty_uncached_batch_releases_cache_without_advancing_index() {
-    let grant_id = EnvironmentPluginGrantId::new();
+    let grant_id = PluginInstallationId::new();
     let (oplog, _inner, _recording_plugin, status_writer) =
         test_forwarding_oplog(HashSet::from([grant_id]), grant_id, usize::MAX).await;
     oplog.add(grow_memory(1)).await.unwrap();
@@ -1682,7 +1683,7 @@ async fn empty_uncached_batch_releases_cache_without_advancing_index() {
 
 #[test]
 async fn failed_reserved_starts_do_not_advance_index_or_cache() {
-    let grant_id = EnvironmentPluginGrantId::new();
+    let grant_id = PluginInstallationId::new();
     let (oplog, _inner, _recording_plugin, _status_writer) =
         test_forwarding_oplog(HashSet::from([grant_id]), grant_id, usize::MAX).await;
 
@@ -1712,7 +1713,7 @@ async fn failed_reserved_starts_do_not_advance_index_or_cache() {
 
 #[test]
 async fn deactivated_outstanding_batch_retries_exact_range_and_target() {
-    let grant_id = EnvironmentPluginGrantId::new();
+    let grant_id = PluginInstallationId::new();
     let (oplog, _inner, recording_plugin, status_writer) =
         test_forwarding_oplog(HashSet::from([grant_id]), grant_id, 1).await;
     recording_plugin.fail_next_send_from_remote_target();
@@ -1745,7 +1746,7 @@ async fn deactivated_outstanding_batch_retries_exact_range_and_target() {
 #[test]
 async fn outstanding_delivery_reuses_full_snapshot_after_reconstruction() {
     for local in [false, true] {
-        let grant_id = EnvironmentPluginGrantId::new();
+        let grant_id = PluginInstallationId::new();
         let (oplog, inner, processor, status_writer) =
             test_forwarding_oplog(HashSet::from([grant_id]), grant_id, 1).await;
         processor.failed_sends_remaining.store(1, Ordering::Relaxed);
@@ -1856,7 +1857,7 @@ async fn outstanding_delivery_reuses_full_snapshot_after_reconstruction() {
 
 #[test]
 async fn delivery_snapshot_does_not_grow_with_host_history() {
-    let grant_id = EnvironmentPluginGrantId::new();
+    let grant_id = PluginInstallationId::new();
     let (oplog, inner, _, status_writer) =
         test_forwarding_oplog(HashSet::from([grant_id]), grant_id, 1).await;
     oplog.add(grow_memory(1)).await.unwrap();
@@ -1904,7 +1905,7 @@ async fn delivery_snapshot_does_not_grow_with_host_history() {
 
 #[test]
 async fn direct_checkpoint_commits_are_returned_even_after_cache_pruning() {
-    let grant_id = EnvironmentPluginGrantId::new();
+    let grant_id = PluginInstallationId::new();
     let (oplog, _inner, _recording_plugin, _status_writer) =
         test_forwarding_oplog(HashSet::from([grant_id]), grant_id, usize::MAX).await;
     oplog.add(grow_memory(1)).await.unwrap();
@@ -2003,7 +2004,7 @@ fn standalone_metadata(
     });
     let active = activation
         .processor_plugins()
-        .map(|p| p.environment_plugin_grant_id)
+        .map(|p| p.installation_id)
         .collect();
     let (mut metadata, _) = test_worker_metadata(active);
     metadata.owner_kind = golem_common::model::agent::OwnerKind::StandaloneTool;
@@ -2024,7 +2025,7 @@ fn standalone_metadata(
 
 fn named_processor(name: &str) -> InstalledPlugin {
     let mut plugin =
-        FakeComponentService::with_one_oplog_processor_plugin(EnvironmentPluginGrantId::new())
+        FakeComponentService::with_one_oplog_processor_plugin(PluginInstallationId::new())
             .installed_plugins
             .remove(0);
     plugin.plugin_name = name.into();
@@ -2064,7 +2065,7 @@ fn standalone_state(
 }
 
 #[test]
-async fn standalone_sends_tool_then_middleware_distinct_grants_without_metadata() {
+async fn standalone_sends_tool_then_middleware_installations_without_metadata() {
     for unavailable in [false, true] {
         let a = named_processor("a");
         let b = named_processor("b");
@@ -2108,11 +2109,7 @@ async fn standalone_sends_tool_then_middleware_distinct_grants_without_metadata(
         assert!(sends.iter().all(|s| s.entries == sends[0].entries));
         assert_eq!(memory_deltas(&sends[0].entries), vec![42]);
         assert_eq!(state.plugin_state.len(), 4);
-        assert!(
-            state.plugin_state[&a.environment_plugin_grant_id]
-                .delivery
-                .is_some()
-        );
+        assert!(state.plugin_state[&a.installation_id].delivery.is_some());
         state.try_flush().await;
         let sends = processor.sends().await;
         assert_eq!(
@@ -2132,7 +2129,7 @@ async fn standalone_sends_tool_then_middleware_distinct_grants_without_metadata(
 async fn standalone_reconstructed_new_batches_keep_activation_despite_current_metadata_changes() {
     for removed in [false, true] {
         let plugin = named_processor("pinned");
-        let grant = plugin.environment_plugin_grant_id;
+        let grant = plugin.installation_id;
         let metadata = standalone_metadata(vec![plugin.clone()], vec![]);
         let inner = Arc::new(InMemoryOplog::new());
         let processor = Arc::new(RecordingOplogProcessorPlugin::new());
@@ -2286,7 +2283,7 @@ async fn standalone_locality_recovery_uses_pin_and_keeps_delivery_guards() {
         (false, true, InvocationStatus::Complete, 0),
     ] {
         let plugin = named_processor("tool pin");
-        let grant = plugin.environment_plugin_grant_id;
+        let grant = plugin.installation_id;
         let metadata = standalone_metadata(vec![plugin.clone()], vec![]);
         let mut baseline = plugin.clone();
         baseline
@@ -2334,4 +2331,145 @@ async fn standalone_locality_recovery_uses_pin_and_keeps_delivery_guards() {
         );
         assert_eq!(components.metadata_calls.load(Ordering::Relaxed), 0);
     }
+}
+
+// --------------------------------------------------------------------------
+// For now, a processor receives no user's claims and no other installation's delivery state
+// --------------------------------------------------------------------------
+
+#[test]
+async fn a_processor_batch_holds_no_user_claims_and_the_stored_oplog_keeps_them() {
+    use golem_common::model::caller::{Caller, Claims, Pair, Principal, UserPrincipal};
+    use golem_common::model::oplog::OplogPayload;
+
+    const EMAIL: &[u8] = b"bob@acme.example";
+    fn holds_claims(entry: &OplogEntry) -> bool {
+        golem_common::serialization::serialize(entry)
+            .unwrap()
+            .windows(EMAIL.len())
+            .any(|window| window == EMAIL)
+    }
+
+    let bob = Caller::entry(Principal::User(UserPrincipal {
+        pair: Pair::new("https://idp.acme.example/", "bob"),
+        claims: Claims::from_json(
+            r#"{"email":"bob@acme.example","groups":["finance"]}"#.to_string(),
+        )
+        .unwrap(),
+        authenticated_at: Timestamp::now_utc(),
+    }));
+    let report = OplogEntry::AgentInvocationStarted {
+        timestamp: Timestamp::now_utc(),
+        invocation_id: uuid::Uuid::from_u128(0x1).into(),
+        operation: Box::new(
+            golem_common::model::InvocationRequestOperation::AgentMethod {
+                method_name: "report".to_string(),
+            },
+        ),
+        payload: OplogPayload::Inline(Box::new(
+            golem_common::model::StoredAgentInvocationPayload::AgentMethod {
+                input: golem_common::schema::schema_value::SchemaValue::Record {
+                    fields: Vec::new(),
+                }
+                .try_into()
+                .unwrap(),
+                allow_streams: false,
+                caller: bob.clone(),
+                scope_card: None,
+            },
+        )),
+        trace_id: golem_common::model::invocation_context::TraceId::generate(),
+        trace_states: Vec::new(),
+        invocation_context: Vec::new(),
+        wallet_pin: Box::new(golem_common::model::card::InvocationWalletPin {
+            wallet_token: golem_common::model::card::WalletVersionToken {
+                wallet_id_hash: [0x42; 32],
+                generation: 1,
+            },
+            pinned_card_ids: Vec::new(),
+            scope_card_id: None,
+        }),
+    };
+    let update = OplogEntry::PendingUpdate {
+        timestamp: Timestamp::now_utc(),
+        description: golem_common::model::oplog::UpdateDescription::Automatic {
+            target_revision: ComponentRevision::new(2).unwrap(),
+        },
+        update_attempt_index: None,
+        requester: Box::new(bob.clone()),
+    };
+    // Another installation's checkpoint: its delivery state holds the agent's metadata, with the
+    // caller that created the agent.
+    let other_checkpoint = OplogEntry::OplogProcessorCheckpoint {
+        timestamp: Timestamp::now_utc(),
+        installation_id: PluginInstallationId::new(),
+        source_component_revision: ComponentRevision::INITIAL,
+        target_agent_id: AgentId::from_parts(7, 9),
+        confirmed_up_to: OplogIndex::NONE,
+        sending_up_to: OplogIndex::NONE,
+        last_batch_start: OplogIndex::NONE,
+        delivery: Some(golem_common::serialization::serialize(&bob).unwrap()),
+    };
+    let stored = vec![report, update, other_checkpoint];
+    assert!(stored.iter().all(holds_claims));
+
+    let installation_id = PluginInstallationId::new();
+    let (metadata, status_lock) = test_worker_metadata(HashSet::from([installation_id]));
+    let recording_plugin = Arc::new(RecordingOplogProcessorPlugin::new());
+    let components: Arc<dyn ComponentService> = Arc::new(
+        FakeComponentService::with_one_oplog_processor_plugin(installation_id),
+    );
+    let inner: Arc<dyn Oplog> = Arc::new(InMemoryOplog::new());
+    for entry in &stored {
+        inner.add(entry.clone()).await.unwrap();
+    }
+    let mut state = ForwardingOplogState {
+        forwarding_retired: CancellationToken::new(),
+        forwarding_activity: ActivityGate::new(),
+        pending_checkpoint_activity: None,
+        buffer: None,
+        buffer_start_idx: OplogIndex::from_u64(4),
+        commit_count: 0,
+        last_send: Instant::now(),
+        oplog_plugins: recording_plugin.clone(),
+        initial_worker_metadata: metadata,
+        last_known_status: status_lock,
+        last_oplog_idx: OplogIndex::from_u64(3),
+        last_committed_idx: OplogIndex::from_u64(3),
+        components,
+        inner: inner.clone(),
+        plugin_state: HashMap::from([(
+            installation_id,
+            LivePluginState {
+                target_agent_id: None,
+                confirmed_up_to: OplogIndex::NONE,
+                sending_up_to: OplogIndex::NONE,
+                send_in_progress: false,
+                last_batch_start: OplogIndex::NONE,
+                delivery: None,
+            },
+        )]),
+        pending_direct_commits: BTreeMap::new(),
+        worker_event_service: None,
+        monitor_tasks: Vec::new(),
+    };
+
+    state.try_flush().await;
+
+    let sends = recording_plugin.sends().await;
+    assert_eq!(sends.len(), 1);
+    assert_eq!(sends[0].entry_count, 3);
+    for entry in &sends[0].entries {
+        assert!(!holds_claims(entry), "the processor receives {entry:?}");
+    }
+    assert!(matches!(
+        &sends[0].entries[2],
+        OplogEntry::OplogProcessorCheckpoint { delivery: None, .. }
+    ));
+    let kept = inner.read_exact(OplogIndex::INITIAL, 3).await.unwrap();
+    assert_eq!(kept.len(), 3);
+    assert!(
+        kept.values().all(holds_claims),
+        "the stored oplog keeps the claims"
+    );
 }

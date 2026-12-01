@@ -454,9 +454,11 @@ mod tests {
                     methods: vec![],
                     dependencies: vec![],
                     mode: AgentMode::Durable,
+                    serial: true,
                     http_mount: None,
                     snapshotting: Snapshotting::Disabled(Empty {}),
                     config: vec![],
+                    a2a: None,
                 },
                 implemented_by: RegisteredAgentTypeImplementer {
                     component_id: ComponentId(Uuid::nil()),
