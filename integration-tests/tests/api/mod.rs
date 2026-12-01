@@ -20,6 +20,7 @@ mod application;
 mod audit;
 mod auth;
 mod component;
+mod denials;
 mod deployment;
 mod domain_registration;
 mod environment;

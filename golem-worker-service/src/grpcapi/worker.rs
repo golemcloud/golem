@@ -649,7 +649,7 @@ impl GrpcWorkerService for WorkerGrpcApi {
             Err(error) => {
                 let reason = match &error {
                     WorkerServiceError::AuthError(_)
-                    | WorkerServiceError::AgentAccessDenied(_)
+                    | WorkerServiceError::AgentAccessDenied { .. }
                     | WorkerServiceError::LimitError(_) => InvocationRejectionReason::Unauthorized,
                     WorkerServiceError::ComponentNotFound(_)
                     | WorkerServiceError::AgentNotFound(_)
