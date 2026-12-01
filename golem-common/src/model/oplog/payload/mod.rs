@@ -656,6 +656,9 @@ oplog_payload! {
         GolemAgentWebhookUrl {
             result: Result<String, String>
         },
+        GolemAgentCancelRequested {
+            requested: bool
+        },
         GolemAgentLookupAgentId {
             result: Result<Option<AgentId>, SerializableRpcError>
         },
@@ -1196,6 +1199,7 @@ pub mod host_functions {
         (GolemAgentGetAgentType => "golem::agent", "get_agent_type", GolemAgentGetAgentType, GolemAgentAgentType),
         (GolemAgentCreateWebhook => "golem::agent", "create_webhook", GolemApiPromiseId, GolemAgentWebhookUrl, denied = denied::golem_api::webhook_url),
         (GolemAgentGetConfigValue => "golem::agent", "get_config_value", GolemAgentGetConfigValue, GolemAgentGetConfigValue),
+        (GolemAgentIsCancelRequested => "golem::agent::invocation-context", "is-cancel-requested", NoInput, GolemAgentCancelRequested),
         (GolemAgentDurableStreamReaderOpen => "golem::agent::durable-streams::durable-stream-reader", "open", DurableStreamReaderOpen, DurableStreamResource),
         (GolemAgentDurableStreamWriterOpen => "golem::agent::durable-streams::durable-stream-writer", "open", DurableStreamWriterOpen, DurableStreamResource),
         (GolemAgentDurableStreamReaderRead => "golem::agent::durable-streams::durable-stream-reader", "read", DurableStreamRead, DurableStreamRead),

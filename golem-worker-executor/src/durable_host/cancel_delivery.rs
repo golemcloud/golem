@@ -34,6 +34,7 @@ use golem_common::model::Timestamp;
 use golem_common::model::oplog::OplogEntry;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::sync::Arc;
+use tokio::sync::watch;
 use tracing::{Instrument, warn};
 use wasmtime_wasi::runtime::AbortOnDropJoinHandle;
 
@@ -45,22 +46,48 @@ pub(super) struct CancelDelivery {
     pub(super) runtime: Arc<RuntimeStore>,
 }
 
+/// The running delivery of one invocation's cancel request.
+pub(super) struct CancelDeliveryHandle {
+    task: AbortOnDropJoinHandle<()>,
+    delivered: watch::Receiver<bool>,
+}
+
+impl CancelDeliveryHandle {
+    /// Completes once the request reached the invocation. It never completes when the delivery
+    /// stops first, because the invocation's entry closed.
+    pub(super) fn delivered(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut delivered = self.delivered.clone();
+        async move {
+            if delivered.wait_for(|delivered| *delivered).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    /// Stops the delivery and waits until it stopped.
+    pub(super) async fn stop(self) {
+        self.task.cancel().await;
+    }
+}
+
 impl CancelDelivery {
-    pub(super) fn spawn(self) -> AbortOnDropJoinHandle<()> {
+    pub(super) fn spawn(self) -> CancelDeliveryHandle {
         let invocation_id = self.invocation_id;
-        wasmtime_wasi::runtime::spawn(
+        let (sender, delivered) = watch::channel(false);
+        let task = wasmtime_wasi::runtime::spawn(
             async move {
                 // The Store stops at a failure of its replay or of its oplog on its own path; this
                 // task only reports it.
-                if let Err(error) = self.deliver().await {
+                if let Err(error) = self.deliver(sender).await {
                     warn!(%error, %invocation_id, "Cancel request not delivered");
                 }
             }
             .in_current_span(),
-        )
+        );
+        CancelDeliveryHandle { task, delivered }
     }
 
-    async fn deliver(self) -> Result<(), WorkerExecutorError> {
+    async fn deliver(self, delivered: watch::Sender<bool>) -> Result<(), WorkerExecutorError> {
         let Self {
             invocation_id,
             requests,
@@ -73,19 +100,21 @@ impl CancelDelivery {
                 .await_cancel_delivery(invocation_id, None, marker)
                 .await?;
             runtime.hold_cancel_delivery().guest_block().await;
+            delivered.send_replace(true);
             barrier.acknowledge();
             return Ok(());
         }
         requests.requested(invocation_id).await;
         replay_state.await_live_published().await;
         runtime.hold_cancel_delivery().guest_block().await;
-        let marker = oplog
-            .enqueue_add(OplogEntry::InvocationCancelDelivered {
-                timestamp: Timestamp::now_utc(),
-                invocation_id,
-                entity_parent_start_index: None,
-            })
-            .await?;
+        // The marker's place is reserved before the guest can react to the request.
+        let append = oplog.enqueue_add(OplogEntry::InvocationCancelDelivered {
+            timestamp: Timestamp::now_utc(),
+            invocation_id,
+            entity_parent_start_index: None,
+        });
+        delivered.send_replace(true);
+        let marker = append.await?;
         replay_state.record_cancel_delivery(invocation_id, None, marker);
         Ok(())
     }
