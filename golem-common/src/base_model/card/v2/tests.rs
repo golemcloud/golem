@@ -622,8 +622,9 @@ fn limits_refuse_recipients_in_positive_and_except_grants() {
     assert_eq!(limit.grants(), std::slice::from_ref(&grant));
     assert_eq!(limit.except(), std::slice::from_ref(&grant));
     assert_json_and_binary_round_trip(&limit);
-    let mut restricted = grant.clone();
-    restricted.recipient = "?agent".parse().unwrap();
+    let restricted: Grant = "filesystem(?agent) @ ?agent : read : /data/**"
+        .parse()
+        .unwrap();
     for (grants, except) in [
         (vec![restricted.clone()], vec![grant.clone()]),
         (vec![grant], vec![restricted]),
@@ -987,5 +988,27 @@ fn agent_and_tool_resources_are_validated_for_each_verb() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn grant_new_refuses_an_empty_recipient_set() {
+    use crate::base_model::authority::{Class, ToolVerb};
+    let grant = |recipient| {
+        Grant::new(
+            Class::Tool,
+            "?env".parse().unwrap(),
+            recipient,
+            Some(ToolVerb::Invoke.into()),
+            ResourcePattern::Any,
+        )
+    };
+    assert_eq!(
+        grant(Recipient::Set(vec![])),
+        Err(ParseError::InvalidRecipient("[]".into()))
+    );
+    for recipient in [Recipient::Any, "?agent".parse().unwrap()] {
+        let grant = grant(recipient.clone()).unwrap();
+        assert_eq!(grant.recipient(), &recipient);
     }
 }
