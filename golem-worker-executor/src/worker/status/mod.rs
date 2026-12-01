@@ -4,8 +4,8 @@ use crate::services::oplog::{
 };
 use crate::services::{HasComponentService, HasConfig, HasOplogService, HasWorkerService};
 use golem_common::base_model::OplogIndex;
+use golem_common::base_model::component::PluginInstallationId;
 use golem_common::base_model::durable_stream::StreamSessionRecord;
-use golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
 use golem_common::model::agent::AgentMode;
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::oplog::{
@@ -165,11 +165,7 @@ fn update_status_with_new_entries_internal(
         unreplayed,
     } = fold_regions_from(&last_known, pending_updates, &new_entries);
 
-    // If the last known status is from a deleted region based on the latest deleted region status,
-    // we cannot fold the new status from the new entries only, and need to recalculate the whole status
-    // (Note that this is a rare case - for Jumps, this is not happening if the executor successfully writes out
-    // the new status before performing the jump; for Reverts, the status is recalculated anyway, but only once, when
-    // the revert is applied)
+    // A baseline inside a newly dropped or skipped region cannot be folded forward.
     if validate_baseline && baseline_is_invalidated(&last_known, &deleted, &skipped) {
         return Ok(None);
     }

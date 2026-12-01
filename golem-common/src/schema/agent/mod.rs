@@ -32,15 +32,16 @@
 //! the value tree.
 
 use crate::base_model::agent::{
-    AgentConfigSource, AgentMode, AgentTypeName, HttpEndpointDetails, HttpMountDetails,
+    A2aDetails, AgentConfigSource, AgentMode, AgentTypeName, HttpEndpointDetails, HttpMountDetails,
     ReadOnlyConfig, RegisteredAgentTypeImplementer, Snapshotting,
 };
 use crate::schema::graph::{SchemaGraph, TypedSchemaValue};
-use crate::schema::metadata::MetadataEnvelope;
+use crate::schema::metadata::{MetadataEnvelope, Role};
 use crate::schema::schema_type::{NamedFieldType, SchemaType};
 use crate::schema::schema_value::SchemaValue;
 use crate::schema::validation::placement::validate_agent_type_placement;
 use crate::schema::validation::value::{validate_record_fields, validate_value};
+use crate::schema::validation::{SchemaError, validate_root_type};
 use golem_schema_derive::{FromSchema, IntoSchema};
 use serde::{Deserialize, Serialize};
 
@@ -512,6 +513,9 @@ pub struct AgentTypeSchema {
     pub snapshotting: Snapshotting,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub config: Vec<AgentConfigDeclarationSchema>,
+    /// The A2A handler declaration, when the agent type has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a2a: Option<A2aDetails>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, IntoSchema, FromSchema)]
@@ -629,6 +633,13 @@ impl AgentTypeSchema {
                 .join("; ")
         })?;
         validate_schema_definitions(&self.type_name, None, &self.schema, &self.methods)?;
+        validate_roles(
+            &self.type_name,
+            None,
+            &self.schema,
+            &self.constructor,
+            &self.methods,
+        )?;
         for dependency in &self.dependencies {
             validate_schema_definitions(
                 &self.type_name,
@@ -636,9 +647,81 @@ impl AgentTypeSchema {
                 &dependency.schema,
                 &dependency.methods,
             )?;
+            validate_roles(
+                &self.type_name,
+                Some(&dependency.type_name),
+                &dependency.schema,
+                &dependency.constructor,
+                &dependency.methods,
+            )?;
         }
         Ok(())
     }
+}
+
+/// Rejects a shape role (`StandardMultimodal` or `TaskUpdate`) that is on a
+/// field or case instead of a type, or whose type does not have the standard
+/// shape. Hosts decode values by these roles, so a role on a wrong shape must
+/// not deploy.
+fn validate_roles(
+    agent: &AgentTypeName,
+    dependency: Option<&str>,
+    graph: &SchemaGraph,
+    constructor: &AgentConstructorSchema,
+    methods: &[AgentMethodSchema],
+) -> Result<(), String> {
+    let owner = dependency
+        .map(|name| format!("dependency '{name}' "))
+        .unwrap_or_default();
+    let inputs = std::iter::once(("constructor".to_string(), &constructor.input_schema)).chain(
+        methods
+            .iter()
+            .map(|method| (format!("method '{}'", method.name), &method.input_schema)),
+    );
+    let mut roots: Vec<(String, MetadataEnvelope, &SchemaType)> = Vec::new();
+    for (place, input) in inputs {
+        for field in input.fields() {
+            roots.push((
+                format!("{place} parameter '{}'", field.name),
+                field.metadata.clone(),
+                &field.schema,
+            ));
+        }
+    }
+    for method in methods {
+        if let Some(output) = method.output_schema.schema() {
+            roots.push((
+                format!("method '{}' output", method.name),
+                MetadataEnvelope::default(),
+                output,
+            ));
+        }
+    }
+    for definition in &graph.defs {
+        roots.push((
+            format!("shared type definition '{}'", definition.id),
+            MetadataEnvelope::default(),
+            &definition.body,
+        ));
+    }
+    for (place, field_metadata, ty) in roots {
+        let mut errors: Vec<SchemaError> = Vec::new();
+        if let Some(role @ (Role::StandardMultimodal | Role::TaskUpdate)) = &field_metadata.role {
+            errors.push(SchemaError::MisplacedRole(role.clone()));
+        }
+        if let Err(found) = validate_root_type(graph, ty) {
+            errors.extend(found.into_iter().filter(|error| {
+                matches!(
+                    error,
+                    SchemaError::MisplacedRole(_) | SchemaError::RoleShapeMismatch { .. }
+                )
+            }));
+        }
+        if let Some(error) = errors.first() {
+            return Err(format!("Agent type '{agent}' {owner}{place}: {error}"));
+        }
+    }
+    Ok(())
 }
 
 fn validate_schema_definitions(

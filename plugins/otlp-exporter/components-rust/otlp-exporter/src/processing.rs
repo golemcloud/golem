@@ -251,9 +251,6 @@ pub(crate) fn process_entries_from(
             OplogEntry::Revert(params) => {
                 discard_openings_in_region(state, &params.dropped_region);
             }
-            OplogEntry::Jump(params) => {
-                discard_openings_in_region(state, &params.jump);
-            }
             _ => {} // ignore all other entry types
         }
     }
@@ -1135,7 +1132,7 @@ mod tests {
     use super::*;
     use golem_rust::bindings::golem::api::context::{Attribute, AttributeValue};
     use golem_rust::bindings::golem::api::oplog::{
-        EnvironmentId, JumpParameters, LocalSpanData, OplogErrorKind, OplogPayload, OplogRegion,
+        EnvironmentId, LocalSpanData, OplogErrorKind, OplogPayload, OplogRegion,
         RawAgentInvocationSettledParameters, RawCreateResourceParameters, RawErrorParameters,
         RawInvocationRequestOperation, RawInvocationWalletPin, RawSpanClosedParameters,
         ResourceTypeId, RevertParameters, SpanLink, Timestamp, WalletVersionToken, WorkerError,
@@ -1954,7 +1951,7 @@ mod tests {
     }
 
     #[test]
-    fn jump_discards_openings_at_both_region_edges_and_keeps_outside_opening() {
+    fn revert_discards_openings_at_both_region_edges_and_keeps_outside_opening() {
         let mut state = state();
         for (span_id, opening_index) in [("implicit-outside", 39), ("implicit-inside", 40)] {
             state.implicit_spans.push(PendingSpan {
@@ -1976,9 +1973,9 @@ mod tests {
                 start("internal", Some(opening("outside"))),
                 start("internal", Some(opening("left-edge"))),
                 start("internal", Some(opening("right-edge"))),
-                OplogEntry::Jump(JumpParameters {
+                OplogEntry::Revert(RevertParameters {
                     timestamp: instant(12, 0),
-                    jump: OplogRegion { start: 40, end: 41 },
+                    dropped_region: OplogRegion { start: 40, end: 41 },
                 }),
             ],
         );

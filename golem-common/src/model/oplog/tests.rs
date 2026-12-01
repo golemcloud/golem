@@ -19,7 +19,7 @@ use crate::base_model::caller::{
     Caller, ClaimVisibility, Claims, Pair, Principal, PublicCaller, PublicClaims, PublicPrincipal,
     PublicUserPrincipal, UserPrincipal,
 };
-use crate::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
+use crate::base_model::component::PluginInstallationId;
 use crate::model::card::{
     AccountCardHolder, AgentCardHolder, ApplicationCardHolder, Card, CardHolder, CardId,
     InvocationWalletPin, PublicInvocationWalletPin, WalletVersionToken,
@@ -39,7 +39,7 @@ use crate::model::oplog::public_oplog_entry::{
     CardTransferStartedParams, CardTransferredParams, CommittedRemoteTransactionParams,
     CreateParams, CreateResourceParams, DeactivatePluginParams, DropResourceParams, EndParams,
     ErrorParams, ExitedParams, FailedUpdateParams, FilesystemOrderingPointParams, GrowMemoryParams,
-    InterruptedParams, JumpParams, LogParams, PendingAgentInvocationParams, PendingUpdateParams,
+    InterruptedParams, LogParams, PendingAgentInvocationParams, PendingUpdateParams,
     PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams, RemoveRetryPolicyParams,
     RestartParams, ResumedParams, RevertParams, RolledBackRemoteTransactionParams,
     SetRetryPolicyParams, SnapshotConfirmedParams, SnapshotParams, SpanClosedParams, StartParams,
@@ -960,7 +960,8 @@ fn create_serialization_poem_serde_equivalence() {
         component_size: 100_000_000,
         initial_total_linear_memory_size: 200_000_000,
         initial_active_plugins: BTreeSet::from_iter(vec![PluginInstallationDescription {
-            environment_plugin_grant_id: EnvironmentPluginGrantId::new(),
+            installation_id: PluginInstallationId::new(),
+            installation_name: "test-installation".to_string(),
             plugin_priority: PluginPriority(0),
             plugin_name: "plugin1".to_string(),
             plugin_version: "1".to_string(),
@@ -1892,20 +1893,6 @@ fn agent_invocation_settled_is_a_hint_and_roundtrips() {
 }
 
 #[test]
-fn jump_serialization_poem_serde_equivalence() {
-    let entry = PublicOplogEntry::Jump(JumpParams {
-        timestamp: Timestamp::now_utc().rounded(),
-        jump: OplogRegion {
-            start: OplogIndex::from_u64(1),
-            end: OplogIndex::from_u64(2),
-        },
-    });
-    let serialized = entry.to_json_string();
-    let deserialized: PublicOplogEntry = serde_json::from_str(&serialized).unwrap();
-    assert_eq!(entry, deserialized);
-}
-
-#[test]
 fn interrupted_serialization_poem_serde_equivalence() {
     let entry = PublicOplogEntry::Interrupted(InterruptedParams {
         timestamp: Timestamp::now_utc().rounded(),
@@ -2086,7 +2073,8 @@ fn successful_update_serialization_poem_serde_equivalence() {
         target_revision: ComponentRevision::new(1).unwrap(),
         new_component_size: 100_000_000,
         new_active_plugins: BTreeSet::from_iter(vec![PluginInstallationDescription {
-            environment_plugin_grant_id: EnvironmentPluginGrantId::new(),
+            installation_id: PluginInstallationId::new(),
+            installation_name: "test-installation".to_string(),
             plugin_priority: PluginPriority(0),
             plugin_name: "plugin1".to_string(),
             plugin_version: "1".to_string(),
@@ -2600,7 +2588,8 @@ fn activate_plugin_serialization_poem_serde_equivalence() {
     let entry = PublicOplogEntry::ActivatePlugin(ActivatePluginParams {
         timestamp: Timestamp::now_utc().rounded(),
         plugin: PluginInstallationDescription {
-            environment_plugin_grant_id: EnvironmentPluginGrantId::new(),
+            installation_id: PluginInstallationId::new(),
+            installation_name: "test-installation".to_string(),
             plugin_priority: PluginPriority(1),
             plugin_name: "my-plugin".to_string(),
             plugin_version: "1.0.0".to_string(),
@@ -2617,7 +2606,8 @@ fn deactivate_plugin_serialization_poem_serde_equivalence() {
     let entry = PublicOplogEntry::DeactivatePlugin(DeactivatePluginParams {
         timestamp: Timestamp::now_utc().rounded(),
         plugin: PluginInstallationDescription {
-            environment_plugin_grant_id: EnvironmentPluginGrantId::new(),
+            installation_id: PluginInstallationId::new(),
+            installation_name: "test-installation".to_string(),
             plugin_priority: PluginPriority(2),
             plugin_name: "my-plugin".to_string(),
             plugin_version: "2.0.0".to_string(),
@@ -3950,14 +3940,10 @@ mod scope_projection {
             ),
             (
                 12,
-                OplogEntry::Jump {
-                    timestamp: Timestamp::now_utc(),
-                    entity_parent_start_index: None,
-                    jump: OplogRegion {
-                        start: idx(11),
-                        end: idx(12),
-                    },
-                },
+                OplogEntry::revert(OplogRegion {
+                    start: idx(11),
+                    end: idx(11),
+                }),
             ),
             (
                 13,

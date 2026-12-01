@@ -298,7 +298,6 @@ fn without_installation_parameters(mut entry: PublicOplogEntry) -> PublicOplogEn
         | PublicOplogEntry::GrowMemory(_)
         | PublicOplogEntry::HostStreamFrame(_)
         | PublicOplogEntry::Interrupted(_)
-        | PublicOplogEntry::Jump(_)
         | PublicOplogEntry::Log(_)
         | PublicOplogEntry::MemorySizeReconciled(_)
         | PublicOplogEntry::PendingAgentInvocation(_)
@@ -1030,9 +1029,8 @@ mod tests {
     use golem_common::model::Timestamp;
     use golem_common::model::account::AccountId;
     use golem_common::model::agent::{AgentMode, OwnerKind};
-    use golem_common::model::component::PluginPriority;
+    use golem_common::model::component::{PluginInstallationId, PluginPriority};
     use golem_common::model::environment::EnvironmentId;
-    use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
     use golem_common::model::oplog::public_oplog_entry::{
         ActivatePluginParams, CreateParams, DeactivatePluginParams, GrowMemoryParams,
         OplogProcessorCheckpointParams, SuccessfulUpdateParams,
@@ -1046,7 +1044,8 @@ mod tests {
         parameters: &BTreeMap<String, String>,
     ) -> PluginInstallationDescription {
         PluginInstallationDescription {
-            environment_plugin_grant_id: EnvironmentPluginGrantId(Uuid::from_u128(grant)),
+            installation_id: PluginInstallationId(Uuid::from_u128(grant)),
+            installation_name: name.to_string(),
             plugin_priority: PluginPriority(0),
             plugin_name: name.to_string(),
             plugin_version: "1.0.0".to_string(),
@@ -1183,8 +1182,7 @@ mod tests {
 
         let checkpoint = golem_common::model::oplog::OplogEntry::OplogProcessorCheckpoint {
             timestamp: Timestamp::from(2_000),
-            plugin_grant_id:
-                golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId::new(),
+            installation_id: golem_common::model::component::PluginInstallationId::new(),
             source_component_revision: ComponentRevision::INITIAL,
             target_agent_id: AgentId::random_reserved(),
             confirmed_up_to: OplogIndex::from_u64(4),

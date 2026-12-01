@@ -784,6 +784,7 @@ async fn old_invocation_result_index_preserves_authoritative_read_errors() {
                 http_mount: None,
                 snapshotting: Snapshotting::Disabled(golem_schema::Empty {}),
                 config: Vec::new(),
+                a2a: None,
             }],
             BTreeMap::new(),
         ),

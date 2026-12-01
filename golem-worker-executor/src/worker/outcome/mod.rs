@@ -694,13 +694,17 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     .1,
             ));
         }
-        let position = if let Some(position) = status.invocation_results.position(key) {
-            Some(position.clone())
-        } else if status.invocation_results.might_contain(key) {
-            self.resolve_old_invocation_result_index(&status, key)
+        let recent = status.invocation_results.position(key);
+        let position = match recent {
+            Some(position) if position.request.is_some() => Some(position.clone()),
+            // A withdrawal that was written again names no request: the request is in the
+            // invocation's older position.
+            _ if status.invocation_results.might_contain(key) => self
+                .resolve_old_invocation_result_index(&status, key)
                 .await?
-        } else {
-            None
+                .filter(|older| older.request.is_some())
+                .or_else(|| recent.cloned()),
+            _ => recent.cloned(),
         };
         let request = match position {
             Some(position) => position.request,

@@ -40,6 +40,15 @@ object SchemaFingerprintSpec extends ZIOSpecDefault {
         "b7d3c09af5db4e56b527051f561689f451dfdb21213cd70aabd11618e244da8b"
       )
     },
+    test("gives the standard shapes the host's fingerprints") {
+      val empty = SchemaGraph(ListMap.empty, t.string)
+      assertTrue(
+        SchemaFingerprintV1.compute(empty, Some(StandardShapes.multimodalType)).map(_.toHex) ==
+          Right("e63dbcc5c55aeff221d4ae7bc0717963151a79145504ba92ee596ff927ce78a6"),
+        SchemaFingerprintV1.compute(empty, Some(StandardShapes.taskUpdateType)).map(_.toHex) ==
+          Right("24fe117264a0814aa8442754cffabf5c5002e91641fb483b4fa88e2d500c1e00")
+      )
+    },
     test("rejects dangling refs and duplicate set values") {
       val dangling  = SchemaGraph(ListMap.empty, t.ref("missing"))
       val duplicate = SchemaType(SchemaTypeBody.TextType(TextRestrictions(languages = Some(List("en", "en")))))

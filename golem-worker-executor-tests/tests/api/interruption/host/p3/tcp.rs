@@ -320,7 +320,7 @@ async fn memory_quota_exhaustion_interrupts_silent_tcp(
             !after_resume
                 .iter()
                 .any(|entry| entry.oplog_index > before_invocation
-                    && matches!(entry.entry, PublicOplogEntry::Jump(_)))
+                    && matches!(entry.entry, PublicOplogEntry::Revert(_)))
         );
         for (function_name, interrupted_start) in [
             ("sockets::types::tcp-socket::receive", receive_start),

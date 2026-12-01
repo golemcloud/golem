@@ -8907,7 +8907,7 @@ async fn retained_start_counts_are_published_per_quota_class() {
         },
         start_now(),
         start_named(HostFunctionName::P3HttpClientSend),
-        start_named(HostFunctionName::GolemRpcWasmRpcInvoke),
+        start_named(HostFunctionName::GolemRpcWasmRpcTrigger),
         start_named(HostFunctionName::P3HttpClientSend),
         start_resolution(),
         end_for(2, 42),
@@ -8966,7 +8966,7 @@ async fn retained_start_counts_are_published_per_quota_class() {
 
     let handle_c = rs
         .claim_concurrent_start(
-            &HostFunctionName::GolemRpcWasmRpcInvoke,
+            &HostFunctionName::GolemRpcWasmRpcTrigger,
             &DurableFunctionType::ReadLocal,
         )
         .await
@@ -11888,10 +11888,10 @@ enum Deletion {
     TerminalOnly,
 }
 
-/// Seam 1, deleted/jump regions: a randomized generator that records a run of contiguous
+/// Seam 1, deleted regions: a randomized generator that records a run of contiguous
 /// call pairs — each terminating in an `End` or a `Cancelled` — and then marks, per pair,
 /// either the whole pair, only its `Start`, or only its terminal as belonging to deleted
-/// oplog regions (as a `Jump`/revert cutting at an arbitrary point would leave behind).
+/// oplog regions. These deliberately include incomplete pairs to exercise cursor selection.
 /// Deleted entries must be skipped by the replay cursor entirely — never claimed, never
 /// read; orphan terminals (Start deleted, terminal kept) must be consumed transparently;
 /// kept `Start`s whose terminal was deleted must report `Incomplete`; and fully kept calls

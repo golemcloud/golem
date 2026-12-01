@@ -180,13 +180,6 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
     RecoverySucceeded { override (PublicOplogEntry::RecoverySucceeded(RecoverySucceededParams { timestamp })) => Ok({
                     Self::RecoverySucceeded(timestamp.into())
                 }) }
-    Jump { record JumpParams => JumpParameters {
-        timestamp: timestamp.into(),
-        jump: oplog::OplogRegion {
-            start: jump.start.into(),
-            end: jump.end.into(),
-        },
-    } }
     Interrupted { override (PublicOplogEntry::Interrupted(InterruptedParams { timestamp })) => Ok({
                     Self::Interrupted(timestamp.into())
                 }) }

@@ -99,7 +99,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -196,7 +196,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -295,7 +295,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -405,7 +405,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -502,7 +502,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -605,7 +605,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -771,7 +771,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -898,7 +898,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -1003,7 +1003,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -1103,7 +1103,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -1209,7 +1209,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -1319,7 +1319,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -1429,7 +1429,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -1533,7 +1533,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -1639,7 +1639,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -1732,7 +1732,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -1878,7 +1878,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -1984,7 +1984,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -2079,7 +2079,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -2176,7 +2176,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -2295,7 +2295,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -2418,7 +2418,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -2529,7 +2529,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -2615,7 +2615,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -2704,7 +2704,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -2856,7 +2856,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -2985,7 +2985,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -3073,7 +3073,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -3166,7 +3166,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: ''
           content:
@@ -3243,7 +3243,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -3312,7 +3312,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -3389,7 +3389,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -3470,7 +3470,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -3538,7 +3538,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -3607,7 +3607,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -3681,7 +3681,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -3753,7 +3753,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -3831,7 +3831,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -3915,7 +3915,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -3997,7 +3997,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -4074,7 +4074,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -4154,7 +4154,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -4229,7 +4229,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -4297,7 +4297,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -4372,7 +4372,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -4440,7 +4440,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -4526,7 +4526,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -4602,7 +4602,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -4672,7 +4672,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -4747,7 +4747,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -4827,7 +4827,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -4896,7 +4896,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -4970,7 +4970,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -5048,7 +5048,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -5118,7 +5118,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -5193,7 +5193,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -5271,7 +5271,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -5340,7 +5340,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -5413,7 +5413,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -5487,7 +5487,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -5587,7 +5587,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -5657,7 +5657,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -5726,7 +5726,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -5796,7 +5796,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -5884,7 +5884,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -5962,7 +5962,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -6042,7 +6042,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -6130,7 +6130,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -6199,7 +6199,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -6272,7 +6272,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -6358,7 +6358,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -6436,7 +6436,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -6515,7 +6515,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -6585,7 +6585,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -6660,7 +6660,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -6738,7 +6738,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -6807,7 +6807,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -6871,7 +6871,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -6952,7 +6952,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -7022,7 +7022,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -7097,7 +7097,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -7167,7 +7167,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -7232,7 +7232,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -7302,7 +7302,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -7377,7 +7377,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -7453,7 +7453,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -7523,7 +7523,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -7594,7 +7594,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -7664,7 +7664,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -7734,7 +7734,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -7809,7 +7809,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -7885,7 +7885,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -7955,7 +7955,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -8026,7 +8026,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -8096,7 +8096,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -8177,7 +8177,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -8247,7 +8247,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -8322,7 +8322,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -8400,7 +8400,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -8469,7 +8469,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -8542,7 +8542,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -8616,7 +8616,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -8685,7 +8685,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -8761,7 +8761,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -8838,7 +8838,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -8913,7 +8913,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -8991,7 +8991,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -9069,7 +9069,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -9155,7 +9155,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -9233,7 +9233,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -9319,7 +9319,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -9397,7 +9397,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -9483,7 +9483,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -9553,7 +9553,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -9628,7 +9628,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -9697,7 +9697,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -9770,7 +9770,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -9844,7 +9844,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -9922,7 +9922,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -10000,7 +10000,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -10088,7 +10088,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -10168,7 +10168,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -10253,7 +10253,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -10325,7 +10325,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -10411,7 +10411,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -10487,7 +10487,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -10545,7 +10545,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -10626,7 +10626,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -10696,7 +10696,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -10771,7 +10771,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -10849,7 +10849,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -10918,7 +10918,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -10991,7 +10991,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -11065,7 +11065,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -11143,7 +11143,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -11231,7 +11231,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -11311,7 +11311,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -11385,7 +11385,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -11459,7 +11459,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -11533,7 +11533,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -11607,7 +11607,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -11694,7 +11694,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -11787,7 +11787,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -11874,7 +11874,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -11960,7 +11960,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -12034,7 +12034,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -12126,7 +12126,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -12217,7 +12217,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -12287,7 +12287,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -12362,7 +12362,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -12432,7 +12432,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -12501,7 +12501,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -12578,7 +12578,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -12652,7 +12652,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -12730,7 +12730,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -12800,7 +12800,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -12875,7 +12875,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -12961,7 +12961,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -13050,7 +13050,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -13119,7 +13119,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -13187,7 +13187,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -13245,7 +13245,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -13303,7 +13303,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -13373,7 +13373,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -13448,7 +13448,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -13526,7 +13526,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -13595,7 +13595,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -13668,7 +13668,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -13742,7 +13742,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -13820,7 +13820,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -13890,7 +13890,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -13965,7 +13965,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -14043,7 +14043,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -14112,7 +14112,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -14189,7 +14189,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -14263,7 +14263,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -14333,7 +14333,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -14408,7 +14408,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -14486,7 +14486,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -14555,7 +14555,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -14632,7 +14632,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -14706,7 +14706,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -14775,7 +14775,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -14844,7 +14844,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -14914,7 +14914,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -14983,7 +14983,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -15051,7 +15051,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -15120,7 +15120,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -15190,7 +15190,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -15259,7 +15259,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -15327,7 +15327,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -15396,7 +15396,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                $ref: '#/components/schemas/ForbiddenErrorBody'
         '404':
           description: Entity not found
           content:
@@ -18406,6 +18406,23 @@ components:
       - aliases
       - doc
       - shape
+    ForbiddenErrorBody:
+      title: ForbiddenErrorBody
+      description: |-
+        The body of a `403`. It names the missing grant only when the authorizer gives one, which it
+        does only for a target that the caller may view (5.3 Rule 21).
+      type: object
+      properties:
+        code:
+          type: string
+        error:
+          type: string
+        missingGrant:
+          description: The grant that would allow the request, in its text form.
+          type: string
+      required:
+      - code
+      - error
     ForbidsC:
       type: object
       properties:
@@ -19612,9 +19629,11 @@ components:
       title: PluginInstallationDescription
       type: object
       properties:
-        environmentPluginGrantId:
+        installationId:
           type: string
           format: uuid
+        installationName:
+          type: string
         pluginPriority:
           title: |-
             Priority of a given plugin. Plugins with a lower priority will be applied before plugins with a higher priority.
@@ -19630,7 +19649,8 @@ components:
           additionalProperties:
             type: string
       required:
-      - environmentPluginGrantId
+      - installationId
+      - installationName
       - pluginPriority
       - pluginName
       - pluginVersion
@@ -20272,7 +20292,6 @@ components:
           Suspend: '#/components/schemas/PublicOplogEntry_r#SuspendParams'
           Error: '#/components/schemas/PublicOplogEntry_r#ErrorParams'
           RecoverySucceeded: '#/components/schemas/PublicOplogEntry_r#RecoverySucceededParams'
-          Jump: '#/components/schemas/PublicOplogEntry_r#JumpParams'
           Interrupted: '#/components/schemas/PublicOplogEntry_r#InterruptedParams'
           Exited: '#/components/schemas/PublicOplogEntry_r#ExitedParams'
           PendingAgentInvocation: '#/components/schemas/PublicOplogEntry_r#PendingAgentInvocationParams'
@@ -20335,7 +20354,6 @@ components:
       - $ref: '#/components/schemas/PublicOplogEntry_r#SuspendParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#ErrorParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#RecoverySucceededParams'
-      - $ref: '#/components/schemas/PublicOplogEntry_r#JumpParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#InterruptedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#ExitedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#PendingAgentInvocationParams'
@@ -20841,18 +20859,6 @@ components:
         required:
         - type
       - $ref: '#/components/schemas/r#InterruptedParams'
-    PublicOplogEntry_r#JumpParams:
-      allOf:
-      - type: object
-        properties:
-          type:
-            example: Jump
-            type: string
-            enum:
-            - Jump
-        required:
-        - type
-      - $ref: '#/components/schemas/r#JumpParams'
     PublicOplogEntry_r#LogParams:
       allOf:
       - type: object
@@ -25154,18 +25160,6 @@ components:
           format: date-time
       required:
       - timestamp
-    r#JumpParams:
-      title: r#JumpParams
-      type: object
-      properties:
-        timestamp:
-          type: string
-          format: date-time
-        jump:
-          $ref: '#/components/schemas/OplogRegion'
-      required:
-      - timestamp
-      - jump
     r#LogParams:
       title: r#LogParams
       type: object
@@ -25562,6 +25556,57 @@ components:
       required:
       - timestamp
       - observation
+    A2aDetails:
+      title: A2aDetails
+      description: The A2A handler declaration of an agent type.
+      type: object
+      properties:
+        handler:
+          description: Name of the method that handles A2A messages.
+          type: string
+        accepts:
+          description: Media types the handler accepts. Empty when not declared.
+          default: []
+          type: array
+          items:
+            type: string
+        produces:
+          description: Media types the handler produces. Empty when not declared.
+          default: []
+          type: array
+          items:
+            type: string
+        skills:
+          default: []
+          type: array
+          items:
+            $ref: '#/components/schemas/A2aSkill'
+      required:
+      - handler
+    A2aSkill:
+      title: A2aSkill
+      description: One skill listed on the agent type's A2A Agent Card.
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        description:
+          type: string
+        tags:
+          default: []
+          type: array
+          items:
+            type: string
+        examples:
+          default: []
+          type: array
+          items:
+            type: string
+      required:
+      - id
+      - name
     Account:
       title: Account
       type: object
@@ -26199,6 +26244,11 @@ components:
           $ref: '#/components/schemas/SchemaGraph'
         secretValue:
           $ref: '#/components/schemas/ExternalSchemaValue'
+        destinations:
+          default: []
+          type: array
+          items:
+            type: string
       required:
       - path
       - secretType
@@ -26222,14 +26272,20 @@ components:
           format: uint64
         secretType:
           $ref: '#/components/schemas/SchemaGraph'
-        secretValue:
-          $ref: '#/components/schemas/ExternalSchemaValue'
+        hasValue:
+          type: boolean
+        destinations:
+          type: array
+          items:
+            type: string
       required:
       - id
       - environmentId
       - path
       - revision
       - secretType
+      - hasValue
+      - destinations
     AgentSecretUpdate:
       title: AgentSecretUpdate
       type: object
@@ -26238,7 +26294,13 @@ components:
           type: integer
           format: uint64
         secretValue:
-          $ref: '#/components/schemas/OptionalFieldUpdate_ExternalSchemaValue'
+          allOf:
+          - $ref: '#/components/schemas/OptionalFieldUpdate_ExternalSchemaValue'
+          - {}
+        destinations:
+          type: array
+          items:
+            type: string
       required:
       - currentRevision
     AgentTypeInitialPermissions:
@@ -26417,6 +26479,11 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/AgentConfigDeclarationSchema'
+        a2a:
+          nullable: true
+          allOf:
+          - $ref: '#/components/schemas/A2aDetails'
+          - nullable: true
       required:
       - type_name
       - kind
@@ -28558,6 +28625,11 @@ components:
       title: InstalledPlugin
       type: object
       properties:
+        installationId:
+          type: string
+          format: uuid
+        installationName:
+          type: string
         environmentPluginGrantId:
           type: string
           format: uuid
@@ -28591,6 +28663,8 @@ components:
           type: string
           format: uuid
       required:
+      - installationId
+      - installationName
       - environmentPluginGrantId
       - priority
       - parameters
@@ -29863,6 +29937,8 @@ components:
       title: PluginInstallation
       type: object
       properties:
+        installationName:
+          type: string
         environmentPluginGrantId:
           type: string
           format: uuid
@@ -29878,6 +29954,7 @@ components:
           additionalProperties:
             type: string
       required:
+      - installationName
       - environmentPluginGrantId
       - priority
       - parameters
@@ -29933,10 +30010,8 @@ components:
       title: PluginInstallationUpdate
       type: object
       properties:
-        environmentPluginGrantId:
-          description: EnvironmentPluginGrantId to identify the plugin to update
+        installationName:
           type: string
-          format: uuid
         newPriority:
           title: |-
             Priority of a given plugin. Plugins with a lower priority will be applied before plugins with a higher priority.
@@ -29948,7 +30023,7 @@ components:
           additionalProperties:
             type: string
       required:
-      - environmentPluginGrantId
+      - installationName
     PluginRegistrationCreation:
       title: PluginRegistrationCreation
       type: object
@@ -30029,12 +30104,10 @@ components:
       title: PluginUninstallation
       type: object
       properties:
-        environmentPluginGrantId:
-          description: EnvironmentPluginGrantId to identify the plugin to update
+        installationName:
           type: string
-          format: uuid
       required:
-      - environmentPluginGrantId
+      - installationName
     ProducerField:
       title: ProducerField
       type: object

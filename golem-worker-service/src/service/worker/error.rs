@@ -25,6 +25,7 @@ use golem_common::model::filesystem::FileReadError;
 use golem_common::model::{AgentId, OwnedInvocationId};
 use golem_service_base::clients::registry::RegistryServiceError;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_service_base::model::auth::denial::UnknownId;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AcceptedInvocation {
@@ -59,10 +60,15 @@ pub enum WorkerServiceError {
     AgentNotFound(AgentId),
     #[error("Invocation not found: {0}")]
     InvocationNotFound(String),
-    /// Each denied request to an agent gets this text, whether the agent exists or not, so a
-    /// denial does not tell a caller whether the agent exists or which component owns it.
-    #[error("Access to agent {0} is denied")]
-    AgentAccessDenied(AgentId),
+    /// Each denied request to an agent, or to one of its invocations or promises, gets this
+    /// text, whether the target exists or not, so a denial does not tell a caller whether it
+    /// exists or which component owns it. `target` is the target that the request names, as an
+    /// unknown ID of its kind, and REST answers with it (5.3 Rule 21, D27).
+    #[error("Access to agent {agent_id} is denied")]
+    AgentAccessDenied {
+        agent_id: AgentId,
+        target: UnknownId,
+    },
     #[error("Internal error: {0}")]
     Internal(String),
     #[error("File not found: {0}")]
@@ -105,7 +111,7 @@ impl SafeDisplay for WorkerServiceError {
             Self::AccountIdNotFound(_) => self.to_string(),
             Self::AgentNotFound(_) => self.to_string(),
             Self::InvocationNotFound(_) => self.to_string(),
-            Self::AgentAccessDenied(_) => self.to_string(),
+            Self::AgentAccessDenied { .. } => self.to_string(),
             Self::Internal(_) => self.to_string(),
             Self::GolemError(inner) => inner.to_safe_string(),
             Self::InternalCallError(inner) => inner.to_safe_string(),
@@ -245,7 +251,7 @@ impl From<WorkerServiceError> for golem_api_grpc::proto::golem::worker::v1::agen
             }
 
             WorkerServiceError::AuthError(_)
-            | WorkerServiceError::AgentAccessDenied(_)
+            | WorkerServiceError::AgentAccessDenied { .. }
             | WorkerServiceError::RegistryServiceError(RegistryServiceError::Unauthorized(_)) => {
                 Self::Unauthorized(ErrorBody {
                     error: error.to_safe_string(),

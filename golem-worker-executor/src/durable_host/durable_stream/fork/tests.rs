@@ -36,7 +36,7 @@ use test_r::test;
 use uuid::Uuid;
 
 #[test]
-async fn complete_revert_fold_retains_jump_items_and_discards_suffix_streams() {
+async fn complete_revert_fold_retains_prefix_items_and_discards_suffix_streams() {
     use crate::durable_host::durable_stream::tests::TestOplog;
     use crate::services::oplog::DurableStreamOplogRecord;
     use crate::services::worker_fork::lineage::tests::prepared;
@@ -78,17 +78,7 @@ async fn complete_revert_fold_retains_jump_items_and_discards_suffix_streams() {
         .await
         .unwrap()
         .value;
-    let batch = oplog.current_oplog_index().await;
-    let cut_index = oplog
-        .add(OplogEntry::jump(
-            None,
-            OplogRegion {
-                start: batch,
-                end: batch,
-            },
-        ))
-        .await
-        .unwrap();
+    let cut_index = oplog.current_oplog_index().await;
     producer
         .write_items(
             None,

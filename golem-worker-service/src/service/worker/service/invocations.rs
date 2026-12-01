@@ -68,9 +68,9 @@ impl WorkerService {
                 environment_id,
                 &agent_id,
                 &auth_ctx,
-                &AgentAccess::on_invocation(
+                &AgentAccess::on_named_invocation(
                     CatalogOperation::ReadInvocation,
-                    golem_common::model::InvocationId(invocation_id.uuid()),
+                    invocation_id,
                     AgentPermission::Agent(AgentVerb::View, AgentResourcePattern::Any),
                 ),
             )
@@ -416,9 +416,9 @@ impl WorkerService {
                 environment_id,
                 &agent_id,
                 &auth_ctx,
-                &AgentAccess::on_invocation(
+                &AgentAccess::on_named_invocation(
                     CatalogOperation::CancelInvocation,
-                    golem_common::model::InvocationId(invocation_id.uuid()),
+                    invocation_id,
                     AgentPermission::Agent(
                         AgentVerb::CancelInvocation,
                         AgentResourcePattern::InvocationId(AgentInvocationIdPattern::Uuid(
@@ -441,7 +441,6 @@ impl WorkerService {
                 &invocation_id.id(),
                 environment_id,
                 auth_ctx.clone(),
-                None,
                 Some(agent.metadata.fingerprint),
             )
             .await?;
