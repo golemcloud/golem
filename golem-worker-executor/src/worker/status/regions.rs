@@ -171,25 +171,23 @@ fn fold(
                 }
                 _ => queue.after(*index, entry, is_deleted),
             };
-            if !is_deleted {
-                if !is_ignored(*index)
-                    && let Some(ended) = step.ended()
-                {
-                    match entry {
-                        OplogEntry::SuccessfulUpdate { bootstrap, .. } => {
-                            for region in committed_update_regions(ended, bootstrap.as_ref()) {
-                                skipped.add(region);
-                            }
+            if !is_deleted
+                && !is_ignored(*index)
+                && let Some(ended) = step.ended()
+            {
+                match entry {
+                    OplogEntry::SuccessfulUpdate { bootstrap, .. } => {
+                        for region in committed_update_regions(ended, bootstrap.as_ref()) {
+                            skipped.add(region);
                         }
-                        OplogEntry::FailedUpdate { .. } => {
-                            if let Some(region) = failed_attempt_region(ended, last_outcome, *index)
-                            {
-                                skipped.add(region.clone());
-                                unreplayed.add(region);
-                            }
-                        }
-                        _ => {}
                     }
+                    OplogEntry::FailedUpdate { .. } => {
+                        if let Some(region) = failed_attempt_region(ended, last_outcome, *index) {
+                            skipped.add(region.clone());
+                            unreplayed.add(region);
+                        }
+                    }
+                    _ => {}
                 }
             }
             if !is_deleted && step.ended().is_some() {
