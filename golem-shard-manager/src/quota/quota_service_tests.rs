@@ -285,6 +285,42 @@ async fn acquire_lease_returns_lease_for_existing_resource() {
 }
 
 #[test]
+async fn quota_lease_wire_replies_include_configured_ttl() {
+    use golem_api_grpc::proto::golem::common::{QuotaLease as WireQuotaLease, quota_lease::Kind};
+
+    let fetcher = Arc::new(InMemoryFetcher::new());
+    let env = env_id();
+    fetcher.put(make_definition(env, "tokens")).await;
+    let config = QuotaServiceConfig {
+        lease_duration: Duration::new(17, 250_000_000),
+        ..test_config()
+    };
+    let expected = Some(prost_types::Duration {
+        seconds: 17,
+        nanos: 250_000_000,
+    });
+    let svc = QuotaService::new(config, fetcher, test_repo());
+
+    let bounded = svc
+        .acquire_lease(env, ResourceName("tokens".into()), test_pod())
+        .await
+        .unwrap();
+    let unlimited = svc
+        .acquire_lease(env, ResourceName("unmetered".into()), test_pod())
+        .await
+        .unwrap();
+
+    let Some(Kind::Bounded(bounded)) = WireQuotaLease::from(bounded).kind else {
+        panic!("expected a bounded wire reply");
+    };
+    let Some(Kind::Unlimited(unlimited)) = WireQuotaLease::from(unlimited).kind else {
+        panic!("expected an unlimited wire reply");
+    };
+    assert_eq!(bounded.lease_ttl, expected);
+    assert_eq!(unlimited.lease_ttl, expected);
+}
+
+#[test]
 async fn release_lease_fails_for_unknown_resource() {
     let fetcher = Arc::new(InMemoryFetcher::new());
     let svc = QuotaService::new(test_config(), fetcher, test_repo());

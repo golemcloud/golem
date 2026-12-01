@@ -445,6 +445,39 @@ fn expired_bounded_grant_retries_periodic_renewal_at_zero_threshold() {
 }
 
 #[test]
+fn periodic_renewal_waits_until_remaining_ttl_is_below_threshold() {
+    runtime_with_paused_time().block_on(async {
+        let rid = test_resource_definition_id();
+        let mock = Arc::new(
+            MockShardManager::new()
+                .with_acquire(Ok(bounded_lease(rid, 1, 10)))
+                .with_renew_fn(move |_, _, _| Ok(bounded_lease(rid, 2, 10))),
+        );
+        let svc = GrpcQuotaService::new_inner(
+            mock.clone(),
+            ExecutorEndpoint::without_advertised_ip(9093),
+            Duration::from_millis(100),
+            Duration::from_secs(60),
+        );
+        let mut interest = svc
+            .acquire(test_env_id(), test_resource_name(), 10, 0, None)
+            .await;
+        assert_matches!(
+            svc.try_reserve(&mut interest, 1).await,
+            ReserveResult::Ok(_)
+        );
+
+        tokio::time::advance(Duration::from_millis(50)).await;
+        svc.renew_all().await;
+        assert!(mock.renewed().is_empty(), "do not renew at the threshold");
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        svc.renew_all().await;
+        assert_eq!(mock.renewed().len(), 1, "renew below the threshold");
+    });
+}
+
+#[test]
 fn periodic_batch_uses_current_grants_in_request_order() {
     runtime_with_paused_time().block_on(async {
         let lost = test_resource_definition_id();
