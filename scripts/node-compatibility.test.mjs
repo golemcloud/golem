@@ -16,17 +16,30 @@ const put = (file, value) => {
   return { path: file, sha256: hash(fs.readFileSync(file)) };
 };
 const pin = hash('contract fixture, not a measured campaign');
-const pins = { suiteSha256: pin, inventorySha256: pin, workflowSha256: pin, locksSha256: pin };
+const frozenContent = { suite: 'suite bytes', inventory: 'inventory bytes', workflow: 'workflow bytes', locks: 'lockfile bytes' };
+const frozenInputs = Object.fromEntries(Object.entries(frozenContent).map(([kind, bytes]) => [kind, { [`inputs/frozen/${kind}`]: hash(bytes) }]));
+const pins = Object.fromEntries(Object.entries(frozenInputs).map(([kind, files]) => [`${kind}Sha256`, hash(JSON.stringify(canonical(files), null, 2) + '\n')]));
 
 // These synthetic inputs exercise the consumer contract, never a runtime campaign.
-function fixture(t, splitBundled = false) {
+function fixture(t, { splitBundled = false, alterLocks = false } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'node-consumer-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const reference = (relative, value) => {
     const saved = put(path.join(directory, relative), value);
     return { ...saved, path: relative };
   };
+  const qualify = artifact => {
+    const { report, qualification, ...identity } = artifact;
+    const raw = reference(`${artifact.id}/qualification-log.json`, { note: 'Synthetic contract evidence; no runtime execution.' });
+    artifact.qualification = reference(`${artifact.id}/qualification.json`, { schemaVersion: 1, status: 'passed', artifact: identity,
+      checks: ['metadata', 'invocation', 'snapshot-rpc', 'full-replay'].map(kind => {
+        const record = reference(`${artifact.id}/${kind}.json`, { schemaVersion: 1, kind, outcome: 'pass', artifact: identity,
+          rawEvidence: [{ path: 'qualification-log.json', sha256: raw.sha256 }] });
+        return { kind, outcome: 'pass', evidence: [{ ...record, path: `${kind}.json` }] };
+      }) });
+  };
   const campaign = { schemaVersion: 1, status: 'contract-fixture', id: 'consumer-contract', frozenAt: '2026-12-01T00:00:00Z', docsVersion: 'next', ...pins, artifacts: [], apis: [] };
+  campaign.frozenInputs = reference('frozen-inputs.json', frozenInputs);
   for (const consumer of ['typescript', 'effect', 'scala', 'node-tool']) {
     for (const loading of consumer === 'node-tool' ? ['preinitialized'] : ['preinitialized', 'restored']) {
       for (const role of ['release-baseline', 'restored-lts']) {
@@ -41,8 +54,16 @@ function fixture(t, splitBundled = false) {
           const profile = extra ? 'bundled' : component.execution;
           const caseIds = extra ? ['extra'] : ['works', 'flaky', 'missing-api', 'import'];
           const behaviorCases = caseIds.filter(id => id !== 'import');
+          const inputs = {};
+          for (const [kind, bytes] of Object.entries(frozenContent)) {
+            const relative = `inputs/frozen/${kind}`;
+            const content = alterLocks && role === 'restored-lts' && kind === 'locks' ? 'changed lockfile bytes' : bytes;
+            const file = path.join(directory, id, 'executions', component.execution, relative);
+            fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, content);
+            inputs[relative] = hash(content);
+          }
           const planned = { id: component.execution, profile, artifactRole: role, consumer, source: { revision: artifact.runtimeRevision },
-            runner: { component: 'full-p3' }, behaviorCases, cases: caseIds.map(id => ({ id, fixture: `fixture/${id}`, classification: 'runnable' })) };
+            lane: loading, inputs, runner: { component: 'full-p3' }, behaviorCases, cases: caseIds.map(id => ({ id, fixture: `fixture/${id}`, classification: 'runnable' })) };
           plans.push(planned);
           const executionIdentity = hash(JSON.stringify(canonical(planned), null, 2) + '\n');
           const rawComponent = { identity: executionIdentity, algorithm: component.algorithm, digest: component.digest, features: planned.runner.component };
@@ -65,7 +86,7 @@ function fixture(t, splitBundled = false) {
           const totals = { pass: 3, fail: 0, skip: 1, timeout: 0, blocked: 0, 'not-run': 0, selected: 4,
             flakyPasses: 1, nonFlakyPasses: 2, properlyImplemented: 1, properlyImplementedPercent: 25, attempts: 4 };
           return { id: component.execution, profile, artifactRole: role, consumer, identity: executionIdentity, selected: true, complete: true,
-            runner: planned.runner, component: rawComponent, source: { revision: artifact.runtimeRevision }, behaviorCases, cases,
+            lane: loading, inputs, runner: planned.runner, component: rawComponent, source: { revision: artifact.runtimeRevision }, behaviorCases, cases,
             totals: extra ? { pass: role === 'release-baseline' ? 1 : 0, fail: role === 'restored-lts' ? 1 : 0, skip: 0, timeout: 0, blocked: 0, 'not-run': 0,
               selected: 1, flakyPasses: 0, nonFlakyPasses: role === 'release-baseline' ? 1 : 0, properlyImplemented: role === 'release-baseline' ? 1 : 0,
               properlyImplementedPercent: role === 'release-baseline' ? 100 : 0, attempts: 1 } : totals };
@@ -88,12 +109,8 @@ function fixture(t, splitBundled = false) {
         };
         walk('');
         const checksumRef = reference(`${id}/checksums.json`, checksums);
-        reference(`${id}/qualification-log.json`, { note: 'Synthetic contract evidence; no runtime execution.' });
-        const qualificationRef = reference(`${id}/qualification.json`, { schemaVersion: 1, status: 'passed', artifact: structuredClone(artifact),
-          checks: ['metadata', 'invocation', 'snapshot-rpc', 'full-replay'].map(kind => ({ kind, outcome: 'pass',
-            evidence: [{ path: 'qualification-log.json', sha256: hash(fs.readFileSync(path.join(directory, id, 'qualification-log.json'))) }] })) });
         artifact.report = { ...reportRef, checksums: checksumRef };
-        artifact.qualification = qualificationRef;
+        qualify(artifact);
         campaign.artifacts.push(artifact);
       }
     }
@@ -108,7 +125,7 @@ function fixture(t, splitBundled = false) {
   const manifest = path.join(directory, 'campaign.json');
   const save = () => put(manifest, campaign);
   save();
-  return { directory, campaign, manifest, save, reference };
+  return { directory, campaign, manifest, save, reference, qualify };
 }
 
 test('fixture render retains flaky/import denominators and is not release-admissible', t => {
@@ -121,10 +138,12 @@ test('fixture render retains flaky/import denominators and is not release-admiss
   assert.match(page, /Contract fixture — not a measured campaign/);
   assert.match(page, /## effect \/ preinitialized \/ api/);
   assert.match(page, /\| release-baseline \| 4 \| 2 \| 1 \| 1\/4 \| 0 \/ 1 \/ 0 \/ 0 \/ 0 \|/);
-  assert.match(page, /id="worker-threads"/);
+  assert.match(page, /## worker-threads/);
+  assert.doesNotMatch(page, /<span id=/);
   assert.throws(() => admitCampaign(f.manifest, 'unused'), /requires a measured/);
   const output = path.join(f.directory, 'page.mdx');
   main(['generate', f.manifest, output]); main(['check', f.manifest, output]);
+  assert.throws(() => main(['generate', f.manifest]), /contract fixtures cannot be published/);
   fs.appendFileSync(output, 'stale');
   assert.throws(() => main(['check', f.manifest, output]), /page drift/);
   const left = path.join(f.directory, 'left');
@@ -157,6 +176,40 @@ test('missing pair, qualification, classifications and mismatched raw digests fa
   assert.throws(() => loadCampaign(f.manifest), /missing qualification: snapshot-rpc/);
 });
 
+test('preinitialized measurements cannot supply restored rows', t => {
+  const f = fixture(t);
+  const restored = f.campaign.artifacts.find(a => a.consumer === 'typescript' && a.loading === 'restored' && a.role === 'release-baseline');
+  const preinitialized = f.campaign.artifacts.find(a => a.consumer === 'typescript' && a.loading === 'preinitialized' && a.role === restored.role);
+  restored.report = structuredClone(preinitialized.report);
+  restored.components = structuredClone(preinitialized.components);
+  f.qualify(restored); f.save();
+  assert.throws(() => loadCampaign(f.manifest), /loading mode mismatch/);
+});
+
+test('matching case paths cannot conceal different frozen lockfile bytes', t => {
+  const f = fixture(t, { alterLocks: true });
+  assert.throws(() => loadCampaign(f.manifest), /frozen input mismatch/);
+});
+
+test('qualification needs artifact-bound records for each check kind', t => {
+  const f = fixture(t);
+  const artifact = f.campaign.artifacts[0];
+  const qualification = read(path.join(f.directory, artifact.qualification.path));
+  const invocation = qualification.checks.find(check => check.kind === 'invocation');
+  invocation.evidence = structuredClone(qualification.checks.find(check => check.kind === 'metadata').evidence);
+  artifact.qualification = f.reference(artifact.qualification.path, qualification); f.save();
+  assert.throws(() => loadCampaign(f.manifest), /qualification evidence kind mismatch/);
+  f.qualify(artifact);
+  const refreshed = read(path.join(f.directory, artifact.qualification.path));
+  const metadata = refreshed.checks.find(check => check.kind === 'metadata');
+  const recordPath = `${artifact.id}/${metadata.evidence[0].path}`;
+  const record = read(path.join(f.directory, recordPath));
+  record.artifact.hostSha256 = '0'.repeat(64);
+  metadata.evidence[0].sha256 = f.reference(recordPath, record).sha256;
+  artifact.qualification = f.reference(artifact.qualification.path, refreshed); f.save();
+  assert.throws(() => loadCampaign(f.manifest), /qualification evidence artifact mismatch/);
+});
+
 test('resealed reports cannot hide contradictory raw attempts or frozen inventory drift', t => {
   const f = fixture(t);
   const artifact = f.campaign.artifacts[0];
@@ -181,9 +234,7 @@ test('resealed reports cannot hide contradictory raw attempts or frozen inventor
   const substituted = structuredClone(original);
   substituted.executions[0].component.digest = '0'.repeat(64);
   artifact.components[0].digest = '0'.repeat(64);
-  const qualification = read(path.join(f.directory, artifact.qualification.path));
-  qualification.artifact.components[0].digest = '0'.repeat(64);
-  artifact.qualification = f.reference(artifact.qualification.path, qualification);
+  f.qualify(artifact);
   seal(substituted);
   assert.throws(() => loadCampaign(f.manifest), /component evidence mismatch/);
   const componentPath = `executions/${substituted.executions[0].id}/component.json`;
@@ -195,7 +246,7 @@ test('resealed reports cannot hide contradictory raw attempts or frozen inventor
 });
 
 test('split executions produce one paired profile total with execution traceability', t => {
-  const f = fixture(t, true);
+  const f = fixture(t, { splitBundled: true });
   const campaign = loadCampaign(f.manifest);
   assert.equal(campaign.rows.length, 42);
   const rows = campaign.rows.filter(row => row.consumer === 'typescript' && row.loading === 'restored' && row.profile === 'bundled');
@@ -248,6 +299,16 @@ test('runtime link consumer rejects stale versions, absent output and missing re
     evidence: { path: 'stdout.txt', sha256: hash(fs.readFileSync(output)) } };
   const file = path.join(f.directory, 'emitted.json');
   put(file, emitted); checkEmittedLinks(campaign, file, html);
+  for (const misleading of [
+    '<div data-id="worker-threads"></div>',
+    '<!-- <span id="worker-threads"></span> -->',
+    '<script>const example = \'<span id="worker-threads"></span>\';</script>',
+  ]) {
+    fs.writeFileSync(html, misleading);
+    assert.throws(() => checkEmittedLinks(campaign, file, html), /anchor absent/);
+  }
+  fs.writeFileSync(html, '<span id="worker-threads"></span><span id="worker-threads"></span>');
+  assert.throws(() => checkEmittedLinks(campaign, file, html), /ambiguous chart anchor/);
   fs.writeFileSync(html, '<span id="different"></span>');
   assert.throws(() => checkEmittedLinks(campaign, file, html), /anchor absent/);
   fs.writeFileSync(html, '<span id="worker-threads"></span>');

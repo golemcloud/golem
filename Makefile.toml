@@ -1423,11 +1423,13 @@ exec --fail-on-error cargo test -p golem-common --lib -- metrics::catalog::tests
 
 [tasks.generate-docs-node-compatibility]
 description = "Generates the versioned Node.js compatibility page from fixed evidence"
+dependencies = ["docs-bun-install"]
 command = "node"
 args = ["scripts/node-compatibility.mjs", "generate"]
 
 [tasks.check-docs-node-compatibility]
 description = "Checks Node.js compatibility evidence, page drift and consumer contracts without mutation"
+dependencies = ["docs-bun-install"]
 script_runner = "@duckscript"
 script = '''
 exec --fail-on-error node scripts/node-compatibility.mjs check
@@ -1436,6 +1438,7 @@ exec --fail-on-error node --test scripts/node-compatibility.test.mjs
 
 [tasks.check-node-compatibility-release]
 description = "Rejects missing or mismatched campaign and release identities"
+dependencies = ["docs-bun-install"]
 script_runner = "@duckscript"
 script = '''
 campaign = get_env NODE_COMPATIBILITY_CAMPAIGN

@@ -10,7 +10,7 @@ upload evidence, provision storage or publish a page.
 
 ## Commands
 
-From the repository root:
+From the repository root, after `bun install --cwd docs --frozen-lockfile`:
 
 ```sh
 node scripts/node-compatibility.mjs generate
@@ -36,6 +36,8 @@ change the checked-in campaign. All figures come from the normalized attempts,
 not from the classification inventory. `contract-fixture` inputs carry a visible
 warning and cannot pass release admission. The tests generate synthetic evidence
 in temporary directories; they do not establish runtime or host qualification.
+`generate` and `check` reject fixtures for the checked-in manifest or docs content
+paths. Use an explicit temporary output or `export` to inspect a fixture.
 
 ## Input boundary
 
@@ -46,6 +48,15 @@ consumer, loading mode, Golem/runtime revisions and versions, SDK/tool version,
 Node version, host version/digest, template digest and features. Execution
 components are separate from SDK templates. Their digest algorithm is explicit;
 the producer uses both SHA-256 and BLAKE3 component identities.
+
+`frozenInputs` references a checksummed JSON object with four non-empty maps:
+`suite`, `inventory`, `workflow` and `locks`. Each map contains producer-relative
+input paths and their SHA-256 digests. Its campaign pin is the SHA-256 of the
+canonical map: recursively sorted object keys, two-space JSON indentation and a
+final newline. Each artifact's selected executions must retain every frozen
+input with the same digest in their sealed `inputs` maps. These common campaign
+inputs are separate from role-specific runtime sources and SDK build inputs.
+The campaign handoff must retain these bytes; metadata-only pins are insufficient.
 
 `apiInventory` is a checksummed reference to the frozen list of API IDs. Missing,
 duplicate and unclassified entries fail validation instead of disappearing from
@@ -70,6 +81,10 @@ execution and qualified artifact. Retained component bytes must also be sealed;
 SHA-256 components are checked against those bytes. BLAKE3 verification stays with
 the producer's `verify` command. Disjoint executions in one artifact/profile are
 combined into one comparison row; JSON exports retain their execution IDs.
+Every selected plan/execution uses the producer's sealed `lane` metadata for its
+loading mode (`preinitialized` or `restored`). Reusing a preinitialized report
+cannot establish restored measurements. Identical component bytes across loading
+modes are allowed; the execution and recovery evidence must remain distinct.
 
 Qualification records use schema version 1, `status: passed`, the exact artifact
 identity (excluding report/qualification references), and checks with `kind`,
@@ -78,6 +93,10 @@ metadata, invocation, combined snapshot/RPC and full-replay checks. The node too
 requires metadata and invocation checks, not an agent snapshot. A build log is not
 successful invocation or recovery evidence. Evidence references are relative to
 the record that owns them and cannot escape that directory.
+Each referenced qualification record carries schema version 1, the check `kind`,
+`outcome: pass`, the full artifact identity and non-empty checksummed `rawEvidence`
+references. The consumer verifies these bindings, not the truth of an arbitrary
+attestation. Real runtime qualification and captured output remain required.
 
 Paired inventories must match for each declared consumer/loading mode. API,
 installed and bundled executions remain separate. Every consumer must appear;
@@ -95,6 +114,9 @@ array and a checksummed `evidence` reference to captured runtime output. Every U
 must match a complete URL token in that output and name the intended versioned page and rendered API
 anchor. These checks cannot establish that synthetic output came from a runtime;
 the qualification handoff must provide the real captured output.
+The HTML parser checks actual element IDs, not text in attributes, comments or
+scripts, and rejects duplicate target IDs. API headings supply their own anchors;
+the fixed chart section IDs are reserved.
 
 `cargo make check-node-compatibility-release` consumes explicit
 `NODE_COMPATIBILITY_CAMPAIGN` and `NODE_COMPATIBILITY_RELEASE` paths. Missing

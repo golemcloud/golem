@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+const { parse } = createRequire(new URL('../docs/package.json', import.meta.url))('parse5');
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const outcomes = ['pass', 'fail', 'skip', 'timeout', 'blocked', 'not-run'];
 const roles = ['release-baseline', 'restored-lts'];
@@ -51,7 +53,7 @@ function totals(cases) {
   return result;
 }
 
-function report(directory, reference, artifact) {
+function report(directory, reference, artifact, frozenInputs) {
   const file = checkedFile(directory, reference);
   const bundle = path.dirname(file);
   const checksums = read(checkedFile(directory, reference.checksums));
@@ -72,11 +74,18 @@ function report(directory, reference, artifact) {
   unique(selection);
   assert.deepEqual([...selection].sort(), selected.map(e => e.id).sort(), 'selection mismatch');
   const keys = [];
+  const inputs = new Map();
   for (const entry of selected) {
     const planned = plan.executions.find(e => e.id === entry.id);
     assert(planned, 'execution absent from inventory');
     assert.equal(entry.identity, hash(json(planned)), 'execution identity mismatch');
-    for (const field of ['profile', 'artifactRole', 'consumer', 'source', 'runner', 'toolchain', 'inputs']) assert.deepEqual(entry[field], planned[field], 'execution input mismatch');
+    for (const field of ['profile', 'artifactRole', 'consumer', 'source', 'runner', 'toolchain', 'inputs', 'lane']) assert.deepEqual(entry[field], planned[field], 'execution input mismatch');
+    assert.equal(entry.lane, artifact.loading, 'loading mode mismatch');
+    for (const [relative, sha256] of Object.entries(entry.inputs)) {
+      assert.equal(checksums[`executions/${entry.id}/${relative}`], sha256, 'unsealed execution input');
+      if (inputs.has(relative)) assert.equal(inputs.get(relative), sha256, 'contradictory execution inputs');
+      inputs.set(relative, sha256);
+    }
     assert.deepEqual(entry.cases.map(c => [c.id, c.fixture, c.classification]), planned.cases.map(c => [c.id, c.fixture, c.classification]), 'case inventory mismatch');
     assert.deepEqual(entry.behaviorCases, planned.behaviorCases, 'behavior declaration mismatch');
     assert.equal(entry.complete, true, 'incomplete execution');
@@ -132,6 +141,9 @@ function report(directory, reference, artifact) {
     assert.deepEqual(entry.totals, totals(entry.cases), 'execution totals mismatch');
   }
   unique(keys);
+  for (const files of Object.values(frozenInputs)) for (const [relative, sha256] of Object.entries(files)) {
+    assert.equal(inputs.get(relative), sha256, `frozen input mismatch: ${relative}`);
+  }
   assert.deepEqual(report.totals, totals(selected.flatMap(e => e.cases)), 'report totals mismatch');
   return selected;
 }
@@ -166,7 +178,16 @@ function qualify(directory, artifact) {
     const check = qualification.checks.find(check => check.kind === kind);
     assert.equal(check?.outcome, 'pass', `missing qualification: ${kind}`);
     assert(Array.isArray(check.evidence) && check.evidence.length, 'missing qualification evidence');
-    for (const reference of check.evidence) checkedFile(path.dirname(file), reference);
+    for (const reference of check.evidence) {
+      const recordFile = checkedFile(path.dirname(file), reference);
+      const record = read(recordFile);
+      assert.equal(record.schemaVersion, 1);
+      assert.equal(record.kind, kind, 'qualification evidence kind mismatch');
+      assert.equal(record.outcome, 'pass', 'qualification evidence failed');
+      assert.deepEqual(record.artifact, identity(artifact), 'qualification evidence artifact mismatch');
+      assert(Array.isArray(record.rawEvidence) && record.rawEvidence.length, 'missing raw qualification evidence');
+      for (const raw of record.rawEvidence) checkedFile(path.dirname(recordFile), raw);
+    }
   }
 }
 
@@ -188,13 +209,20 @@ export function loadCampaign(manifestPath) {
   unique(campaign.artifacts.map(a => a.id));
   unique(campaign.artifacts.map(a => JSON.stringify([a.role, a.consumer, a.loading])));
   const directory = path.dirname(path.resolve(manifestPath));
+  const frozenInputs = read(checkedFile(directory, campaign.frozenInputs));
+  assert.deepEqual(Object.keys(frozenInputs).sort(), ['suite', 'inventory', 'workflow', 'locks'].sort(), 'missing frozen input categories');
+  for (const [kind, files] of Object.entries(frozenInputs)) {
+    assert(files && typeof files === 'object' && !Array.isArray(files) && Object.keys(files).length, 'empty frozen input category');
+    for (const sha256 of Object.values(files)) digest(sha256);
+    assert.equal(hash(json(files)), campaign[`${kind}Sha256`], 'frozen input manifest mismatch');
+  }
   const apiInventory = read(checkedFile(directory, campaign.apiInventory));
   assert(Array.isArray(apiInventory) && apiInventory.length, 'missing API inventory');
   unique(apiInventory);
   const rows = [];
   for (const artifact of campaign.artifacts) {
     identity(artifact); qualify(directory, artifact);
-    for (const execution of report(directory, artifact.report, artifact)) {
+    for (const execution of report(directory, artifact.report, artifact, frozenInputs)) {
       for (const field of ['suiteSha256', 'inventorySha256', 'workflowSha256', 'locksSha256']) {
         assert.equal(artifact[field], campaign[field], `campaign ${field} mismatch`);
       }
@@ -224,6 +252,7 @@ export function loadCampaign(manifestPath) {
   assert.deepEqual(campaign.apis.map(api => api.id).sort(), [...apiInventory].sort(), 'API inventory mismatch');
   for (const api of campaign.apis) {
     assert.match(api.id, /^[a-z][a-z0-9-]*$/);
+    assert(!['nodejs-compatibility', 'artifact-identities', 'limits-and-evidence', 'qualification-pending'].includes(api.id), 'reserved chart anchor');
     assert(['Supported', 'Partial', 'Adapted', 'Unavailable'].includes(api.status), 'unclassified API');
     text(api.reason); text(api.alternative);
     assert(Array.isArray(api.cases) && api.cases.length, 'missing API evidence references');
@@ -262,7 +291,7 @@ export function renderCampaign(campaign) {
       lines.push('');
     }
     lines.push('', 'All selected cases stay in the denominator. Flaky and import-only passes do not count as implemented. Support classifications are separate from outcomes.', '');
-    for (const api of campaign.apis) lines.push(`<span id="${api.id}" />`, '', `## ${escape(api.id)}`, '',
+    for (const api of campaign.apis) lines.push(`## ${escape(api.id)}`, '',
       `**${api.status}.** ${escape(api.reason)}`, '', `Alternative: ${escape(api.alternative)}`, '');
     lines.push('## Artifact identities', '');
     for (const artifact of campaign.artifacts) lines.push(`### ${escape(artifact.id)}`, '',
@@ -306,6 +335,12 @@ export function checkEmittedLinks(campaign, emittedPath, htmlPath) {
   assert.equal(emitted.templateSha256, artifact.templateSha256, 'emitting artifact mismatch');
   const evidence = fs.readFileSync(checkedFile(path.dirname(emittedPath), emitted.evidence), 'utf8');
   const html = fs.readFileSync(htmlPath, 'utf8');
+  const anchors = [];
+  const visit = node => {
+    for (const attribute of node.attrs ?? []) if (attribute.name === 'id') anchors.push(attribute.value);
+    for (const child of node.childNodes ?? []) visit(child);
+  };
+  visit(parse(html));
   assert(Array.isArray(emitted.urls) && emitted.urls.length, 'missing emitted URLs');
   const captured = new Set(evidence.match(/https?:\/\/[^\s<>"'`\\]+/g) ?? []);
   for (const value of emitted.urls) {
@@ -316,7 +351,9 @@ export function checkEmittedLinks(campaign, emittedPath, htmlPath) {
     assert(url.hash, 'missing chart anchor');
     const anchor = decodeURIComponent(url.hash.slice(1));
     assert(campaign.apis.some(api => api.id === anchor), 'unknown chart API');
-    assert(html.includes(`id="${anchor}"`) || html.includes(`id='${anchor}'`), 'anchor absent from rendered HTML');
+    const matches = anchors.filter(value => value === anchor).length;
+    assert(matches, 'anchor absent from rendered HTML');
+    assert.equal(matches, 1, 'ambiguous chart anchor');
   }
 }
 
@@ -340,6 +377,10 @@ export function main(args) {
     return;
   }
   const output = target ?? path.join(root, `docs/src/content/${campaign.docsVersion}/develop/nodejs-compatibility.mdx`);
+  const content = path.join(root, 'docs/src/content');
+  if (path.resolve(manifest) === path.join(root, 'docs/compatibility/campaign.json') || path.resolve(output).startsWith(`${content}${path.sep}`)) {
+    assert.notEqual(campaign.status, 'contract-fixture', 'contract fixtures cannot be published');
+  }
   const rendered = renderCampaign(campaign);
   if (operation === 'check') assert.equal(fs.readFileSync(output, 'utf8'), rendered, 'compatibility page drift; run generate');
   else fs.writeFileSync(output, rendered);
