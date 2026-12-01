@@ -87,7 +87,6 @@ fn hide_from_oplog_processor(entry: &mut OplogEntry) -> Result<bool, String> {
         | OplogEntry::Suspend { .. }
         | OplogEntry::Error { .. }
         | OplogEntry::RecoverySucceeded { .. }
-        | OplogEntry::Jump { .. }
         | OplogEntry::Interrupted { .. }
         | OplogEntry::Exited { .. }
         | OplogEntry::SuccessfulUpdate { .. }
