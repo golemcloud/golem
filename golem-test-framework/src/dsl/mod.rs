@@ -40,8 +40,9 @@ use golem_common::model::card::{
 };
 use golem_common::model::component::{
     AgentFilePermissions, AgentTypeInitialPermissions, AgentTypeProvisionConfigCreation,
-    AgentTypeProvisionConfigUpdate, CanonicalFilePath, ComponentDto, ComponentId,
-    ComponentRevision, PluginInstallation, PluginPriority,
+    AgentTypeProvisionConfigUpdate, CanonicalFilePath, ComponentDto, ComponentId, ComponentName,
+    ComponentRevision, PluginComponentSource, PluginGrantSource, PluginInstallation,
+    PluginInstallationSource, PluginPriority,
 };
 use golem_common::schema::{FromSchema, SchemaValue, TypedSchemaValue};
 
@@ -1166,7 +1167,31 @@ impl<'a, Dsl: TestDsl + ?Sized> StoreComponentBuilder<'a, Dsl> {
         let entry = self.provision_config_entry_mut(agent_type);
         entry.plugin_installations.push(PluginInstallation {
             installation_name: format!("processor-{priority}"),
-            environment_plugin_grant_id: *environment_plugin_id,
+            source: PluginInstallationSource::Grant(PluginGrantSource {
+                environment_plugin_grant_id: *environment_plugin_id,
+            }),
+            priority: PluginPriority(priority),
+            parameters,
+        });
+        self
+    }
+
+    /// Installs the processor component of the environment under the installation name, at
+    /// the priority, for the agent type.
+    pub fn with_processor_component(
+        mut self,
+        agent_type: &str,
+        installation_name: &str,
+        component_name: &ComponentName,
+        priority: i32,
+        parameters: BTreeMap<String, String>,
+    ) -> Self {
+        let entry = self.provision_config_entry_mut(agent_type);
+        entry.plugin_installations.push(PluginInstallation {
+            installation_name: installation_name.to_string(),
+            source: PluginInstallationSource::Component(PluginComponentSource {
+                component_name: component_name.clone(),
+            }),
             priority: PluginPriority(priority),
             parameters,
         });

@@ -294,9 +294,9 @@ use golem_client::api::RegistryServiceClient;
 use golem_common::model::agent::{OwnedAgentId, OwnerKind};
 use golem_common::model::base64::Base64;
 use golem_common::model::component::{
-    ComponentDto, ComponentProvisionConfigCreation, ComponentUpdate, PluginInstallation,
-    PluginInstallationAction, PluginPriority, PluginUninstallation, ToolDeploymentConfigUpdate,
-    ToolProvisionConfigUpdate,
+    ComponentDto, ComponentProvisionConfigCreation, ComponentUpdate, PluginGrantSource,
+    PluginInstallation, PluginInstallationAction, PluginInstallationSource, PluginPriority,
+    PluginUninstallation, ToolDeploymentConfigUpdate, ToolProvisionConfigUpdate,
 };
 use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantCreation;
 use golem_common::model::oplog::PublicOplogEntry;
@@ -1488,7 +1488,9 @@ async fn standalone_tool_oplog_processors_survive_executor_reconstruction(
             .await?;
         installations.push(PluginInstallation {
             installation_name: name.to_string(),
-            environment_plugin_grant_id: grant.id,
+            source: PluginInstallationSource::Grant(PluginGrantSource {
+                environment_plugin_grant_id: grant.id,
+            }),
             priority: PluginPriority(0),
             parameters: BTreeMap::from([("callback-url".into(), url)]),
         });

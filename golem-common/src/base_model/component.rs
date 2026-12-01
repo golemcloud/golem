@@ -354,16 +354,33 @@ declare_structs! {
 
     pub struct PluginInstallation {
         pub installation_name: String,
-        pub environment_plugin_grant_id: EnvironmentPluginGrantId,
+        pub source: PluginInstallationSource,
         /// Plugins will be applied in order of increasing priority
         pub priority: PluginPriority,
         pub parameters: BTreeMap<String, String>,
+    }
+
+    /// An oplog processor that an environment plugin grant makes available.
+    pub struct PluginGrantSource {
+        pub environment_plugin_grant_id: EnvironmentPluginGrantId,
+    }
+
+    /// An oplog processor that is a component of the environment, for example one that an
+    /// installed package unpacked into the application. The registry pins the component's
+    /// revision that the environment has staged when it writes the installation.
+    pub struct PluginComponentSource {
+        pub component_name: ComponentName,
     }
 
     pub struct PluginInstallationUpdate {
         pub installation_name: String,
         pub new_priority: Option<PluginPriority>,
         pub new_parameters: Option<BTreeMap<String, String>>,
+        /// Pins an installation from a component to the revision of its processor component
+        /// that the environment has staged now. The installation keeps its identity.
+        #[serde(default)]
+        #[cfg_attr(feature = "full", oai(default))]
+        pub refresh_component: bool,
     }
 
     pub struct PluginUninstallation {
@@ -376,12 +393,16 @@ declare_structs! {
     pub struct InstalledPlugin {
         pub installation_id: PluginInstallationId,
         pub installation_name: String,
-        pub environment_plugin_grant_id: EnvironmentPluginGrantId,
+        /// The grant that made the plugin available. Absent for an installation from a component.
+        pub environment_plugin_grant_id: Option<EnvironmentPluginGrantId>,
         pub priority: PluginPriority,
         pub parameters: BTreeMap<String, String>,
 
-        pub plugin_registration_id: PluginRegistrationId,
+        /// The registered plugin. Absent for an installation from a component.
+        pub plugin_registration_id: Option<PluginRegistrationId>,
+        /// The registered plugin's name, or the name of the processor component.
         pub plugin_name: String,
+        /// The registered plugin's version, or the hex content hash of the processor component's Wasm.
         pub plugin_version: String,
 
         // oplog processor only
@@ -403,6 +424,21 @@ declare_structs! {
         pub size: u64,
     }
 
+}
+
+impl InstalledPlugin {
+    /// Whether both installations install the same plugin: the same grant, or the same
+    /// processor component, whatever revision of it each pinned.
+    pub fn has_same_source(&self, other: &Self) -> bool {
+        match (
+            &self.environment_plugin_grant_id,
+            &other.environment_plugin_grant_id,
+        ) {
+            (Some(left), Some(right)) => left == right,
+            (None, None) => self.oplog_processor_component_id == other.oplog_processor_component_id,
+            _ => false,
+        }
+    }
 }
 
 impl AgentTypeInitialPermissions {
@@ -449,6 +485,11 @@ impl AgentTypeInitialPermissions {
 }
 
 declare_unions! {
+    pub enum PluginInstallationSource {
+        Grant(PluginGrantSource),
+        Component(PluginComponentSource),
+    }
+
     pub enum PluginInstallationAction {
         Install(PluginInstallation),
         Uninstall(PluginUninstallation),

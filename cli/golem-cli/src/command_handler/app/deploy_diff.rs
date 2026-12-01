@@ -36,7 +36,7 @@ use golem_common::model::environment::EnvironmentCurrentDeploymentView;
 use golem_common::model::http_api_deployment::HttpApiDeployment;
 use golem_common::model::mcp_deployment::McpDeployment;
 use golem_common::schema::agent::AgentTypeSchema;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tracing::debug;
 
 #[derive(Debug)]
@@ -247,6 +247,16 @@ impl DeployDiff {
                 .map(|setup| setup.display.to_yaml_report())
                 .transpose()?,
         })
+    }
+
+    /// The components that some component of the manifest installs as an oplog processor.
+    /// An installation pins the revision of its processor component, so these are staged first.
+    pub fn processor_components(&self) -> BTreeSet<&ComponentName> {
+        self.deployable_manifest
+            .components
+            .values()
+            .flat_map(|properties| properties.processor_components())
+            .collect()
     }
 
     pub fn deployable_manifest_component(

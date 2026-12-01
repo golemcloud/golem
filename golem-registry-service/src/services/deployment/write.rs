@@ -1261,8 +1261,7 @@ fn assign_remote_installations(
             });
         }
         if let Some(prior) = previous.iter().find(|prior| {
-            prior.installation_name == plugin.installation_name
-                && prior.environment_plugin_grant_id == plugin.environment_plugin_grant_id
+            prior.installation_name == plugin.installation_name && prior.has_same_source(plugin)
         }) {
             plugin.installation_id = prior.installation_id;
             // An update preserves the original installer, as for a component installation.

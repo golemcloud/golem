@@ -1669,15 +1669,24 @@ impl AppCommandHandler {
             .collect::<anyhow::Result<Vec<_>>>()?;
 
         let diffable_local_components = {
+            let component_handler = self.ctx.component_handler();
+            let wasm_hashes = components
+                .iter()
+                .map(|(component_name, properties)| {
+                    Ok((
+                        component_name.clone(),
+                        component_handler.component_wasm_hash(component_name, properties)?,
+                    ))
+                })
+                .collect::<anyhow::Result<BTreeMap<_, _>>>()?;
             let mut diffable_components = BTreeMap::<String, diff::HashOf<diff::Component>>::new();
             for (component_name, component_deploy_properties) in &components {
-                let diffable_component = self
-                    .ctx
-                    .component_handler()
+                let diffable_component = component_handler
                     .diffable_local_component(
                         &environment,
                         component_name,
                         component_deploy_properties,
+                        &wasm_hashes,
                     )
                     .await?;
                 diffable_components.insert(component_name.0.clone(), diffable_component.into());
@@ -3148,7 +3157,12 @@ impl AppCommandHandler {
             Ok(())
         };
 
-        for (component_name, component_diff) in &diff_stage.components {
+        let processor_components = deploy_diff.processor_components();
+        let (processors, others): (Vec<_>, Vec<_>) = diff_stage
+            .components
+            .iter()
+            .partition(|(name, _)| processor_components.contains(&ComponentName((*name).clone())));
+        for (component_name, component_diff) in processors.into_iter().chain(others) {
             approve(staging_operation(component_diff), component_name)?;
 
             let component_name = ComponentName(component_name.to_string());

@@ -1244,10 +1244,10 @@ impl ProcessorEffects {
         InstalledPlugin {
             installation_id: Default::default(),
             installation_name: name.to_string(),
-            environment_plugin_grant_id: EnvironmentPluginGrantId(processor.id.0),
+            environment_plugin_grant_id: Some(EnvironmentPluginGrantId(processor.id.0)),
             priority: PluginPriority(0),
             parameters: BTreeMap::from([("callback-url".into(), self.url(name))]),
-            plugin_registration_id: PluginRegistrationId(processor.id.0),
+            plugin_registration_id: Some(PluginRegistrationId(processor.id.0)),
             plugin_name: "processor".into(),
             plugin_version: "1".into(),
             oplog_processor_component_id: Some(processor.id),

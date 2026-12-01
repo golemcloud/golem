@@ -519,6 +519,19 @@ pub struct ComponentDeployProperties {
     >,
 }
 
+impl ComponentDeployProperties {
+    /// The components of the application that this component installs as oplog processors.
+    pub fn processor_components(&self) -> impl Iterator<Item = &ComponentName> {
+        let tools = self.tool_deployment_configs.values().map(|c| &c.provision);
+        let middlewares = self.tool_middleware_provision_configs.values();
+        self.component_plugins
+            .iter()
+            .chain(self.agent_type_configs.values().flat_map(|c| &c.plugins))
+            .chain(tools.chain(middlewares).flat_map(|c| &c.plugins))
+            .filter_map(|plugin| plugin.component.as_ref())
+    }
+}
+
 #[derive(Debug)]
 pub struct ResolvedManifestComponentsAndTools {
     pub components: BTreeMap<ComponentName, ComponentDeployProperties>,

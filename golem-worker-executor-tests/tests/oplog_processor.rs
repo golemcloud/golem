@@ -505,10 +505,10 @@ async fn processor_only_owner_recovers_accepted_batch_and_deduplicates(
     let plugin = InstalledPlugin {
         installation_id: Default::default(),
         installation_name: "test-installation".to_string(),
-        environment_plugin_grant_id: EnvironmentPluginGrantId::new(),
+        environment_plugin_grant_id: Some(EnvironmentPluginGrantId::new()),
         priority: PluginPriority(0),
         parameters: [("callback-url".to_string(), callback_url.clone())].into(),
-        plugin_registration_id: PluginRegistrationId::new(),
+        plugin_registration_id: Some(PluginRegistrationId::new()),
         plugin_name: "processor-owner-test".to_string(),
         plugin_version: "1".to_string(),
         oplog_processor_component_id: Some(processor.id),

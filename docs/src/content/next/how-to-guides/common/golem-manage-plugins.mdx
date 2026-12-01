@@ -51,9 +51,10 @@ agents:
 
 | Field | Required | Description |
 |-------|----------|-------------|
-| `name` | Yes | Plugin name (e.g., `golem-otlp-exporter`) |
-| `version` | Yes | Plugin version string |
+| `name` | With `version` | Plugin name (e.g., `golem-otlp-exporter`) |
+| `version` | With `name` | Plugin version string |
 | `account` | No | Account that owns the plugin (omit for built-in plugins) |
+| `component` | Instead of `name` and `version` | Name of a component of the application that implements the oplog processor interface, such as one that an installed package unpacked. The installation pins that component's revision, and `golem deploy` refreshes the pin when the component changes. |
 | `parameters` | No | Key-value map of plugin-specific configuration |
 
 ### Template Substitution in Plugin Parameters
@@ -186,6 +187,17 @@ Plugin installation is declarative. The retired `component plugin` and `project 
 ## Plugin Priority
 
 When multiple plugins are installed, the order in the manifest's `plugins` list determines priority (first entry = highest priority).
+
+## Activating and Deactivating a Processor for One Agent
+
+Every installation has an installation name. `golem agent activate-processor` and `golem agent deactivate-processor` take that name with `--processor-name`, and they change delivery for one agent only. Other agents keep receiving.
+
+```shell
+golem agent deactivate-processor --processor-name audit 'CounterAgent("c1")'
+golem agent activate-processor --processor-name audit 'CounterAgent("c1")'
+```
+
+Deactivation removes the processor's checkpoint for the agent. Activation seeds a new checkpoint at the activation. The processor therefore receives the entries that the agent records after the activation, and it never receives the entries that the agent recorded while the installation was deactivated.
 
 ## Documentation
 
