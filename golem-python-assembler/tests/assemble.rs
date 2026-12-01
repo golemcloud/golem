@@ -862,6 +862,20 @@ fn fix_record(files: &mut [(String, Vec<u8>)]) {
     files[record].1 = text.into_bytes();
 }
 
+/// Replaces the `Version` header of METADATA and rewrites `RECORD`.
+fn set_metadata_version(files: &mut [(String, Vec<u8>)], version: &str) {
+    let metadata = file(files, ".dist-info/METADATA");
+    let text = String::from_utf8(metadata.clone()).unwrap();
+    let old = text
+        .lines()
+        .find(|line| line.starts_with("Version: "))
+        .expect("METADATA has a version");
+    *metadata = text
+        .replacen(old, &format!("Version: {version}"), 1)
+        .into_bytes();
+    fix_record(files);
+}
+
 fn file<'a>(files: &'a mut [(String, Vec<u8>)], suffix: &str) -> &'a mut Vec<u8> {
     &mut files
         .iter_mut()
@@ -928,16 +942,7 @@ async fn rejects_mismatched_and_corrupt_wheels() -> Result<()> {
         ),
         (
             "other SDK version",
-            |files| {
-                let metadata = file(files, ".dist-info/METADATA");
-                let text = String::from_utf8(metadata.clone()).unwrap().replacen(
-                    &format!("Version: {}", sdk_version()),
-                    "Version: 9.9.9",
-                    1,
-                );
-                *metadata = text.into_bytes();
-                fix_record(files);
-            },
+            |files| set_metadata_version(files, "9.9.9"),
             format!(
                 "the wheel is golem-py-sdk 9.9.9, but this Golem CLI builds with golem-py-sdk {}",
                 sdk_version()
@@ -988,6 +993,14 @@ async fn rejects_mismatched_and_corrupt_wheels() -> Result<()> {
     // The unmodified files, rewritten the same way, are accepted.
     let wheel = dir.path().join("control.whl");
     write_wheel(&wheel, &original).await?;
+    read_sdk_wheel(&wheel).await?;
+
+    // hatchling writes the metadata version as `pyproject.toml` states it,
+    // such as `1.6.4-rc.2` for the file name version `1.6.4rc2`.
+    let mut files = original.clone();
+    set_metadata_version(&mut files, &format!("v{}", env!("CARGO_PKG_VERSION")));
+    let wheel = dir.path().join("unnormalized.whl");
+    write_wheel(&wheel, &files).await?;
     read_sdk_wheel(&wheel).await?;
     Ok(())
 }
