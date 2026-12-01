@@ -57,6 +57,7 @@ Dimension names in the output are the names of the 2.0 plan dimensions, such as
 |---|---|
 | `invalidSegment` | A segment that is not a valid account path segment: upper case, `--`, a hyphen at an edge, an encoded separator. |
 | `reservedPath` | The segment `golem`, the reserved publisher account. |
+| `reservedId` | The account ID of the reserved system account, the nil UUID. |
 | `duplicateSibling` | Two accounts with the same segment. |
 | `duplicateMapping` | One 1.6 account listed twice. |
 | `invalidMapping` | More than one login mapping, a mapping of another provider, or a GitHub ID that is not canonical decimal text, such as a login name or a leading zero. |

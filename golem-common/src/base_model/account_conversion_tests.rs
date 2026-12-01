@@ -253,6 +253,9 @@ fn refusals(
             refuse("duplicateMapping");
             continue;
         }
+        if id == AccountId::SYSTEM.0 {
+            refuse("reservedId");
+        }
         let segment = text(&entry["segment"], "segment");
         match AccountSegment::from_str(segment) {
             Err(_) => refuse("invalidSegment"),
@@ -615,6 +618,24 @@ fn the_import_vectors_cover_one_person_with_two_accounts() {
     }));
 }
 
+/// A path comes from the approved segment, never from the old name: one imported path is not
+/// the old name in lower case with hyphens.
+#[test]
+fn the_import_paths_come_from_approved_segments() {
+    let vectors = vectors();
+    assert!(
+        list(&vectors["imports"], "imports")
+            .iter()
+            .flat_map(|import| list(&import["expected"], "expected"))
+            .any(|account| {
+                let slug = text(&account["displayName"], "displayName")
+                    .to_lowercase()
+                    .replace(' ', "-");
+                account["path"] != format!("/{slug}")
+            })
+    );
+}
+
 /// The vectors hold both outcomes: an account with a valid GitHub mapping, whose person gets
 /// the root-management card, and an account whose export proves it has no login, which gets no
 /// person, no person-held card and no grant beyond its own. A built-in plugin owner with the
@@ -629,6 +650,13 @@ fn the_import_vectors_cover_both_person_outcomes() {
         .collect();
     let kept = no_login.iter().filter(|entry| !excluded(entry)).count();
     assert!(kept > 0 && kept < no_login.len());
+    // A built-in plugin owner with a valid login is excluded too.
+    assert!(
+        list(&vectors["imports"], "imports")
+            .iter()
+            .flat_map(|import| list(&import["accounts"], "accounts"))
+            .any(|entry| excluded(entry) && matches!(person_of(entry), Ok(Some(_))))
+    );
     let accounts: Vec<&Value> = list(&vectors["imports"], "imports")
         .iter()
         .flat_map(|import| list(&import["expected"], "expected"))
@@ -666,6 +694,7 @@ fn refusals_match_their_inputs() {
     for required in [
         "invalidSegment",
         "reservedPath",
+        "reservedId",
         "duplicateSibling",
         "duplicateMapping",
         "invalidMapping",

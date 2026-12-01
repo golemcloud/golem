@@ -680,7 +680,7 @@
       "excluded": []
     },
     {
-      "name": "an account whose export proves it has no external login, beside a built-in plugin owner without one",
+      "name": "an account whose export proves it has no external login, beside built-in plugin owners with and without one",
       "accounts": [
         {
           "account": {
@@ -692,7 +692,7 @@
             "roles": [],
             "accountRootCardId": "7c8d9e0f-1a2b-4c3d-8e4f-5a6b7c8d9e0f"
           },
-          "segment": "build-bot",
+          "segment": "ci-runner",
           "loginMappings": [],
           "monthlyUsageMode": "hardLimit",
           "modeHistory": [],
@@ -773,12 +773,65 @@
             }
           ],
           "shares": []
+        },
+        {
+          "account": {
+            "id": "2c3d4e5f-6a7b-4c8d-9e0f-1a2b3c4d5e6f",
+            "revision": 1,
+            "name": "Golem Tools",
+            "email": "tools@golem.example",
+            "planId": "0b7c2d4e-5f60-4a71-8b92-c3d4e5f60718",
+            "roles": [
+              "builtin-plugin-owner"
+            ],
+            "accountRootCardId": "3d4e5f6a-7b8c-4d9e-8f0a-2b3c4d5e6f7a"
+          },
+          "segment": null,
+          "loginMappings": [
+            {
+              "provider": "github",
+              "externalId": "1000003",
+              "login": "golem-tools"
+            }
+          ],
+          "monthlyUsageMode": "hardLimit",
+          "modeHistory": [],
+          "usage": {
+            "accountId": "2c3d4e5f-6a7b-4c8d-9e0f-1a2b3c4d5e6f",
+            "usage": {
+              "period": {
+                "year": 2026,
+                "month": 11
+              },
+              "asOf": "2026-11-20T06:15:00Z",
+              "computeGcu": 3.5,
+              "memoryGbSeconds": 120,
+              "durableStorageGbMonth": 0.0,
+              "ephemeralStorageGbMonth": 0.0,
+              "metering": {
+                "compute": "enabled",
+                "memory": "enabled",
+                "durableStorage": "enabled",
+                "ephemeralStorage": "enabled"
+              }
+            }
+          },
+          "adminGrants": [],
+          "tokens": [
+            {
+              "id": "4e5f6a7b-8c9d-4e0f-9a1b-3c4d5e6f7a8b",
+              "accountId": "2c3d4e5f-6a7b-4c8d-9e0f-1a2b3c4d5e6f",
+              "createdAt": "2026-01-01T00:00:00Z",
+              "expiresAt": "2036-01-01T00:00:00Z"
+            }
+          ],
+          "shares": []
         }
       ],
       "expected": [
         {
           "accountId": "6b7c8d9e-0f1a-4b2c-9d3e-4f5a6b7c8d9e",
-          "path": "/build-bot",
+          "path": "/ci-runner",
           "depth": 1,
           "displayName": "Build Bot",
           "accountPair": "(\"https://id.golem.acme.example\",\"account:6b7c8d9e-0f1a-4b2c-9d3e-4f5a6b7c8d9e\")",
@@ -822,6 +875,13 @@
           "reason": "builtinPluginOwner",
           "droppedTokens": [
             "1b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e"
+          ]
+        },
+        {
+          "accountId": "2c3d4e5f-6a7b-4c8d-9e0f-1a2b3c4d5e6f",
+          "reason": "builtinPluginOwner",
+          "droppedTokens": [
+            "4e5f6a7b-8c9d-4e0f-9a1b-3c4d5e6f7a8b"
           ]
         }
       ]
@@ -1099,6 +1159,74 @@
       "extraPlans": [],
       "extraActors": {},
       "refusal": "invalidSegment"
+    },
+    {
+      "name": "the reserved system account ID",
+      "accounts": [
+        {
+          "account": {
+            "id": "00000000-0000-0000-0000-000000000000",
+            "revision": 4,
+            "name": "Acme Research",
+            "email": "ana@acme.example",
+            "planId": "0b7c2d4e-5f60-4a71-8b92-c3d4e5f60718",
+            "roles": [],
+            "accountRootCardId": "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
+          },
+          "segment": "acme-research",
+          "loginMappings": [
+            {
+              "provider": "github",
+              "externalId": "583231",
+              "login": "octocat"
+            }
+          ],
+          "monthlyUsageMode": "hardLimit",
+          "modeHistory": [],
+          "usage": {
+            "accountId": "00000000-0000-0000-0000-000000000000",
+            "usage": {
+              "period": {
+                "year": 2026,
+                "month": 11
+              },
+              "asOf": "2026-11-17T09:30:00Z",
+              "computeGcu": 12.375,
+              "memoryGbSeconds": 4321,
+              "durableStorageGbMonth": 0.0625,
+              "ephemeralStorageGbMonth": 1.5,
+              "metering": {
+                "compute": "enabled",
+                "memory": "enabled",
+                "durableStorage": "enabled",
+                "ephemeralStorage": "disabled"
+              }
+            }
+          },
+          "adminGrants": [
+            {
+              "dimension": "monthlyComputeGcu",
+              "value": 50,
+              "reason": "promotional",
+              "actorAccountId": "5e6f7a8b-9c0d-4e1f-8a2b-3c4d5e6f7a8b",
+              "grantedAt": "2026-11-02T08:00:00Z",
+              "expiresAt": "2026-12-31T23:59:59Z"
+            }
+          ],
+          "tokens": [
+            {
+              "id": "6f7a8b9c-0d1e-4f2a-8b3c-4d5e6f7a8b9c",
+              "accountId": "00000000-0000-0000-0000-000000000000",
+              "createdAt": "2026-10-01T12:00:00Z",
+              "expiresAt": "2027-10-01T12:00:00Z"
+            }
+          ],
+          "shares": []
+        }
+      ],
+      "extraPlans": [],
+      "extraActors": {},
+      "refusal": "reservedId"
     },
     {
       "name": "the reserved publisher path",
