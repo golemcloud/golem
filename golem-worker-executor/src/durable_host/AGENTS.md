@@ -134,11 +134,21 @@ Owned asynchronous RPC operations register with the owner's suspension coordinat
 operation starts, including before the guest consumes the result. Their passive remote waits
 can qualify after `rpc_suspend_after`, but every owner participant must also be eligible and
 runtime-blocked. Active work and borrowed synchronous RPC/preparation veto automatic suspension.
-The coordinator rechecks after `wait_suspend_check_interval`, durably schedules a wakeup
-`rpc_poll_after` later (or the earliest wakeup among mixed waits), then revalidates eligibility
-before suspending. Ordinary reconstruction uses the same logical RPC key. This is proactive
+The coordinator rechecks after `wait_suspend_check_interval`. Before it suspends the owner, each
+eligible RPC wait on an invocation (an awaited call's task, a handle `await`) registers the waiting
+agent with the invocation's owner (`RegisterWaiter`), again at every attempt. That owner wakes the
+registered agent when the invocation's result is committed (`publish_completion`), so a
+registered wait schedules its
+wakeup only `rpc_wake_fallback_after` later, a fallback for a lost wake; a wait that did not
+register polls every `rpc_poll_after`. A registration that finds the result already committed
+holds off the suspension. The guest import's wait of an awaited call follows its task and adds no
+deadline of its own. The coordinator durably schedules the earliest wakeup among the waits, then
+revalidates eligibility before suspending. A resume that arrives after the invocation loop decided
+to suspend is repeated once the worker stopped. Ordinary reconstruction uses the same logical RPC
+key; a wake is only a hint and never replaces replay. This is proactive
 scheduling only: never gate explicit interruption or arbitrary Store loss on eligibility, and do
-not add a feature-specific recovery path or immediate restart.
+not add a feature-specific recovery path or immediate restart beyond `stop_suspended`'s
+repeat of a resume that arrived during the stop.
 
 ## Filesystem effects
 
