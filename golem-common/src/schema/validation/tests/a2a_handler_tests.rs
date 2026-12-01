@@ -371,7 +371,7 @@ fn agent_type_without_a2a_has_no_handler_to_check() {
 }
 
 #[test]
-fn rejected_is_only_a_case_of_the_declared_error_variant() {
+fn rejected_is_only_a_case_of_the_declared_error_variant_or_enum() {
     let errors = SchemaType::variant(vec![
         case("failed", SchemaType::string()),
         case("rejected", standard_multimodal_schema_type()),
@@ -402,7 +402,39 @@ fn rejected_is_only_a_case_of_the_declared_error_variant() {
     }];
     assert_eq!(validated_rejected(&named), Some(1));
 
+    // A case of an error enum, whose cases carry no payload.
+    let error_enum =
+        SchemaType::r#enum(vec!["unavailable".into(), "busy".into(), "rejected".into()]);
+    let declared_enum = handler(Some(result(
+        Some(standard_multimodal_schema_type()),
+        Some(error_enum.clone()),
+    )));
+    assert_eq!(validated_rejected(&declared_enum), Some(2));
+    let mut named_enum = handler(Some(result(
+        Some(standard_multimodal_schema_type()),
+        Some(SchemaType::ref_to(TypeId::new("errors"))),
+    )));
+    named_enum.schema.defs = vec![SchemaTypeDef {
+        id: TypeId::new("errors"),
+        name: Some("errors".into()),
+        body: error_enum,
+    }];
+    assert_eq!(validated_rejected(&named_enum), Some(2));
+
     let not_rejected = [
+        // An error enum without a `rejected` case.
+        handler(Some(result(
+            Some(standard_multimodal_schema_type()),
+            Some(SchemaType::r#enum(vec![
+                "unavailable".into(),
+                "Rejected".into(),
+            ])),
+        ))),
+        // Flags of the error named `rejected`.
+        handler(Some(result(
+            Some(standard_multimodal_schema_type()),
+            Some(SchemaType::flags(vec!["rejected".into()])),
+        ))),
         // A parameter named `rejected`.
         agent(vec![("rejected", standard_multimodal_schema_type())], None),
         // A stream whose items have a `rejected` case.
@@ -420,7 +452,7 @@ fn rejected_is_only_a_case_of_the_declared_error_variant() {
                 SchemaType::string(),
             )])),
         ))),
-        // An error that is not a variant is one unnamed case.
+        // An error that is not a variant or an enum is one unnamed case.
         handler(Some(result(
             Some(standard_multimodal_schema_type()),
             Some(SchemaType::string()),

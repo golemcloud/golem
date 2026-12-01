@@ -18,8 +18,8 @@
 //! handler takes exactly one standard multimodal value and returns nothing, a
 //! multimodal value, a stream of multimodal values, or one stream of task
 //! updates. Each output may be the `Ok` case of a `result<X, E>`; the `Err`
-//! case is the handler's declared error, and the case of `E` named
-//! `rejected` is the declared `rejected` outcome.
+//! case is the handler's declared error, and the case of the variant or enum
+//! `E` named `rejected` is the declared `rejected` outcome.
 
 use crate::schema::agent::{AgentMethodSchema, AgentTypeSchema, OutputSchema};
 use crate::schema::graph::SchemaGraph;
@@ -48,7 +48,8 @@ pub struct A2aHandler<'a> {
     pub output: A2aHandlerOutput,
     /// Whether the output is `result<X, E>`, so that `E` is a declared error.
     pub has_declared_error: bool,
-    /// The index of the declared `rejected` case in `E`, when `E` has one.
+    /// The index of the declared `rejected` case in the variant or enum `E`,
+    /// when `E` has one.
     pub rejected_case: Option<u32>,
 }
 
@@ -206,15 +207,16 @@ pub fn validate_a2a_handler(
 }
 
 /// The index of the case named `rejected` in a declared error type `err`, when
-/// `err` is a variant. Any other type has no `rejected` case.
+/// `err` is a variant or an enum. Any other type has no `rejected` case.
 pub fn rejected_case_of(graph: &SchemaGraph, err: &SchemaType) -> Option<u32> {
-    match resolve(graph, err) {
+    let index = match resolve(graph, err) {
         SchemaType::Variant { cases, .. } => cases
             .iter()
-            .position(|case| case.name == REJECTED_CASE_NAME)
-            .map(|index| index as u32),
+            .position(|case| case.name == REJECTED_CASE_NAME),
+        SchemaType::Enum { cases, .. } => cases.iter().position(|case| case == REJECTED_CASE_NAME),
         _ => None,
-    }
+    };
+    index.map(|index| index as u32)
 }
 
 fn resolve<'a>(graph: &'a SchemaGraph, ty: &'a SchemaType) -> &'a SchemaType {

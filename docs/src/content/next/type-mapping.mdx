@@ -648,7 +648,7 @@ update := golem.ArtifactUpdate{ID: "summary", Parts: reply, Last: true}
 
 An agent type declares one method as its A2A handler: `a2a` in TypeScript's `defineAgent` and Effect's agent definition, `#[agent_definition(a2a(handler = "..."))]` in Rust, `@agentDefinition(a2a = A2a(handler = "..."))` in Scala, `#derive.a2a(handler="...")` in MoonBit, and `Spec.A2A` in Go. The declaration can also list the media types the handler accepts and produces, and the skills of its agent card.
 
-The handler takes exactly one standard multimodal parameter. It returns nothing, a multimodal value, a stream of multimodal values or a stream of task updates. Each of these may be the `Ok` case of a result. A case named `rejected` in the result's error variant rejects the A2A task. Each SDK checks the handler name and its parameter when it builds the agent. `golem deploy` and the registry check the complete rule.
+The handler takes exactly one standard multimodal parameter. It returns nothing, a multimodal value, a stream of multimodal values or a stream of task updates. Each of these may be the `Ok` case of a result. A case named `rejected` in the result's error variant or enum rejects the A2A task. Each SDK checks the handler name and its parameter when it builds the agent. `golem deploy` and the registry check the complete rule.
 
 ## Custom multimodal values
 
