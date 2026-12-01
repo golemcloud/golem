@@ -511,10 +511,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             status.status
                         ),
                     }
-                    // A start that is refused whatever the agent's work records nothing; a
-                    // reconstructed ephemeral agent is never started again.
+                    // A start that is refused whatever the agent's work records nothing: a
+                    // reconstructed ephemeral agent is never started again, and a shell whose
+                    // cleanup failed is not started before the failure is repaired.
                     worker.ensure_may_start(&instance_guard)?;
                     if let super::WorkerInstance::Inactive(error) = instance_guard.state() {
+                        return Err(error.clone());
+                    }
+                    if let Some(error) = instance_guard.cleanup_failure() {
                         return Err(error.clone());
                     }
                     worker
