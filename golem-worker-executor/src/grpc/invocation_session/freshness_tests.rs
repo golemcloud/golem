@@ -676,6 +676,7 @@ fn builder_fixture_for(
             methods: vec![method],
             dependencies: Vec::new(),
             mode: AgentMode::Durable,
+            serial: true,
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: Vec::new(),

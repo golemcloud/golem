@@ -123,12 +123,17 @@ impl<'a> PublicOplogAttributionResolver<'a> {
                 golem_common::base_model::durable_stream::StreamConsumerObservation::Host => None,
                 golem_common::base_model::durable_stream::StreamConsumerObservation::Guest {
                     parent_start_index,
+                    ..
                 } => parent_start_index,
             },
             OplogEntry::End { start_index, .. }
             | OplogEntry::Cancelled { start_index, .. }
             | OplogEntry::CompletionDiscarded { start_index, .. }
-            | OplogEntry::CompletionDelivered { start_index, .. } => Some(*start_index),
+            | OplogEntry::CompletionDelivered { start_index, .. }
+            | OplogEntry::FilesystemOrderingPoint {
+                anchor: start_index,
+                ..
+            } => Some(*start_index),
             OplogEntry::HostStreamFrame {
                 parent_start_index, ..
             }
@@ -476,7 +481,6 @@ mod tests {
                 function_name: HostFunctionName::GolemEntityInvoke,
                 invocation_id: None,
                 observational_owner: None,
-                driver: None,
                 request: Some(OplogPayload::SerializedInline {
                     bytes: vec![255, 7, 7],
                     cached: None,

@@ -1120,7 +1120,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         // in-process originator to relate them to. They start with no origin rather
         // than being attributed to whichever request happened to trigger the load,
         // which is neither their true origin nor a span that outlives them.
-        let queue = Arc::new(RwLock::new(VecDeque::new()));
+        let queue = Arc::new(RwLock::new(resident_queue::ResidentQueue::default()));
         let external_invocation_origins = Arc::new(RwLock::new(HashMap::new()));
 
         let hydrated_invocation_results =
@@ -1287,6 +1287,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             current_component,
             read_only_cache,
             read_only_cache_epoch: Arc::new(AtomicU64::new(0)),
+            read_only_misses: Arc::default(),
+            external_reads: Arc::default(),
             durable_stream_producer: Arc::default(),
             export_fork_receipt: tokio::sync::OnceCell::new(),
             owner_retirement: Arc::new(std::sync::OnceLock::new()),

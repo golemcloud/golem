@@ -250,7 +250,6 @@ impl PrimaryOplogState {
              which is not recorded before it",
             entry.entity_parent_start_index()
         );
-        self.owned_starts.append(next_index, &entry);
         self.durable_stream_sessions.apply_entry(next_index, &entry);
         self.buffer.push_back(entry);
         self.last_oplog_idx = next_index;

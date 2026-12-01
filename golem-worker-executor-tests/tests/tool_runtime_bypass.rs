@@ -695,7 +695,7 @@ async fn assert_entity_cleanup(fixture: &Fixture) {
             "entity invocations leaked after result settlement: {active:#?}"
         );
         assert!(
-            active.lane.holder.is_none() && active.lane.active_invocation_count == 0,
+            active.lane.active_invocation_count == 0,
             "owner lane remained occupied after result settlement: {active:#?}"
         );
     }

@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::future::Future;
-use std::pin::Pin;
 use std::time::Duration;
 use std::time::SystemTime;
 
@@ -33,7 +32,8 @@ use wasmtime_wasi::p2::bindings::filesystem::types::{
 use crate::durable_host::authorization::targets::CanonicalGuestPath;
 use crate::durable_host::concurrent::ResolvedCall;
 use crate::durable_host::{
-    DurabilityHost, DurableCallSession, DurableWorkerCtx, LiveAuthorizationPermit, NotCancellable,
+    DurabilityHost, DurableCallSession, DurableWorkerCtx, EffectHistory, EffectRelease,
+    FilesystemOrder, LiveAuthorizationPermit, NotCancellable,
 };
 use crate::services::agent_filesystem::{
     self as agent_filesystem, AccessMode, AttributeChanges, Attributes as AgentAttributes,
@@ -47,11 +47,11 @@ use golem_common::model::oplog::host_functions::{
     FilesystemPermissionCheck, FilesystemTypesDescriptorStat, FilesystemTypesDescriptorStatAt,
 };
 use golem_common::model::oplog::types::{
-    FileSystemError, SerializableDateTime, SerializableFileTimes,
+    FileSystemError, SerializableDateTime, SerializableFileKind, SerializableFileStat,
 };
 use golem_common::model::oplog::{
     DurableFunctionType, HostRequestFileSystemPath, HostResponseFileSystemStat,
-    HostResponsePermissionCheck,
+    HostResponsePermissionCheck, OplogIndex,
 };
 
 use crate::wasi_filesystem::{
@@ -124,10 +124,38 @@ async fn p2_stable_initial_file_stat(
 
 /// Checks the filesystem permissions of a protected guest import in a durable call, so that
 /// replay returns the recorded decision instead of checking again.
+/// The permission of a Preview 2 operation to run its filesystem effects, and their place in the
+/// agent's filesystem order: the effects are the ordering points of the permission check's
+/// `Start`, numbered from 0. A Preview 2 call holds the Store until it returns, so an effect waits
+/// only for its place in the order.
+pub struct P2Permit {
+    _authorization: Option<LiveAuthorizationPermit>,
+    order: FilesystemOrder,
+    anchor: OplogIndex,
+    history: EffectHistory,
+}
+
+impl P2Permit {
+    /// Runs `effect` at the ordering point `point` of the operation.
+    pub async fn run<T: Send + 'static>(
+        &self,
+        point: u64,
+        effect: impl Future<Output = Result<T, FsError>> + Send + 'static,
+    ) -> Result<T, FsError> {
+        self.order
+            .clone()
+            .run(self.anchor, point, self.history, effect)
+            .await
+            .map_err(|error| FsError::trap(wasmtime::Error::from(error)))?
+    }
+}
+
+/// Checks the filesystem permissions of `requests` in a durable call. An allowed operation gets
+/// the permit that runs its effects.
 async fn authorize_paths<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     requests: &[(FilesystemVerb, CanonicalGuestPath)],
-) -> Result<Option<LiveAuthorizationPermit>, FsError> {
+) -> Result<P2Permit, FsError> {
     let begun = DurableCallSession::<FilesystemPermissionCheck, NotCancellable>::begin(
         ctx,
         DurableFunctionType::ReadLocal,
@@ -135,48 +163,60 @@ async fn authorize_paths<Ctx: WorkerCtx>(
     .await
     .map_err(FsError::trap)?;
     let request = permission_check_request(requests);
-    let mut permit = None;
-    let response = 'resp: {
-        let handle = match begun.resolve(ctx).await.map_err(FsError::trap)? {
-            ResolvedCall::Live(begun) => {
-                match live_permission_decision(ctx, requests)
-                    .await
-                    .map_err(FsError::trap)?
-                {
-                    Ok(decision) => permit = Some(decision),
-                    Err(denial) => {
-                        break 'resp begun
-                            .start_live_denied(ctx, request, denial)
-                            .await
-                            .map_err(|error| FsError::trap(wasmtime::Error::from_anyhow(error)))?;
-                    }
+    let (handle, authorization) = match begun.resolve(ctx).await.map_err(FsError::trap)? {
+        ResolvedCall::Live(begun) => {
+            match live_permission_decision(ctx, requests)
+                .await
+                .map_err(FsError::trap)?
+            {
+                Ok(decision) => (
+                    begun
+                        .start_live(ctx, request)
+                        .await
+                        .map_err(FsError::trap)?,
+                    Some(decision),
+                ),
+                Err(denial) => {
+                    begun
+                        .start_live_denied(ctx, request, denial)
+                        .await
+                        .map_err(|error| FsError::trap(wasmtime::Error::from_anyhow(error)))?;
+                    return Err(ErrorCode::NotPermitted.into());
                 }
-                begun
-                    .start_live(ctx, request)
-                    .await
-                    .map_err(FsError::trap)?
             }
-            ResolvedCall::Replay(handle) => handle,
-        };
-        handle
-            .run(ctx, async |_| -> wasmtime::Result<_> {
-                Ok(HostResponsePermissionCheck { result: Ok(()) })
-            })
-            .await
-            .map_err(FsError::trap)?
+        }
+        ResolvedCall::Replay(handle) => (handle, None),
     };
+    let anchor = handle.start_index();
+    let history = match (handle.is_live(), handle.is_persisted()) {
+        (true, true) => EffectHistory::Live,
+        (true, false) => EffectHistory::Unpersisted,
+        (false, _) => EffectHistory::Recorded,
+    };
+    let response = handle
+        .run(ctx, async |_| -> wasmtime::Result<_> {
+            Ok(HostResponsePermissionCheck { result: Ok(()) })
+        })
+        .await
+        .map_err(FsError::trap)?;
     match response.result {
-        Ok(()) => Ok(permit),
+        Ok(()) => Ok(P2Permit {
+            _authorization: authorization,
+            order: ctx.filesystem_order(EffectRelease::InStoreHoldingCall),
+            anchor,
+            history,
+        }),
         Err(_) => Err(ErrorCode::NotPermitted.into()),
     }
 }
 
-/// Runs the local stat of a `stat` or `stat-at`: in the live action, or after the replay of a
-/// recorded success.
+/// Runs the local stat of a `stat` or `stat-at` in its live action, as the durable call records
+/// it: all of the stat, so a replay gives the guest the recorded stat whatever the filesystem holds
+/// when it replays.
 async fn p2_local_stat(
     interrupt: FilesystemInterruptSignal,
     call: Result<agent_filesystem::FilesystemCall<AgentAttributes>, FsError>,
-) -> wasmtime::Result<Result<DescriptorStat, Result<ErrorCode, String>>> {
+) -> wasmtime::Result<Result<SerializableFileStat, Result<ErrorCode, String>>> {
     let stat = match call {
         Ok(call) => observe_filesystem_operation(interrupt, call)
             .await
@@ -184,12 +224,70 @@ async fn p2_local_stat(
             .map_err(p2_agent_error),
         Err(error) => Err(error),
     };
-    Ok(match stat.and_then(p2_agent_stat) {
+    Ok(match stat.and_then(p2_recorded_stat) {
         Ok(stat) => Ok(stat),
         Err(fs_error) => Err(fs_error
             .downcast_ref()
             .cloned()
             .ok_or_else(|| fs_error.to_string())),
+    })
+}
+
+fn p2_recorded_stat(attributes: AgentAttributes) -> Result<SerializableFileStat, FsError> {
+    Ok(SerializableFileStat {
+        kind: match attributes.kind {
+            ObjectKind::File => SerializableFileKind::RegularFile,
+            ObjectKind::Directory => SerializableFileKind::Directory,
+            ObjectKind::Symlink => SerializableFileKind::SymbolicLink,
+        },
+        link_count: attributes.link_count,
+        size: attributes.size,
+        data_access_timestamp: attributes
+            .accessed
+            .map(p2_agent_datetime)
+            .transpose()?
+            .map(Into::into),
+        data_modification_timestamp: attributes
+            .modified
+            .map(p2_agent_datetime)
+            .transpose()?
+            .map(Into::into),
+    })
+}
+
+/// Gives the recorded stat to the guest. A replayed stat (`restore_times` is given) first
+/// restores the recorded timestamps on the node, so the filesystem after the replay has the times
+/// that the live run observed. A live stat changes nothing on the node: it runs beside the file
+/// effects of other invocations, which a write of the node's times would race with.
+async fn p2_recorded_stat_result<R: Future<Output = Result<(), FsError>>>(
+    result: Result<SerializableFileStat, FileSystemError>,
+    restore_times: Option<
+        impl FnOnce(Option<SystemTime>, Option<SystemTime>) -> Result<R, FsError>,
+    >,
+) -> Result<DescriptorStat, FsError> {
+    let stat = result.map_err(FsError::from)?;
+    if let Some(restore_times) = restore_times {
+        let accessed = stat
+            .data_access_timestamp
+            .clone()
+            .map(<SerializableDateTime as Into<SystemTime>>::into);
+        let modified = stat
+            .data_modification_timestamp
+            .clone()
+            .map(<SerializableDateTime as Into<SystemTime>>::into);
+        restore_times(accessed, modified)?.await?;
+    }
+    Ok(DescriptorStat {
+        type_: match stat.kind {
+            SerializableFileKind::RegularFile => DescriptorType::RegularFile,
+            SerializableFileKind::Directory => DescriptorType::Directory,
+            SerializableFileKind::SymbolicLink => DescriptorType::SymbolicLink,
+        },
+        link_count: stat.link_count,
+        size: stat.size,
+        data_access_timestamp: stat.data_access_timestamp.map(Into::into),
+        data_modification_timestamp: stat.data_modification_timestamp.map(Into::into),
+        status_change_timestamp: None,
     })
 }
 
@@ -588,46 +686,232 @@ fn p2_agent_flags(descriptor: &AgentDescriptor) -> Result<DescriptorFlags, FsErr
     Ok(flags)
 }
 
-struct AgentFileInputStream {
-    generation_handle: FilesystemGenerationHandle,
-    descriptor: AgentDescriptor,
-    offset: u64,
-    buffered: Bytes,
-    eof: bool,
-    error: Option<wasmtime::Error>,
+/// The most bytes that one read of a file stream reads.
+const FILE_STREAM_READ_LIMIT: usize = 64 * 1024;
+
+/// The write budget that `check-write` reports for an open file stream.
+const FILE_STREAM_WRITE_BUDGET: u64 = 1024 * 1024;
+
+/// Whether a file stream can still read or write. A stream ends at the end of its file, at its
+/// first failed operation, or when it is closed.
+enum FileStreamState {
+    Open,
+    Ended,
 }
 
-impl AgentFileInputStream {
-    fn new(
-        generation_handle: FilesystemGenerationHandle,
-        descriptor: AgentDescriptor,
-        offset: u64,
-    ) -> Self {
-        Self {
-            generation_handle,
-            descriptor,
-            offset,
-            buffered: Bytes::new(),
-            eof: false,
-            error: None,
+/// The ordered effects of a file stream: each read or write is the next ordering point of the
+/// stream's open call, so replay runs the stream's effects at the places in the filesystem order
+/// where they ran live.
+struct FileStreamEffects {
+    permit: P2Permit,
+    next_point: u64,
+}
+
+impl FileStreamEffects {
+    async fn run<T: Send + 'static>(
+        &mut self,
+        effect: impl Future<Output = Result<T, FsError>> + Send + 'static,
+    ) -> Result<T, FsError> {
+        let point = self.next_point;
+        self.next_point += 1;
+        self.permit.run(point, effect).await
+    }
+}
+
+/// What one operation of a file stream runs with: the Store's filesystem generation handle at the
+/// operation, and the operation's interrupt signal. A stream takes the handle at each operation,
+/// not at its open: replay can hand the stream over to live work, which replaces the handle.
+pub struct FileStreamOperation {
+    generation_handle: FilesystemGenerationHandle,
+    interrupt: FilesystemInterruptSignal,
+}
+
+impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
+    /// What the next operation of a file stream runs with.
+    pub fn file_stream_operation(&self) -> FileStreamOperation {
+        FileStreamOperation {
+            generation_handle: self.filesystem_generation_handle(),
+            interrupt: self.create_interrupt_signal(),
         }
     }
 }
 
-#[async_trait::async_trait]
-impl wasmtime_wasi::p2::InputStream for AgentFileInputStream {
-    fn read(&mut self, size: usize) -> wasmtime_wasi::p2::StreamResult<Bytes> {
-        if let Some(error) = self.error.take() {
-            return Err(wasmtime_wasi::p2::StreamError::LastOperationFailed(error));
+/// The input stream of a `read-via-stream`. A read runs in the host call that asks for it, so its
+/// bytes depend only on the filesystem at its ordering point; its pollable is ready at once.
+pub struct FileInputStream {
+    descriptor: AgentDescriptor,
+    offset: u64,
+    state: FileStreamState,
+    effects: FileStreamEffects,
+}
+
+impl FileInputStream {
+    /// Reads at most `len` bytes. An empty read reports the end of the file as `closed`.
+    pub async fn read(
+        &mut self,
+        len: u64,
+        operation: FileStreamOperation,
+    ) -> wasmtime_wasi::p2::StreamResult<Bytes> {
+        let FileStreamOperation {
+            generation_handle,
+            interrupt,
+        } = operation;
+        if let FileStreamState::Ended = self.state {
+            return Err(wasmtime_wasi::p2::StreamError::Closed);
         }
-        if self.buffered.is_empty() {
-            return if self.eof {
+        if len == 0 {
+            return Ok(Bytes::new());
+        }
+        let length = usize::try_from(len)
+            .unwrap_or(usize::MAX)
+            .min(FILE_STREAM_READ_LIMIT);
+        let range = agent_filesystem::ReadRange {
+            offset: self.offset,
+            length,
+        };
+        let read = self
+            .descriptor
+            .with_node(|node| match node {
+                OpenNode::File(file) => {
+                    agent_filesystem::read_file(&generation_handle, file, range)
+                        .map_err(|error| p2_agent_error(AgentFilesystemError::Access(error)))
+                }
+                OpenNode::Directory(_) => Err(ErrorCode::BadDescriptor.into()),
+            })
+            .map(|call| {
+                observe_p2_filesystem(interrupt, async move { call.await.map_err(p2_agent_error) })
+            });
+        let result = match read {
+            Ok(read) => self.effects.run(read).await,
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(bytes) if bytes.is_empty() => {
+                self.state = FileStreamState::Ended;
                 Err(wasmtime_wasi::p2::StreamError::Closed)
-            } else {
-                Ok(Bytes::new())
-            };
+            }
+            Ok(bytes) => {
+                self.offset = self.offset.saturating_add(bytes.len() as u64);
+                Ok(bytes)
+            }
+            Err(error) => Err(self.fail(error)),
         }
-        Ok(self.buffered.split_to(size.min(self.buffered.len())))
+    }
+
+    /// Skips at most `len` bytes by reading them.
+    pub async fn skip(
+        &mut self,
+        len: u64,
+        operation: FileStreamOperation,
+    ) -> wasmtime_wasi::p2::StreamResult<u64> {
+        self.read(len, operation)
+            .await
+            .map(|bytes| bytes.len() as u64)
+    }
+
+    fn fail(&mut self, error: FsError) -> wasmtime_wasi::p2::StreamError {
+        let error = p2_stream_error(error);
+        if let wasmtime_wasi::p2::StreamError::LastOperationFailed(_) = error {
+            self.state = FileStreamState::Ended;
+        }
+        error
+    }
+}
+
+/// The output stream of a `write-via-stream` or an `append-via-stream`. A write runs in the host
+/// call that asks for it, so it has ended when the call returns; the stream is always ready for
+/// the next write and its pollable is ready at once.
+pub struct FileOutputStream {
+    descriptor: AgentDescriptor,
+    placement: WritePlacement,
+    state: FileStreamState,
+    effects: FileStreamEffects,
+}
+
+impl FileOutputStream {
+    pub fn check_write(&self) -> wasmtime_wasi::p2::StreamResult<u64> {
+        match self.state {
+            FileStreamState::Open => Ok(FILE_STREAM_WRITE_BUDGET),
+            FileStreamState::Ended => Err(wasmtime_wasi::p2::StreamError::Closed),
+        }
+    }
+
+    /// Flushes nothing: every write has ended when its call returns.
+    pub fn flush(&self) -> wasmtime_wasi::p2::StreamResult<()> {
+        self.check_write().map(|_| ())
+    }
+
+    pub async fn write(
+        &mut self,
+        bytes: Bytes,
+        operation: FileStreamOperation,
+    ) -> wasmtime_wasi::p2::StreamResult<()> {
+        let FileStreamOperation {
+            generation_handle,
+            interrupt,
+        } = operation;
+        self.check_write()?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let placement = self.placement;
+        let write = self
+            .descriptor
+            .with_node(|node| match node {
+                OpenNode::File(file) => {
+                    route_output_stream_chunk(&generation_handle, file, placement, bytes)
+                }
+                OpenNode::Directory(_) => Err(ErrorCode::BadDescriptor.into()),
+            })
+            .map(|write| observe_p2_filesystem(interrupt, write));
+        let result = match write {
+            Ok(write) => self.effects.run(write).await,
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok((_, next)) => {
+                self.placement = next;
+                Ok(())
+            }
+            Err(error) => {
+                let error = p2_stream_error(error);
+                if let wasmtime_wasi::p2::StreamError::LastOperationFailed(_) = error {
+                    self.state = FileStreamState::Ended;
+                }
+                Err(error)
+            }
+        }
+    }
+}
+
+/// The guest's resource of a file stream. The durable host runs every operation of a file stream
+/// on its [`FileInputStream`] or [`FileOutputStream`], so this resource only answers polls, which
+/// are ready at once.
+struct FileStreamResource;
+
+#[async_trait::async_trait]
+impl wasmtime_wasi::p2::InputStream for FileStreamResource {
+    fn read(&mut self, _size: usize) -> wasmtime_wasi::p2::StreamResult<Bytes> {
+        Err(file_stream_resource_used())
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+#[async_trait::async_trait]
+impl wasmtime_wasi::p2::OutputStream for FileStreamResource {
+    fn write(&mut self, _bytes: Bytes) -> wasmtime_wasi::p2::StreamResult<()> {
+        Err(file_stream_resource_used())
+    }
+
+    fn flush(&mut self) -> wasmtime_wasi::p2::StreamResult<()> {
+        Err(file_stream_resource_used())
+    }
+
+    fn check_write(&mut self) -> wasmtime_wasi::p2::StreamResult<usize> {
+        Err(file_stream_resource_used())
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -637,153 +921,27 @@ impl wasmtime_wasi::p2::InputStream for AgentFileInputStream {
 
 #[async_trait::async_trait]
 #[golem_async_trait::region_simple]
-impl wasmtime_wasi::p2::Pollable for AgentFileInputStream {
-    async fn ready(&mut self) {
-        if !self.buffered.is_empty() || self.eof || self.error.is_some() {
-            return;
-        }
-        let call = self.descriptor.with_node(|node| match node {
-            OpenNode::File(file) => agent_filesystem::read_file(
-                &self.generation_handle,
-                file,
-                agent_filesystem::ReadRange {
-                    offset: self.offset,
-                    length: 64 * 1024,
-                },
-            )
-            .map_err(AgentFilesystemError::Access),
-            OpenNode::Directory(_) => Err(AgentFilesystemError::RuntimeInvalidated),
-        });
-        match call {
-            Ok(call) => match call.await {
-                Ok(bytes) => {
-                    self.eof = bytes.is_empty();
-                    self.offset = self.offset.saturating_add(bytes.len() as u64);
-                    self.buffered = bytes;
-                }
-                Err(error) => self.error = Some(wasmtime::Error::msg(error.to_string())),
-            },
-            Err(error) => self.error = Some(wasmtime::Error::msg(error.to_string())),
-        }
+impl wasmtime_wasi::p2::Pollable for FileStreamResource {
+    async fn ready(&mut self) {}
+}
+
+fn file_stream_resource_used() -> wasmtime_wasi::p2::StreamError {
+    wasmtime_wasi::p2::StreamError::trap(
+        "a file stream operation must run through the durable host",
+    )
+}
+
+/// Converts the failure of a file stream operation: a filesystem error code fails the operation,
+/// and a trap, such as an interruption, stays a trap.
+fn p2_stream_error(error: FsError) -> wasmtime_wasi::p2::StreamError {
+    match error.downcast() {
+        Ok(code) => wasmtime_wasi::p2::StreamError::LastOperationFailed(code.into()),
+        Err(trap) => wasmtime_wasi::p2::StreamError::Trap(trap),
     }
-}
-
-struct AgentFileOutputStream {
-    generation_handle: FilesystemGenerationHandle,
-    descriptor: AgentDescriptor,
-    placement: WritePlacement,
-    state: AgentFileOutputState,
-    _authorization_permit: Option<LiveAuthorizationPermit>,
-}
-
-type PendingAgentFileWrite =
-    Pin<Box<dyn Future<Output = Result<(Filesize, WritePlacement), FsError>> + Send + 'static>>;
-
-enum AgentFileOutputState {
-    Ready,
-    Waiting(PendingAgentFileWrite),
-    Error(Option<FsError>),
-    Closed,
-}
-
-impl AgentFileOutputStream {
-    fn new(
-        generation_handle: FilesystemGenerationHandle,
-        descriptor: AgentDescriptor,
-        placement: WritePlacement,
-        authorization_permit: Option<LiveAuthorizationPermit>,
-    ) -> Self {
-        Self {
-            generation_handle,
-            descriptor,
-            placement,
-            state: AgentFileOutputState::Ready,
-            _authorization_permit: authorization_permit,
-        }
-    }
-
-    fn take_error(&mut self) -> wasmtime_wasi::p2::StreamError {
-        let AgentFileOutputState::Error(error) = &mut self.state else {
-            unreachable!("filesystem output stream error state changed unexpectedly")
-        };
-        let error = error
-            .take()
-            .expect("filesystem output stream error missing");
-        self.state = AgentFileOutputState::Closed;
-        p2_output_stream_error(error)
-    }
-}
-
-fn p2_output_stream_error(error: FsError) -> wasmtime_wasi::p2::StreamError {
-    let error = match error.downcast() {
-        Ok(error) => error.into(),
-        Err(error) => error,
-    };
-    wasmtime_wasi::p2::StreamError::LastOperationFailed(error)
 }
 
 fn p2_output_stream_error_code(error: &wasmtime::Error) -> Option<ErrorCode> {
     error.downcast_ref::<ErrorCode>().copied()
-}
-
-#[async_trait::async_trait]
-impl wasmtime_wasi::p2::OutputStream for AgentFileOutputStream {
-    fn write(&mut self, bytes: Bytes) -> wasmtime_wasi::p2::StreamResult<()> {
-        if !matches!(self.state, AgentFileOutputState::Ready) {
-            return Err(wasmtime_wasi::p2::StreamError::trap(
-                "write not permitted before check-write reports readiness",
-            ));
-        }
-        let operation = self.descriptor.with_node(|node| match node {
-            OpenNode::File(file) => {
-                route_output_stream_chunk(&self.generation_handle, file, self.placement, bytes)
-            }
-            OpenNode::Directory(_) => Err(ErrorCode::BadDescriptor.into()),
-        });
-        self.state = match operation {
-            Ok(operation) => AgentFileOutputState::Waiting(Box::pin(operation)),
-            Err(error) => AgentFileOutputState::Error(Some(error)),
-        };
-        Ok(())
-    }
-
-    fn flush(&mut self) -> wasmtime_wasi::p2::StreamResult<()> {
-        match self.state {
-            AgentFileOutputState::Ready | AgentFileOutputState::Waiting(_) => Ok(()),
-            AgentFileOutputState::Error(_) => Err(self.take_error()),
-            AgentFileOutputState::Closed => Err(wasmtime_wasi::p2::StreamError::Closed),
-        }
-    }
-
-    fn check_write(&mut self) -> wasmtime_wasi::p2::StreamResult<usize> {
-        match self.state {
-            AgentFileOutputState::Ready => Ok(1024 * 1024),
-            AgentFileOutputState::Waiting(_) => Ok(0),
-            AgentFileOutputState::Error(_) => Err(self.take_error()),
-            AgentFileOutputState::Closed => Err(wasmtime_wasi::p2::StreamError::Closed),
-        }
-    }
-
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
-
-#[async_trait::async_trait]
-#[golem_async_trait::region_simple]
-impl wasmtime_wasi::p2::Pollable for AgentFileOutputStream {
-    async fn ready(&mut self) {
-        let AgentFileOutputState::Waiting(operation) = &mut self.state else {
-            return;
-        };
-        self.state = match operation.await {
-            Ok((_, placement)) => {
-                self.placement = placement;
-                AgentFileOutputState::Ready
-            }
-            Err(error) => AgentFileOutputState::Error(Some(error)),
-        };
-    }
 }
 
 fn p2_timestamp(seconds: u64, nanoseconds: u32) -> Result<SystemTime, ErrorCode> {
@@ -846,10 +1004,9 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
         self_: Resource<Descriptor>,
         offset: Filesize,
     ) -> Result<Resource<InputStream>, FsError> {
-        let generation_handle = self.filesystem_generation_handle();
         let descriptor = p2_agent_descriptor(self, &self_)?;
         let path = p2_descriptor_guest_path(&descriptor, "")?;
-        let _authorization_permit = authorize_paths(self, &[(FilesystemVerb::Read, path)]).await?;
+        let permit = authorize_paths(self, &[(FilesystemVerb::Read, path)]).await?;
         self.observe_function_call("filesystem::types::descriptor", "read_via_stream");
         if descriptor.with_node(|node| !matches!(node, OpenNode::File(_))) {
             return Err(ErrorCode::BadDescriptor.into());
@@ -857,14 +1014,21 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
         if !p2_agent_flags(&descriptor)?.contains(DescriptorFlags::READ) {
             return Err(ErrorCode::NotPermitted.into());
         }
-        let stream: wasmtime_wasi::p2::DynInputStream = Box::new(AgentFileInputStream::new(
-            generation_handle,
-            descriptor,
-            offset,
-        ));
-        let stream = self.table().push(stream)?;
-        self.register_filesystem_input_stream(stream.rep());
-        Ok(stream)
+        let resource: wasmtime_wasi::p2::DynInputStream = Box::new(FileStreamResource);
+        let resource = self.table().push(resource)?;
+        self.register_filesystem_input_stream(
+            resource.rep(),
+            FileInputStream {
+                descriptor,
+                offset,
+                state: FileStreamState::Open,
+                effects: FileStreamEffects {
+                    permit,
+                    next_point: 0,
+                },
+            },
+        );
+        Ok(resource)
     }
 
     async fn write_via_stream(
@@ -872,48 +1036,58 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
         fd: Resource<Descriptor>,
         offset: Filesize,
     ) -> Result<Resource<OutputStream>, FsError> {
-        let generation_handle = self.filesystem_generation_handle();
         let descriptor = p2_agent_descriptor(self, &fd)?;
         let path = p2_descriptor_guest_path(&descriptor, "")?;
-        let authorization_permit = authorize_paths(self, &[(FilesystemVerb::Write, path)]).await?;
+        let permit = authorize_paths(self, &[(FilesystemVerb::Write, path)]).await?;
         self.observe_function_call("filesystem::types::descriptor", "write_via_stream");
         let flags = p2_agent_flags(&descriptor)?;
         if !flags.contains(DescriptorFlags::WRITE) {
             return Err(ErrorCode::NotPermitted.into());
         }
-        let stream: wasmtime_wasi::p2::DynOutputStream = Box::new(AgentFileOutputStream::new(
-            generation_handle,
-            descriptor,
-            WritePlacement::At(offset),
-            authorization_permit,
-        ));
-        let stream = self.table().push(stream)?;
-        self.register_filesystem_output_stream(stream.rep());
-        Ok(stream)
+        let resource: wasmtime_wasi::p2::DynOutputStream = Box::new(FileStreamResource);
+        let resource = self.table().push(resource)?;
+        self.register_filesystem_output_stream(
+            resource.rep(),
+            FileOutputStream {
+                descriptor,
+                placement: WritePlacement::At(offset),
+                state: FileStreamState::Open,
+                effects: FileStreamEffects {
+                    permit,
+                    next_point: 0,
+                },
+            },
+        );
+        Ok(resource)
     }
 
     async fn append_via_stream(
         &mut self,
         fd: Resource<Descriptor>,
     ) -> Result<Resource<OutputStream>, FsError> {
-        let generation_handle = self.filesystem_generation_handle();
         let descriptor = p2_agent_descriptor(self, &fd)?;
         let path = p2_descriptor_guest_path(&descriptor, "")?;
-        let authorization_permit = authorize_paths(self, &[(FilesystemVerb::Write, path)]).await?;
+        let permit = authorize_paths(self, &[(FilesystemVerb::Write, path)]).await?;
         self.observe_function_call("filesystem::types::descriptor", "append_via_stream");
         let flags = p2_agent_flags(&descriptor)?;
         if !flags.contains(DescriptorFlags::WRITE) {
             return Err(ErrorCode::NotPermitted.into());
         }
-        let stream: wasmtime_wasi::p2::DynOutputStream = Box::new(AgentFileOutputStream::new(
-            generation_handle,
-            descriptor,
-            WritePlacement::Append,
-            authorization_permit,
-        ));
-        let stream = self.table().push(stream)?;
-        self.register_filesystem_output_stream(stream.rep());
-        Ok(stream)
+        let resource: wasmtime_wasi::p2::DynOutputStream = Box::new(FileStreamResource);
+        let resource = self.table().push(resource)?;
+        self.register_filesystem_output_stream(
+            resource.rep(),
+            FileOutputStream {
+                descriptor,
+                placement: WritePlacement::Append,
+                state: FileStreamState::Open,
+                effects: FileStreamEffects {
+                    permit,
+                    next_point: 0,
+                },
+            },
+        );
+        Ok(resource)
     }
 
     async fn advise(
@@ -935,7 +1109,7 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
         let generation_handle = self.filesystem_generation_handle();
         let descriptor = p2_agent_descriptor(self, &self_)?;
         let path = p2_descriptor_guest_path(&descriptor, "")?;
-        let _authorization_permit = authorize_paths(self, &[(FilesystemVerb::Write, path)]).await?;
+        let _permit = authorize_paths(self, &[(FilesystemVerb::Write, path)]).await?;
         self.observe_function_call("filesystem::types::descriptor", "sync_data");
         let operation = descriptor.with_node(|node| route_flush(&generation_handle, node, true))?;
         observe_p2_filesystem(self.create_interrupt_signal(), operation).await
@@ -960,14 +1134,19 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
         let generation_handle = self.filesystem_generation_handle();
         let descriptor = p2_agent_descriptor(self, &fd)?;
         let path = p2_descriptor_guest_path(&descriptor, "")?;
-        let _authorization_permit = authorize_paths(self, &[(FilesystemVerb::Write, path)]).await?;
+        let permit = authorize_paths(self, &[(FilesystemVerb::Write, path)]).await?;
         self.observe_function_call("filesystem::types::descriptor", "set_size");
         if descriptor.with_node(|node| matches!(node, OpenNode::Directory(_))) {
             return Err(ErrorCode::BadDescriptor.into());
         }
         let operation =
             descriptor.with_node(|node| route_set_size(&generation_handle, node, size))?;
-        observe_p2_filesystem(self.create_interrupt_signal(), operation).await
+        permit
+            .run(
+                0,
+                observe_p2_filesystem(self.create_interrupt_signal(), operation),
+            )
+            .await
     }
 
     async fn set_times(
@@ -979,7 +1158,7 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
         let generation_handle = self.filesystem_generation_handle();
         let descriptor = p2_agent_descriptor(self, &fd)?;
         let path = p2_descriptor_guest_path(&descriptor, "")?;
-        let _authorization_permit = authorize_paths(self, &[(FilesystemVerb::Write, path)]).await?;
+        let permit = authorize_paths(self, &[(FilesystemVerb::Write, path)]).await?;
         self.observe_function_call("filesystem::types::descriptor", "set_times");
         let operation = descriptor.with_node(|node| {
             route_set_times(
@@ -989,7 +1168,12 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
                 data_modification_timestamp,
             )
         })?;
-        observe_p2_filesystem(self.create_interrupt_signal(), operation).await
+        permit
+            .run(
+                0,
+                observe_p2_filesystem(self.create_interrupt_signal(), operation),
+            )
+            .await
     }
 
     async fn read(
@@ -1001,7 +1185,7 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
         let generation_handle = self.filesystem_generation_handle();
         let descriptor = p2_agent_descriptor(self, &self_)?;
         let path = p2_descriptor_guest_path(&descriptor, "")?;
-        let _authorization_permit = authorize_paths(self, &[(FilesystemVerb::Read, path)]).await?;
+        let permit = authorize_paths(self, &[(FilesystemVerb::Read, path)]).await?;
         self.observe_function_call("filesystem::types::descriptor", "read");
         let length = usize::try_from(length).unwrap_or(usize::MAX).min(64 * 1024);
         let call = descriptor.with_node(|node| match node {
@@ -1013,10 +1197,14 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
             .map_err(|error| p2_agent_error(AgentFilesystemError::Access(error))),
             OpenNode::Directory(_) => Err(ErrorCode::BadDescriptor.into()),
         })?;
-        let bytes = observe_filesystem_operation(self.create_interrupt_signal(), call)
-            .await
-            .map_err(FsError::trap)?
-            .map_err(p2_agent_error)?;
+        let bytes = permit
+            .run(
+                0,
+                observe_p2_filesystem(self.create_interrupt_signal(), async move {
+                    call.await.map_err(p2_agent_error)
+                }),
+            )
+            .await?;
         let eof = bytes.is_empty();
         Ok((bytes.to_vec(), eof))
     }
@@ -1030,7 +1218,7 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
         let generation_handle = self.filesystem_generation_handle();
         let descriptor = p2_agent_descriptor(self, &fd)?;
         let path = p2_descriptor_guest_path(&descriptor, "")?;
-        let _authorization_permit = authorize_paths(self, &[(FilesystemVerb::Write, path)]).await?;
+        let permit = authorize_paths(self, &[(FilesystemVerb::Write, path)]).await?;
         self.observe_function_call("filesystem::types::descriptor", "write");
         let operation = descriptor.with_node(|node| match node {
             OpenNode::File(file) => {
@@ -1038,7 +1226,12 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
             }
             OpenNode::Directory(_) => Err(ErrorCode::BadDescriptor.into()),
         })?;
-        observe_p2_filesystem(self.create_interrupt_signal(), operation).await
+        permit
+            .run(
+                0,
+                observe_p2_filesystem(self.create_interrupt_signal(), operation),
+            )
+            .await
     }
 
     async fn read_directory(
@@ -1048,7 +1241,7 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
         let generation_handle = self.filesystem_generation_handle();
         let descriptor = p2_agent_descriptor(self, &self_)?;
         let path = p2_descriptor_guest_path(&descriptor, "")?;
-        let _authorization_permit = authorize_paths(self, &[(FilesystemVerb::List, path)]).await?;
+        let permit = authorize_paths(self, &[(FilesystemVerb::List, path)]).await?;
         self.observe_function_call("filesystem::types::descriptor", "read_directory");
         let call = descriptor.with_node(|node| match node {
             OpenNode::Directory(directory) => {
@@ -1057,10 +1250,14 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
             }
             OpenNode::File(_) => Err(ErrorCode::NotDirectory.into()),
         })?;
-        let mut entries = observe_filesystem_operation(self.create_interrupt_signal(), call)
-            .await
-            .map_err(FsError::trap)?
-            .map_err(p2_agent_error)?
+        let mut entries = permit
+            .run(
+                0,
+                observe_p2_filesystem(self.create_interrupt_signal(), async move {
+                    call.await.map_err(p2_agent_error)
+                }),
+            )
+            .await?
             .into_iter()
             .map(|entry| {
                 Ok(DirectoryEntry {
@@ -1083,7 +1280,7 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
         let generation_handle = self.filesystem_generation_handle();
         let descriptor = p2_agent_descriptor(self, &self_)?;
         let path = p2_descriptor_guest_path(&descriptor, "")?;
-        let _authorization_permit = authorize_paths(self, &[(FilesystemVerb::Write, path)]).await?;
+        let _permit = authorize_paths(self, &[(FilesystemVerb::Write, path)]).await?;
         self.observe_function_call("filesystem::types::descriptor", "sync");
         let operation =
             descriptor.with_node(|node| route_flush(&generation_handle, node, false))?;
@@ -1098,15 +1295,17 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
         let generation_handle = self.filesystem_generation_handle();
         let descriptor = p2_agent_descriptor(self, &self_)?;
         let guest_path = p2_descriptor_guest_path(&descriptor, &path)?;
-        let _authorization_permit =
-            authorize_paths(self, &[(FilesystemVerb::Write, guest_path)]).await?;
+        let permit = authorize_paths(self, &[(FilesystemVerb::Write, guest_path)]).await?;
         self.observe_function_call("filesystem::types::descriptor", "create_directory_at");
         let target = p2_agent_path_target(&descriptor, path)?;
-        observe_p2_filesystem(
-            self.create_interrupt_signal(),
-            route_create_directory(&generation_handle, target),
-        )
-        .await
+        permit
+            .run(
+                0,
+                observe_p2_filesystem(self.create_interrupt_signal(), async move {
+                    route_create_directory(&generation_handle, target).await
+                }),
+            )
+            .await
     }
 
     async fn stat(&mut self, self_: Resource<Descriptor>) -> Result<DescriptorStat, FsError> {
@@ -1160,81 +1359,54 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
                     .map_err(|error| p2_agent_error(AgentFilesystemError::Access(error)))
             })
         };
-        let mut live_stat = None;
 
-        let result = 'resp: {
-            let handle = match begun.resolve(self).await.map_err(FsError::trap)? {
+        let (result, replayed) = 'resp: {
+            let (handle, replayed) = match begun.resolve(self).await.map_err(FsError::trap)? {
                 ResolvedCall::Live(begun) => {
                     if let Err(denial) = live_permission_decision(self, &permissions)
                         .await
                         .map_err(FsError::trap)?
                     {
-                        break 'resp begun
+                        let denied = begun
                             .start_live_denied(self, request, denial)
                             .await
                             .map_err(|error| FsError::trap(wasmtime::Error::from_anyhow(error)))?;
+                        break 'resp (denied, false);
                     }
-                    begun
+                    let handle = begun
                         .start_live(self, request)
                         .await
-                        .map_err(FsError::trap)?
+                        .map_err(FsError::trap)?;
+                    (handle, false)
                 }
-                ResolvedCall::Replay(handle) => handle,
+                ResolvedCall::Replay(handle) => (handle, true),
             };
-            handle
+            let result = handle
                 .run(self, async |ctx| -> wasmtime::Result<_> {
                     let stat = p2_local_stat(ctx.create_interrupt_signal(), call()).await?;
-                    let result = stat.clone().map(|stat| SerializableFileTimes {
-                        data_access_timestamp: stat.data_access_timestamp.map(|t| t.into()),
-                        data_modification_timestamp: stat
-                            .data_modification_timestamp
-                            .map(|t| t.into()),
-                    });
-                    live_stat = Some(stat);
                     Ok(HostResponseFileSystemStat {
-                        result: result.map_err(FileSystemError::from_result),
+                        result: stat.map_err(FileSystemError::from_result),
                     })
                 })
                 .await
-                .map_err(FsError::trap)?
+                .map_err(FsError::trap)?;
+            (result, replayed)
         };
 
-        match result.result {
-            Ok(times) => {
-                let stat = match live_stat {
-                    Some(stat) => stat,
-                    None => p2_local_stat(self.create_interrupt_signal(), call())
-                        .await
-                        .map_err(FsError::trap)?,
-                };
-                let accessed = times
-                    .data_access_timestamp
-                    .as_ref()
-                    .map(|t| <SerializableDateTime as Into<SystemTime>>::into(t.clone()));
-                let modified = times
-                    .data_modification_timestamp
-                    .as_ref()
-                    .map(|t| <SerializableDateTime as Into<SystemTime>>::into(t.clone()));
-                let restoration = descriptor.with_node(|node| {
+        p2_recorded_stat_result(
+            result.result,
+            replayed.then_some(|accessed, modified| {
+                descriptor.with_node(|node| {
                     route_replay_times(
                         &generation_handle,
                         AgentTarget::Open(node),
                         accessed,
                         modified,
                     )
-                })?;
-                restoration.await?;
-                let mut stat = stat.map_err(|error| match error {
-                    Ok(error) => FsError::from(error),
-                    Err(error) => FsError::trap(wasmtime::Error::msg(error)),
-                })?;
-                stat.data_access_timestamp = times.data_access_timestamp.map(|t| t.into());
-                stat.data_modification_timestamp =
-                    times.data_modification_timestamp.map(|t| t.into());
-                Ok(stat)
-            }
-            Err(err) => Err(err.into()),
-        }
+                })
+            }),
+        )
+        .await
     }
 
     async fn stat_at(
@@ -1296,79 +1468,52 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
             agent_filesystem::attributes(&generation_handle, AgentTarget::Path(&target, follow))
                 .map_err(|error| p2_agent_error(AgentFilesystemError::Access(error)))
         };
-        let mut live_stat = None;
 
-        let result = 'resp: {
-            let handle = match begun.resolve(self).await.map_err(FsError::trap)? {
+        let (result, replayed) = 'resp: {
+            let (handle, replayed) = match begun.resolve(self).await.map_err(FsError::trap)? {
                 ResolvedCall::Live(begun) => {
                     if let Err(denial) = live_permission_decision(self, &permissions)
                         .await
                         .map_err(FsError::trap)?
                     {
-                        break 'resp begun
+                        let denied = begun
                             .start_live_denied(self, request, denial)
                             .await
                             .map_err(|error| FsError::trap(wasmtime::Error::from_anyhow(error)))?;
+                        break 'resp (denied, false);
                     }
-                    begun
+                    let handle = begun
                         .start_live(self, request)
                         .await
-                        .map_err(FsError::trap)?
+                        .map_err(FsError::trap)?;
+                    (handle, false)
                 }
-                ResolvedCall::Replay(handle) => handle,
+                ResolvedCall::Replay(handle) => (handle, true),
             };
-            handle
+            let result = handle
                 .run(self, async |ctx| -> wasmtime::Result<_> {
                     let stat = p2_local_stat(ctx.create_interrupt_signal(), call()).await?;
-                    let result = stat.clone().map(|stat| SerializableFileTimes {
-                        data_access_timestamp: stat.data_access_timestamp.map(|t| t.into()),
-                        data_modification_timestamp: stat
-                            .data_modification_timestamp
-                            .map(|t| t.into()),
-                    });
-                    live_stat = Some(stat);
                     Ok(HostResponseFileSystemStat {
-                        result: result.map_err(FileSystemError::from_result),
+                        result: stat.map_err(FileSystemError::from_result),
                     })
                 })
                 .await
-                .map_err(FsError::trap)?
+                .map_err(FsError::trap)?;
+            (result, replayed)
         };
 
-        match result.result {
-            Ok(times) => {
-                let stat = match live_stat {
-                    Some(stat) => stat,
-                    None => p2_local_stat(self.create_interrupt_signal(), call())
-                        .await
-                        .map_err(FsError::trap)?,
-                };
-                let accessed = times
-                    .data_access_timestamp
-                    .as_ref()
-                    .map(|t| <SerializableDateTime as Into<SystemTime>>::into(t.clone()));
-                let modified = times
-                    .data_modification_timestamp
-                    .as_ref()
-                    .map(|t| <SerializableDateTime as Into<SystemTime>>::into(t.clone()));
-                let restoration = route_replay_times(
+        p2_recorded_stat_result(
+            result.result,
+            replayed.then_some(|accessed, modified| {
+                route_replay_times(
                     &generation_handle,
                     AgentTarget::Path(&target, follow),
                     accessed,
                     modified,
-                )?;
-                restoration.await?;
-                let mut stat = stat.map_err(|error| match error {
-                    Ok(error) => FsError::from(error),
-                    Err(error) => FsError::trap(wasmtime::Error::msg(error)),
-                })?;
-                stat.data_access_timestamp = times.data_access_timestamp.map(|t| t.into());
-                stat.data_modification_timestamp =
-                    times.data_modification_timestamp.map(|t| t.into());
-                Ok(stat)
-            }
-            Err(err) => Err(err.into()),
-        }
+                )
+            }),
+        )
+        .await
     }
 
     async fn set_times_at(
@@ -1382,8 +1527,7 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
         let generation_handle = self.filesystem_generation_handle();
         let descriptor = p2_agent_descriptor(self, &fd)?;
         let guest_path = p2_descriptor_guest_path(&descriptor, &path)?;
-        let _authorization_permit =
-            authorize_paths(self, &[(FilesystemVerb::Write, guest_path)]).await?;
+        let permit = authorize_paths(self, &[(FilesystemVerb::Write, guest_path)]).await?;
         self.observe_function_call("filesystem::types::descriptor", "set_times_at");
         let target = p2_agent_path_target(&descriptor, path)?;
         let follow = if path_flags.contains(PathFlags::SYMLINK_FOLLOW) {
@@ -1397,7 +1541,12 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
             data_access_timestamp,
             data_modification_timestamp,
         )?;
-        observe_p2_filesystem(self.create_interrupt_signal(), operation).await
+        permit
+            .run(
+                0,
+                observe_p2_filesystem(self.create_interrupt_signal(), operation),
+            )
+            .await
     }
 
     async fn link_at(
@@ -1413,7 +1562,7 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
         let destination_descriptor = p2_agent_descriptor(self, &new_descriptor)?;
         let source_path = p2_descriptor_guest_path(&source_descriptor, &old_path)?;
         let destination_path = p2_descriptor_guest_path(&destination_descriptor, &new_path)?;
-        let _authorization_permit = authorize_paths(
+        let permit = authorize_paths(
             self,
             &[
                 (FilesystemVerb::Read, source_path),
@@ -1424,11 +1573,14 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
         self.observe_function_call("filesystem::types::descriptor", "link_at");
         let source = p2_agent_path_target(&source_descriptor, old_path)?;
         let destination = p2_agent_path_target(&destination_descriptor, new_path)?;
-        observe_p2_filesystem(
-            self.create_interrupt_signal(),
-            route_hard_link(&generation_handle, source, old_path_flags, destination),
-        )
-        .await
+        permit
+            .run(
+                0,
+                observe_p2_filesystem(self.create_interrupt_signal(), async move {
+                    route_hard_link(&generation_handle, source, old_path_flags, destination).await
+                }),
+            )
+            .await
     }
 
     async fn open_at(
@@ -1454,19 +1606,24 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
         if open_flags.contains(OpenFlags::DIRECTORY) {
             permissions.push((FilesystemVerb::List, guest_path));
         }
-        let _authorization_permit = authorize_paths(self, &permissions).await?;
+        let permit = authorize_paths(self, &permissions).await?;
         self.observe_function_call("filesystem::types::descriptor", "open_at");
         let descriptor_path = descriptor.path().join(&path);
         let target = p2_agent_path_target(&descriptor, path)?;
-        let opened = route_open(
-            &generation_handle,
-            target,
-            path_flags,
-            open_flags,
-            flags,
-            self.create_interrupt_signal(),
-        )
-        .await?;
+        let interrupt = self.create_interrupt_signal();
+        let opened = permit
+            .run(0, async move {
+                route_open(
+                    &generation_handle,
+                    target,
+                    path_flags,
+                    open_flags,
+                    flags,
+                    interrupt,
+                )
+                .await
+            })
+            .await?;
         Ok(push_agent_descriptor(
             self,
             AgentDescriptor::new(opened.node, descriptor_path),
@@ -1481,15 +1638,17 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
         let generation_handle = self.filesystem_generation_handle();
         let descriptor = p2_agent_descriptor(self, &self_)?;
         let guest_path = p2_descriptor_guest_path(&descriptor, &path)?;
-        let _authorization_permit =
-            authorize_paths(self, &[(FilesystemVerb::Stat, guest_path)]).await?;
+        let permit = authorize_paths(self, &[(FilesystemVerb::Stat, guest_path)]).await?;
         self.observe_function_call("filesystem::types::descriptor", "readlink_at");
         let target = p2_agent_path_target(&descriptor, path)?;
-        observe_p2_filesystem(
-            self.create_interrupt_signal(),
-            route_symlink_target(&generation_handle, target),
-        )
-        .await
+        permit
+            .run(
+                0,
+                observe_p2_filesystem(self.create_interrupt_signal(), async move {
+                    route_symlink_target(&generation_handle, target).await
+                }),
+            )
+            .await
     }
 
     async fn remove_directory_at(
@@ -1500,15 +1659,17 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
         let generation_handle = self.filesystem_generation_handle();
         let descriptor = p2_agent_descriptor(self, &self_)?;
         let guest_path = p2_descriptor_guest_path(&descriptor, &path)?;
-        let _authorization_permit =
-            authorize_paths(self, &[(FilesystemVerb::Delete, guest_path)]).await?;
+        let permit = authorize_paths(self, &[(FilesystemVerb::Delete, guest_path)]).await?;
         self.observe_function_call("filesystem::types::descriptor", "remove_directory_at");
         let target = p2_agent_path_target(&descriptor, path)?;
-        observe_p2_filesystem(
-            self.create_interrupt_signal(),
-            route_remove_directory(&generation_handle, target),
-        )
-        .await
+        permit
+            .run(
+                0,
+                observe_p2_filesystem(self.create_interrupt_signal(), async move {
+                    route_remove_directory(&generation_handle, target).await
+                }),
+            )
+            .await
     }
 
     async fn rename_at(
@@ -1523,7 +1684,7 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
         let destination_descriptor = p2_agent_descriptor(self, &new_fd)?;
         let source_path = p2_descriptor_guest_path(&source_descriptor, &old_path)?;
         let destination_path = p2_descriptor_guest_path(&destination_descriptor, &new_path)?;
-        let _authorization_permit = authorize_paths(
+        let permit = authorize_paths(
             self,
             &[
                 (FilesystemVerb::Delete, source_path),
@@ -1534,11 +1695,14 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
         self.observe_function_call("filesystem::types::descriptor", "rename_at");
         let source = p2_agent_path_target(&source_descriptor, old_path)?;
         let destination = p2_agent_path_target(&destination_descriptor, new_path)?;
-        observe_p2_filesystem(
-            self.create_interrupt_signal(),
-            route_rename(&generation_handle, source, destination),
-        )
-        .await
+        permit
+            .run(
+                0,
+                observe_p2_filesystem(self.create_interrupt_signal(), async move {
+                    route_rename(&generation_handle, source, destination).await
+                }),
+            )
+            .await
     }
 
     async fn symlink_at(
@@ -1550,15 +1714,17 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
         let generation_handle = self.filesystem_generation_handle();
         let descriptor = p2_agent_descriptor(self, &fd)?;
         let destination_path = p2_descriptor_guest_path(&descriptor, &new_path)?;
-        let _authorization_permit =
-            authorize_paths(self, &[(FilesystemVerb::Write, destination_path)]).await?;
+        let permit = authorize_paths(self, &[(FilesystemVerb::Write, destination_path)]).await?;
         self.observe_function_call("filesystem::types::descriptor", "symlink_at");
         let destination = p2_agent_path_target(&descriptor, new_path)?;
-        observe_p2_filesystem(
-            self.create_interrupt_signal(),
-            route_create_symlink(&generation_handle, destination, old_path),
-        )
-        .await
+        permit
+            .run(
+                0,
+                observe_p2_filesystem(self.create_interrupt_signal(), async move {
+                    route_create_symlink(&generation_handle, destination, old_path).await
+                }),
+            )
+            .await
     }
 
     async fn unlink_file_at(
@@ -1569,15 +1735,17 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
         let generation_handle = self.filesystem_generation_handle();
         let descriptor = p2_agent_descriptor(self, &fd)?;
         let guest_path = p2_descriptor_guest_path(&descriptor, &path)?;
-        let _authorization_permit =
-            authorize_paths(self, &[(FilesystemVerb::Delete, guest_path)]).await?;
+        let permit = authorize_paths(self, &[(FilesystemVerb::Delete, guest_path)]).await?;
         self.observe_function_call("filesystem::types::descriptor", "unlink_file_at");
         let target = p2_agent_path_target(&descriptor, path)?;
-        observe_p2_filesystem(
-            self.create_interrupt_signal(),
-            route_unlink(&generation_handle, target, ObjectKind::File),
-        )
-        .await
+        permit
+            .run(
+                0,
+                observe_p2_filesystem(self.create_interrupt_signal(), async move {
+                    route_unlink(&generation_handle, target, ObjectKind::File).await
+                }),
+            )
+            .await
     }
 
     async fn is_same_object(
@@ -1754,13 +1922,15 @@ mod tests {
     }
 
     #[test]
-    fn p2_output_stream_completion_preserves_guest_error_code() {
-        let error = p2_output_stream_error(ErrorCode::Quota.into());
+    fn p2_stream_failure_preserves_guest_error_code_and_traps() {
+        let error = p2_stream_error(ErrorCode::Quota.into());
         let wasmtime_wasi::p2::StreamError::LastOperationFailed(error) = error else {
             panic!("quota completion did not become a failed stream operation");
         };
-
         assert_eq!(p2_output_stream_error_code(&error), Some(ErrorCode::Quota));
+
+        let trap = p2_stream_error(FsError::trap(wasmtime::Error::msg("interrupted")));
+        assert!(matches!(trap, wasmtime_wasi::p2::StreamError::Trap(_)));
     }
 
     #[test]

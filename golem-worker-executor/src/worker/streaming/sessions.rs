@@ -730,7 +730,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             let result = self.lookup_invocation_result(&idempotency_key).await?;
             // Lookup can observe a return committed after the maintenance snapshot.
             let latest = self.get_repaired_status().await?;
-            if latest.settling_invocation == Some(idempotency_key)
+            if latest
+                .running
+                .get(&idempotency_key)
+                .is_some_and(|running| !running.is_executing())
                 && let Some(prepared) = self.prepared_stream_session(&idempotency_key).await?
                 && prepared
                     .stream_mappings
