@@ -21,7 +21,6 @@ use crate::model::agent::AgentLogStreamOptions;
 use crate::model::format::Format;
 use anyhow::{Context, anyhow};
 use bytes::Bytes;
-use futures_util::future::Either;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt, future};
 use golem_common::model::InvocationId;
@@ -45,7 +44,6 @@ use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config, tungstenite,
 };
-use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, error, info, trace};
 use url::Url;
 
@@ -440,28 +438,27 @@ impl AgentConnection {
             Err(error) => return Err(anyhow!("Websocket connect failed, error: {}", error)),
         };
 
-        let (write, read) = ws_stream.split();
-
-        let ping_interval = self.ping_interval;
-        let pings = AbortOnDropHandle::new(task::spawn(async move {
-            Self::ping_loop(write, ping_interval).await
-        }));
-
-        let output = self.output.clone();
-        let agent_name = self.agent_name.clone();
-        let goal = self.goal.clone();
-        let read_messages = AbortOnDropHandle::new(task::spawn(async move {
-            Self::read_loop(read, output, agent_name, goal).await;
-        }));
-
-        // Both tasks end with this connection, also when the caller drops it: a detached read
-        // loop of a dropped connection would show events again after the reconnect.
-        match future::select(pings, read_messages).await {
-            Either::Left((Ok(result), _)) => Err(result),
-            Either::Left((Err(err), _)) => Err(anyhow!(err)),
-            Either::Right((Ok(_), _)) => Ok(()),
-            Either::Right((Err(err), _)) => Err(anyhow!(err)),
-        }
+        let (mut write, mut read) = ws_stream.split();
+        // Poll both halves in this task, so neither can outlive the connection or keep sending
+        // pings after the invocation finishes.
+        let result = tokio::select! {
+            error = Self::ping_loop(&mut write, self.ping_interval) => Err(error),
+            () = Self::read_loop(
+                &mut read, self.output.clone(), self.agent_name.clone(), self.goal.clone(),
+            ) => Ok(()),
+        };
+        // A missing peer close must not delay a completed invocation indefinitely.
+        let _ = time::timeout(Duration::from_secs(1), async {
+            write.close().await?;
+            while let Some(message) = read.next().await {
+                if matches!(message?, Message::Close(_)) {
+                    break;
+                }
+            }
+            Ok::<_, tungstenite::Error>(())
+        })
+        .await;
+        result
     }
 
     async fn emit(output: &AgentStreamOutput, agent_name: &str, event: AgentEvent) {
@@ -630,7 +627,7 @@ impl AgentConnection {
     }
 
     async fn ping_loop(
-        mut write: SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>,
+        write: &mut SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>,
         ping_interval: Duration,
     ) -> anyhow::Error {
         let mut interval = time::interval(ping_interval);
@@ -653,7 +650,7 @@ impl AgentConnection {
     }
 
     async fn read_loop(
-        mut read: SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
+        read: &mut SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
         output: AgentStreamOutput,
         agent_name: String,
         goal: Option<InvocationGoal>,
@@ -681,6 +678,10 @@ impl AgentConnection {
                 let message = match message {
                     None => break Ok(()),
                     Some(Err(error)) => break Err(error),
+                    Some(Ok(message @ Message::Close(_))) => {
+                        let _ = Self::parse_websocket_message(message);
+                        break Ok(());
+                    }
                     Some(Ok(message)) => message,
                 };
                 match Self::parse_websocket_message(message) {
@@ -779,6 +780,7 @@ mod tests {
     use test_r::test;
     use tokio::net::TcpListener;
     use tokio_tungstenite::accept_async;
+    use tokio_util::task::AbortOnDropHandle;
     use uuid::Uuid;
 
     async fn connection(url: Url) -> anyhow::Result<AgentConnection> {
@@ -867,7 +869,14 @@ mod tests {
         if close {
             websocket.close(None).await.unwrap();
         } else {
-            future::pending::<()>().await;
+            loop {
+                match websocket.next().await {
+                    Some(Ok(Message::Close(_))) => break,
+                    Some(Ok(_)) => {}
+                    other => panic!("expected the client close handshake, got {other:?}"),
+                }
+            }
+            websocket.flush().await.unwrap();
         }
     }
 
@@ -1022,6 +1031,31 @@ mod tests {
     }
 
     #[test]
+    async fn peer_initiated_close_is_acknowledged() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let connection = connection(url).await.unwrap();
+
+        time::timeout(Duration::from_secs(5), async {
+            let (result, ()) = tokio::join!(connection.run(), async {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut websocket = accept_async(socket).await.unwrap();
+                websocket.close(None).await.unwrap();
+                loop {
+                    match websocket.next().await {
+                        Some(Ok(Message::Close(_))) => break,
+                        Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                        other => panic!("expected the peer close acknowledgement, got {other:?}"),
+                    }
+                }
+            });
+            result.unwrap();
+        })
+        .await
+        .expect("the client must flush its reply to a peer-initiated close");
+    }
+
+    #[test]
     async fn invocation_stream_waits_for_target_finish_after_nested_calls() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
@@ -1071,6 +1105,9 @@ mod tests {
             .expect("setting an already finished target must end the stream")
             .unwrap()
             .unwrap();
-        server.abort();
+        time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("the client must send a close frame")
+            .unwrap();
     }
 }

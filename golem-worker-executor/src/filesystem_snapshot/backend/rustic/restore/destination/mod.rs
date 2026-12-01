@@ -31,6 +31,15 @@
 //! directory with `O_DIRECTORY | O_NOFOLLOW` and changes the mode with `fchmod`, so a directory at
 //! mode `0000` gives `EACCES`. The clear does not enter a directory of another device than `into`,
 //! and a tree deeper than [`MOST_CLEAR_DEPTH`] levels makes it fail.
+//!
+//! On Windows, directory capabilities keep the ancestors open without delete sharing, so they
+//! cannot be renamed during the walk. Each child is opened without following links. The clear
+//! deletes files and links by handle without changing attributes shared by other hard links.
+//! Before enumeration, the opened root must resolve to a canonical local drive path. Network
+//! paths and other root forms are unsupported.
+//! Unknown reparse points are refused. Each opened directory must be on the root volume, with
+//! the same depth limit. It closes a child directory only when its contents have been removed,
+//! before removing that directory from its pinned parent.
 
 /// The deepest level of directories that the clear enters. The clear holds one descriptor for
 /// each level.
@@ -140,9 +149,16 @@ pub(super) fn clear_with(into: &std::path::Path, hook: &dyn ClearHook) -> std::i
     walk(into, Hooks { hook })
 }
 
+#[cfg(not(windows))]
 use native::walk;
 
-#[cfg(not(unix))]
+#[cfg(any(windows, test))]
+mod windows;
+
+#[cfg(windows)]
+use windows::walk;
+
+#[cfg(not(any(unix, windows)))]
 mod native {
     use super::Hooks;
 
@@ -150,7 +166,7 @@ mod native {
     pub(super) fn walk(_into: &std::path::Path, _hooks: Hooks<'_>) -> std::io::Result<()> {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
-            "the clear of the directory of a restore runs only on unix",
+            "the clear of the directory of a restore runs only on unix or Windows",
         ))
     }
 }

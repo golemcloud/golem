@@ -594,8 +594,8 @@ async fn a_restore_of_a_name_deleted_during_it_gives_not_found() {
     );
 }
 
-#[cfg(unix)]
-mod unix {
+#[cfg(any(unix, windows))]
+mod destination_retry {
     use super::*;
     use crate::filesystem_snapshot::backend::rustic::restore::destination::ClearHook;
     use pretty_assertions::assert_eq;
@@ -671,6 +671,7 @@ mod unix {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     #[timeout("60s")]
     async fn a_restore_whose_run_failed_after_it_made_a_directory_read_only_clears_into_and_gives_the_whole_tree()
@@ -756,6 +757,7 @@ mod unix {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     #[timeout("60s")]
     async fn a_restore_into_a_non_utf8_path_gives_destination_without_changing_its_parent() {
@@ -784,6 +786,7 @@ mod unix {
         assert_eq!(listing(parent.path()), before);
     }
 
+    #[cfg(unix)]
     #[test]
     #[timeout("60s")]
     async fn a_local_io_error_of_a_restore_gives_destination_with_its_kind() {

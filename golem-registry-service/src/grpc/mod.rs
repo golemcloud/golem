@@ -95,7 +95,8 @@ pub async fn start_grpc_server(
 
     services
         .component_compilation_service
-        .set_own_grpc_port(port);
+        .set_own_grpc_port(port)
+        .await;
 
     Ok(port)
 }
