@@ -595,6 +595,10 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         }
         .instrument(pickup_span)
         .await;
+        let start = match start {
+            Ok(start) => start,
+            Err(error) => return self.unreadable_oplog_outcome(&error).await,
+        };
         let Some(outcome) = self.joined_busy_period(start) else {
             return CommandOutcome::Continue;
         };

@@ -283,13 +283,15 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         inner: HydratedInvocation,
         update_attempt_index: OplogIndex,
         start_in: StartIn,
-    ) -> AgentStart<Ctx> {
+    ) -> Result<AgentStart<Ctx>, WorkerExecutorError> {
         // Rechecked here as well as where the invocation was taken: hydrating it and waiting for
         // the store both leave room for the owner to start retiring in between.
         if self.parent.owner_retirement_requested.is_cancelled() {
-            return AgentStart::Ended(CommandOutcome::BreakInnerLoop(RetryDecision::None));
+            return Ok(AgentStart::Ended(CommandOutcome::BreakInnerLoop(
+                RetryDecision::None,
+            )));
         }
-        match inner.invocation {
+        let outcome = match inner.invocation {
             AgentInvocation::ManualUpdate {
                 target_revision,
                 requester,
@@ -300,7 +302,9 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             _ => {
                 if let Some(idempotency_key) = inner.invocation.idempotency_key() {
                     let has_result = matches!(
-                        self.parent.lookup_invocation_result(idempotency_key).await,
+                        self.parent
+                            .lookup_invocation_result(idempotency_key)
+                            .await?,
                         LookupResult::Complete(_) | LookupResult::Interrupted
                     );
                     if !has_result {
@@ -340,7 +344,8 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                     self.invoke_agent(inner, start_in).await
                 }
             }
-        }
+        };
+        Ok(outcome)
     }
 
     /// Invokes an agent function on the worker

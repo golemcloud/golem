@@ -1656,7 +1656,9 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                         .await;
                     let expected = status
                         .status
-                        .map_err(WorkerExecutorError::runtime)?
+                        .map_err(|error| {
+                            error.into_worker_executor_error(WorkerExecutorError::runtime)
+                        })?
                         .and_then(|status| status.invocation_result);
                     if expected != Some(index) {
                         return Err(WorkerExecutorError::unexpected_oplog_entry(

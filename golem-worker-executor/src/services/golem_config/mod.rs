@@ -561,6 +561,13 @@ impl HasConfigExamples<GolemConfig> for GolemConfig {
     fn examples() -> Vec<ConfigExample<GolemConfig>> {
         vec![
             (
+                "with s3 blob storage",
+                Self {
+                    blob_storage: BlobStorageConfig::default_s3(),
+                    ..Self::default()
+                },
+            ),
+            (
                 "with dual-stack listeners and an advertised executor address",
                 Self {
                     bind_address: IpAddr::V6(Ipv6Addr::UNSPECIFIED),

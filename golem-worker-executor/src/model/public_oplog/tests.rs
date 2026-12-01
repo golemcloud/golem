@@ -2798,6 +2798,33 @@ async fn referring_host_responses_resolve_the_journal_and_keep_the_public_shape(
             })
             .await
             .unwrap();
+        // 55296 is a surrogate, not a char; the decoder names it in its error text.
+        let malformed_journal = oplog
+            .add(OplogEntry::StreamSession {
+                timestamp: Timestamp::now_utc(),
+                entity_parent_start_index: entity.then_some(start),
+                record: oplog
+                    .upload_payload(&StreamSessionRecord::RemoteResult(
+                        StreamSessionRemoteResultRecord {
+                            format_version: DURABLE_STREAM_FORMAT_VERSION,
+                            session_key: key.clone(),
+                            result: golem_schema::proto::golem::schema::SchemaValue {
+                                value: Some(
+                                    golem_schema::proto::golem::schema::schema_value::Value::CharValue(
+                                        55_296,
+                                    ),
+                                ),
+                            }
+                            .encode_to_vec(),
+                            stream_mappings: vec![],
+                        },
+                    ))
+                    .await
+                    .unwrap(),
+                summary: None,
+            })
+            .await
+            .unwrap();
         let reference = RemoteResultReference {
             index: journal,
             session_key: key,
@@ -2819,11 +2846,16 @@ async fn referring_host_responses_resolve_the_journal_and_keep_the_public_shape(
                 metadata: Default::default(),
             },
         ]));
-        for invalid in [false, true] {
+        for case in ["valid", "another session", "malformed"] {
+            let invalid = case != "valid";
             let mut reference = reference.clone();
-            if invalid {
-                reference.session_key =
-                    StreamRegistrationInvocation::Local(Uuid::from_u128(118).into());
+            match case {
+                "another session" => {
+                    reference.session_key =
+                        StreamRegistrationInvocation::Local(Uuid::from_u128(118).into())
+                }
+                "malformed" => reference.index = malformed_journal,
+                _ => {}
             }
             let response: HostResponse = if entity {
                 HostResponseEntityInvocation {
@@ -2856,8 +2888,9 @@ async fn referring_host_responses_resolve_the_journal_and_keep_the_public_shape(
                 span_attributes: None,
             };
             oplog.commit(CommitLevel::Always).await.unwrap();
+            let terminal = malformed_journal.next();
             let public = PublicOplogEntry::from_oplog_entry(
-                journal.next(),
+                terminal,
                 entry,
                 service.clone(),
                 Arc::new(PanicComponentService),
@@ -2872,7 +2905,28 @@ async fn referring_host_responses_resolve_the_journal_and_keep_the_public_shape(
             )
             .await;
             if invalid {
-                assert!(public.is_err());
+                // An invalid or malformed reference is corrupt history of the owner at the
+                // terminal, not text that a guest call records, and shows no stored value.
+                let Err(super::conversion::PublicEntryError::Unreadable(unreadable)) = public
+                else {
+                    panic!("{case}: expected an unreadable entry, got {public:?}");
+                };
+                assert_eq!(unreadable.agent_id, owner.agent_id, "{case}");
+                let crate::services::oplog::OplogReadError::Corruption { detail, .. } =
+                    &unreadable.error
+                else {
+                    panic!("{case}: expected corrupt history, got {unreadable:?}");
+                };
+                assert!(
+                    detail.starts_with(&format!(
+                        "invalid remote result at oplog index {terminal}: "
+                    )),
+                    "{case}: {detail}"
+                );
+                assert!(
+                    !unreadable.to_string().contains("55296"),
+                    "{case}: {unreadable}"
+                );
                 continue;
             }
             let PublicOplogEntry::End(end) = public.unwrap() else {

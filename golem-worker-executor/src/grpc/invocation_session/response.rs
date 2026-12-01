@@ -118,7 +118,7 @@ async fn lookup_session_invocation_result<
         Some(key.callee_fingerprint),
     )
     .await?;
-    Ok(worker.lookup_invocation_result(&key.idempotency_key).await)
+    worker.lookup_invocation_result(&key.idempotency_key).await
 }
 
 pub(super) async fn session_failure_cause<
