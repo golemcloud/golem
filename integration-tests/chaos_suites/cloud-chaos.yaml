@@ -928,53 +928,31 @@ scenarios:
 
     signalTimeoutSecs: 1800
 
-  # S19 — one executor's wall clock moved half a minute behind.
+  # S19 moves one executor's wall clock back by 30 seconds.
   #
-  # S19 originally targeted the comparison between the shard manager's
-  # `expiresAt` and the executor's wall clock. The executor now counts the
-  # grant duration from the successful RPC attempt's local monotonic send
-  # time. The shard manager still uses wall-clock expiry for reclaim.
+  # The executor counts the grant duration from the successful RPC attempt's
+  # local monotonic send time. Its wall clock does not control quota admission
+  # or renewal. The shard manager uses its wall clock to reclaim expired grants.
   #
-  # The scheduler is deliberately *not* the target, though the ticket names it.
-  # An executor claims due actions `WHERE shardId = ANY(...) AND availableAtMs <=
-  # now`, and shard sets are disjoint, so two executors can never contend for one
-  # action however far apart their clocks are. There is no lease to lose and no
-  # double fire to produce: the owner fires late, by exactly the skew. It is
-  # still driven here, because the *recovery edge* is where that lateness becomes
-  # visible — see `skew.rs`.
+  # Each executor claims due actions for its assigned shards using its wall
+  # clock. The backward step can delay actions on the faulted executor. Fires
+  # stamped after clock correction can expose this delay. See `skew.rs`.
   #
-  # ── Why a skew run needs more guards than a normal scenario ──────────────────
-  #
-  # This is the S2 problem in a sharper form. A run whose injection silently
-  # failed produces exactly the report a run whose injection landed and did no
-  # harm produces, and neither has anything missing from it. Two guards close
-  # that: `skew.toleranceMs` fails a run whose measured offset does not match the
-  # one asked for, and the driver refuses to inject at all if every quota agent
-  # landed on one executor. Under the old holder comparison, another pod had
-  # to touch the same resource during the late renewal window to expose the
-  # stale lease. That was the reason for the placement guard.
+  # The driver checks the measured offset against `skew.toleranceMs`. It also
+  # requires quota agents on both executors for the faulted and control groups.
   - code: S19
     name: executor-clock-skew
-    # Parked, and it must stay parked until TimeChaos is understood here. The
-    # skew is applied by ptrace, and every attempt so far left the executor
-    # *stopped* rather than running on a moved clock, so the scenario has never
-    # measured the thing it exists to measure. The first attempt also left a
-    # chaos resource whose finalizer would not clear, which held Flux suspended
-    # for three hours.
-    #
-    # Disabled rather than deleted because the switch is exactly what it is for:
-    # a full suite pass skips this, and naming `S19` explicitly still runs it,
-    # which is what working on it needs. See docs/runbooks/cloud-chaos-s19.md in
-    # golem-cloud.
+    # Keep this disabled until TimeChaos can shift the executor clock without
+    # stopping the executor and can remove the fault cleanly.
+    # A full suite run skips this scenario. Explicit selection by code can run
+    # it. See docs/runbooks/cloud-chaos-s19.md in golem-cloud.
     enabled: false
 
     fault:
       kind: clock-skew
       target: worker-executor
-      # One executor, and the workflow narrows the selector to the pod the
-      # driver named. `all` would move every clock by the same amount, which is
-      # a cluster that agrees with itself and disagrees only with the driver —
-      # no lease disagreement anywhere, and a run that measures nothing.
+      # The workflow limits the fault to the pod the driver names. The other
+      # executor is the control.
       mode: one
       # Must equal phases.faultSecs, for S16's reason: Chaos Mesh recovers a
       # TimeChaos on its own `duration` while the workflow holds the phase for
@@ -987,10 +965,8 @@ scenarios:
       # lease renewals to have gone round undisturbed, so the baseline is a
       # steady state rather than a warm-up.
       baselineSecs: 300
-      # Historically, a 30s backward step against 20s of renewal headroom
-      # made the executor renew about 10s late. This window covered several
-      # such cycles. Holder renewal now uses elapsed time. The shard manager
-      # still uses its own wall clock to reclaim expired records.
+      # Drive quota work and schedule registrations during the fault. Sample
+      # the offset three times and check shard assignment late in the window.
       faultSecs: 420
       # Compare quota latency with its baseline after the clock is corrected.
       # This window also lets the scheduled backlog drain under a corrected
@@ -999,8 +975,6 @@ scenarios:
 
     workload:
       # Split by shard ownership across both executors for a quota control.
-      # Historically, activity from the control pod could trigger manager
-      # reclaim before the skewed pod's late renewal.
       quotaAgents: 120
       # Along for the exactly-once oracle. A duplicate execution is the headline
       # guarantee the ticket asks about, and the durable stream is the only one
@@ -1045,9 +1019,8 @@ scenarios:
       leaseBudgetSecs: 60
 
     skew:
-      # A 30s backward step exceeded the old 20s holder renewal headroom.
-      # A forward step used to cause early renewal instead. Holder renewal
-      # now uses elapsed time, but the scenario still requires a negative offset.
+      # A negative offset puts the faulted executor's wall clock behind the
+      # driver's clock and can delay scheduled actions.
       injectedOffsetMs: -30000
       # What the measured offset may be out by before the run is called one that
       # injected nothing. Generous against the number it guards — the probe

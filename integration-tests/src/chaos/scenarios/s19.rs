@@ -16,26 +16,21 @@
 //!
 //! [`crate::chaos::skew`] reports the measured offset and quota latency.
 //!
-//! ### Historical quota rationale
+//! ### Quota and scheduled work
 //!
-//! The executor used to subtract its wall clock from a deadline set by the
-//! shard manager. A backward step could delay renewal past that deadline. If
-//! the other executor touched the same resource in that window, the manager
-//! could reclaim the lease before the late renewal. This is why the scenario
-//! splits quota agents across both executors and uses a negative offset.
-//!
-//! The executor now measures grant validity and renewal with local elapsed
-//! time, so stepping its wall clock does not delay quota renewal. The shard
-//! manager still uses its own wall clock to reclaim expired records. The quota
-//! measurements remain report-only.
+//! The executor uses local monotonic time for grant validity and renewal.
+//! The shard manager uses its own wall clock to reclaim expired grants. The
+//! scenario drives quota work on the faulted and control executors and reports
+//! latency without failing the run on quota recovery. The backward step can
+//! delay scheduled actions on the faulted executor.
 //!
 //! ### The choreography
 //!
 //! 1. **Warm up** the quota agents, the durable agents and the schedule
 //!    targets, so the skew lands on a live population.
 //! 2. **Select** the executor owning the largest share of the *quota* agents,
-//!    and name it for the workflow. Quota rather than anything else because that
-//!    is the population the fault can actually reach.
+//!    and name it for the workflow. Classify schedule targets against that
+//!    executor separately.
 //! 3. **Baseline** — mixed workload and registrations together, then a round of
 //!    clock probes that should read about zero on both sides. Those are archived
 //!    rather than judged, and they are what separates a broken probe from a
@@ -78,9 +73,7 @@ use tracing::{info, warn};
 /// Where in the fault window the clock probes are taken, as fractions of it.
 ///
 /// The median of three spread-out readings limits the effect of one slow
-/// invocation. The original spacing sampled several quota renewal cycles.
-/// The wall-clock probe still measures the step; holder renewal no longer
-/// responds to it.
+/// invocation. The probes measure the wall-clock offset, not quota renewal.
 const PROBE_FRACTIONS: [f64; 3] = [0.25, 0.5, 0.75];
 
 /// Where in the fault window the assignment is sampled, as a fraction of it.
@@ -218,8 +211,7 @@ pub async fn run(
 
     // ── Aim ─────────────────────────────────────────────────────────────────
     //
-    // Keep the quota population as the basis for choosing the target. This
-    // placement originally exercised the holder's wall-clock comparison.
+    // Choose the executor that owns the most quota agents.
     // Classify schedule targets against the executor selected here.
     let subject = split::quota_subject(&ctx);
     let split = match split::select(subject, deps, &quota_agents).await {
@@ -241,9 +233,7 @@ pub async fn run(
     };
     selection = Some(split.clone());
 
-    // Require quota agents on the control executor. Its activity could trigger
-    // manager reclaim during the old late-renewal window. The guard still
-    // verifies the placement even though skew no longer delays holder renewal.
+    // Require quota work on the control executor as well as on the faulted one.
     if split.elsewhere.is_empty() {
         warn!("S19: every quota agent landed on one executor, so nothing can contend for a lease");
         let records = history.snapshot();

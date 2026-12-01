@@ -14,49 +14,21 @@
 
 //! The clock-skew account.
 //!
-//! S19 moves one executor's wall clock back by half a minute and asks what
-//! breaks. Most of the answer is "nothing you can see", and the interesting
-//! work in this module is establishing *why* that is the honest answer rather
-//! than the answer of an experiment that was never wired up.
+//! S19 moves one executor's wall clock back by 30 seconds. This account checks
+//! the measured offset and reports quota latency on the faulted and control
+//! executors.
 //!
-//! ## Skew is invisible to anything that judges its own timestamps
+//! ## Which clocks the executor and shard manager use
 //!
-//! A clock that is uniformly wrong is undetectable from inside. Every
-//! comparison a skewed pod makes between two of its own readings gives the
-//! right answer, because the error cancels. Only a comparison between *its*
-//! clock and *someone else's* can go wrong, so those comparisons are the entire
-//! surface a skew can attack, and there are exactly two of them on this
-//! platform.
+//! The executor sets its grant deadline from the quota grant duration and the
+//! local monotonic send time of the successful RPC attempt. A wall-clock step
+//! does not change quota admission or renewal on the executor. The shard
+//! manager uses its own wall clock to reclaim expired grants. S19 requires
+//! quota agents on both executors so it has a faulted group and a control group.
 //!
-//! **The scheduler is not one of them.** An executor claims scheduled actions
-//! `WHERE shard_id = ANY(...) AND available_at_ms <= now`, and shard sets are
-//! disjoint, so two executors can never contend for one action however far
-//! apart their clocks are. There is no lease to lose and no double fire to
-//! produce: the owner simply fires late, by exactly the skew. That is why S19
-//! is aimed at the quota lease and not at the recurring schedules the ticket
-//! originally named.
-//!
-//! **The quota lease was the original target.** The shard manager used to mint
-//! `expires_at` on its own clock, and the executor compared it to its wall clock
-//! for renewal and expiry. S19 was designed to observe the epoch fence under
-//! that disagreement. The executor now counts the reply duration from its own
-//! monotonic send time for the successful RPC attempt. The shard manager still
-//! uses wall-clock expiry for reclaim.
-//!
-//! ## Historical rationale for a thirty-second backward skew
-//!
-//! With the old comparison, a `60s` lease and a `20s` renewal threshold gave the
-//! golem-dev executor 20 seconds of headroom. Moving its clock back 30 seconds
-//! made each renewal about ten seconds late by the shard manager's clock.
-//!
-//! Moving the clock forward instead made the executor renew early.
-//!
-//! ## Historical rationale for quota agents in the control group
-//!
-//! The original test design needed another executor to touch the same resource
-//! during the late renewal window. Otherwise, the skewed executor's late
-//! renewal could refresh its own lease before the shard manager reclaimed it.
-//! That is why S19 places quota agents on both executors.
+//! The scheduler uses the executor's wall clock to decide which actions are
+//! due and claims actions for its assigned shards. A backward offset can
+//! delay those claims without changing shard ownership.
 //!
 //! ## What can actually be measured, and by whom
 //!
@@ -92,9 +64,7 @@
 //!   target. A run whose fault was inert has measured nothing, and recording it
 //!   as a pass is the failure S2 was built to avoid.
 //! * [`SkewViolation::QuotaDidNotRecover`] — the quota stream did not return to
-//!   its own baseline once the clock was fixed. Reported, not failed, the same
-//!   way `relay::RelayViolation::RelayDidNotRecover` is. The comparison remains
-//!   in the report after removal of the holder's wall-clock check.
+//!   its own baseline once the clock was fixed. This finding is report-only.
 //!
 //! Duplicate execution and lost accepted work — the ticket's headline
 //! guarantees — are not checked here. They are checked by the exactly-once,

@@ -1405,61 +1405,63 @@ async fn priority_reflects_time_in_queue() {
 }
 
 #[test]
-async fn waiter_stays_queued_when_refill_is_imminent() {
-    let rid = test_resource_definition_id();
-    // Use a call counter to return different responses on successive renewals.
-    let call_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let call_count2 = call_count.clone();
-    let svc = GrpcQuotaService::new_inner(
-        Arc::new(
-            MockShardManager::new()
-                .with_acquire(Ok(bounded_lease_with_total(rid, 1, 0, 5)))
-                .with_renew_fn(move |_, _, _| {
-                    let n = call_count2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    if n == 0 {
-                        // First renewal: still insufficient, refill imminent.
-                        Ok(bounded_lease_with_total(rid, 2, 0, 5))
-                    } else {
-                        // Second renewal: capacity available.
-                        Ok(bounded_lease(rid, 3, 20))
-                    }
-                }),
-        ),
-        ExecutorEndpoint::without_advertised_ip(9093),
-        Duration::from_millis(200),
-        Duration::from_secs(60),
-    );
+fn waiter_stays_queued_when_refill_is_imminent() {
+    runtime_with_paused_time().block_on(async {
+        let rid = test_resource_definition_id();
+        // Use a call counter to return different responses on successive renewals.
+        let call_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let call_count2 = call_count.clone();
+        let svc = GrpcQuotaService::new_inner(
+            Arc::new(
+                MockShardManager::new()
+                    .with_acquire(Ok(bounded_lease_with_total(rid, 1, 0, 5)))
+                    .with_renew_fn(move |_, _, _| {
+                        let n = call_count2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if n == 0 {
+                            // First renewal: still insufficient, refill imminent.
+                            Ok(bounded_lease_with_total(rid, 2, 0, 5))
+                        } else {
+                            // Second renewal: capacity available.
+                            Ok(bounded_lease(rid, 3, 20))
+                        }
+                    }),
+            ),
+            ExecutorEndpoint::without_advertised_ip(9093),
+            Duration::from_millis(200),
+            Duration::from_secs(60),
+        );
 
-    let interest = svc
-        .acquire(test_env_id(), test_resource_name(), 100, 0, None)
-        .await;
+        let interest = svc
+            .acquire(test_env_id(), test_resource_name(), 100, 0, None)
+            .await;
 
-    // Prime the slot: acquire inserts a Lost placeholder; phase 4 of the
-    // first renew_all does the initial acquire_quota_lease.
-    svc.renew_all().await;
+        // Prime the slot: acquire inserts a Lost placeholder; phase 4 of the
+        // first renew_all does the initial acquire_quota_lease.
+        svc.renew_all().await;
 
-    let (tx, mut rx) = oneshot::channel::<WaiterOutcome>();
-    {
-        let key: ResourceKey = (interest.environment_id, interest.resource_name.clone());
-        let slot_mutex = svc.get_slot(&key).await.unwrap();
-        let mut slot = slot_mutex.inner.lock().await;
-        slot.waiters.push(Waiter::with_credit(10, 0, tx));
-    }
+        let (tx, mut rx) = oneshot::channel::<WaiterOutcome>();
+        {
+            let key: ResourceKey = (interest.environment_id, interest.resource_name.clone());
+            let slot_mutex = svc.get_slot(&key).await.unwrap();
+            let mut slot = slot_mutex.inner.lock().await;
+            slot.waiters.push(Waiter::with_credit(10, 0, tx));
+        }
 
-    // Second renewal (first with the waiter): total_available=5 < 10, refill imminent → stay queued.
-    svc.renew_all().await;
-    assert!(
-        rx.try_recv().is_err(),
-        "waiter should still be queued after first renewal"
-    );
+        // Second renewal (first with the waiter): total_available=5 < 10, refill imminent → stay queued.
+        svc.renew_all().await;
+        assert!(
+            rx.try_recv().is_err(),
+            "waiter should still be queued after first renewal"
+        );
 
-    // Second renewal brings 20 allocation — waiter is now served.
-    svc.renew_all().await;
-    let result = rx.try_recv().expect("waiter should have been resolved");
-    assert_matches!(
-        result,
-        WaiterOutcome::Granted(Reservation::Bounded { reserved: 10, .. })
-    );
+        // Second renewal brings 20 allocation — waiter is now served.
+        svc.renew_all().await;
+        let result = rx.try_recv().expect("waiter should have been resolved");
+        assert_matches!(
+            result,
+            WaiterOutcome::Granted(Reservation::Bounded { reserved: 10, .. })
+        );
+    });
 }
 
 #[test]

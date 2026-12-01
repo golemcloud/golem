@@ -38,11 +38,9 @@
 //!
 //! ### Why the comparison is across executors, not across time
 //!
-//! S19 compares the faulted pod's post-fault latency against its own baseline,
-//! because a clock skew's cost arrives and leaves with the fault. A DNS failure
-//! that reaches anything would not: the executor would be trying and failing to
-//! rebuild a connection, so the cost would be concurrent with the fault and
-//! nothing else in the run would move.
+//! S19 compares the faulted pod's post-fault quota latency with its own
+//! baseline. The DNS account also measures the cost during the fault, when
+//! the executor can fail to rebuild a connection.
 //!
 //! So the headline is the target group against the **control group in the same
 //! window**. Both halves are running the same workload against the same shard
@@ -71,9 +69,9 @@
 //! says the steady state is back. So the recovery reading stays on p50, and the
 //! post-fault p99 is reported as context rather than judged.
 //!
-//! [`crate::chaos::skew`] still reports p50 for both. The original rationale
-//! was that a wall-clock step shifted every holder renewal. Holder renewal
-//! now uses elapsed time, so the statistic no longer measures that effect.
+//! [`crate::chaos::skew`] reports quota p50 during and after the fault. The
+//! executor uses monotonic time for quota renewal, so this comparison reports
+//! quota latency, not the timing of renewals.
 //!
 //! Both are recorded rather than failed. What fails an S4 run lives elsewhere:
 //! the exactly-once oracle, and a shard assignment that moved.
