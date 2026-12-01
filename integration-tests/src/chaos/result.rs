@@ -163,10 +163,8 @@ pub struct ChaosResult {
     /// The reachability workload the run was configured with, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolation: Option<IsolationConfig>,
-    /// How the agents divided around the executor the fault was aimed at.
-    /// Present for S3, which cuts that executor off from worker-service, and
-    /// for S19, which moves its clock. This identifies the faulted and control
-    /// groups for S3's reachability report and S19's clock and quota reports.
+    /// The recorded placement of agents on the target executor and elsewhere,
+    /// if available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolation_selection: Option<PodSplit>,
     /// The revert workload the run was configured with, if any.

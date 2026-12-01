@@ -269,7 +269,7 @@ impl PodSplit {
     }
 }
 
-/// Which side of the kill an agent was on.
+/// An agent's placement relative to the executor selected for the fault.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Group {
@@ -426,12 +426,7 @@ pub async fn verify_ownership(
     Ok(())
 }
 
-/// The counters component's schedule targets, as S10 aims at them.
-/// One (stream, group, window) cell of a per-executor stream account.
-///
-/// Serialised into archived results as `skew.cells`, so the field names are
-/// load-bearing across runs that were written before this type had a second
-/// caller.
+/// A tally of operations for one stream, placement group, and time window.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StreamCell {

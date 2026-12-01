@@ -42,13 +42,14 @@
 //! check and the stamp use the skewed clock. This can hide the delay that
 //! the skew adds, even though the report still shows other delays.
 //!
-//! Two things do see it:
+//! The report checks the clock offset and can show delay at recovery:
 //!
-//! * **The oplog probe.** The driver knows when it made a call on its own
-//!   clock; the executor stamps the oplog entry that call produced. The
-//!   difference is the skew, straight, with no cancellation because the two
-//!   clocks belong to different machines. This is [`ClockProbe`], and it is
-//!   what proves the fault landed.
+//! * **The oplog probe.** Each [`ClockProbe`] subtracts the driver's time before
+//!   the call from the executor's oplog timestamp. This estimates the offset
+//!   relative to the driver and includes the elapsed time before the stamp.
+//!   The report uses readable fault-window probes. It subtracts the control
+//!   median from the faulted median and compares the difference with the
+//!   configured offset and tolerance. It uses zero for a missing control median.
 //! * **The recovery edge.** Actions still pending at clock correction can
 //!   fire with a corrected stamp, which can expose the delay.
 //!
@@ -421,10 +422,12 @@ fn findings(report: &SkewReport) -> Vec<SkewFinding> {
 /// Takes one clock reading against a quota agent.
 ///
 /// Reads the agent's last oplog index, notes the driver's clock, invokes the
-/// agent's `count` method, then reads the entries that invocation produced and
-/// takes the timestamp off the first of them. That timestamp was written by the
-/// executor that owns the agent, so the difference between it and the driver's
-/// reading is the difference between two machines' clocks and nothing else.
+/// agent's `count` method, then reads the first new oplog entry's timestamp.
+/// Subtracts the driver's reading from the executor's timestamp. The result
+/// estimates the offset relative to the driver and includes the elapsed time
+/// before the stamp. The report uses readable fault-window probes. It subtracts
+/// the control median from the faulted median and compares the difference with
+/// the configured offset and tolerance. It uses zero for a missing control median.
 ///
 /// `count` rather than `reserve_and_increment` on purpose. The probe must not
 /// appear in the operation history, and a reservation that did would leave the

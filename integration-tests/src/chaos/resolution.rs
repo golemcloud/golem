@@ -27,13 +27,12 @@
 //! resolving therefore reaches nothing: no re-resolution is attempted, so the
 //! SERVFAIL is never asked for.
 //!
-//! Like S19, S4 must distinguish no measured effect from an unapplied fault.
-//! The suite does that in two places: the workflow checks the fault on a
-//! throwaway pod before the run, and [`crate::chaos::split`] refuses a run whose
-//! quota population landed entirely on one executor. What this module owes the
-//! reader is the third part: it states the comparison it made on every run,
-//! including the ones with no findings, so a result that says nothing happened
-//! also says what it looked at.
+//! The DNS and S19 drivers require quota agents outside the target executor
+//! so they have a control group. That placement check does not verify the fault.
+//! The S4 suite describes a separate DNS fault preflight on a throwaway pod.
+//! S19 checks the measured clock offset against the configured offset and
+//! tolerance. This module reports the DNS comparison even when it finds no
+//! measured effect.
 //!
 //! ### Why the comparison is across executors, not across time
 //!
