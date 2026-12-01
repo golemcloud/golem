@@ -22,7 +22,7 @@ use super::account_usage::{
     AccountUsage, AdminResourceGrant, AdminResourceGrantChangeValue, AdminResourceGrantDimension,
     MonthlyUsageModeTransition, StorageResourceLimitValue,
 };
-use super::auth::Token;
+use super::auth::{AccountRole, Token};
 use super::caller::{AccountAuthentication, AccountPrincipal, Pair};
 use super::permission_share::PermissionShare;
 use super::plan::Plan;
@@ -137,6 +137,15 @@ fn person_of(entry: &Value) -> Result<Option<u64>, &'static str> {
     }
 }
 
+/// Whether the bridge leaves the account out of the export. 7.6 does not export the 1.6
+/// built-in plugin owner accounts, and their role carries no authority to convert, whatever
+/// their login evidence.
+fn excluded(entry: &Value) -> bool {
+    typed::<Account>(&entry["account"], "an account")
+        .roles
+        .contains(&AccountRole::BuiltinPluginOwner)
+}
+
 fn account_pair(golem_issuer: &str, account_id: Uuid) -> String {
     AccountPrincipal {
         issuer: golem_issuer.to_string(),
@@ -220,6 +229,7 @@ fn refusals(
     let plans = plans(vectors, extra_plans);
     let imported: BTreeSet<Uuid> = accounts
         .iter()
+        .filter(|entry| !excluded(entry))
         .map(|entry| uuid(&entry["account"]["id"]))
         .collect();
     let mut mapped_actors = vectors["actors"].as_object().unwrap().clone();
@@ -235,6 +245,9 @@ fn refusals(
         let account: Account = typed(&entry["account"], "an account");
         typed::<AccountUsage>(&entry["usage"], "usage");
         typed_list::<Token>(&entry["tokens"], "a token");
+        if excluded(entry) {
+            continue;
+        }
         let id = account.id.0;
         if !ids.insert(id) {
             refuse("duplicateMapping");
@@ -381,13 +394,34 @@ fn imports_map_accounts_people_and_evidence() {
     let actors = vectors["actors"].as_object().unwrap();
     for case in list(&vectors["imports"], "imports") {
         let name = text(&case["name"], "name");
-        let accounts = list(&case["accounts"], "accounts");
+        let all_accounts = list(&case["accounts"], "accounts");
         let expected = list(&case["expected"], "expected");
         assert!(
-            refusals(&vectors, accounts, &[], &json!({})).is_empty(),
+            refusals(&vectors, all_accounts, &[], &json!({})).is_empty(),
             "{name}"
         );
+        let (left_out, accounts): (Vec<&Value>, Vec<&Value>) =
+            all_accounts.iter().partition(|entry| excluded(entry));
         assert_eq!(accounts.len(), expected.len(), "{name}");
+
+        // An excluded account gets no path, pair, person, card or plan, and its tokens are
+        // dropped with it.
+        let excluded_expected = list(&case["excluded"], "excluded");
+        assert_eq!(left_out.len(), excluded_expected.len(), "{name}");
+        for (entry, expected) in left_out.iter().zip(excluded_expected) {
+            assert!(entry["segment"].is_null(), "{name}");
+            assert_eq!(
+                uuid(&expected["accountId"]),
+                uuid(&entry["account"]["id"]),
+                "{name}"
+            );
+            assert_eq!(expected["reason"], "builtinPluginOwner", "{name}");
+            let tokens: Vec<&Value> = list(&entry["tokens"], "tokens")
+                .iter()
+                .map(|token| &token["id"])
+                .collect();
+            assert_eq!(expected["droppedTokens"], json!(tokens), "{name}");
+        }
         let plans = plans(&vectors, &[]);
         let path_of: BTreeMap<Uuid, String> = accounts
             .iter()
@@ -583,10 +617,18 @@ fn the_import_vectors_cover_one_person_with_two_accounts() {
 
 /// The vectors hold both outcomes: an account with a valid GitHub mapping, whose person gets
 /// the root-management card, and an account whose export proves it has no login, which gets no
-/// person, no person-held card and no grant beyond its own.
+/// person, no person-held card and no grant beyond its own. A built-in plugin owner with the
+/// same proven absence of a login is excluded instead, so the role decides, not the login.
 #[test]
 fn the_import_vectors_cover_both_person_outcomes() {
     let vectors = vectors();
+    let no_login: Vec<&Value> = list(&vectors["imports"], "imports")
+        .iter()
+        .flat_map(|import| list(&import["accounts"], "accounts"))
+        .filter(|entry| person_of(entry) == Ok(None))
+        .collect();
+    let kept = no_login.iter().filter(|entry| !excluded(entry)).count();
+    assert!(kept > 0 && kept < no_login.len());
     let accounts: Vec<&Value> = list(&vectors["imports"], "imports")
         .iter()
         .flat_map(|import| list(&import["expected"], "expected"))

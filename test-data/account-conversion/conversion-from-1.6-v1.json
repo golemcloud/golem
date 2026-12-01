@@ -676,10 +676,11 @@
             }
           ]
         }
-      ]
+      ],
+      "excluded": []
     },
     {
-      "name": "an account whose export proves it has no external login",
+      "name": "an account whose export proves it has no external login, beside a built-in plugin owner without one",
       "accounts": [
         {
           "account": {
@@ -725,6 +726,53 @@
             }
           ],
           "shares": []
+        },
+        {
+          "account": {
+            "id": "9f0a1b2c-3d4e-4f5a-8b6c-7d8e9f0a1b2c",
+            "revision": 1,
+            "name": "Golem Plugins",
+            "email": "plugins@golem.example",
+            "planId": "0b7c2d4e-5f60-4a71-8b92-c3d4e5f60718",
+            "roles": [
+              "builtin-plugin-owner"
+            ],
+            "accountRootCardId": "0a1b2c3d-4e5f-4a6b-9c7d-8e9f0a1b2c3d"
+          },
+          "segment": null,
+          "loginMappings": [],
+          "monthlyUsageMode": "hardLimit",
+          "modeHistory": [],
+          "usage": {
+            "accountId": "9f0a1b2c-3d4e-4f5a-8b6c-7d8e9f0a1b2c",
+            "usage": {
+              "period": {
+                "year": 2026,
+                "month": 11
+              },
+              "asOf": "2026-11-20T06:15:00Z",
+              "computeGcu": 3.5,
+              "memoryGbSeconds": 120,
+              "durableStorageGbMonth": 0.0,
+              "ephemeralStorageGbMonth": 0.0,
+              "metering": {
+                "compute": "enabled",
+                "memory": "enabled",
+                "durableStorage": "enabled",
+                "ephemeralStorage": "enabled"
+              }
+            }
+          },
+          "adminGrants": [],
+          "tokens": [
+            {
+              "id": "1b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e",
+              "accountId": "9f0a1b2c-3d4e-4f5a-8b6c-7d8e9f0a1b2c",
+              "createdAt": "2026-01-01T00:00:00Z",
+              "expiresAt": "2036-01-01T00:00:00Z"
+            }
+          ],
+          "shares": []
         }
       ],
       "expected": [
@@ -766,6 +814,15 @@
             }
           ],
           "shares": []
+        }
+      ],
+      "excluded": [
+        {
+          "accountId": "9f0a1b2c-3d4e-4f5a-8b6c-7d8e9f0a1b2c",
+          "reason": "builtinPluginOwner",
+          "droppedTokens": [
+            "1b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e"
+          ]
         }
       ]
     }

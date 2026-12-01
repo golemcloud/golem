@@ -17,8 +17,8 @@ Every expected value is written by hand from the map below, not computed from th
   its name, its storage availability and one typed declaration per dimension.
 - `imports`: sets of 1.6 accounts, each with its approved `segment`, its
   `loginMappings` (the account's exported 1.6 `oauth2_tokens` rows), its monthly usage mode and mode history, its current-period usage, its
-  overrides (`adminGrants`), its tokens without secrets and its shares, and the 2.0 result for
-  each account.
+  overrides (`adminGrants`), its tokens without secrets and its shares, the 2.0 result for
+  each imported account in `expected`, and each account the bridge leaves out in `excluded`.
 Every 1.6 record (account, plan, usage, mode transition, override, token and share) is exactly
 in the JSON form of its typed model in `golem-common`, which 1.6 and 2.0 share; the tests read
 each one as that type and write it back.
@@ -33,6 +33,7 @@ Dimension names in the output are the names of the 2.0 plan dimensions, such as
 
 | 1.6 input | 2.0 result |
 |---|---|
+| Built-in plugin owner (role `builtin-plugin-owner`) | Not exported (7.6 Accounts and identity). It gets no segment, path, account pair, person, card or plan, and its tokens are dropped. The role carries no authority to convert. An ordinary account with the same proven absence of a login is still imported. Its applications, environments and agents, and the grants that name its plugins, are not in these vectors. |
 | Account | A direct child of `/` at `/<segment>`, depth 1, with the same account ID. The segment comes from the approved list, never from the old name. |
 | Account name | The display name, unchanged. |
 | Email | Nothing. An email is not identity. |
