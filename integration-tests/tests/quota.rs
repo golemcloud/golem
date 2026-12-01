@@ -109,20 +109,11 @@ pub(crate) async fn wait_for_http_request_count(
     }
 }
 
-macro_rules! quota_reservation_test {
-    ($($case:item)*) => {
-        $(
-            #[test]
-            #[tracing::instrument]
-            #[timeout("4m")]
-            $case
-        )*
-    };
-}
-
-quota_reservation_test! {
 /// Reserve `amount` units and commit the exact amount back.  The agent should
 /// return the reserved and committed amounts as a record.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
 async fn reserve_and_commit_succeeds(
     deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
@@ -144,8 +135,9 @@ async fn reserve_and_commit_succeeds(
     let component = user
         .component(&env.id, "golem_it_host_api_tests_release")
         .name("golem-it:host-api-tests")
-        .store_and_start_agent(agent_id.clone())
+        .store()
         .await?;
+    user.start_agent(&component.id, agent_id.clone()).await?;
 
     let result = user
         .invoke_and_await_agent(
@@ -167,6 +159,9 @@ async fn reserve_and_commit_succeeds(
     Ok(())
 }
 
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
 async fn metered_agent_keeps_capacity_across_bounded_batch_renewals(
     deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
@@ -180,8 +175,9 @@ async fn metered_agent_keeps_capacity_across_bounded_batch_renewals(
     let component = user
         .component(&env.id, "golem_it_host_api_tests_release")
         .name("golem-it:host-api-tests")
-        .store_and_start_agent(agent_id.clone())
+        .store()
         .await?;
+    user.start_agent(&component.id, agent_id.clone()).await?;
 
     // The shard manager grants a baseline of 50. After the executor spends 40,
     // it must renew to reserve 35. The shard manager grants 52 on that renewal.
@@ -203,7 +199,6 @@ async fn metered_agent_keeps_capacity_across_bounded_batch_renewals(
         "the metered agent must commit 97 units across renewals, then refuse 4 more"
     );
     Ok(())
-}
 }
 
 /// Reserve `amount` and commit less than reserved.  The unused capacity should
