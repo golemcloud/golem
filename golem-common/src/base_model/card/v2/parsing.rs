@@ -14,7 +14,7 @@
 
 use super::{Grant, OwnerPattern, ResourcePattern};
 use crate::base_model::authority::Class;
-use crate::base_model::caller::Pair;
+use crate::base_model::caller::read_string;
 use std::collections::BTreeMap;
 use std::str::FromStr;
 
@@ -83,12 +83,9 @@ pub(super) fn split_at_top_level(
     Ok(None)
 }
 
-/// Uses the caller pair parser for the canonical JSON string rules.
+/// Reads a quoted string with the same canonical JSON string rules as a pair.
 pub(super) fn quoted_text(text: &str) -> Result<String, ParseError> {
-    format!("({text},\"\")")
-        .parse::<Pair>()
-        .map(|pair| pair.issuer)
-        .map_err(|_| ParseError::InvalidPair)
+    read_string(text).map_err(|_| ParseError::InvalidPair)
 }
 
 impl FromStr for Grant {

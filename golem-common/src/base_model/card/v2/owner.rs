@@ -12,11 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::parsing::quoted_text;
 use super::{CardId, ParseError};
 use crate::base_model::account_path::AccountPath;
 use crate::base_model::agent::AgentTypeName;
 use crate::base_model::application::ApplicationName;
 use crate::base_model::authority::{Class, EntityIdText};
+use crate::base_model::caller::write_string;
 use crate::base_model::environment::EnvironmentName;
 use crate::base_model::tool::ToolName;
 use crate::base_model::{AgentFingerprint, AgentId, OplogIndex, PromiseId};
@@ -163,7 +165,7 @@ impl FromStr for OwnerPattern {
             .strip_prefix("{ field: ")
             .and_then(|t| t.strip_suffix(" }"))
         {
-            let path = super::parsing::quoted_text(field)?;
+            let path = quoted_text(field)?;
             if path.split('.').any(|s| {
                 s.is_empty()
                     || !s.bytes().enumerate().all(|(i, c)| {
@@ -306,11 +308,11 @@ impl Display for OwnerPattern {
                 environment,
                 tool_name,
             } => write!(f, "{environment}/{tool_name}"),
-            Self::ToolField(path) => write!(
-                f,
-                "{{ field: {} }}",
-                serde_json::to_string(&path.join(".")).map_err(|_| std::fmt::Error)?
-            ),
+            Self::ToolField(path) => {
+                f.write_str("{ field: ")?;
+                write_string(f, &path.join("."))?;
+                f.write_str(" }")
+            }
             Self::ToolSelf => f.write_str("{ self }"),
             Self::Entity(id) => f.write_str(&id.0),
         }

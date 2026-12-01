@@ -15,7 +15,7 @@
 use super::{CardId, OwnerPattern, ParseError, Recipient};
 use crate::base_model::authority::{Class, Verb};
 use crate::base_model::caller::Pair;
-use crate::base_model::card::ResourcePattern as ParseResource;
+use crate::base_model::card::ResourcePattern as _;
 use crate::base_model::card::rendering::RenderFragment;
 use crate::base_model::card::{
     BlobResourcePattern, FilesystemResourcePattern, KvResourcePattern, NetworkResourcePattern,

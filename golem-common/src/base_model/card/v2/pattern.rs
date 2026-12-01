@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::parsing::{quoted_text, split_at_top_level};
 use super::{OwnerPattern, ParseError};
-use crate::base_model::caller::Pair;
+use crate::base_model::caller::write_string;
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 
@@ -29,7 +30,7 @@ impl FromStr for PairPart {
         if text == "*" {
             return Ok(Self::Star);
         }
-        let value = super::parsing::quoted_text(text)?;
+        let value = quoted_text(text)?;
         if value.contains('*') {
             return Err(ParseError::QuotedWildcard);
         }
@@ -41,10 +42,7 @@ impl Display for PairPart {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Star => f.write_str("*"),
-            Self::Text(text) => {
-                let pair = Pair::new(text, "").to_string();
-                f.write_str(&pair[1..pair.len() - 4])
-            }
+            Self::Text(text) => write_string(f, text),
         }
     }
 }
@@ -64,8 +62,7 @@ impl FromStr for PairPattern {
             .strip_prefix('(')
             .and_then(|s| s.strip_suffix(')'))
             .ok_or(ParseError::InvalidPair)?;
-        let (issuer, subject) =
-            super::parsing::split_at_top_level(inner, ',')?.ok_or(ParseError::InvalidPair)?;
+        let (issuer, subject) = split_at_top_level(inner, ',')?.ok_or(ParseError::InvalidPair)?;
         Ok(Self {
             issuer: issuer.parse()?,
             subject: subject.parse()?,
@@ -128,7 +125,7 @@ impl FromStr for Recipient {
             Some(inner) => {
                 let mut patterns = Vec::new();
                 let mut rest = inner;
-                while let Some((part, tail)) = super::parsing::split_at_top_level(rest, ',')? {
+                while let Some((part, tail)) = split_at_top_level(rest, ',')? {
                     patterns.push(part.trim().parse()?);
                     rest = tail;
                 }
