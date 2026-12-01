@@ -325,7 +325,9 @@ fn lock_receive_starts(
             }
             PublicOplogEntry::Cancelled(_)
             | PublicOplogEntry::CompletionDiscarded(_)
-            | PublicOplogEntry::Jump(_) => anyhow::bail!("unexpected terminal/jump: {entry:?}"),
+            | PublicOplogEntry::Revert(_) => {
+                anyhow::bail!("unexpected terminal or revert: {entry:?}")
+            }
             _ => {}
         }
     }

@@ -720,6 +720,13 @@ impl WorkerService for Handler {
         unimplemented("CancelInvocation")
     }
 
+    async fn invocation_handle(
+        &self,
+        _request: Request<executor::InvocationHandleRequest>,
+    ) -> Result<Response<executor::InvocationHandleResponse>, Status> {
+        unimplemented("InvocationHandle")
+    }
+
     async fn control_durable_stream_attachment(
         &self,
         _request: Request<DurableStreamAttachmentControlRequest>,

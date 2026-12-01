@@ -8,9 +8,9 @@
 
 use super::*;
 use crate::panic_watch::{panics_naming, watch_panics_naming};
+use golem_common::model::AgentInvocation;
 use golem_common::model::component::ComponentId;
 use golem_common::model::oplog::{AgentError, OplogEntry};
-use golem_common::model::{AgentInvocation, ScheduleId};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_worker_executor::services::component::ComponentService;
 use golem_worker_executor::services::rpc::Rpc;
@@ -33,11 +33,6 @@ inherit_test_dep!(
     #[tagged_as("host_api_tests")]
     PrecompiledComponent
 );
-
-/// How a trap of the caller renders the `RpcError::NotFound` of a schedule to a deleted child.
-const WORKER_NOT_FOUND: &str = "Not found: Worker";
-/// How a trap of the caller renders the deletion refusal of a schedule to a child being deleted.
-const WORKER_BEING_DELETED: &str = "Remote agent error: Invalid input: Worker is being deleted";
 
 struct GateBeforeStage {
     target: OwnedAgentId,
@@ -176,7 +171,7 @@ impl RpcDecorator for GatedSchedule {
         scheduled_at: jiff::Timestamp,
         self_agent_id: &golem_common::model::AgentId,
         auth_ctx: &AuthCtx,
-    ) -> Result<ScheduleId, RpcError> {
+    ) -> Result<(), RpcError> {
         let is_target = self.gate.target_agent.lock().unwrap().as_ref() == Some(owned_agent_id);
         if is_target && self.gate.armed.swap(false, Ordering::AcqRel) {
             self.gate.entered.add_permits(1);
@@ -331,26 +326,27 @@ struct GatedDeletionAnswers {
     panics: Vec<String>,
 }
 
-// A failed schedule through the kept handle traps the caller, so the caller's invocation fails
-// with `refusal`. Resolving the cached generation does not panic on its stopped state actor,
-// which aborts an executor built with panic = "abort".
-fn assert_schedule_refused_without_a_panic(answers: &GatedDeletionAnswers, refusal: &str) {
+// A failed schedule through the kept handle returns its error to the guest, as the other calls
+// do, so the answers include the schedule. Resolving the cached generation does not panic on its
+// stopped state actor, which aborts an executor built with panic = "abort".
+fn kept_answers_without_a_panic(
+    answers: GatedDeletionAnswers,
+) -> Vec<(String, Result<(), String>)> {
     assert!(
         answers.panics.is_empty(),
-        "the kept schedule must not panic on the stopped state actor: {:#?}",
+        "the kept calls must not panic on the stopped state actor: {:#?}",
         answers.panics
     );
-    let Err(error) = &answers.schedule else {
-        panic!(
-            "the kept schedule must fail the caller's invocation: {:?}",
-            answers.schedule
-        );
+    let schedule = match answers.schedule {
+        Ok(schedule) => schedule,
+        Err(error) => panic!(
+            "the kept schedule must not fail the caller's invocation: {error:#}; calls: {:?}",
+            answers.calls
+        ),
     };
-    assert_worker_error!(
-        error,
-        WorkerExecutorError::InvocationFailed { error, .. } if error.message().contains(refusal),
-        "the kept schedule must fail the caller's invocation with {refusal:?}"
-    );
+    let mut calls = answers.calls;
+    calls.push(("kept_agent_rpc_schedule_result".to_string(), schedule));
+    calls
 }
 
 #[test]
@@ -373,8 +369,7 @@ async fn kept_handle_to_a_child_whose_durable_state_is_removed_is_not_found(
         "removed",
     )
     .await?;
-    assert_schedule_refused_without_a_panic(&results, WORKER_NOT_FOUND);
-    for (method, result) in results.calls {
+    for (method, result) in kept_answers_without_a_panic(results) {
         assert!(
             is_rpc_not_found(&result),
             "{method} through a handle to a child whose durable state is removed must fail as \
@@ -404,8 +399,7 @@ async fn kept_handle_to_a_child_being_deleted_is_refused(
         "running",
     )
     .await?;
-    assert_schedule_refused_without_a_panic(&results, WORKER_BEING_DELETED);
-    assert_refused_as_being_deleted(results.calls);
+    assert_refused_as_being_deleted(kept_answers_without_a_panic(results));
     Ok(())
 }
 
@@ -429,7 +423,19 @@ async fn kept_handle_to_a_child_whose_deletion_failed_is_refused(
         "failed",
     )
     .await?;
-    assert_schedule_refused_without_a_panic(&results, WORKER_BEING_DELETED);
+    // The schedule answers the failed deletion with a retryable error, which traps the caller's
+    // invocation instead of reaching the guest.
+    assert!(
+        results.panics.is_empty(),
+        "the kept calls must not panic on the stopped state actor: {:#?}",
+        results.panics
+    );
+    assert!(
+        matches!(&results.schedule, Err(error)
+            if format!("{error:#}").contains("the agent's failed deletion blocks the request; try again")),
+        "the kept schedule must fail the caller's invocation with the failed-deletion refusal: {:?}",
+        results.schedule
+    );
     assert_refused_as_being_deleted(results.calls);
     Ok(())
 }
@@ -638,9 +644,9 @@ async fn kept_handle_schedule_overtaken_by_the_deletion_is_not_found_without_a_p
 ) -> anyhow::Result<()> {
     // The deletion removes the child's durable state and stops its state actor while the schedule
     // is held before it acquires the child, which the cache still holds. The schedule then reads
-    // the status of the stopped state actor. A failed schedule traps the caller, so every attempt the caller makes must fail
-    // as not found, as the pinned calls do above, and none with an internal error from the
-    // stopped state actor.
+    // the status of the stopped state actor. The schedule returns its error to the guest, as the
+    // pinned calls do above: not found, not an internal error from the stopped state actor, and
+    // without failing the caller's invocation.
     let answers = pinned_call_racing_deletion(
         last_unique_id,
         deps,
@@ -651,26 +657,14 @@ async fn kept_handle_schedule_overtaken_by_the_deletion_is_not_found_without_a_p
     )
     .await?;
     assert!(answers.panics.is_empty(), "{:#?}", answers.panics);
-    let Err(error) = &answers.result else {
-        panic!(
-            "the caller's invocation must fail as not found: {:?}",
-            answers.result
-        );
-    };
-    assert_worker_error!(
-        error,
-        WorkerExecutorError::InvocationFailed { error, .. }
-            if error.message().contains(WORKER_NOT_FOUND),
-        "the caller's invocation must fail as not found"
+    assert!(
+        matches!(&answers.result, Ok(result) if is_rpc_not_found(result)),
+        "the pinned schedule overtaken by the deletion must fail as not found: {:?}",
+        answers.result
     );
     assert!(
-        !answers.caller_errors.is_empty()
-            && answers.caller_errors.iter().all(|error| matches!(
-                error,
-                AgentError::Unknown(message) if message.contains(WORKER_NOT_FOUND)
-            )),
-        "every attempt of the pinned schedule overtaken by the deletion must fail as not found: \
-         {:#?}",
+        answers.caller_errors.is_empty(),
+        "a schedule refused as not found must not fail an attempt of the caller: {:#?}",
         answers.caller_errors
     );
     Ok(())

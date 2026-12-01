@@ -97,12 +97,11 @@ use golem_service_base::model::mcp_import::McpImportObservation;
 use golem_test_framework::dsl::{CALL_TIMEOUT, SETTLE_TIMEOUT, TestDsl, spin_until, within};
 use golem_test_framework::oplog::OplogShape;
 use golem_worker_executor::durable_host::tool::{
-    ToolAttachmentModeMetadata, ToolBodyAdmissionMetadata, ToolOperationLaneMetadata,
-    ToolOperationMetadata, ToolOperationWinnerMetadata, ToolOwnerFailureMetadata,
+    ToolAttachmentModeMetadata, ToolBodyAdmissionMetadata, ToolOperationMetadata,
+    ToolOperationWinnerMetadata, ToolOwnerFailureMetadata,
 };
 use golem_worker_executor::services::component::ComponentService;
 use golem_worker_executor::services::environment_state::EnvironmentStateService;
-use golem_worker_executor::worker::owner_lane::OwnerInvocationId;
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::id_target;
@@ -142,6 +141,7 @@ mod completed_reconstruction;
 mod dropped_waits;
 mod durable_entity_blob;
 mod external_tool_stdio;
+mod file_locks;
 mod git_clocks_and_web_fetch;
 mod gol40_k1_audit_acceptance;
 mod held_http_crash_recovery;

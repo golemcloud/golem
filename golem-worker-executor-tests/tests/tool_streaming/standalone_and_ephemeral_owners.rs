@@ -88,8 +88,7 @@ async fn tool_guest_invocation_id_names_its_public_owner_and_can_call_an_agent(
     let fingerprint = executor.get_worker_metadata(&hosted).await?.fingerprint;
     for standalone in [true, false] {
         let key = IdempotencyKey::fresh();
-        let request_key =
-            InvocationRequestKey::external(executor.auth_ctx().idempotency_scope(), Some(&key));
+        let request_key = InvocationRequestKey::external(executor.idempotency_scope(), Some(&key));
         let call = executor.standalone_tool(
             &component,
             type_id,
@@ -247,6 +246,42 @@ async fn standalone_tool_owner_converges_and_recovers_without_repeating_effects(
                 Some(WorkerExecutorError::NotAnAgent { .. })
             ),
             "{error:#}"
+        );
+    }
+    // The owner's address is agent-shaped, but an invocation handle refuses it once the
+    // loaded owner shows a standalone tool, and a cancel withdraws nothing.
+    let handle_caller = callers::tool_principal(owned.environment_id, "streaming");
+    for operation in [
+        golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation::Status,
+        golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation::Await,
+        golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation::Cancel,
+    ] {
+        let result = executor
+            .client
+            .clone()
+            .invocation_handle(
+                golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleRequest {
+                    agent_id: Some(owned.agent_id.into()),
+                    environment_id: Some(owned.environment_id.into()),
+                    invocation_id: Some(call.invocation_id.0.into()),
+                    caller: Some(Caller::entry(handle_caller.clone()).into()),
+                    auth_ctx: Some(golem_service_base::model::auth::AuthCtx::System.into()),
+                    operation: operation as i32,
+                },
+            )
+            .await?
+            .into_inner()
+            .result;
+        assert!(
+            matches!(
+                &result,
+                Some(golem_api_grpc::proto::golem::workerexecutor::v1::invocation_handle_response::Result::Failure(error))
+                    if matches!(
+                        error.error,
+                        Some(golem_api_grpc::proto::golem::worker::v1::worker_execution_error::Error::InvalidRequest(_))
+                    )
+            ),
+            "{operation:?}: {result:?}"
         );
     }
     assert_eq!(

@@ -105,7 +105,7 @@ async fn short_body_timeout_service(
     RestartableWorkerService::start_with_env_vars(
         &context.http.user.deps,
         vec![(
-            "GOLEM__HTTP_SESSION__REQUEST_BODY_IDLE_TIMEOUT".into(),
+            "GOLEM_ADVANCED__WORKER_SERVICE__HTTP_SESSION__REQUEST_BODY_IDLE_TIMEOUT".into(),
             "2s".into(),
         )],
     )

@@ -167,11 +167,7 @@ async fn start_external_tool_command(
                     expected_deployment_revision: None,
                 }),
                 request_key: Some(
-                    InvocationRequestKey::external(
-                        executor.auth_ctx().idempotency_scope(),
-                        Some(&key),
-                    )
-                    .into(),
+                    InvocationRequestKey::external(executor.idempotency_scope(), Some(&key)).into(),
                 ),
                 ..Default::default()
             })),
@@ -356,8 +352,7 @@ async fn start_an_agent_with_the_streaming_tool(
     let fixture =
         RustProviderFixture::start(deps, last_unique_id, provider, caller, overrides).await?;
     let mut deployment = fixture.provider_deployment();
-    // The tool may use the files of the agent, as bash may. Only a call from outside gives such
-    // a tool a live stdin: an agent's call hands the stdin over when it has ended.
+    // The tool may use the files of the agent, as bash may.
     set_tool_filesystem_access(&mut deployment, "streaming", ToolFilesystemAccess::Allowed);
     fixture.deploy(deployment);
     let worker_id = fixture
@@ -511,8 +506,9 @@ async fn stdin_cancel_reaches_a_tool_that_waits_on_a_long_clock(
         },
     )
     .await?;
-    // A client's open stdin keeps the owner in memory, so the cancel reaches a tool that was
-    // never unloaded.
+    // A wait on external input is passive, so the owner of a tool that waits on its stdin and a
+    // long clock suspends. The cancel then wakes the owner, and the replayed body must see it
+    // where the live body would: after the clock's recorded calls.
     let owned = OwnedAgentId::new(
         call.agent.context.default_environment_id,
         &call.agent.worker_id.agent_id,
@@ -521,34 +517,33 @@ async fn stdin_cancel_reaches_a_tool_that_waits_on_a_long_clock(
         .agent
         .executor
         .instance_load_count(&call.agent.worker_id.agent_id);
-    let held_open = std::time::Instant::now();
-    while held_open.elapsed() < Duration::from_secs(3) {
-        assert!(
-            call.agent.executor.worker_is_loaded(&owned).await,
-            "the owner was unloaded while a client held the stdin of its tool call open"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(
-        call.agent
-            .executor
-            .get_oplog(&owned, OplogIndex::INITIAL)
-            .await?
-            .iter()
-            .all(|entry| !matches!(entry.entry, PublicOplogEntry::Suspend(_))),
-        "the owner was suspended while a client held the stdin of its tool call open"
-    );
+    within(
+        Duration::from_secs(15),
+        "the owner to suspend and unload",
+        async {
+            call.agent
+                .executor
+                .wait_for_status(&owned, AgentStatus::Suspended, Duration::from_secs(10))
+                .await?;
+            while call.agent.executor.worker_is_loaded(&owned).await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok::<(), anyhow::Error>(())
+        },
+    )
+    .await??;
     let ended = close_the_stdin_of_an_external_tool_call(call, StdinClose::Cancel).await?;
     assert_eq!(
         ended.stdout_after_marker,
         "stdin-failed:ByteStreamFailure::Failed(\"stream producer cancelled\")"
     );
-    assert_eq!(
+    assert!(
         ended
             .agent
             .executor
-            .instance_load_count(&ended.agent.worker_id.agent_id),
-        loads
+            .instance_load_count(&ended.agent.worker_id.agent_id)
+            > loads,
+        "the cancel did not reconstruct the suspended owner"
     );
     Ok(())
 }

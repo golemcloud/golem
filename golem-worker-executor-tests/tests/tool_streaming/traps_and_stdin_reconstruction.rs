@@ -63,10 +63,6 @@ const OPLOG_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const LARGE_OUTPUT_CHUNKS: usize = 512;
 /// The tool attachment capacity of the unread stdin and piped output tests.
 const UNREAD_STDIN_CAPACITY: u32 = 64;
-/// The observation of a read that the owner's own guest made, outside any entity.
-const PRIMARY_GUEST_READ: StreamConsumerObservation = StreamConsumerObservation::Guest {
-    parent_start_index: None,
-};
 
 /// What the gated HTTP handler shares: a barrier that holds each upload after its first chunk
 /// until both uploads have it, and the channels that report, by tag, the first chunk and the
@@ -261,11 +257,22 @@ fn tool_attachment_reads(oplog: &[PublicOplogEntryWithIndex]) -> Vec<AttachmentR
         .collect()
 }
 
+/// Whether `observation` is a read that the owner's own guest made, outside any entity.
+fn is_primary_guest_read(observation: &StreamConsumerObservation) -> bool {
+    matches!(
+        observation,
+        StreamConsumerObservation::Guest {
+            parent_start_index: None,
+            ..
+        }
+    )
+}
+
 /// The reads of `oplog` that the owner's own guest made, outside any entity.
 fn primary_reads(oplog: &[PublicOplogEntryWithIndex]) -> Vec<AttachmentRead> {
     tool_attachment_reads(oplog)
         .into_iter()
-        .filter(|read| read.observation.observation == PRIMARY_GUEST_READ)
+        .filter(|read| is_primary_guest_read(&read.observation.observation))
         .collect()
 }
 
@@ -755,12 +762,7 @@ async fn check_nested_and_capable_cohorts(
     );
 
     let capable_modes: Vec<String> = executor
-        .invoke_and_await_agent(
-            &fixture.caller,
-            &agent.key,
-            "capable_modes_and_cohorts",
-            data_value!(),
-        )
+        .invoke_and_await_agent(&fixture.caller, &agent.key, "capable_modes", data_value!())
         .await?
         .into_typed()?;
     assert_eq!(
@@ -768,17 +770,22 @@ async fn check_nested_and_capable_cohorts(
         [
             "synchronous",
             "reverse-synchronous",
-            "reverse-result-cohort",
-            "parent-end-async",
-            "parent-end-no-body",
-            "parent-end-fire-and-forget",
+            "out-of-start-order",
+            "dropped-async",
+            "cancelled-before-input-end",
+            "fire-and-forget",
         ]
     );
-    assert_eq!(
-        executor
-            .get_file_contents(worker, "/capable-order.log")
-            .await?,
-        b"R1R2S1S2P1P2".as_slice()
+    // The dropped asynchronous call and the fire-and-forget call run at once, in either order.
+    let capable_order = executor
+        .get_file_contents(worker, "/capable-order.log")
+        .await?
+        .to_vec();
+    assert!(
+        [b"R1R2S2S1P1P2".as_slice(), b"R1R2S2S1P2P1".as_slice()]
+            .contains(&capable_order.as_slice()),
+        "unexpected capable execution order {:?}",
+        String::from_utf8_lossy(&capable_order)
     );
     for (path, expected) in [
         ("/capable-sync.bin", b"sync".as_slice()),
@@ -786,17 +793,17 @@ async fn check_nested_and_capable_cohorts(
         ("/capable-r2.bin", b"reverse-second".as_slice()),
         ("/capable-s1.bin", b"first".as_slice()),
         ("/capable-s2.bin", b"second".as_slice()),
-        ("/capable-parent-async.bin", b"parent-async".as_slice()),
-        ("/capable-parent-fire.bin", b"parent-fire".as_slice()),
+        ("/capable-dropped-async.bin", b"dropped-async".as_slice()),
+        ("/capable-fire.bin", b"fire".as_slice()),
     ] {
         assert_eq!(executor.get_file_contents(worker, path).await?, expected);
     }
     assert!(
         executor
-            .get_file_contents(worker, "/capable-parent-no-body.bin")
+            .get_file_contents(worker, "/capable-cancelled.bin")
             .await
             .is_err(),
-        "cancelled no-body parent cohort member must never execute"
+        "a call cancelled before its input ends must not finish its body"
     );
 
     let nested_lane_input = b"nested-lane-inheritance".to_vec();
@@ -824,11 +831,13 @@ async fn check_nested_and_capable_cohorts(
             nested_lane_input
         );
     }
+    let mut nested_order = capable_order.clone();
+    nested_order.extend_from_slice(b"NO");
     assert_eq!(
         executor
             .get_file_contents(worker, "/capable-order.log")
             .await?,
-        b"R1R2S1S2P1P2NO".as_slice()
+        nested_order
     );
     Ok(())
 }
@@ -1371,7 +1380,6 @@ async fn run_tool_trap_isolation_case(
     );
     if let Some(active) = executor.active_entity_metadata(&worker_id).await {
         assert!(active.tool_operations.operations.is_empty());
-        assert!(active.lane.holder.is_none());
     }
     effect_server.abort();
 
@@ -1472,7 +1480,6 @@ async fn guest_trap_preserves_a_blocked_same_tool_sibling_and_drains_cleanup(
             let active = executor.active_entity_metadata(&worker_id).await;
             if active.as_ref().is_none_or(|active| {
                 active.tool_operations.operations.is_empty()
-                    && active.lane.holder.is_none()
                     && active.lane.active_invocation_count == 0
                     && active.slots.iter().all(|slot| slot.invocations.is_empty())
             }) {
@@ -2565,7 +2572,8 @@ async fn unread_stdin_reconstruction_case(
             assert!(matches!(
                 read.observation.observation,
                 StreamConsumerObservation::Guest {
-                    parent_start_index: Some(_)
+                    parent_start_index: Some(_),
+                    invocation: None,
                 }
             ));
             assert_eq!(
@@ -3050,7 +3058,7 @@ async fn retained_tool_output_fork(
                 return None;
             };
             let read = ToolAttachmentReadObservation::from_value(read.observation.value()).unwrap();
-            (read.observation == PRIMARY_GUEST_READ).then_some(read.attachment)
+            is_primary_guest_read(&read.observation).then_some(read.attachment)
         })
         .expect("source output observation");
     let consumption = |pipe: Option<bool>| {
@@ -3182,13 +3190,20 @@ async fn retained_tool_output_fork(
         assert_eq!(read.ordinal, ordinal as u64);
         assert_eq!(read.attachment, reads[0].observation.attachment);
         assert!(read.reobserves.is_none());
-        assert_eq!(
-            read.observation,
+        assert!(
             if ordinal != 0 && routes.before_fork.is_some() {
-                StreamConsumerObservation::Host
+                matches!(read.observation, StreamConsumerObservation::Host)
             } else {
-                PRIMARY_GUEST_READ
-            }
+                matches!(
+                    read.observation,
+                    StreamConsumerObservation::Guest {
+                        parent_start_index: None,
+                        invocation: Some(_),
+                    }
+                )
+            },
+            "unexpected observation {:?}",
+            read.observation
         );
         assert_eq!(
             read.read_attempt_ordinal,
@@ -3205,13 +3220,20 @@ async fn retained_tool_output_fork(
         );
         assert_eq!(read.ordinal, original.observation.ordinal);
         assert_eq!(read.outcome, original.observation.outcome);
-        assert_eq!(
-            read.observation,
+        assert!(
             if routes.after_fork.is_some() {
-                StreamConsumerObservation::Host
+                matches!(read.observation, StreamConsumerObservation::Host)
             } else {
-                PRIMARY_GUEST_READ
-            }
+                matches!(
+                    read.observation,
+                    StreamConsumerObservation::Guest {
+                        parent_start_index: None,
+                        invocation: Some(_),
+                    }
+                )
+            },
+            "unexpected re-observation {:?}",
+            read.observation
         );
         assert_eq!(
             read.read_attempt_ordinal,

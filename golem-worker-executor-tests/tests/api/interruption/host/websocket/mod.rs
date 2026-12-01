@@ -142,8 +142,8 @@ fn receive_start(
             }
             PublicOplogEntry::Cancelled(_)
             | PublicOplogEntry::CompletionDiscarded(_)
-            | PublicOplogEntry::Jump(_) => {
-                anyhow::bail!("no invented terminal or replay jump: {entry:?}")
+            | PublicOplogEntry::Revert(_) => {
+                anyhow::bail!("no invented terminal or revert: {entry:?}")
             }
             _ => {}
         }
@@ -617,7 +617,7 @@ fn assert_settled_history(entries: &[PublicOplogEntryWithIndex]) -> anyhow::Resu
     OplogShape::of(entries)
         .no_background_work()
         .forbid(
-            "a failed invocation, cancellation, error hint, discard or jump",
+            "a failed invocation, cancellation, error hint, discard or revert",
             |entry| {
                 matches!(
                     entry,
@@ -625,7 +625,7 @@ fn assert_settled_history(entries: &[PublicOplogEntryWithIndex]) -> anyhow::Resu
                         | PublicOplogEntry::Cancelled(_)
                         | PublicOplogEntry::Error(_)
                         | PublicOplogEntry::CompletionDiscarded(_)
-                        | PublicOplogEntry::Jump(_)
+                        | PublicOplogEntry::Revert(_)
                 )
             },
         )

@@ -19613,9 +19613,11 @@ components:
       title: PluginInstallationDescription
       type: object
       properties:
-        environmentPluginGrantId:
+        installationId:
           type: string
           format: uuid
+        installationName:
+          type: string
         pluginPriority:
           title: |-
             Priority of a given plugin. Plugins with a lower priority will be applied before plugins with a higher priority.
@@ -19631,7 +19633,8 @@ components:
           additionalProperties:
             type: string
       required:
-      - environmentPluginGrantId
+      - installationId
+      - installationName
       - pluginPriority
       - pluginName
       - pluginVersion
@@ -20273,7 +20276,6 @@ components:
           Suspend: '#/components/schemas/PublicOplogEntry_r#SuspendParams'
           Error: '#/components/schemas/PublicOplogEntry_r#ErrorParams'
           RecoverySucceeded: '#/components/schemas/PublicOplogEntry_r#RecoverySucceededParams'
-          Jump: '#/components/schemas/PublicOplogEntry_r#JumpParams'
           Interrupted: '#/components/schemas/PublicOplogEntry_r#InterruptedParams'
           Exited: '#/components/schemas/PublicOplogEntry_r#ExitedParams'
           PendingAgentInvocation: '#/components/schemas/PublicOplogEntry_r#PendingAgentInvocationParams'
@@ -20319,6 +20321,7 @@ components:
           StreamSession: '#/components/schemas/PublicOplogEntry_r#StreamSessionParams'
           CompletionDiscarded: '#/components/schemas/PublicOplogEntry_r#CompletionDiscardedParams'
           CompletionDelivered: '#/components/schemas/PublicOplogEntry_r#CompletionDeliveredParams'
+          FilesystemOrderingPoint: '#/components/schemas/PublicOplogEntry_r#FilesystemOrderingPointParams'
           SnapshotConfirmed: '#/components/schemas/PublicOplogEntry_r#SnapshotConfirmedParams'
           SpanClosed: '#/components/schemas/PublicOplogEntry_r#SpanClosedParams'
       type: object
@@ -20335,7 +20338,6 @@ components:
       - $ref: '#/components/schemas/PublicOplogEntry_r#SuspendParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#ErrorParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#RecoverySucceededParams'
-      - $ref: '#/components/schemas/PublicOplogEntry_r#JumpParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#InterruptedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#ExitedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#PendingAgentInvocationParams'
@@ -20381,6 +20383,7 @@ components:
       - $ref: '#/components/schemas/PublicOplogEntry_r#StreamSessionParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#CompletionDiscardedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#CompletionDeliveredParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#FilesystemOrderingPointParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#SnapshotConfirmedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#SpanClosedParams'
     PublicOplogEntryAttribution:
@@ -20792,6 +20795,18 @@ components:
         required:
         - type
       - $ref: '#/components/schemas/r#FailedUpdateParams'
+    PublicOplogEntry_r#FilesystemOrderingPointParams:
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: FilesystemOrderingPoint
+            type: string
+            enum:
+            - FilesystemOrderingPoint
+        required:
+        - type
+      - $ref: '#/components/schemas/r#FilesystemOrderingPointParams'
     PublicOplogEntry_r#GrowMemoryParams:
       allOf:
       - type: object
@@ -20828,18 +20843,6 @@ components:
         required:
         - type
       - $ref: '#/components/schemas/r#InterruptedParams'
-    PublicOplogEntry_r#JumpParams:
-      allOf:
-      - type: object
-        properties:
-          type:
-            example: Jump
-            type: string
-            enum:
-            - Jump
-        required:
-        - type
-      - $ref: '#/components/schemas/r#JumpParams'
     PublicOplogEntry_r#LogParams:
       allOf:
       - type: object
@@ -22179,10 +22182,6 @@ components:
         invocationId:
           $ref: '#/components/schemas/DurableInvocationId'
         observationalOwner:
-          type: integer
-          format: uint64
-        driver:
-          description: The invocation that drives the call when it is not the invocation the call belongs to.
           type: integer
           format: uint64
         carriesRequest:
@@ -23973,7 +23972,6 @@ components:
       - observational-owner
       - request-presence
       - parent
-      - driver
     StoredCard:
       discriminator:
         propertyName: type
@@ -25088,6 +25086,23 @@ components:
       - timestamp
       - targetRevision
       - failureClass
+    r#FilesystemOrderingPointParams:
+      title: r#FilesystemOrderingPointParams
+      type: object
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        anchor:
+          type: integer
+          format: uint64
+        point:
+          type: integer
+          format: uint64
+      required:
+      - timestamp
+      - anchor
+      - point
     r#GrowMemoryParams:
       title: r#GrowMemoryParams
       type: object
@@ -25129,18 +25144,6 @@ components:
           format: date-time
       required:
       - timestamp
-    r#JumpParams:
-      title: r#JumpParams
-      type: object
-      properties:
-        timestamp:
-          type: string
-          format: date-time
-        jump:
-          $ref: '#/components/schemas/OplogRegion'
-      required:
-      - timestamp
-      - jump
     r#LogParams:
       title: r#LogParams
       type: object
@@ -25286,6 +25289,8 @@ components:
         timestamp:
           type: string
           format: date-time
+        invocationId:
+          $ref: '#/components/schemas/DurableInvocationId'
         name:
           type: string
       required:
@@ -25341,6 +25346,8 @@ components:
         timestamp:
           type: string
           format: date-time
+        invocationId:
+          $ref: '#/components/schemas/DurableInvocationId'
         policy:
           $ref: '#/components/schemas/PublicNamedRetryPolicy'
       required:
@@ -25404,9 +25411,6 @@ components:
         invocationId:
           $ref: '#/components/schemas/DurableInvocationId'
         observationalOwner:
-          type: integer
-          format: uint64
-        driver:
           type: integer
           format: uint64
         request:
@@ -26173,6 +26177,11 @@ components:
           $ref: '#/components/schemas/SchemaGraph'
         secretValue:
           $ref: '#/components/schemas/ExternalSchemaValue'
+        destinations:
+          default: []
+          type: array
+          items:
+            type: string
       required:
       - path
       - secretType
@@ -26196,14 +26205,20 @@ components:
           format: uint64
         secretType:
           $ref: '#/components/schemas/SchemaGraph'
-        secretValue:
-          $ref: '#/components/schemas/ExternalSchemaValue'
+        hasValue:
+          type: boolean
+        destinations:
+          type: array
+          items:
+            type: string
       required:
       - id
       - environmentId
       - path
       - revision
       - secretType
+      - hasValue
+      - destinations
     AgentSecretUpdate:
       title: AgentSecretUpdate
       type: object
@@ -26212,7 +26227,13 @@ components:
           type: integer
           format: uint64
         secretValue:
-          $ref: '#/components/schemas/OptionalFieldUpdate_ExternalSchemaValue'
+          allOf:
+          - $ref: '#/components/schemas/OptionalFieldUpdate_ExternalSchemaValue'
+          - {}
+        destinations:
+          type: array
+          items:
+            type: string
       required:
       - currentRevision
     AgentTypeInitialPermissions:
@@ -26378,6 +26399,8 @@ components:
             $ref: '#/components/schemas/AgentDependencySchema'
         mode:
           $ref: '#/components/schemas/AgentMode'
+        serial:
+          type: boolean
         http_mount:
           nullable: true
           allOf:
@@ -26397,6 +26420,7 @@ components:
       - methods
       - dependencies
       - mode
+      - serial
       - snapshotting
     Application:
       title: Application
@@ -26801,6 +26825,7 @@ components:
         layerDigest:
           type: string
         toolGuestNames:
+          default: {}
           type: object
           additionalProperties:
             type: string
@@ -28528,6 +28553,11 @@ components:
       title: InstalledPlugin
       type: object
       properties:
+        installationId:
+          type: string
+          format: uuid
+        installationName:
+          type: string
         environmentPluginGrantId:
           type: string
           format: uuid
@@ -28561,6 +28591,8 @@ components:
           type: string
           format: uuid
       required:
+      - installationId
+      - installationName
       - environmentPluginGrantId
       - priority
       - parameters
@@ -29833,6 +29865,8 @@ components:
       title: PluginInstallation
       type: object
       properties:
+        installationName:
+          type: string
         environmentPluginGrantId:
           type: string
           format: uuid
@@ -29848,6 +29882,7 @@ components:
           additionalProperties:
             type: string
       required:
+      - installationName
       - environmentPluginGrantId
       - priority
       - parameters
@@ -29903,10 +29938,8 @@ components:
       title: PluginInstallationUpdate
       type: object
       properties:
-        environmentPluginGrantId:
-          description: EnvironmentPluginGrantId to identify the plugin to update
+        installationName:
           type: string
-          format: uuid
         newPriority:
           title: |-
             Priority of a given plugin. Plugins with a lower priority will be applied before plugins with a higher priority.
@@ -29918,7 +29951,7 @@ components:
           additionalProperties:
             type: string
       required:
-      - environmentPluginGrantId
+      - installationName
     PluginRegistrationCreation:
       title: PluginRegistrationCreation
       type: object
@@ -29999,12 +30032,10 @@ components:
       title: PluginUninstallation
       type: object
       properties:
-        environmentPluginGrantId:
-          description: EnvironmentPluginGrantId to identify the plugin to update
+        installationName:
           type: string
-          format: uuid
       required:
-      - environmentPluginGrantId
+      - installationName
     ProducerField:
       title: ProducerField
       type: object

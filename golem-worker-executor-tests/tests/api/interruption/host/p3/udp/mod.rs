@@ -166,8 +166,8 @@ fn receive_start(
             }
             PublicOplogEntry::Cancelled(_)
             | PublicOplogEntry::CompletionDiscarded(_)
-            | PublicOplogEntry::Jump(_) => {
-                anyhow::bail!("no invented terminal or replay jump: {entry:?}")
+            | PublicOplogEntry::Revert(_) => {
+                anyhow::bail!("no invented terminal or revert: {entry:?}")
             }
             _ => {}
         }
@@ -436,7 +436,7 @@ async fn pending_receive(
         let stopped = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
         let stopped_raw = read_stored().await?;
         ensure!(stopped_raw.range(..=prefix_last).eq(prefix.iter()), "the full committed UDP prefix must survive stop");
-        ensure!(stopped_raw.values().all(|entry| !matches!(entry, OplogEntry::Jump { .. })));
+        ensure!(stopped_raw.values().all(|entry| !matches!(entry, OplogEntry::Revert { .. })));
         assert_invocation(&stopped, &stored_key, 0)?;
         ensure!(
             self::receive_start(&stopped, 0)? == receive_start,

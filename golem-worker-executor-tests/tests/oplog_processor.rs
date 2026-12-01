@@ -194,6 +194,8 @@ async fn processor_only_owner_recovers_accepted_batch_and_deduplicates(
         tokens: Vec::new(),
     };
     let plugin = InstalledPlugin {
+        installation_id: Default::default(),
+        installation_name: "test-installation".to_string(),
         environment_plugin_grant_id: EnvironmentPluginGrantId::new(),
         priority: PluginPriority(0),
         parameters: [("callback-url".to_string(), callback_url.clone())].into(),

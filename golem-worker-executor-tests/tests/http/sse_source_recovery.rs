@@ -242,7 +242,7 @@ async fn recover_event_source(
 
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     assert_eq!(
-        oplog.count_of(|entry| matches!(entry, PublicOplogEntry::Jump(_))),
+        oplog.count_of(|entry| matches!(entry, PublicOplogEntry::Revert(_))),
         0,
         "recovery must not roll back any history"
     );

@@ -34,7 +34,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
-use tokio::sync::{RwLock, mpsc, oneshot};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -76,13 +76,17 @@ impl CrashCheckpointServer {
             .context("bind crash checkpoint gate")?;
         let gate_port = gate_listener.local_addr()?.port();
         let (sender, arrivals) = mpsc::unbounded_channel();
-        let current_name = Arc::new(RwLock::new(None));
+        let announcements = CrashCheckpointAnnouncements {
+            pairing: Arc::new(Semaphore::new(1)),
+            current: Arc::new(Mutex::new(CurrentCrashCheckpoint::default())),
+        };
+        let current = announcements.current.clone();
         let app = Router::new()
             .route("/{name}", post(announce_crash_checkpoint))
-            .with_state(current_name.clone());
+            .with_state(announcements);
         let task = AbortOnDropHandle::new(tokio::spawn(async move {
             let announcements = axum::serve(announcement_listener, app);
-            let gates = serve_gates(gate_listener, current_name, sender);
+            let gates = serve_gates(gate_listener, current, sender);
             tokio::select! {
                 result = announcements => result.expect("serve crash checkpoint announcements"),
                 () = gates => unreachable!("crash checkpoint gate listener does not stop"),
@@ -142,17 +146,42 @@ impl CrashCheckpointServer {
     }
 }
 
+/// The name of the checkpoint whose gate connection comes next. An announcement waits until the
+/// previous announcement met its gate connection, so concurrent checkpoints, such as two tool
+/// bodies at once, each get their own name. The name stays after its gate connection: a guest
+/// whose announcement replayed from the oplog connects again without announcing.
+#[derive(Clone)]
+struct CrashCheckpointAnnouncements {
+    pairing: Arc<Semaphore>,
+    current: Arc<Mutex<CurrentCrashCheckpoint>>,
+}
+
+#[derive(Default)]
+struct CurrentCrashCheckpoint {
+    name: Option<String>,
+    unpaired: Option<OwnedSemaphorePermit>,
+}
+
 async fn announce_crash_checkpoint(
     Path(name): Path<String>,
-    State(current_name): State<Arc<RwLock<Option<String>>>>,
+    State(announcements): State<CrashCheckpointAnnouncements>,
 ) -> StatusCode {
-    *current_name.write().await = Some(name);
+    let permit = announcements
+        .pairing
+        .clone()
+        .acquire_owned()
+        .await
+        .expect("the checkpoint pairing semaphore is never closed");
+    *announcements.current.lock().await = CurrentCrashCheckpoint {
+        name: Some(name),
+        unpaired: Some(permit),
+    };
     StatusCode::NO_CONTENT
 }
 
 async fn serve_gates(
     gate_listener: TcpListener,
-    current_name: Arc<RwLock<Option<String>>>,
+    current: Arc<Mutex<CurrentCrashCheckpoint>>,
     arrivals: mpsc::UnboundedSender<CrashCheckpoint>,
 ) {
     let mut connections = JoinSet::new();
@@ -160,11 +189,14 @@ async fn serve_gates(
         tokio::select! {
             accepted = gate_listener.accept() => {
                 let (mut connection, _) = accepted.expect("accept crash checkpoint gate");
-                let name = current_name
-                    .read()
-                    .await
-                    .clone()
-                    .expect("checkpoint name announced before gate connection");
+                let name = {
+                    let mut current = current.lock().await;
+                    current.unpaired = None;
+                    current
+                        .name
+                        .clone()
+                        .expect("checkpoint name announced before gate connection")
+                };
                 let arrivals = arrivals.clone();
                 connections.spawn(async move {
                     eprintln!("crash checkpoint server received `{name}`");

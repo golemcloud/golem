@@ -25,6 +25,7 @@ mod pattern;
 pub mod recipient;
 mod rendering;
 mod types;
+pub mod v2;
 
 #[cfg(test)]
 mod compatibility_tests;

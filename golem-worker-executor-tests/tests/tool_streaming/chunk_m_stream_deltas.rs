@@ -99,7 +99,6 @@ async fn assert_runtime_cleaned_up(
                 .await
                 .is_none_or(|active| {
                     active.tool_operations.operations.is_empty()
-                        && active.lane.holder.is_none()
                         && active.lane.active_invocation_count == 0
                         && active.slots.iter().all(|slot| slot.invocations.is_empty())
                 })

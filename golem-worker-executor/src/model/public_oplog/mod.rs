@@ -21,6 +21,7 @@ mod reading;
 mod snapshots;
 
 use attribution::PublicOplogAttributionResolver;
+pub use conversion::PublicEntryError;
 #[cfg(test)]
 use conversion::host_response_to_public_value;
 pub(crate) use conversion::with_expected_request;
@@ -58,9 +59,9 @@ use golem_common::model::oplog::public_oplog_entry::{
     CardRevokedParams, CardTransferConfirmedParams, CardTransferStartedParams,
     CardTransferredParams, CommittedRemoteTransactionParams, CompletionDeliveredParams,
     CompletionDiscardedParams, CreateParams, CreateResourceParams, DeactivatePluginParams,
-    DropResourceParams, EndParams, ErrorParams, ExitedParams, FailedUpdateParams, GrowMemoryParams,
-    HostStreamFrameParams, InterruptedParams, JumpParams, LogParams,
-    OplogProcessorCheckpointParams, PendingAgentInvocationParams, PendingUpdateParams,
+    DropResourceParams, EndParams, ErrorParams, ExitedParams, FailedUpdateParams,
+    FilesystemOrderingPointParams, GrowMemoryParams, HostStreamFrameParams, InterruptedParams,
+    LogParams, OplogProcessorCheckpointParams, PendingAgentInvocationParams, PendingUpdateParams,
     PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams, RecoverySucceededParams,
     RemoveRetryPolicyParams, RestartParams, ResumedParams, RevertParams,
     RolledBackRemoteTransactionParams, SetRetryPolicyParams, SnapshotConfirmedParams,
@@ -135,6 +136,8 @@ pub struct PublicOplogSearchResult<E = PublicOplogEntryWithIndex> {
 /// entries hold the users' verified claims. Standalone Create projections and checkpoints need
 /// `pinned_plugins` from the owner's persisted activation. A range-scoped reader must authorize
 /// the Create index before disclosing those descriptors, even if it already resolved the owner.
+/// A stored payload of the entry that does not read gives [`PublicEntryError::Unreadable`] at
+/// `oplog_index`.
 #[async_trait]
 pub trait PublicOplogEntryOps: Sized {
     async fn from_oplog_entry(
@@ -150,7 +153,7 @@ pub trait PublicOplogEntryOps: Sized {
         component_revision: ComponentRevision,
         claims: ClaimVisibility,
         pinned_plugins: Option<&[InstalledPlugin]>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, PublicEntryError> {
         Self::from_enrichment_entry(
             oplog_index,
             value.into(),
@@ -181,7 +184,7 @@ pub trait PublicOplogEntryOps: Sized {
         component_revision: ComponentRevision,
         claims: ClaimVisibility,
         pinned_plugins: Option<&[InstalledPlugin]>,
-    ) -> Result<Self, String>;
+    ) -> Result<Self, PublicEntryError>;
 }
 
 fn public_attributes(attributes: golem_common::model::oplog::AttributeMap) -> Vec<PublicAttribute> {

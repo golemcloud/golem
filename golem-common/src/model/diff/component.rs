@@ -26,7 +26,6 @@ use crate::schema::ComponentConfigSchema;
 use crate::schema::tool::{Tool, ToolMiddleware};
 use serde::Serialize;
 use std::collections::BTreeMap;
-use uuid::Uuid;
 
 /// Top-level diffable component state.
 #[derive(Debug, Clone, Serialize)]
@@ -130,7 +129,7 @@ pub struct ComponentConfig {
     pub env: BTreeMap<String, String>,
     #[serde(serialize_with = "serialize_with_mode")]
     pub files_by_path: BTreeMap<String, HashOf<crate::model::diff::AgentFile>>,
-    pub plugins_by_grant_id: BTreeMap<Uuid, PluginInstallation>,
+    pub plugins_by_installation_name: BTreeMap<String, PluginInstallation>,
 }
 
 impl Hashable for ComponentConfig {
@@ -147,7 +146,7 @@ pub struct ToolMiddlewareDeploymentConfig {
     pub env: BTreeMap<String, String>,
     #[serde(serialize_with = "serialize_with_mode")]
     pub files_by_path: BTreeMap<String, HashOf<crate::model::diff::AgentFile>>,
-    pub plugins_by_grant_id: BTreeMap<Uuid, PluginInstallation>,
+    pub plugins_by_installation_name: BTreeMap<String, PluginInstallation>,
 }
 
 impl Hashable for ToolMiddlewareDeploymentConfig {
@@ -189,7 +188,7 @@ pub struct ToolDeploymentConfig {
     #[serde(serialize_with = "serialize_with_mode")]
     pub files_by_path: BTreeMap<String, HashOf<crate::model::diff::AgentFile>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub plugins_by_grant_id: BTreeMap<Uuid, PluginInstallation>,
+    pub plugins_by_installation_name: BTreeMap<String, PluginInstallation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub environment_binding: Option<ToolBindingInput>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -214,7 +213,7 @@ pub struct ToolDeploymentConfigDiff {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub file_changes: BTreeMapDiff<String, HashOf<crate::model::diff::AgentFile>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub plugin_changes: BTreeMapDiff<Uuid, PluginInstallation>,
+    pub plugin_changes: BTreeMapDiff<String, PluginInstallation>,
     pub environment_binding_changed: bool,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub component_binding_changes: BTreeMapDiff<String, ToolBindingInput>,
@@ -234,8 +233,8 @@ impl Diffable for ToolDeploymentConfig {
             .diff_with_current(&current.files_by_path)?
             .unwrap_or_default();
         let plugin_changes = new
-            .plugins_by_grant_id
-            .diff_with_current(&current.plugins_by_grant_id)?
+            .plugins_by_installation_name
+            .diff_with_current(&current.plugins_by_installation_name)?
             .unwrap_or_default();
         let environment_binding_changed = new.environment_binding != current.environment_binding;
         let component_binding_changes = new
@@ -312,7 +311,7 @@ mod tests {
             config: NormalizedJsonValue::new(serde_json::json!({})),
             env: BTreeMap::new(),
             files_by_path: BTreeMap::new(),
-            plugins_by_grant_id: BTreeMap::new(),
+            plugins_by_installation_name: BTreeMap::new(),
             environment_binding,
             component_bindings: BTreeMap::new(),
             agent_bindings: BTreeMap::new(),
@@ -381,6 +380,7 @@ mod tests {
             methods: Vec::new(),
             dependencies: Vec::new(),
             mode: crate::model::agent::AgentMode::Durable,
+            serial: true,
             http_mount: None,
             snapshotting: crate::model::agent::Snapshotting::Disabled(golem_schema::Empty {}),
             config: Vec::new(),

@@ -694,7 +694,7 @@ async fn ts_v2_s2_shipment_hangs_then_reset(
     assert!(
         oplog
             .iter()
-            .all(|entry| !matches!(entry.entry, PublicOplogEntry::Jump(_))),
+            .all(|entry| !matches!(entry.entry, PublicOplogEntry::Revert(_))),
         "guest retries must retain earlier attempts rather than rewind history"
     );
 
@@ -857,7 +857,7 @@ async fn ts_v2_s3_process_crash_mid_workflow(
     assert!(
         recovered_oplog
             .iter()
-            .all(|entry| !matches!(entry.entry, PublicOplogEntry::Jump(_)))
+            .all(|entry| !matches!(entry.entry, PublicOplogEntry::Revert(_)))
     );
 
     let next = executor

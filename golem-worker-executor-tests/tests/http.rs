@@ -1807,7 +1807,7 @@ async fn recover_incomplete_consume_body_scope(
          completes with an End; no second scope and no incomplete leftover: {bodies:?}"
     );
     assert_eq!(
-        oplog.count_of(|entry| matches!(entry, PublicOplogEntry::Jump(_))),
+        oplog.count_of(|entry| matches!(entry, PublicOplogEntry::Revert(_))),
         0,
         "call-local consume-body recovery must not roll back any history"
     );
@@ -3056,10 +3056,10 @@ async fn resume_parked_invocation(
             _ => None,
         })
         .collect::<HashSet<_>>();
-    let jump_regions = after_resume
+    let revert_regions = after_resume
         .iter()
         .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Jump(jump) => Some(jump.jump.clone()),
+            PublicOplogEntry::Revert(revert) => Some(revert.dropped_region.clone()),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -3074,10 +3074,10 @@ async fn resume_parked_invocation(
     );
     assert!(!cancelled_starts.contains(&send_start));
     assert!(
-        jump_regions
+        revert_regions
             .iter()
             .all(|region| !region.contains(send_start)),
-        "the settled retained send Start must lie outside every recovery Jump"
+        "the settled send Start must be in retained history"
     );
     Ok(())
 }

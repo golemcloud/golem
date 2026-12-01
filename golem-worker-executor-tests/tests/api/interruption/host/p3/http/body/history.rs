@@ -221,8 +221,8 @@ pub(super) fn pending_body(
     ensure!(
         !entries
             .iter()
-            .any(|entry| matches!(entry.entry, PublicOplogEntry::Jump(_))),
-        "no recovery Jump before resume"
+            .any(|entry| matches!(entry.entry, PublicOplogEntry::Revert(_))),
+        "no revert before resume"
     );
     inspect_pending(entries, key)
 }
@@ -232,10 +232,9 @@ fn assert_retained(
     original: PendingBody,
 ) -> anyhow::Result<()> {
     ensure!(
-        !entries.iter().any(|entry| matches!(
-            entry.entry,
-            PublicOplogEntry::Jump(_) | PublicOplogEntry::Revert(_)
-        )),
+        !entries
+            .iter()
+            .any(|entry| matches!(entry.entry, PublicOplogEntry::Revert(_))),
         "body recovery must preserve neighboring history"
     );
     end_and_delivery(entries, original.first)?;

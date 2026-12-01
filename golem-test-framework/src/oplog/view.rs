@@ -434,7 +434,6 @@ mod tests {
                 function_name: "golem::entity::invoke".into(),
                 invocation_id: None,
                 observational_owner: None,
-                driver: None,
                 request: None,
                 durable_function_type: DurableFunctionType::WriteRemote.into(),
                 span_started: None,

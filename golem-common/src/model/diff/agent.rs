@@ -22,7 +22,6 @@ use crate::model::diff::ser::serialize_with_mode;
 use crate::model::diff::{BTreeMapDiff, Diffable};
 use serde::Serialize;
 use std::collections::BTreeMap;
-use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -73,7 +72,7 @@ pub struct AgentTypeProvisionConfig {
     #[serde(serialize_with = "serialize_with_mode")]
     pub files_by_path: BTreeMap<String, HashOf<AgentFile>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub plugins_by_grant_id: BTreeMap<Uuid, PluginInstallation>,
+    pub plugins_by_installation_name: BTreeMap<String, PluginInstallation>,
     pub initial_permissions: AgentTypeInitialPermission,
 }
 
@@ -91,7 +90,7 @@ pub struct AgentTypeProvisionConfigDiff {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub file_changes: BTreeMapDiff<String, HashOf<AgentFile>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub plugin_changes: BTreeMapDiff<Uuid, PluginInstallation>,
+    pub plugin_changes: BTreeMapDiff<String, PluginInstallation>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub config_changes: BTreeMapDiff<String, NormalizedJsonValue>,
     #[serde(skip_serializing_if = "is_false")]
@@ -108,8 +107,8 @@ impl Diffable for AgentTypeProvisionConfig {
             .diff_with_current(&current.files_by_path)?
             .unwrap_or_default();
         let plugin_changes = new
-            .plugins_by_grant_id
-            .diff_with_current(&current.plugins_by_grant_id)?
+            .plugins_by_installation_name
+            .diff_with_current(&current.plugins_by_installation_name)?
             .unwrap_or_default();
         let config_changes = new
             .config

@@ -14,14 +14,17 @@
 
 use crate::WrapRpcFn;
 use async_trait::async_trait;
+use golem_api_grpc::proto::golem::workerexecutor::v1::{
+    InvocationHandleOperation, InvocationHandleSuccess,
+};
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::{AgentConfigEntryDto, InvocationFreshnessDisposition};
-use golem_common::model::caller::{Caller, Principal};
+use golem_common::model::caller::Caller;
 use golem_common::model::card::ScopeCard;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::{
-    AgentFingerprint, AgentId, AgentInvocation, IdempotencyKey, InvocationId, InvocationRequestKey,
-    OwnedAgentId, ScheduleId,
+    AgentFingerprint, AgentId, AgentInvocation, IdempotencyKey, InvocationRequestKey, OwnedAgentId,
+    OwnedInvocationId,
 };
 use golem_common::schema::SchemaValue;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -49,17 +52,16 @@ pub trait RpcDecorator: Send + Sync + 'static {
         Arc::new(move |inner| Arc::new(DecoratedRpc::new(self.clone(), inner)))
     }
 
-    async fn cancel_scheduled_invocation(
+    async fn invocation_handle(
         &self,
         inner: &dyn Rpc,
-        target: &OwnedAgentId,
-        key: InvocationId,
-        receipt: ScheduleId,
-        canceller: &Principal,
+        invocation_id: &OwnedInvocationId,
+        caller: &Caller,
+        operation: InvocationHandleOperation,
         auth: &AuthCtx,
-    ) -> Result<bool, RpcError> {
+    ) -> Result<InvocationHandleSuccess, WorkerExecutorError> {
         inner
-            .cancel_scheduled_invocation(target, key, receipt, canceller, auth)
+            .invocation_handle(invocation_id, caller, operation, auth)
             .await
     }
 
@@ -73,7 +75,7 @@ pub trait RpcDecorator: Send + Sync + 'static {
         scheduled_at: jiff::Timestamp,
         self_agent_id: &AgentId,
         auth_ctx: &AuthCtx,
-    ) -> Result<ScheduleId, RpcError> {
+    ) -> Result<(), RpcError> {
         inner
             .schedule_invocation(
                 owned_agent_id,
@@ -249,16 +251,15 @@ impl<D> std::ops::Deref for DecoratedRpc<D> {
 
 #[async_trait]
 impl<D: RpcDecorator> Rpc for DecoratedRpc<D> {
-    async fn cancel_scheduled_invocation(
+    async fn invocation_handle(
         &self,
-        target: &OwnedAgentId,
-        key: InvocationId,
-        receipt: ScheduleId,
-        canceller: &Principal,
+        invocation_id: &OwnedInvocationId,
+        caller: &Caller,
+        operation: InvocationHandleOperation,
         auth: &AuthCtx,
-    ) -> Result<bool, RpcError> {
+    ) -> Result<InvocationHandleSuccess, WorkerExecutorError> {
         self.decorator
-            .cancel_scheduled_invocation(&*self.inner, target, key, receipt, canceller, auth)
+            .invocation_handle(&*self.inner, invocation_id, caller, operation, auth)
             .await
     }
 
@@ -271,7 +272,7 @@ impl<D: RpcDecorator> Rpc for DecoratedRpc<D> {
         scheduled_at: jiff::Timestamp,
         self_agent_id: &AgentId,
         auth_ctx: &AuthCtx,
-    ) -> Result<ScheduleId, RpcError> {
+    ) -> Result<(), RpcError> {
         self.decorator
             .schedule_invocation(
                 &*self.inner,

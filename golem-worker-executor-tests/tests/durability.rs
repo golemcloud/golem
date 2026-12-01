@@ -957,7 +957,7 @@ async fn check_recovered_siblings(
     assert!(
         recovered
             .iter()
-            .all(|entry| !matches!(&entry.entry, PublicOplogEntry::Jump(_))),
+            .all(|entry| !matches!(&entry.entry, PublicOplogEntry::Revert(_))),
         "call-local recovery must not roll back sibling history"
     );
 

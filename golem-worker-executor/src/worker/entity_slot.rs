@@ -25,8 +25,8 @@ use tokio_util::sync::CancellationToken;
 
 /// In-memory registry for one `(owner, entity)` pair.
 ///
-/// A slot records every active invocation independently. It never grants execution and therefore
-/// cannot serialize same-entity calls; scheduling belongs exclusively to the owner lane.
+/// A slot records every active invocation independently. It never grants execution, so
+/// same-entity calls run at once.
 pub struct EntitySlot {
     entity_id: OwnedAgentEntityId,
     state: Mutex<EntitySlotState>,

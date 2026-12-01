@@ -299,7 +299,7 @@ async fn standalone_middleware_waits_survive_restarts_before_and_after_leaf(
     };
     assert_eq!(
         parameters.initial_active_plugins,
-        [hosted_plugin.environment_plugin_grant_id]
+        [hosted_plugin.installation_id]
             .into_iter()
             .collect::<std::collections::HashSet<_>>()
     );
@@ -364,7 +364,7 @@ async fn standalone_middleware_waits_survive_restarts_before_and_after_leaf(
             for plugin in &mut provision.plugins {
                 plugin.parameters.insert(
                     "callback-url".into(),
-                    processor_effects.url(&format!("new-{}", plugin.plugin_name)),
+                    processor_effects.url(&format!("new-{}", plugin.installation_name)),
                 );
             }
             deployment
@@ -483,7 +483,7 @@ async fn standalone_middleware_waits_survive_restarts_before_and_after_leaf(
         parameters.initial_active_plugins,
         plugins[..2]
             .iter()
-            .map(|plugin| plugin.environment_plugin_grant_id)
+            .map(|plugin| plugin.installation_id)
             .collect::<std::collections::HashSet<_>>()
     );
     processor_effects
@@ -735,6 +735,7 @@ async fn admitted_processor_batch_survives_unconfirmed_restart(
         .tool_middleware_chains
         .insert(baseline.clone(), chains);
     let tool_plugin = effects.plugin(&fixture.context, &processor, "tool");
+    let second_tool_plugin = effects.plugin(&fixture.context, &processor, "tool-second");
     let middleware_plugin = effects.plugin(&fixture.context, &processor, "middleware");
     deployment
         .registered_tools
@@ -742,7 +743,7 @@ async fn admitted_processor_batch_survives_unconfirmed_restart(
         .unwrap()
         .registration
         .provision
-        .plugins = vec![tool_plugin.clone()];
+        .plugins = vec![tool_plugin.clone(), second_tool_plugin.clone()];
     deployment
         .tool_middleware_chains
         .get_mut(&baseline)
@@ -773,11 +774,15 @@ async fn admitted_processor_batch_survives_unconfirmed_restart(
     let pin = accepted_activation(&executor, &call.owned).await?;
     assert_eq!(
         pin.processor_plugins().cloned().collect::<Vec<_>>(),
-        vec![tool_plugin.clone(), middleware_plugin.clone()],
-        "the standalone Create pins both independent recipients"
+        vec![
+            tool_plugin.clone(),
+            second_tool_plugin.clone(),
+            middleware_plugin.clone()
+        ],
+        "the standalone Create pins all installations, even when they use the same grant"
     );
     effects
-        .wait_for_any_batch(&call.owned, &["tool", "middleware"])
+        .wait_for_any_batch(&call.owned, &["tool", "tool-second", "middleware"])
         .await?;
     let target = tokio::time::timeout(SETTLE_TIMEOUT, async {
         loop {
@@ -790,8 +795,8 @@ async fn admitted_processor_batch_survives_unconfirmed_restart(
                 ..
             }) = entries.iter().rev().find(|entry| {
                 matches!(entry,
-                    OplogEntry::OplogProcessorCheckpoint { plugin_grant_id, .. }
-                        if *plugin_grant_id == plugin.environment_plugin_grant_id
+                    OplogEntry::OplogProcessorCheckpoint { installation_id, .. }
+                        if *installation_id == plugin.installation_id
                 )
             }) && confirmed_up_to == sending_up_to
                 && delivery.is_none()
@@ -857,8 +862,8 @@ async fn admitted_processor_batch_survives_unconfirmed_restart(
         .rev()
         .find(|entry| {
             matches!(entry,
-                OplogEntry::OplogProcessorCheckpoint { plugin_grant_id, .. }
-                    if *plugin_grant_id == plugin.environment_plugin_grant_id
+                OplogEntry::OplogProcessorCheckpoint { installation_id, .. }
+                    if *installation_id == plugin.installation_id
             )
         })
         .expect("source pre-send checkpoint")
@@ -893,7 +898,7 @@ async fn admitted_processor_batch_survives_unconfirmed_restart(
     call.result(&executor).await?;
     assert_eq!(accepted_activation(&executor, &call.owned).await?, pin);
     effects
-        .wait_for(&call.owned, &["tool", "middleware"])
+        .wait_for(&call.owned, &["tool", "tool-second", "middleware"])
         .await?;
     tokio::time::timeout(SETTLE_TIMEOUT, async {
         loop {
@@ -904,9 +909,9 @@ async fn admitted_processor_batch_survives_unconfirmed_restart(
                 .any(|entry| {
                     matches!(entry,
                         OplogEntry::OplogProcessorCheckpoint {
-                            plugin_grant_id, target_agent_id, confirmed_up_to, sending_up_to,
+                            installation_id, target_agent_id, confirmed_up_to, sending_up_to,
                             last_batch_start, delivery: None, ..
-                        } if *plugin_grant_id == plugin.environment_plugin_grant_id
+                        } if *installation_id == plugin.installation_id
                             && *target_agent_id == target.agent_id && *confirmed_up_to == batch_end
                             && *sending_up_to == batch_end && *last_batch_start == batch_start
                     )
@@ -997,7 +1002,7 @@ async fn admitted_processor_batch_survives_unconfirmed_restart(
         "the real processor posts exactly one callback for the resent range"
     );
 
-    // A fresh owner still makes progress through both independent pinned recipients.
+    // A fresh owner still makes progress through all independent pinned recipients.
     fixture.environment.set_tool_deployment(
         fixture.context.default_environment_id,
         fixture.tools.component.id,
@@ -1011,8 +1016,40 @@ async fn admitted_processor_batch_survives_unconfirmed_restart(
     )?;
     fresh.result(&executor).await?;
     effects
-        .wait_for(&fresh.owned, &["tool", "middleware"])
+        .wait_for(&fresh.owned, &["tool", "tool-second", "middleware"])
         .await?;
+    let expected_order = [
+        tool_plugin.installation_id,
+        second_tool_plugin.installation_id,
+        middleware_plugin.installation_id,
+    ];
+    for owner in [&call.owned, &fresh.owned] {
+        let mut targets = std::collections::HashSet::new();
+        let mut installations = std::collections::HashSet::new();
+        let actual_order: Vec<_> = executor
+            .stored_oplog(&owner.agent_id)
+            .await
+            .into_iter()
+            .filter_map(|entry| match entry {
+                OplogEntry::OplogProcessorCheckpoint {
+                    installation_id,
+                    target_agent_id,
+                    ..
+                } if installations.insert(installation_id) => {
+                    assert!(
+                        targets.insert(target_agent_id),
+                        "installations must not share workers"
+                    );
+                    Some(installation_id)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            actual_order, expected_order,
+            "source must dispatch in installation order"
+        );
+    }
     assert_processor_ranges_once(&effects, &call.owned);
     assert_processor_ranges_once(&effects, &fresh.owned);
     OplogShape::of(&executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?).assert_settled();
@@ -1021,7 +1058,7 @@ async fn admitted_processor_batch_survives_unconfirmed_restart(
 }
 
 fn assert_processor_ranges_once(effects: &ProcessorEffects, source: &OwnedAgentId) {
-    for label in ["tool", "middleware"] {
+    for label in ["tool", "tool-second", "middleware"] {
         let mut ranges: Vec<_> = effects
             .observed
             .iter()
@@ -1198,11 +1235,13 @@ impl ProcessorEffects {
         name: &str,
     ) -> InstalledPlugin {
         InstalledPlugin {
-            environment_plugin_grant_id: EnvironmentPluginGrantId::new(),
+            installation_id: Default::default(),
+            installation_name: name.to_string(),
+            environment_plugin_grant_id: EnvironmentPluginGrantId(processor.id.0),
             priority: PluginPriority(0),
             parameters: BTreeMap::from([("callback-url".into(), self.url(name))]),
-            plugin_registration_id: PluginRegistrationId::new(),
-            plugin_name: name.into(),
+            plugin_registration_id: PluginRegistrationId(processor.id.0),
+            plugin_name: "processor".into(),
             plugin_version: "1".into(),
             oplog_processor_component_id: Some(processor.id),
             oplog_processor_component_revision: Some(processor.revision),

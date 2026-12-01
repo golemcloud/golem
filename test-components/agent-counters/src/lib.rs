@@ -167,6 +167,10 @@ trait Counter {
     /// the fault window rather than before it — that is the mutation whose
     /// exactly-once behaviour is under test.
     fn sleep_and_increment(&mut self, millis: u32) -> u32;
+
+    /// Creates a promise, waits until it is completed, then increments and returns the
+    /// counter. Lifecycle tests stop the agent while the invocation waits for the promise.
+    fn increment_after_promise(&mut self) -> u32;
 }
 
 struct CounterImpl {
@@ -243,6 +247,13 @@ impl Counter for CounterImpl {
 
     fn sleep_and_increment(&mut self, millis: u32) -> u32 {
         std::thread::sleep(std::time::Duration::from_millis(millis as u64));
+        self.count += 1;
+        self.count
+    }
+
+    fn increment_after_promise(&mut self) -> u32 {
+        let promise = golem_rust::create_promise();
+        golem_rust::blocking_await_promise(&promise);
         self.count += 1;
         self.count
     }
@@ -511,7 +522,7 @@ impl ScheduleCounter for ScheduleCounterImpl {
 trait ScheduleEmitter {
     fn new(id: String) -> Self;
     fn warm(&self);
-    fn schedule_poll_at(
+    async fn schedule_poll_at(
         &self,
         target_name: String,
         seconds: u64,
@@ -525,7 +536,13 @@ trait ScheduleEmitter {
     /// scenarios already on the poll path measure dispatch cost, and giving
     /// their scheduled action an argument and a growing log would change what
     /// they measure.
-    fn schedule_fire_at(&self, target_name: String, seconds: u64, nanoseconds: u32, token: String);
+    async fn schedule_fire_at(
+        &self,
+        target_name: String,
+        seconds: u64,
+        nanoseconds: u32,
+        token: String,
+    );
 }
 
 struct ScheduleEmitterImpl {
@@ -540,7 +557,7 @@ impl ScheduleEmitter for ScheduleEmitterImpl {
 
     fn warm(&self) {}
 
-    fn schedule_poll_at(
+    async fn schedule_poll_at(
         &self,
         target_name: String,
         seconds: u64,
@@ -556,10 +573,17 @@ impl ScheduleEmitter for ScheduleEmitterImpl {
                 seconds: i64::try_from(seconds).expect("schedule timestamp exceeds i64 range"),
                 nanoseconds,
             })
+            .await
             .expect("failed to schedule poll");
     }
 
-    fn schedule_fire_at(&self, target_name: String, seconds: u64, nanoseconds: u32, token: String) {
+    async fn schedule_fire_at(
+        &self,
+        target_name: String,
+        seconds: u64,
+        nanoseconds: u32,
+        token: String,
+    ) {
         let mut target = ScheduleCounterClient::upsert(target_name);
         let scheduled_millis = seconds * 1000 + (nanoseconds / 1_000_000) as u64;
         target
@@ -571,6 +595,7 @@ impl ScheduleEmitter for ScheduleEmitterImpl {
                     nanoseconds,
                 },
             )
+            .await
             .expect("failed to schedule fire");
     }
 }
@@ -653,6 +678,7 @@ impl ConstructorCalls for ConstructorCallsImpl {
             seconds: 0,
             nanoseconds: 0,
         })
+        .await
         .expect("schedule during construction");
         let promise = golem_rust::create_promise();
         println!("constructor-calls:promise:{}", promise.oplog_idx);
@@ -693,7 +719,7 @@ impl ConstructorEffect for ConstructorEffectImpl {
 mod constructor_probe {
     use golem_rust::agentic::{
         AgentInitiator, AgentInvocationResult, AgentParameterProbe, AgentParameterSchema,
-        BaseAgent, DirectAgentInput, ResolvedAgent, SnapshotData, SnapshotRestoreContext,
+        DirectAgentInput, ExclusiveAgent, ResolvedAgent, SnapshotData, SnapshotRestoreContext,
         custom_error, invalid_input_error, invalid_method_error,
     };
     use golem_rust::caller::InvocationContext;
@@ -751,6 +777,7 @@ mod constructor_probe {
             }],
             dependencies: vec![],
             mode: AgentMode::Durable,
+            serial: true,
             http_mount: None,
             snapshotting: Snapshotting::Disabled,
             config: vec![],
@@ -789,9 +816,7 @@ mod constructor_probe {
                 return Err(custom_error(format!("constructor-probe:rejected:{name}")));
             }
             println!("constructor-probe:initialized:{name}");
-            Ok(ResolvedAgent::new(Box::new(ConstructorProbeImpl {
-                count: 0,
-            })))
+            Ok(ResolvedAgent::exclusive(ConstructorProbeImpl { count: 0 }))
         }
 
         async fn restore(
@@ -804,7 +829,7 @@ mod constructor_probe {
     }
 
     #[async_trait::async_trait(?Send)]
-    impl BaseAgent for ConstructorProbeImpl {
+    impl ExclusiveAgent for ConstructorProbeImpl {
         fn get_agent_id(&self) -> golem_rust::AgentId {
             golem_rust::agentic::get_agent_id()
         }

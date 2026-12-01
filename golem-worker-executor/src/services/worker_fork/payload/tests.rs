@@ -260,6 +260,7 @@ async fn visits_every_stream_payload_and_snapshot_update() {
                 logical_invocation: test_invocation_id("attachment".into()),
                 observation: StreamConsumerObservation::Guest {
                     parent_start_index: None,
+                    invocation: None,
                 },
                 ordinal: 0,
                 read_attempt_ordinal: 3,

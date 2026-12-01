@@ -129,7 +129,7 @@ impl RpcDecorator for DispatchThenHangRpc {
 
 #[test]
 #[timeout("3m")]
-async fn sync_rpc_repair_after_stdout_hint_executes_target_once(
+async fn awaited_rpc_repair_after_stdout_hint_executes_target_once(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
@@ -147,7 +147,7 @@ async fn sync_rpc_repair_after_stdout_hint_executes_target_once(
 
 #[test]
 #[timeout("3m")]
-async fn fire_and_forget_rpc_repair_after_stdout_hint_executes_target_once(
+async fn triggered_rpc_repair_after_stdout_hint_executes_target_once(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
@@ -157,8 +157,8 @@ async fn fire_and_forget_rpc_repair_after_stdout_hint_executes_target_once(
         last_unique_id,
         deps,
         fixture,
-        "invoke",
-        "golem::rpc::wasm-rpc::invoke",
+        "trigger",
+        "golem::rpc::wasm-rpc::trigger",
     )
     .await
 }

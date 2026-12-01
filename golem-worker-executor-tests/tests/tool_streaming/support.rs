@@ -57,7 +57,7 @@ use golem_worker_executor::services::environment_state::{
 use golem_worker_executor::services::golem_config::GolemConfig;
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::{
-    CrashCheckpointServer, LastUniqueId, PrecompiledComponent, PromiseCheckpoint,
+    CrashCheckpoint, CrashCheckpointServer, LastUniqueId, PrecompiledComponent, PromiseCheckpoint,
     PromiseCheckpointServer, TestContext, TestExecutorOverrides, TestWorkerExecutor,
     ToolDeployment, WorkerExecutorTestDependencies, native_streaming_tool_metadata,
     start_with_overrides,
@@ -1044,6 +1044,27 @@ pub(super) fn configure_attachment_pool(
     config.memory.acquire_retry_delay = ATTACHMENT_ACQUIRE_RETRY_DELAY;
 }
 
+/// Reaches the next arrivals at the named checkpoints, which may come in any order.
+pub(super) async fn reach_checkpoints(
+    checkpoints: &mut CrashCheckpointServer,
+    names: &[&str],
+) -> anyhow::Result<HashMap<String, CrashCheckpoint>> {
+    let mut received = HashMap::new();
+    while received.len() < names.len() {
+        let arrival = tokio::time::timeout(SETTLE_TIMEOUT, checkpoints.recv())
+            .await
+            .map_err(|_| anyhow::anyhow!("checkpoints {names:?} timed out"))?
+            .ok_or_else(|| anyhow::anyhow!("checkpoint server stopped"))?;
+        anyhow::ensure!(
+            names.contains(&arrival.name.as_str()) && !received.contains_key(&arrival.name),
+            "unexpected checkpoint {} while waiting for {names:?}",
+            arrival.name
+        );
+        received.insert(arrival.name.clone(), arrival);
+    }
+    Ok(received)
+}
+
 /// The agent environment that connects the provider to `provider` (prefix `PROVIDER`) and the
 /// caller to `caller` (prefix `CALLER`).
 pub(super) fn provider_and_caller_env(
@@ -1084,15 +1105,14 @@ pub(super) fn fast_retry(max_attempts: u32) -> RetryConfig {
     }
 }
 
-/// When the agent has active entity metadata, asserts that it holds no tool operation, no lane
-/// holder, no active lane invocation and no slot invocation. Absent metadata passes.
+/// When the agent has active entity metadata, asserts that it holds no tool operation, no active
+/// lane invocation and no slot invocation. Absent metadata passes.
 pub(super) async fn assert_no_active_tool_work(
     executor: &TestWorkerExecutor,
     agent_id: &OwnedAgentId,
 ) {
     if let Some(active) = executor.active_entity_metadata(agent_id).await {
         assert!(active.tool_operations.operations.is_empty());
-        assert!(active.lane.holder.is_none());
         assert_eq!(active.lane.active_invocation_count, 0);
         assert!(active.slots.iter().all(|slot| slot.invocations.is_empty()));
     }

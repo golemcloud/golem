@@ -16,8 +16,7 @@
 
 use crate::{
     AgentInitializationEnqueueGateHandle, TestContext, TestExecutorOverrides, TestWorkerExecutor,
-    WorkerExecutorTestDependencies, start_customized, start_with_overrides,
-    start_with_redis_oplog_config,
+    WorkerExecutorTestDependencies, start_customized, start_with_overrides, start_with_redis_cache,
 };
 use anyhow::anyhow;
 use golem_common::model::RetryConfig;
@@ -47,10 +46,10 @@ pub(crate) enum StartedWith {
         retry_override: Option<RetryConfig>,
         snapshot_policy_override: Option<SnapshotPolicy>,
         http_client_override: Option<HttpClientConfig>,
-        oplog_config_override: Option<OplogConfig>,
+        oplog_config_override: Box<Option<OplogConfig>>,
     },
     Overrides(Box<TestExecutorOverrides>),
-    RedisOplog(Option<OplogConfig>),
+    RedisCache,
 }
 
 impl StartedWith {
@@ -74,16 +73,14 @@ impl StartedWith {
                     retry_override,
                     snapshot_policy_override,
                     http_client_override,
-                    oplog_config_override,
+                    *oplog_config_override,
                 )
                 .await
             }
             StartedWith::Overrides(overrides) => {
                 start_with_overrides(deps, context, *overrides).await
             }
-            StartedWith::RedisOplog(oplog_config_override) => {
-                start_with_redis_oplog_config(deps, context, oplog_config_override).await
-            }
+            StartedWith::RedisCache => start_with_redis_cache(deps, context).await,
         }
     }
 }
@@ -100,7 +97,7 @@ impl TestWorkerExecutor {
     ///
     /// Supported for executors created by `start`, `start_with_snapshot_policy`,
     /// `start_with_http_client_config`, `start_with_oplog_config`, `start_customized`,
-    /// `start_with_overrides`, `start_with_redis_storage` and `start_with_redis_oplog_config`.
+    /// `start_with_overrides` and `start_with_redis_cache`.
     /// For the others, `restart` fails before it tears anything down.
     pub async fn restart(self, teardown: Teardown) -> anyhow::Result<Self> {
         let started_with = self.started_with.clone().ok_or_else(|| {

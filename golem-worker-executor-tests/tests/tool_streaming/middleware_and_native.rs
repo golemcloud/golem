@@ -475,7 +475,6 @@ async fn nested_guest_traps_isolate_children_and_settle_parent_descendants(
         );
         if let Some(active) = executor.active_entity_metadata(&worker).await {
             assert!(active.tool_operations.operations.is_empty());
-            assert!(active.lane.holder.is_none());
             assert_eq!(active.lane.active_invocation_count, 0);
             assert!(active.slots.iter().all(|slot| slot.invocations.is_empty()));
         }

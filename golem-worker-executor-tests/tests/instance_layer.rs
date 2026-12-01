@@ -87,7 +87,7 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::agent_secret::AgentSecret;
 use golem_service_base::model::component::Component;
 use golem_service_base::replayable_stream::ReplayableStream;
-use golem_test_framework::dsl::{CALL_TIMEOUT, GATE_TIMEOUT, TestDsl, assert_pending, within};
+use golem_test_framework::dsl::{CALL_TIMEOUT, GATE_TIMEOUT, TestDsl, within};
 use golem_worker_executor::durable_host::{
     DurableWorkerCtx, DurableWorkerCtxView, TestEntityBoundaryClaim, TestReplayEvent,
 };
@@ -107,7 +107,7 @@ use golem_worker_executor::worker::invocation::{
     InvokeResult, invoke_observed_and_traced, lower_invocation,
 };
 use golem_worker_executor::worker::owner_lane::{
-    EntityCallMode, OwnerInvocationId, OwnerInvocationPermit, OwnerLane,
+    EntityCallMode, OwnerInvocationId, OwnerInvocationRegistration, OwnerLane,
 };
 use golem_worker_executor::workerctx::{
     EntityInvocationManagement, InvocationManagement, WorkerCtx,
@@ -307,7 +307,7 @@ async fn install_replay(
 /// The primary lane permit and the claimed entity boundary of a replayed invocation.
 struct ReplayClaim {
     active: Arc<ActiveAgent<TestWorkerCtx>>,
-    primary: OwnerInvocationPermit,
+    primary: OwnerInvocationRegistration,
     claim: TestEntityBoundaryClaim,
 }
 
@@ -332,11 +332,7 @@ async fn claim_replay(
     expected_entity_start: OplogIndex,
 ) -> anyhow::Result<ReplayClaim> {
     let execution = owner.active.execution();
-    let primary = execution
-        .lane()
-        .enter_primary(invocation_start)?
-        .acquire()
-        .await?;
+    let primary = execution.lane().enter_primary(invocation_start)?;
     execution
         .test_replay_invocation_started(invocation_start)
         .await?;
@@ -549,12 +545,7 @@ async fn gol838_derivation_pairs_wallet_with_live_or_historical_namespace(
     for historical in [false, true] {
         let parent_start = stage_invocation_started(active).await?;
         let parent_id = OwnerInvocationId::Agent(parent_start);
-        let parent = active
-            .execution()
-            .lane()
-            .enter_primary(parent_start)?
-            .acquire()
-            .await?;
+        let parent = active.execution().lane().enter_primary(parent_start)?;
         let (mode, ids) = if historical {
             (InvocationExecutionMode::ReplayingCompleted, REPLAY_IDS)
         } else {
@@ -808,7 +799,6 @@ async fn record_entity_call(
             function_name,
             invocation_id: Some(DurableInvocationId::new(entity_start, ordinal)),
             observational_owner: None,
-            driver: None,
             request,
             durable_function_type,
             span_started: None,
@@ -979,12 +969,7 @@ async fn cross_store_wallet_change(
         .await
         .next();
     let parent_id = OwnerInvocationId::Agent(parent_start);
-    let parent = active
-        .execution()
-        .lane()
-        .enter_primary(parent_start)?
-        .acquire()
-        .await?;
+    let parent = active.execution().lane().enter_primary(parent_start)?;
     let entity =
         AgentEntity::ToolMiddleware(ToolMiddlewareName::try_from("wallet-observer").unwrap());
     let activation = Arc::new(middleware_activation(
@@ -1643,9 +1628,6 @@ where
     let parent_id = OwnerInvocationId::Agent(parent_start);
     let parent = lane
         .enter_primary(parent_start)
-        .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
-        .acquire()
-        .await
         .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
     let caller = callers::agent(
         owner_id.agent_id,
@@ -1869,7 +1851,6 @@ async fn stage_entity_boundary(
             function_name: HostFunctionName::GolemEntityInvoke,
             invocation_id: None,
             observational_owner: None,
-            driver: None,
             request: Some(OplogPayload::Inline(Box::new(
                 HostRequest::EntityInvocation(HostRequestEntityInvocation {
                     metadata: desert_rust::serialize_to_byte_vec(&metadata).unwrap(),
@@ -2009,7 +1990,7 @@ async fn completed_entity_replay_rejects_positional_calls(
     let entity_start = parent_start.next();
     let parent_id = OwnerInvocationId::Agent(parent_start);
     let lane = active.execution().lane();
-    let primary = lane.enter_primary(parent_start)?.acquire().await?;
+    let primary = lane.enter_primary(parent_start)?;
     let live_scope = owner.scope(
         &entity,
         entity_start,
@@ -2161,7 +2142,7 @@ async fn retry_decisions_replay_jitter_and_typed_errors(
     };
 
     // Live pass: the body records its retry decisions and typed errors.
-    let primary = lane.enter_primary(parent_start)?.acquire().await?;
+    let primary = lane.enter_primary(parent_start)?;
     stage_entity_boundary(active, &live_scope).await?;
     let live =
         run_retry_decisions(&owner, live_scope, parent_start, selector_fallback.clone()).await?;
@@ -2409,7 +2390,7 @@ async fn incomplete_tool_config_tail_reauthorizes_without_rejecting_recorded_rep
     let entity_start = parent_start.next();
     let parent_id = OwnerInvocationId::Agent(parent_start);
 
-    let primary = lane.enter_primary(parent_start)?.acquire().await?;
+    let primary = lane.enter_primary(parent_start)?;
     let live_scope = owner.scope(
         &entity,
         entity_start,
@@ -2606,7 +2587,7 @@ async fn run_incomplete_tool_reveal_tail_reauthorization(
     let entity_start = parent_start.next();
     let parent_id = OwnerInvocationId::Agent(parent_start);
 
-    let primary = lane.enter_primary(parent_start)?.acquire().await?;
+    let primary = lane.enter_primary(parent_start)?;
     let live_scope = owner.scope(
         &entity,
         entity_start,
@@ -2754,12 +2735,7 @@ async fn gol838_retained_entity_roots_survive_body_cleanup_and_detached_settleme
         .await
         .next();
     let parent_id = OwnerInvocationId::Agent(start);
-    let parent = active
-        .execution()
-        .lane()
-        .enter_primary(start)?
-        .acquire()
-        .await?;
+    let parent = active.execution().lane().enter_primary(start)?;
     let shared = CardId::new();
     let first_root = CardId::new();
     let second_root = CardId::new();
@@ -3255,7 +3231,7 @@ async fn transient_body_panic_becomes_an_error(
 #[test]
 #[timeout("120s")]
 #[tracing::instrument]
-async fn entity_slots_lane_and_all_live_call_modes(
+async fn entity_slots_and_all_live_call_modes(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
@@ -3304,7 +3280,7 @@ async fn entity_slots_lane_and_all_live_call_modes(
         .await
         .next();
     let root_id = OwnerInvocationId::Agent(root_start);
-    let root = lane.enter_primary(root_start)?.acquire().await?;
+    let root = lane.enter_primary(root_start)?;
     let slot = owner.active.entity_slot(&entity);
     let slots = SlotLane {
         owner,
@@ -3318,9 +3294,10 @@ async fn entity_slots_lane_and_all_live_call_modes(
     };
 
     slots_incapable_calls_overlap_in_distinct_stores(&slots).await?;
-    let first_start = slots_capable_calls_serialize_on_the_lane(&slots).await?;
-    let panic_start = slots_body_panic_holds_the_lane_until_finalized(&slots, first_start).await?;
-    slots_capable_async_body_waits_for_its_await(&slots, panic_start).await?;
+    let first_start = slots_capable_calls_run_at_once(&slots).await?;
+    let panic_start =
+        slots_body_panic_keeps_registrations_until_finalized(&slots, first_start).await?;
+    slots_capable_async_body_starts_at_its_start(&slots, panic_start).await?;
     slots_dropped_capable_fire_and_forget_body_runs(slots, root, panic_start).await?;
 
     Ok(())
@@ -3356,8 +3333,8 @@ impl SlotLane {
     }
 }
 
-/// Incapable synchronous, asynchronous, and fire-and-forget calls all begin immediately while the
-/// primary still owns the filesystem lane, and same-entity calls use distinct Stores.
+/// Synchronous, asynchronous, and fire-and-forget calls all begin immediately while the primary
+/// runs, and same-entity calls use distinct Stores.
 async fn slots_incapable_calls_overlap_in_distinct_stores(slots: &SlotLane) -> anyhow::Result<()> {
     let SlotLane {
         owner,
@@ -3480,12 +3457,13 @@ async fn slots_incapable_calls_overlap_in_distinct_stores(slots: &SlotLane) -> a
     Ok(())
 }
 
-/// Two synchronous capable calls to the same slot serialize on the owner lane, not the slot.
-/// Returns the index of the first call.
-async fn slots_capable_calls_serialize_on_the_lane(slots: &SlotLane) -> anyhow::Result<OplogIndex> {
+/// Two synchronous filesystem-capable calls to the same slot run at once: the owner lane only
+/// tracks the call graph and never serializes bodies. Returns the index of the first call.
+async fn slots_capable_calls_run_at_once(slots: &SlotLane) -> anyhow::Result<OplogIndex> {
     let SlotLane {
         owner,
         capable_activation,
+        lane,
         root_start,
         root_id,
         ..
@@ -3494,10 +3472,10 @@ async fn slots_capable_calls_serialize_on_the_lane(slots: &SlotLane) -> anyhow::
     let owner_metadata = &owner.metadata;
     let first_start = root_start.next().next().next().next();
     let first_scope = slots.live_scope(first_start, capable_activation.clone());
-    let (first_started, first_started_rx) = tokio::sync::oneshot::channel();
-    let (release_first, release_first_rx) = tokio::sync::oneshot::channel();
-    let (first_finalizing, first_finalizing_rx) = tokio::sync::oneshot::channel();
-    let (release_first_finalizer, release_first_finalizer_rx) = tokio::sync::oneshot::channel();
+    let capable_started = Arc::new(tokio::sync::Barrier::new(3));
+    let capable_release = Arc::new(tokio::sync::Barrier::new(3));
+    let first_started = capable_started.clone();
+    let first_release = capable_release.clone();
     let first = active_agent.start_entity_invocation(
         root_id.clone(),
         first_scope,
@@ -3513,19 +3491,16 @@ async fn slots_capable_calls_serialize_on_the_lane(slots: &SlotLane) -> anyhow::
                     2,
                     "filesystem-capable entity Stores retain the standard preopens"
                 );
-                let _ = first_started.send(());
-                let _ = release_first_rx.await;
+                first_started.wait().await;
+                first_release.wait().await;
                 Ok(())
             })
         },
-        move |result| async move {
-            let _ = first_finalizing.send(());
-            let _ = release_first_finalizer_rx.await;
-            result
-        },
+        std::future::ready,
     )?;
     let second_scope = slots.live_scope(first_start.next(), capable_activation.clone());
-    let (second_started, second_started_rx) = tokio::sync::oneshot::channel();
+    let second_started = capable_started.clone();
+    let second_release = capable_release.clone();
     let second = active_agent.start_entity_invocation(
         root_id.clone(),
         second_scope,
@@ -3533,7 +3508,8 @@ async fn slots_capable_calls_serialize_on_the_lane(slots: &SlotLane) -> anyhow::
         EntityCallMode::Synchronous,
         move |_, _| {
             Box::pin(async move {
-                let _ = second_started.send(());
+                second_started.wait().await;
+                second_release.wait().await;
                 Ok(())
             })
         },
@@ -3541,45 +3517,22 @@ async fn slots_capable_calls_serialize_on_the_lane(slots: &SlotLane) -> anyhow::
     )?;
     within(
         GATE_TIMEOUT,
-        "the first capable body to start",
-        first_started_rx,
+        "both filesystem-capable bodies to run at once",
+        capable_started.wait(),
     )
-    .await??;
-    let mut second_started_rx = Box::pin(second_started_rx);
-    assert_pending(
-        &mut second_started_rx,
-        "the second capable body must wait for the first terminal",
-    )
-    .await;
-    let _ = release_first.send(());
-    let first_root = root_id.clone();
-    let first_waiter = tokio::spawn(async move { first.await_result(&first_root).await });
-    within(
-        GATE_TIMEOUT,
-        "the outer-terminal finalizer to run after the body",
-        first_finalizing_rx,
-    )
-    .await??;
-    assert_pending(
-        &mut second_started_rx,
-        "the lane must remain held until the durable outer-terminal finalizer completes",
-    )
-    .await;
-    let _ = release_first_finalizer.send(());
-    first_waiter.await??;
-    within(
-        GATE_TIMEOUT,
-        "the second capable body to start after the first terminal",
-        &mut second_started_rx,
-    )
-    .await??;
+    .await?;
+    assert_eq!(lane.metadata().active_invocation_count, 3);
+    capable_release.wait().await;
+    first.await_result(root_id).await?;
     second.await_result(root_id).await?;
+    assert_eq!(lane.metadata().active_invocation_count, 1);
     Ok(first_start)
 }
 
-/// A body panic is converted to a terminal error while the registration and lane remain held
-/// through the durable outer-terminal finalizer. Returns the index of the panicking call.
-async fn slots_body_panic_holds_the_lane_until_finalized(
+/// A body panic is converted to a terminal error while the slot registration and the call graph
+/// registration remain through the durable outer-terminal finalizer. Returns the index of the
+/// panicking call.
+async fn slots_body_panic_keeps_registrations_until_finalized(
     slots: &SlotLane,
     first_start: OplogIndex,
 ) -> anyhow::Result<OplogIndex> {
@@ -3593,7 +3546,6 @@ async fn slots_body_panic_holds_the_lane_until_finalized(
     } = slots;
     let panic_start = first_start.next().next();
     let panic_scope = slots.live_scope(panic_start, capable_activation.clone());
-    let panic_invocation = OwnerInvocationId::Entity(panic_scope.invocation_id().clone());
     let (panic_finalizing, panic_finalizing_rx) = tokio::sync::oneshot::channel();
     let (release_panic_finalizer, release_panic_finalizer_rx) = tokio::sync::oneshot::channel();
     let panicking = owner.active.start_entity_invocation(
@@ -3624,14 +3576,14 @@ async fn slots_body_panic_holds_the_lane_until_finalized(
     )
     .await??;
     assert_eq!(slot.active_invocation_count(), 1);
-    assert_eq!(lane.holder(), Some(panic_invocation));
+    assert_eq!(lane.metadata().active_invocation_count, 2);
     let _ = release_panic_finalizer.send(());
     assert!(panic_waiter.await?.is_err());
     Ok(panic_start)
 }
 
-/// A capable async body is launch-deferred until get/await establishes the causal lane grant.
-async fn slots_capable_async_body_waits_for_its_await(
+/// A capable asynchronous body starts at its Start, before anything awaits it.
+async fn slots_capable_async_body_starts_at_its_start(
     slots: &SlotLane,
     panic_start: OplogIndex,
 ) -> anyhow::Result<()> {
@@ -3659,38 +3611,24 @@ async fn slots_capable_async_body_waits_for_its_await(
         },
         std::future::ready,
     )?;
-    let mut async_started_rx = Box::pin(async_started_rx);
-    assert_pending(
-        &mut async_started_rx,
-        "capable async body must not start at Start",
-    )
-    .await;
-    assert_eq!(slot.active_invocation_count(), 1);
-    assert_eq!(
-        slot.charged_linear_memory_bytes(),
-        0,
-        "a launch-deferred invocation has no Store charge before its lane grant"
-    );
-    let wait_root = root_id.clone();
-    let async_waiter = tokio::spawn(async move { async_capable.await_result(&wait_root).await });
     within(
         GATE_TIMEOUT,
-        "await to grant the capable body the lane",
-        &mut async_started_rx,
+        "a capable asynchronous body to start without an await",
+        async_started_rx,
     )
     .await??;
+    assert_eq!(slot.active_invocation_count(), 1);
     assert!(slot.charged_linear_memory_bytes() > 0);
     let _ = release_async.send(());
-    async_waiter.await??;
+    async_capable.await_result(root_id).await?;
     Ok(())
 }
 
-/// A dropped capable fire-and-forget handle does not suppress its body; it becomes eligible at
-/// the launching invocation's terminal, the release of `root`, and still drops its Store when
-/// done.
+/// A dropped capable fire-and-forget handle does not suppress its body, and the body drops its
+/// Store when done.
 async fn slots_dropped_capable_fire_and_forget_body_runs(
     slots: SlotLane,
-    root: OwnerInvocationPermit,
+    root: OwnerInvocationRegistration,
     panic_start: OplogIndex,
 ) -> anyhow::Result<()> {
     let SlotLane {
@@ -3725,18 +3663,11 @@ async fn slots_dropped_capable_fire_and_forget_body_runs(
         },
         std::future::ready,
     )?;
-    let mut fire_started_rx = Box::pin(fire_started_rx);
-    assert_pending(
-        &mut fire_started_rx,
-        "a capable fire-and-forget body must not start before the launching invocation's terminal",
-    )
-    .await;
     drop(fire_capable);
-    drop(root);
     within(
         GATE_TIMEOUT,
-        "the primary terminal to grant a queued fire-and-forget body",
-        &mut fire_started_rx,
+        "a capable fire-and-forget body to start at its Start",
+        fire_started_rx,
     )
     .await??;
     within(
@@ -3745,6 +3676,7 @@ async fn slots_dropped_capable_fire_and_forget_body_runs(
         fire_completed_rx,
     )
     .await??;
+    drop(root);
     within(
         GATE_TIMEOUT,
         "every completed entity Store to unregister and drop",
@@ -3808,7 +3740,7 @@ async fn middleware_and_nested_tool_invocations_use_generic_slots_scopes_and_met
     let lane = active_agent.execution().lane();
     let root_start = stage_invocation_started(active_agent).await?;
     let root_id = OwnerInvocationId::Agent(root_start);
-    let root = lane.enter_primary(root_start)?.acquire().await?;
+    let root = lane.enter_primary(root_start)?;
     let middleware_start = root_start.next();
     let middleware_scope = owner.scope(
         &middleware_entity,
@@ -3978,7 +3910,7 @@ async fn owner_deletion_cancels_entity_bodies_and_fences_admission(
 
     let delete_parent_start = stage_invocation_started(active_agent).await?;
     let delete_parent = OwnerInvocationId::Agent(delete_parent_start);
-    let delete_parent_permit = lane.enter_primary(delete_parent_start)?.acquire().await?;
+    let delete_parent_permit = lane.enter_primary(delete_parent_start)?;
     let delete_start = delete_parent_start.next();
     let delete_scope = owner.scope(
         &tool_entity,
@@ -4068,7 +4000,7 @@ async fn owner_deletion_cancels_entity_bodies_and_fences_admission(
 #[test]
 #[timeout("120s")]
 #[tracing::instrument]
-async fn entity_filesystem_streams_share_root_and_block_executor_inspection(
+async fn entity_filesystem_streams_share_root_and_run_beside_executor_inspection(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
@@ -4109,7 +4041,7 @@ async fn entity_filesystem_streams_share_root_and_block_executor_inspection(
         .await
         .next();
     let root_id = OwnerInvocationId::Agent(root_start);
-    let root = lane.enter_primary(root_start)?.acquire().await?;
+    let root = lane.enter_primary(root_start)?;
     let scope = owner
         .scope(
             &entity,
@@ -4160,30 +4092,20 @@ async fn entity_filesystem_streams_share_root_and_block_executor_inspection(
     )
     .await??;
 
-    let inspecting_executor = executor.clone();
-    let inspecting_worker = owner.id.clone();
-    let mut inspection = tokio::spawn(async move {
-        inspecting_executor
-            .get_file_contents(&inspecting_worker, "/entity-stream.bin")
-            .await
-    });
-    assert_pending(
-        &mut inspection,
-        "executor filesystem inspection must not overlap a capable entity body",
+    // The inspection runs while the capable entity body holds the lane, and sees what it wrote
+    // in the owner's root.
+    let contents = within(
+        GATE_TIMEOUT,
+        "executor filesystem inspection beside a capable entity body",
+        executor.get_file_contents(&owner.id, "/entity-stream.bin"),
     )
-    .await;
+    .await??;
+    assert_eq!(contents.len(), 131_072);
+    assert!(contents.iter().all(|byte| *byte == 0));
 
     let _ = release_body.send(());
     body.await_result(&root_id).await?;
     drop(root);
-    let contents = within(
-        GATE_TIMEOUT,
-        "the inspection to resume after the entity returns the lane",
-        inspection,
-    )
-    .await???;
-    assert_eq!(contents.len(), 131_072);
-    assert!(contents.iter().all(|byte| *byte == 0));
     Ok(())
 }
 
@@ -4228,7 +4150,7 @@ async fn filesystem_capable_entity_stream_replays_on_owner_filesystem(
     let entity_start = parent_start.next();
     let parent_id = OwnerInvocationId::Agent(parent_start);
 
-    let primary = lane.enter_primary(parent_start)?.acquire().await?;
+    let primary = lane.enter_primary(parent_start)?;
     let authority_wallet = active_agent.primary().get_wallet_cards().await?;
     let live_scope = owner
         .scope(
@@ -4465,7 +4387,7 @@ async fn entity_provisioning_is_lane_scoped_idempotent_and_conflict_checked(
         .await
         .next();
     let root_id = OwnerInvocationId::Agent(root_start);
-    let root = lane.enter_primary(root_start)?.acquire().await?;
+    let root = lane.enter_primary(root_start)?;
     let authority_wallet = active_agent.primary().get_wallet_cards().await?;
 
     let first_scope = owner

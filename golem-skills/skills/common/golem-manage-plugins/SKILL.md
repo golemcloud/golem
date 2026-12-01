@@ -32,7 +32,8 @@ Add plugins to a component or agent in `golem.yaml` using the `plugins` field:
 components:
   my-app:service:
     plugins:
-      - name: golem-otlp-exporter
+      - installationName: golem-otlp-exporter
+        name: golem-otlp-exporter
         version: "1.5.8"
         parameters:
           endpoint: "http://localhost:4318"
@@ -41,7 +42,8 @@ components:
 agents:
   MyAgent:
     plugins:
-      - name: golem-otlp-exporter
+      - installationName: golem-otlp-exporter
+        name: golem-otlp-exporter
         version: "1.5.8"
         parameters:
           endpoint: "https://otel-collector.example.com:4318"
@@ -65,7 +67,8 @@ Plugin parameter values support **Jinja-style template substitution** using `{{ 
 
 ```yaml
 plugins:
-  - name: golem-otlp-exporter
+  - installationName: golem-otlp-exporter
+    name: golem-otlp-exporter
     version: "1.5.8"
     parameters:
       endpoint: "{{ OTLP_ENDPOINT }}"
@@ -82,7 +85,8 @@ Plugins can be defined in `componentTemplates` and inherited via the cascade sys
 componentTemplates:
   observability:
     plugins:
-      - name: golem-otlp-exporter
+      - installationName: golem-otlp-exporter
+        name: golem-otlp-exporter
         version: "1.5.8"
         parameters:
           endpoint: "http://localhost:4318"
@@ -124,7 +128,8 @@ CLI output masking depends on the **parameter name**, not its value or the envir
 components:
   my-app:service:
     plugins:
-      - name: golem-otlp-exporter
+      - installationName: golem-otlp-exporter
+        name: golem-otlp-exporter
         version: "1.5.8"
         parameters:
           endpoint: "http://localhost:4318"
@@ -132,7 +137,8 @@ components:
       app-env:production:
         pluginsMergeMode: replace
         plugins:
-          - name: golem-otlp-exporter
+          - installationName: golem-otlp-exporter
+            name: golem-otlp-exporter
             version: "1.5.8"
             parameters:
               endpoint: "https://otel.prod.example.com:4318"

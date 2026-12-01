@@ -41,7 +41,7 @@ use golem_common::model::component::ComponentDto;
 use golem_common::model::durable_stream::StreamTerminal;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::type_id::TypeId;
-use golem_common::model::{AgentId, IdempotencyKey, InvocationRequestKey};
+use golem_common::model::{AgentId, IdempotencyKey, IdempotencyScope, InvocationRequestKey};
 use golem_common::schema::{SchemaValue, TypedSchemaValue};
 use golem_schema::proto::golem::common::Uuid as ProtoUuid;
 use golem_schema::proto::golem::schema::{
@@ -71,13 +71,13 @@ pub type LocalTypeIds = fn(EnvironmentId, &AgentTypeName) -> TypeId;
 #[must_use]
 pub struct InvocationStartBuilder<'a> {
     component: &'a ComponentDto,
-    auth_ctx: AuthCtx,
     start: InvocationStart,
     idempotency_key: IdempotencyKey,
     key_target: Option<ParsedAgentKey>,
     with_request_key: bool,
     local_type_ids: Option<LocalTypeIds>,
     agent_type_id: Option<TypeId>,
+    idempotency_scope: Option<IdempotencyScope>,
 }
 
 impl<'a> InvocationStartBuilder<'a> {
@@ -109,18 +109,26 @@ impl<'a> InvocationStartBuilder<'a> {
         Self {
             component,
             start: InvocationStart {
-                auth_ctx: Some(auth_ctx.clone().into()),
+                auth_ctx: Some(auth_ctx.into()),
                 caller: Some(Caller::anonymous().into()),
                 environment_id: Some(component.environment_id.into()),
                 ..Default::default()
             },
-            auth_ctx,
             idempotency_key: IdempotencyKey::fresh(),
             key_target: None,
             with_request_key: false,
             local_type_ids: None,
             agent_type_id: None,
+            idempotency_scope: None,
         }
+    }
+
+    /// The caller scope of the idempotency key, which the request key and the ID of an
+    /// ephemeral key target derive from. Without it the key has no scope, as for a system
+    /// request.
+    pub fn idempotency_scope(mut self, scope: Option<IdempotencyScope>) -> Self {
+        self.idempotency_scope = scope;
+        self
     }
 
     /// Sends the component's account as the component owner, as the worker service fills it in.
@@ -235,10 +243,8 @@ impl<'a> InvocationStartBuilder<'a> {
 
     pub fn build(self) -> anyhow::Result<InvocationStart> {
         let mut start = self.start;
-        let request_key = InvocationRequestKey::external(
-            self.auth_ctx.idempotency_scope(),
-            Some(&self.idempotency_key),
-        );
+        let request_key =
+            InvocationRequestKey::external(self.idempotency_scope, Some(&self.idempotency_key));
         if let Some(key) = &self.key_target {
             let owner_key = request_key.owner_key(start.method_name.as_deref().unwrap_or_default());
             let (target, constructor) =

@@ -3313,8 +3313,8 @@ async fn interrupt_while_parked_in_p3_tcp_receive(
         !after_resume
             .iter()
             .any(|entry| entry.oplog_index > before_invocation
-                && matches!(entry.entry, PublicOplogEntry::Jump(_))),
-        "resume does not jump back in the oplog"
+                && matches!(entry.entry, PublicOplogEntry::Revert(_))),
+        "resume does not revert the oplog"
     );
     assert_eq!(
         method_progress(&after_resume),

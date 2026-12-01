@@ -137,7 +137,6 @@ async fn scala_sdk_runs_the_shared_permission_card_scenario(
             "before=false",
             "per-call=true",
             "default=true",
-            "cancelable=true",
             "after=false",
             "scope-usable=true",
             "denied-derive=NotPermitted",

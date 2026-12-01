@@ -479,3 +479,102 @@ async fn readonly_cache_varies_when_valid_bearer_principal_changes(
     }
     Ok(())
 }
+
+/// Signs `subject` in once through the provider with a cookie login, and returns the session
+/// cookie. Each later request with this cookie carries the same caller record.
+async fn cookie_sign_in(
+    context: &PkceContext,
+    agent: &str,
+    subject: &str,
+) -> anyhow::Result<String> {
+    context.fixture.set_subject(subject);
+    let protected = context
+        .gateway
+        .base_url
+        .join(&format!("/principal-agent/{agent}/authed-principal"))?;
+    let start = context.gateway.client.get(protected).send().await?;
+    assert_eq!(start.status(), reqwest::StatusCode::FOUND);
+    let provider_url = Url::parse(start.headers()[reqwest::header::LOCATION].to_str()?)?;
+    let provider = OidcFixture::client_without_redirects()
+        .get(provider_url)
+        .send()
+        .await?;
+    let callback = Url::parse(provider.headers()[reqwest::header::LOCATION].to_str()?)?;
+    let callback = context
+        .gateway
+        .client
+        .get(gateway_url(context, &callback)?)
+        .send()
+        .await?;
+    assert_eq!(callback.status(), reqwest::StatusCode::FOUND);
+    Ok(callback.headers()[reqwest::header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned())
+}
+
+/// Sends one counting write with an `Idempotency-Key`, with the session `cookie` or as an
+/// anonymous caller. Returns the invocation that the receipt names and the count that the agent
+/// returned.
+async fn keyed_count(
+    context: &PkceContext,
+    path: &str,
+    cookie: Option<&str>,
+    key: &str,
+) -> anyhow::Result<(golem_common::model::InvocationId, Value)> {
+    let mut request = context
+        .gateway
+        .client
+        .post(context.gateway.base_url.join(path)?)
+        .header("Idempotency-Key", key);
+    if let Some(cookie) = cookie {
+        request = request.header(reqwest::header::COOKIE, cookie);
+    }
+    let response = request.send().await?;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let invocation = super::assert_invocation_receipt(&context.gateway, &response).await?;
+    let count: Value = response.json().await?;
+    Ok((invocation.id(), count))
+}
+
+/// A retry through an HTTP route with the same `Idempotency-Key` reaches the first invocation only
+/// for the same signed-in caller. Each user signs in once, and the session keeps the caller's
+/// record, so a retry in that session is the same request. Another user with the same key gets an
+/// invocation of its own, and the key of an anonymous caller is ignored, so each anonymous request
+/// runs.
+#[test]
+#[timeout("180s")]
+async fn a_route_retry_reaches_the_first_call_only_for_the_same_signed_in_caller(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let context = context(deps, true).await?;
+    let agent = format!("retry-{}", uuid::Uuid::new_v4());
+    let authed = format!("/principal-agent/{agent}/authed-increment");
+    let anonymous = format!("/principal-agent/{agent}/increment");
+    let key = "the-same-key";
+    let alice = cookie_sign_in(&context, &agent, "alice").await?;
+    let bob = cookie_sign_in(&context, &agent, "bob").await?;
+
+    let (alice_first, count) = keyed_count(&context, &authed, Some(&alice), key).await?;
+    assert_eq!(count, 1.0);
+    let (alice_retry, count) = keyed_count(&context, &authed, Some(&alice), key).await?;
+    assert_eq!(alice_retry, alice_first);
+    assert_eq!(count, 1.0, "the retry of alice must not run again");
+
+    let (bob_first, count) = keyed_count(&context, &authed, Some(&bob), key).await?;
+    assert_ne!(bob_first, alice_first);
+    assert_eq!(count, 2.0, "bob's key is not alice's key");
+    let (bob_retry, count) = keyed_count(&context, &authed, Some(&bob), key).await?;
+    assert_eq!(bob_retry, bob_first);
+    assert_eq!(count, 2.0, "the retry of bob must not run again");
+
+    let (anonymous_first, count) = keyed_count(&context, &anonymous, None, key).await?;
+    assert_eq!(count, 3.0);
+    let (anonymous_again, count) = keyed_count(&context, &anonymous, None, key).await?;
+    assert_ne!(anonymous_again, anonymous_first);
+    assert_eq!(count, 4.0, "an anonymous caller's key is ignored");
+
+    Ok(())
+}

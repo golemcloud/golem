@@ -97,6 +97,8 @@ fn standalone_tool_activation() -> ToolActivationSnapshot {
         component_name: "test:report".try_into().unwrap(),
     };
     let plugin = |grant, destination: &str| InstalledPlugin {
+        installation_id: Uuid::from_u128(grant).into(),
+        installation_name: format!("processor-{grant}"),
         environment_plugin_grant_id: Uuid::from_u128(grant).into(),
         priority: PluginPriority(0),
         parameters: [("destination".to_string(), destination.to_string())].into(),

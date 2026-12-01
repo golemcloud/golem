@@ -23,6 +23,7 @@
 //     golem:network@0.1.0
 //     wasi:http@0.3.0
 //     golem:agent-guest
+//     golem:file-lock@0.1.0
 //     wasi:io@0.2.6
 //     wasi:clocks@0.2.6
 //     wasi:filesystem@0.2.6
@@ -60,7 +61,7 @@ func RevokeCard(c *golem_core_types.PermissionCard) witTypes.Result[uint32, gole
 
 		result0 = witTypes.Ok[uint32, golem_permissions_types.PermissionError](uint32(*(*int32)(unsafe.Add(unsafe.Pointer(returnArea), 4))))
 	case 1:
-		result := wasm_lift_1_t1011(unsafe.Add(unsafe.Pointer(returnArea), 4))
+		result := wasm_lift_1_t1006(unsafe.Add(unsafe.Pointer(returnArea), 4))
 
 		result0 = witTypes.Err[uint32, golem_permissions_types.PermissionError](result)
 	default:
@@ -72,7 +73,7 @@ func RevokeCard(c *golem_core_types.PermissionCard) witTypes.Result[uint32, gole
 }
 
 //go:noinline
-func wasm_lift_1_t1011(src unsafe.Pointer) golem_permissions_types.PermissionError {
+func wasm_lift_1_t1006(src unsafe.Pointer) golem_permissions_types.PermissionError {
 	var variant golem_permissions_types.PermissionError
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:

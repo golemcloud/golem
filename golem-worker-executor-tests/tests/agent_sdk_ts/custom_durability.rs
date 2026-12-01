@@ -659,7 +659,7 @@ async fn ts_custom_durability_recovers_one_completed_and_one_incomplete_sibling(
     assert!(
         entries
             .iter()
-            .all(|entry| !matches!(&entry.entry, PublicOplogEntry::Jump(_))),
+            .all(|entry| !matches!(&entry.entry, PublicOplogEntry::Revert(_))),
         "recovery must not roll back sibling history"
     );
     drop(server);
@@ -857,7 +857,7 @@ async fn ts_custom_durability_recovers_a_request_cancelled_inside_an_open_operat
     assert!(
         entries
             .iter()
-            .all(|entry| !matches!(&entry.entry, PublicOplogEntry::Jump(_))),
+            .all(|entry| !matches!(&entry.entry, PublicOplogEntry::Revert(_))),
         "recovery must not roll back history"
     );
     drop(server);

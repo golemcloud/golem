@@ -37,6 +37,7 @@ impl TestWorkerExecutor {
         InvocationStartBuilder::new(component, method, self.auth_ctx())
             .component_owner()
             .local_type_ids(local_type_id)
+            .idempotency_scope(self.idempotency_scope())
     }
 
     /// Starts an [`InvocationStartBuilder`] for a lookup of a recorded invocation of an agent of
@@ -45,6 +46,7 @@ impl TestWorkerExecutor {
         InvocationStartBuilder::for_lookup(component, self.auth_ctx())
             .component_owner()
             .local_type_ids(local_type_id)
+            .idempotency_scope(self.idempotency_scope())
     }
 
     /// Sends `start` and opens its session. Reads no response. The session validates every

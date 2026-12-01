@@ -19,7 +19,7 @@ use crate::base_model::caller::{
     PublicClaims, PublicPrincipal, PublicTokenProvenance, PublicToolPrincipal, PublicUserPrincipal,
     TokenProvenance, ToolPrincipal, UserPrincipal,
 };
-use crate::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
+use crate::base_model::component::PluginInstallationId;
 use crate::base_model::tool::ToolName;
 use crate::model::oplog::{AgentResourceId, OplogErrorKind, ReplayDivergence};
 use crate::model::regions::OplogRegion;
@@ -1273,7 +1273,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::AgentMetadata> for AgentMetad
             active_plugins: value
                 .active_plugins
                 .into_iter()
-                .map(EnvironmentPluginGrantId::try_from)
+                .map(PluginInstallationId::try_from)
                 .collect::<Result<HashSet<_, _>, _>>()?,
             skipped_regions: value
                 .skipped_regions

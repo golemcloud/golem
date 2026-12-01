@@ -552,7 +552,7 @@ async fn effect_custom_durability_recovers_one_completed_and_one_incomplete_sibl
     assert!(
         recovered
             .iter()
-            .all(|entry| !matches!(&entry.entry, PublicOplogEntry::Jump(_))),
+            .all(|entry| !matches!(&entry.entry, PublicOplogEntry::Revert(_))),
         "call-local recovery does not roll back sibling history"
     );
     assert_eq!(

@@ -21,13 +21,14 @@ use crate::agentic::agent_definition_http_endpoint::{
 use crate::agentic::agent_definition_read_only::extract_read_only;
 use crate::agentic::helpers::{
     AgentConfigAttrRemover, has_agent_config_attr, is_async_trait_attr, is_constructor_method,
+    takes_mut_self,
 };
 use crate::agentic::{
     async_trait_in_agent_definition_error, endpoint_on_constructor_method_error,
     endpoint_on_static_method_error, generic_type_in_agent_method_error,
     generic_type_in_agent_return_type_error, generic_type_in_constructor_error, get_remote_client,
     invalid_static_method_in_agent_error, multiple_constructor_methods_error,
-    no_constructor_method_error,
+    mut_self_in_non_serial_agent_error, no_constructor_method_error,
 };
 use crate::rpc_client_common::is_static_method;
 use proc_macro::TokenStream;
@@ -59,6 +60,7 @@ pub(crate) fn expand_agent_definition(
         http_mount,
         snapshotting,
         snapshotting_enabled,
+        serial,
     } = match parse_agent_definition_attributes(attrs, definition_kind) {
         Ok(v) => v,
         Err(err) => return err.to_compile_error(),
@@ -89,6 +91,18 @@ pub(crate) fn expand_agent_definition(
         .map(|tp| tp.ident.to_string())
         .collect::<Vec<_>>();
 
+    if !serial
+        && let Some(method) = agent_definition_trait
+            .items
+            .iter()
+            .find_map(|item| match item {
+                syn::TraitItem::Fn(method) if takes_mut_self(&method.sig) => Some(&method.sig),
+                _ => None,
+            })
+    {
+        return mut_self_in_non_serial_agent_error(method);
+    }
+
     let has_async_trait_attribute = agent_definition_trait.attrs.iter().any(is_async_trait_attr);
 
     if has_async_trait_attribute {
@@ -103,6 +117,7 @@ pub(crate) fn expand_agent_definition(
         agent_is_durable,
         http_mount,
         snapshotting,
+        serial,
         &type_parameters,
     ) {
         Ok(agent_type_with_remote_client) => {
@@ -312,6 +327,7 @@ fn get_agent_type_with_remote_client(
     agent_is_durable: bool,
     http_options: Option<proc_macro2::TokenStream>,
     snapshotting_value: proc_macro2::TokenStream,
+    serial: bool,
     type_parameters: &[String],
 ) -> Result<AgentTypeWithRemoteClient, TokenStream> {
     let mut constructor_methods = vec![];
@@ -792,6 +808,7 @@ fn get_agent_type_with_remote_client(
                 dependencies: vec![],
                 constructor,
                 mode: #mode_value,
+                serial: #serial,
                 http_mount: #http_options,
                 snapshotting: #snapshotting_value,
                 config,

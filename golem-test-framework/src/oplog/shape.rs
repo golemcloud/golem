@@ -411,8 +411,8 @@ impl<'a> OplogShape<'a> {
     }
 
     /// Applies the positional rule to each `Start` by the invocation that it belongs to, not only
-    /// by the segment that it lies in: a `Start` names its invocation through `driver`, its
-    /// numbered `invocation_id`, or its `parent_start_index`. A call of an earlier invocation that
+    /// by the segment that it lies in: a `Start` names its invocation through its numbered
+    /// `invocation_id`, or its `parent_start_index`. A call of an earlier invocation that
     /// starts or ends after that invocation's boundary breaks the rule even when a later
     /// `AgentInvocationStarted` comes first.
     fn check_attributed_positions(&self, segments: &[Segment], violations: &mut Vec<String>) {
@@ -431,12 +431,8 @@ impl<'a> OplogShape<'a> {
             };
             let start = entry.oplog_index;
             let Some(root) = params
-                .driver
-                .or_else(|| {
-                    params
-                        .invocation_id
-                        .and_then(|id| roots.get(&id.anchor).copied())
-                })
+                .invocation_id
+                .and_then(|id| roots.get(&id.anchor).copied())
                 .or_else(|| {
                     params
                         .parent_start_index
@@ -558,7 +554,6 @@ mod tests {
             function_name: "scope".into(),
             invocation_id: None,
             observational_owner: None,
-            driver: None,
             request: None,
             durable_function_type: DurableFunctionType::WriteLocal.into(),
             span_started: None,
