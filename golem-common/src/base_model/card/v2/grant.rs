@@ -29,9 +29,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
 
-/// A grant whose class, owner, verb and resource satisfy the class catalog. Every constructor
-/// and decoder checks the catalog, so no value holds a verb, an owner or a resource that its
-/// class does not take.
+/// A grant whose class, owner, verb and resource satisfy the class catalog. The parser is the
+/// only public constructor, and both decoders parse the stored text, so no value holds a verb, an
+/// owner or a resource that its class does not take.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "GrantRecord", into = "GrantRecord")]
 pub struct Grant {
@@ -46,7 +46,9 @@ pub struct Grant {
 }
 
 impl Grant {
-    pub fn new(
+    /// Checks a grant that code in this module builds from parts. The owner must print as text
+    /// that the parser reads back as the same owner, so every grant from here decodes.
+    pub(super) fn new(
         class: Class,
         owner: OwnerPattern,
         recipient: Recipient,
@@ -60,6 +62,10 @@ impl Grant {
                 class: class.name().into(),
                 verb: verb.name().into(),
             });
+        }
+        let owner_text = owner.to_string();
+        if OwnerPattern::parse_for_class(class, &owner_text)? != owner {
+            return Err(ParseError::InvalidOwner(owner_text));
         }
         owner.validate_for_class(class, verb)?;
         if recipient == Recipient::Set(Vec::new()) {
@@ -283,50 +289,32 @@ impl ResourcePattern {
         }
     }
 
-    /// Whether a grant of `class` with `verb` may name this resource. `card : install` takes a
-    /// destination pair, `card : revoke` and `card : inspect` take a card ID, and a wildcard
-    /// `card` grant takes only `*`. A wildcard domain registration takes one domain.
+    /// Whether a grant of `class` with `verb` may name this resource, beyond the class's form,
+    /// which the parser fixes. `card : install` takes a destination pair, `card : revoke` and
+    /// `card : inspect` take a card ID, and a wildcard domain registration takes one domain.
     /// `agent : invoke` and `agent : create` select methods and `tool : invoke` selects commands;
-    /// every other named `agent` or `tool` verb takes an empty resource or `*`.
+    /// every other named `agent` or `tool` verb takes an empty resource or `*`. A wildcard verb
+    /// takes only `*` in `card`, `agent` and `tool`.
     fn admitted(&self, class: Class, verb: Option<Verb>) -> bool {
         let selects = matches!(
             verb,
             Some(Verb::Agent(AgentVerb::Invoke | AgentVerb::Create) | Verb::Tool(ToolVerb::Invoke))
         );
-        let selects_nothing = matches!(verb, Some(Verb::Agent(_) | Verb::Tool(_))) && !selects;
+        let callable = matches!(class, Class::Agent | Class::Tool);
+        let selects_nothing = callable && !selects;
         match self {
             Self::Any => true,
             Self::Empty => {
-                !selects && !matches!(class, Class::Card | Class::AccountDomainRegistration)
+                !selects
+                    && !(callable && verb.is_none())
+                    && !matches!(class, Class::Card | Class::AccountDomainRegistration)
             }
-            Self::Filesystem(_) => class == Class::Filesystem,
-            Self::Network(_) => class == Class::Network,
-            Self::Secret(_) => matches!(class, Class::Secret | Class::PrincipalSecret),
-            Self::Tool(_) => class == Class::Tool && !selects_nothing,
-            Self::Oplog(_) => class == Class::Oplog,
-            Self::Kv(_) => class == Class::Kv,
-            Self::Blob(_) => class == Class::Blob,
-            Self::Rdbms(_) => class == Class::Rdbms,
             Self::Pair(_) => verb == Some(Verb::Card(CardVerb::Install)),
             Self::Card(_) => matches!(verb, Some(Verb::Card(CardVerb::Revoke | CardVerb::Inspect))),
             Self::Text(text) => {
-                plain_text(text)
-                    && !selects_nothing
-                    && !matches!(
-                        class,
-                        Class::Filesystem
-                            | Class::Network
-                            | Class::Secret
-                            | Class::PrincipalSecret
-                            | Class::Tool
-                            | Class::Oplog
-                            | Class::Kv
-                            | Class::Blob
-                            | Class::Rdbms
-                            | Class::Card
-                    )
-                    && (class != Class::AccountDomainRegistration || is_domain(text))
+                !selects_nothing && (class != Class::AccountDomainRegistration || is_domain(text))
             }
+            _ => !selects_nothing,
         }
     }
 }
