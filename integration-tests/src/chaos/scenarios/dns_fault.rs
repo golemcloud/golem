@@ -277,6 +277,8 @@ pub async fn run(
     // Refused rather than reported, because the headline number is a ratio
     // between the two groups and there is no second group to divide by. S19
     // also requires a control group for its probes and quota latency report.
+    // Here the fault would be
+    // just as real and the run would still have nothing to say about it.
     if split.elsewhere.is_empty() {
         warn!("{code}: every quota agent landed on one executor, so there is no control group");
         let records = history.snapshot();

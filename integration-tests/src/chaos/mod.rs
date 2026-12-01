@@ -1946,6 +1946,7 @@ impl ScenarioConfig {
                 self.code
             )
         })?;
+        // A skew of zero is a run with no fault in it.
         // S19 requires a backward wall clock step.
         if config.injected_offset_ms >= 0 {
             anyhow::bail!(
