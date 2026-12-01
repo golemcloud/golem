@@ -1023,7 +1023,8 @@ scenarios:
       # many milliseconds. Probe readings vary with the timing of the first
       # returned oplog entry, whose stamp can precede the driver's sample if it
       # came from concurrent quota work. The tolerance is smaller than the
-      # configured skew, so a measured offset of zero is outside it.
+      # magnitude of the configured offset, so a measured offset of zero is
+      # outside it.
       toleranceMs: 5000
       # How far above its own baseline the quota stream's p50 may still sit once
       # the clock is corrected. 150 rather than the 110 the relay scenario uses,

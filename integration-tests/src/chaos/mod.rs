@@ -754,13 +754,14 @@ pub struct SkewConfig {
     /// that disagrees with the manifest fails the run on
     /// [`skew::SkewViolation::ClockNeverMoved`] rather than passing quietly.
     pub injected_offset_ms: i64,
-    /// How far the measured offset may sit from the injected one before the run
-    /// is treated as having failed to inject anything.
+    /// Maximum absolute difference, in milliseconds, between the measured and
+    /// configured offsets. Allows for variation in the timing of the first
+    /// returned oplog entry. Must be positive and less than the magnitude of
+    /// the configured offset.
     ///
-    /// Absorbs the probe's own round trip and the ordinary difference between a
-    /// GitHub runner's clock and an EC2 node's. It has to stay well under the
-    /// offset itself: a tolerance at or above it is met by a run where the clock
-    /// never moved at all, which is the one thing this number exists to catch.
+    /// Without a faulted median, the report marks the offset unconfirmed without
+    /// comparing offsets. Otherwise it measures the faulted median minus the
+    /// control median, using zero if the control median is missing.
     pub tolerance_ms: i64,
     /// Percentage of its own baseline the quota stream's post-fault p50 may
     /// reach before the run reports
@@ -770,11 +771,10 @@ pub struct SkewConfig {
     /// Never getting it back is not.
     #[serde(default = "default_recovery_floor_percent")]
     pub recovery_floor_percent: f64,
-    /// Clock readings to take per group, per round.
+    /// Maximum clock probes per group in each round.
     ///
-    /// A round is a handful rather than one, because the reading is a median and
-    /// a single probe that caught a slow invocation would decide the run on its
-    /// own.
+    /// Each readable probe gives one offset. The report pools readable
+    /// fault-window offsets across rounds and takes one median per group.
     pub probes_per_round: u32,
 }
 
@@ -1960,10 +1960,8 @@ impl ScenarioConfig {
                 config.injected_offset_ms
             );
         }
-        // The same hole `slowdownFloor <= 1.0` leaves, in this scenario's units:
-        // a tolerance at or above the offset is satisfied by a measured offset
-        // of zero, so the one check that proves the fault landed would pass on a
-        // run where nothing was injected.
+        // Require a positive tolerance below the configured offset's magnitude
+        // so a measured offset of zero cannot pass the comparison.
         if config.tolerance_ms <= 0 || config.tolerance_ms >= config.injected_offset_ms.abs() {
             anyhow::bail!(
                 "chaos scenario {}: skew.toleranceMs is {} against an offset of {}ms, and a \

@@ -108,7 +108,9 @@ pub struct ClockProbe {
     /// The offset check uses only probes taken during the fault. The report
     /// keeps baseline probes for diagnosis.
     pub window: Window,
-    /// The driver's clock, immediately before the invocation.
+    /// The driver's clock after saving the initial oplog index and before
+    /// invoking `count`. If the index read fails or times out, the probe records
+    /// the driver's clock on that failure path and does not invoke `count`.
     pub asked_at: jiff::Timestamp,
     /// The executor's stamp on the oplog entry, when it could be read.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -326,11 +328,8 @@ pub fn build(records: &[OperationRecord], inputs: SkewInputs<'_>) -> SkewReport 
 /// Median offset over the readable probes taken inside the fault window, in one
 /// group.
 ///
-/// A median rather than a mean because a single probe that caught a slow
-/// invocation would drag an average by seconds, and rather than the extreme
-/// because one unreadable-but-parsed timestamp should not decide a run.
-///
-/// Excludes the baseline round because it measures a clock without the fault.
+/// A median limits the influence of readable outliers caused by variation in
+/// oplog entry timing. Probes without offsets and baseline probes are excluded.
 fn median_offset(probes: &[ClockProbe], group: Group) -> Option<i64> {
     let mut offsets: Vec<i64> = probes
         .iter()
