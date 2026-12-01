@@ -169,8 +169,8 @@ impl Display for PublicPrincipal {
             Self::User(user) => write!(
                 f,
                 "user {} ({})",
-                user.pair.subject.escape_debug(),
-                user.pair.issuer.escape_debug()
+                user_display_text(&user.pair.subject),
+                user_display_text(&user.pair.issuer)
             ),
             Self::Account(account) => {
                 let authentication = match account.authentication {
@@ -190,6 +190,19 @@ impl Display for PublicPrincipal {
             Self::Tool(tool) => write!(f, "tool {} (env {})", tool.tool_name, tool.environment_id),
             Self::Anonymous(_) => write!(f, "anonymous"),
         }
+    }
+}
+
+/// A user's subject or issuer in the display form. A value with whitespace, a parenthesis or a
+/// quote is quoted, so that it cannot imitate the other part of the form.
+fn user_display_text(value: &str) -> String {
+    if value
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '"'))
+    {
+        format!("{value:?}")
+    } else {
+        value.escape_debug().to_string()
     }
 }
 

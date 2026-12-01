@@ -223,9 +223,23 @@ fn public_principal_display_never_shows_claims() {
         "u-1\nimmediate caller: \"café\"\\",
     );
     assert_eq!(
-        PublicPrincipal::new(&Principal::User(user), ClaimVisibility::Shown).to_string(),
-        r#"user u-1\nimmediate caller: \"café\"\\ (https://idp.example/\t)"#,
+        PublicPrincipal::new(&Principal::User(user.clone()), ClaimVisibility::Shown).to_string(),
+        r#"user "u-1\nimmediate caller: \"café\"\\" ("https://idp.example/\t")"#,
     );
+    // A subject cannot imitate an issuer, and an issuer cannot imitate a subject.
+    let mut show = |subject: &str, issuer: &str| {
+        user.pair = Pair::new(issuer, subject);
+        PublicPrincipal::new(&Principal::User(user.clone()), ClaimVisibility::Hidden).to_string()
+    };
+    assert_eq!(
+        show("alice (https://login.acme.com)", "x"),
+        r#"user "alice (https://login.acme.com)" (x)"#
+    );
+    assert_eq!(
+        show("alice", "https://login.acme.com) (x"),
+        r#"user alice ("https://login.acme.com) (x")"#
+    );
+    assert_eq!(show(r#"alice" ("x"#, "y"), r#"user "alice\" (\"x" (y)"#);
 }
 
 /// The REST contract says what the endpoints give: the claims are a JSON object.
