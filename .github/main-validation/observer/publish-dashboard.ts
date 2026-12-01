@@ -97,7 +97,7 @@ export const blockedTests = Effect.fnUntraced(function*(facts: Record<string, un
   const evidence = yield* attempt(() => object(facts.evidence))
   if (!Array.isArray(evidence.not_run)) return null
   const pending = new Set(evidence.not_run.map(String))
-  const result = { tests: 0, tasks: pending.size, unknown: 0 }
+  const result = { tests: 0, tasks: pending.size, unknown: 0, estimated: false }
   const created = Date.parse(String(facts.created_at))
   const earlier: { time: number; run: number; tests: Record<string, unknown> }[] = []
   for (const path of yield* files(resolve(state, "runs"), "*/facts.json")) {

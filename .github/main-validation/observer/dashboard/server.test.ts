@@ -554,7 +554,7 @@ test("history backfills from stored runs and keeps finished selected runs after 
       ...observation(),
       run_id: id,
       jobs,
-      tests: { ...observation().tests, blocked: { tests: 12, tasks: 2, unknown: 0 } }
+      tests: { ...observation().tests, blocked: { tests: 12, tasks: 2, unknown: 0, estimated: false } }
     }
     await run(store.update({ _tag: "Observation", run: publicRun(id === 104 ? { ...value, selected: false } : value) }))
   }
@@ -566,7 +566,7 @@ test("history backfills from stored runs and keeps finished selected runs after 
     run_id: 100,
     started_at: "2026-11-17T08:03:00.000Z",
     completed_at: "2026-11-17T11:30:00.000Z",
-    blocked: { tests: 12, tasks: 2, unknown: 0 }
+    blocked: { tests: 12, tasks: 2, unknown: 0, estimated: false }
   })
   const reopened = await run(Store.open(directory))
   expect(reopened.snapshot().history).toEqual(snapshot.history)

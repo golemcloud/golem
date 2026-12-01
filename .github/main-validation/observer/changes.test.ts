@@ -177,6 +177,6 @@ test("blocked tests use each task's newest earlier passing count and leave tasks
   await fs.mkdir(resolve(state, "runs", "9-a1"), { recursive: true })
   await fs.writeFile(resolve(state, "runs", "9-a1", "facts.json"), "unreadable")
   const current = { run_id: 4, created_at: "2026-11-19T08:00:00Z", evidence: { not_run: ["worker", "openapi", "cli"] } }
-  expect(await run(blockedTests(current, state))).toEqual({ tests: 5, tasks: 3, unknown: 1 })
+  expect(await run(blockedTests(current, state))).toEqual({ tests: 5, tasks: 3, unknown: 1, estimated: false })
   expect(await run(blockedTests({ ...current, evidence: {} }, state))).toBeNull()
 })

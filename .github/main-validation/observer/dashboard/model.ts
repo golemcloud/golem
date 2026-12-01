@@ -195,8 +195,14 @@ export const RunSchema = Schema.Struct({
     failed: Schema.Array(TestResult),
     recovered: Schema.Array(TestResult),
     // Tests in tasks that never ran, counted from each task's latest earlier passing run.
+    // Estimated counts come from suite totals of comparable runs, not per-task reports.
     blocked: Schema.NullOr(
-      Schema.Struct({ tests: NonnegativeInteger, tasks: NonnegativeInteger, unknown: NonnegativeInteger })
+      Schema.Struct({
+        tests: NonnegativeInteger,
+        tasks: NonnegativeInteger,
+        unknown: NonnegativeInteger,
+        estimated: Schema.Boolean
+      })
     )
   }),
   evidence: Schema.Struct({
@@ -301,7 +307,9 @@ export function publicRun(input: unknown) {
       failed: testList(tests.failed),
       recovered: testList(tests.recovered),
       blocked: tests.blocked
-        ? (({ tests, tasks, unknown }) => ({ tests, tasks, unknown }))(object(tests.blocked))
+        ? (({ tests, tasks, unknown, estimated }) => ({ tests, tasks, unknown, estimated: estimated === true }))(
+          object(tests.blocked)
+        )
         : null
     },
     evidence: {
