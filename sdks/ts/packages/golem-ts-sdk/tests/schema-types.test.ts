@@ -4,7 +4,7 @@ import { z } from 'zod';
 import * as valibot from 'valibot';
 import { type } from 'arktype';
 import { compileConfig } from '../src/config';
-import { s } from '../src/schema/markers';
+import { KeyValue, s } from '../src/schema/markers';
 import { Result } from '../src/host/result';
 import {
   SchemaRef,
@@ -57,7 +57,6 @@ const unsupported: Record<string, string> = {
   record: 'Its delivery field depends on the named Delivery Variant.',
   flags: 'No public flags authoring form.',
   'fixed-list': 'No public fixed-list authoring form; a tuple has a different schema.',
-  map: 'Vendor map children cannot use the vendor-neutral u32 marker.',
   'presence-union': 'Vendor record fields cannot use the vendor-neutral optional u32 marker.',
 };
 
@@ -207,6 +206,13 @@ function structural(value: SchemaValue): unknown {
       };
     case 'enum':
       return { kind, value: { case: value.caseIndex } };
+    case 'map':
+      return {
+        kind,
+        value: {
+          entries: value.entries.map((entry) => [structural(entry.key), structural(entry.value)]),
+        },
+      };
     case 'result':
       return {
         kind,
@@ -326,6 +332,7 @@ function schemas(vendor: string): Record<string, StandardSchemaV1> {
     f32: s.f32(),
     char: s.char(),
     tuple: s.tuple([s.option(s.u32()), vendorSchemas.string]),
+    map: KeyValue(s.u32(), { keySchema: vendorSchemas.string }),
     result: s.result(vendorSchemas.string, s.u32()),
     'prefix-union': stringUnion([
       ['mail', { tag: 'prefix', val: 'mail:' }],
@@ -362,6 +369,7 @@ const nativeValues: Record<string, unknown> = {
   'tuple/absent-first-slot': [undefined, 'retained'],
   'optional-list/absent': undefined,
   'optional-list/present-empty': [],
+  'map/entry': new Map([['jobs', 7]]),
   'result/ok': Result.ok('ready'),
   'result/err': Result.err(7),
   'recursive/finite': {
