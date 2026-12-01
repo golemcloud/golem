@@ -1605,15 +1605,18 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                 _ => None,
             };
 
-            let returned = self
-                .public_state
-                .worker()
-                .get_repaired_status()
-                .await?
+            let status = self.public_state.worker().get_repaired_status().await?;
+            let returned = status
                 .running
                 .as_ref()
                 .filter(|running| running.key == invocation_id)
                 .and_then(|running| running.returned);
+            // Only a prepared, unfinished stream session has finishing work for the
+            // maintenance loop once this invocation's result is committed.
+            let finishes_stream_session = status
+                .durable_stream_sessions
+                .get(&invocation_id)
+                .is_some_and(|session| session.prepared.is_some() && session.finished.is_none());
             let finished_index = self
                 .public_state
                 .worker()
@@ -1643,7 +1646,9 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                 .worker()
                 .commit_oplog_before_status_update(commit_level)
                 .await?;
-            self.public_state.worker().notify_stream_invocation_result();
+            if finishes_stream_session {
+                self.public_state.worker().notify_stream_invocation_result();
+            }
             self.close_loop_invocation_at_settled_terminal(at_return);
 
             // Bump the read-only cache epoch after the

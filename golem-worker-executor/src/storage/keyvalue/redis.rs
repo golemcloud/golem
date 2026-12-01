@@ -69,7 +69,7 @@ impl From<RedisError> for KeyValueStorageError {
 ///
 /// The prefix is matched as the first whitespace-delimited token, which is how Redis formats every
 /// error reply and how fred's own classification reads them.
-pub(crate) fn is_failover_refusal(details: &str) -> bool {
+fn is_failover_refusal(details: &str) -> bool {
     matches!(
         details.split_whitespace().next(),
         Some("READONLY" | "LOADING" | "MASTERDOWN" | "TRYAGAIN")
