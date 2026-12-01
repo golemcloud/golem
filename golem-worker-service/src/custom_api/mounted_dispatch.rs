@@ -18,8 +18,8 @@ use super::raw_handler::RawHandler;
 use super::route_resolver::ResolvedRouteEntry;
 use super::{ResponseBody, RichRequest, RichRouteBehaviour, RouteExecutionResult};
 use crate::api::agents::CreateAgentRequest;
+use golem_common::model::AgentId;
 use golem_common::model::agent::ParsedAgentKey;
-use golem_common::model::{AgentId, IdempotencyKey};
 use golem_common::schema::ExternalSchemaValue;
 use golem_schema::http::{FileMapping, FileResponseHeader};
 use golem_schema::schema::render::json_value::from_untrusted_json_value;
@@ -33,6 +33,7 @@ use std::sync::Arc;
 
 use crate::config::HttpSessionLimits;
 use crate::service::worker::{AgentBinding, WorkerService};
+use golem_service_base::model::auth::surface::Surface;
 
 /// Owns mounted-route selection and both mounted storage backends. Guest HTTP value/body
 /// adaptation remains in [`RawHandler`], while invocation transport/recovery remains in
@@ -113,11 +114,7 @@ impl MountedDispatch {
                 errors: vec![error],
             }
         })?;
-        let key = request
-            .headers()
-            .get("idempotency-key")
-            .and_then(|value| value.to_str().ok())
-            .map(|value| IdempotencyKey::new(value.to_owned()));
+        let key = request.idempotency_key()?;
         let agent = self
             .worker_service
             .create_mounted_agent(
@@ -132,6 +129,7 @@ impl MountedDispatch {
                 },
                 key,
                 super::call_agent::caller_from_request(request)?,
+                Surface::HttpRoute,
             )
             .await?;
         let location = create_location(behavior, agent.agent_id)?;

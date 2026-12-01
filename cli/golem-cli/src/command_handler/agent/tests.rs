@@ -707,9 +707,11 @@ fn test_agent_type_schema(mode: AgentMode) -> AgentTypeSchema {
         }],
         dependencies: vec![],
         mode,
+        serial: true,
         http_mount: None,
         snapshotting: Snapshotting::Disabled(Empty {}),
         config: vec![],
+        a2a: None,
     }
 }
 

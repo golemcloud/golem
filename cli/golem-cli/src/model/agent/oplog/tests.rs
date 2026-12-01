@@ -97,7 +97,6 @@ fn a_failed_update_renders_its_class_and_divergence() {
         parent_start_index: None,
         invocation_id: None,
         observational_owner: None,
-        driver: None,
         carries_request: true,
         request: request
             .map(|request| Box::new(request.to_string().into_typed_schema_value().unwrap())),

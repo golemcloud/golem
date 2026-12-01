@@ -242,9 +242,30 @@ pub struct SerializableDateTime {
     golem_schema_derive::FromSchema,
 )]
 #[desert(evolution())]
-pub struct SerializableFileTimes {
+pub struct SerializableFileStat {
+    pub kind: SerializableFileKind,
+    pub link_count: u64,
+    pub size: u64,
     pub data_access_timestamp: Option<SerializableDateTime>,
     pub data_modification_timestamp: Option<SerializableDateTime>,
+}
+
+/// The kind of a node in an agent's filesystem.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum SerializableFileKind {
+    RegularFile,
+    Directory,
+    SymbolicLink,
 }
 
 #[derive(
@@ -749,22 +770,6 @@ pub struct AgentMetadataForGuests {
     pub environment_id: EnvironmentId,
 }
 
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Eq,
-    BinaryCodec,
-    golem_schema_derive::IntoSchema,
-    golem_schema_derive::FromSchema,
-)]
-#[desert(evolution())]
-pub enum SerializableStreamError {
-    Closed,
-    LastOperationFailed(String),
-    Trap(String),
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, BinaryCodec)]
 #[desert(evolution())]
 pub enum SerializableIpAddress {
@@ -976,6 +981,21 @@ pub enum SerializableDnsError {
     golem_schema_derive::FromSchema,
 )]
 #[desert(evolution())]
+pub enum SerializableFileLockError {
+    Cycle,
+    Timeout,
+}
+
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
 pub enum SerializableP3SocketErrorCode {
     AccessDenied,
     NotSupported,
@@ -992,41 +1012,6 @@ pub enum SerializableP3SocketErrorCode {
     ConnectionAborted,
     DatagramTooLarge,
     Other(Option<String>),
-}
-
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    BinaryCodec,
-    golem_schema_derive::IntoSchema,
-    golem_schema_derive::FromSchema,
-)]
-#[desert(evolution())]
-pub enum SerializableInvokeResult {
-    Failed(String),
-    FailedClassified {
-        kind: SerializableHostFailureKind,
-        message: String,
-    },
-    Pending,
-    Completed(Result<SchemaValue, SerializableRpcError>),
-}
-
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    BinaryCodec,
-    golem_schema_derive::IntoSchema,
-    golem_schema_derive::FromSchema,
-)]
-#[desert(evolution())]
-pub enum SerializableHostFailureKind {
-    Transient,
-    Permanent,
 }
 
 #[derive(
@@ -1057,6 +1042,39 @@ pub enum SerializableRpcError {
     Conflict {
         details: String,
     },
+    /// The awaited invocation was cancelled before it started.
+    Cancelled {
+        details: String,
+    },
+    /// A cancellation found the invocation already running.
+    CannotCancelRunning {
+        details: String,
+    },
+}
+
+/// The lifecycle state of an accepted invocation, as `invocation.status` observed it.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum SerializableInvocationStatus {
+    Pending,
+    Scheduled,
+    Running,
+    Waiting,
+    Retrying,
+    Interrupted,
+    Completed,
+    Failed,
+    Cancelled,
+    BackgroundFailed,
 }
 
 #[derive(
@@ -1301,19 +1319,6 @@ pub enum SerializableWebsocketError {
     Closed(Option<SerializableWebsocketCloseInfo>),
     Other(String),
     SessionLost,
-}
-
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    BinaryCodec,
-    golem_schema_derive::IntoSchema,
-    golem_schema_derive::FromSchema,
-)]
-#[desert(evolution())]
-pub struct SerializableScheduleId {
-    pub id: Uuid,
 }
 
 #[derive(

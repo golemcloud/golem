@@ -1234,12 +1234,40 @@ pub enum ExternalProducerId {
 #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
 pub enum StreamConsumerObservation {
     Host,
+    /// A read of the guest. `parent_start_index` is the entity, custom or batched scope `Start`
+    /// that encloses the read. `invocation` is the `AgentInvocationStarted` of the agent
+    /// invocation that made a read of the primary Store with no enclosing `Start`: invocations
+    /// that overlap in one Store read through the same cursor, and replay hands each read to its
+    /// own invocation.
     Guest {
         parent_start_index: Option<OplogIndex>,
+        invocation: Option<OplogIndex>,
     },
 }
 
-pub const STREAM_CONSUMER_RECORD_FORMAT_VERSION: u8 = 2;
+impl StreamConsumerObservation {
+    /// Whether two observations name the same consumer: the host, or a guest read in the same
+    /// enclosing scope. The invocation is not compared: a read the guest starts in one invocation
+    /// and finishes in a later one keeps its boundary.
+    pub fn same_read_boundary(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Host, Self::Host) => true,
+            (
+                Self::Guest {
+                    parent_start_index: this,
+                    ..
+                },
+                Self::Guest {
+                    parent_start_index: other,
+                    ..
+                },
+            ) => this == other,
+            _ => false,
+        }
+    }
+}
+
+pub const STREAM_CONSUMER_RECORD_FORMAT_VERSION: u8 = 3;
 
 #[derive(Clone, Debug, Eq, PartialEq, IntoSchema, FromSchema)]
 #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
@@ -2080,6 +2108,7 @@ mod tests {
                     format_version: STREAM_CONSUMER_RECORD_FORMAT_VERSION,
                     observation: StreamConsumerObservation::Guest {
                         parent_start_index: None,
+                        invocation: None,
                     },
                     reobserves: None,
                     session_key: StreamRegistrationInvocation::Local(InvocationId(

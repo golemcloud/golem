@@ -1182,6 +1182,7 @@ impl<'a, Dsl: TestDsl + ?Sized> StoreComponentBuilder<'a, Dsl> {
     ) -> Self {
         let entry = self.provision_config_entry_mut(agent_type);
         entry.plugin_installations.push(PluginInstallation {
+            installation_name: format!("processor-{priority}"),
             environment_plugin_grant_id: *environment_plugin_id,
             priority: PluginPriority(priority),
             parameters,

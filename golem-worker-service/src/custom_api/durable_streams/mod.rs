@@ -32,6 +32,7 @@ use golem_service_base::custom_api::{
 };
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
+use golem_service_base::model::auth::surface::Surface;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use load::{DurableStreamLoadLimiter, LoadRejection};
 use std::sync::Arc;
@@ -218,6 +219,7 @@ impl DurableStreamsHandler {
                 &request_key,
                 &behaviour.method_name,
                 &AuthCtx::System,
+                Surface::HttpRoute,
             )
             .await?;
         let target = match suffix.fork.as_deref() {
@@ -380,6 +382,9 @@ pub(super) fn error_response(
             WorkerExecutorError::AgentNotFound { .. }
             | WorkerExecutorError::ComponentNotFound { .. },
         )) => StatusCode::NOT_FOUND,
+        RequestHandlerError::AgentInvocationFailed(WorkerServiceError::GolemError(
+            WorkerExecutorError::CannotCancelRunningInvocation,
+        )) => StatusCode::CONFLICT,
         RequestHandlerError::AgentInvocationFailed(WorkerServiceError::InternalCallError(
             CallWorkerExecutorError::FailedToGetRoutingTable(_)
             | CallWorkerExecutorError::FailedToConnectToPod(_),
@@ -586,7 +591,7 @@ fn resource_url(
     Ok(url)
 }
 
-fn response(status: StatusCode) -> RouteExecutionResult {
+pub(crate) fn response(status: StatusCode) -> RouteExecutionResult {
     let headers = HeaderMap::from_iter([(
         http::header::CACHE_CONTROL,
         HeaderValue::from_static("no-store"),
@@ -1054,6 +1059,11 @@ mod tests {
             assert_eq!(response.status, expected, "{details}");
             assert!(!response.headers.contains_key(http::header::RETRY_AFTER));
         }
+        let running = error_response(RequestHandlerError::AgentInvocationFailed(
+            WorkerServiceError::GolemError(WorkerExecutorError::CannotCancelRunningInvocation),
+        ))
+        .unwrap();
+        assert_eq!(running.status, StatusCode::CONFLICT);
     }
 
     #[test]

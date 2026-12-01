@@ -419,7 +419,7 @@ Common terms (case-insensitive, match the entry kind):
   pending-agent-invocation, agent-initialization, agent-method-invocation,
   external-tool, save-snapshot, load-snapshot, process-oplog-entries,
   pending-update, successful-update, failed-update, suspend, error,
-  recovery-succeeded, noop, jump, interrupted, exited, revert,
+  recovery-succeeded, noop, interrupted, exited, revert,
   cancel-invocation, log, begin-atomic-region, end-atomic-region,
   begin-remote-transaction, committed-remote-transaction,
   rolled-back-remote-transaction, invoke (alias matching all invocation entries)

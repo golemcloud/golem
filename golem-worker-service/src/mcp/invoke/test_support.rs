@@ -534,6 +534,14 @@ fn empty_oplog_page() -> GetOplogResponse {
 
 #[async_trait]
 impl WorkerClient for RecordingWorkerClient {
+    async fn invocation_handle(
+        &self,
+        _: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleRequest,
+    ) -> WorkerResult<golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess>
+    {
+        unreachable!("this test does not observe invocation handles")
+    }
+
     async fn prepare(
         &self,
         target: &RoutedTarget,
@@ -868,7 +876,6 @@ impl WorkerClient for RecordingWorkerClient {
         _: &golem_common::model::InvocationId,
         _: EnvironmentId,
         _: AuthCtx,
-        _: Option<golem_api_grpc::proto::golem::worker::ScheduledInvocationCancellation>,
         _: Option<AgentFingerprint>,
     ) -> WorkerResult<bool> {
         unimplemented!()
@@ -899,6 +906,7 @@ impl WorkerClient for RecordingWorkerClient {
     async fn lookup_invocations(
         &self,
         _: &AgentId,
+        _: &golem_common::model::IdempotencyScope,
         _: &IdempotencyKey,
         _: Option<String>,
         _: EnvironmentId,
@@ -926,6 +934,7 @@ impl WorkerClient for RecordingWorkerClient {
         caller: golem_api_grpc::proto::golem::component::Caller,
         _: Option<golem_api_grpc::proto::golem::worker::EncodedScopeCard>,
         _: Option<AgentFingerprint>,
+        _requires_own_record: bool,
     ) -> WorkerResult<AgentInvocationOutput> {
         self.agent_ids.lock().unwrap().push(target.agent_id);
         self.targets.lock().unwrap().push(target.clone());
@@ -1261,9 +1270,11 @@ impl InvocationHarness {
             methods,
             dependencies: vec![],
             mode: agent_mode,
+            serial: true,
             http_mount: None,
             snapshotting: Snapshotting::Disabled(golem_schema::Empty {}),
             config: vec![],
+            a2a: None,
         };
         Self::with_agent_type(
             invocation_output,
@@ -1398,6 +1409,7 @@ impl InvocationHarness {
                     Duration::from_secs(60),
                 )),
                 "https://golem.test".parse().unwrap(),
+                crate::service::worker::test_audit::test_audit(),
             )),
             component_id,
             environment_id,

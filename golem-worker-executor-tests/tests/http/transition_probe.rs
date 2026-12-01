@@ -205,17 +205,6 @@ async fn http_clock_recovery(
                 .any(|region| region.contains(entry.oplog_index))
         })
         .collect();
-    let jumps: Vec<_> = repaired
-        .iter()
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Jump(params) => Some((entry.oplog_index, &params.jump)),
-            _ => None,
-        })
-        .collect();
-    assert!(
-        jumps.is_empty(),
-        "call-local HTTP recovery must preserve all interleaved history: {jumps:?}"
-    );
     let sends = partition_starts(&repaired, "http::client::send");
     assert_eq!(sends.counts(), (0, 1, 0));
     assert_eq!(

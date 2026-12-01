@@ -1787,7 +1787,7 @@ async fn outgoing_http_recovers_incomplete_consume_body_scope_after_restart(
     assert!(
         !oplog.iter().any(|entry| matches!(
             entry.entry,
-            golem_common::model::oplog::PublicOplogEntry::Jump(_)
+            golem_common::model::oplog::PublicOplogEntry::Revert(_)
         )),
         "call-local consume-body recovery must not roll back any history"
     );
@@ -3043,10 +3043,10 @@ async fn interrupt_while_parked_in_p3_http_response_wait(
             _ => None,
         })
         .collect::<HashSet<_>>();
-    let jump_regions = after_resume
+    let revert_regions = after_resume
         .iter()
         .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Jump(jump) => Some(jump.jump.clone()),
+            PublicOplogEntry::Revert(revert) => Some(revert.dropped_region.clone()),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -3061,10 +3061,10 @@ async fn interrupt_while_parked_in_p3_http_response_wait(
     );
     assert!(!cancelled_starts.contains(&send_start));
     assert!(
-        jump_regions
+        revert_regions
             .iter()
             .all(|region| !region.contains(send_start)),
-        "the settled retained send Start must lie outside every recovery Jump"
+        "the settled send Start must be in retained history"
     );
 
     let result2 = executor

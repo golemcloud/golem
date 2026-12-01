@@ -383,9 +383,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             tool_frontends,
             host_initiations: None,
             schema_producers: stream_outcome::ProducerOutcomeScope::new(worker.tasks.clone()),
-            schema_output_tasks: Mutex::new(Some(
-                crate::worker::tasks::NativeReconstructionTasks::new(&worker.tasks)?,
-            )),
+            schema_output_tasks: Mutex::new(Some(Vec::new())),
             owner_execution,
             runtime_suspension: None,
             guest_imports: Default::default(),
@@ -408,6 +406,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             resource_limits,
             linear_memory,
             agent_export_funcs: AgentExportFuncs::default(),
+            file_locks: None,
             _store_alive_guard: store_alive_guard,
         })
     }
@@ -592,8 +591,7 @@ impl PrivateDurableWorkerState {
             p3_http_transmissions: Default::default(),
             open_websocket_connections: HashMap::new(),
             open_filesystem_output_streams: HashMap::new(),
-            open_filesystem_input_streams: HashSet::new(),
-            file_stream_pollables: HashSet::new(),
+            open_filesystem_input_streams: HashMap::new(),
             resolved_names,
             dns_resolver: None,
             open_tcp_input_streams: HashSet::new(),
@@ -602,7 +600,6 @@ impl PrivateDurableWorkerState {
             socket_entries: sockets::SocketEntries::default(),
             snapshotting_mode: false,
             last_state_change: None,
-            operator_authorized_oplog_processor_invocation: Arc::new(AtomicBool::new(false)),
             component_metadata,
             owner_component_metadata,
             authority_wallet: owner_wallet.snapshot(),
@@ -628,7 +625,6 @@ impl PrivateDurableWorkerState {
             cached_agent_config_retry_policies: None,
             runtime_retry_policy_mutations: BTreeMap::new(),
             next_retry_policy_scope_id: 1,
-            rpc_pollable_to_parent: HashMap::new(),
             shard_service,
             automatic_update_unsettled: pending_update.as_ref().is_some_and(|update| {
                 matches!(
@@ -641,11 +637,8 @@ impl PrivateDurableWorkerState {
             transaction_protocols: HashMap::new(),
             live_host_calls: Arc::new(AtomicUsize::new(0)),
             tail_work,
-            invocation_deadline_exceeded: Arc::new(AtomicBool::new(false)),
+            invocation_deadlines_exceeded: Arc::new(AtomicUsize::new(0)),
             tail_work_deadline_exceeded: Arc::new(AtomicBool::new(false)),
-            open_invocation_anchor: None,
-            replayed_invocation_terminal: None,
-            result_recorded_at_return: false,
             dropped_call_events,
             dropped_call_event_backlog: VecDeque::new(),
             completion_marker_recorder,

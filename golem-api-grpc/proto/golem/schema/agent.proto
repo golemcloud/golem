@@ -77,6 +77,23 @@ message AgentTypeSchema {
   golem.component.Snapshotting snapshotting = 10;
   repeated AgentConfigDeclarationSchema config = 11;
   AgentTypeKind kind = 12;
+  bool serial = 13;
+  optional A2aDetails a2a = 14;
+}
+
+message A2aDetails {
+  string handler = 1;
+  repeated string accepts = 2;
+  repeated string produces = 3;
+  repeated A2aSkill skills = 4;
+}
+
+message A2aSkill {
+  string id = 1;
+  string name = 2;
+  optional string description = 3;
+  repeated string tags = 4;
+  repeated string examples = 5;
 }
 
 enum AgentTypeKind {
