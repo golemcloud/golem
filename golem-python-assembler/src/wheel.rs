@@ -26,15 +26,17 @@ use tempfile::TempDir;
 pub const DISTRIBUTION: &str = "golem-py-sdk";
 
 /// The version of the SDK that this assembler builds with: the version of
-/// this crate in the normalized PEP 440 form that the wheel's metadata, file
-/// name and requirements use. `cargo make set-version` sets both versions.
+/// this crate in the normalized PEP 440 form that the wheel's file name and
+/// requirements use. `cargo make set-version` sets both versions. hatchling
+/// writes the metadata version as `pyproject.toml` states it, so the wheel
+/// reader compares its normalized form.
 pub fn sdk_version() -> &'static str {
     static VERSION: LazyLock<String> = LazyLock::new(|| python_version(env!("CARGO_PKG_VERSION")));
     &VERSION
 }
 
 /// Converts a Golem version, such as `1.6.4-rc.2`, to the normalized PEP 440
-/// form that wheel builds write, such as `1.6.4rc2`. It follows the version
+/// form that wheel file names use, such as `1.6.4rc2`. It follows the version
 /// grammar and normalization of the `packaging` library, which hatchling
 /// uses. A version that PEP 440 cannot express, such as `1.6.0-rc2.2`, is
 /// returned unchanged; building the wheel fails on it.
@@ -153,7 +155,7 @@ async fn read(wheel: &Path) -> Result<Sdk> {
     let version = header(metadata, "Version")?;
     let sdk_version = sdk_version();
     ensure!(
-        version == sdk_version,
+        python_version(version) == sdk_version,
         "the wheel is {DISTRIBUTION} {version}, but this Golem CLI builds with \
          {DISTRIBUTION} {sdk_version}; depend on `{DISTRIBUTION}=={sdk_version}` and \
          update the lock file, or use the Golem CLI release that matches {version}"
