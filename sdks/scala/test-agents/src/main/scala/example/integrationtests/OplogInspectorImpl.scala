@@ -170,6 +170,8 @@ final class OplogInspectorImpl(@unused private val name: String) extends OplogIn
       case OplogApi.OplogEntry.SnapshotConfirmed(t, fs) => s"SNAPSHOT_CONFIRMED @ ${t.seconds}s fs=$fs"
       case OplogApi.OplogEntry.SpanClosed(t, idx, sf)   =>
         s"SPAN_CLOSED @ ${t.seconds}s start=${idx.getOrElse("none")} span=${sf.spanId} outcome=${sf.outcome}"
+      case OplogApi.OplogEntry.FilesystemOrderingPoint(t, anchor, point) =>
+        s"FILESYSTEM_ORDERING_POINT @ ${t.seconds}s anchor=$anchor point=$point"
       case OplogApi.OplogEntry.OplogProcessorCheckpoint(p) =>
         s"OPLOG_CHECKPOINT @ $ts plugin=${p.plugin.name} confirmed=${p.confirmedUpTo}"
     }

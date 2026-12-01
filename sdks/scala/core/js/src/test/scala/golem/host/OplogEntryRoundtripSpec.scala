@@ -394,6 +394,7 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
         "set-retry-policy",
         js.Dynamic.literal(
           timestamp = ts(),
+          invocationId = js.Dynamic.literal(anchor = js.BigInt("3"), ordinal = js.BigInt("4")),
           policy = js.Dynamic.literal(
             name = "default",
             priority = 10,
@@ -406,6 +407,7 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
       val p      = parsed.asInstanceOf[OplogEntry.SetRetryPolicy].params
       assertTrue(
         parsed.isInstanceOf[OplogEntry.SetRetryPolicy],
+        p.invocationId.contains(OplogApi.DurableInvocationId(BigInt(3), BigInt(4))),
         p.name == "default",
         p.priority == 10,
         p.predicateJson == """{"nodes":[]}""",
@@ -424,6 +426,7 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
       val p      = parsed.asInstanceOf[OplogEntry.RemoveRetryPolicy].params
       assertTrue(
         parsed.isInstanceOf[OplogEntry.RemoveRetryPolicy],
+        p.invocationId.isEmpty,
         p.name == "default"
       )
     },
@@ -538,7 +541,6 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
           functionName = "wasi:io/read",
           invocationId = js.Dynamic.literal(anchor = js.BigInt("1"), ordinal = js.BigInt("2")),
           observationalOwner = js.BigInt("11"),
-          driver = js.BigInt("12"),
           request = sampleTypedJs,
           durableFunctionType = js.Dynamic.literal(tag = "read-remote"),
           spanStarted = js.Dynamic.literal(
@@ -574,7 +576,6 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
         s.params.functionName == "wasi:io/read",
         s.params.invocationId.contains(OplogApi.DurableInvocationId(BigInt(1), BigInt(2))),
         s.params.observationalOwner.contains(BigInt(11)),
-        s.params.driver.contains(BigInt(12)),
         s.params.request.isDefined,
         s.params.wrappedFunctionType == DurabilityApi.DurableFunctionType.ReadRemote,
         s.params.denial.contains("access denied"),
@@ -668,7 +669,6 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
               functionName = "fn",
               invocationId = js.undefined,
               observationalOwner = js.undefined,
-              driver = js.undefined,
               request = js.undefined,
               durableFunctionType = js.Dynamic.literal(tag = "read-local"),
               spanStarted = js.undefined,
@@ -714,7 +714,6 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
         start.params.parentStartIndex.isEmpty,
         start.params.invocationId.isEmpty,
         start.params.observationalOwner.isEmpty,
-        start.params.driver.isEmpty,
         start.params.request.isEmpty,
         end.params.response.isEmpty,
         cancelled.params.partial.isEmpty
@@ -963,6 +962,22 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
       )
       val parsed = OplogEntry.fromJs(raw).asInstanceOf[OplogEntry.SpanClosed]
       assertTrue(parsed.resourceStartIndex.isEmpty, parsed.spanFinished.outcome == SpanOutcome.Failed)
+    },
+    test("FilesystemOrderingPoint from dynamic") {
+      val raw = wrapEntry(
+        "filesystem-ordering-point",
+        js.Dynamic.literal(
+          timestamp = ts(1700000009, 900),
+          anchor = js.BigInt("21"),
+          point = js.BigInt("3")
+        )
+      )
+      val parsed = OplogEntry.fromJs(raw).asInstanceOf[OplogEntry.FilesystemOrderingPoint]
+      assertTrue(
+        parsed.timestamp == ContextApi.DateTime(BigInt(1700000009), 900),
+        parsed.anchor == BigInt(21),
+        parsed.point == BigInt(3)
+      )
     },
     test("SuccessfulUpdate from dynamic") {
       val raw = wrapEntry(

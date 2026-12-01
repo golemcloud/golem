@@ -283,6 +283,7 @@ async fn get_oplog_chunk<Ctx: WorkerCtx>(
         GUEST_CLAIM_VISIBILITY,
     )
     .await
+    .map_err(|error| error.to_string())
 }
 
 async fn get_search_oplog_chunk<Ctx: WorkerCtx>(
@@ -340,6 +341,7 @@ async fn get_search_oplog_chunk<Ctx: WorkerCtx>(
         GUEST_CLAIM_VISIBILITY,
     )
     .await
+    .map_err(|error| error.to_string())
 }
 
 impl<Ctx: WorkerCtx> HostGetOplog for DurableWorkerCtx<Ctx> {
@@ -895,7 +897,8 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
                             GUEST_CLAIM_VISIBILITY,
                             pinned_plugins.as_deref(),
                         )
-                        .await?,
+                        .await
+                        .map_err(|error| error.to_string())?,
                     );
                 }
                 serde_json::to_vec(&result).map_err(|error| error.to_string())

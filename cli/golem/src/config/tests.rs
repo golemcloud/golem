@@ -3527,18 +3527,33 @@ fn state_location_is_reported_per_store() {
     let mut routed = local.clone();
     routed.worker_executor.key_value_storage = KeyValueStorageConfig::NamespaceRouted(
         golem_worker_executor::services::golem_config::KeyValueStorageNamespaceRoutedConfig {
-            cache: local_key_value.clone(),
+            cache: KeyValueStorageCacheConfig::Storage(local_key_value.clone()),
             persistent: local_key_value,
         },
     );
     assert!(routed.state_outside(&clean_root).is_empty());
+    let mut external_cache = routed.clone();
+    let KeyValueStorageConfig::NamespaceRouted(external_cache_key_value) =
+        &mut external_cache.worker_executor.key_value_storage
+    else {
+        unreachable!()
+    };
+    external_cache_key_value.cache =
+        KeyValueStorageCacheConfig::Redis(golem_common::config::RedisConfig::default());
+    assert_eq!(
+        external_cache.state_outside(&clean_root),
+        vec!["worker_executor.key_value_storage"]
+    );
+
     let KeyValueStorageConfig::NamespaceRouted(routed_key_value) =
         &mut routed.worker_executor.key_value_storage
     else {
         unreachable!()
     };
     routed_key_value.persistent =
-        KeyValueStorageInnerConfig::Redis(golem_common::config::RedisConfig::default());
+        KeyValueStorageInnerConfig::Postgres(KeyValueStoragePostgresConfig {
+            postgres: example_postgres(),
+        });
     assert_eq!(
         routed.state_outside(&clean_root),
         vec!["worker_executor.key_value_storage"]

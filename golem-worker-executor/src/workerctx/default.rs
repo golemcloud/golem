@@ -50,10 +50,10 @@ use crate::services::worker_event::WorkerEventService;
 use crate::services::worker_fork::WorkerForkService;
 use crate::services::worker_proxy::WorkerProxy;
 use crate::services::{HasAll, NoAdditionalDeps, worker_enumeration};
-use crate::worker::{InvocationFailureDecision, RetryDecision, Worker};
+use crate::worker::{InvocationFailureDecision, Worker};
 use crate::workerctx::{
-    CallCountManagement, EntityInvocationManagement, ExternalOperations, FileSystemReading,
-    FuelManagement, InvocationContextManagement, InvocationHooks, InvocationManagement,
+    CallCountManagement, EntityInvocationManagement, ExternalOperations, FuelManagement,
+    InvocationContextManagement, InvocationHooks, InvocationManagement, PreparedInstance,
     ResultRecordedAt, StatusManagement, UpdateManagement, WorkerCtx, WorkerFilesystemContext,
 };
 use anyhow::Error;
@@ -65,7 +65,7 @@ use golem_common::model::InterruptKind;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::account_usage::AccountUsagePeriod;
 use golem_common::model::agent::{AgentMode, ParsedAgentKey, ResolvedOwnerContext};
-use golem_common::model::component::{CanonicalFilePath, ComponentRevision};
+use golem_common::model::component::ComponentRevision;
 use golem_common::model::entity::{
     EntityInvocationScope, FilesystemCapability, InvocationExecutionMode, OwnerRuntime,
 };
@@ -82,7 +82,6 @@ use golem_common::resource_runtime::Uri;
 use golem_common::resource_runtime::{ResourceStore, ResourceTypeId};
 use golem_common::schema::SchemaValue;
 use golem_service_base::error::worker_executor::{GolemSpecificWasmTrap, WorkerExecutorError};
-use golem_service_base::model::GetFileSystemNodeResult;
 use golem_service_base::model::component::Component;
 use std::collections::HashSet;
 use std::future::Future;
@@ -820,7 +819,7 @@ impl ExternalOperations<Context> for Context {
         agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         worker_status_record: &AgentStatusRecord,
-    ) -> Option<LastError> {
+    ) -> Result<Option<LastError>, crate::services::oplog::UnreadableOplog> {
         DurableWorkerCtx::<Context>::get_last_error_and_retry_count(
             this,
             agent_id,
@@ -834,7 +833,7 @@ impl ExternalOperations<Context> for Context {
         agent_id: &AgentId,
         instance: &Instance,
         store: &mut wasmtime::Store<Self>,
-    ) -> Result<Option<RetryDecision>, WorkerExecutorError> {
+    ) -> Result<PreparedInstance, WorkerExecutorError> {
         DurableWorkerCtx::<Context>::prepare_instance(agent_id, instance, store).await
     }
 
@@ -904,15 +903,6 @@ impl UpdateManagement for Context {
                 bootstrap,
             )
             .await
-    }
-}
-
-impl FileSystemReading for Context {
-    async fn get_file_system_node(
-        &self,
-        path: &CanonicalFilePath,
-    ) -> Result<GetFileSystemNodeResult, WorkerExecutorError> {
-        self.durable_ctx.get_file_system_node(path).await
     }
 }
 

@@ -222,6 +222,7 @@ pub fn describe_agent_type(registered: &RegisteredAgentTypeSchema) -> ReportNode
         methods,
         dependencies,
         mode: _,
+        serial: _,
         http_mount: _,
         snapshotting: _,
         config: _,

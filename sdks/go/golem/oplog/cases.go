@@ -140,4 +140,7 @@ const (
 	// The agent released a host resource and its span closed; the release is not a
 	// durable call
 	SpanClosed = oplogwit.PublicOplogEntrySpanClosed
+	// An ordering point of a filesystem operation took place at this point in the
+	// recorded execution
+	FilesystemOrderingPoint = oplogwit.PublicOplogEntryFilesystemOrderingPoint
 )

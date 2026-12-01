@@ -366,9 +366,6 @@ impl TextOutput for PublicOplogEntry {
                 if let Some(owner) = params.observational_owner {
                     logln(format!("{pad}observational owner: {}", owner));
                 }
-                if let Some(driver) = params.driver {
-                    logln(format!("{pad}driver:            {}", driver));
-                }
                 if let Some(request) = &params.request {
                     logln(format!(
                         "{pad}input:             {}",
@@ -437,6 +434,15 @@ impl TextOutput for PublicOplogEntry {
                     format_id(&params.timestamp)
                 ));
                 logln(format!("{pad}start index:       {}", params.start_index));
+            }
+            PublicOplogEntry::FilesystemOrderingPoint(params) => {
+                logln(format_message_highlight("FILESYSTEM ORDERING POINT"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                logln(format!("{pad}anchor:            {}", params.anchor));
+                logln(format!("{pad}point:             {}", params.point));
             }
             PublicOplogEntry::AgentInvocationStarted(params) => {
                 log_agent_invocation(
@@ -937,6 +943,12 @@ impl TextOutput for PublicOplogEntry {
                     "{pad}priority:          {}",
                     format_id(&params.policy.priority)
                 ));
+                if let Some(invocation_id) = &params.invocation_id {
+                    logln(format!(
+                        "{pad}invocation id:     {}",
+                        format_id(invocation_id)
+                    ));
+                }
             }
             PublicOplogEntry::RemoveRetryPolicy(params) => {
                 logln(format_message_highlight("REMOVE RETRY POLICY"));
@@ -948,6 +960,12 @@ impl TextOutput for PublicOplogEntry {
                     "{pad}name:              {}",
                     format_id(&params.name)
                 ));
+                if let Some(invocation_id) = &params.invocation_id {
+                    logln(format!(
+                        "{pad}invocation id:     {}",
+                        format_id(invocation_id)
+                    ));
+                }
             }
             PublicOplogEntry::CardRevoked(params) => {
                 logln(format_message_highlight("CARD REVOKED"));
@@ -1767,7 +1785,6 @@ mod tests {
             parent_start_index: None,
             invocation_id: None,
             observational_owner: None,
-            driver: None,
             carries_request: true,
             request: request
                 .map(|request| Box::new(request.to_string().into_typed_schema_value().unwrap())),

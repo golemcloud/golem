@@ -20322,6 +20322,7 @@ components:
           StreamSession: '#/components/schemas/PublicOplogEntry_r#StreamSessionParams'
           CompletionDiscarded: '#/components/schemas/PublicOplogEntry_r#CompletionDiscardedParams'
           CompletionDelivered: '#/components/schemas/PublicOplogEntry_r#CompletionDeliveredParams'
+          FilesystemOrderingPoint: '#/components/schemas/PublicOplogEntry_r#FilesystemOrderingPointParams'
           SnapshotConfirmed: '#/components/schemas/PublicOplogEntry_r#SnapshotConfirmedParams'
           SpanClosed: '#/components/schemas/PublicOplogEntry_r#SpanClosedParams'
       type: object
@@ -20384,6 +20385,7 @@ components:
       - $ref: '#/components/schemas/PublicOplogEntry_r#StreamSessionParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#CompletionDiscardedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#CompletionDeliveredParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#FilesystemOrderingPointParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#SnapshotConfirmedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#SpanClosedParams'
     PublicOplogEntryAttribution:
@@ -20795,6 +20797,18 @@ components:
         required:
         - type
       - $ref: '#/components/schemas/r#FailedUpdateParams'
+    PublicOplogEntry_r#FilesystemOrderingPointParams:
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: FilesystemOrderingPoint
+            type: string
+            enum:
+            - FilesystemOrderingPoint
+        required:
+        - type
+      - $ref: '#/components/schemas/r#FilesystemOrderingPointParams'
     PublicOplogEntry_r#GrowMemoryParams:
       allOf:
       - type: object
@@ -22182,10 +22196,6 @@ components:
         invocationId:
           $ref: '#/components/schemas/DurableInvocationId'
         observationalOwner:
-          type: integer
-          format: uint64
-        driver:
-          description: The invocation that drives the call when it is not the invocation the call belongs to.
           type: integer
           format: uint64
         carriesRequest:
@@ -23976,7 +23986,6 @@ components:
       - observational-owner
       - request-presence
       - parent
-      - driver
     StoredCard:
       discriminator:
         propertyName: type
@@ -25091,6 +25100,23 @@ components:
       - timestamp
       - targetRevision
       - failureClass
+    r#FilesystemOrderingPointParams:
+      title: r#FilesystemOrderingPointParams
+      type: object
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        anchor:
+          type: integer
+          format: uint64
+        point:
+          type: integer
+          format: uint64
+      required:
+      - timestamp
+      - anchor
+      - point
     r#GrowMemoryParams:
       title: r#GrowMemoryParams
       type: object
@@ -25289,6 +25315,8 @@ components:
         timestamp:
           type: string
           format: date-time
+        invocationId:
+          $ref: '#/components/schemas/DurableInvocationId'
         name:
           type: string
       required:
@@ -25344,6 +25372,8 @@ components:
         timestamp:
           type: string
           format: date-time
+        invocationId:
+          $ref: '#/components/schemas/DurableInvocationId'
         policy:
           $ref: '#/components/schemas/PublicNamedRetryPolicy'
       required:
@@ -25407,9 +25437,6 @@ components:
         invocationId:
           $ref: '#/components/schemas/DurableInvocationId'
         observationalOwner:
-          type: integer
-          format: uint64
-        driver:
           type: integer
           format: uint64
         request:
@@ -26381,6 +26408,8 @@ components:
             $ref: '#/components/schemas/AgentDependencySchema'
         mode:
           $ref: '#/components/schemas/AgentMode'
+        serial:
+          type: boolean
         http_mount:
           nullable: true
           allOf:
@@ -26400,6 +26429,7 @@ components:
       - methods
       - dependencies
       - mode
+      - serial
       - snapshotting
     Application:
       title: Application

@@ -108,6 +108,7 @@ export type RemoteTransactionParameters = OplogTypes.RemoteTransactionParameters
 export type SnapshotParameters = OplogTypes.SnapshotParameters;
 export type SnapshotConfirmedParameters = OplogTypes.SnapshotConfirmedParameters;
 export type SpanClosedParameters = OplogTypes.SpanClosedParameters;
+export type FilesystemOrderingPointParameters = OplogTypes.FilesystemOrderingPointParameters;
 export type Timestamp = OplogTypes.Timestamp;
 
 // Re-export raw/internal types
@@ -214,6 +215,7 @@ export type PublicOplogEntry =
   | { tag: 'snapshot'; val: SnapshotParameters }
   | { tag: 'snapshot-confirmed'; val: SnapshotConfirmedParameters }
   | { tag: 'span-closed'; val: SpanClosedParameters }
+  | { tag: 'filesystem-ordering-point'; val: FilesystemOrderingPointParameters }
   | { tag: 'oplog-processor-checkpoint'; val: OplogProcessorCheckpointParameters };
 
 // Wrapping helpers

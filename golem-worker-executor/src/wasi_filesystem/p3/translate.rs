@@ -105,6 +105,7 @@ pub(super) fn p3_agent_descriptor_type(kind: ObjectKind) -> types::DescriptorTyp
     }
 }
 
+#[cfg(test)]
 pub(super) fn p3_agent_stat(
     attributes: AgentAttributes,
 ) -> FilesystemResult<types::DescriptorStat> {

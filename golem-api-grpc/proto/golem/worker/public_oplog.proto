@@ -85,6 +85,7 @@ message OplogEntry {
     ToolAttachmentControlParameters ToolAttachmentControl = 69;
     SpanClosedParameters SpanClosed = 70;
     MemorySizeReconciledParameters MemorySizeReconciled = 72;
+    FilesystemOrderingPointParameters FilesystemOrderingPoint = 75;
   }
 }
 
@@ -210,7 +211,6 @@ message ReplayHostCall {
   optional uint64 observational_owner = 5;
   bool carries_request = 6;
   optional golem.schema.TypedSchemaValue request = 7;
-  optional uint64 driver = 8;
 }
 
 // An identity field of a recorded `Start`.
@@ -221,7 +221,6 @@ enum StartIdentityField {
   START_IDENTITY_FIELD_OBSERVATIONAL_OWNER = 3;
   START_IDENTITY_FIELD_REQUEST_PRESENCE = 4;
   START_IDENTITY_FIELD_PARENT = 5;
-  START_IDENTITY_FIELD_DRIVER = 6;
 }
 
 // Why an update failed.
@@ -245,7 +244,6 @@ message StartParameters {
   optional uint64 observational_owner = 8;
   optional SpanStarted span_started = 9;
   optional string denial = 10;
-  optional uint64 driver = 11;
 }
 
 message EndParameters {
@@ -319,6 +317,12 @@ message CompletionDiscardedParameters {
 message CompletionDeliveredParameters {
   google.protobuf.Timestamp timestamp = 1;
   uint64 start_index = 2;
+}
+
+message FilesystemOrderingPointParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  uint64 anchor = 2;
+  uint64 point = 3;
 }
 
 message AgentInvocationStartedParameters {
@@ -566,11 +570,13 @@ message JumpParameters {
 message SetRetryPolicyParameters {
   google.protobuf.Timestamp timestamp = 1;
   golem.worker.retry.NamedRetryPolicy named_policy = 2;
+  optional DurableInvocationId invocation_id = 3;
 }
 
 message RemoveRetryPolicyParameters {
   google.protobuf.Timestamp timestamp = 1;
   string policy_name = 2;
+  optional DurableInvocationId invocation_id = 3;
 }
 
 message CardRevokedParameters {
