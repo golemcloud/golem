@@ -21,7 +21,8 @@ use crate::model::ExecutionStatus;
 use crate::services::component::ComponentService;
 use crate::services::oplog::{
     CommitLevel, CompressedOplogArchiveService, DurableStreamOplogRecord, MultiLayerOplog,
-    MultiLayerOplogService, Oplog, OplogArchiveService, OplogService, PrimaryOplogService,
+    MultiLayerOplogService, OpenContext, Oplog, OplogArchiveService, OplogService,
+    PrimaryOplogService,
 };
 use crate::services::shard::ShardServiceDefault;
 use crate::services::stream_session_index::{
@@ -320,6 +321,7 @@ async fn check_committed_cancellation_authority(mode: AgentMode) {
     let oplog = oplog_service
         .create_fresh(
             &mut oplog_service.lock_lifecycle(&owner.agent_id).await,
+            &mut OpenContext::default(),
             &owner,
             mode,
             create_entry(&owner, mode, metadata.created_by, key.callee_fingerprint),
@@ -459,6 +461,7 @@ async fn check_committed_cancellation_authority(mode: AgentMode) {
     let foreign_oplog = oplog_service
         .create_fresh(
             &mut oplog_service.lock_lifecycle(&foreign.agent_id).await,
+            &mut OpenContext::default(),
             &foreign,
             mode,
             create_entry(
@@ -1583,6 +1586,7 @@ async fn create_oplog_with_identity(
     service
         .create_fresh(
             &mut service.lock_lifecycle(&id.agent_id).await,
+            &mut OpenContext::default(),
             id,
             mode,
             create_entry(id, mode, metadata.created_by, metadata.fingerprint),
@@ -1874,6 +1878,7 @@ async fn reverted_session_is_absent_from_warm_and_cold_indexes_across_empty_chun
             let oplog = oplog_service
                 .create_fresh(
                     &mut oplog_service.lock_lifecycle(&id.agent_id).await,
+                    &mut OpenContext::default(),
                     &id,
                     AgentMode::Durable,
                     create_entry(&id, AgentMode::Durable, metadata.created_by, fingerprint),
@@ -2031,6 +2036,7 @@ async fn self_revert_retains_foreign_consumer_prefix_across_partial_page_and_rep
     let oplog = oplog_service
         .create_fresh(
             &mut oplog_service.lock_lifecycle(&owner.agent_id).await,
+            &mut OpenContext::default(),
             &owner,
             AgentMode::Durable,
             create_entry(&owner, AgentMode::Durable, metadata.created_by, fingerprint),
@@ -2267,6 +2273,7 @@ async fn concurrent_index_services_refold_same_paired_revert_without_stale_rows(
     let oplog = oplog_service
         .create_fresh(
             &mut oplog_service.lock_lifecycle(&owner.agent_id).await,
+            &mut OpenContext::default(),
             &owner,
             AgentMode::Durable,
             create_entry(&owner, AgentMode::Durable, metadata.created_by, fingerprint),
@@ -4978,6 +4985,7 @@ async fn identity_resolution_distinguishes_absent_and_malformed_oplogs() {
     let oplog = oplog_service
         .create_fresh(
             &mut oplog_service.lock_lifecycle(&malformed.agent_id).await,
+            &mut OpenContext::default(),
             &malformed,
             AgentMode::Durable,
             OplogEntry::grow_memory(0),
@@ -5969,6 +5977,7 @@ async fn raw_cold_reopen_ignores_stale_supplied_status_and_recovers_committed_re
     let reopened = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&id.agent_id).await,
+            &mut OpenContext::default(),
             &id,
             AgentMode::Durable,
             None,
@@ -6033,6 +6042,7 @@ async fn raw_cached_lookup_observes_takeover_committed_by_another_oplog_actor() 
     let second = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&id.agent_id).await,
+            &mut OpenContext::default(),
             &id,
             AgentMode::Durable,
             None,
@@ -6343,6 +6353,7 @@ async fn raw_lookup_catches_up_archived_history_after_full_multilayer_reopen() {
     let reopened = reopened_service
         .open(
             &mut reopened_service.lock_lifecycle(&id.agent_id).await,
+            &mut OpenContext::default(),
             &id,
             AgentMode::Durable,
             None,
@@ -6421,6 +6432,7 @@ async fn indexed_raw_authority_cold_and_warm_lookups_do_not_read_oplog_history()
     let reopened = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&id.agent_id).await,
+            &mut OpenContext::default(),
             &id,
             AgentMode::Durable,
             None,
@@ -6680,7 +6692,7 @@ async fn store_archived_chunk(
         &id.storage_key(),
         last_idx,
         chunk,
-        None,
+        crate::storage::indexed::WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -6780,6 +6792,7 @@ async fn a_stream_index_rebuild_over_an_undecodable_later_chunk_keeps_the_unread
     let opened = oplog
         .open(
             &mut oplog.lock_lifecycle(&id.agent_id).await,
+            &mut OpenContext::default(),
             &id,
             AgentMode::Durable,
             None,

@@ -37,7 +37,7 @@ use crate::services::agent_filesystem_snapshots::{
 };
 use crate::services::events::Events;
 use crate::services::oplog::plugin::OplogProcessorPlugin;
-use crate::services::oplog::{CommitLevel, Oplog, OplogOps, UnreadableOplog};
+use crate::services::oplog::{CommitLevel, OpenContext, Oplog, OplogOps, UnreadableOplog};
 use crate::services::resource_limits::ResourceLimits;
 use crate::services::rpc::Rpc;
 use crate::services::shard::ShardService;
@@ -735,6 +735,7 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
             .oplog_service
             .open(
                 &mut source_lifecycle,
+                &mut OpenContext::default(),
                 &owned_source_agent_id,
                 agent_mode,
                 None,
@@ -1944,6 +1945,7 @@ mod tests {
             .service
             .create(
                 &mut race.service.lock_lifecycle(&race.target.agent_id).await,
+                &mut OpenContext::default(),
                 &race.target,
                 AgentMode::Durable,
                 initial.clone(),

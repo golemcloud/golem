@@ -13,9 +13,9 @@
 // limitations under the License.
 
 use super::{
-    AgentDataObservation, AgentIndexedState, FencedTxError, IndexedStorage, IndexedStorageError,
-    IndexedStorageMetaNamespace, IndexedStorageNamespace, KeyEpochChange, KeyEpochClaim,
-    ReleaseAgentResult, ScanResume, UnsealAgentResult,
+    AgentDataObservation, AgentIndexedState, DeleteFence, FencedTxError, IndexedStorage,
+    IndexedStorageError, IndexedStorageMetaNamespace, IndexedStorageNamespace, KeyEpochChange,
+    KeyEpochClaim, ReleaseAgentResult, ScanResume, UnsealAgentResult, WriteFence,
 };
 use crate::storage::indexed::sqlite::SqliteIndexedStorage;
 use async_trait::async_trait;
@@ -214,8 +214,7 @@ enum Access {
     Delete {
         namespace: String,
         key: String,
-        expected: Option<ShardEpoch>,
-        retain_epoch: bool,
+        fence: DeleteFence,
     },
     DropPrefix {
         namespace: String,
@@ -252,10 +251,9 @@ impl Access {
             Self::Delete {
                 namespace,
                 key,
-                expected,
-                ..
-            }
-            | Self::DropPrefix {
+                fence,
+            } => (namespace, key, fence.parts().0),
+            Self::DropPrefix {
                 namespace,
                 key,
                 expected,
@@ -264,7 +262,7 @@ impl Access {
                 namespace,
                 key,
                 expected,
-            } => (namespace, key, expected),
+            } => (namespace, key, *expected),
             Self::SetEpoch {
                 namespace,
                 key,
@@ -314,7 +312,7 @@ impl Access {
             if stored.is_some() || !matches!(self, Self::Delete { .. }) {
                 FencedTxError::check_record(
                     key,
-                    *expected,
+                    expected,
                     stored,
                     SqliteIndexedStorage::negative_epoch_message,
                 )
@@ -326,22 +324,17 @@ impl Access {
         if matches!(
             self,
             Self::Delete {
-                retain_epoch: false,
+                fence: DeleteFence::Unfenced | DeleteFence::Assert(_),
                 ..
             }
         ) {
             epochs.retain(|(ns, k, _)| ns != namespace || k != key);
-        } else if matches!(
-            self,
-            Self::Delete {
-                retain_epoch: true,
-                ..
-            }
-        ) && stored.is_none()
+        } else if let Self::Delete {
+            fence: DeleteFence::RetainFence(epoch),
+            ..
+        } = self
+            && stored.is_none()
         {
-            let epoch = expected.ok_or_else(|| {
-                IndexedStorageError::Other("retaining an epoch requires an asserted epoch".into())
-            })?;
             epochs.push((
                 namespace.clone(),
                 key.clone(),
@@ -644,7 +637,7 @@ impl MultiSqliteIndexedStorage {
                                     || matches!(
                                         access,
                                         Access::Delete {
-                                            retain_epoch: true,
+                                            fence: DeleteFence::RetainFence(_),
                                             ..
                                         }
                                     ))
@@ -996,8 +989,7 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
         _svc_name: &'static str,
         _api_name: &'static str,
         _state: &AgentIndexedState,
-        _expected_epoch: Option<ShardEpoch>,
-        _retain_epoch: bool,
+        _fence: DeleteFence,
     ) -> Result<(), IndexedStorageError> {
         Err(IndexedStorageError::Other(
             "multi-SQLite whole-agent deletion is unsupported".into(),
@@ -1082,13 +1074,9 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
         api_name: &'static str,
         namespace: IndexedStorageNamespace,
         key: &str,
-        expected_epoch: Option<ShardEpoch>,
-        retain_epoch: bool,
+        fence: DeleteFence,
     ) -> Result<(), IndexedStorageError> {
-        if retain_epoch {
-            let epoch = expected_epoch.ok_or_else(|| {
-                IndexedStorageError::Other("retaining an epoch requires an asserted epoch".into())
-            })?;
+        if let DeleteFence::RetainFence(epoch) = fence {
             SqliteIndexedStorage::to_i64(epoch.0, "epoch")?;
         }
         let db = Self::namespace_to_db(&namespace);
@@ -1096,19 +1084,11 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
         let access = Access::Delete {
             namespace: SqliteIndexedStorage::namespace(namespace.clone()),
             key: key.clone(),
-            expected: expected_epoch,
-            retain_epoch,
+            fence,
         };
         self.with_access(db, access, move |s| async move {
-            s.delete_with_epoch(
-                svc_name,
-                api_name,
-                namespace,
-                &key,
-                expected_epoch,
-                retain_epoch,
-            )
-            .await
+            s.delete_with_epoch(svc_name, api_name, namespace, &key, fence)
+                .await
         })
         .await
         .map(|_| ())
@@ -1223,7 +1203,7 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
         key: &str,
         id: u64,
         value: Vec<u8>,
-        expected_epoch: Option<ShardEpoch>,
+        fence: WriteFence,
     ) -> Result<(), IndexedStorageError> {
         let db = Self::namespace_to_db(&namespace);
         let key = key.to_string();
@@ -1236,7 +1216,7 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
                 &key,
                 id,
                 value,
-                expected_epoch,
+                fence,
             )
             .await
         })
@@ -1252,7 +1232,7 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
         namespace: &IndexedStorageNamespace,
         key: &str,
         pairs: Arc<[(u64, Bytes)]>,
-        expected_epoch: Option<ShardEpoch>,
+        fence: WriteFence,
     ) -> Result<(), IndexedStorageError> {
         if pairs.is_empty() {
             return Ok(());
@@ -1268,7 +1248,7 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
                 &namespace,
                 &key,
                 pairs,
-                expected_epoch,
+                fence,
             )
             .await
         })
@@ -1284,7 +1264,7 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
         target_namespace: IndexedStorageNamespace,
         target_key: &str,
         expected_last_id: u64,
-        _expected_epoch: Option<ShardEpoch>,
+        _fence: WriteFence,
     ) -> Result<bool, IndexedStorageError> {
         let source_db = Self::namespace_to_db(&source_namespace);
         let target_db = Self::namespace_to_db(&target_namespace);
@@ -1304,7 +1284,7 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
                 target_namespace,
                 &target_key,
                 expected_last_id,
-                None,
+                WriteFence::Unfenced,
             )
             .await
         })
@@ -1463,25 +1443,18 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
         namespace: IndexedStorageNamespace,
         key: &str,
         last_dropped_id: u64,
-        expected_epoch: Option<ShardEpoch>,
+        fence: WriteFence,
     ) -> Result<(), IndexedStorageError> {
         let db = Self::namespace_to_db(&namespace);
         let key = key.to_string();
         let access = Access::DropPrefix {
             namespace: SqliteIndexedStorage::namespace(namespace.clone()),
             key: key.clone(),
-            expected: expected_epoch,
+            expected: fence.epoch(),
         };
         self.with_access(db, access, move |s| async move {
-            s.drop_prefix(
-                svc_name,
-                api_name,
-                namespace,
-                &key,
-                last_dropped_id,
-                expected_epoch,
-            )
-            .await
+            s.drop_prefix(svc_name, api_name, namespace, &key, last_dropped_id, fence)
+                .await
         })
         .await
         .map(|_| ())
@@ -1493,17 +1466,17 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
         api_name: &'static str,
         namespace: IndexedStorageNamespace,
         key: &str,
-        expected_epoch: Option<ShardEpoch>,
+        fence: WriteFence,
     ) -> Result<bool, IndexedStorageError> {
         let db = Self::namespace_to_db(&namespace);
         let key = key.to_string();
         let access = Access::DeleteEmpty {
             namespace: SqliteIndexedStorage::namespace(namespace.clone()),
             key: key.clone(),
-            expected: expected_epoch,
+            expected: fence.epoch(),
         };
         self.with_access(db, access, move |s| async move {
-            s.delete_empty_with_epoch(svc_name, api_name, namespace, &key, expected_epoch)
+            s.delete_empty_with_epoch(svc_name, api_name, namespace, &key, fence)
                 .await
         })
         .await

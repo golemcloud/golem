@@ -19,7 +19,7 @@ use golem_common::model::InvocationId;
 use super::*;
 use crate::model::ExecutionStatus;
 use crate::services::oplog::tests::{ReadCountingBlobStorage, ReadCountingIndexedStorage};
-use crate::services::oplog::{CommitLevel, PrimaryOplogService};
+use crate::services::oplog::{CommitLevel, OpenContext, PrimaryOplogService};
 use arc_swap::ArcSwap;
 use futures::StreamExt;
 use golem_common::model::account::{AccountEmail, AccountId};
@@ -110,6 +110,7 @@ impl ServiceFixture {
         let oplog = service
             .create_fresh(
                 &mut service.lock_lifecycle(&owner.agent_id).await,
+                &mut OpenContext::default(),
                 owner,
                 AgentMode::Durable,
                 create,
@@ -1037,6 +1038,7 @@ impl OplogService for ScriptedReadService {
     async fn create(
         &self,
         _lifecycle: &mut crate::services::oplog::OplogLifecycleGuard,
+        _context: &mut crate::services::oplog::OpenContext,
         _owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
         _initial_entry: OplogEntry,
@@ -1052,6 +1054,7 @@ impl OplogService for ScriptedReadService {
     async fn create_fresh(
         &self,
         _lifecycle: &mut crate::services::oplog::OplogLifecycleGuard,
+        _context: &mut crate::services::oplog::OpenContext,
         _owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
         _initial_entry: OplogEntry,
@@ -1067,6 +1070,7 @@ impl OplogService for ScriptedReadService {
     async fn open(
         &self,
         _lifecycle: &mut crate::services::oplog::OplogLifecycleGuard,
+        _context: &mut crate::services::oplog::OpenContext,
         _owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
         _last_oplog_index: Option<OplogIndex>,

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::services::oplog::OpenContext;
 
 impl CreateOplogConstructor {
     #[allow(clippy::too_many_arguments)]
@@ -66,6 +67,7 @@ impl OplogConstructor for CreateOplogConstructor {
     async fn create_oplog(
         self,
         lifecycle: &mut OplogLifecycleGuard,
+        context: &mut OpenContext,
         close: Box<dyn FnOnce() + Send + Sync>,
     ) -> Result<Arc<dyn Oplog>, WorkerExecutorError> {
         // A failed open caches nothing, so its slot is released at once.
@@ -80,7 +82,7 @@ impl OplogConstructor for CreateOplogConstructor {
 
         // A deletion without stream history needs only the sealed fence path, not restored
         // indexed authority. The stream-history case has already unsealed under both guards.
-        if lifecycle.open_purpose() == super::super::OplogOpenPurpose::Delete
+        if context.purpose == super::super::OplogOpenPurpose::Delete
             && let Some(seal) = self.primary.seal_service()
             && let super::super::seal::AgentSealState::Sealed(record) =
                 seal.state(&self.owned_agent_id).await?
@@ -101,7 +103,7 @@ impl OplogConstructor for CreateOplogConstructor {
                     && let Some(seal) = self.service.seal_service()
                     && seal.enabled()
                 {
-                    let record = match lifecycle.read_attempt() {
+                    let record = match context.attempt.as_ref() {
                         Some(attempt) => {
                             attempt.assert_id(&self.owned_agent_id);
                             attempt.record().cloned().map(Box::new)
@@ -126,7 +128,7 @@ impl OplogConstructor for CreateOplogConstructor {
                 }
                 let last_oplog_index = match self.last_oplog_index {
                     Some(idx) => idx,
-                    None => match match lifecycle.read_attempt() {
+                    None => match match context.attempt.as_ref() {
                         Some(attempt) => {
                             attempt
                                 .get_last_index(&self.service, &self.owned_agent_id, agent_mode)
@@ -143,6 +145,7 @@ impl OplogConstructor for CreateOplogConstructor {
                         self.primary
                             .create_fresh(
                                 lifecycle,
+                                context,
                                 &self.owned_agent_id,
                                 agent_mode,
                                 initial_entry,
@@ -156,6 +159,7 @@ impl OplogConstructor for CreateOplogConstructor {
                         self.primary
                             .create(
                                 lifecycle,
+                                context,
                                 &self.owned_agent_id,
                                 agent_mode,
                                 initial_entry,
@@ -170,6 +174,7 @@ impl OplogConstructor for CreateOplogConstructor {
                     self.primary
                         .open(
                             lifecycle,
+                            context,
                             &self.owned_agent_id,
                             agent_mode,
                             Some(last_oplog_index),
@@ -192,7 +197,7 @@ impl OplogConstructor for CreateOplogConstructor {
                     close,
                     self.shard_epoch,
                     fingerprint,
-                    lifecycle
+                    context
                         .construction_observation()
                         .map(|observation| observation.as_ref()),
                 )
@@ -203,11 +208,12 @@ impl OplogConstructor for CreateOplogConstructor {
                 let mut first_opened = None;
                 let mut post_claim_first_index = None;
                 let mut reconciled_claims = Vec::new();
-                let observations = lifecycle
-                    .read_attempt()
+                let observations = context
+                    .attempt
+                    .as_ref()
                     .map(|attempt| attempt.observation.clone())
                     .unwrap_or_else(|| Arc::new(AgentObservationSink::new()));
-                if let Some(attempt) = lifecycle.read_attempt() {
+                if let Some(attempt) = context.attempt.as_ref() {
                     if self.initial_entry.is_some() && !attempt.is_absent() {
                         if let Some(claim) = attempt.take_claim().await
                             && let Some(seal) = self.service.seal_service()
@@ -229,7 +235,7 @@ impl OplogConstructor for CreateOplogConstructor {
                     && let Some(seal) = self.service.seal_service()
                     && seal.enabled()
                 {
-                    let state = match lifecycle.read_attempt() {
+                    let state = match context.attempt.as_ref() {
                         Some(attempt) => {
                             attempt.assert_id(&self.owned_agent_id);
                             if !attempt.is_selected() || !attempt.observation.is_stable() {
@@ -258,7 +264,7 @@ impl OplogConstructor for CreateOplogConstructor {
                     };
                     match state {
                         Some(super::super::seal::AgentSealState::Sealed(record)) => {
-                            if let Some(attempt) = lifecycle.read_attempt()
+                            if let Some(attempt) = context.attempt.as_ref()
                                 && let Some(claim) = attempt.take_claim().await
                             {
                                 seal.remove_inserted_claim(&self.owned_agent_id, claim)
@@ -373,7 +379,7 @@ impl OplogConstructor for CreateOplogConstructor {
                                     super::super::OplogReadAttempt::invalidated(),
                                 );
                             }
-                            if lifecycle.read_attempt().is_some() {
+                            if context.attempt.is_some() {
                                 return failed(
                                     close,
                                     super::super::OplogReadAttempt::invalidated(),
@@ -396,8 +402,9 @@ impl OplogConstructor for CreateOplogConstructor {
                             };
                         }
                         if !observations.is_stable()
-                            || lifecycle
-                                .read_attempt()
+                            || context
+                                .attempt
+                                .as_ref()
                                 .is_some_and(|attempt| !attempt.is_present())
                         {
                             if let Some(claim) = reconciled {
@@ -413,8 +420,9 @@ impl OplogConstructor for CreateOplogConstructor {
                 }
                 let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
                 let prepared_creation = self.initial_entry.is_some()
-                    && lifecycle
-                        .read_attempt()
+                    && context
+                        .attempt
+                        .as_ref()
                         .is_some_and(|attempt| attempt.is_creation());
                 let track_claims = !self.fresh
                     && self.shard_epoch.is_some()
@@ -533,7 +541,7 @@ impl OplogConstructor for CreateOplogConstructor {
                     Ok(idx) => idx,
                     Err(error) => return Err(error.into()),
                 };
-                if (post_claim_first_index.is_some() || lifecycle.read_attempt().is_some())
+                if (post_claim_first_index.is_some() || context.attempt.is_some())
                     && !observations.is_stable()
                 {
                     return Err(super::super::OplogReadAttempt::invalidated());
@@ -566,7 +574,7 @@ impl OplogConstructor for CreateOplogConstructor {
                         }))
                     && let Some(seal) = self.service.seal_service()
                 {
-                    if let Some(attempt) = lifecycle.read_attempt()
+                    if let Some(attempt) = context.attempt.as_ref()
                         && let Some(claim) = attempt.take_claim().await
                     {
                         reconciled_claims.push(claim);

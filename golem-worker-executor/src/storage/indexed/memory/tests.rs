@@ -16,7 +16,7 @@ use test_r::test;
 
 use crate::storage::indexed::{
     IndexedStorage, IndexedStorageError, IndexedStorageLabelledApi, IndexedStorageMetaNamespace,
-    IndexedStorageNamespace, ScanResume,
+    IndexedStorageNamespace, ScanResume, WriteFence,
 };
 use assert2::check;
 use golem_common::model::environment::EnvironmentId;
@@ -64,7 +64,7 @@ async fn staged_publication_is_atomic_validated_and_hidden() {
                 &stage,
                 id,
                 value.to_vec(),
-                None,
+                WriteFence::Unfenced,
             )
             .await
             .unwrap();
@@ -96,7 +96,7 @@ async fn staged_publication_is_atomic_validated_and_hidden() {
                 primary_namespace(),
                 "target",
                 2,
-                None,
+                WriteFence::Unfenced,
             )
             .await
             .unwrap()
@@ -142,7 +142,7 @@ async fn staged_publication_is_atomic_validated_and_hidden() {
                     &stage,
                     id,
                     value,
-                    None,
+                    WriteFence::Unfenced,
                 )
                 .await
                 .unwrap();
@@ -157,7 +157,7 @@ async fn staged_publication_is_atomic_validated_and_hidden() {
                     primary_namespace(),
                     key,
                     tip,
-                    None,
+                    WriteFence::Unfenced,
                 )
                 .await
                 .is_err()
@@ -194,7 +194,7 @@ async fn staged_publication_never_overwrites_and_has_one_concurrent_winner() {
                 stage,
                 1,
                 value.as_bytes().to_vec(),
-                None,
+                WriteFence::Unfenced,
             )
             .await
             .unwrap();
@@ -212,7 +212,7 @@ async fn staged_publication_never_overwrites_and_has_one_concurrent_winner() {
                     primary_namespace(),
                     "target",
                     1,
-                    None,
+                    WriteFence::Unfenced,
                 )
                 .await
                 .unwrap()
@@ -231,7 +231,7 @@ async fn staged_publication_never_overwrites_and_has_one_concurrent_winner() {
                     primary_namespace(),
                     "target",
                     1,
-                    None,
+                    WriteFence::Unfenced,
                 )
                 .await
                 .unwrap()
@@ -267,7 +267,7 @@ async fn staged_publication_never_overwrites_and_has_one_concurrent_winner() {
                 primary_namespace(),
                 "target",
                 1,
-                None,
+                WriteFence::Unfenced,
             )
             .await
             .unwrap()
@@ -301,7 +301,7 @@ async fn staged_publication_never_overwrites_and_has_one_concurrent_winner() {
             &third,
             1,
             b"staged".to_vec(),
-            None,
+            WriteFence::Unfenced,
         )
         .await
         .unwrap();
@@ -317,7 +317,7 @@ async fn staged_publication_never_overwrites_and_has_one_concurrent_winner() {
                     primary_namespace(),
                     "ordinary-race",
                     1,
-                    None,
+                    WriteFence::Unfenced,
                 )
                 .await
                 .unwrap()
@@ -338,7 +338,7 @@ async fn staged_publication_never_overwrites_and_has_one_concurrent_winner() {
                     "ordinary-race",
                     1,
                     b"ordinary".to_vec(),
-                    None,
+                    WriteFence::Unfenced,
                 )
                 .await
                 .is_ok()
@@ -362,7 +362,7 @@ async fn scan_stable_pages_in_order_and_hands_a_key_back_once() {
             key,
             1,
             &100,
-            None,
+            WriteFence::Unfenced,
         )
         .await
         .unwrap();
@@ -419,7 +419,7 @@ async fn a_scan_of_a_type_prefix_gives_the_storage_key_of_its_agent() {
         &key,
         1,
         &100,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -432,7 +432,7 @@ async fn a_scan_of_a_type_prefix_gives_the_storage_key_of_its_agent() {
         &key,
         1,
         &100,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -495,7 +495,7 @@ async fn closest_exact_match() {
         key,
         1,
         &100,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -507,7 +507,7 @@ async fn closest_exact_match() {
         key,
         2,
         &200,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -519,7 +519,7 @@ async fn closest_exact_match() {
         key,
         3,
         &300,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -531,7 +531,7 @@ async fn closest_exact_match() {
         key,
         4,
         &400,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -565,7 +565,7 @@ async fn closest_no_match() {
         key,
         1,
         &100,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -577,7 +577,7 @@ async fn closest_no_match() {
         key,
         2,
         &200,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -589,7 +589,7 @@ async fn closest_no_match() {
         key,
         3,
         &300,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -601,7 +601,7 @@ async fn closest_no_match() {
         key,
         4,
         &400,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -635,7 +635,7 @@ async fn closest_match() {
         key,
         10,
         &100,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -647,7 +647,7 @@ async fn closest_match() {
         key,
         20,
         &200,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -659,7 +659,7 @@ async fn closest_match() {
         key,
         30,
         &300,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -671,7 +671,7 @@ async fn closest_match() {
         key,
         40,
         &400,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -705,7 +705,7 @@ async fn read() {
         key,
         10,
         &100,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -717,7 +717,7 @@ async fn read() {
         key,
         20,
         &200,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -729,7 +729,7 @@ async fn read() {
         key,
         30,
         &300,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -741,7 +741,7 @@ async fn read() {
         key,
         40,
         &400,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -776,7 +776,7 @@ async fn read_wider() {
         key,
         10,
         &100,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -788,7 +788,7 @@ async fn read_wider() {
         key,
         20,
         &200,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -800,7 +800,7 @@ async fn read_wider() {
         key,
         30,
         &300,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -812,7 +812,7 @@ async fn read_wider() {
         key,
         40,
         &400,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -847,7 +847,7 @@ async fn first() {
         key,
         10,
         &100,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -859,7 +859,7 @@ async fn first() {
         key,
         20,
         &200,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -892,7 +892,7 @@ async fn last() {
         key,
         10,
         &100,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -904,7 +904,7 @@ async fn last() {
         key,
         20,
         &200,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -937,7 +937,7 @@ async fn drop_prefix() {
         key,
         1,
         &100,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -949,7 +949,7 @@ async fn drop_prefix() {
         key,
         2,
         &200,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -961,7 +961,7 @@ async fn drop_prefix() {
         key,
         3,
         &300,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -973,7 +973,7 @@ async fn drop_prefix() {
         key,
         4,
         &400,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -987,7 +987,7 @@ async fn drop_prefix() {
             },
             key,
             2,
-            None,
+            WriteFence::Unfenced,
         )
         .await
         .unwrap();
@@ -1030,12 +1030,19 @@ fn an_unfenced_append_racing_delete_empty_is_never_lost() {
                     &key,
                     1,
                     b"one".to_vec(),
-                    None,
+                    WriteFence::Unfenced,
                 )
                 .await
                 .unwrap();
             storage
-                .drop_prefix("test", "drop_prefix", primary_namespace(), &key, 1, None)
+                .drop_prefix(
+                    "test",
+                    "drop_prefix",
+                    primary_namespace(),
+                    &key,
+                    1,
+                    WriteFence::Unfenced,
+                )
                 .await
                 .unwrap();
 
@@ -1052,7 +1059,7 @@ fn an_unfenced_append_racing_delete_empty_is_never_lost() {
                             &key,
                             2,
                             b"two".to_vec(),
-                            None,
+                            WriteFence::Unfenced,
                         )
                         .await
                 }
@@ -1067,7 +1074,7 @@ fn an_unfenced_append_racing_delete_empty_is_never_lost() {
                             "delete_empty",
                             primary_namespace(),
                             &key,
-                            None,
+                            WriteFence::Unfenced,
                         )
                         .await
                 }

@@ -16,7 +16,8 @@ use super::*;
 use crate::services::golem_config::{OplogConfig, OplogSealMode};
 use crate::services::oplog::epoch::retry_storage_op_fenceable;
 use crate::services::oplog::{
-    CreateStagedError, OplogError, OplogFence, OplogLifecycleGuard, OplogOpenPurpose,
+    CreateStagedError, DeletionOutcome, OplogError, OplogFence, OplogLifecycleGuard,
+    OplogOpenPurpose,
 };
 use crate::services::promise::{RedisPromiseState, promise_namespace_of};
 use crate::services::scheduler::SchedulerService;
@@ -317,10 +318,10 @@ impl SealService {
             source: if self.enabled() {
                 tokio::sync::OnceCell::new()
             } else {
-                tokio::sync::OnceCell::new_with(Some(AgentSealState::Present))
+                tokio::sync::OnceCell::new_with(Some(ReadSelection::Present(
+                    PresentReadSelection::default(),
+                )))
             },
-            moved: tokio::sync::OnceCell::new(),
-            identity: Default::default(),
             frozen_read_failed: Default::default(),
             creation,
             ownership,
@@ -377,12 +378,17 @@ impl SealService {
         attempt: &OplogReadAttempt,
     ) -> Result<BTreeSet<OplogIndex>, WorkerExecutorError> {
         assert_eq!(id, &attempt.id);
-        let moved = attempt
+        let Some(ReadSelection::Present(present)) = attempt.source.get() else {
+            return Ok(attempt
+                .record()
+                .filter(|record| record.metadata.fingerprint == fingerprint)
+                .map_or_else(BTreeSet::new, |record| {
+                    record.rejected_periodic_snapshots.clone()
+                }));
+        };
+        let moved = present
             .moved
             .get_or_try_init(|| async {
-                if !attempt.is_present() {
-                    return Ok(None);
-                }
                 let observation = attempt
                     .observation
                     .first()
@@ -390,7 +396,7 @@ impl SealService {
                 if observation.durable_marker.is_none() && observation.ephemeral_marker.is_none() {
                     return Ok(None);
                 }
-                let identity = match attempt.identity.get() {
+                let identity = match present.identity.get() {
                     Some(identity) => *identity,
                     None => {
                         self.indexed_identity_observed(id, &attempt.observation)
@@ -417,10 +423,9 @@ impl SealService {
                 Ok::<_, WorkerExecutorError>(None)
             })
             .await?;
-        Ok(attempt
-            .record()
-            .or(moved.as_deref())
-            .filter(|record| record.fingerprint == fingerprint)
+        Ok(moved
+            .as_deref()
+            .filter(|record| record.metadata.fingerprint == fingerprint)
             .map_or_else(BTreeSet::new, |record| {
                 record.rejected_periodic_snapshots.clone()
             }))
@@ -544,8 +549,8 @@ impl SealService {
             )
             .await?
             .is_some_and(|record| {
-                record.agent_mode == AgentMode::Ephemeral
-                    && record.fingerprint == promise_id.fingerprint
+                record.metadata.agent_mode == AgentMode::Ephemeral
+                    && record.metadata.fingerprint == promise_id.fingerprint
                     && record.pending_promises.contains(&promise_id.oplog_idx)
             }))
     }
@@ -561,7 +566,7 @@ impl SealService {
         let id = OwnedAgentId::new(environment_id, &promise_id.agent_id);
         let record = self.record_for_moved_data(&id, None).await?;
         Ok(record
-            .filter(|record| record.fingerprint == promise_id.fingerprint)
+            .filter(|record| record.metadata.fingerprint == promise_id.fingerprint)
             .and_then(|record| {
                 record
                     .completed_promises
@@ -599,7 +604,7 @@ impl SealService {
         Ok(self
             .record_for_moved_data(id, None)
             .await?
-            .filter(|record| record.fingerprint == fingerprint)
+            .filter(|record| record.metadata.fingerprint == fingerprint)
             .map_or_else(BTreeSet::new, |record| record.rejected_periodic_snapshots))
     }
 
@@ -755,13 +760,13 @@ impl SealService {
         record: &SealRecord,
         purpose: OplogOpenPurpose,
     ) -> Result<(), WorkerExecutorError> {
-        if record.agent_mode != AgentMode::Durable && purpose != OplogOpenPurpose::Delete {
+        if record.metadata.agent_mode != AgentMode::Durable && purpose != OplogOpenPurpose::Delete {
             return Err(WorkerExecutorError::invalid_request(
                 "An ephemeral agent cannot unseal",
             ));
         }
         let claim = self
-            .claim_for_acquisition(id, record.agent_mode, epoch)
+            .claim_for_acquisition(id, record.metadata.agent_mode, epoch)
             .await?;
         let observation = AgentObservationSink::new();
         let (_, claim) = claim
@@ -769,7 +774,7 @@ impl SealService {
             .await
             .map_err(|error| Self::indexed_error(id, error))?;
         let result = async {
-            let current = self.record_in_mode(id, record.agent_mode).await?;
+            let current = self.record_in_mode(id, record.metadata.agent_mode).await?;
             if current.as_deref() != Some(record) {
                 return Err(OplogReadAttempt::invalidated());
             }
@@ -789,7 +794,7 @@ impl SealService {
         record: &SealRecord,
         purpose: OplogOpenPurpose,
     ) -> Result<(), WorkerExecutorError> {
-        if record.agent_mode != AgentMode::Durable && purpose != OplogOpenPurpose::Delete {
+        if record.metadata.agent_mode != AgentMode::Durable && purpose != OplogOpenPurpose::Delete {
             return Err(WorkerExecutorError::invalid_request(
                 "An ephemeral agent cannot unseal",
             ));
@@ -809,13 +814,13 @@ impl SealService {
                 ScheduledAction::ArchiveOplog {
                     account_id: record.metadata.created_by,
                     owned_agent_id: id.clone(),
-                    agent_mode: record.agent_mode,
-                    last_oplog_index: record.last_index,
+                    agent_mode: record.metadata.agent_mode,
+                    last_oplog_index: record.metadata.last_known_status.oplog_idx,
                     next_after: self.config.archive_interval,
                 },
             )
             .await;
-        let state = self.indexed_state(id, record.agent_mode, &record.manifest)?;
+        let state = self.indexed_state(id, record.metadata.agent_mode, &record.manifest)?;
         match retry_storage_op_fenceable(&self.indexed_retry, "unseal", &id.storage_key(), || {
             self.indexed.unseal_agent(
                 "oplog_seal",
@@ -824,7 +829,7 @@ impl SealService {
                 epoch,
                 record.writer_epoch,
                 deadline,
-                record.fingerprint,
+                record.metadata.fingerprint,
             )
         })
         .await
@@ -932,9 +937,6 @@ impl SealService {
         let mut record = SealRecord {
             writer_nonce: Uuid::new_v4(),
             writer_epoch: epoch,
-            fingerprint: metadata.fingerprint,
-            agent_mode: metadata.agent_mode,
-            last_index: metadata.last_known_status.oplog_idx,
             metadata,
             manifest,
             completed_promises,
@@ -947,7 +949,7 @@ impl SealService {
         let fields = self
             .kv
             .with_entity("oplog_seal", "snapshot_promises", "promise")
-            .get_all_raw(promise_namespace_of(&id, record.fingerprint))
+            .get_all_raw(promise_namespace_of(&id, record.metadata.fingerprint))
             .await
             .map_err(WorkerExecutorError::runtime)?;
         let keys: BTreeSet<_> = fields.iter().map(|(key, _)| key.as_str()).collect();
@@ -978,7 +980,7 @@ impl SealService {
                     .or_insert(payload);
             }
         }
-        if record.agent_mode == AgentMode::Ephemeral {
+        if record.metadata.agent_mode == AgentMode::Ephemeral {
             for (key, _) in &fields {
                 if key.ends_with(":completed") {
                     continue;
@@ -1005,7 +1007,7 @@ impl SealService {
                 KeyValueStorageNamespace::AgentRejectedPeriodicSnapshots {
                     owned_agent_id: id.clone(),
                 },
-                &record.fingerprint.0.to_string(),
+                &record.metadata.fingerprint.0.to_string(),
             )
             .await
             .map_err(WorkerExecutorError::runtime)?;
@@ -1043,22 +1045,27 @@ impl SealService {
                 epoch,
                 seq,
                 kind: SealRecordKind::Sealed { valid_until_ms },
-                fingerprint: record.fingerprint,
+                fingerprint: record.metadata.fingerprint,
             };
             let bytes = serialize(&record).map_err(WorkerExecutorError::runtime)?;
             let outcome = self
                 .blobs
                 .with("oplog_seal", "write_record")
                 .put_raw_if_absent_once(
-                    seal_namespace(&id, record.agent_mode),
+                    seal_namespace(&id, record.metadata.agent_mode),
                     &key.path(),
                     &bytes,
                     self.config.seal_put_timeout,
                 )
                 .await
                 .map_err(|error| OplogArchiveError::of_blob(&error, error.to_string()))?;
-            records =
-                list_records(self.blobs.as_ref(), &id, record.agent_mode, "verify_record").await?;
+            records = list_records(
+                self.blobs.as_ref(),
+                &id,
+                record.metadata.agent_mode,
+                "verify_record",
+            )
+            .await?;
             let Some(listed) = records.iter().find(|listed| listed.key == key) else {
                 return Err(WorkerExecutorError::runtime(
                     "Written seal record is not listed",
@@ -1069,7 +1076,8 @@ impl SealService {
             }
             if outcome == PutIfAbsent::AlreadyExists {
                 let stored =
-                    read_record(self.blobs.as_ref(), &id, record.agent_mode, listed).await?;
+                    read_record(self.blobs.as_ref(), &id, record.metadata.agent_mode, listed)
+                        .await?;
                 if !matches!(stored, SealRecordBody::Sealed(ref stored) if stored.writer_nonce == record.writer_nonce)
                 {
                     seq = records
@@ -1093,7 +1101,7 @@ impl SealService {
                         "mark",
                         &state,
                         epoch,
-                        record.fingerprint,
+                        record.metadata.fingerprint,
                         superseded_marker,
                     )
                 },
@@ -1116,7 +1124,7 @@ impl SealService {
     ) -> Result<(), WorkerExecutorError> {
         let record = &pending.record;
         let id = record.metadata.owned_agent_id();
-        let namespace = promise_namespace_of(&id, record.fingerprint);
+        let namespace = promise_namespace_of(&id, record.metadata.fingerprint);
         for index in record
             .completed_promises
             .keys()
@@ -1124,7 +1132,7 @@ impl SealService {
         {
             let key = PromiseId {
                 agent_id: id.agent_id,
-                fingerprint: record.fingerprint,
+                fingerprint: record.metadata.fingerprint,
                 oplog_idx: *index,
             }
             .storage_key(id.environment_id());
@@ -1169,7 +1177,7 @@ impl SealService {
             }
         }
         if let Some(expected) = &pending.rejected_snapshot_copy {
-            let field = record.fingerprint.0.to_string();
+            let field = record.metadata.fingerprint.0.to_string();
             // A newer owner may have persisted additional rejections since this snapshot.
             // Only the exact copy now held by the immutable record can be removed.
             self.kv
@@ -1213,7 +1221,7 @@ impl SealService {
                     .blobs
                     .with("oplog_seal", "remove_old_record")
                     .delete(
-                        seal_namespace(&id, pending.record.agent_mode),
+                        seal_namespace(&id, pending.record.metadata.agent_mode),
                         &old.entry.path,
                     )
                     .await

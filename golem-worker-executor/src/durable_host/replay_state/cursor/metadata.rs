@@ -1046,6 +1046,7 @@ pub(super) mod read_error_tests {
         let oplog = service
             .open(
                 &mut service.lock_lifecycle(&agent_id).await,
+                &mut crate::services::oplog::OpenContext::default(),
                 &owned_agent_id,
                 AgentMode::Durable,
                 None,

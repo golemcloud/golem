@@ -26,8 +26,8 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_worker_executor::model::ExecutionStatus;
 use golem_worker_executor::services::oplog::retention::OplogRetention;
 use golem_worker_executor::services::oplog::{
-    Oplog, OplogError, OplogLifecycleGuard, OplogService, RawOplogPayloadDownloadError, ScanPage,
-    StagePublication, UnreadableOplog,
+    OpenContext, Oplog, OplogError, OplogLifecycleGuard, OplogService,
+    RawOplogPayloadDownloadError, ScanPage, StagePublication, UnreadableOplog,
 };
 use golem_worker_executor::services::stream_session_index::StreamSessionIndexService;
 use golem_worker_executor::storage::indexed::AgentObservationSink;
@@ -215,6 +215,7 @@ impl OplogService for OplogFixtureService {
     async fn create(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
+        context: &mut OpenContext,
         id: &OwnedAgentId,
         mode: AgentMode,
         initial: OplogEntry,
@@ -228,7 +229,7 @@ impl OplogService for OplogFixtureService {
             id,
             self.inner
                 .create(
-                    lifecycle, id, mode, initial, metadata, status, execution, epoch,
+                    lifecycle, context, id, mode, initial, metadata, status, execution, epoch,
                 )
                 .await?,
         ))
@@ -237,6 +238,7 @@ impl OplogService for OplogFixtureService {
     async fn create_fresh(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
+        context: &mut OpenContext,
         id: &OwnedAgentId,
         mode: AgentMode,
         initial: OplogEntry,
@@ -250,7 +252,7 @@ impl OplogService for OplogFixtureService {
             id,
             self.inner
                 .create_fresh(
-                    lifecycle, id, mode, initial, metadata, status, execution, epoch,
+                    lifecycle, context, id, mode, initial, metadata, status, execution, epoch,
                 )
                 .await?,
         ))
@@ -259,6 +261,7 @@ impl OplogService for OplogFixtureService {
     async fn open(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
+        context: &mut OpenContext,
         id: &OwnedAgentId,
         mode: AgentMode,
         last: Option<OplogIndex>,
@@ -270,7 +273,7 @@ impl OplogService for OplogFixtureService {
         let oplog = self
             .inner
             .open(
-                lifecycle, id, mode, last, metadata, status, execution, epoch,
+                lifecycle, context, id, mode, last, metadata, status, execution, epoch,
             )
             .await?;
         if let Some((armed, _)) = self

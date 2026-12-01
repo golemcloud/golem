@@ -34,6 +34,40 @@ pub mod sqlite;
 /// Largest entry id accepted by every indexed storage backend, including signed SQL ids.
 pub const MAX_INDEXED_ID: u64 = i64::MAX as u64;
 
+/// The writer generation asserted by a write or trim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteFence {
+    Unfenced,
+    Epoch(ShardEpoch),
+}
+
+impl WriteFence {
+    fn epoch(self) -> Option<ShardEpoch> {
+        match self {
+            Self::Unfenced => None,
+            Self::Epoch(epoch) => Some(epoch),
+        }
+    }
+}
+
+/// The generation assertion and fence retention of an indexed deletion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteFence {
+    Unfenced,
+    Assert(ShardEpoch),
+    RetainFence(ShardEpoch),
+}
+
+impl DeleteFence {
+    fn parts(self) -> (Option<ShardEpoch>, bool) {
+        match self {
+            Self::Unfenced => (None, false),
+            Self::Assert(epoch) => (Some(epoch), false),
+            Self::RetainFence(epoch) => (Some(epoch), true),
+        }
+    }
+}
+
 /// The epoch change made by a successful claim, before optional absent-insert cleanup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyEpochChange {
@@ -699,14 +733,13 @@ pub trait IndexedStorage: Debug + Sync {
     /// Deletes all data and epochs for the exact agent key across modes and namespaces.
     /// An asserted epoch requires an exact owning fence and no higher epoch anywhere.
     /// Missing fences refuse even on empty retries. Retention keeps only the asserted fence.
-    /// Without an asserted epoch deletion is unconditional; retention then returns an error.
+    /// Unfenced deletion is unconditional and removes the fence.
     async fn delete_agent(
         &self,
         svc_name: &'static str,
         api_name: &'static str,
         state: &AgentIndexedState,
-        expected_epoch: Option<ShardEpoch>,
-        retain_epoch: bool,
+        fence: DeleteFence,
     ) -> Result<(), IndexedStorageError>;
 
     /// Restores manifests, the primary presence marker, seal marker and epochs atomically.
@@ -854,7 +887,7 @@ pub trait IndexedStorage: Debug + Sync {
         count: u64,
     ) -> Result<(Option<ScanResume>, Vec<String>), IndexedStorageError>;
 
-    /// Appends an entry to the given key with the given id. `expected_epoch` is checked as in
+    /// Appends an entry to the given key with the given id. `fence` is checked as in
     /// [`Self::append_many`].
     async fn append(
         &self,
@@ -865,7 +898,7 @@ pub trait IndexedStorage: Debug + Sync {
         key: &str,
         id: u64,
         value: Vec<u8>,
-        expected_epoch: Option<ShardEpoch>,
+        fence: WriteFence,
     ) -> Result<(), IndexedStorageError>;
 
     /// Appends multiple entries to the given key with the given ids, all or nothing.
@@ -877,14 +910,14 @@ pub trait IndexedStorage: Debug + Sync {
         namespace: &IndexedStorageNamespace,
         key: &str,
         pairs: Arc<[(u64, Bytes)]>,
-        expected_epoch: Option<ShardEpoch>,
+        fence: WriteFence,
     ) -> Result<(), IndexedStorageError>;
 
     /// Atomically moves a stopped source index to a previously absent target index. The source
     /// must contain exactly ids 1..=expected_last_id. On release-capable backends, when
-    /// `expected_epoch` is supplied, the target epoch must equal it and no target data may
-    /// exist in any namespace. `None` retains the generic target-index absence check.
-    /// The move never claims an epoch. Redis and multi-SQLite ignore `expected_epoch`.
+    /// `fence` is `Epoch`, the target epoch must equal it and no target data may
+    /// exist in any namespace. `Unfenced` retains the generic target-index absence check.
+    /// The move never claims an epoch. Redis and multi-SQLite ignore `fence`.
     /// Returns false without mutation if the target exists.
     /// An indeterminate result must be reconciled against the target, not blindly retried.
     async fn move_if_absent(
@@ -896,7 +929,7 @@ pub trait IndexedStorage: Debug + Sync {
         _target_namespace: IndexedStorageNamespace,
         _target_key: &str,
         _expected_last_id: u64,
-        _expected_epoch: Option<ShardEpoch>,
+        _fence: WriteFence,
     ) -> Result<bool, IndexedStorageError> {
         Err(IndexedStorageError::Other(
             "atomic index moves are unsupported".to_string(),
@@ -994,9 +1027,9 @@ pub trait IndexedStorage: Debug + Sync {
     /// epoch record stays. Missing keys stay missing.
     ///
     /// Fenced on the writer generation as an append is, checked in the same atomic step as the
-    /// trim: refused with [`IndexedStorageError::Fenced`], removing nothing, when `expected_epoch`
-    /// is `Some` and is not exactly the generation recorded for the key (an absent record refuses
-    /// too). `None` trims unconditionally.
+    /// trim: refused with [`IndexedStorageError::Fenced`], removing nothing, when `fence`
+    /// is `Epoch` and is not exactly the generation recorded for the key (an absent record refuses
+    /// too). `Unfenced` trims unconditionally.
     async fn drop_prefix(
         &self,
         svc_name: &'static str,
@@ -1004,14 +1037,14 @@ pub trait IndexedStorage: Debug + Sync {
         namespace: IndexedStorageNamespace,
         key: &str,
         last_dropped_id: u64,
-        expected_epoch: Option<ShardEpoch>,
+        fence: WriteFence,
     ) -> Result<(), IndexedStorageError>;
 
     /// Deletes the given key only if it holds no entries, keeping the writer generation recorded
     /// for it. Answers `true` when the key held no entries and is now gone, `false` when it still
     /// holds entries and was left alone. The epoch is checked in the same atomic step as the emptiness
-    /// test: refused with [`IndexedStorageError::Fenced`], deleting nothing, when `expected_epoch`
-    /// is `Some` and is not exactly the recorded generation (an absent record refuses too).
+    /// test: refused with [`IndexedStorageError::Fenced`], deleting nothing, when `fence`
+    /// is `Epoch` and is not exactly the recorded generation (an absent record refuses too).
     ///
     /// For a writer that trimmed a key empty and must keep writing it later: [`Self::delete`]
     /// could remove entries a newer writer has added since the trim, and
@@ -1023,7 +1056,7 @@ pub trait IndexedStorage: Debug + Sync {
         api_name: &'static str,
         namespace: IndexedStorageNamespace,
         key: &str,
-        expected_epoch: Option<ShardEpoch>,
+        fence: WriteFence,
     ) -> Result<bool, IndexedStorageError>;
 
     /// Records the writer generation for the given key. A monotonic compare-and-set - accepted when
@@ -1050,7 +1083,7 @@ pub trait IndexedStorage: Debug + Sync {
     ) -> Result<KeyEpochClaim, IndexedStorageError>;
 
     /// Deletes the index of the given key, as [`Self::delete`] does, together with the writer
-    /// generation recorded for it, in one step. When `retain_epoch` is true, keeps the asserted
+    /// generation recorded for it, in one step. `RetainFence` keeps the asserted
     /// epoch instead and removes the seal marker in that same transaction. This is deletion's
     /// fence against a former owner's unseal until tombstone collection removes it.
     async fn delete_with_epoch(
@@ -1059,8 +1092,7 @@ pub trait IndexedStorage: Debug + Sync {
         api_name: &'static str,
         namespace: IndexedStorageNamespace,
         key: &str,
-        expected_epoch: Option<ShardEpoch>,
-        retain_epoch: bool,
+        fence: DeleteFence,
     ) -> Result<(), IndexedStorageError>;
 }
 
@@ -1189,7 +1221,7 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledIndexedStorage<'a, S> {
         target_namespace: IndexedStorageNamespace,
         target_key: &str,
         expected_last_id: u64,
-        expected_epoch: Option<ShardEpoch>,
+        fence: WriteFence,
     ) -> Result<bool, IndexedStorageError> {
         self.record("move_if_absent");
         self.storage
@@ -1201,7 +1233,7 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledIndexedStorage<'a, S> {
                 target_namespace,
                 target_key,
                 expected_last_id,
-                expected_epoch,
+                fence,
             )
             .await
     }
@@ -1264,19 +1296,11 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledIndexedStorage<'a, S> {
         &self,
         namespace: IndexedStorageNamespace,
         key: &str,
-        expected_epoch: Option<ShardEpoch>,
-        retain_epoch: bool,
+        fence: DeleteFence,
     ) -> Result<(), IndexedStorageError> {
         self.record("delete");
         self.storage
-            .delete_with_epoch(
-                self.svc_name,
-                self.api_name,
-                namespace,
-                key,
-                expected_epoch,
-                retain_epoch,
-            )
+            .delete_with_epoch(self.svc_name, self.api_name, namespace, key, fence)
             .await
     }
 
@@ -1284,11 +1308,11 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledIndexedStorage<'a, S> {
         &self,
         namespace: IndexedStorageNamespace,
         key: &str,
-        expected_epoch: Option<ShardEpoch>,
+        fence: WriteFence,
     ) -> Result<bool, IndexedStorageError> {
         self.record("delete");
         self.storage
-            .delete_empty_with_epoch(self.svc_name, self.api_name, namespace, key, expected_epoch)
+            .delete_empty_with_epoch(self.svc_name, self.api_name, namespace, key, fence)
             .await
     }
 
@@ -1297,7 +1321,7 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledIndexedStorage<'a, S> {
         namespace: IndexedStorageNamespace,
         key: &str,
         last_dropped_id: u64,
-        expected_epoch: Option<ShardEpoch>,
+        fence: WriteFence,
     ) -> Result<(), IndexedStorageError> {
         self.record("drop_prefix");
         self.storage
@@ -1307,7 +1331,7 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledIndexedStorage<'a, S> {
                 namespace,
                 key,
                 last_dropped_id,
-                expected_epoch,
+                fence,
             )
             .await
     }
@@ -1583,7 +1607,7 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledEntityIndexedStorage<'a, S> {
         key: &str,
         id: u64,
         value: &V,
-        expected_epoch: Option<ShardEpoch>,
+        fence: WriteFence,
     ) -> Result<(), IndexedStorageError> {
         self.record("append");
         self.storage
@@ -1595,7 +1619,7 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledEntityIndexedStorage<'a, S> {
                 key,
                 id,
                 serialize(value).map_err(IndexedStorageError::Other)?,
-                expected_epoch,
+                fence,
             )
             .await
     }
@@ -1607,7 +1631,7 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledEntityIndexedStorage<'a, S> {
         key: &str,
         id: u64,
         value: Vec<u8>,
-        expected_epoch: Option<ShardEpoch>,
+        fence: WriteFence,
     ) -> Result<(), IndexedStorageError> {
         self.record("append");
         self.storage
@@ -1619,7 +1643,7 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledEntityIndexedStorage<'a, S> {
                 key,
                 id,
                 value,
-                expected_epoch,
+                fence,
             )
             .await
     }
@@ -1631,7 +1655,7 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledEntityIndexedStorage<'a, S> {
         namespace: &IndexedStorageNamespace,
         key: &str,
         pairs: &[(u64, &V)],
-        expected_epoch: Option<ShardEpoch>,
+        fence: WriteFence,
     ) -> Result<u64, IndexedStorageError> {
         let mut serialized_pairs = Vec::with_capacity(pairs.len());
         let mut total_bytes = 0u64;
@@ -1640,7 +1664,7 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledEntityIndexedStorage<'a, S> {
             total_bytes += bytes.len() as u64;
             serialized_pairs.push((*id, Bytes::from(bytes)));
         }
-        self.append_many_raw(namespace, key, serialized_pairs.into(), expected_epoch)
+        self.append_many_raw(namespace, key, serialized_pairs.into(), fence)
             .await?;
         Ok(total_bytes)
     }
@@ -1651,7 +1675,7 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledEntityIndexedStorage<'a, S> {
         namespace: &IndexedStorageNamespace,
         key: &str,
         pairs: Arc<[(u64, Bytes)]>,
-        expected_epoch: Option<ShardEpoch>,
+        fence: WriteFence,
     ) -> Result<(), IndexedStorageError> {
         self.record("append_many");
         self.storage
@@ -1662,7 +1686,7 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledEntityIndexedStorage<'a, S> {
                 namespace,
                 key,
                 pairs,
-                expected_epoch,
+                fence,
             )
             .await
     }
@@ -2025,7 +2049,7 @@ pub fn agent_namespace_names(
 mod tests {
     use super::{
         IndexedStorage, IndexedStorageError, IndexedStorageLabelledApi, IndexedStorageNamespace,
-        ScanResume, memory::InMemoryIndexedStorage, scan_prefix_upper_bound,
+        ScanResume, WriteFence, memory::InMemoryIndexedStorage, scan_prefix_upper_bound,
         stable_scan_key_bounds,
     };
     use golem_common::model::agent::AgentMode;
@@ -2233,7 +2257,7 @@ mod tests {
             ),
         ] {
             labelled
-                .append_raw(namespace.clone(), key, 7, bytes, None)
+                .append_raw(namespace.clone(), key, 7, bytes, WriteFence::Unfenced)
                 .await
                 .unwrap();
             assert_eq!(
@@ -2306,7 +2330,13 @@ mod tests {
             vec![(7, 37)]
         );
         labelled
-            .append_raw(namespace.clone(), "malformed", 7, vec![3], None)
+            .append_raw(
+                namespace.clone(),
+                "malformed",
+                7,
+                vec![3],
+                WriteFence::Unfenced,
+            )
             .await
             .unwrap();
         assert!(matches!(

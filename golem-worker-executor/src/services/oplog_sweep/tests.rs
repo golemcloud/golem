@@ -17,17 +17,18 @@ use golem_common::model::InvocationId;
 use super::*;
 use crate::model::ExecutionStatus;
 
-use crate::services::oplog::OplogArchiveResult;
 use crate::services::oplog::{
     BlobOplogArchiveService, CommitLevel, CompressedOplogArchiveService, EphemeralOplog,
     MultiLayerOplog, MultiLayerOplogService, OplogArchive, OplogError, OplogReadError,
     OplogService, PrimaryOplogService,
 };
+use crate::services::oplog::{OpenContext, OplogArchiveResult};
 use crate::services::shard::ShardServiceDefault;
 use crate::storage::indexed::memory::InMemoryIndexedStorage;
 use crate::storage::indexed::{
-    AgentIndexedState, AgentObservationSink, EpochClaimToken, IndexedStorageError,
+    AgentIndexedState, AgentObservationSink, DeleteFence, EpochClaimToken, IndexedStorageError,
     IndexedStorageNamespace, ReconciledEpochClaim, ReleaseAgentResult, UnsealAgentResult,
+    WriteFence,
 };
 use async_trait::async_trait;
 use golem_common::model::account::{AccountEmail, AccountId};
@@ -696,11 +697,10 @@ impl IndexedStorage for FixedPages {
         svc_name: &'static str,
         api_name: &'static str,
         state: &AgentIndexedState,
-        expected_epoch: Option<ShardEpoch>,
-        retain_epoch: bool,
+        fence: DeleteFence,
     ) -> Result<(), IndexedStorageError> {
         self.inner
-            .delete_agent(svc_name, api_name, state, expected_epoch, retain_epoch)
+            .delete_agent(svc_name, api_name, state, fence)
             .await
     }
 
@@ -820,7 +820,7 @@ impl IndexedStorage for FixedPages {
         key: &str,
         id: u64,
         value: Vec<u8>,
-        expected_epoch: Option<golem_common::model::ShardEpoch>,
+        expected_epoch: WriteFence,
     ) -> Result<(), IndexedStorageError> {
         self.inner
             .append(
@@ -844,7 +844,7 @@ impl IndexedStorage for FixedPages {
         namespace: &IndexedStorageNamespace,
         key: &str,
         pairs: Arc<[(u64, bytes::Bytes)]>,
-        expected_epoch: Option<golem_common::model::ShardEpoch>,
+        expected_epoch: WriteFence,
     ) -> Result<(), IndexedStorageError> {
         self.inner
             .append_many(
@@ -868,7 +868,7 @@ impl IndexedStorage for FixedPages {
         target_namespace: IndexedStorageNamespace,
         target_key: &str,
         expected_last_id: u64,
-        expected_epoch: Option<golem_common::model::ShardEpoch>,
+        expected_epoch: WriteFence,
     ) -> Result<bool, IndexedStorageError> {
         self.inner
             .move_if_absent(
@@ -913,18 +913,10 @@ impl IndexedStorage for FixedPages {
         api_name: &'static str,
         namespace: IndexedStorageNamespace,
         key: &str,
-        expected_epoch: Option<ShardEpoch>,
-        retain_epoch: bool,
+        fence: DeleteFence,
     ) -> Result<(), IndexedStorageError> {
         self.inner
-            .delete_with_epoch(
-                svc_name,
-                api_name,
-                namespace,
-                key,
-                expected_epoch,
-                retain_epoch,
-            )
+            .delete_with_epoch(svc_name, api_name, namespace, key, fence)
             .await
     }
 
@@ -1049,7 +1041,7 @@ impl IndexedStorage for FixedPages {
         namespace: IndexedStorageNamespace,
         key: &str,
         last_dropped_id: u64,
-        expected_epoch: Option<ShardEpoch>,
+        expected_epoch: WriteFence,
     ) -> Result<(), IndexedStorageError> {
         self.inner
             .drop_prefix(
@@ -1069,7 +1061,7 @@ impl IndexedStorage for FixedPages {
         api_name: &'static str,
         namespace: IndexedStorageNamespace,
         key: &str,
-        expected_epoch: Option<ShardEpoch>,
+        expected_epoch: WriteFence,
     ) -> Result<bool, IndexedStorageError> {
         self.inner
             .delete_empty_with_epoch(svc_name, api_name, namespace, key, expected_epoch)
@@ -1248,6 +1240,7 @@ impl SchedulerWorkerAccess for DirectAccess {
             .oplog_service
             .open(
                 &mut lifecycle,
+                &mut OpenContext::default(),
                 owned_agent_id,
                 AgentMode::Ephemeral,
                 None,
@@ -1346,6 +1339,7 @@ async fn stranded_ephemeral_oplog(
         .oplog_service
         .create(
             &mut layers.oplog_service.lock_lifecycle(agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Ephemeral,
             create_entry(agent_id, environment_id),
@@ -1834,6 +1828,7 @@ async fn an_agent_invoked_a_second_time_is_still_archived() {
         .oplog_service
         .open(
             &mut layers.oplog_service.lock_lifecycle(&agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Ephemeral,
             None,
@@ -2022,6 +2017,7 @@ async fn keep_moving(layers: &Layers, agent_id: &AgentId, environment_id: Enviro
         .oplog_service
         .open(
             &mut layers.oplog_service.lock_lifecycle(agent_id).await,
+            &mut OpenContext::default(),
             &OwnedAgentId::new(environment_id, agent_id),
             AgentMode::Ephemeral,
             None,

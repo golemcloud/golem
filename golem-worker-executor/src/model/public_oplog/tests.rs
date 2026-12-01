@@ -16,7 +16,7 @@ use super::reading::{GuestSearchBatch, guest_oplog_read_error, guest_search_batc
 use super::*;
 use crate::services::golem_config::ScanBudget;
 use crate::services::oplog::retention::OplogRetention;
-use crate::services::oplog::{CommitLevel, Oplog, OplogOps, PrimaryOplogService};
+use crate::services::oplog::{CommitLevel, OpenContext, Oplog, OplogOps, PrimaryOplogService};
 use crate::storage::indexed::memory::InMemoryIndexedStorage;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::AgentTypeName;
@@ -1281,6 +1281,7 @@ async fn public_oplog_zero_start_reads_from_initial_index() {
     let oplog = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -1350,6 +1351,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
     let oplog = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -1998,6 +2000,7 @@ async fn explicit_entity_attribution_rejects_non_start_and_non_entity_anchors() 
     let oplog = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -2151,6 +2154,7 @@ async fn p3_payloads_render_through_public_oplog_api_and_wit() {
     let oplog = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -2711,6 +2715,7 @@ async fn open_test_oplog(
     let oplog = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -4012,6 +4017,7 @@ async fn standalone_create_and_confirmed_checkpoint_use_persisted_activation() {
     let oplog = oplog_service
         .create(
             &mut oplog_service.lock_lifecycle(&owner.agent_id).await,
+            &mut OpenContext::default(),
             &owner,
             AgentMode::Ephemeral,
             create.clone(),
@@ -5212,6 +5218,7 @@ async fn public_reads_start_at_the_retained_start_and_refuse_an_earlier_start_as
     let oplog = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -5731,6 +5738,7 @@ impl RetainedAttribution {
         let oplog = oplog_service
             .open(
                 &mut oplog_service.lock_lifecycle(&agent_id).await,
+                &mut OpenContext::default(),
                 &owned_agent_id,
                 AgentMode::Durable,
                 None,

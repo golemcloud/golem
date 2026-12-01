@@ -26,9 +26,9 @@ use crate::span_test_support::{Tracing, get_tracing_dependency as test_r_get_dep
 use crate::storage::indexed::memory::InMemoryIndexedStorage;
 use crate::storage::indexed::sqlite::SqliteIndexedStorage;
 use crate::storage::indexed::{
-    AgentIndexedState, EpochClaimToken, IndexedStorage, IndexedStorageError,
+    AgentIndexedState, DeleteFence, EpochClaimToken, IndexedStorage, IndexedStorageError,
     IndexedStorageLabelledApi, IndexedStorageMetaNamespace, IndexedStorageNamespace, KeyEpochScope,
-    ReconciledEpochClaim, ReleaseAgentResult, UnsealAgentResult,
+    ReconciledEpochClaim, ReleaseAgentResult, UnsealAgentResult, WriteFence,
 };
 use assert2::check;
 use bytes::Bytes;
@@ -953,15 +953,15 @@ struct HeldAppend {
     key: String,
     id: u64,
     value: Vec<u8>,
-    shard_epoch: Option<ShardEpoch>,
+    shard_epoch: WriteFence,
 }
 
 impl InjectedAppendFailure {
-    fn before_write_error(
-        self,
-        key: &str,
-        shard_epoch: Option<ShardEpoch>,
-    ) -> Option<IndexedStorageError> {
+    fn before_write_error(self, key: &str, fence: WriteFence) -> Option<IndexedStorageError> {
+        let shard_epoch = match fence {
+            WriteFence::Unfenced => None,
+            WriteFence::Epoch(epoch) => Some(epoch),
+        };
         match self {
             Self::IndeterminateBeforeWrite => Some(IndexedStorageError::Indeterminate(
                 "injected connection loss".to_string(),
@@ -1535,8 +1535,7 @@ impl IndexedStorage for ReadCountingIndexedStorage {
         svc_name: &'static str,
         api_name: &'static str,
         state: &AgentIndexedState,
-        expected_epoch: Option<ShardEpoch>,
-        retain_epoch: bool,
+        fence: DeleteFence,
     ) -> Result<(), IndexedStorageError> {
         self.lifecycle_calls.lock().unwrap().push("delete_agent");
         let mut pause = self.paused_delete_agent.lock().unwrap().take();
@@ -1554,7 +1553,7 @@ impl IndexedStorage for ReadCountingIndexedStorage {
             ));
         }
         self.inner
-            .delete_agent(svc_name, api_name, state, expected_epoch, retain_epoch)
+            .delete_agent(svc_name, api_name, state, fence)
             .await?;
         if let Some((_, started, resume)) = pause {
             let _ = started.send(());
@@ -1569,8 +1568,7 @@ impl IndexedStorage for ReadCountingIndexedStorage {
         api_name: &'static str,
         namespace: IndexedStorageNamespace,
         key: &str,
-        expected_epoch: Option<ShardEpoch>,
-        retain_epoch: bool,
+        fence: DeleteFence,
     ) -> Result<(), IndexedStorageError> {
         self.lifecycle_calls
             .lock()
@@ -1583,14 +1581,7 @@ impl IndexedStorage for ReadCountingIndexedStorage {
             ));
         }
         self.inner
-            .delete_with_epoch(
-                svc_name,
-                api_name,
-                namespace,
-                key,
-                expected_epoch,
-                retain_epoch,
-            )
+            .delete_with_epoch(svc_name, api_name, namespace, key, fence)
             .await
     }
 
@@ -1669,7 +1660,7 @@ impl IndexedStorage for ReadCountingIndexedStorage {
         key: &str,
         id: u64,
         mut value: Vec<u8>,
-        shard_epoch: Option<ShardEpoch>,
+        shard_epoch: WriteFence,
     ) -> Result<(), IndexedStorageError> {
         self.append_attempts.fetch_add(1, Ordering::Relaxed);
         if self.discard_compressed_appends
@@ -1688,7 +1679,9 @@ impl IndexedStorage for ReadCountingIndexedStorage {
         }
         match failure {
             InjectedAppendFailure::RepeatedAfterTakeover => {
-                let epoch = shard_epoch.expect("a repeated append asserts an epoch");
+                let WriteFence::Epoch(epoch) = shard_epoch else {
+                    panic!("a repeated append asserts an epoch");
+                };
                 self.inner
                     .append(
                         svc_name,
@@ -1769,7 +1762,7 @@ impl IndexedStorage for ReadCountingIndexedStorage {
         namespace: &IndexedStorageNamespace,
         key: &str,
         pairs: Arc<[(u64, Bytes)]>,
-        shard_epoch: Option<ShardEpoch>,
+        shard_epoch: WriteFence,
     ) -> Result<(), IndexedStorageError> {
         self.append_many_attempts.fetch_add(1, Ordering::Relaxed);
         if self.discard_compressed_appends
@@ -1837,7 +1830,7 @@ impl IndexedStorage for ReadCountingIndexedStorage {
         target_namespace: IndexedStorageNamespace,
         target_key: &str,
         expected_last_id: u64,
-        expected_epoch: Option<ShardEpoch>,
+        expected_epoch: WriteFence,
     ) -> Result<bool, IndexedStorageError> {
         self.lifecycle_calls.lock().unwrap().push("move_if_absent");
         self.inner
@@ -2062,7 +2055,7 @@ impl IndexedStorage for ReadCountingIndexedStorage {
         namespace: IndexedStorageNamespace,
         key: &str,
         last_dropped_id: u64,
-        expected_epoch: Option<ShardEpoch>,
+        expected_epoch: WriteFence,
     ) -> Result<(), IndexedStorageError> {
         self.lifecycle_calls.lock().unwrap().push("drop_prefix");
         if self.fail_drop_prefix_once.swap(false, Ordering::Relaxed) {
@@ -2088,7 +2081,7 @@ impl IndexedStorage for ReadCountingIndexedStorage {
         api_name: &'static str,
         namespace: IndexedStorageNamespace,
         key: &str,
-        expected_epoch: Option<ShardEpoch>,
+        expected_epoch: WriteFence,
     ) -> Result<bool, IndexedStorageError> {
         self.lifecycle_calls
             .lock()
@@ -2630,6 +2623,7 @@ async fn ephemeral_create_baseline_uses_lower_storage_and_checked_reads_find_it(
     let oplog = service
         .create(
             &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Ephemeral,
             create_entry.clone(),
@@ -2734,6 +2728,7 @@ async fn fresh_ephemeral_create_does_not_probe_lower_storage(_tracing: &Tracing)
     let oplog = service
         .create_fresh(
             &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Ephemeral,
             create_entry.clone(),
@@ -2859,6 +2854,7 @@ async fn fresh_ephemeral_create_with_compressed_layers_does_not_read_storage(_tr
     let oplog = service
         .create_fresh(
             &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Ephemeral,
             create_entry.clone(),
@@ -2958,6 +2954,7 @@ async fn primary_fresh_ephemeral_create_does_not_read_storage(_tracing: &Tracing
     let oplog = service
         .create_fresh(
             &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Ephemeral,
             create_entry.clone(),
@@ -3036,6 +3033,7 @@ async fn archive_initialization_count_latches_an_intervening_absence() {
     let writer = primary
         .create_fresh(
             &mut primary.lock_lifecycle(&target.agent_id).await,
+            &mut OpenContext::default(),
             &target,
             AgentMode::Durable,
             initial.clone(),
@@ -3130,7 +3128,7 @@ async fn archive_initialization_count_latches_an_intervening_absence() {
             &target.storage_key(),
             1,
             serialize(&initial).unwrap(),
-            None,
+            WriteFence::Unfenced,
         )
         .await
         .unwrap();
@@ -3177,6 +3175,7 @@ async fn cold_never_sealed_load_and_loaded_append_keep_storage_call_budgets() {
     let writer = creating
         .create_fresh(
             &mut creating.lock_lifecycle(&target.agent_id).await,
+            &mut OpenContext::default(),
             &target,
             AgentMode::Durable,
             initial,
@@ -3226,10 +3225,12 @@ async fn cold_never_sealed_load_and_loaded_append_keep_storage_call_budgets() {
     assert_eq!(blobs.reads(), 0);
     assert!(blobs.seal_lists().is_empty());
     let mut lifecycle = service.lock_lifecycle(&target.agent_id).await;
-    lifecycle.set_read_attempt(Some(Arc::new(attempt)));
+    let mut context = OpenContext::default();
+    context.attempt = Some(Arc::new(attempt));
     let writer = service
         .open(
             &mut lifecycle,
+            &mut context,
             &target,
             AgentMode::Durable,
             None,
@@ -3523,6 +3524,7 @@ async fn staged_oplog_is_hidden_through_flush_and_published_without_cache_or_blo
     let reopened = service
         .open(
             &mut service.lock_lifecycle(&owned.agent_id).await,
+            &mut OpenContext::default(),
             &owned,
             AgentMode::Durable,
             None,
@@ -3685,6 +3687,7 @@ async fn a_layered_oplog_length_counts_every_layer(_tracing: &Tracing) {
     let oplog = service
         .open(
             &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -3723,6 +3726,7 @@ async fn a_layered_oplog_length_counts_every_layer(_tracing: &Tracing) {
     let primary_length = primary
         .open(
             &mut primary.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -3748,6 +3752,7 @@ async fn a_layered_oplog_length_counts_every_layer(_tracing: &Tracing) {
     let full = service
         .open(
             &mut service.lock_lifecycle(&agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -3788,6 +3793,7 @@ async fn primary_uses_agent_mode_commit_threshold(_tracing: &Tracing) {
             service
                 .open(
                     &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
+                    &mut OpenContext::default(),
                     &owned_agent_id,
                     agent_mode,
                     None,
@@ -3866,6 +3872,7 @@ async fn fresh_ephemeral_create_with_blob_layers_does_not_read_storage(_tracing:
     let oplog = service
         .create_fresh(
             &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Ephemeral,
             create_entry.clone(),
@@ -3959,6 +3966,7 @@ async fn create_append_reconciliation_oplog_with_epoch(
     service
         .create_fresh(
             &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             OplogEntry::grow_memory(1),
@@ -3997,6 +4005,7 @@ async fn lifecycle_reader_blocks_delete_and_late_drop_cannot_remove_replacement(
     let old = service
         .create_fresh(
             &mut read_guard,
+            &mut OpenContext::default(),
             &id,
             AgentMode::Durable,
             original.clone(),
@@ -4040,6 +4049,7 @@ async fn lifecycle_reader_blocks_delete_and_late_drop_cannot_remove_replacement(
     let replacement = service
         .create_fresh(
             &mut guard,
+            &mut OpenContext::default(),
             &id,
             AgentMode::Durable,
             replacement_entry.clone(),
@@ -4054,6 +4064,7 @@ async fn lifecycle_reader_blocks_delete_and_late_drop_cannot_remove_replacement(
     let reopened = service
         .open(
             &mut guard,
+            &mut OpenContext::default(),
             &id,
             AgentMode::Durable,
             None,
@@ -4101,6 +4112,7 @@ async fn stopped_actor_failure_does_not_poison_reopen(_tracing: &Tracing) {
     let old = service
         .create_fresh(
             &mut guard,
+            &mut OpenContext::default(),
             &id,
             AgentMode::Durable,
             initial.clone(),
@@ -4120,6 +4132,7 @@ async fn stopped_actor_failure_does_not_poison_reopen(_tracing: &Tracing) {
     let reopened = service
         .open(
             &mut guard,
+            &mut OpenContext::default(),
             &id,
             AgentMode::Durable,
             None,
@@ -4178,6 +4191,7 @@ async fn reopened_oplog_joins_old_root_children_before_stopping_its_writer(_trac
         let old = service
             .create_fresh(
                 &mut guard,
+                &mut OpenContext::default(),
                 &id,
                 mode,
                 OplogEntry::recovery_succeeded(),
@@ -4191,6 +4205,7 @@ async fn reopened_oplog_joins_old_root_children_before_stopping_its_writer(_trac
         let reopened = service
             .open(
                 &mut guard,
+                &mut OpenContext::default(),
                 &id,
                 mode,
                 None,
@@ -4246,6 +4261,7 @@ async fn reopened_oplog_joins_old_root_children_before_stopping_its_writer(_trac
         let replacement = service
             .open(
                 &mut guard,
+                &mut OpenContext::default(),
                 &id,
                 mode,
                 None,
@@ -4295,6 +4311,7 @@ async fn explicit_commit_reports_threshold_commits_once_and_preserves_add_receip
     let oplog = service
         .create_fresh(
             &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             create_entry,
@@ -4346,6 +4363,7 @@ async fn synchronously_enqueued_pair_is_atomic_ordered_and_independent_of_receip
     let oplog = service
         .create_fresh(
             &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             create_test_entry(
@@ -4420,6 +4438,7 @@ async fn archiving_auto_committed_entries_does_not_consume_explicit_commit_repor
     let oplog = service
         .create_fresh(
             &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             OplogEntry::grow_memory(1),
@@ -4896,6 +4915,7 @@ async fn direct_identical_append_conflict_from_second_writer_remains_fatal(_trac
     let first_oplog = first_service
         .create_fresh(
             &mut first_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             OplogEntry::grow_memory(1),
@@ -4911,6 +4931,7 @@ async fn direct_identical_append_conflict_from_second_writer_remains_fatal(_trac
             &mut second_service
                 .lock_lifecycle(&owned_agent_id.agent_id)
                 .await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             Some(OplogIndex::INITIAL),
@@ -5035,6 +5056,7 @@ async fn a_delete_that_outlived_the_shard_leaves_the_oplog_to_its_new_owner(_tra
     let oplog = service
         .create(
             &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             OplogEntry::recovery_succeeded(),
@@ -5124,6 +5146,7 @@ async fn open_add_and_read_back(_tracing: &Tracing) {
     let oplog = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -5197,6 +5220,7 @@ async fn primary_read_range_overflow_fails_without_storage_io(_tracing: &Tracing
     let oplog = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             Some(OplogIndex::NONE),
@@ -5242,6 +5266,7 @@ async fn primary_storage_read_failures_return_from_all_read_paths(_tracing: &Tra
     let oplog = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             Some(OplogIndex::INITIAL),
@@ -5258,6 +5283,7 @@ async fn primary_storage_read_failures_return_from_all_read_paths(_tracing: &Tra
     let oplog = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             Some(OplogIndex::INITIAL),
@@ -5339,6 +5365,7 @@ async fn primary_post_claim_open_returns_the_failed_horizon_read(_tracing: &Trac
     let error = service
         .open(
             &mut lifecycle,
+            &mut OpenContext::default(),
             &owner,
             mode,
             Some(OplogIndex::NONE),
@@ -5361,6 +5388,7 @@ async fn primary_post_claim_open_returns_the_failed_horizon_read(_tracing: &Trac
     service
         .open(
             &mut lifecycle,
+            &mut OpenContext::default(),
             &owner,
             mode,
             Some(OplogIndex::NONE),
@@ -5392,6 +5420,7 @@ async fn primary_create_refuses_to_append_when_the_existence_probe_fails(_tracin
     let error = service
         .create(
             &mut service.lock_lifecycle(&agent_id).await,
+            &mut OpenContext::default(),
             &owner,
             mode,
             create,
@@ -5455,6 +5484,7 @@ async fn oplog_horizon_preserves_primary_read_failure_classification(_tracing: &
     let _oplog = service
         .create_fresh(
             &mut service.lock_lifecycle(&agent_id).await,
+            &mut OpenContext::default(),
             &owner,
             mode,
             create,
@@ -5541,13 +5571,14 @@ async fn assert_primary_decode_diagnostic(bytes: Vec<u8>, diagnostic: &str) {
             &owned_agent_id.storage_key(),
             index.into(),
             bytes,
-            None,
+            WriteFence::Unfenced,
         )
         .await
         .unwrap();
     let oplog = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             Some(index),
@@ -5614,6 +5645,7 @@ async fn durable_stream_batch_uses_payload_threshold_for_each_record(_tracing: &
     let oplog = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -5800,6 +5832,7 @@ async fn ephemeral_durable_stream_batch_keeps_terminals_inline_atomically(_traci
     let oplog = service
         .create(
             &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Ephemeral,
             create_test_entry(
@@ -5949,6 +5982,7 @@ async fn blocked_durable_stream_batch_prepares_before_atomic_commit_and_append(_
     let oplog = service
         .open(
             &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -6198,6 +6232,7 @@ async fn durable_stream_producer_recovers_from_sqlite_storage_restart(_tracing: 
     let oplog = service
         .open(
             &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -6259,6 +6294,7 @@ async fn durable_stream_producer_recovers_from_sqlite_storage_restart(_tracing: 
             &mut restarted_service
                 .lock_lifecycle(&owned_agent_id.agent_id)
                 .await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -6348,6 +6384,7 @@ async fn open_add_and_read_back_many(_tracing: &Tracing) {
     let oplog = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -6466,6 +6503,7 @@ async fn open_add_and_read_back_ephemeral(_tracing: &Tracing) {
     let oplog = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -6559,6 +6597,7 @@ async fn open_add_and_read_back_many_ephemeral(_tracing: &Tracing) {
     let oplog = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -6630,6 +6669,7 @@ async fn ephemeral_read_exact_committed_only(_tracing: &Tracing) {
     let oplog = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -6700,6 +6740,7 @@ async fn ephemeral_read_exact_uncommitted_only(_tracing: &Tracing) {
     let oplog = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -6767,6 +6808,7 @@ async fn ephemeral_read_exact_partial_range(_tracing: &Tracing) {
     let oplog = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -6882,6 +6924,7 @@ async fn ephemeral_read_exact_across_archive_layers(_tracing: &Tracing) {
     let oplog = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -7029,6 +7072,7 @@ async fn ephemeral_read_exact_zero_returns_empty(_tracing: &Tracing) {
     let oplog = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -7068,6 +7112,7 @@ async fn entries_with_small_payload(_tracing: &Tracing) {
     let oplog = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -7306,6 +7351,7 @@ async fn completed_host_call_response_upload_failure_writes_no_start(_tracing: &
     let oplog = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -7395,6 +7441,7 @@ async fn invocation_start_records_executing_context_for_processor_and_method(_tr
     let oplog = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -7508,6 +7555,7 @@ async fn owned_invocation_payload_upload_failure_writes_no_entry(_tracing: &Trac
     let oplog = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -7588,6 +7636,7 @@ async fn external_payload_indeterminate_append_survives_cold_takeover(_tracing: 
         let old = service
             .create_fresh(
                 &mut service.lock_lifecycle(&owned.agent_id).await,
+                &mut OpenContext::default(),
                 &owned,
                 AgentMode::Durable,
                 initial.clone(),
@@ -7638,6 +7687,7 @@ async fn external_payload_indeterminate_append_survives_cold_takeover(_tracing: 
         let cold = cold_service
             .open(
                 &mut cold_service.lock_lifecycle(&owned.agent_id).await,
+                &mut OpenContext::default(),
                 &owned,
                 AgentMode::Durable,
                 None,
@@ -7716,6 +7766,7 @@ async fn late_archive_publication_survives_cold_reopen_and_retry(_tracing: &Trac
     let cold = cold_service
         .open(
             &mut cold_service.lock_lifecycle(&owned.agent_id).await,
+            &mut OpenContext::default(),
             &owned,
             AgentMode::Durable,
             None,
@@ -7810,6 +7861,7 @@ async fn late_archive_publication_after_cold_takeover_is_fenced(_tracing: &Traci
     let cold = cold_service
         .open(
             &mut cold_service.lock_lifecycle(&owned.agent_id).await,
+            &mut OpenContext::default(),
             &owned,
             AgentMode::Durable,
             None,
@@ -7840,6 +7892,7 @@ async fn deferred_writer_failure_shutdown_preserves_cold_committed_prefix(_traci
     let baseline = service
         .create_fresh(
             &mut service.lock_lifecycle(&owned.agent_id).await,
+            &mut OpenContext::default(),
             &owned,
             AgentMode::Ephemeral,
             initial.clone(),
@@ -7876,6 +7929,7 @@ async fn deferred_writer_failure_shutdown_preserves_cold_committed_prefix(_traci
     let writer = writer_service
         .open(
             &mut writer_service.lock_lifecycle(&owned.agent_id).await,
+            &mut OpenContext::default(),
             &owned,
             AgentMode::Ephemeral,
             None,
@@ -7916,6 +7970,7 @@ async fn deferred_writer_failure_shutdown_preserves_cold_committed_prefix(_traci
     let cold = cold_service
         .open(
             &mut cold_service.lock_lifecycle(&owned.agent_id).await,
+            &mut OpenContext::default(),
             &owned,
             AgentMode::Ephemeral,
             None,
@@ -7972,6 +8027,7 @@ async fn pending_and_started_share_payload_across_cold_reads(_tracing: &Tracing)
         let oplog = service
             .open(
                 &mut service.lock_lifecycle(&owned.agent_id).await,
+                &mut OpenContext::default(),
                 &owned,
                 AgentMode::Durable,
                 None,
@@ -8134,6 +8190,7 @@ async fn entries_with_large_payload(_tracing: &Tracing) {
     let oplog = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -8458,6 +8515,7 @@ async fn multilayer_transfers_entries_after_limit_reached(
     let oplog = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -8501,6 +8559,7 @@ async fn multilayer_transfers_entries_after_limit_reached(
                 &mut primary_oplog_service
                     .lock_lifecycle(&owned_agent_id.agent_id)
                     .await,
+                &mut OpenContext::default(),
                 &owned_agent_id,
                 AgentMode::Durable,
                 None,
@@ -8544,6 +8603,7 @@ async fn multilayer_transfers_entries_after_limit_reached(
             &mut primary_oplog_service
                 .lock_lifecycle(&owned_agent_id.agent_id)
                 .await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -8663,6 +8723,7 @@ async fn read_from_archive_impl(use_blob: bool) {
     let oplog = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -8713,6 +8774,7 @@ async fn read_from_archive_impl(use_blob: bool) {
             &mut primary_oplog_service
                 .lock_lifecycle(&owned_agent_id.agent_id)
                 .await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -8898,6 +8960,7 @@ async fn read_initial_from_archive_impl(use_blob: bool) {
     let oplog = oplog_service
         .create(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             create_entry.clone(),
@@ -9066,6 +9129,7 @@ async fn ephemeral_read_initial_from_archive_impl(use_blob: bool) {
     let oplog = oplog_service
         .create(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Ephemeral,
             create_entry.clone(),
@@ -9532,6 +9596,7 @@ async fn background_archive_failure_isolated_from_other_open_agent_oplogs(_traci
         service
             .create(
                 &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
+                &mut OpenContext::default(),
                 &owned_agent_id,
                 AgentMode::Durable,
                 create_test_entry(
@@ -9609,6 +9674,7 @@ async fn primary_archive_drop_failure_does_not_stop_the_agent_oplog(_tracing: &T
     let oplog = oplog_service
         .create(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             create_test_entry(
@@ -9667,6 +9733,7 @@ async fn primary_length_failure_during_open_does_not_fail_the_agent(_tracing: &T
     let oplog = service
         .create(
             &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             create_test_entry(
@@ -10957,7 +11024,7 @@ async fn store_truncated_compressed_chunk(
         &owned_agent_id.storage_key(),
         last_idx.into(),
         &chunk,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -11074,7 +11141,7 @@ async fn invalid_archive_serialization_versions_are_corruption(_tracing: &Tracin
                     &owned_agent_id.storage_key(),
                     2,
                     raw,
-                    None,
+                    WriteFence::Unfenced,
                 )
                 .await
                 .unwrap();
@@ -11116,7 +11183,13 @@ async fn invalid_blob_manifest_versions_are_corruption(_tracing: &Tracing) {
         let key = owned_agent_id.storage_key();
         storage
             .with_entity("test", "append", "manifest_entry")
-            .append_raw(namespace.clone(), &key, 2, bytes.clone(), None)
+            .append_raw(
+                namespace.clone(),
+                &key,
+                2,
+                bytes.clone(),
+                WriteFence::Unfenced,
+            )
             .await
             .unwrap();
         let service = blob_archive(storage.clone(), Arc::new(InMemoryBlobStorage::new()), 1);
@@ -11255,6 +11328,7 @@ async fn failed_open(
         service
             .open(
                 &mut lifecycle,
+                &mut OpenContext::default(),
                 owned_agent_id,
                 agent_mode,
                 last_oplog_index,
@@ -11469,6 +11543,7 @@ async fn retained_length_keeps_an_unavailable_archive_tail_transient(_tracing: &
     let oplog = service
         .open(
             &mut lifecycle,
+            &mut OpenContext::default(),
             &owner,
             mode,
             Some(OplogIndex::from_u64(3)),
@@ -11724,6 +11799,7 @@ async fn an_initial_ephemeral_entry_that_does_not_persist_fails_the_create(_trac
         service
             .create(
                 &mut lifecycle,
+                &mut OpenContext::default(),
                 &owned_agent_id,
                 AgentMode::Ephemeral,
                 create_entry,
@@ -11763,6 +11839,7 @@ async fn create_ephemeral_oplog(service: &MultiLayerOplogService, name: &str) ->
     service
         .create(
             &mut lifecycle,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Ephemeral,
             create_entry,
@@ -11980,6 +12057,7 @@ async fn open_multilayer_oplog_retains_stale_index_after_service_deletion(_traci
     let oplog = service
         .create(
             &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             OplogEntry::recovery_succeeded(),
@@ -12034,6 +12112,7 @@ async fn open_multilayer_oplog_retains_stale_index_after_service_deletion(_traci
     let replacement = service
         .create(
             &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             initial_entry.clone(),
@@ -12057,6 +12136,7 @@ async fn open_multilayer_oplog_retains_stale_index_after_service_deletion(_traci
     let replacement_primary = primary
         .open(
             &mut primary.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             Some(OplogIndex::INITIAL),
@@ -12071,6 +12151,7 @@ async fn open_multilayer_oplog_retains_stale_index_after_service_deletion(_traci
     let reopened = service
         .open(
             &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             Some(OplogIndex::INITIAL),
@@ -12085,6 +12166,7 @@ async fn open_multilayer_oplog_retains_stale_index_after_service_deletion(_traci
     let reopened_primary = primary
         .open(
             &mut primary.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             Some(OplogIndex::INITIAL),
@@ -12176,6 +12258,7 @@ async fn deleting_worker_fences_in_flight_archive_transfers_impl(agent_mode: Age
     let oplog = service
         .open(
             &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             agent_mode,
             None,
@@ -12267,6 +12350,7 @@ async fn saved_executor_fence_stops_keep_alive_transfer_after_outer_handle_drops
     let inner = service
         .open(
             &mut service.lock_lifecycle(&agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -12318,6 +12402,7 @@ async fn saved_executor_fence_stops_keep_alive_transfer_after_outer_handle_drops
     let replacement = service
         .open(
             &mut service.lock_lifecycle(&agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -12404,6 +12489,7 @@ async fn write_after_archive_impl(use_blob: bool, reopen: Reopen) {
     let oplog = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -12447,6 +12533,7 @@ async fn write_after_archive_impl(use_blob: bool, reopen: Reopen) {
             &mut primary_oplog_service
                 .lock_lifecycle(&owned_agent_id.agent_id)
                 .await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -12493,6 +12580,7 @@ async fn write_after_archive_impl(use_blob: bool, reopen: Reopen) {
         oplog_service
             .open(
                 &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+                &mut OpenContext::default(),
                 &owned_agent_id,
                 AgentMode::Durable,
                 None,
@@ -12526,6 +12614,7 @@ async fn write_after_archive_impl(use_blob: bool, reopen: Reopen) {
         oplog_service
             .open(
                 &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+                &mut OpenContext::default(),
                 &owned_agent_id,
                 AgentMode::Durable,
                 None,
@@ -12571,6 +12660,7 @@ async fn write_after_archive_impl(use_blob: bool, reopen: Reopen) {
             &mut primary_oplog_service
                 .lock_lifecycle(&owned_agent_id.agent_id)
                 .await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -12617,6 +12707,7 @@ async fn write_after_archive_impl(use_blob: bool, reopen: Reopen) {
         oplog_service
             .open(
                 &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+                &mut OpenContext::default(),
                 &owned_agent_id,
                 AgentMode::Durable,
                 None,
@@ -12650,6 +12741,7 @@ async fn write_after_archive_impl(use_blob: bool, reopen: Reopen) {
         oplog_service
             .open(
                 &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+                &mut OpenContext::default(),
                 &owned_agent_id,
                 AgentMode::Durable,
                 None,
@@ -12850,6 +12942,7 @@ async fn empty_layer_gets_deleted_impl(use_blob: bool) {
     let oplog = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -12911,6 +13004,7 @@ async fn empty_layer_gets_deleted_impl(use_blob: bool) {
             &mut primary_oplog_service
                 .lock_lifecycle(&owned_agent_id.agent_id)
                 .await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -13048,6 +13142,7 @@ async fn scheduled_archive_impl(use_blob: bool) {
         let oplog = oplog_service
             .open(
                 &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+                &mut OpenContext::default(),
                 &owned_agent_id,
                 AgentMode::Durable,
                 None,
@@ -13079,6 +13174,7 @@ async fn scheduled_archive_impl(use_blob: bool) {
             &mut primary_oplog_service
                 .lock_lifecycle(&owned_agent_id.agent_id)
                 .await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -13135,6 +13231,7 @@ async fn scheduled_archive_impl(use_blob: bool) {
         let oplog = oplog_service
             .open(
                 &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+                &mut OpenContext::default(),
                 &owned_agent_id,
                 AgentMode::Durable,
                 None,
@@ -13157,6 +13254,7 @@ async fn scheduled_archive_impl(use_blob: bool) {
             &mut primary_oplog_service
                 .lock_lifecycle(&owned_agent_id.agent_id)
                 .await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -13264,6 +13362,7 @@ async fn multilayer_scan_for_type(_tracing: &Tracing) {
         let oplog = oplog_service
             .create(
                 &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+                &mut OpenContext::default(),
                 &owned_agent_id,
                 AgentMode::Durable,
                 create_entry,
@@ -13410,6 +13509,7 @@ async fn multilayer_scan_propagates_lower_layer_exists_failure(_tracing: &Tracin
     service
         .create(
             &mut service.lock_lifecycle(&agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             create_test_entry(
@@ -13512,6 +13612,7 @@ async fn multilayer_scan_for_type_ephemeral(_tracing: &Tracing) {
         let oplog = oplog_service
             .create(
                 &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+                &mut OpenContext::default(),
                 &owned_agent_id,
                 mode,
                 create_entry,
@@ -13637,6 +13738,7 @@ async fn concurrent_get_or_open_does_not_cause_unique_key_violation(_tracing: &T
     let initial_oplog = oplog_service
         .create(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             OplogEntry::grow_memory(1),
@@ -13678,6 +13780,7 @@ async fn concurrent_get_or_open_does_not_cause_unique_key_violation(_tracing: &T
                 let oplog = oplog_service
                     .open(
                         &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+                        &mut OpenContext::default(),
                         &owned_agent_id,
                         AgentMode::Durable,
                         None,
@@ -13990,6 +14093,7 @@ async fn durable_and_ephemeral_oplogs_are_isolated_for_same_agent_id(_tracing: &
     let durable_oplog = oplog_service
         .create(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             durable_create.clone(),
@@ -14003,6 +14107,7 @@ async fn durable_and_ephemeral_oplogs_are_isolated_for_same_agent_id(_tracing: &
     let ephemeral_oplog = oplog_service
         .create(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Ephemeral,
             ephemeral_create.clone(),
@@ -14109,6 +14214,7 @@ async fn make_workers(
         let oplog = oplog_service
             .create(
                 &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+                &mut OpenContext::default(),
                 &owned_agent_id,
                 mode,
                 create_entry,
@@ -14396,6 +14502,7 @@ async fn owned_payload_upload_preserves_allocation_at_inline_threshold_and_round
     let oplog = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -14442,6 +14549,7 @@ async fn owned_payload_upload_preserves_allocation_at_inline_threshold_and_round
     let reopened = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -14496,6 +14604,7 @@ async fn owned_snapshot_payloads_persist_and_replay_across_inline_threshold(_tra
     let oplog = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -14638,6 +14747,7 @@ async fn reserved_large_request_is_durable_via_commit_barrier(_tracing: &Tracing
     let oplog = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -14730,6 +14840,7 @@ async fn reserved_small_request_stays_inline(_tracing: &Tracing) {
     let oplog = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -14864,6 +14975,7 @@ async fn multilayer_reserved_start_delegates_to_primary_and_tracks_last_index(_t
     let oplog = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -14963,6 +15075,7 @@ async fn ephemeral_reserved_start_uploads_payload_eagerly(_tracing: &Tracing) {
     let oplog = oplog_service
         .create(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Ephemeral,
             create_entry,
@@ -15188,6 +15301,7 @@ async fn reserved_start_through_production_stack_smoke(_tracing: &Tracing) {
     let oplog = oplog_service
         .open(
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -15330,6 +15444,7 @@ async fn an_oplog_opened_at_the_owning_epoch_can_be_written(_tracing: &Tracing) 
     let oplog = service
         .open(
             &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -15367,6 +15482,7 @@ async fn an_oplog_opened_at_a_stale_epoch_refuses_every_write(_tracing: &Tracing
             &mut owning_executor
                 .lock_lifecycle(&owned_agent_id.agent_id)
                 .await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -15387,6 +15503,7 @@ async fn an_oplog_opened_at_a_stale_epoch_refuses_every_write(_tracing: &Tracing
             &mut losing_executor
                 .lock_lifecycle(&owned_agent_id.agent_id)
                 .await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -15444,6 +15561,7 @@ async fn an_oplog_opened_without_an_epoch_asserts_nothing(_tracing: &Tracing) {
     let oplog = service
         .open(
             &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -15472,6 +15590,7 @@ async fn deleting_an_oplog_fences_a_writer_that_still_holds_it(_tracing: &Tracin
     let oplog = service
         .open(
             &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -15541,6 +15660,7 @@ async fn a_fenced_oplog_is_not_handed_out_again_while_it_is_still_held(_tracing:
             service
                 .open(
                     &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
+                    &mut OpenContext::default(),
                     &owned_agent_id,
                     AgentMode::Durable,
                     None,
@@ -15610,6 +15730,7 @@ async fn a_below_threshold_add_on_a_moved_shard_is_refused_once_the_commit_latch
             service
                 .open(
                     &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
+                    &mut OpenContext::default(),
                     &owned_agent_id,
                     AgentMode::Durable,
                     None,
@@ -15682,6 +15803,7 @@ async fn an_executor_that_loses_the_shard_mid_flight_is_refused_at_its_next_writ
             &mut losing_executor
                 .lock_lifecycle(&owned_agent_id.agent_id)
                 .await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -15706,6 +15828,7 @@ async fn an_executor_that_loses_the_shard_mid_flight_is_refused_at_its_next_writ
             &mut gaining_executor
                 .lock_lifecycle(&owned_agent_id.agent_id)
                 .await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -15754,6 +15877,7 @@ async fn wait_for_replicas_does_not_report_a_fenced_flush_as_durable(_tracing: &
             &mut losing_executor
                 .lock_lifecycle(&owned_agent_id.agent_id)
                 .await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -15769,6 +15893,7 @@ async fn wait_for_replicas_does_not_report_a_fenced_flush_as_durable(_tracing: &
             &mut owning_executor
                 .lock_lifecycle(&owned_agent_id.agent_id)
                 .await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -15833,6 +15958,7 @@ async fn a_staged_oplog_is_independent_of_the_target_shard_epoch(_tracing: &Trac
             &mut owning_executor
                 .lock_lifecycle(&owned_agent_id.agent_id)
                 .await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -15870,6 +15996,7 @@ async fn a_fenced_oplog_refuses_new_adds_and_keeps_the_indices_it_handed_out_rea
             &mut losing_executor
                 .lock_lifecycle(&owned_agent_id.agent_id)
                 .await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -15885,6 +16012,7 @@ async fn a_fenced_oplog_refuses_new_adds_and_keeps_the_indices_it_handed_out_rea
             &mut owning_executor
                 .lock_lifecycle(&owned_agent_id.agent_id)
                 .await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -15964,6 +16092,7 @@ async fn an_opener_at_a_newer_epoch_is_not_handed_the_older_generations_handle(_
             service
                 .open(
                     &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
+                    &mut OpenContext::default(),
                     &owned_agent_id,
                     AgentMode::Durable,
                     None,
@@ -16044,6 +16173,7 @@ async fn an_ephemeral_handle_is_replaced_for_a_newer_epoch_and_its_writes_are_fe
             service
                 .open(
                     &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
+                    &mut OpenContext::default(),
                     &owned_agent_id,
                     AgentMode::Ephemeral,
                     None,
@@ -16157,6 +16287,7 @@ async fn a_fork_target_handle_is_not_reused_by_the_owners_first_open(_tracing: &
     let forked = service
         .create(
             &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             create_entry,
@@ -16173,6 +16304,7 @@ async fn a_fork_target_handle_is_not_reused_by_the_owners_first_open(_tracing: &
     let owner = service
         .open(
             &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -16200,6 +16332,7 @@ async fn a_fork_target_handle_is_not_reused_by_the_owners_first_open(_tracing: &
             &mut other_executor
                 .lock_lifecycle(&owned_agent_id.agent_id)
                 .await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -16245,6 +16378,7 @@ async fn an_owner_opening_on_a_stale_last_index_starts_after_the_losers_last_wri
             &mut losing_executor
                 .lock_lifecycle(&owned_agent_id.agent_id)
                 .await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -16274,6 +16408,7 @@ async fn an_owner_opening_on_a_stale_last_index_starts_after_the_losers_last_wri
             &mut owning_executor
                 .lock_lifecycle(&owned_agent_id.agent_id)
                 .await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             Some(stale_last_index),
@@ -16353,6 +16488,7 @@ async fn a_stale_create_of_an_oplog_the_owner_already_created_is_fenced_not_fata
             &mut owning_executor
                 .lock_lifecycle(&owned_agent_id.agent_id)
                 .await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             create_entry(),
@@ -16373,6 +16509,7 @@ async fn a_stale_create_of_an_oplog_the_owner_already_created_is_fenced_not_fata
             &mut losing_executor
                 .lock_lifecycle(&owned_agent_id.agent_id)
                 .await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             create_entry(),
@@ -16538,6 +16675,7 @@ impl ArchivingExecutor {
         self.service
             .open(
                 &mut self.service.lock_lifecycle(&owned_agent_id.agent_id).await,
+                &mut OpenContext::default(),
                 owned_agent_id,
                 agent_mode,
                 None,
@@ -16664,6 +16802,7 @@ async fn create_archiving_agent(
                 .service
                 .lock_lifecycle(&owned_agent_id.agent_id)
                 .await,
+            &mut OpenContext::default(),
             owned_agent_id,
             AgentMode::Durable,
             create_test_entry(
@@ -16813,7 +16952,7 @@ async fn ephemeral_archive_ownership_needs_no_primary_epoch_or_seal_service(_tra
                     &id.storage_key(),
                     1,
                     vec![1],
-                    Some(ShardEpoch(5)),
+                    WriteFence::Epoch(ShardEpoch(5)),
                 )
                 .await
             {
@@ -17753,6 +17892,7 @@ async fn a_stale_open_records_nothing_on_the_archive_levels(_tracing: &Tracing) 
                     .primary
                     .lock_lifecycle(&owned_agent_id.agent_id)
                     .await,
+                &mut OpenContext::default(),
                 &owned_agent_id,
                 AgentMode::Durable,
                 None,
@@ -17946,7 +18086,7 @@ fn a_read_that_outlives_the_blocking_pool_parks_instead_of_failing() {
                     &key,
                     idx,
                     value,
-                    None,
+                    WriteFence::Unfenced,
                 )
                 .await
                 .unwrap();
@@ -18149,6 +18289,7 @@ impl ReusableAcquisitionFixture {
         let writer = service
             .create_fresh(
                 &mut service.lock_lifecycle(&target.agent_id).await,
+                &mut OpenContext::default(),
                 &target,
                 AgentMode::Durable,
                 create_test_entry(
@@ -18258,10 +18399,12 @@ impl ReusableAcquisitionFixture {
     async fn open(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
+        context: &mut OpenContext,
     ) -> Result<Arc<dyn Oplog>, WorkerExecutorError> {
         self.service
             .open(
                 lifecycle,
+                context,
                 &self.metadata.owned_agent_id(),
                 AgentMode::Durable,
                 None,
@@ -18291,8 +18434,9 @@ async fn reusable_acquisition_pins_outer_cache_handle_without_a_claim() {
             .unwrap(),
         OplogIndex::INITIAL
     );
-    lifecycle.set_read_attempt(Some(attempt.clone()));
-    let reused = f.open(&mut lifecycle).await.unwrap();
+    let mut context = OpenContext::default();
+    context.attempt = Some(attempt.clone());
+    let reused = f.open(&mut lifecycle, &mut context).await.unwrap();
     assert!(
         Arc::ptr_eq(&reused, &f.writer),
         "activation must retain the cached outer wrapper"
@@ -18343,16 +18487,17 @@ async fn reusable_acquisition_retirement_invalidates_and_claimed_retry_reads_sea
     );
     read.unwrap();
     assert!(!attempt.validate_reusable(&lifecycle).await);
-    lifecycle.set_read_attempt(Some(attempt));
+    let mut context = OpenContext::default();
+    context.attempt = Some(attempt);
     let error = f
-        .open(&mut lifecycle)
+        .open(&mut lifecycle, &mut context)
         .await
         .expect_err("retirement must not construct from an unclaimed read");
     assert!(OplogReadAttempt::is_invalidated_error(&error));
-    lifecycle.set_read_attempt(None);
+    context = OpenContext::new(context.purpose);
 
     // A fresh local owner archives the entries and publishes a seal before the retry.
-    let replacement = f.open(&mut lifecycle).await.unwrap();
+    let replacement = f.open(&mut lifecycle, &mut context).await.unwrap();
     MultiLayerOplog::try_archive_blocking(&replacement)
         .await
         .unwrap();
@@ -18422,6 +18567,7 @@ async fn reusable_acquisition_stale_local_handle_cannot_modify_a_newer_seal() {
     let current = higher
         .open(
             &mut higher.lock_lifecycle(&target.agent_id).await,
+            &mut OpenContext::default(),
             &target,
             AgentMode::Durable,
             None,
@@ -18466,9 +18612,10 @@ async fn reusable_acquisition_stale_local_handle_cannot_modify_a_newer_seal() {
         Err(OplogError::Fenced(_))
     ));
     assert!(!attempt.validate_reusable(&lifecycle).await);
-    lifecycle.set_read_attempt(Some(attempt));
+    let mut context = OpenContext::default();
+    context.attempt = Some(attempt);
     assert!(OplogReadAttempt::is_invalidated_error(
-        &f.open(&mut lifecycle).await.unwrap_err()
+        &f.open(&mut lifecycle, &mut context).await.unwrap_err()
     ));
     assert_eq!(
         f.seal

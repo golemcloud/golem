@@ -18,6 +18,7 @@ use golem_common::model::InvocationId;
 use super::*;
 use crate::model::ExecutionStatus;
 use crate::services::golem_config::ScanBudget;
+use crate::services::oplog::OpenContext;
 use crate::services::oplog::Oplog;
 use crate::services::oplog::OplogArchiveService;
 use crate::services::oplog::ScanPage;
@@ -250,6 +251,7 @@ impl OplogService for IndexTestOplogService {
     async fn create(
         &self,
         _lifecycle: &mut OplogLifecycleGuard,
+        _context: &mut OpenContext,
         _owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
         _initial_entry: OplogEntry,
@@ -264,6 +266,7 @@ impl OplogService for IndexTestOplogService {
     async fn create_fresh(
         &self,
         _lifecycle: &mut OplogLifecycleGuard,
+        _context: &mut OpenContext,
         _owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
         _initial_entry: OplogEntry,
@@ -278,6 +281,7 @@ impl OplogService for IndexTestOplogService {
     async fn open(
         &self,
         _lifecycle: &mut OplogLifecycleGuard,
+        _context: &mut OpenContext,
         _owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
         _last_oplog_index: Option<OplogIndex>,
@@ -389,7 +393,7 @@ impl OplogService for IndexTestOplogService {
                         fingerprint: AgentFingerprint(parameters.instance_id),
                     })
                     .unwrap(),
-                    None,
+                    crate::storage::indexed::WriteFence::Unfenced,
                 )
                 .await
                 .unwrap();
@@ -797,8 +801,6 @@ impl ColdSealFixture {
         let record = crate::services::oplog::seal::SealRecord {
             writer_nonce: Uuid::new_v4(),
             writer_epoch: ShardEpoch(1),
-            fingerprint: metadata.fingerprint,
-            agent_mode: AgentMode::Durable,
             manifest: BTreeMap::from([(
                 0,
                 archive
@@ -806,7 +808,6 @@ impl ColdSealFixture {
                     .await
                     .unwrap(),
             )]),
-            last_index: metadata.last_known_status.oplog_idx,
             metadata,
             completed_promises: Default::default(),
             pending_promises: Default::default(),
@@ -833,7 +834,7 @@ impl ColdSealFixture {
             )))
             .unwrap();
         service
-            .remove_cached_status(&id, record.fingerprint)
+            .remove_cached_status(&id, record.metadata.fingerprint)
             .await
             .unwrap();
         Self {
@@ -889,12 +890,12 @@ impl ColdSealFixture {
             kind: SealRecordKind::Sealed {
                 valid_until_ms: u64::MAX,
             },
-            fingerprint: self.record.fingerprint,
+            fingerprint: self.record.metadata.fingerprint,
         };
         self.blobs
             .with("test", "publish_seal")
             .put_raw(
-                seal_namespace(&self.id(), self.record.agent_mode),
+                seal_namespace(&self.id(), self.record.metadata.agent_mode),
                 &key.path(),
                 &serialize(&self.record).unwrap(),
             )
@@ -966,10 +967,10 @@ impl ColdSealFixture {
                 0,
                 serialize(&crate::storage::indexed::SealMarker {
                     generation: Uuid::new_v4(),
-                    fingerprint: self.record.fingerprint,
+                    fingerprint: self.record.metadata.fingerprint,
                 })
                 .unwrap(),
-                None,
+                crate::storage::indexed::WriteFence::Unfenced,
             )
             .await
             .unwrap();
@@ -991,7 +992,7 @@ impl ColdSealFixture {
                     &self.id().storage_key(),
                     index.as_u64(),
                     serialize(chunk).unwrap(),
-                    None,
+                    crate::storage::indexed::WriteFence::Unfenced,
                 )
                 .await
                 .unwrap();
@@ -1010,7 +1011,7 @@ impl ColdSealFixture {
         );
         assert!(
             self.service
-                .read_cached_status(&id, self.record.fingerprint)
+                .read_cached_status(&id, self.record.metadata.fingerprint)
                 .await
                 .unwrap()
                 .is_none()
@@ -1021,7 +1022,7 @@ impl ColdSealFixture {
                 .with("test", "index_keys")
                 .keys(DefaultWorkerService::invocation_result_index_namespace(
                     &id,
-                    self.record.fingerprint
+                    self.record.metadata.fingerprint
                 ),)
                 .await
                 .unwrap()
@@ -1034,7 +1035,9 @@ impl ColdSealFixture {
 #[test_r::timeout("10s")]
 async fn seal_generation_matching_running_member_prevents_retirement() {
     let fixture = ColdSealFixture::with_live_shard_lease().await;
-    fixture.add_running_member(fixture.record.fingerprint).await;
+    fixture
+        .add_running_member(fixture.record.metadata.fingerprint)
+        .await;
     let retired = AtomicBool::new(false);
 
     let result = fixture
@@ -1044,13 +1047,13 @@ async fn seal_generation_matching_running_member_prevents_retirement() {
             fixture.record.writer_epoch,
             Box::pin(async {
                 retired.store(true, Ordering::SeqCst);
-                Ok(None)
+                Ok(SealAdmission::NotEligible)
             }),
         )
         .await
         .unwrap();
 
-    assert_eq!(result, None);
+    assert_eq!(result, SealOutcome::WaitForIdle);
     assert!(!retired.load(Ordering::SeqCst));
     assert_eq!(fixture.faults.calls("seal_running_workers"), 1);
 }
@@ -1071,13 +1074,13 @@ async fn seal_generation_matching_running_member_inserted_during_retirement_refu
             Box::pin(async {
                 retired.store(true, Ordering::SeqCst);
                 fixture.add_running_member(metadata.fingerprint).await;
-                Ok(Some(metadata.clone()))
+                Ok(SealAdmission::Admitted(Box::new(metadata.clone())))
             }),
         )
         .await
         .unwrap();
 
-    assert_eq!(result, None);
+    assert_eq!(result, SealOutcome::WaitForIdle);
     assert!(retired.load(Ordering::SeqCst));
     assert_eq!(fixture.faults.calls("seal_running_workers"), 2);
 }
@@ -1087,7 +1090,7 @@ async fn seal_generation_matching_running_member_inserted_during_retirement_refu
 async fn seal_generation_stale_running_member_does_not_prevent_retirement() {
     let fixture = ColdSealFixture::with_live_shard_lease().await;
     let stale_fingerprint = AgentFingerprint::new();
-    assert_ne!(stale_fingerprint, fixture.record.fingerprint);
+    assert_ne!(stale_fingerprint, fixture.record.metadata.fingerprint);
     fixture.add_running_member(stale_fingerprint).await;
     let retired = AtomicBool::new(false);
 
@@ -1098,13 +1101,13 @@ async fn seal_generation_stale_running_member_does_not_prevent_retirement() {
             fixture.record.writer_epoch,
             Box::pin(async {
                 retired.store(true, Ordering::SeqCst);
-                Ok(None)
+                Ok(SealAdmission::NotEligible)
             }),
         )
         .await
         .unwrap();
 
-    assert_eq!(result, None);
+    assert_eq!(result, SealOutcome::WaitForIdle);
     assert!(retired.load(Ordering::SeqCst));
     assert_eq!(fixture.faults.calls("seal_running_workers"), 1);
 }
@@ -1133,7 +1136,7 @@ async fn seal_generation_running_member_probe_errors_are_propagated() {
                 fixture.record.writer_epoch,
                 Box::pin(async {
                     retired.store(true, Ordering::SeqCst);
-                    Ok(Some(metadata.clone()))
+                    Ok(SealAdmission::Admitted(Box::new(metadata.clone())))
                 }),
             )
             .await
@@ -1163,7 +1166,7 @@ async fn cold_reads_keep_presence_authoritative_without_publishing_caches() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(identity.fingerprint, fixture.record.fingerprint);
+        assert_eq!(identity.fingerprint, fixture.record.metadata.fingerprint);
         let result = fixture.service.get(&fixture.id()).await.unwrap().unwrap();
         assert_ne!(
             result
@@ -1180,7 +1183,7 @@ async fn cold_reads_keep_presence_authoritative_without_publishing_caches() {
             .service
             .write_cached_status(
                 &fixture.id(),
-                fixture.record.fingerprint,
+                fixture.record.metadata.fingerprint,
                 None,
                 result.last_known_status.unwrap(),
             )
@@ -1190,7 +1193,7 @@ async fn cold_reads_keep_presence_authoritative_without_publishing_caches() {
         assert!(
             fixture
                 .service
-                .read_cached_status(&fixture.id(), fixture.record.fingerprint)
+                .read_cached_status(&fixture.id(), fixture.record.metadata.fingerprint)
                 .await
                 .unwrap()
                 .is_some()
@@ -1254,12 +1257,12 @@ async fn cold_reads_do_not_list_seal_records_for_stable_presence_or_disabled_sea
                 .unwrap()
                 .unwrap()
                 .fingerprint,
-            fixture.record.fingerprint
+            fixture.record.metadata.fingerprint
         );
         let result = fixture.service.get(&fixture.id()).await.unwrap().unwrap();
         assert_eq!(
             result.initial_worker_metadata.fingerprint,
-            fixture.record.fingerprint
+            fixture.record.metadata.fingerprint
         );
         if !enabled {
             assert!(fixture.faults.calls("write_cached_agent_mode") > mutations[0]);
@@ -1275,7 +1278,7 @@ async fn cold_reads_do_not_list_seal_records_for_stable_presence_or_disabled_sea
             assert!(
                 fixture
                     .service
-                    .read_cached_status(&fixture.id(), fixture.record.fingerprint)
+                    .read_cached_status(&fixture.id(), fixture.record.metadata.fingerprint)
                     .await
                     .unwrap()
                     .is_some()
@@ -1319,7 +1322,10 @@ async fn cold_reads_retry_frozen_authority_after_release_during_identity_read() 
                 .released_read_behavior
                 .store(behavior, Ordering::Release);
             fixture.oplog.resume_read.notify_one();
-            assert_eq!(reader.await.unwrap().unwrap(), fixture.record.fingerprint);
+            assert_eq!(
+                reader.await.unwrap().unwrap(),
+                fixture.record.metadata.fingerprint
+            );
             fixture.assert_no_cold_caches().await;
         }
     }
@@ -1345,7 +1351,7 @@ async fn cold_status_cache_read_preserves_errors_and_retries_observed_release() 
         fixture.publish_record().await;
         fixture
             .service
-            .remove_cached_status(&fixture.id(), fixture.record.fingerprint)
+            .remove_cached_status(&fixture.id(), fixture.record.metadata.fingerprint)
             .await
             .unwrap();
         fixture.release().await;
@@ -1417,7 +1423,10 @@ async fn cold_reads_retry_the_whole_read_after_release_and_same_epoch_restoratio
                 .released_read_behavior
                 .store(behavior, Ordering::Release);
             fixture.oplog.resume_read.notify_one();
-            assert_eq!(reader.await.unwrap().unwrap(), fixture.record.fingerprint);
+            assert_eq!(
+                reader.await.unwrap().unwrap(),
+                fixture.record.metadata.fingerprint
+            );
             fixture.assert_no_cold_caches().await;
         }
     }
@@ -1427,9 +1436,8 @@ async fn cold_reads_retry_the_whole_read_after_release_and_same_epoch_restoratio
 #[test_r::timeout("10s")]
 async fn cold_reads_keep_resident_fingerprint_without_publishing_caches() {
     let mut fixture = ColdSealFixture::new().await;
-    let actual = fixture.record.fingerprint;
-    fixture.record.fingerprint = AgentFingerprint::new();
-    fixture.record.metadata.fingerprint = fixture.record.fingerprint;
+    let actual = fixture.record.metadata.fingerprint;
+    fixture.record.metadata.fingerprint = AgentFingerprint::new();
     fixture.publish_record().await;
     let mutations = fixture.cold_cache_mutations();
     assert_eq!(
@@ -1508,10 +1516,12 @@ async fn cold_acquisition_authority_exhaustion_is_unavailable() {
     let id = fixture.id();
     let oplogs = crate::services::oplog::OpenOplogs::new("cold-acquisition");
     let mut lifecycle = oplogs.lock_lifecycle(&id.agent_id).await;
+    let mut context = OpenContext::default();
     let result =
         crate::worker::Worker::<crate::workerctx::default::Context>::get_existing_worker_metadata(
             &fixture,
             &mut lifecycle,
+            &mut context,
             &id,
             None,
             Some(ShardEpoch(1)),
@@ -3642,6 +3652,7 @@ impl OplogService for FakeOplogService {
     async fn create_fresh(
         &self,
         _lifecycle: &mut OplogLifecycleGuard,
+        _context: &mut OpenContext,
         _owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
         _initial_entry: OplogEntry,
@@ -3656,6 +3667,7 @@ impl OplogService for FakeOplogService {
     async fn create(
         &self,
         _lifecycle: &mut OplogLifecycleGuard,
+        _context: &mut OpenContext,
         _owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
         _initial_entry: OplogEntry,
@@ -3670,6 +3682,7 @@ impl OplogService for FakeOplogService {
     async fn open(
         &self,
         _lifecycle: &mut OplogLifecycleGuard,
+        _context: &mut OpenContext,
         _owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
         _last_oplog_index: Option<OplogIndex>,

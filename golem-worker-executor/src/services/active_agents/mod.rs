@@ -63,7 +63,7 @@ use crate::services::card_interest::{
 use crate::services::golem_config::{
     ActiveAgentsConfig, AgentStatusFlushConfig, FilesystemStorageConfig, MemoryConfig,
 };
-use crate::services::oplog::OplogOpenPurpose;
+use crate::services::oplog::{OpenContext, OplogOpenPurpose};
 use crate::services::resource_limits::AtomicResourceEntry;
 use crate::worker::entity_invocation::{
     EntityBodyOutcome, EntityInvocationHandle, RetainedEntityStore, start_entity_invocation,
@@ -580,7 +580,7 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
             return Ok(None);
         };
         let mut lifecycle = deps.oplog_service().lock_lifecycle(&id.agent_id).await;
-        lifecycle.set_open_purpose(OplogOpenPurpose::Delete);
+        let mut context = OpenContext::new(OplogOpenPurpose::Delete);
         let gate = deps
             .worker_service()
             .lock_deletion_preparation(&id.agent_id)
@@ -592,13 +592,13 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
             }
             crate::services::oplog::seal::AgentSealState::Sealed(record) => record,
         };
-        if record.fingerprint != fingerprint {
+        if record.metadata.fingerprint != fingerprint {
             return Err(WorkerExecutorError::worker_not_found(id.agent_id));
         }
         let epoch = crate::worker::owned_shard_epoch(deps, &id.agent_id)?
             .ok_or(WorkerExecutorError::ShardingNotReady)?;
         // This check precedes eviction, scheduling and every epoch claim.
-        seal.check_deletion_epoch(id, record.agent_mode, epoch)
+        seal.check_deletion_epoch(id, record.metadata.agent_mode, epoch)
             .await?;
         if let Some(agent) = self.agents.try_get(id).await
             && !agent.primary.is_resolved()
@@ -644,7 +644,7 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
                                 .await?;
                         }
                         let outcome = worker
-                            .initialize_for_deletion(&mut lifecycle, &record, epoch)
+                            .initialize_for_deletion(&mut lifecycle, &mut context, &record, epoch)
                             .await?;
                         drop(gate);
                         drop(lifecycle);

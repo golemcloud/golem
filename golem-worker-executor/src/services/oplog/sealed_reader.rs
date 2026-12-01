@@ -39,7 +39,7 @@ pub(crate) async fn read_sealed_source(
     let Some(end) = checked_range_end(start, count)? else {
         return Ok(BTreeMap::new());
     };
-    if end > record.last_index {
+    if end > record.metadata.last_known_status.oplog_idx {
         return Ok(BTreeMap::new());
     }
     let mut first = None;
@@ -98,7 +98,7 @@ pub(crate) async fn read_sealed(
                         BlobStorageNamespace::CompressedOplog {
                             environment_id: owned_agent_id.environment_id(),
                             type_tag: owned_agent_id.agent_id.type_tag(),
-                            agent_mode: record.agent_mode,
+                            agent_mode: record.metadata.agent_mode,
                             level,
                         },
                         Path::new(&chunk_ref.object),

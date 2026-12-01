@@ -22,11 +22,11 @@
 use super::{OplogRetention, read_oplog_retention, remove_oplog_retention};
 use crate::model::ExecutionStatus;
 use crate::services::oplog::{
-    CommitLevel, CreateStagedError, DurableStreamBatchBuilder, IndexedReservedStartBuilder, Oplog,
-    OplogAddPairReceipt, OplogAddReceipt, OplogCloseCompletion, OplogError, OplogLifecycleGuard,
-    OplogService, OrderedOplogStart, RawDurableStreamSessionStatus, RawOplogPayloadDownloadError,
-    ReservedRawStartBuilder, ScanPage, SealService, StagePublication, StreamSessionIndexService,
-    UnreadableOplog, WorkerTasks,
+    CommitLevel, CreateStagedError, DurableStreamBatchBuilder, IndexedReservedStartBuilder,
+    OpenContext, Oplog, OplogAddPairReceipt, OplogAddReceipt, OplogCloseCompletion, OplogError,
+    OplogLifecycleGuard, OplogService, OrderedOplogStart, RawDurableStreamSessionStatus,
+    RawOplogPayloadDownloadError, ReservedRawStartBuilder, ScanPage, SealService, StagePublication,
+    StreamSessionIndexService, UnreadableOplog, WorkerTasks,
 };
 use crate::storage::indexed::AgentObservationSink;
 use crate::storage::keyvalue::KeyValueStorage;
@@ -443,6 +443,7 @@ impl OplogService for RetentionOplogService {
     async fn create(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
+        context: &mut OpenContext,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         initial_entry: OplogEntry,
@@ -455,6 +456,7 @@ impl OplogService for RetentionOplogService {
             .inner
             .create(
                 lifecycle,
+                context,
                 owned_agent_id,
                 agent_mode,
                 initial_entry,
@@ -476,6 +478,7 @@ impl OplogService for RetentionOplogService {
     async fn create_fresh(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
+        context: &mut OpenContext,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         initial_entry: OplogEntry,
@@ -488,6 +491,7 @@ impl OplogService for RetentionOplogService {
             .inner
             .create_fresh(
                 lifecycle,
+                context,
                 owned_agent_id,
                 agent_mode,
                 initial_entry,
@@ -509,6 +513,7 @@ impl OplogService for RetentionOplogService {
     async fn open(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
+        context: &mut OpenContext,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         last_oplog_index: Option<OplogIndex>,
@@ -522,6 +527,7 @@ impl OplogService for RetentionOplogService {
             .inner
             .open(
                 lifecycle,
+                context,
                 owned_agent_id,
                 agent_mode,
                 last_oplog_index,

@@ -157,6 +157,7 @@ async fn failed_primary_reports_detach_before_same_key_admission_and_keep_storag
                 let oplog = service
                     .create_fresh(
                         &mut service.lock_lifecycle(&id.agent_id).await,
+                        &mut crate::services::oplog::OpenContext::default(),
                         &id,
                         AgentMode::Durable,
                         create_test_entry(
@@ -664,6 +665,7 @@ async fn old_invocation_result_index_preserves_authoritative_read_errors() {
     let oplog = service
         .create_fresh(
             &mut service.lock_lifecycle(&id.agent_id).await,
+            &mut crate::services::oplog::OpenContext::default(),
             &id,
             AgentMode::Durable,
             create,

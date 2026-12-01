@@ -52,9 +52,9 @@ impl SealedOplog {
             let stream_session_index = Arc::new(StreamSessionIndexService::new_frozen(
                 open,
                 id.clone(),
-                record.agent_mode,
-                record.fingerprint,
-                record.last_index,
+                record.metadata.agent_mode,
+                record.metadata.fingerprint,
+                record.metadata.last_known_status.oplog_idx,
             ));
             Self {
                 id,
@@ -147,7 +147,7 @@ impl Oplog for SealedOplog {
         Err(self.refusal())
     }
     async fn current_oplog_index(&self) -> OplogIndex {
-        self.record.last_index
+        self.record.metadata.last_known_status.oplog_idx
     }
     async fn raw_durable_stream_session_status(
         &self,
@@ -155,22 +155,22 @@ impl Oplog for SealedOplog {
     ) -> RawDurableStreamSessionStatus {
         let status = if session_key.callee_environment_id != self.id.environment_id
             || session_key.callee != self.id.agent_id
-            || session_key.callee_fingerprint != self.record.fingerprint
+            || session_key.callee_fingerprint != self.record.metadata.fingerprint
         {
             Err("frozen stream session identity mismatch".into())
         } else {
             self.stream_session_index
                 .lookup_persisted(
                     &self.id,
-                    self.record.agent_mode,
-                    self.record.fingerprint,
-                    self.record.last_index,
+                    self.record.metadata.agent_mode,
+                    self.record.metadata.fingerprint,
+                    self.record.metadata.last_known_status.oplog_idx,
                     &session_key.idempotency_key,
                 )
                 .await
         };
         RawDurableStreamSessionStatus {
-            watermark: self.record.last_index,
+            watermark: self.record.metadata.last_known_status.oplog_idx,
             status,
         }
     }
@@ -225,7 +225,12 @@ impl Oplog for SealedOplog {
         md5_hash: Vec<u8>,
     ) -> Result<Vec<u8>, String> {
         self.payloads
-            .download_raw_payload(&self.id, self.record.agent_mode, payload_id, md5_hash)
+            .download_raw_payload(
+                &self.id,
+                self.record.metadata.agent_mode,
+                payload_id,
+                md5_hash,
+            )
             .await
     }
 
@@ -235,7 +240,12 @@ impl Oplog for SealedOplog {
         md5_hash: Vec<u8>,
     ) -> Result<Vec<u8>, RawOplogPayloadDownloadError> {
         self.payloads
-            .download_raw_payload_classified(&self.id, self.record.agent_mode, payload_id, md5_hash)
+            .download_raw_payload_classified(
+                &self.id,
+                self.record.metadata.agent_mode,
+                payload_id,
+                md5_hash,
+            )
             .await
     }
 }

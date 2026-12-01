@@ -21,7 +21,7 @@ use crate::metrics::workers::record_derived_cache_publication_failed;
 use crate::services::activity::spawn_with_activity;
 use crate::services::oplog::retention::OplogRetention;
 use crate::services::oplog::{
-    Oplog, OplogError, OplogLifecycleGuard, OplogPayloadDownloadError, OplogReadError,
+    OpenContext, Oplog, OplogError, OplogLifecycleGuard, OplogPayloadDownloadError, OplogReadError,
     OplogReadSource, OplogService, OplogServiceOps, RawOplogPayloadDownloadError, ScanPage,
     UnreadableOplog,
 };
@@ -261,6 +261,7 @@ impl OplogService for FrozenIndexSource {
     async fn create(
         &self,
         _lifecycle: &mut OplogLifecycleGuard,
+        _context: &mut OpenContext,
         _id: &OwnedAgentId,
         _mode: AgentMode,
         _entry: OplogEntry,
@@ -281,6 +282,7 @@ impl OplogService for FrozenIndexSource {
     async fn create_fresh(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
+        context: &mut OpenContext,
         id: &OwnedAgentId,
         mode: AgentMode,
         entry: OplogEntry,
@@ -293,13 +295,14 @@ impl OplogService for FrozenIndexSource {
     ) -> Result<Arc<dyn Oplog>, golem_service_base::error::worker_executor::WorkerExecutorError>
     {
         self.create(
-            lifecycle, id, mode, entry, metadata, status, execution, epoch,
+            lifecycle, context, id, mode, entry, metadata, status, execution, epoch,
         )
         .await
     }
     async fn open(
         &self,
         _lifecycle: &mut OplogLifecycleGuard,
+        _context: &mut OpenContext,
         _id: &OwnedAgentId,
         _mode: AgentMode,
         _last: Option<OplogIndex>,

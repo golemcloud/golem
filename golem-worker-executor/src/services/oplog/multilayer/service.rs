@@ -16,6 +16,7 @@ use super::super::reader::checked_range_end;
 use super::super::seal::SealRecord;
 use super::*;
 use crate::services::oplog::retention::OplogRetention;
+use crate::services::oplog::{DeletionOutcome, OpenContext};
 
 impl MultiLayerOplogService {
     async fn read_with_authority<T, E, R, RF, S, SF, A>(
@@ -402,6 +403,7 @@ impl OplogService for MultiLayerOplogService {
     async fn create(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
+        context: &mut OpenContext,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         initial_entry: OplogEntry,
@@ -413,6 +415,7 @@ impl OplogService for MultiLayerOplogService {
         self.oplogs
             .get_or_open(
                 lifecycle,
+                context,
                 &owned_agent_id.agent_id,
                 CreateOplogConstructor::new(
                     owned_agent_id.clone(),
@@ -434,6 +437,7 @@ impl OplogService for MultiLayerOplogService {
     async fn create_fresh(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
+        context: &mut OpenContext,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         initial_entry: OplogEntry,
@@ -445,6 +449,7 @@ impl OplogService for MultiLayerOplogService {
         self.oplogs
             .get_or_open(
                 lifecycle,
+                context,
                 &owned_agent_id.agent_id,
                 CreateOplogConstructor::new(
                     owned_agent_id.clone(),
@@ -466,6 +471,7 @@ impl OplogService for MultiLayerOplogService {
     async fn open(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
+        context: &mut OpenContext,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         last_oplog_index: Option<OplogIndex>,
@@ -477,6 +483,7 @@ impl OplogService for MultiLayerOplogService {
         self.oplogs
             .get_or_open(
                 lifecycle,
+                context,
                 &owned_agent_id.agent_id,
                 CreateOplogConstructor::new(
                     owned_agent_id.clone(),
@@ -508,8 +515,8 @@ impl OplogService for MultiLayerOplogService {
                     .await
             },
             |record| async move {
-                Ok(if record.agent_mode == agent_mode {
-                    record.last_index
+                Ok(if record.metadata.agent_mode == agent_mode {
+                    record.metadata.last_known_status.oplog_idx
                 } else {
                     OplogIndex::NONE
                 })
@@ -558,8 +565,8 @@ impl OplogService for MultiLayerOplogService {
                     .await
             },
             |record| async move {
-                Ok(if record.agent_mode == agent_mode {
-                    record.last_index
+                Ok(if record.metadata.agent_mode == agent_mode {
+                    record.metadata.last_known_status.oplog_idx
                 } else {
                     OplogIndex::NONE
                 })
@@ -634,7 +641,7 @@ impl OplogService for MultiLayerOplogService {
     ) -> Result<(), OplogError> {
         lifecycle.assert_agent(&owned_agent_id.agent_id);
         self.abort_transfer(&owned_agent_id.agent_id).await;
-        let (deleted, expected_epoch) = if let Some(service) = self.seal_service() {
+        let outcome = if let Some(service) = self.seal_service() {
             service
                 .delete_with_tombstone(
                     lifecycle,
@@ -645,15 +652,20 @@ impl OplogService for MultiLayerOplogService {
                 )
                 .await?
         } else {
-            (false, expected_epoch)
+            DeletionOutcome::DeleteIndexed {
+                epoch: expected_epoch,
+            }
         };
-        if deleted {
-            self.archive_failures
-                .lock()
-                .unwrap()
-                .retain(|(id, _), _| id != owned_agent_id);
-            return Ok(());
-        }
+        let expected_epoch = match outcome {
+            DeletionOutcome::Completed => {
+                self.archive_failures
+                    .lock()
+                    .unwrap()
+                    .retain(|(id, _), _| id != owned_agent_id);
+                return Ok(());
+            }
+            DeletionOutcome::DeleteIndexed { epoch } => epoch,
+        };
         let deleted = match agent_mode {
             AgentMode::Durable => {
                 self.primary
@@ -724,7 +736,7 @@ impl OplogService for MultiLayerOplogService {
                     .await
             },
             |record| async move {
-                if record.agent_mode != agent_mode {
+                if record.metadata.agent_mode != agent_mode {
                     return OplogRead::<OplogEntry>::new(idx, n)
                         .and_then(OplogRead::finish)
                         .map_err(unreadable);
@@ -800,7 +812,7 @@ impl OplogService for MultiLayerOplogService {
                     .await
             },
             |record| async move {
-                if record.agent_mode != agent_mode {
+                if record.metadata.agent_mode != agent_mode {
                     return Ok(BTreeMap::new());
                 }
                 let service = self.seal_service().expect("sealed state has a service");
@@ -885,7 +897,7 @@ impl OplogService for MultiLayerOplogService {
                 }
                 Ok(false)
             },
-            |record| async move { Ok(record.agent_mode == agent_mode) },
+            |record| async move { Ok(record.metadata.agent_mode == agent_mode) },
             || Ok(false),
             std::convert::identity,
         )
@@ -904,7 +916,7 @@ impl OplogService for MultiLayerOplogService {
                 self.try_exists_present(owned_agent_id, agent_mode, &observation)
                     .await
             },
-            |record| async move { Ok(record.agent_mode == agent_mode) },
+            |record| async move { Ok(record.metadata.agent_mode == agent_mode) },
             || Ok(false),
             |error| error.to_string(),
         )

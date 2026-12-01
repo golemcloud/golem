@@ -19,9 +19,9 @@ use crate::services::oplog::{
     refuse_if_fenced, retry_scan_storage_op,
 };
 use crate::storage::indexed::{
-    AgentObservationSink, EpochClaimToken, IndexedStorage, IndexedStorageError,
+    AgentObservationSink, DeleteFence, EpochClaimToken, IndexedStorage, IndexedStorageError,
     IndexedStorageLabelledApi, IndexedStorageMetaNamespace, IndexedStorageNamespace,
-    ReconciledEpochClaim,
+    ReconciledEpochClaim, WriteFence,
 };
 use desert_rust::{BinaryDeserializer, BinarySerializer};
 use golem_common::model::agent::AgentMode;
@@ -289,7 +289,13 @@ impl FencedIndexedStream {
                 let key = self.key.clone();
                 async move {
                     is.with_entity(labels.svc, "append", labels.entity)
-                        .append(ns, &key, id, value, shard_epoch)
+                        .append(
+                            ns,
+                            &key,
+                            id,
+                            value,
+                            shard_epoch.map_or(WriteFence::Unfenced, WriteFence::Epoch),
+                        )
                         .await
                 }
             },
@@ -521,7 +527,12 @@ impl FencedIndexedStream {
                 let key = self.key.clone();
                 async move {
                     is.with(labels.svc, "drop_prefix")
-                        .drop_prefix(ns, &key, dropped_id, shard_epoch)
+                        .drop_prefix(
+                            ns,
+                            &key,
+                            dropped_id,
+                            shard_epoch.map_or(WriteFence::Unfenced, WriteFence::Epoch),
+                        )
                         .await
                 }
             },
@@ -548,7 +559,11 @@ impl FencedIndexedStream {
                     let key = self.key.clone();
                     async move {
                         is.with(labels.svc, "drop_prefix")
-                            .delete_empty_with_epoch(ns, &key, shard_epoch)
+                            .delete_empty_with_epoch(
+                                ns,
+                                &key,
+                                shard_epoch.map_or(WriteFence::Unfenced, WriteFence::Epoch),
+                            )
                             .await
                     }
                 },
@@ -605,7 +620,11 @@ impl FencedIndexedStream {
                 let key = self.key.clone();
                 async move {
                     is.with(labels.svc, "delete")
-                        .delete_with_epoch(ns, &key, expected_epoch, false)
+                        .delete_with_epoch(
+                            ns,
+                            &key,
+                            expected_epoch.map_or(DeleteFence::Unfenced, DeleteFence::Assert),
+                        )
                         .await
                 }
             },

@@ -18,7 +18,7 @@ use uuid::Uuid;
 use golem_common::model::IdempotencyKey;
 use golem_common::model::InvocationId;
 
-use crate::services::oplog::OplogOpenPurpose;
+use crate::services::oplog::{OpenContext, OplogOpenPurpose};
 use crate::worker::state_actor::{InvocationAppendOutcome, StoredAppend};
 use crate::worker::*;
 
@@ -716,6 +716,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         .oplog_service()
                         .lock_lifecycle(&worker.owned_agent_id.agent_id)
                         .await;
+                    let mut context = OpenContext::default();
                     let freshness_disposition = if worker.unpublished_create.load(Ordering::Acquire)
                     {
                         // A failed attempt committed Create. Even a KnownFresh request must reload
@@ -730,6 +731,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         let metadata = Self::get_or_create_worker_metadata(
                             &worker.deps,
                             &mut lifecycle,
+                            &mut context,
                             &worker.owned_agent_id,
                             component_revision,
                             worker_env.clone(),
@@ -744,7 +746,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         )
                         .await;
                         if metadata.is_err()
-                            && let Some(attempt) = lifecycle.read_attempt()
+                            && let Some(attempt) = &context.attempt
                             && let Some(claim) = attempt.take_claim().await
                             && let Some(seal) = worker.deps.oplog_service().seal_service()
                         {
@@ -758,7 +760,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         {
                             attempts_left -= 1;
                             if attempts_left > 0 {
-                                lifecycle.set_read_attempt(None);
+                                context = OpenContext::new(context.purpose);
                                 continue;
                             }
                             break Err(OplogError::Unavailable(
@@ -1002,7 +1004,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     .oplog_service()
                     .lock_lifecycle(&worker.owned_agent_id.agent_id)
                     .await;
-                lifecycle.set_open_purpose(purpose);
+                let mut context = OpenContext::new(purpose);
                 // The epoch is read first, as in `get_or_create_worker_metadata`: a worker whose
                 // shard has already left the assignment is refused without touching storage, and
                 // the oplog opened below asserts the epoch this executor holds.
@@ -1027,6 +1029,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             Self::get_existing_worker_metadata(
                                 &worker.deps,
                                 &mut lifecycle,
+                                &mut context,
                                 &worker.owned_agent_id,
                                 expected_fingerprint,
                                 shard_epoch,
@@ -1444,7 +1447,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 }
             }),
             cache_retirement_in_progress: AtomicBool::new(false),
-            seal_waiting_for_idle: AtomicBool::new(false),
             startup_attempt: StartupAttemptTracker::default(),
             linear_memory_grant: StdMutex::new(None),
             interrupt_signal: Arc::default(),
@@ -1572,6 +1574,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     >(
         this: &T,
         lifecycle: &mut OplogLifecycleGuard,
+        context: &mut OpenContext,
         owned_agent_id: &OwnedAgentId,
         expected_fingerprint: Option<AgentFingerprint>,
         shard_epoch: Option<ShardEpoch>,
@@ -1582,12 +1585,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .filter(|seal| seal.enabled());
         let mut frozen_failure = None;
         for _ in 0..this.config().indexed_storage_retry.max_attempts.max(1) {
-            lifecycle.set_read_attempt(None);
+            *context = OpenContext::new(context.purpose);
             if let Some(seal) = &seal {
                 let attempt = seal.begin_read_attempt(owned_agent_id, None).await?;
-                lifecycle.set_read_attempt(Some(Arc::new(attempt)));
+                context.attempt = Some(Arc::new(attempt));
             }
-            let attempt = lifecycle.read_attempt().cloned();
+            let attempt = context.attempt.clone();
             let mut confirmed_frozen_failure = false;
             let result = async {
                 let metadata = match &attempt {
@@ -1620,6 +1623,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 Self::hydrate_existing_worker_metadata(
                     this,
                     lifecycle,
+                    context,
                     owned_agent_id,
                     metadata,
                     shard_epoch,
@@ -1661,6 +1665,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     >(
         this: &T,
         lifecycle: &mut OplogLifecycleGuard,
+        context: &mut OpenContext,
         owned_agent_id: &OwnedAgentId,
         metadata: GetWorkerMetadataResult,
         shard_epoch: Option<ShardEpoch>,
@@ -1681,7 +1686,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let component_id = initial_worker_metadata.component_id;
         let persisted_status = last_known_status.clone();
         let agent_mode = initial_worker_metadata.agent_mode;
-        let current_status = if let Some(attempt) = lifecycle.read_attempt() {
+        let current_status = if let Some(attempt) = &context.attempt {
             crate::worker::status::calculate_last_known_status_with_checkpoint_attempt(
                 this,
                 owned_agent_id,
@@ -1703,7 +1708,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
         .map_err(WorkerExecutorError::from)?
         .ok_or_else(|| WorkerExecutorError::worker_not_found(owned_agent_id.agent_id()))?;
-        let initial_moved_snapshot_rejections = if let Some(attempt) = lifecycle.read_attempt()
+        let initial_moved_snapshot_rejections = if let Some(attempt) = &context.attempt
             && let Some(seal) = this.oplog_service().seal_service()
         {
             Some(
@@ -1786,7 +1791,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             agent_mode,
             timestamp: Timestamp::now_utc(),
         }));
-        if let Some(attempt) = lifecycle.read_attempt()
+        if let Some(attempt) = &context.attempt
             && let Some(seal) = this.oplog_service().seal_service()
             && !seal.validate_read_attempt(owned_agent_id, attempt).await?
         {
@@ -1796,6 +1801,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .oplog_service()
             .open(
                 lifecycle,
+                context,
                 owned_agent_id,
                 agent_mode,
                 None,
@@ -1823,6 +1829,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     async fn read_acquisition_metadata<T: HasAll<Ctx> + Send + Sync>(
         this: &T,
         lifecycle: &mut OplogLifecycleGuard,
+        context: &mut OpenContext,
         owned_agent_id: &OwnedAgentId,
         freshness: InvocationFreshnessDisposition,
         create_intent: &CreateIntent,
@@ -1850,7 +1857,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let mut frozen_failure = None;
         let mut force_claim = false;
         for _ in 0..this.config().indexed_storage_retry.max_attempts.max(1) {
-            lifecycle.set_read_attempt(None);
+            *context = OpenContext::new(context.purpose);
             if freshness != InvocationFreshnessDisposition::KnownFresh
                 && let Some(seal) = &seal
             {
@@ -1880,9 +1887,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     .await
                 }
                 .map_err(WorkerExecutorError::from)?;
-                lifecycle.set_read_attempt(Some(Arc::new(attempt)));
+                context.attempt = Some(Arc::new(attempt));
             }
-            let attempt = lifecycle.read_attempt().cloned();
+            let attempt = context.attempt.clone();
             let mut confirmed_frozen_failure = false;
             let result = async {
                 if let Some(attempt) = &attempt
@@ -1972,7 +1979,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 }
                 match metadata {
                     Some(metadata) => Self::hydrate_existing_worker_metadata(
-                        this, lifecycle, owned_agent_id, metadata, shard_epoch,
+                        this, lifecycle, context, owned_agent_id, metadata, shard_epoch,
                     ).await.map(Some).map_err(ConstructionError::from),
                     None => Ok(None),
                 }
@@ -2045,6 +2052,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub(in crate::worker) async fn get_or_create_worker_metadata<T: HasAll<Ctx> + Send + Sync>(
         this: &T,
         lifecycle: &mut OplogLifecycleGuard,
+        context: &mut OpenContext,
         owned_agent_id: &OwnedAgentId,
         component_revision: Option<ComponentRevision>,
         worker_env: Option<Vec<(String, String)>>,
@@ -2073,6 +2081,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let existing = Self::read_acquisition_metadata(
             this,
             lifecycle,
+            context,
             owned_agent_id,
             freshness_disposition,
             create_intent,
@@ -2301,6 +2310,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     oplog_service
                         .create_fresh(
                             lifecycle,
+                            context,
                             owned_agent_id,
                             agent_mode,
                             initial_oplog_entry,
@@ -2314,6 +2324,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     oplog_service
                         .create(
                             lifecycle,
+                            context,
                             owned_agent_id,
                             agent_mode,
                             initial_oplog_entry,

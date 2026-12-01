@@ -13,9 +13,9 @@
 // limitations under the License.
 
 use super::{
-    AgentDataObservation, AgentIndexedState, FencedTxError, IndexedStorage, IndexedStorageError,
-    IndexedStorageMetaNamespace, IndexedStorageNamespace, KeyEpochChange, KeyEpochClaim,
-    ReleaseAgentResult, ScanResume, UnsealAgentResult,
+    AgentDataObservation, AgentIndexedState, DeleteFence, FencedTxError, IndexedStorage,
+    IndexedStorageError, IndexedStorageMetaNamespace, IndexedStorageNamespace, KeyEpochChange,
+    KeyEpochClaim, ReleaseAgentResult, ScanResume, UnsealAgentResult, WriteFence,
 };
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -743,14 +743,9 @@ impl IndexedStorage for SqliteIndexedStorage {
         svc_name: &'static str,
         api_name: &'static str,
         state: &AgentIndexedState,
-        expected_epoch: Option<ShardEpoch>,
-        retain_epoch: bool,
+        fence: DeleteFence,
     ) -> Result<(), IndexedStorageError> {
-        if retain_epoch && expected_epoch.is_none() {
-            return Err(IndexedStorageError::Other(
-                "retaining an epoch requires an asserted epoch".into(),
-            ));
-        }
+        let (expected_epoch, retain_epoch) = fence.parts();
         if let Some(epoch) = expected_epoch {
             Self::to_i64(epoch.0, "epoch")?;
         }
@@ -1054,7 +1049,7 @@ impl IndexedStorage for SqliteIndexedStorage {
         key: &str,
         id: u64,
         value: Vec<u8>,
-        expected_epoch: Option<ShardEpoch>,
+        fence: WriteFence,
     ) -> Result<(), IndexedStorageError> {
         self.append_many(
             svc_name,
@@ -1063,7 +1058,7 @@ impl IndexedStorage for SqliteIndexedStorage {
             &namespace,
             key,
             vec![(id, Bytes::from(value))].into(),
-            expected_epoch,
+            fence,
         )
         .await
     }
@@ -1076,8 +1071,9 @@ impl IndexedStorage for SqliteIndexedStorage {
         namespace: &IndexedStorageNamespace,
         key: &str,
         pairs: Arc<[(u64, Bytes)]>,
-        expected_epoch: Option<ShardEpoch>,
+        fence: WriteFence,
     ) -> Result<(), IndexedStorageError> {
+        let expected_epoch = fence.epoch();
         if pairs.is_empty() {
             return Ok(());
         }
@@ -1211,8 +1207,9 @@ impl IndexedStorage for SqliteIndexedStorage {
         api_name: &'static str,
         namespace: IndexedStorageNamespace,
         key: &str,
-        expected_epoch: Option<ShardEpoch>,
+        fence: WriteFence,
     ) -> Result<bool, IndexedStorageError> {
+        let expected_epoch = fence.epoch();
         let namespace = Self::namespace(namespace);
         let key = key.to_string();
         self.pool
@@ -1254,14 +1251,9 @@ impl IndexedStorage for SqliteIndexedStorage {
         api_name: &'static str,
         namespace: IndexedStorageNamespace,
         key: &str,
-        expected_epoch: Option<ShardEpoch>,
-        retain_epoch: bool,
+        fence: DeleteFence,
     ) -> Result<(), IndexedStorageError> {
-        if retain_epoch && expected_epoch.is_none() {
-            return Err(IndexedStorageError::Other(
-                "Retaining a SQLite indexed epoch requires an asserted epoch".into(),
-            ));
-        }
+        let (expected_epoch, retain_epoch) = fence.parts();
         let retained_epoch = expected_epoch
             .filter(|_| retain_epoch)
             .map(|epoch| Self::to_i64(epoch.0, "epoch"))
@@ -1361,8 +1353,9 @@ impl IndexedStorage for SqliteIndexedStorage {
         target_namespace: IndexedStorageNamespace,
         target_key: &str,
         expected_last_id: u64,
-        expected_epoch: Option<ShardEpoch>,
+        fence: WriteFence,
     ) -> Result<bool, IndexedStorageError> {
+        let expected_epoch = fence.epoch();
         if expected_last_id == 0 {
             return Err(IndexedStorageError::Other(
                 "source index expected tip must be greater than zero".to_string(),
@@ -1610,8 +1603,9 @@ impl IndexedStorage for SqliteIndexedStorage {
         namespace: IndexedStorageNamespace,
         key: &str,
         last_dropped_id: u64,
-        expected_epoch: Option<ShardEpoch>,
+        fence: WriteFence,
     ) -> Result<(), IndexedStorageError> {
+        let expected_epoch = fence.epoch();
         let delete_if_empty = matches!(
             &namespace,
             IndexedStorageNamespace::CompressedOpLog { .. }
@@ -1967,12 +1961,12 @@ mod tests {
                 &key,
                 1,
                 vec![1],
-                None,
+                WriteFence::Unfenced,
             )
             .await
             .unwrap();
         storage
-            .delete_agent("test", "delete_unfenced", &state, None, false)
+            .delete_agent("test", "delete_unfenced", &state, DeleteFence::Unfenced)
             .await
             .unwrap();
         assert_eq!(
@@ -2095,7 +2089,7 @@ mod tests {
                     &state.manifest_namespace(*level),
                     &key,
                     entries.clone(),
-                    Some(epoch),
+                    WriteFence::Epoch(epoch),
                 )
                 .await
                 .unwrap();
@@ -2142,8 +2136,7 @@ mod tests {
                 "delete",
                 extra.clone(),
                 &key,
-                Some(ShardEpoch(6)),
-                false,
+                DeleteFence::Assert(ShardEpoch(6)),
             )
             .await
             .unwrap();
@@ -2156,7 +2149,7 @@ mod tests {
                 &key,
                 1,
                 vec![1],
-                None,
+                WriteFence::Unfenced,
             )
             .await
             .unwrap();
@@ -2183,7 +2176,7 @@ mod tests {
                 &key,
                 9,
                 b"manifest".to_vec(),
-                None,
+                WriteFence::Unfenced,
             )
             .await
             .unwrap();
@@ -2229,7 +2222,7 @@ mod tests {
                 &stage_key,
                 1,
                 vec![1],
-                Some(ShardEpoch(4)),
+                WriteFence::Epoch(ShardEpoch(4)),
             )
             .await
             .unwrap();
@@ -2376,8 +2369,7 @@ mod tests {
                 "delete_seal",
                 state.fence_namespace(),
                 &key,
-                Some(ShardEpoch(5)),
-                true,
+                DeleteFence::RetainFence(ShardEpoch(5)),
             )
             .await
             .unwrap();
@@ -2412,8 +2404,7 @@ mod tests {
                 "delete",
                 state.fence_namespace(),
                 &key,
-                Some(ShardEpoch(6)),
-                true,
+                DeleteFence::RetainFence(ShardEpoch(6)),
             )
             .await
             .unwrap();
@@ -2423,8 +2414,7 @@ mod tests {
                 "retry",
                 state.fence_namespace(),
                 &key,
-                Some(ShardEpoch(6)),
-                true,
+                DeleteFence::RetainFence(ShardEpoch(6)),
             )
             .await
             .unwrap();
@@ -2574,7 +2564,7 @@ mod tests {
                         &stage,
                         1,
                         vec![index as u8],
-                        None,
+                        WriteFence::Unfenced,
                     )
                     .await
                     .unwrap();
@@ -2590,7 +2580,7 @@ mod tests {
                         visible.clone(),
                         target,
                         1,
-                        None,
+                        WriteFence::Unfenced,
                     )
                 }))
                 .await;
@@ -2646,7 +2636,7 @@ mod tests {
                     (2, Bytes::from_static(b"second")),
                 ]
                 .into(),
-                None,
+                WriteFence::Unfenced,
             )
             .await
             .unwrap();
@@ -2684,7 +2674,7 @@ mod tests {
                 "oplog",
                 2,
                 b"existing".to_vec(),
-                None,
+                WriteFence::Unfenced,
             )
             .await
             .unwrap();
@@ -2701,7 +2691,7 @@ mod tests {
                     (2, Bytes::from_static(b"conflict")),
                 ]
                 .into(),
-                None,
+                WriteFence::Unfenced,
             )
             .await;
 
@@ -2771,7 +2761,7 @@ mod tests {
                 key,
                 1,
                 vec![1],
-                None,
+                WriteFence::Unfenced,
             )
             .await
             .unwrap();
@@ -2873,7 +2863,7 @@ mod tests {
                 key,
                 1,
                 vec![1],
-                Some(ShardEpoch(5)),
+                WriteFence::Epoch(ShardEpoch(5)),
             )
             .await
             .unwrap();
@@ -3132,7 +3122,7 @@ mod tests {
                         &other.storage_key(),
                         1,
                         vec![1],
-                        None,
+                        WriteFence::Unfenced,
                     )
                     .await
                     .unwrap();
@@ -3181,7 +3171,7 @@ mod tests {
                         &stage_key,
                         1,
                         vec![1],
-                        Some(ShardEpoch(5)),
+                        WriteFence::Epoch(ShardEpoch(5)),
                     )
                     .await
                     .unwrap();
@@ -3231,7 +3221,7 @@ mod tests {
                         &key,
                         1,
                         vec![1],
-                        None,
+                        WriteFence::Unfenced,
                     )
                     .await
                     .unwrap();
@@ -3282,7 +3272,7 @@ mod tests {
                         &key,
                         1,
                         vec![1],
-                        Some(ShardEpoch(5)),
+                        WriteFence::Epoch(ShardEpoch(5)),
                     )
                     .await
                     .unwrap();
@@ -3305,8 +3295,7 @@ mod tests {
                             api,
                             target.clone(),
                             &key,
-                            Some(ShardEpoch(5)),
-                            true,
+                            DeleteFence::RetainFence(ShardEpoch(5)),
                         )
                         .await
                         .unwrap_or_else(|error| {
@@ -3354,7 +3343,7 @@ mod tests {
                         &key,
                         1,
                         vec![1],
-                        Some(ShardEpoch(5)),
+                        WriteFence::Epoch(ShardEpoch(5)),
                     )
                     .await
                     .unwrap();
@@ -3364,8 +3353,7 @@ mod tests {
                         "remove_target",
                         target.clone(),
                         &key,
-                        Some(ShardEpoch(5)),
-                        false,
+                        DeleteFence::Assert(ShardEpoch(5)),
                     )
                     .await
                     .unwrap();
@@ -3377,8 +3365,7 @@ mod tests {
                                 "recover_missing",
                                 target,
                                 &key,
-                                Some(ShardEpoch(5)),
-                                true
+                                DeleteFence::RetainFence(ShardEpoch(5))
                             )
                             .await,
                         Err(IndexedStorageError::Fenced {
@@ -3428,7 +3415,7 @@ mod tests {
                         &key,
                         1,
                         vec![7],
-                        None,
+                        WriteFence::Unfenced,
                     )
                     .await
                     .unwrap();
@@ -3506,8 +3493,7 @@ mod tests {
                         "delete",
                         staged,
                         &staged_key,
-                        Some(ShardEpoch(5)),
-                        true,
+                        DeleteFence::RetainFence(ShardEpoch(5)),
                     )
                     .await
                     .unwrap();

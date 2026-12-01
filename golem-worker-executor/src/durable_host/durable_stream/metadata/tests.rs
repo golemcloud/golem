@@ -20,8 +20,8 @@ use crate::services::golem_config::GolemConfig;
 use crate::services::oplog::retention::OplogRetention;
 use crate::services::oplog::tests::{ReadCountingBlobStorage, ReadCountingIndexedStorage};
 use crate::services::oplog::{
-    CompressedOplogArchiveService, MultiLayerOplog, MultiLayerOplogService, OplogService,
-    PrimaryOplogService,
+    CompressedOplogArchiveService, MultiLayerOplog, MultiLayerOplogService, OpenContext,
+    OplogService, PrimaryOplogService,
 };
 use crate::services::shard::ShardServiceDefault;
 use crate::services::worker::DefaultWorkerService;
@@ -163,6 +163,7 @@ impl Fixture {
         let oplog = primary
             .create_fresh(
                 &mut primary.lock_lifecycle(&owner.agent_id).await,
+                &mut OpenContext::default(),
                 &owner,
                 AgentMode::Durable,
                 create,

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::storage::indexed::WriteFence;
 
 impl PrimaryOplogState {
     /// Computes a payload reference and, for an external (large) payload, spawns its blob upload and
@@ -349,7 +350,12 @@ impl PrimaryOplogState {
             let key = key.clone();
             async move {
                 is.with("oplog", "drop_prefix")
-                    .drop_prefix(ns, &key, dropped_id, shard_epoch)
+                    .drop_prefix(
+                        ns,
+                        &key,
+                        dropped_id,
+                        shard_epoch.map_or(WriteFence::Unfenced, WriteFence::Epoch),
+                    )
                     .await
             }
         })

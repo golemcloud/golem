@@ -14,9 +14,9 @@
 
 use super::storage::retry_storage_op_result;
 use super::*;
-use crate::services::oplog::OplogArchiveError;
 use crate::services::oplog::retention::OplogRetention;
-use crate::storage::indexed::AgentObservationSink;
+use crate::services::oplog::{OpenContext, OplogArchiveError};
+use crate::storage::indexed::{AgentObservationSink, DeleteFence, WriteFence};
 
 impl Debug for PrimaryOplogService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -148,6 +148,7 @@ impl PrimaryOplogService {
     async fn open_with(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
+        context: &mut OpenContext,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         last_oplog_index: Option<OplogIndex>,
@@ -167,6 +168,7 @@ impl PrimaryOplogService {
         self.oplogs
             .get_or_open(
                 lifecycle,
+                context,
                 &owned_agent_id.agent_id,
                 CreateOplogConstructor::new(
                     shard_epoch,
@@ -512,7 +514,7 @@ impl OplogService for PrimaryOplogService {
                 },
                 &target_key,
                 expected_last_index.into(),
-                claim.map(|(epoch, _)| epoch),
+                claim.map_or(WriteFence::Unfenced, |(epoch, _)| WriteFence::Epoch(epoch)),
             )
             .await
             .map_err(|error| format!("Failed publishing staged oplog {stage_key}: {error}"));
@@ -545,6 +547,7 @@ impl OplogService for PrimaryOplogService {
     async fn create(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
+        context: &mut OpenContext,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         initial_entry: OplogEntry,
@@ -563,7 +566,7 @@ impl OplogService for PrimaryOplogService {
         // the initial append would then collide with it. If the claim is refused, this executor
         // has already lost the shard: it writes nothing, so whether the owner created the oplog
         // first is not its question, and `open` below hands back an oplog that refuses every write.
-        let mut reconciled_claim = match lifecycle.read_attempt() {
+        let mut reconciled_claim = match context.attempt.as_ref() {
             Some(attempt) => attempt.take_claim().await,
             None => None,
         };
@@ -594,8 +597,9 @@ impl OplogService for PrimaryOplogService {
 
         if fence_at_create.is_none() {
             let service = self.seal_service().filter(|service| service.enabled());
-            let observation = lifecycle
-                .read_attempt()
+            let observation = context
+                .attempt
+                .as_ref()
                 .map(|attempt| attempt.observation.clone())
                 .unwrap_or_else(|| Arc::new(AgentObservationSink::new()));
             let already_exists: bool = if let Some(claim) =
@@ -634,7 +638,7 @@ impl OplogService for PrimaryOplogService {
             };
 
             if let Some(service) = &service {
-                if let Some(attempt) = lifecycle.read_attempt()
+                if let Some(attempt) = context.attempt.as_ref()
                     && (!attempt.is_absent()
                         || !service
                             .validate_read_attempt(owned_agent_id, attempt)
@@ -658,7 +662,7 @@ impl OplogService for PrimaryOplogService {
                 panic!("oplog for worker {owned_agent_id} already exists in indexed storage")
             }
 
-            if lifecycle.read_attempt().is_none()
+            if context.attempt.is_none()
                 && let Some(service) = service
             {
                 let (durable, ephemeral) = tokio::try_join!(
@@ -690,6 +694,7 @@ impl OplogService for PrimaryOplogService {
         // The claim came before the initial entry, so `INITIAL` is exact and needs no re-read.
         self.open_with(
             lifecycle,
+            context,
             owned_agent_id,
             agent_mode,
             Some(OplogIndex::INITIAL),
@@ -704,6 +709,7 @@ impl OplogService for PrimaryOplogService {
     async fn create_fresh(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
+        context: &mut OpenContext,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         initial_entry: OplogEntry,
@@ -751,6 +757,7 @@ impl OplogService for PrimaryOplogService {
         // create free of storage reads.
         self.open_with(
             lifecycle,
+            context,
             owned_agent_id,
             agent_mode,
             Some(OplogIndex::INITIAL),
@@ -765,6 +772,7 @@ impl OplogService for PrimaryOplogService {
     async fn open(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
+        context: &mut OpenContext,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         last_oplog_index: Option<OplogIndex>,
@@ -777,6 +785,7 @@ impl OplogService for PrimaryOplogService {
         let reconcile_last_index = last_oplog_index.is_some();
         self.open_with(
             lifecycle,
+            context,
             owned_agent_id,
             agent_mode,
             last_oplog_index,
@@ -952,8 +961,14 @@ impl OplogService for PrimaryOplogService {
             };
             let key = key.clone();
             async move {
-                is.delete_with_epoch("oplog", "delete", ns, &key, expected_epoch, false)
-                    .await
+                is.delete_with_epoch(
+                    "oplog",
+                    "delete",
+                    ns,
+                    &key,
+                    expected_epoch.map_or(DeleteFence::Unfenced, DeleteFence::Assert),
+                )
+                .await
             }
         })
         .await;

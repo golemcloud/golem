@@ -249,6 +249,7 @@ mod retained_admission {
         let oplog = oplog_service
             .create_fresh(
                 &mut oplog_service.lock_lifecycle(&owner.agent_id).await,
+                &mut crate::services::oplog::OpenContext::default(),
                 &owner,
                 AgentMode::Durable,
                 create,

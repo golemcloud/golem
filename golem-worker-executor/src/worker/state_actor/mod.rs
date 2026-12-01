@@ -96,13 +96,21 @@ fn seal_eviction_error() -> WorkerExecutorError {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SealLifecycle {
+    #[default]
+    Active,
+    WaitingForIdle,
+    Retired,
+}
+
 /// Handle to the worker-state actor's two job queues. Dropping it requests ordered shutdown.
 pub(super) struct WorkerStateActor<Ctx: WorkerCtx> {
     commit: Arc<OwnerCommitController>,
     lifecycle_jobs: mpsc::UnboundedSender<LifecycleJob<Ctx>>,
     stop: Arc<WorkerStateActorStop>,
     owned_agent_id: OwnedAgentId,
-    retired_for_seal: Arc<AtomicBool>,
+    seal_lifecycle: tokio::sync::watch::Sender<SealLifecycle>,
     published_status: Arc<ArcSwap<AgentStatusRecord>>,
 }
 
@@ -441,8 +449,8 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
         lifecycle: Arc<Mutex<WorkerLifecycle>>,
     ) -> Self {
         let task_owner = oplog.task_owner().cloned();
-        let retired_for_seal = Arc::new(AtomicBool::new(false));
-        let status_retired_for_seal = retired_for_seal.clone();
+        let (seal_lifecycle, _) = tokio::sync::watch::channel(SealLifecycle::Active);
+        let status_seal_lifecycle = seal_lifecycle.clone();
         let published_status = last_known_status.clone();
         let (status_jobs, mut status_rx) = mpsc::unbounded_channel::<StatusJob>();
         // Coalesces the auto commits that happen while a fold job is queued into that one job.
@@ -531,7 +539,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                     } => {
                         let mut publication_failed = false;
                         let result = async {
-                            if status_retired_for_seal.load(Ordering::Acquire) {
+                            if *status_seal_lifecycle.borrow() == SealLifecycle::Retired {
                                 return Err(seal_eviction_error());
                             }
                             if let Some(wallet) = &wallet_commit {
@@ -582,7 +590,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                     } => {
                         complete_status_job(
                             async {
-                                if status_retired_for_seal.load(Ordering::Acquire) {
+                                if *status_seal_lifecycle.borrow() == SealLifecycle::Retired {
                                     return Err(seal_eviction_error());
                                 }
                                 // A detached status is not a fold of the oplog, so the key is
@@ -828,7 +836,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
             lifecycle_jobs,
             stop,
             owned_agent_id,
-            retired_for_seal,
+            seal_lifecycle,
             published_status,
         };
         if let Some(task_owner) = task_owner {
@@ -842,11 +850,37 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
     }
 
     pub(super) fn retired_for_seal(&self) -> bool {
-        self.retired_for_seal.load(Ordering::Acquire)
+        *self.seal_lifecycle.borrow() == SealLifecycle::Retired
     }
 
     pub(super) fn retire_for_seal(&self) {
-        self.retired_for_seal.store(true, Ordering::Release);
+        self.seal_lifecycle.send_replace(SealLifecycle::Retired);
+    }
+
+    pub(super) fn wait_for_seal_idle(&self) {
+        self.seal_lifecycle.send_if_modified(|state| {
+            if *state == SealLifecycle::Active {
+                *state = SealLifecycle::WaitingForIdle;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    pub(super) fn seal_waits_for_idle(&self) -> bool {
+        *self.seal_lifecycle.borrow() == SealLifecycle::WaitingForIdle
+    }
+
+    pub(super) fn take_seal_idle_demand(&self) -> bool {
+        self.seal_lifecycle.send_if_modified(|state| {
+            if *state == SealLifecycle::WaitingForIdle {
+                *state = SealLifecycle::Active;
+                true
+            } else {
+                false
+            }
+        })
     }
 
     fn missing_reply<T>(&self) -> Result<T, WorkerExecutorError> {
@@ -1811,8 +1845,9 @@ mod report_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        CommitReceipt, LifecycleJob, OwnerCommitController, StatusJob, WorkerStateActor,
-        WorkerStateActorStop, can_append_invocation, complete_status_job, settle_commit,
+        CommitReceipt, LifecycleJob, OwnerCommitController, SealLifecycle, StatusJob,
+        WorkerStateActor, WorkerStateActorStop, can_append_invocation, complete_status_job,
+        settle_commit,
     };
     use crate::services::oplog::{CommitLevel, Oplog, OplogRefusal, gated_ephemeral_fixture};
     use crate::workerctx::default::Context;
@@ -1921,7 +1956,7 @@ mod tests {
                     lifecycle_jobs,
                     stop,
                     owned_agent_id,
-                    retired_for_seal: Arc::default(),
+                    seal_lifecycle: tokio::sync::watch::channel(SealLifecycle::Active).0,
                     published_status: Arc::new(arc_swap::ArcSwap::from_pointee(
                         AgentStatusRecord::default(),
                     )),
@@ -2262,11 +2297,23 @@ mod tests {
             lifecycle_jobs,
             stop,
             owned_agent_id,
-            retired_for_seal: Arc::default(),
+            seal_lifecycle: tokio::sync::watch::channel(SealLifecycle::Active).0,
             published_status: Arc::new(arc_swap::ArcSwap::from_pointee(
                 AgentStatusRecord::default(),
             )),
         };
+        actor.wait_for_seal_idle();
+        assert!(actor.seal_waits_for_idle());
+        let (result, ()) = tokio::join!(actor.try_status(), async {
+            let Some(StatusJob::Status { done }) = status_rx.recv().await else {
+                panic!("waiting for idle must still admit status observations");
+            };
+            let _ = done.send(Arc::new(AgentStatusRecord::default()));
+        });
+        assert_eq!(result.unwrap().as_ref(), &AgentStatusRecord::default());
+        assert!(actor.take_seal_idle_demand());
+        assert!(!actor.take_seal_idle_demand());
+        actor.wait_for_seal_idle();
         for retire_before_reply in [false, true] {
             let (result, ()) = tokio::join!(actor.try_status(), async {
                 let Some(StatusJob::Status { done }) = status_rx.recv().await else {
@@ -2289,6 +2336,9 @@ mod tests {
         finish_lifecycle.send(()).unwrap();
         drop(status_rx);
         actor.stop_handle().stop_and_wait().await.unwrap();
+        actor.wait_for_seal_idle();
+        assert!(actor.retired_for_seal());
+        assert!(!actor.take_seal_idle_demand());
         let guard = Arc::new(tokio::sync::Mutex::new(super::WorkerLifecycle::unresolved()))
             .lock_owned()
             .await;
@@ -2336,7 +2386,7 @@ mod tests {
             lifecycle_jobs,
             stop,
             owned_agent_id,
-            retired_for_seal: Arc::default(),
+            seal_lifecycle: tokio::sync::watch::channel(SealLifecycle::Active).0,
             published_status: Arc::new(arc_swap::ArcSwap::from_pointee(
                 AgentStatusRecord::default(),
             )),
@@ -2376,7 +2426,7 @@ mod tests {
             lifecycle_jobs,
             stop,
             owned_agent_id,
-            retired_for_seal: Arc::default(),
+            seal_lifecycle: tokio::sync::watch::channel(SealLifecycle::Active).0,
             published_status: Arc::new(arc_swap::ArcSwap::from_pointee(
                 AgentStatusRecord::default(),
             )),

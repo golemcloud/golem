@@ -46,7 +46,7 @@ async fn assert_fence(f: &Fixture, namespace: IndexedStorageNamespace, actual: O
             &f.id().storage_key(),
             1000,
             vec![],
-            Some(ShardEpoch(1)),
+            WriteFence::Epoch(ShardEpoch(1)),
         )
         .await;
     assert!(
@@ -113,7 +113,6 @@ async fn put_seal(
 ) -> SealRecordKey {
     let mut record = template.clone();
     record.writer_epoch = ShardEpoch(epoch);
-    record.fingerprint = fingerprint;
     record.metadata.fingerprint = fingerprint;
     let key = SealRecordKey {
         agent_id: f.id().agent_id,
@@ -199,7 +198,7 @@ async fn write_primary_entry(
             &f.id().storage_key(),
             OplogIndex::INITIAL.as_u64(),
             serialize(entry).unwrap(),
-            Some(epoch),
+            WriteFence::Epoch(epoch),
         )
         .await
         .unwrap();
@@ -270,6 +269,7 @@ async fn refused_create_and_publication_preserve_equal_epoch_deletion_fence_befo
                         oplog
                             .create(
                                 &mut lifecycle,
+                                &mut crate::services::oplog::OpenContext::default(),
                                 &f.id(),
                                 AgentMode::Durable,
                                 create_entry(&f, f.metadata.fingerprint),
@@ -652,11 +652,10 @@ async fn matured_collection_removes_only_its_region_and_preserves_all_newer_keys
             .unwrap();
         let mut newer = pending.record.clone();
         newer.writer_epoch = ShardEpoch(8);
-        newer.fingerprint = AgentFingerprint::new();
-        newer.metadata.fingerprint = newer.fingerprint;
+        newer.metadata.fingerprint = AgentFingerprint::new();
         let admitted = SealRecordKey {
             agent_id: f.id().agent_id,
-            fingerprint: newer.fingerprint,
+            fingerprint: newer.metadata.fingerprint,
             epoch: ShardEpoch(8),
             seq: 0,
             kind: SealRecordKind::Sealed {
@@ -727,7 +726,7 @@ async fn matured_collection_removes_only_its_region_and_preserves_all_newer_keys
         assert_fence(&f, pending.state.fence_namespace(), None).await;
         assert!(
             matches!(f.service().state(&f.id()).await.unwrap(), AgentSealState::Sealed(record)
-            if record.fingerprint == newer.fingerprint)
+            if record.metadata.fingerprint == newer.metadata.fingerprint)
         );
         // A duplicate scheduler delivery, now without a tombstone, is a complete no-op.
         oplog
@@ -976,8 +975,6 @@ async fn first_trimmed_seal_without_marker_does_not_merge_unidentified_moved_dat
         let record = SealRecord {
             writer_nonce: Uuid::new_v4(),
             writer_epoch: ShardEpoch(5),
-            fingerprint: f.metadata.fingerprint,
-            agent_mode: AgentMode::Durable,
             manifest: BTreeMap::from([
                 (
                     0,
@@ -994,8 +991,11 @@ async fn first_trimmed_seal_without_marker_does_not_merge_unidentified_moved_dat
                         .unwrap(),
                 ),
             ]),
-            metadata: f.metadata.clone(),
-            last_index: OplogIndex::from_u64(9),
+            metadata: {
+                let mut metadata = f.metadata.clone();
+                metadata.last_known_status.oplog_idx = OplogIndex::from_u64(9);
+                metadata
+            },
             completed_promises: BTreeMap::from([(OplogIndex::from_u64(3), vec![99])]),
             pending_promises: BTreeSet::new(),
             rejected_periodic_snapshots: BTreeSet::from([OplogIndex::from_u64(8)]),
@@ -1022,7 +1022,7 @@ async fn first_trimmed_seal_without_marker_does_not_merge_unidentified_moved_dat
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(pending.record.fingerprint, f.metadata.fingerprint);
+        assert_eq!(pending.record.metadata.fingerprint, f.metadata.fingerprint);
         assert_eq!(
             pending.record.completed_promises,
             BTreeMap::from([(OplogIndex::from_u64(4), vec![4])])
@@ -1160,7 +1160,7 @@ async fn absent_primary_retry_for_a_does_not_shadow_recreated_sealed_b() {
         assert_fence(&f, pending.state.fence_namespace(), Some(ShardEpoch(6))).await;
         assert!(
             matches!(f.service().state(&f.id()).await.unwrap(), AgentSealState::Sealed(record)
-            if record.fingerprint == replacement)
+            if record.metadata.fingerprint == replacement)
         );
     }
 }
@@ -1353,13 +1353,12 @@ async fn lost_deletion_does_not_hide_or_erase_moved_data_from_present_or_reseale
             let tombstone = put_tombstone(&f, f.metadata.fingerprint, 7, 0).await;
             let mut foreign = first.record.clone();
             foreign.writer_epoch = ShardEpoch(8);
-            foreign.fingerprint = AgentFingerprint::new();
-            foreign.metadata.fingerprint = foreign.fingerprint;
+            foreign.metadata.fingerprint = AgentFingerprint::new();
             foreign.completed_promises = BTreeMap::from([(OplogIndex::from_u64(3), vec![99])]);
             foreign.rejected_periodic_snapshots = BTreeSet::from([OplogIndex::from_u64(2)]);
             let foreign_key = SealRecordKey {
                 agent_id: f.id().agent_id,
-                fingerprint: foreign.fingerprint,
+                fingerprint: foreign.metadata.fingerprint,
                 epoch: foreign.writer_epoch,
                 seq: 0,
                 kind: SealRecordKind::Sealed {
@@ -1389,7 +1388,7 @@ async fn lost_deletion_does_not_hide_or_erase_moved_data_from_present_or_reseale
                 seal.completed_promise(
                     f.id().environment_id(),
                     &PromiseId {
-                        fingerprint: foreign.fingerprint,
+                        fingerprint: foreign.metadata.fingerprint,
                         ..f.promise(3)
                     }
                 )
@@ -1526,7 +1525,7 @@ async fn seal_modes_control_reading_production_and_collection() {
 
             f.config.seal.mode = OplogSealMode::ReadOnly;
             let seal = f.service();
-            assert!(
+            assert_eq!(
                 seal.delete_with_tombstone(
                     &mut oplog.lock_lifecycle(&f.id().agent_id).await,
                     &f.id(),
@@ -1535,8 +1534,8 @@ async fn seal_modes_control_reading_production_and_collection() {
                     Some(ShardEpoch(6))
                 )
                 .await
-                .unwrap()
-                .0
+                .unwrap(),
+                DeletionOutcome::Completed
             );
             assert!(!f.scheduler.actions.lock().unwrap().is_empty());
             mature_collections(&mut f);
@@ -1600,7 +1599,6 @@ async fn collection_is_mode_addressed_even_for_identical_keys_fingerprints_and_e
             let tombstone_bytes = record_bytes(&f, &tombstone.path()).await.unwrap();
             let other_namespace = seal_namespace(&f.id(), other_mode);
             let mut other_record = pending.record.clone();
-            other_record.agent_mode = other_mode;
             other_record.metadata.agent_mode = other_mode;
             let other_bytes = serialize(&other_record).unwrap();
             for (key, bytes) in [(pending.key, &other_bytes), (tombstone, &tombstone_bytes)] {

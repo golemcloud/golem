@@ -18,6 +18,7 @@ use golem_common::model::InvocationId;
 use golem_common::model::account::AccountId;
 
 use super::*;
+use crate::services::oplog::OpenContext;
 use crate::services::oplog::compressed::CompressedOplogArchiveService;
 use crate::services::oplog::primary::PrimaryOplogService;
 use crate::services::oplog::tests::{
@@ -112,6 +113,7 @@ async fn open_idle_multilayer(
     let primary = primary_service
         .open(
             &mut primary_service.lock_lifecycle(&agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             None,
@@ -257,6 +259,7 @@ async fn observer_open_after_primary_growth(archived: u64) {
     let writer = writer_service
         .open(
             &mut writer_service.lock_lifecycle(&agent).await,
+            &mut OpenContext::default(),
             &owned,
             AgentMode::Durable,
             None,
@@ -304,6 +307,7 @@ async fn observer_open_after_primary_growth(archived: u64) {
     let observer = observer_service
         .open(
             &mut observer_service.lock_lifecycle(&agent).await,
+            &mut OpenContext::default(),
             &owned,
             AgentMode::Durable,
             None,

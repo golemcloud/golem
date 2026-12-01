@@ -70,7 +70,7 @@ async fn root_configuration_is_shared_and_rejects_a_different_namespace_universe
             &key,
             1,
             vec![1],
-            None,
+            WriteFence::Unfenced,
         )
         .await
         .unwrap();
@@ -98,7 +98,7 @@ async fn root_configuration_is_shared_and_rejects_a_different_namespace_universe
                         &key,
                         1,
                         vec![1],
-                        None,
+                        WriteFence::Unfenced,
                     )
                     .await?;
                 assert!(
@@ -132,7 +132,7 @@ async fn cancelled_warm_read_poisons_before_exclusive_admission() {
             "key",
             3,
             vec![37],
-            None,
+            WriteFence::Unfenced,
         )
         .await
         .unwrap();
@@ -191,7 +191,7 @@ async fn cancelled_warm_read_poisons_before_exclusive_admission() {
             "key",
             5,
             vec![53],
-            None,
+            WriteFence::Unfenced,
         )
         .await
         .unwrap();
@@ -230,7 +230,7 @@ async fn cancelling_read_before_admission_does_not_poison() {
             "key",
             7,
             vec![71],
-            None,
+            WriteFence::Unfenced,
         )
         .await
         .unwrap();
@@ -351,7 +351,7 @@ async fn retirement_wait_includes_earlier_evicted_generation() {
                 "key",
                 3,
                 vec![37],
-                Some(ShardEpoch(11)),
+                WriteFence::Epoch(ShardEpoch(11)),
             )
             .await
             .unwrap();
@@ -394,7 +394,7 @@ async fn retirement_wait_includes_earlier_evicted_generation() {
                         requested_ns,
                         "key",
                         3,
-                        Some(ShardEpoch(11)),
+                        WriteFence::Epoch(ShardEpoch(11)),
                     )
                     .await
                     .map(|_| Vec::new()),
@@ -436,7 +436,7 @@ async fn retirement_wait_includes_earlier_evicted_generation() {
                         "key",
                         4,
                         vec![8],
-                        Some(ShardEpoch(11)),
+                        WriteFence::Epoch(ShardEpoch(11)),
                     )
                     .await,
                 Err(IndexedStorageError::Fenced {
@@ -661,7 +661,7 @@ async fn append_many_preserves_per_agent_database_routing() {
             &first_namespace,
             "shared-key",
             vec![(1, Bytes::from_static(b"first-agent-value"))].into(),
-            None,
+            WriteFence::Unfenced,
         )
         .await
         .unwrap();
@@ -673,7 +673,7 @@ async fn append_many_preserves_per_agent_database_routing() {
             &second_namespace,
             "shared-key",
             vec![(1, Bytes::from_static(b"second-agent-value"))].into(),
-            None,
+            WriteFence::Unfenced,
         )
         .await
         .unwrap();
@@ -727,7 +727,7 @@ async fn staging_publication_and_fencing_survive_reclamation() {
             "stage",
             1,
             vec![1],
-            None,
+            WriteFence::Unfenced,
         )
         .await
         .unwrap();
@@ -741,7 +741,7 @@ async fn staging_publication_and_fencing_survive_reclamation() {
                 visible.clone(),
                 "key",
                 1,
-                None
+                WriteFence::Unfenced
             )
             .await
             .unwrap()
@@ -768,7 +768,7 @@ async fn staging_publication_and_fencing_survive_reclamation() {
                 "key",
                 2,
                 vec![2],
-                Some(ShardEpoch(6)),
+                WriteFence::Epoch(ShardEpoch(6)),
             )
             .await,
         Err(IndexedStorageError::Fenced { .. })
@@ -776,7 +776,13 @@ async fn staging_publication_and_fencing_survive_reclamation() {
     let db = MultiSqliteIndexedStorage::namespace_to_db(&visible);
     assert!(!FileLifetime::get(storage.root.root_dir.join(&db)).is_poisoned());
     storage
-        .delete_with_epoch("test", "delete", visible, "key", Some(ShardEpoch(7)), false)
+        .delete_with_epoch(
+            "test",
+            "delete",
+            visible,
+            "key",
+            DeleteFence::Assert(ShardEpoch(7)),
+        )
         .await
         .unwrap();
     assert!(!storage.root.root_dir.join(db).exists());
@@ -810,7 +816,7 @@ async fn failed_staging_move_rolls_back_and_later_drain_reclaims() {
                     "source",
                     id,
                     vec![id as u8],
-                    None,
+                    WriteFence::Unfenced,
                 )
                 .await
                 .unwrap();
@@ -831,7 +837,7 @@ async fn failed_staging_move_rolls_back_and_later_drain_reclaims() {
                     visible.clone(),
                     "target",
                     3,
-                    None
+                    WriteFence::Unfenced
                 )
                 .await,
             Err(IndexedStorageError::Other(_))
@@ -907,7 +913,7 @@ async fn reclamation_churn_does_not_retain_empty_epoch_snapshots() {
                 "key",
                 1,
                 vec![37],
-                epoch,
+                epoch.map_or(WriteFence::Unfenced, WriteFence::Epoch),
             )
             .await
             .unwrap();
@@ -915,11 +921,17 @@ async fn reclamation_churn_does_not_retain_empty_epoch_snapshots() {
         match agent % 3 {
             0 => storage.delete("test", "drain", ns, "key").await.unwrap(),
             1 => storage
-                .delete_with_epoch("test", "drain", ns, "key", epoch, false)
+                .delete_with_epoch(
+                    "test",
+                    "drain",
+                    ns,
+                    "key",
+                    epoch.map_or(DeleteFence::Unfenced, DeleteFence::Assert),
+                )
                 .await
                 .unwrap(),
             _ => storage
-                .drop_prefix("test", "drain", ns, "key", 1, None)
+                .drop_prefix("test", "drain", ns, "key", 1, WriteFence::Unfenced)
                 .await
                 .unwrap(),
         }
@@ -969,7 +981,7 @@ async fn deleting_last_snapshot_epoch_cleans_residual_files_before_metadata() {
                 "key",
                 1,
                 vec![53],
-                None,
+                WriteFence::Unfenced,
             )
             .await
             .unwrap();
@@ -993,7 +1005,13 @@ async fn deleting_last_snapshot_epoch_cleans_residual_files_before_metadata() {
             std::fs::create_dir(storage.root.root_dir.join(format!("{db}-shm"))).unwrap();
         }
         let result = storage
-            .delete_with_epoch("test", "delete", ns, "key", Some(ShardEpoch(17)), false)
+            .delete_with_epoch(
+                "test",
+                "delete",
+                ns,
+                "key",
+                DeleteFence::Assert(ShardEpoch(17)),
+            )
             .await;
         if fail_unlink {
             assert!(result.is_err());
@@ -1036,7 +1054,7 @@ async fn trailing_read_cleans_empty_snapshot_after_interrupted_unlink_handoff() 
                     "key",
                     1,
                     vec![97],
-                    None,
+                    WriteFence::Unfenced,
                 )
                 .await
                 .unwrap();
@@ -1070,7 +1088,16 @@ async fn scan_counts_empty_files_and_reads_each_file_whole() {
     let ns = oplog_namespace("scan");
     for key in ["a", "b", "c"] {
         storage
-            .append("test", "append", "entry", ns.clone(), key, 1, vec![1], None)
+            .append(
+                "test",
+                "append",
+                "entry",
+                ns.clone(),
+                key,
+                1,
+                vec![1],
+                WriteFence::Unfenced,
+            )
             .await
             .unwrap();
     }
@@ -1146,7 +1173,7 @@ async fn reclamation_drains_pools_and_preserves_all_epochs_for_recreation() {
             "visible",
             1,
             vec![9],
-            Some(ShardEpoch(31)),
+            WriteFence::Epoch(ShardEpoch(31)),
         )
         .await
         .unwrap();
@@ -1193,7 +1220,7 @@ async fn reclamation_drains_pools_and_preserves_all_epochs_for_recreation() {
                 "empty",
                 stage.clone(),
                 "unrelated",
-                Some(ShardEpoch(73))
+                WriteFence::Epoch(ShardEpoch(73))
             )
             .await
             .unwrap()
@@ -1205,7 +1232,7 @@ async fn reclamation_drains_pools_and_preserves_all_epochs_for_recreation() {
             ns.clone(),
             "visible",
             999,
-            Some(ShardEpoch(31)),
+            WriteFence::Epoch(ShardEpoch(31)),
         )
         .await
         .unwrap();
@@ -1217,7 +1244,7 @@ async fn reclamation_drains_pools_and_preserves_all_epochs_for_recreation() {
                 ns.clone(),
                 "missing",
                 1,
-                Some(ShardEpoch(31))
+                WriteFence::Epoch(ShardEpoch(31))
             )
             .await,
         Err(IndexedStorageError::Fenced { actual: None, .. })
@@ -1262,7 +1289,7 @@ async fn reclamation_drains_pools_and_preserves_all_epochs_for_recreation() {
                 "visible",
                 1,
                 vec![3],
-                Some(ShardEpoch(31)),
+                WriteFence::Epoch(ShardEpoch(31)),
             )
             .await,
         Err(IndexedStorageError::Fenced {
@@ -1279,7 +1306,7 @@ async fn reclamation_drains_pools_and_preserves_all_epochs_for_recreation() {
             "visible",
             1,
             vec![4],
-            Some(ShardEpoch(41)),
+            WriteFence::Epoch(ShardEpoch(41)),
         )
         .await
         .unwrap();
@@ -1293,7 +1320,7 @@ async fn reclamation_drains_pools_and_preserves_all_epochs_for_recreation() {
                 "unrelated",
                 1,
                 vec![8],
-                Some(ShardEpoch(41)),
+                WriteFence::Epoch(ShardEpoch(41)),
             )
             .await,
         Err(IndexedStorageError::Fenced {
@@ -1309,7 +1336,13 @@ async fn reclamation_drains_pools_and_preserves_all_epochs_for_recreation() {
             .is_none()
     );
     storage
-        .delete_with_epoch("test", "delete", ns, "visible", Some(ShardEpoch(41)), false)
+        .delete_with_epoch(
+            "test",
+            "delete",
+            ns,
+            "visible",
+            DeleteFence::Assert(ShardEpoch(41)),
+        )
         .await
         .unwrap();
     assert!(!path.exists());
@@ -1351,7 +1384,16 @@ async fn staged_rows_other_keys_and_presence_markers_prevent_reclamation() {
         (ns.clone(), "other", vec![11]),
     ] {
         storage
-            .append("test", "append", "entry", namespace, key, 1, bytes, None)
+            .append(
+                "test",
+                "append",
+                "entry",
+                namespace,
+                key,
+                1,
+                bytes,
+                WriteFence::Unfenced,
+            )
             .await
             .unwrap();
     }
@@ -1368,13 +1410,20 @@ async fn staged_rows_other_keys_and_presence_markers_prevent_reclamation() {
         .unwrap();
     assert!(path.exists());
     storage
-        .drop_prefix("test", "prefix", ns.clone(), "other", 1, None)
+        .drop_prefix(
+            "test",
+            "prefix",
+            ns.clone(),
+            "other",
+            1,
+            WriteFence::Unfenced,
+        )
         .await
         .unwrap();
     assert!(path.exists());
     assert!(
         storage
-            .delete_empty_with_epoch("test", "empty", ns.clone(), "other", None)
+            .delete_empty_with_epoch("test", "empty", ns.clone(), "other", WriteFence::Unfenced)
             .await
             .unwrap()
     );
@@ -1424,13 +1473,20 @@ async fn compressed_prefix_reclaims_and_retains_writer_epoch() {
             "key",
             5,
             vec![99],
-            Some(ShardEpoch(17)),
+            WriteFence::Epoch(ShardEpoch(17)),
         )
         .await
         .unwrap();
     let db = MultiSqliteIndexedStorage::namespace_to_db(&ns);
     storage
-        .drop_prefix("test", "prefix", ns.clone(), "key", 5, Some(ShardEpoch(17)))
+        .drop_prefix(
+            "test",
+            "prefix",
+            ns.clone(),
+            "key",
+            5,
+            WriteFence::Epoch(ShardEpoch(17)),
+        )
         .await
         .unwrap();
     assert!(!storage.root.root_dir.join(&db).exists());
@@ -1458,7 +1514,13 @@ async fn compressed_prefix_reclaims_and_retains_writer_epoch() {
     );
     assert!(
         storage
-            .delete_empty_with_epoch("test", "empty", ns.clone(), "key", Some(ShardEpoch(17)))
+            .delete_empty_with_epoch(
+                "test",
+                "empty",
+                ns.clone(),
+                "key",
+                WriteFence::Epoch(ShardEpoch(17))
+            )
             .await
             .unwrap()
     );
@@ -1472,7 +1534,7 @@ async fn compressed_prefix_reclaims_and_retains_writer_epoch() {
             "key",
             6,
             vec![101],
-            Some(ShardEpoch(17)),
+            WriteFence::Epoch(ShardEpoch(17)),
         )
         .await
         .unwrap();
@@ -1507,7 +1569,7 @@ async fn snapshots_are_authoritative_over_leftovers_including_empty_and_partial_
                 "leftover",
                 1,
                 vec![6],
-                None,
+                WriteFence::Unfenced,
             )
             .await
             .unwrap();
@@ -1543,7 +1605,7 @@ async fn snapshots_are_authoritative_over_leftovers_including_empty_and_partial_
                 "new",
                 1,
                 vec![12],
-                None,
+                WriteFence::Unfenced,
             )
             .await
             .unwrap();
@@ -1596,8 +1658,7 @@ async fn poisoned_successful_delete_leaves_empty_file_and_failed_mutation_never_
                 "stale",
                 ns.clone(),
                 "key",
-                Some(ShardEpoch(28)),
-                false
+                DeleteFence::Assert(ShardEpoch(28))
             )
             .await,
         Err(IndexedStorageError::Fenced { .. })
@@ -1617,7 +1678,13 @@ async fn poisoned_successful_delete_leaves_empty_file_and_failed_mutation_never_
     );
     file.poison();
     storage
-        .delete_with_epoch("test", "delete", ns, "key", Some(ShardEpoch(29)), false)
+        .delete_with_epoch(
+            "test",
+            "delete",
+            ns,
+            "key",
+            DeleteFence::Assert(ShardEpoch(29)),
+        )
         .await
         .unwrap();
     assert!(file.path.exists());
@@ -1653,20 +1720,25 @@ async fn absent_destructive_access_never_materializes_and_validates_snapshot_epo
             "delete",
             ns.clone(),
             "key",
-            Some(ShardEpoch(53)),
-            false,
+            DeleteFence::Assert(ShardEpoch(53)),
         )
         .await
         .unwrap();
     assert!(
         storage
-            .delete_empty_with_epoch("test", "empty", ns.clone(), "key", None)
+            .delete_empty_with_epoch("test", "empty", ns.clone(), "key", WriteFence::Unfenced)
             .await
             .unwrap()
     );
     assert!(matches!(
         storage
-            .delete_empty_with_epoch("test", "empty", ns.clone(), "key", Some(ShardEpoch(53)))
+            .delete_empty_with_epoch(
+                "test",
+                "empty",
+                ns.clone(),
+                "key",
+                WriteFence::Epoch(ShardEpoch(53))
+            )
             .await,
         Err(IndexedStorageError::Fenced { actual: None, .. })
     ));
@@ -1680,7 +1752,7 @@ async fn absent_destructive_access_never_materializes_and_validates_snapshot_epo
                 ns.clone(),
                 "target",
                 1,
-                None
+                WriteFence::Unfenced
             )
             .await
             .is_err()
@@ -1712,8 +1784,7 @@ async fn absent_destructive_access_never_materializes_and_validates_snapshot_epo
                 "delete",
                 ns.clone(),
                 "key",
-                Some(ShardEpoch(52)),
-                false
+                DeleteFence::Assert(ShardEpoch(52))
             )
             .await,
         Err(IndexedStorageError::Fenced {
@@ -1723,7 +1794,13 @@ async fn absent_destructive_access_never_materializes_and_validates_snapshot_epo
     ));
     assert!(
         storage
-            .delete_empty_with_epoch("test", "empty", ns.clone(), "key", Some(ShardEpoch(53)))
+            .delete_empty_with_epoch(
+                "test",
+                "empty",
+                ns.clone(),
+                "key",
+                WriteFence::Epoch(ShardEpoch(53))
+            )
             .await
             .unwrap()
     );
@@ -1746,8 +1823,7 @@ async fn absent_destructive_access_never_materializes_and_validates_snapshot_epo
             "delete",
             ns.clone(),
             "key",
-            Some(ShardEpoch(53)),
-            false,
+            DeleteFence::Assert(ShardEpoch(53)),
         )
         .await
         .unwrap();
@@ -1791,7 +1867,7 @@ async fn committed_snapshot_save_error_evicts_cache_and_keeps_snapshot_authority
             "key",
             1,
             vec![15],
-            None,
+            WriteFence::Unfenced,
         )
         .await
         .unwrap();
@@ -1829,7 +1905,7 @@ async fn committed_snapshot_save_error_evicts_cache_and_keeps_snapshot_authority
             "key",
             2,
             vec![91],
-            None,
+            WriteFence::Unfenced,
         )
         .await
         .unwrap();
@@ -1886,7 +1962,7 @@ async fn restored_snapshot_delete_failures_do_not_publish_or_append() {
                     "key",
                     1,
                     vec![3],
-                    Some(ShardEpoch(67)),
+                    WriteFence::Epoch(ShardEpoch(67)),
                 )
                 .await
                 .is_err()
@@ -1922,7 +1998,7 @@ async fn restored_snapshot_delete_failures_do_not_publish_or_append() {
                         "key",
                         2,
                         vec![4],
-                        Some(ShardEpoch(67)),
+                        WriteFence::Epoch(ShardEpoch(67)),
                     )
                     .await
                     .is_err()
@@ -1941,7 +2017,7 @@ async fn restored_snapshot_delete_failures_do_not_publish_or_append() {
                         "key",
                         2,
                         vec![4],
-                        Some(ShardEpoch(66)),
+                        WriteFence::Epoch(ShardEpoch(66)),
                     )
                     .await,
                 Err(IndexedStorageError::Fenced {
@@ -1958,7 +2034,7 @@ async fn restored_snapshot_delete_failures_do_not_publish_or_append() {
                     "key",
                     2,
                     vec![5],
-                    Some(ShardEpoch(67)),
+                    WriteFence::Epoch(ShardEpoch(67)),
                 )
                 .await
                 .unwrap();
@@ -1987,7 +2063,7 @@ async fn metadata_save_failure_evicts_before_poison_and_never_unlinks() {
             "key",
             1,
             vec![15],
-            None,
+            WriteFence::Unfenced,
         )
         .await
         .unwrap();
@@ -2028,7 +2104,7 @@ async fn restoration_failure_keeps_snapshot_and_registered_unpublished_pools() {
                 "key",
                 1,
                 vec![3],
-                None,
+                WriteFence::Unfenced,
             )
             .await
             .is_err()
@@ -2048,7 +2124,16 @@ async fn restoration_failure_keeps_snapshot_and_registered_unpublished_pools() {
     );
     assert!(
         storage
-            .append("test", "append", "entry", ns, "key", 1, vec![4], None)
+            .append(
+                "test",
+                "append",
+                "entry",
+                ns,
+                "key",
+                1,
+                vec![4],
+                WriteFence::Unfenced
+            )
             .await
             .is_err()
     );
@@ -2063,7 +2148,16 @@ async fn deletion_dirty_listing_is_stable_for_resume_and_refreshes_next_walk() {
     let second = oplog_namespace("listing-second");
     for (ns, key) in [(first.clone(), "alpha"), (second.clone(), "zeta")] {
         storage
-            .append("test", "append", "entry", ns, key, 1, vec![1], None)
+            .append(
+                "test",
+                "append",
+                "entry",
+                ns,
+                key,
+                1,
+                vec![1],
+                WriteFence::Unfenced,
+            )
             .await
             .unwrap();
     }
@@ -2197,7 +2291,7 @@ async fn canonical_stage_key_uses_target_database_and_move_ignores_epoch() {
             &source_key,
             1,
             vec![42],
-            None,
+            WriteFence::Unfenced,
         )
         .await
         .unwrap();
@@ -2219,7 +2313,7 @@ async fn canonical_stage_key_uses_target_database_and_move_ignores_epoch() {
                 primary.clone(),
                 &target_key,
                 1,
-                Some(ShardEpoch(99))
+                WriteFence::Epoch(ShardEpoch(99))
             )
             .await
             .unwrap()

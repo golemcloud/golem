@@ -16,7 +16,7 @@ use super::*;
 use crate::services::oplog::{
     BlobOplogArchiveService, CompressedOplogArchiveService, OplogArchiveService,
 };
-use crate::storage::indexed::KeyEpochScope;
+use crate::storage::indexed::{DeleteFence, KeyEpochScope};
 use golem_common::model::oplog::OplogEntry;
 use golem_service_base::storage::blob::BlobStorageNamespace;
 use std::time::Duration;
@@ -123,7 +123,7 @@ impl SealService {
         Ok((true, false))
     }
 
-    /// Returns whether deletion finished and the epoch for any ordinary indexed-only deletion.
+    /// Returns whether deletion finished or requires the ordinary indexed deletion path.
     pub(crate) async fn delete_with_tombstone(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
@@ -131,10 +131,12 @@ impl SealService {
         mode: AgentMode,
         fingerprint: AgentFingerprint,
         expected_epoch: Option<ShardEpoch>,
-    ) -> Result<(bool, Option<ShardEpoch>), OplogError> {
+    ) -> Result<DeletionOutcome, OplogError> {
         lifecycle.assert_agent(&id.agent_id);
         if !self.indexed.supports_release() {
-            return Ok((false, expected_epoch));
+            return Ok(DeletionOutcome::DeleteIndexed {
+                epoch: expected_epoch,
+            });
         }
         let state = self
             .indexed_state(id, mode, &SealManifest::new())
@@ -169,7 +171,12 @@ impl SealService {
                 expected_epoch
             };
             self.indexed
-                .delete_agent("oplog_seal", "delete_agent", &state, expected_epoch, false)
+                .delete_agent(
+                    "oplog_seal",
+                    "delete_agent",
+                    &state,
+                    expected_epoch.map_or(DeleteFence::Unfenced, DeleteFence::Assert),
+                )
                 .await
                 .map_err(|error| match error {
                     error @ IndexedStorageError::Fenced { .. } => {
@@ -179,7 +186,7 @@ impl SealService {
                 })?;
             self.delete_incarnation_chunks(id, mode, fingerprint)
                 .await?;
-            return Ok((true, expected_epoch));
+            return Ok(DeletionOutcome::Completed);
         }
         let epoch = match expected_epoch {
             Some(epoch) => epoch,
@@ -191,7 +198,7 @@ impl SealService {
             && !records.is_empty()
             && valid_record(&records).is_none_or(|head| head.key.fingerprint != fingerprint)
         {
-            return Ok((true, expected_epoch));
+            return Ok(DeletionOutcome::Completed);
         }
         let deadline = self
             .deadline(id, epoch)
@@ -309,7 +316,12 @@ impl SealService {
         };
 
         self.indexed
-            .delete_agent("oplog_seal", "delete_fenced", &state, Some(epoch), true)
+            .delete_agent(
+                "oplog_seal",
+                "delete_fenced",
+                &state,
+                DeleteFence::RetainFence(epoch),
+            )
             .await
             .map_err(|error| match error {
                 error @ IndexedStorageError::Fenced { .. } => {
@@ -329,7 +341,7 @@ impl SealService {
                 .await
                 .map_err(maintenance)?;
         }
-        Ok((true, Some(epoch)))
+        Ok(DeletionOutcome::Completed)
     }
 
     async fn delete_incarnation_chunks(

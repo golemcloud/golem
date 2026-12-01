@@ -40,7 +40,8 @@ use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
 use golem_worker_executor::model::ExecutionStatus;
 use golem_worker_executor::services::oplog::{
     BlobOplogArchiveService, CommitLevel, CompressedOplogArchiveService, MultiLayerOplog,
-    MultiLayerOplogService, Oplog, OplogArchiveService, OplogService, PrimaryOplogService,
+    MultiLayerOplogService, OpenContext, Oplog, OplogArchiveService, OplogService,
+    PrimaryOplogService,
 };
 use golem_worker_executor::storage::indexed::memory::InMemoryIndexedStorage;
 use nonempty_collections::nev;
@@ -66,6 +67,7 @@ impl Fixture {
         service
             .open(
                 &mut service.lock_lifecycle(&self.owned_agent_id.agent_id).await,
+                &mut OpenContext::default(),
                 &self.owned_agent_id,
                 AgentMode::Durable,
                 None,
@@ -186,6 +188,7 @@ async fn open_fixture(initial_entries: u64) -> Fixture {
     let oplog = service
         .create(
             &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &mut OpenContext::default(),
             &owned_agent_id,
             AgentMode::Durable,
             entry(0),

@@ -19,8 +19,8 @@ use super::{OplogRetention, RetentionOplog, RetentionOplogService};
 use crate::model::ExecutionStatus;
 use crate::services::oplog::{
     CommitLevel, CreateStagedError, DurableStreamBatchBuilder, IndexedReservedStartBuilder,
-    OpenOplogs, Oplog, OplogAddPairReceipt, OplogAddReceipt, OplogCloseCompletion, OplogError,
-    OplogFence, OplogLifecycleGuard, OplogReadError, OplogService, OrderedOplogStart,
+    OpenContext, OpenOplogs, Oplog, OplogAddPairReceipt, OplogAddReceipt, OplogCloseCompletion,
+    OplogError, OplogFence, OplogLifecycleGuard, OplogReadError, OplogService, OrderedOplogStart,
     PendingUpload, PrimaryOplogService, RawDurableStreamSessionStatus,
     RawOplogPayloadDownloadError, ReservedRawStartBuilder, ScanPage, StagePublication,
     UnreadableOplog, WorkerTasks,
@@ -274,6 +274,7 @@ impl RetainedOplog {
         self.service
             .open(
                 &mut self.service.lock_lifecycle(self.agent_id()).await,
+                &mut OpenContext::default(),
                 &self.owned_agent_id,
                 agent_mode,
                 None,
@@ -291,6 +292,7 @@ impl RetainedOplog {
         self.service
             .create(
                 &mut self.service.lock_lifecycle(self.agent_id()).await,
+                &mut OpenContext::default(),
                 &self.owned_agent_id,
                 AgentMode::Durable,
                 first,
@@ -748,6 +750,7 @@ impl OplogService for RecordingOplogService {
     async fn create(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
+        _context: &mut OpenContext,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         initial_entry: OplogEntry,
@@ -770,6 +773,7 @@ impl OplogService for RecordingOplogService {
     async fn create_fresh(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
+        _context: &mut OpenContext,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         initial_entry: OplogEntry,
@@ -792,6 +796,7 @@ impl OplogService for RecordingOplogService {
     async fn open(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
+        _context: &mut OpenContext,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         last_oplog_index: Option<OplogIndex>,

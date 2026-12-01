@@ -26,10 +26,10 @@ use golem_worker_executor::storage::indexed::multi_sqlite::MultiSqliteIndexedSto
 use golem_worker_executor::storage::indexed::postgres::PostgresIndexedStorage;
 use golem_worker_executor::storage::indexed::sqlite::SqliteIndexedStorage;
 use golem_worker_executor::storage::indexed::{
-    AgentDataObservation, AgentIndexedState, AgentObservationSink, IndexedStorage,
+    AgentDataObservation, AgentIndexedState, AgentObservationSink, DeleteFence, IndexedStorage,
     IndexedStorageError, IndexedStorageLabelledApi, IndexedStorageMetaNamespace,
     IndexedStorageNamespace, KeyEpochChange, KeyEpochClaim, KeyEpochScope, MAX_INDEXED_ID,
-    ScanResume,
+    ScanResume, WriteFence,
 };
 use golem_worker_executor_test_utils::WorkerExecutorTestDependencies;
 use pretty_assertions::assert_eq;
@@ -120,7 +120,7 @@ async fn namespace_epoch_claim_preserves_insertion_provenance(
             &key,
             1,
             vec![7],
-            Some(ShardEpoch(6)),
+            WriteFence::Epoch(ShardEpoch(6)),
         )
         .await
         .unwrap();
@@ -134,7 +134,7 @@ async fn namespace_epoch_claim_preserves_insertion_provenance(
                 &key,
                 2,
                 vec![8],
-                Some(ShardEpoch(5)),
+                WriteFence::Epoch(ShardEpoch(5)),
             )
             .await,
         5,
@@ -523,7 +523,7 @@ async fn postgres_claim_diagnoses_rows_committed_after_its_snapshot() {
                     &key,
                     1,
                     vec![1],
-                    Some(ShardEpoch(7)),
+                    WriteFence::Epoch(ShardEpoch(7)),
                 )
                 .await
                 .unwrap();
@@ -614,7 +614,7 @@ async fn postgres_local_claim_and_observed_reads_use_one_statement() {
                     &key,
                     1,
                     vec![1],
-                    Some(ShardEpoch(5)),
+                    WriteFence::Epoch(ShardEpoch(5)),
                 )
                 .await
                 .unwrap();
@@ -784,7 +784,7 @@ async fn indexed_observed_reads_include_empty_results_and_whole_agent_presence(
                     &key,
                     2,
                     vec![2],
-                    None,
+                    WriteFence::Unfenced,
                 )
                 .await
                 .unwrap();
@@ -797,7 +797,7 @@ async fn indexed_observed_reads_include_empty_results_and_whole_agent_presence(
                     &key,
                     4,
                     vec![4],
-                    None,
+                    WriteFence::Unfenced,
                 )
                 .await
                 .unwrap();
@@ -894,7 +894,14 @@ async fn indexed_observed_reads_include_empty_results_and_whole_agent_presence(
     }
     // A retained primary key is data even when no entry remains.
     storage
-        .drop_prefix("test", "trim", primary.clone(), &key, 4, None)
+        .drop_prefix(
+            "test",
+            "trim",
+            primary.clone(),
+            &key,
+            4,
+            WriteFence::Unfenced,
+        )
         .await
         .unwrap();
     let sink = AgentObservationSink::new();
@@ -988,7 +995,7 @@ async fn indexed_observed_reads_decode_both_markers_and_latch_intermediate_chang
             &key,
             0,
             marker,
-            None,
+            WriteFence::Unfenced,
         )
         .await
         .unwrap();
@@ -1020,7 +1027,7 @@ async fn indexed_observed_reads_decode_both_markers_and_latch_intermediate_chang
             &key,
             0,
             vec![0],
-            None,
+            WriteFence::Unfenced,
         )
         .await
         .unwrap();
@@ -1083,7 +1090,7 @@ async fn epoch_claim_reports_insert_raise_and_unchanged(
             &key,
             1,
             vec![1],
-            Some(ShardEpoch(5)),
+            WriteFence::Epoch(ShardEpoch(5)),
         )
         .await
         .unwrap();
@@ -1113,8 +1120,7 @@ async fn epoch_claim_reports_insert_raise_and_unchanged(
             "retain",
             ns.clone(),
             &key,
-            Some(ShardEpoch(6)),
-            true,
+            DeleteFence::RetainFence(ShardEpoch(6)),
         )
         .await
         .unwrap();
@@ -1194,7 +1200,7 @@ async fn absent_lifecycle_claim_preserves_existing_deletion_fence(
                 &key,
                 1,
                 vec![1],
-                Some(ShardEpoch(8)),
+                WriteFence::Epoch(ShardEpoch(8)),
             )
             .await
             .unwrap();
@@ -1204,8 +1210,7 @@ async fn absent_lifecycle_claim_preserves_existing_deletion_fence(
                 "delete",
                 ns.clone(),
                 &key,
-                Some(ShardEpoch(8)),
-                true,
+                DeleteFence::RetainFence(ShardEpoch(8)),
             )
             .await
             .unwrap();
@@ -1242,7 +1247,7 @@ async fn absent_lifecycle_claim_preserves_existing_deletion_fence(
                         &key,
                         1,
                         vec![1],
-                        Some(ShardEpoch(epoch - 1)),
+                        WriteFence::Epoch(ShardEpoch(epoch - 1)),
                     )
                     .await,
                 epoch - 1,
@@ -1258,7 +1263,7 @@ async fn absent_lifecycle_claim_preserves_existing_deletion_fence(
                     &key,
                     1,
                     vec![1],
-                    Some(ShardEpoch(epoch)),
+                    WriteFence::Epoch(ShardEpoch(epoch)),
                 )
                 .await
                 .unwrap();
@@ -1268,8 +1273,7 @@ async fn absent_lifecycle_claim_preserves_existing_deletion_fence(
                     "delete_again",
                     ns.clone(),
                     &key,
-                    Some(ShardEpoch(epoch)),
-                    true,
+                    DeleteFence::RetainFence(ShardEpoch(epoch)),
                 )
                 .await
                 .unwrap();
@@ -1317,7 +1321,7 @@ async fn absent_lifecycle_claim_removes_epoch(
             &key,
             1,
             vec![9],
-            Some(ShardEpoch(8)),
+            WriteFence::Epoch(ShardEpoch(8)),
         )
         .await;
     assert!(
@@ -1348,7 +1352,7 @@ async fn lifecycle_claim_reports_explicit_namespace_presence(
             &key,
             1,
             vec![9],
-            None,
+            WriteFence::Unfenced,
         )
         .await
         .unwrap();
@@ -1765,7 +1769,7 @@ async fn staged_publication_refuses_any_target_namespace(
                     &key,
                     id,
                     vec![71],
-                    None,
+                    WriteFence::Unfenced,
                 )
                 .await
                 .unwrap();
@@ -1784,7 +1788,7 @@ async fn staged_publication_refuses_any_target_namespace(
                     &stage_key,
                     1,
                     vec![42],
-                    None,
+                    WriteFence::Unfenced,
                 )
                 .await
                 .unwrap();
@@ -1814,7 +1818,7 @@ async fn staged_publication_refuses_any_target_namespace(
                         primary,
                         &key,
                         1,
-                        Some(ShardEpoch(8))
+                        WriteFence::Epoch(ShardEpoch(8))
                     )
                     .await
                     .unwrap()
@@ -1893,7 +1897,7 @@ async fn staged_publication_refuses_any_target_namespace(
                     &owned.storage_key(),
                     1,
                     vec![1],
-                    Some(ShardEpoch(0)),
+                    WriteFence::Epoch(ShardEpoch(0)),
                 )
                 .await,
             Err(IndexedStorageError::Fenced { actual: None, .. })
@@ -1954,7 +1958,7 @@ async fn staged_publication_requires_exact_existing_epoch(
                     primary.clone(),
                     &key,
                     1,
-                    Some(ShardEpoch(8)),
+                    WriteFence::Epoch(ShardEpoch(8)),
                 )
                 .await;
             if actual == Some(ShardEpoch(8)) {
@@ -2043,7 +2047,7 @@ async fn fenced_staged_publication_requires_exact_source_sequence(
                 primary.clone(),
                 &key,
                 2,
-                Some(ShardEpoch(8)),
+                WriteFence::Epoch(ShardEpoch(8)),
             )
             .await;
         if ids == vec![1, 2] {
@@ -2147,7 +2151,7 @@ async fn append_record(
             key,
             id,
             value.to_vec(),
-            epoch,
+            epoch.map_or(WriteFence::Unfenced, WriteFence::Epoch),
         )
         .await
 }
@@ -2169,7 +2173,7 @@ async fn publish_staged_records(
             visible.clone(),
             target_key,
             last_id,
-            expected_epoch,
+            expected_epoch.map_or(WriteFence::Unfenced, WriteFence::Epoch),
         )
         .await
         .unwrap()
@@ -2405,7 +2409,7 @@ async fn staged_publication_preserves_atomic_visibility(
                     key,
                     id,
                     vec![id as u8],
-                    None,
+                    WriteFence::Unfenced,
                 )
                 .await
                 .unwrap();
@@ -2420,7 +2424,7 @@ async fn staged_publication_preserves_atomic_visibility(
                     visible.clone(),
                     &target,
                     expected,
-                    None,
+                    WriteFence::Unfenced,
                 )
                 .await
                 .is_err()
@@ -2446,7 +2450,7 @@ async fn staged_publication_preserves_atomic_visibility(
                     .map(|id| (id, Bytes::from(vec![value, id as u8])))
                     .collect::<Vec<_>>()
                     .into(),
-                None,
+                WriteFence::Unfenced,
             )
             .await
             .unwrap();
@@ -2475,7 +2479,7 @@ async fn staged_publication_preserves_atomic_visibility(
             visible.clone(),
             KEY1,
             3,
-            None,
+            WriteFence::Unfenced,
         ),
         storage.move_if_absent(
             "test",
@@ -2485,7 +2489,7 @@ async fn staged_publication_preserves_atomic_visibility(
             visible.clone(),
             KEY1,
             3,
-            None,
+            WriteFence::Unfenced,
         ),
     );
     let first = first.unwrap();
@@ -2525,7 +2529,7 @@ async fn staged_publication_preserves_atomic_visibility(
                 visible.clone(),
                 KEY1,
                 3,
-                None,
+                WriteFence::Unfenced,
             )
             .await
             .unwrap()
@@ -2553,12 +2557,19 @@ async fn staged_publication_preserves_atomic_visibility(
                 key,
                 first_id,
                 vec![61],
-                None,
+                WriteFence::Unfenced,
             )
             .await
             .unwrap();
         storage
-            .drop_prefix("test", "archive", visible.clone(), key, first_id, None)
+            .drop_prefix(
+                "test",
+                "archive",
+                visible.clone(),
+                key,
+                first_id,
+                WriteFence::Unfenced,
+            )
             .await
             .unwrap();
         assert!(
@@ -2597,7 +2608,7 @@ async fn staged_publication_preserves_atomic_visibility(
                 &stage,
                 1,
                 vec![23],
-                None,
+                WriteFence::Unfenced,
             )
             .await
             .unwrap();
@@ -2611,7 +2622,7 @@ async fn staged_publication_preserves_atomic_visibility(
                     visible.clone(),
                     key,
                     1,
-                    None,
+                    WriteFence::Unfenced,
                 )
                 .await
                 .unwrap()
@@ -2636,7 +2647,7 @@ async fn staged_publication_preserves_atomic_visibility(
                     visible.clone(),
                     key,
                     1,
-                    None,
+                    WriteFence::Unfenced,
                 )
                 .await
                 .unwrap()
@@ -2651,7 +2662,14 @@ async fn staged_publication_preserves_atomic_visibility(
     }
     let absent = crate::fresh_owned_agent_id().storage_key();
     storage
-        .drop_prefix("test", "archive", visible.clone(), &absent, 50, None)
+        .drop_prefix(
+            "test",
+            "archive",
+            visible.clone(),
+            &absent,
+            50,
+            WriteFence::Unfenced,
+        )
         .await
         .unwrap();
     assert!(
@@ -2672,7 +2690,7 @@ async fn staged_publication_preserves_atomic_visibility(
             &race,
             1,
             vec![51],
-            None,
+            WriteFence::Unfenced,
         )
         .await
         .unwrap();
@@ -2685,7 +2703,7 @@ async fn staged_publication_preserves_atomic_visibility(
             visible.clone(),
             &ordinary_key,
             1,
-            None,
+            WriteFence::Unfenced,
         ),
         storage.append(
             "test",
@@ -2695,7 +2713,7 @@ async fn staged_publication_preserves_atomic_visibility(
             &ordinary_key,
             1,
             vec![77],
-            None,
+            WriteFence::Unfenced,
         ),
     );
     let published = published.unwrap();
@@ -2744,7 +2762,7 @@ async fn postgres_singleton_append_many_preserves_storage_contract(
                     &ns.ns,
                     key,
                     Arc::from([]),
-                    shard_epoch,
+                    shard_epoch.map_or(WriteFence::Unfenced, WriteFence::Epoch),
                 )
                 .await
                 .unwrap();
@@ -2762,7 +2780,7 @@ async fn postgres_singleton_append_many_preserves_storage_contract(
                     &ns.ns,
                     key,
                     Arc::from([(17, value.clone())]),
-                    shard_epoch,
+                    shard_epoch.map_or(WriteFence::Unfenced, WriteFence::Epoch),
                 )
                 .await
                 .unwrap();
@@ -2801,7 +2819,7 @@ async fn postgres_singleton_append_many_preserves_storage_contract(
                         &ns.ns,
                         key,
                         Arc::from([(u64::MAX, value.clone())]),
-                        shard_epoch,
+                        shard_epoch.map_or(WriteFence::Unfenced, WriteFence::Epoch),
                     )
                     .await,
                 Err(IndexedStorageError::Other(_))
@@ -2823,7 +2841,7 @@ async fn postgres_singleton_append_many_preserves_storage_contract(
                     &primary.ns,
                     key,
                     Arc::from([(17, Bytes::from_static(b"replacement"))]),
-                    shard_epoch,
+                    shard_epoch.map_or(WriteFence::Unfenced, WriteFence::Epoch),
                 )
                 .await,
             Err(IndexedStorageError::Conflict(_))
@@ -2870,7 +2888,7 @@ async fn postgres_append_many_rolls_back_across_statement_chunks(
                     &key,
                     count,
                     b"original".to_vec(),
-                    epoch,
+                    epoch.map_or(WriteFence::Unfenced, WriteFence::Epoch),
                 )
                 .await
                 .unwrap();
@@ -2880,7 +2898,15 @@ async fn postgres_append_many_rolls_back_across_statement_chunks(
                 .into();
             assert!(matches!(
                 storage
-                    .append_many("svc", "api", "entity", &ns.ns, &key, pairs, epoch)
+                    .append_many(
+                        "svc",
+                        "api",
+                        "entity",
+                        &ns.ns,
+                        &key,
+                        pairs,
+                        epoch.map_or(WriteFence::Unfenced, WriteFence::Epoch)
+                    )
                     .await,
                 Err(IndexedStorageError::Conflict(_))
             ));
@@ -2938,7 +2964,7 @@ async fn postgres_fenced_append_observes_locked_epoch_and_commit_errors(
                     key,
                     1,
                     vec![17],
-                    Some(ShardEpoch(u64::MAX)),
+                    WriteFence::Epoch(ShardEpoch(u64::MAX)),
                 )
                 .await,
             u64::MAX,
@@ -2974,7 +3000,7 @@ async fn postgres_fenced_append_observes_locked_epoch_and_commit_errors(
                     key,
                     1,
                     vec![23],
-                    Some(ShardEpoch(7)),
+                    WriteFence::Epoch(ShardEpoch(7)),
                 )
                 .await
         });
@@ -3033,7 +3059,7 @@ async fn postgres_fenced_append_observes_locked_epoch_and_commit_errors(
                 &commit_error_key,
                 1,
                 vec![31],
-                Some(ShardEpoch(7)),
+                WriteFence::Epoch(ShardEpoch(7)),
             )
             .await,
         Err(IndexedStorageError::Conflict(_))
@@ -3195,9 +3221,18 @@ async fn exists_append(
     let value1 = "value1".as_bytes().to_vec();
 
     let result1 = is.exists("svc", "api", ns.ns.clone(), key1).await.unwrap();
-    is.append("svc", "api", "entity", ns.ns.clone(), key1, 1, value1, None)
-        .await
-        .unwrap();
+    is.append(
+        "svc",
+        "api",
+        "entity",
+        ns.ns.clone(),
+        key1,
+        1,
+        value1,
+        WriteFence::Unfenced,
+    )
+    .await
+    .unwrap();
     let result2 = is.exists("svc", "api", ns.ns.clone(), key1).await.unwrap();
 
     assert_eq!(result1, false);
@@ -3225,7 +3260,7 @@ async fn namespaces_are_separate(
         key1,
         1,
         value1,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -3257,7 +3292,7 @@ async fn can_append_and_get(
         key1,
         1,
         value1.clone(),
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -3269,7 +3304,7 @@ async fn can_append_and_get(
         key1,
         2,
         value2.clone(),
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -3281,7 +3316,7 @@ async fn can_append_and_get(
         key1,
         3,
         value3.clone(),
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -3308,11 +3343,29 @@ async fn append_cannot_overwrite(
     let value1 = "value1".as_bytes().to_vec();
     let value2 = "value2".as_bytes().to_vec();
 
-    is.append("svc", "api", "entity", ns.ns.clone(), key1, 1, value1, None)
-        .await
-        .unwrap();
+    is.append(
+        "svc",
+        "api",
+        "entity",
+        ns.ns.clone(),
+        key1,
+        1,
+        value1,
+        WriteFence::Unfenced,
+    )
+    .await
+    .unwrap();
     let result1 = is
-        .append("svc", "api", "entity", ns.ns.clone(), key1, 1, value2, None)
+        .append(
+            "svc",
+            "api",
+            "entity",
+            ns.ns.clone(),
+            key1,
+            1,
+            value2,
+            WriteFence::Unfenced,
+        )
         .await;
 
     assert!(result1.is_err());
@@ -3340,7 +3393,7 @@ async fn append_can_skip(
         key1,
         4,
         value1.clone(),
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -3352,7 +3405,7 @@ async fn append_can_skip(
         key1,
         8,
         value2.clone(),
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -3380,13 +3433,31 @@ async fn length(
     let value2 = "value2".as_bytes().to_vec();
 
     let result1 = is.length("svc", "api", ns.ns.clone(), key1).await.unwrap();
-    is.append("svc", "api", "entity", ns.ns.clone(), key1, 4, value1, None)
-        .await
-        .unwrap();
+    is.append(
+        "svc",
+        "api",
+        "entity",
+        ns.ns.clone(),
+        key1,
+        4,
+        value1,
+        WriteFence::Unfenced,
+    )
+    .await
+    .unwrap();
     let result2 = is.length("svc", "api", ns.ns.clone(), key1).await.unwrap();
-    is.append("svc", "api", "entity", ns.ns.clone(), key1, 8, value2, None)
-        .await
-        .unwrap();
+    is.append(
+        "svc",
+        "api",
+        "entity",
+        ns.ns.clone(),
+        key1,
+        8,
+        value2,
+        WriteFence::Unfenced,
+    )
+    .await
+    .unwrap();
     let result3 = is.length("svc", "api", ns.ns.clone(), key1).await.unwrap();
 
     assert_eq!(result1, 0);
@@ -3436,12 +3507,30 @@ async fn scan_with_no_pattern_single_paged(
     let value1 = "value1".as_bytes().to_vec();
     let value2 = "value2".as_bytes().to_vec();
 
-    is.append("svc", "api", "entity", ns.ns.clone(), key1, 1, value1, None)
-        .await
-        .unwrap();
-    is.append("svc", "api", "entity", ns.ns.clone(), key2, 1, value2, None)
-        .await
-        .unwrap();
+    is.append(
+        "svc",
+        "api",
+        "entity",
+        ns.ns.clone(),
+        key1,
+        1,
+        value1,
+        WriteFence::Unfenced,
+    )
+    .await
+    .unwrap();
+    is.append(
+        "svc",
+        "api",
+        "entity",
+        ns.ns.clone(),
+        key2,
+        1,
+        value2,
+        WriteFence::Unfenced,
+    )
+    .await
+    .unwrap();
 
     let mut result: Vec<String> = Vec::new();
     let mut resume = None;
@@ -3487,7 +3576,7 @@ async fn scan_with_no_pattern_paginated(
         key1,
         1,
         value1.clone(),
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -3499,7 +3588,7 @@ async fn scan_with_no_pattern_paginated(
         key1,
         2,
         value2.clone(),
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -3511,7 +3600,7 @@ async fn scan_with_no_pattern_paginated(
         key2,
         1,
         value2.clone(),
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -3523,7 +3612,7 @@ async fn scan_with_no_pattern_paginated(
         key3,
         3,
         value3.clone(),
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -3628,7 +3717,7 @@ async fn scan_stable_resumes_past_deleted_keys(
             key,
             1,
             b"v".to_vec(),
-            None,
+            WriteFence::Unfenced,
         )
         .await
         .unwrap();
@@ -3640,7 +3729,7 @@ async fn scan_stable_resumes_past_deleted_keys(
             key,
             1,
             b"v".to_vec(),
-            None,
+            WriteFence::Unfenced,
         )
         .await
         .unwrap();
@@ -3743,7 +3832,7 @@ async fn multi_sqlite_scan_stable_does_not_reopen_drained_files() {
             key,
             1,
             b"v".to_vec(),
-            None,
+            WriteFence::Unfenced,
         )
         .await
         .unwrap();
@@ -3819,7 +3908,7 @@ async fn multi_sqlite_scan_stable_sees_files_created_after_a_walk() {
             &key,
             1,
             b"v".to_vec(),
-            None,
+            WriteFence::Unfenced,
         )
         .await
         .unwrap();
@@ -3875,7 +3964,7 @@ async fn last_id_matches_last_without_the_value(
             &key,
             id,
             format!("value-{id}").into_bytes(),
-            None,
+            WriteFence::Unfenced,
         )
         .await
         .unwrap();
@@ -3912,15 +4001,42 @@ async fn scan_with_prefix_pattern_single_paged(
     let value2 = "value2".as_bytes().to_vec();
     let value3 = "value3".as_bytes().to_vec();
 
-    is.append("svc", "api", "entity", ns.ns.clone(), key1, 1, value1, None)
-        .await
-        .unwrap();
-    is.append("svc", "api", "entity", ns.ns.clone(), key2, 1, value2, None)
-        .await
-        .unwrap();
-    is.append("svc", "api", "entity", ns.ns.clone(), key3, 1, value3, None)
-        .await
-        .unwrap();
+    is.append(
+        "svc",
+        "api",
+        "entity",
+        ns.ns.clone(),
+        key1,
+        1,
+        value1,
+        WriteFence::Unfenced,
+    )
+    .await
+    .unwrap();
+    is.append(
+        "svc",
+        "api",
+        "entity",
+        ns.ns.clone(),
+        key2,
+        1,
+        value2,
+        WriteFence::Unfenced,
+    )
+    .await
+    .unwrap();
+    is.append(
+        "svc",
+        "api",
+        "entity",
+        ns.ns.clone(),
+        key3,
+        1,
+        value3,
+        WriteFence::Unfenced,
+    )
+    .await
+    .unwrap();
 
     let mut result: Vec<String> = Vec::new();
     let mut resume = None;
@@ -3966,7 +4082,16 @@ async fn sql_scan_prefix_is_literal_bounded_and_deletion_safe(
     ];
     for key in keys {
         storage
-            .append("svc", "api", "entity", ns.ns.clone(), key, 1, vec![1], None)
+            .append(
+                "svc",
+                "api",
+                "entity",
+                ns.ns.clone(),
+                key,
+                1,
+                vec![1],
+                WriteFence::Unfenced,
+            )
             .await
             .unwrap();
     }
@@ -3979,7 +4104,7 @@ async fn sql_scan_prefix_is_literal_bounded_and_deletion_safe(
             "aa",
             2,
             vec![2],
-            None,
+            WriteFence::Unfenced,
         )
         .await
         .unwrap();
@@ -4328,8 +4453,7 @@ async fn postgres_rejects_noncanonical_keys_and_isolates_staged_epochs(
             "api",
             staged.clone(),
             &first,
-            Some(ShardEpoch(7)),
-            false,
+            DeleteFence::Assert(ShardEpoch(7)),
         )
         .await
         .unwrap();
@@ -4375,15 +4499,42 @@ async fn scan_with_prefix_pattern_paginated(
     let value2 = "value2".as_bytes().to_vec();
     let value3 = "value3".as_bytes().to_vec();
 
-    is.append("svc", "api", "entity", ns.ns.clone(), key1, 1, value1, None)
-        .await
-        .unwrap();
-    is.append("svc", "api", "entity", ns.ns.clone(), key2, 1, value2, None)
-        .await
-        .unwrap();
-    is.append("svc", "api", "entity", ns.ns.clone(), key3, 1, value3, None)
-        .await
-        .unwrap();
+    is.append(
+        "svc",
+        "api",
+        "entity",
+        ns.ns.clone(),
+        key1,
+        1,
+        value1,
+        WriteFence::Unfenced,
+    )
+    .await
+    .unwrap();
+    is.append(
+        "svc",
+        "api",
+        "entity",
+        ns.ns.clone(),
+        key2,
+        1,
+        value2,
+        WriteFence::Unfenced,
+    )
+    .await
+    .unwrap();
+    is.append(
+        "svc",
+        "api",
+        "entity",
+        ns.ns.clone(),
+        key3,
+        1,
+        value3,
+        WriteFence::Unfenced,
+    )
+    .await
+    .unwrap();
 
     let mut r1: Vec<String> = Vec::new();
     let mut resume = None;
@@ -4440,9 +4591,18 @@ async fn exists_append_delete(
     let value1 = "value1".as_bytes().to_vec();
 
     let result1 = is.exists("svc", "api", ns.ns.clone(), key1).await.unwrap();
-    is.append("svc", "api", "entity", ns.ns.clone(), key1, 1, value1, None)
-        .await
-        .unwrap();
+    is.append(
+        "svc",
+        "api",
+        "entity",
+        ns.ns.clone(),
+        key1,
+        1,
+        value1,
+        WriteFence::Unfenced,
+    )
+    .await
+    .unwrap();
     is.delete("svc", "api", ns.ns.clone(), key1).await.unwrap();
     let result2 = is.exists("svc", "api", ns.ns.clone(), key1).await.unwrap();
 
@@ -4471,7 +4631,7 @@ async fn delete_is_per_namespace(
         key1,
         1,
         value1,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -4524,7 +4684,7 @@ async fn first(
         key1,
         5,
         value1.clone(),
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -4536,7 +4696,7 @@ async fn first(
         key1,
         7,
         value2.clone(),
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -4575,7 +4735,7 @@ async fn last(
         key1,
         5,
         value1.clone(),
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -4587,7 +4747,7 @@ async fn last(
         key1,
         7,
         value2.clone(),
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -4626,7 +4786,7 @@ async fn closest_low(
         key1,
         5,
         value1.clone(),
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -4638,7 +4798,7 @@ async fn closest_low(
         key1,
         7,
         value2.clone(),
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -4677,7 +4837,7 @@ async fn closest_match(
         key1,
         5,
         value1.clone(),
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -4689,7 +4849,7 @@ async fn closest_match(
         key1,
         7,
         value2.clone(),
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -4728,7 +4888,7 @@ async fn closest_mid(
         key1,
         5,
         value1.clone(),
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -4740,7 +4900,7 @@ async fn closest_mid(
         key1,
         7,
         value2.clone(),
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -4771,12 +4931,30 @@ async fn closest_high(
         .closest("svc", "api", "entity", ns.ns.clone(), key1, 10)
         .await
         .unwrap();
-    is.append("svc", "api", "entity", ns.ns.clone(), key1, 5, value1, None)
-        .await
-        .unwrap();
-    is.append("svc", "api", "entity", ns.ns.clone(), key1, 7, value2, None)
-        .await
-        .unwrap();
+    is.append(
+        "svc",
+        "api",
+        "entity",
+        ns.ns.clone(),
+        key1,
+        5,
+        value1,
+        WriteFence::Unfenced,
+    )
+    .await
+    .unwrap();
+    is.append(
+        "svc",
+        "api",
+        "entity",
+        ns.ns.clone(),
+        key1,
+        7,
+        value2,
+        WriteFence::Unfenced,
+    )
+    .await
+    .unwrap();
     let result2 = is
         .closest("svc", "api", "entity", ns.ns.clone(), key1, 10)
         .await
@@ -4809,7 +4987,7 @@ async fn drop_prefix_no_match(
         key1,
         10,
         value1.clone(),
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -4821,7 +4999,7 @@ async fn drop_prefix_no_match(
         key1,
         11,
         value2.clone(),
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -4833,12 +5011,12 @@ async fn drop_prefix_no_match(
         key1,
         12,
         value3.clone(),
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
 
-    is.drop_prefix("svc", "api", ns.ns.clone(), key1, 5, None)
+    is.drop_prefix("svc", "api", ns.ns.clone(), key1, 5, WriteFence::Unfenced)
         .await
         .unwrap();
     let result = is
@@ -4872,7 +5050,7 @@ async fn drop_prefix_partial(
         key1,
         10,
         value1.clone(),
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -4884,7 +5062,7 @@ async fn drop_prefix_partial(
         key1,
         11,
         value2.clone(),
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -4896,12 +5074,12 @@ async fn drop_prefix_partial(
         key1,
         12,
         value3.clone(),
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
 
-    is.drop_prefix("svc", "api", ns.ns.clone(), key1, 10, None)
+    is.drop_prefix("svc", "api", ns.ns.clone(), key1, 10, WriteFence::Unfenced)
         .await
         .unwrap();
     let result = is
@@ -4935,7 +5113,7 @@ async fn drop_prefix_full(
         key1,
         10,
         value1,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -4947,7 +5125,7 @@ async fn drop_prefix_full(
         key1,
         11,
         value2,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -4959,12 +5137,12 @@ async fn drop_prefix_full(
         key1,
         12,
         value3,
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
 
-    is.drop_prefix("svc", "api", ns.ns.clone(), key1, 20, None)
+    is.drop_prefix("svc", "api", ns.ns.clone(), key1, 20, WriteFence::Unfenced)
         .await
         .unwrap();
     let result = is
@@ -5030,7 +5208,7 @@ async fn append_with_the_recorded_epoch_is_accepted(
             (2, Bytes::from_static(b"b")),
             (3, Bytes::from_static(b"c")),
         ]),
-        Some(ShardEpoch(7)),
+        WriteFence::Epoch(ShardEpoch(7)),
     )
     .await
     .unwrap();
@@ -5074,7 +5252,7 @@ async fn a_stale_epoch_append_is_refused_and_writes_nothing(
                 (2, Bytes::from_static(b"b")),
                 (3, Bytes::from_static(b"c")),
             ]),
-            Some(ShardEpoch(7)),
+            WriteFence::Epoch(ShardEpoch(7)),
         )
         .await;
 
@@ -5125,7 +5303,7 @@ async fn an_owner_re_opens_at_the_epoch_it_holds(
         &ns.ns,
         key,
         Arc::from([(1, Bytes::from_static(b"a"))]),
-        Some(ShardEpoch(4)),
+        WriteFence::Epoch(ShardEpoch(4)),
     )
     .await
     .unwrap();
@@ -5175,7 +5353,7 @@ async fn a_higher_epoch_takes_the_oplog_over(
             &ns.ns,
             key,
             Arc::from([(1, Bytes::from_static(b"a"))]),
-            Some(ShardEpoch(5)),
+            WriteFence::Epoch(ShardEpoch(5)),
         )
         .await
         .unwrap();
@@ -5188,7 +5366,7 @@ async fn a_higher_epoch_takes_the_oplog_over(
             &ns.ns,
             key,
             Arc::from([(2, Bytes::from_static(b"b"))]),
-            Some(ShardEpoch(4)),
+            WriteFence::Epoch(ShardEpoch(4)),
         )
         .await;
     match refused {
@@ -5236,7 +5414,7 @@ async fn an_append_ahead_of_the_recorded_epoch_is_refused(
                 (2, Bytes::from_static(b"b")),
                 (3, Bytes::from_static(b"c")),
             ]),
-            Some(ShardEpoch(6)),
+            WriteFence::Epoch(ShardEpoch(6)),
         )
         .await;
     let batch_length = is.length("svc", "api", ns.ns.clone(), key).await.unwrap();
@@ -5249,7 +5427,7 @@ async fn an_append_ahead_of_the_recorded_epoch_is_refused(
             key,
             4,
             b"d".to_vec(),
-            Some(ShardEpoch(6)),
+            WriteFence::Epoch(ShardEpoch(6)),
         )
         .await;
     let length = is.length("svc", "api", ns.ns.clone(), key).await.unwrap();
@@ -5284,7 +5462,7 @@ async fn an_append_without_a_recorded_epoch_is_refused(
             key,
             1,
             b"a".to_vec(),
-            Some(ShardEpoch(0)),
+            WriteFence::Epoch(ShardEpoch(0)),
         )
         .await;
 
@@ -5314,7 +5492,7 @@ async fn an_unfenced_append_ignores_the_recorded_epoch(
     )
     .await
     .unwrap();
-    // `None` asserts nothing: it is what the archive layers and generic callers pass.
+    // `Unfenced` asserts nothing: it is what the archive layers and generic callers pass.
     is.append(
         "svc",
         "api",
@@ -5323,7 +5501,7 @@ async fn an_unfenced_append_ignores_the_recorded_epoch(
         key,
         1,
         b"a".to_vec(),
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -5403,7 +5581,7 @@ async fn the_recorded_epoch_only_ever_climbs(
         key,
         1,
         b"a".to_vec(),
-        Some(ShardEpoch(9)),
+        WriteFence::Epoch(ShardEpoch(9)),
     )
     .await
     .unwrap();
@@ -5416,7 +5594,7 @@ async fn the_recorded_epoch_only_ever_climbs(
             key,
             2,
             b"b".to_vec(),
-            Some(ShardEpoch(8)),
+            WriteFence::Epoch(ShardEpoch(8)),
         )
         .await,
         8,
@@ -5445,11 +5623,11 @@ async fn deleting_the_recorded_epoch_fences_later_writes(
     )
     .await
     .unwrap();
-    is.delete_with_epoch("svc", "api", ns.ns.clone(), key, None, false)
+    is.delete_with_epoch("svc", "api", ns.ns.clone(), key, DeleteFence::Unfenced)
         .await
         .unwrap();
     // Idempotent: deleting again is not an error.
-    is.delete_with_epoch("svc", "api", ns.ns.clone(), key, None, false)
+    is.delete_with_epoch("svc", "api", ns.ns.clone(), key, DeleteFence::Unfenced)
         .await
         .unwrap();
 
@@ -5462,7 +5640,7 @@ async fn deleting_the_recorded_epoch_fences_later_writes(
             key,
             1,
             b"a".to_vec(),
-            Some(ShardEpoch(3)),
+            WriteFence::Epoch(ShardEpoch(3)),
         )
         .await;
 
@@ -5490,7 +5668,7 @@ async fn a_deleted_record_does_not_remember_its_epoch(
     )
     .await
     .unwrap();
-    is.delete_with_epoch("svc", "api", ns.ns.clone(), key, None, false)
+    is.delete_with_epoch("svc", "api", ns.ns.clone(), key, DeleteFence::Unfenced)
         .await
         .unwrap();
 
@@ -5516,7 +5694,7 @@ async fn a_deleted_record_does_not_remember_its_epoch(
         key,
         1,
         b"a".to_vec(),
-        Some(ShardEpoch(8)),
+        WriteFence::Epoch(ShardEpoch(8)),
     )
     .await
     .unwrap();
@@ -5538,8 +5716,16 @@ async fn append_fenced(
         .iter()
         .map(|id| (*id, Bytes::from(id.to_string())))
         .collect();
-    is.append_many("svc", "api", "entity", ns, key, Arc::from(pairs), epoch)
-        .await
+    is.append_many(
+        "svc",
+        "api",
+        "entity",
+        ns,
+        key,
+        Arc::from(pairs),
+        epoch.map_or(WriteFence::Unfenced, WriteFence::Epoch),
+    )
+    .await
 }
 
 #[test]
@@ -5567,9 +5753,15 @@ async fn the_recorded_writer_deletes_the_key_and_its_record(
         .await
         .unwrap();
 
-    is.delete_with_epoch("svc", "api", ns.ns.clone(), key, Some(ShardEpoch(5)), false)
-        .await
-        .unwrap();
+    is.delete_with_epoch(
+        "svc",
+        "api",
+        ns.ns.clone(),
+        key,
+        DeleteFence::Assert(ShardEpoch(5)),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(
         is.length("svc", "api", ns.ns.clone(), key).await.unwrap(),
@@ -5628,7 +5820,13 @@ async fn a_delete_by_a_writer_that_lost_the_key_deletes_nothing(
 
     assert_fenced(
         stale
-            .delete_with_epoch("svc", "api", ns.ns.clone(), key, Some(ShardEpoch(5)), false)
+            .delete_with_epoch(
+                "svc",
+                "api",
+                ns.ns.clone(),
+                key,
+                DeleteFence::Assert(ShardEpoch(5)),
+            )
             .await,
         5,
         Some(6),
@@ -5660,8 +5858,14 @@ async fn a_delete_asserting_an_epoch_on_a_key_without_a_record_deletes_nothing(
     append_fenced(&is, &ns.ns, key, &[1], None).await.unwrap();
 
     assert_fenced(
-        is.delete_with_epoch("svc", "api", ns.ns.clone(), key, Some(ShardEpoch(1)), false)
-            .await,
+        is.delete_with_epoch(
+            "svc",
+            "api",
+            ns.ns.clone(),
+            key,
+            DeleteFence::Assert(ShardEpoch(1)),
+        )
+        .await,
         1,
         None,
     );
@@ -5697,19 +5901,30 @@ async fn a_delete_asserting_an_epoch_on_a_key_that_is_already_gone_is_accepted(
     append_fenced(&is, &ns.ns, key, &[1, 2], Some(ShardEpoch(3)))
         .await
         .unwrap();
-    is.delete_with_epoch("svc", "api", ns.ns.clone(), key, Some(ShardEpoch(3)), false)
-        .await
-        .unwrap();
-    is.delete_with_epoch("svc", "api", ns.ns.clone(), key, Some(ShardEpoch(3)), false)
-        .await
-        .expect("a repeated delete of a key that is already gone is accepted");
+    is.delete_with_epoch(
+        "svc",
+        "api",
+        ns.ns.clone(),
+        key,
+        DeleteFence::Assert(ShardEpoch(3)),
+    )
+    .await
+    .unwrap();
+    is.delete_with_epoch(
+        "svc",
+        "api",
+        ns.ns.clone(),
+        key,
+        DeleteFence::Assert(ShardEpoch(3)),
+    )
+    .await
+    .expect("a repeated delete of a key that is already gone is accepted");
     is.delete_with_epoch(
         "svc",
         "api",
         ns.ns.clone(),
         KEY2,
-        Some(ShardEpoch(3)),
-        false,
+        DeleteFence::Assert(ShardEpoch(3)),
     )
     .await
     .expect("a delete of a key that was never written is accepted");
@@ -5751,7 +5966,7 @@ async fn an_unfenced_delete_removes_the_key_and_its_record(
 
     // Asserting nothing, so it does not matter that another writer holds the record.
     second
-        .delete_with_epoch("svc", "api", ns.ns.clone(), key, None, false)
+        .delete_with_epoch("svc", "api", ns.ns.clone(), key, DeleteFence::Unfenced)
         .await
         .unwrap();
 
@@ -5824,7 +6039,7 @@ async fn a_repeated_id_in_a_staged_batch_is_a_conflict(
         &staged,
         key,
         Arc::from([(1, Bytes::from_static(b"1")), (2, Bytes::from_static(b"2"))]),
-        None,
+        WriteFence::Unfenced,
     )
     .await
     .unwrap();
@@ -5839,7 +6054,7 @@ async fn a_repeated_id_in_a_staged_batch_is_a_conflict(
             &staged,
             key,
             Arc::from([(2, Bytes::from_static(b"2")), (3, Bytes::from_static(b"3"))]),
-            None,
+            WriteFence::Unfenced,
         )
         .await
     {
@@ -5890,7 +6105,7 @@ async fn a_held_index_in_the_blob_manifest_is_a_conflict(
                 &key,
                 1,
                 b"again".to_vec(),
-                epoch,
+                epoch.map_or(WriteFence::Unfenced, WriteFence::Epoch),
             )
             .await;
         assert!(
@@ -5941,7 +6156,7 @@ async fn a_failed_batch_leaves_no_partial_write(
         &ns.ns,
         key,
         Arc::from([(1, Bytes::from_static(b"a")), (2, Bytes::from_static(b"b"))]),
-        Some(ShardEpoch(1)),
+        WriteFence::Epoch(ShardEpoch(1)),
     )
     .await
     .unwrap();
@@ -5959,7 +6174,7 @@ async fn a_failed_batch_leaves_no_partial_write(
                 (1, Bytes::from_static(b"dup")),
                 (4, Bytes::from_static(b"d")),
             ]),
-            Some(ShardEpoch(1)),
+            WriteFence::Epoch(ShardEpoch(1)),
         )
         .await;
 
@@ -5988,7 +6203,7 @@ async fn append_three_fenced(
             (2, Bytes::from_static(b"b")),
             (3, Bytes::from_static(b"c")),
         ]),
-        Some(ShardEpoch(epoch)),
+        WriteFence::Epoch(ShardEpoch(epoch)),
     )
     .await
     .unwrap();
@@ -6017,9 +6232,16 @@ async fn a_trim_with_the_recorded_epoch_removes_the_prefix(
     .unwrap();
     append_three_fenced(&is, ns, key, 7).await;
 
-    is.drop_prefix("svc", "api", ns.ns.clone(), key, 1, Some(ShardEpoch(7)))
-        .await
-        .unwrap();
+    is.drop_prefix(
+        "svc",
+        "api",
+        ns.ns.clone(),
+        key,
+        1,
+        WriteFence::Epoch(ShardEpoch(7)),
+    )
+    .await
+    .unwrap();
 
     let survivors = is
         .read("svc", "api", "entity", ns.ns.clone(), key, 1, 100)
@@ -6067,7 +6289,14 @@ async fn a_stale_epoch_trim_is_refused_and_removes_nothing(
     .unwrap();
 
     let result = is
-        .drop_prefix("svc", "api", ns.ns.clone(), key, 3, Some(ShardEpoch(7)))
+        .drop_prefix(
+            "svc",
+            "api",
+            ns.ns.clone(),
+            key,
+            3,
+            WriteFence::Epoch(ShardEpoch(7)),
+        )
         .await;
 
     assert_fenced(result, 7, Some(8));
@@ -6097,14 +6326,21 @@ async fn a_trim_asserting_an_epoch_on_a_key_without_a_record_is_refused(
             key,
             id,
             value.to_vec(),
-            None,
+            WriteFence::Unfenced,
         )
         .await
         .unwrap();
     }
 
     let result = is
-        .drop_prefix("svc", "api", ns.ns.clone(), key, 3, Some(ShardEpoch(7)))
+        .drop_prefix(
+            "svc",
+            "api",
+            ns.ns.clone(),
+            key,
+            3,
+            WriteFence::Epoch(ShardEpoch(7)),
+        )
         .await;
 
     assert_fenced(result, 7, None);
@@ -6137,7 +6373,7 @@ async fn an_unfenced_trim_ignores_the_recorded_epoch(
     .unwrap();
     append_three_fenced(&is, ns, key, 8).await;
 
-    is.drop_prefix("svc", "api", ns.ns.clone(), key, 1, None)
+    is.drop_prefix("svc", "api", ns.ns.clone(), key, 1, WriteFence::Unfenced)
         .await
         .unwrap();
 
@@ -6169,12 +6405,25 @@ async fn deleting_an_emptied_key_keeps_its_recorded_epoch(
     .await
     .unwrap();
     append_three_fenced(&is, ns, key, 7).await;
-    is.drop_prefix("svc", "api", ns.ns.clone(), key, 3, Some(ShardEpoch(7)))
-        .await
-        .unwrap();
+    is.drop_prefix(
+        "svc",
+        "api",
+        ns.ns.clone(),
+        key,
+        3,
+        WriteFence::Epoch(ShardEpoch(7)),
+    )
+    .await
+    .unwrap();
 
     let deleted = is
-        .delete_empty_with_epoch("svc", "api", ns.ns.clone(), key, Some(ShardEpoch(7)))
+        .delete_empty_with_epoch(
+            "svc",
+            "api",
+            ns.ns.clone(),
+            key,
+            WriteFence::Epoch(ShardEpoch(7)),
+        )
         .await
         .unwrap();
     assert!(deleted, "an emptied key is deleted");
@@ -6189,7 +6438,7 @@ async fn deleting_an_emptied_key_keeps_its_recorded_epoch(
         key,
         4,
         b"d".to_vec(),
-        Some(ShardEpoch(7)),
+        WriteFence::Epoch(ShardEpoch(7)),
     )
     .await
     .unwrap();
@@ -6202,7 +6451,7 @@ async fn deleting_an_emptied_key_keeps_its_recorded_epoch(
             key,
             5,
             b"e".to_vec(),
-            Some(ShardEpoch(6)),
+            WriteFence::Epoch(ShardEpoch(6)),
         )
         .await;
     assert_fenced(stale, 6, Some(7));
@@ -6232,7 +6481,13 @@ async fn a_key_that_still_holds_entries_is_not_deleted(
     append_three_fenced(&is, ns, key, 7).await;
 
     let deleted = is
-        .delete_empty_with_epoch("svc", "api", ns.ns.clone(), key, Some(ShardEpoch(7)))
+        .delete_empty_with_epoch(
+            "svc",
+            "api",
+            ns.ns.clone(),
+            key,
+            WriteFence::Epoch(ShardEpoch(7)),
+        )
         .await
         .unwrap();
 
@@ -6265,9 +6520,16 @@ async fn a_stale_epoch_delete_of_an_emptied_key_deletes_nothing(
     .await
     .unwrap();
     append_three_fenced(&is, ns, key, 7).await;
-    is.drop_prefix("svc", "api", ns.ns.clone(), key, 3, Some(ShardEpoch(7)))
-        .await
-        .unwrap();
+    is.drop_prefix(
+        "svc",
+        "api",
+        ns.ns.clone(),
+        key,
+        3,
+        WriteFence::Epoch(ShardEpoch(7)),
+    )
+    .await
+    .unwrap();
     is.set_key_epoch(
         "svc",
         "api",
@@ -6281,7 +6543,13 @@ async fn a_stale_epoch_delete_of_an_emptied_key_deletes_nothing(
     .unwrap();
 
     let result = is
-        .delete_empty_with_epoch("svc", "api", ns.ns.clone(), key, Some(ShardEpoch(7)))
+        .delete_empty_with_epoch(
+            "svc",
+            "api",
+            ns.ns.clone(),
+            key,
+            WriteFence::Epoch(ShardEpoch(7)),
+        )
         .await;
 
     assert_fenced(result.map(|_| ()), 7, Some(8));
@@ -6411,8 +6679,7 @@ async fn the_blob_manifest_is_fenced_apart_from_the_compressed_level(
         "api",
         manifest.clone(),
         &key,
-        Some(ShardEpoch(6)),
-        false,
+        DeleteFence::Assert(ShardEpoch(6)),
     )
     .await
     .unwrap();
@@ -6550,7 +6817,16 @@ async fn indexed_delete_agent_removes_all_namespaces_and_preserves_other_keys(
             }
 
             storage
-                .delete_agent("test", "delete", &state, Some(ShardEpoch(7)), retain)
+                .delete_agent(
+                    "test",
+                    "delete",
+                    &state,
+                    if retain {
+                        DeleteFence::RetainFence(ShardEpoch(7))
+                    } else {
+                        DeleteFence::Assert(ShardEpoch(7))
+                    },
+                )
                 .await
                 .unwrap();
 
@@ -6680,7 +6956,16 @@ async fn indexed_delete_agent_refuses_higher_epochs_in_any_mode_or_namespace(
 
                 assert_fenced(
                     storage
-                        .delete_agent("test", "refuse", &state, Some(ShardEpoch(7)), retain)
+                        .delete_agent(
+                            "test",
+                            "refuse",
+                            &state,
+                            if retain {
+                                DeleteFence::RetainFence(ShardEpoch(7))
+                            } else {
+                                DeleteFence::Assert(ShardEpoch(7))
+                            },
+                        )
                         .await,
                     7,
                     Some(8),
@@ -6718,7 +7003,7 @@ async fn indexed_delete_agent_refuses_higher_epochs_in_any_mode_or_namespace(
                 );
                 // Unconditional deletion ignores the higher generation and removes its fence too.
                 storage
-                    .delete_agent("test", "unconditional", &state, None, false)
+                    .delete_agent("test", "unconditional", &state, DeleteFence::Unfenced)
                     .await
                     .unwrap();
                 assert!(
@@ -6778,8 +7063,11 @@ async fn indexed_delete_agent_requires_exact_fence_even_on_empty_retries(
                             "test",
                             "wrong_fence",
                             &state,
-                            Some(ShardEpoch(expected)),
-                            retain,
+                            if retain {
+                                DeleteFence::RetainFence(ShardEpoch(expected))
+                            } else {
+                                DeleteFence::Assert(ShardEpoch(expected))
+                            },
                         )
                         .await,
                     expected,
@@ -6789,7 +7077,12 @@ async fn indexed_delete_agent_requires_exact_fence_even_on_empty_retries(
         }
         for _ in 0..2 {
             storage
-                .delete_agent("test", "retain_retry", &state, Some(ShardEpoch(7)), true)
+                .delete_agent(
+                    "test",
+                    "retain_retry",
+                    &state,
+                    DeleteFence::RetainFence(ShardEpoch(7)),
+                )
                 .await
                 .unwrap();
         }
@@ -6809,7 +7102,16 @@ async fn indexed_delete_agent_requires_exact_fence_even_on_empty_retries(
         for retain in [false, true] {
             assert_fenced(
                 storage
-                    .delete_agent("test", "missing_retry", &state, Some(ShardEpoch(7)), retain)
+                    .delete_agent(
+                        "test",
+                        "missing_retry",
+                        &state,
+                        if retain {
+                            DeleteFence::RetainFence(ShardEpoch(7))
+                        } else {
+                            DeleteFence::Assert(ShardEpoch(7))
+                        },
+                    )
                     .await,
                 7,
                 None,
@@ -6828,14 +7130,8 @@ async fn indexed_delete_agent_requires_exact_fence_even_on_empty_retries(
                 None,
             );
         }
-        assert!(matches!(
-            storage
-                .delete_agent("test", "no_assertion", &state, None, true)
-                .await,
-            Err(IndexedStorageError::Other(_))
-        ));
         storage
-            .delete_agent("test", "empty_unconditional", &state, None, false)
+            .delete_agent("test", "empty_unconditional", &state, DeleteFence::Unfenced)
             .await
             .unwrap();
         storage
@@ -6851,12 +7147,22 @@ async fn indexed_delete_agent_requires_exact_fence_even_on_empty_retries(
             .await
             .unwrap();
         storage
-            .delete_agent("test", "remove_fence", &state, Some(ShardEpoch(9)), false)
+            .delete_agent(
+                "test",
+                "remove_fence",
+                &state,
+                DeleteFence::Assert(ShardEpoch(9)),
+            )
             .await
             .unwrap();
         assert_fenced(
             storage
-                .delete_agent("test", "removed_retry", &state, Some(ShardEpoch(9)), false)
+                .delete_agent(
+                    "test",
+                    "removed_retry",
+                    &state,
+                    DeleteFence::Assert(ShardEpoch(9)),
+                )
                 .await,
             9,
             None,
@@ -7269,7 +7575,7 @@ async fn seed_sealed_index(
                 &state.manifest_namespace(*level),
                 &key,
                 entries.clone(),
-                Some(ShardEpoch(epoch)),
+                WriteFence::Epoch(ShardEpoch(epoch)),
             )
             .await
             .unwrap();
@@ -7669,7 +7975,7 @@ async fn indexed_agent_observation_tracks_read_generations(
                 &key,
                 0,
                 vec![1, 2, 3],
-                None,
+                WriteFence::Unfenced,
             )
             .await
             .unwrap();
@@ -7738,7 +8044,7 @@ async fn indexed_agent_transitions_round_trip_and_lost_reply_retries(
                 &stage_key,
                 1,
                 vec![71],
-                None,
+                WriteFence::Unfenced,
             )
             .await
             .unwrap();
@@ -7777,7 +8083,7 @@ async fn indexed_agent_transitions_round_trip_and_lost_reply_retries(
                         &key,
                         45,
                         vec![99],
-                        Some(ShardEpoch(6)),
+                        WriteFence::Epoch(ShardEpoch(6)),
                     )
                     .await,
                 6,
@@ -7799,7 +8105,7 @@ async fn indexed_agent_transitions_round_trip_and_lost_reply_retries(
                 &stage_key,
                 2,
                 vec![99],
-                None,
+                WriteFence::Unfenced,
             )
             .await
             .unwrap();
@@ -7986,7 +8292,7 @@ async fn indexed_agent_transitions_round_trip_and_lost_reply_retries(
                     &key,
                     1,
                     vec![1],
-                    Some(ShardEpoch(8)),
+                    WriteFence::Epoch(ShardEpoch(8)),
                 )
                 .await,
             8,
@@ -8090,8 +8396,7 @@ async fn indexed_agent_transitions_refuse_without_removing_history(
                 "remove_other_epoch",
                 opposite.clone(),
                 &key,
-                Some(ShardEpoch(9)),
-                false,
+                DeleteFence::Assert(ShardEpoch(9)),
             )
             .await
             .unwrap();
@@ -8104,7 +8409,7 @@ async fn indexed_agent_transitions_refuse_without_removing_history(
                 &key,
                 3,
                 vec![19],
-                None,
+                WriteFence::Unfenced,
             )
             .await
             .unwrap();
@@ -8194,7 +8499,7 @@ async fn indexed_unseal_requires_exact_correct_mode_fence_before_presence_or_res
                             &key,
                             1,
                             vec![91],
-                            None,
+                            WriteFence::Unfenced,
                         )
                         .await
                         .unwrap();
@@ -8260,7 +8565,7 @@ async fn indexed_unseal_requires_exact_correct_mode_fence_before_presence_or_res
                         &key,
                         99,
                         vec![92],
-                        Some(ShardEpoch(6)),
+                        WriteFence::Epoch(ShardEpoch(6)),
                     )
                     .await;
                 if actual == Some(6) {
@@ -8314,8 +8619,7 @@ async fn indexed_unseal_restores_over_retained_bare_epochs(
                             "retain_bare",
                             namespace.clone(),
                             &key,
-                            Some(retained),
-                            true,
+                            DeleteFence::RetainFence(retained),
                         )
                         .await
                         .unwrap();
@@ -8468,8 +8772,7 @@ async fn postgres_unseal_updates_locked_epochs_and_aborts_missing_row_conflicts(
             "retain",
             state.primary_namespace(),
             &key,
-            Some(ShardEpoch(6)),
-            true,
+            DeleteFence::RetainFence(ShardEpoch(6)),
         )
         .await
         .unwrap();
@@ -8507,8 +8810,7 @@ async fn postgres_unseal_updates_locked_epochs_and_aborts_missing_row_conflicts(
             "retain_for_conflict",
             state.primary_namespace(),
             &key,
-            Some(ShardEpoch(6)),
-            true,
+            DeleteFence::RetainFence(ShardEpoch(6)),
         )
         .await
         .unwrap();
@@ -8579,7 +8881,7 @@ async fn indexed_agent_transitions_retained_deletion_and_conditional_collection(
             &key,
             1,
             vec![81],
-            Some(ShardEpoch(12)),
+            WriteFence::Epoch(ShardEpoch(12)),
         )
         .await
         .unwrap();
@@ -8589,8 +8891,7 @@ async fn indexed_agent_transitions_retained_deletion_and_conditional_collection(
             "delete",
             state.primary_namespace(),
             &key,
-            Some(ShardEpoch(12)),
-            true,
+            DeleteFence::RetainFence(ShardEpoch(12)),
         )
         .await
         .unwrap();
@@ -8617,8 +8918,7 @@ async fn indexed_agent_transitions_retained_deletion_and_conditional_collection(
             "delete_retry",
             state.primary_namespace(),
             &key,
-            Some(ShardEpoch(12)),
-            true,
+            DeleteFence::RetainFence(ShardEpoch(12)),
         )
         .await
         .unwrap();
@@ -8632,7 +8932,7 @@ async fn indexed_agent_transitions_retained_deletion_and_conditional_collection(
                 &key,
                 1,
                 vec![82],
-                Some(ShardEpoch(11)),
+                WriteFence::Epoch(ShardEpoch(11)),
             )
             .await,
         11,
@@ -8685,7 +8985,7 @@ async fn indexed_agent_transitions_retained_deletion_and_conditional_collection(
                     &key,
                     1,
                     vec![83],
-                    Some(ShardEpoch(12)),
+                    WriteFence::Epoch(ShardEpoch(12)),
                 )
                 .await,
             12,
@@ -8824,7 +9124,7 @@ async fn postgres_agent_lookup_plans_use_primary_key_for_present_and_absent_rows
                 .unwrap()
         );
         storage
-            .delete_agent("test", "whole_agent_cleanup", &state, None, false)
+            .delete_agent("test", "whole_agent_cleanup", &state, DeleteFence::Unfenced)
             .await
             .unwrap();
         let (remaining,): (i64,) = sqlx::query_as(
@@ -8984,7 +9284,7 @@ async fn postgres_stage_publication_commit_wins_discard_waiting_on_source_lock()
                 target,
                 &target_key,
                 1,
-                None,
+                WriteFence::Unfenced,
             )
             .await
     });
@@ -9064,7 +9364,7 @@ async fn postgres_agent_transitions_serialize_fenced_writes_without_blocking_oth
                 &append_key,
                 2,
                 vec![42],
-                Some(ShardEpoch(6)),
+                WriteFence::Epoch(ShardEpoch(6)),
             )
             .await
     });
@@ -9113,7 +9413,7 @@ async fn postgres_agent_transitions_serialize_fenced_writes_without_blocking_oth
             state.primary_namespace(),
             &key,
             2,
-            Some(ShardEpoch(6)),
+            WriteFence::Epoch(ShardEpoch(6)),
         )
         .await
         .unwrap();
@@ -9145,7 +9445,7 @@ async fn postgres_agent_transitions_serialize_fenced_writes_without_blocking_oth
                 &append_key,
                 2,
                 vec![43],
-                Some(ShardEpoch(6)),
+                WriteFence::Epoch(ShardEpoch(6)),
             )
             .await
     });

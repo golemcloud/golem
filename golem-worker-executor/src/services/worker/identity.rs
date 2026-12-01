@@ -192,16 +192,16 @@ impl DefaultWorkerService {
         if !matches!(&create_entry, OplogEntry::Create { parameters, .. }
             if parameters.agent_id == owned_agent_id.agent_id
                 && parameters.environment_id == owned_agent_id.environment_id
-                && parameters.agent_mode == record.agent_mode
-                && AgentFingerprint(parameters.instance_id) == record.fingerprint)
+                && parameters.agent_mode == record.metadata.agent_mode
+                && AgentFingerprint(parameters.instance_id) == record.metadata.fingerprint)
         {
             return Err(WorkerExecutorError::runtime(format!(
                 "agent {owned_agent_id} has a seal without a matching initial Create entry"
             )));
         }
         Ok(Some(ResolvedAgentIdentity {
-            agent_mode: record.agent_mode,
-            fingerprint: record.fingerprint,
+            agent_mode: record.metadata.agent_mode,
+            fingerprint: record.metadata.fingerprint,
             create_entry,
         }))
     }

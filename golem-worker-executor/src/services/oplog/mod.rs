@@ -151,8 +151,8 @@ pub use extensions::{
 };
 pub(crate) use open::OplogOpenPurpose;
 pub use open::{
-    OpenOplogs, OplogCloseCompletion, OplogConstructor, OplogLifecycleGuard, OplogShutdownHandle,
-    PinnedReusableOplog,
+    OpenContext, OpenOplogs, OplogCloseCompletion, OplogConstructor, OplogLifecycleGuard,
+    OplogShutdownHandle, PinnedReusableOplog,
 };
 pub use payload::{
     DurableStreamBatchBuilder, DurableStreamOplogRecord, IndexedReservedStartBuilder,
@@ -225,6 +225,12 @@ pub enum ArchiveWait {
     Queued,
     /// Holds the agent's oplog lifecycle lock until the transfer finishes.
     Finished,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeletionOutcome {
+    Completed,
+    DeleteIndexed { epoch: Option<ShardEpoch> },
 }
 
 #[derive(Debug)]
@@ -367,6 +373,7 @@ pub trait OplogService: Debug + Send + Sync {
     async fn create(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
+        context: &mut OpenContext,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         initial_entry: OplogEntry,
@@ -384,6 +391,7 @@ pub trait OplogService: Debug + Send + Sync {
     async fn create_fresh(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
+        context: &mut OpenContext,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         initial_entry: OplogEntry,
@@ -405,6 +413,7 @@ pub trait OplogService: Debug + Send + Sync {
     async fn open(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
+        context: &mut OpenContext,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         last_oplog_index: Option<OplogIndex>,

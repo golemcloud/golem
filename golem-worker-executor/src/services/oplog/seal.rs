@@ -44,14 +44,24 @@ enum ReadOwnership {
     Reusable(super::PinnedReusableOplog),
 }
 
+#[derive(Default)]
+struct PresentReadSelection {
+    identity: OnceLock<Option<AgentFingerprint>>,
+    moved: tokio::sync::OnceCell<Option<Box<SealRecord>>>,
+}
+
+enum ReadSelection {
+    Present(PresentReadSelection),
+    Sealed(Box<SealRecord>),
+    Absent,
+}
+
 /// A selected authority for one cold construction attempt. Never retained by a live oplog.
 pub struct OplogReadAttempt {
     pub(super) id: OwnedAgentId,
     pub(super) mode: Option<AgentMode>,
     pub observation: Arc<AgentObservationSink>,
-    source: tokio::sync::OnceCell<AgentSealState>,
-    moved: tokio::sync::OnceCell<Option<Box<SealRecord>>>,
-    identity: OnceLock<Option<AgentFingerprint>>,
+    source: tokio::sync::OnceCell<ReadSelection>,
     pub(super) frozen_read_failed: std::sync::atomic::AtomicBool,
     creation: bool,
     ownership: ReadOwnership,
@@ -161,8 +171,10 @@ impl OplogReadAttempt {
         }
         Ok(self
             .record()
-            .filter(|record| record.agent_mode == mode)
-            .map_or(OplogIndex::NONE, |record| record.last_index))
+            .filter(|record| record.metadata.agent_mode == mode)
+            .map_or(OplogIndex::NONE, |record| {
+                record.metadata.last_known_status.oplog_idx
+            }))
     }
 
     pub async fn read_source(
@@ -197,7 +209,10 @@ impl OplogReadAttempt {
                 return result;
             }
         }
-        let Some(record) = self.record().filter(|record| record.agent_mode == mode) else {
+        let Some(record) = self
+            .record()
+            .filter(|record| record.metadata.agent_mode == mode)
+        else {
             return Ok(BTreeMap::new());
         };
         let seal = service
@@ -263,17 +278,17 @@ impl OplogReadAttempt {
 
     pub fn record(&self) -> Option<&SealRecord> {
         match self.source.get() {
-            Some(AgentSealState::Sealed(record)) => Some(record),
+            Some(ReadSelection::Sealed(record)) => Some(record),
             _ => None,
         }
     }
 
     pub fn is_absent(&self) -> bool {
-        matches!(self.source.get(), Some(AgentSealState::Absent))
+        matches!(self.source.get(), Some(ReadSelection::Absent))
     }
 
     pub fn is_present(&self) -> bool {
-        matches!(self.source.get(), Some(AgentSealState::Present))
+        matches!(self.source.get(), Some(ReadSelection::Present(_)))
     }
 
     pub fn is_selected(&self) -> bool {
@@ -281,7 +296,9 @@ impl OplogReadAttempt {
     }
 
     pub fn pin_identity(&self, fingerprint: Option<AgentFingerprint>) {
-        let _ = self.identity.set(fingerprint);
+        if let Some(ReadSelection::Present(present)) = self.source.get() {
+            let _ = present.identity.set(fingerprint);
+        }
     }
 
     async fn select(
@@ -305,7 +322,7 @@ impl OplogReadAttempt {
             self.source
                 .get_or_try_init(|| async {
                     if observation.has_data {
-                        return Ok(AgentSealState::Present);
+                        return Ok(ReadSelection::Present(PresentReadSelection::default()));
                     }
                     if self.reusable().is_some() {
                         return Err(OplogArchiveError::Unavailable(
@@ -330,7 +347,7 @@ impl OplogReadAttempt {
                             "Oplog authority changed during selection".into(),
                         ));
                     }
-                    Ok(record?.map_or(AgentSealState::Absent, AgentSealState::Sealed))
+                    Ok(record?.map_or(ReadSelection::Absent, ReadSelection::Sealed))
                 })
                 .await
                 .map(|_| ())
@@ -363,12 +380,9 @@ pub(crate) type SealManifest = BTreeMap<usize, BTreeMap<OplogIndex, BlobChunkRef
 pub struct SealRecord {
     pub writer_nonce: Uuid,
     pub writer_epoch: ShardEpoch,
-    pub fingerprint: AgentFingerprint,
-    pub agent_mode: AgentMode,
     pub(crate) manifest: SealManifest,
-    /// Includes the status folded at `last_index`.
+    /// Includes the status folded through its `oplog_idx`.
     pub metadata: AgentMetadata,
-    pub last_index: OplogIndex,
     pub completed_promises: BTreeMap<OplogIndex, Vec<u8>>,
     /// Only ephemeral agents move pending promises out of PostgreSQL.
     pub pending_promises: BTreeSet<OplogIndex>,
@@ -623,13 +637,11 @@ pub(crate) async fn read_record(
             let mut body: SealRecord =
                 decode(&bytes).map_err(|error| corrupt(error.to_string()))?;
             if body.writer_epoch != listed.key.epoch
-                || body.fingerprint != listed.key.fingerprint
-                || body.agent_mode != mode
+                || body.metadata.fingerprint != listed.key.fingerprint
+                || body.metadata.agent_mode != mode
                 || body.metadata.owned_agent_id() != *owned_agent_id
-                || body.metadata.fingerprint != body.fingerprint
-                || body.metadata.agent_mode != body.agent_mode
-                || body.metadata.last_known_status.oplog_idx != body.last_index
-                || (body.agent_mode == AgentMode::Durable && !body.pending_promises.is_empty())
+                || (body.metadata.agent_mode == AgentMode::Durable
+                    && !body.pending_promises.is_empty())
                 || body
                     .pending_promises
                     .iter()
@@ -639,7 +651,7 @@ pub(crate) async fn read_record(
                     "body identity or snapshot does not match key".into(),
                 ));
             }
-            body.metadata.last_known_status.agent_mode = body.agent_mode;
+            body.metadata.last_known_status.agent_mode = body.metadata.agent_mode;
             Ok(SealRecordBody::Sealed(Box::new(body)))
         }
     }

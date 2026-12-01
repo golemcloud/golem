@@ -309,11 +309,8 @@ fn record(owned: &OwnedAgentId) -> SealRecord {
     SealRecord {
         writer_nonce: Uuid::new_v4(),
         writer_epoch: ShardEpoch(6),
-        fingerprint: metadata.fingerprint,
-        agent_mode: AgentMode::Durable,
         manifest: BTreeMap::new(),
         metadata,
-        last_index: OplogIndex::from_u64(9),
         completed_promises: BTreeMap::from([(OplogIndex::from_u64(3), vec![4, 2, 7])]),
         pending_promises: BTreeSet::new(),
         rejected_periodic_snapshots: BTreeSet::from([
@@ -330,7 +327,7 @@ async fn record_listing_ignores_malformed_keys_and_decodes_the_selected_body() {
     let body = record(&owned);
     let ns = seal_namespace(&owned, AgentMode::Durable);
     let old = SealRecordKey {
-        fingerprint: body.fingerprint,
+        fingerprint: body.metadata.fingerprint,
         ..sealed(6, 0, u64::MAX)
     };
     storage
@@ -388,7 +385,7 @@ async fn record_listing_ignores_malformed_keys_and_decodes_the_selected_body() {
     let tombstone = DeletionRecord {
         writer_nonce: Uuid::new_v4(),
         writer_epoch: ShardEpoch(6),
-        fingerprint: body.fingerprint,
+        fingerprint: body.metadata.fingerprint,
     };
     storage
         .with("test", "put")
@@ -425,29 +422,21 @@ async fn record_body_identity_and_snapshot_must_match_the_key() {
     let owned = OwnedAgentId::new(EnvironmentId::new(), &deleted(0, 0, u64::MAX).agent_id);
     let original = record(&owned);
     let key = SealRecordKey {
-        fingerprint: original.fingerprint,
+        fingerprint: original.metadata.fingerprint,
         ..sealed(6, 0, u64::MAX)
     };
-    for variant in 0..7 {
+    for variant in 0..5 {
         let mut body = original.clone();
         match variant {
             0 => body.writer_epoch = ShardEpoch(5),
-            1 => body.fingerprint = AgentFingerprint::new(),
-            2 => body.last_index = OplogIndex::from_u64(8),
+            1 => body.metadata.fingerprint = AgentFingerprint::new(),
+            2 => body.metadata.agent_id = AgentId::from_parts(7, 24),
             3 => body
                 .pending_promises
                 .insert(OplogIndex::from_u64(4))
                 .then_some(())
                 .unwrap(),
-            4 => body.metadata.agent_mode = AgentMode::Ephemeral,
-            5 => {
-                body.agent_mode = AgentMode::Ephemeral;
-                body.metadata.agent_mode = AgentMode::Ephemeral;
-            }
-            _ => {
-                body.fingerprint = AgentFingerprint::new();
-                body.metadata.fingerprint = body.fingerprint;
-            }
+            _ => body.metadata.agent_mode = AgentMode::Ephemeral,
         }
         storage
             .with("test", "put")
@@ -534,7 +523,7 @@ async fn put_chunk(
     let object = format!(
         "chunks/{}/{}/{last}-{}",
         owned.agent_id,
-        body.fingerprint.0,
+        body.metadata.fingerprint.0,
         Uuid::new_v4()
     );
     let chunk =
@@ -546,7 +535,7 @@ async fn put_chunk(
             BlobStorageNamespace::CompressedOplog {
                 environment_id: owned.environment_id(),
                 type_tag: owned.agent_id.type_tag(),
-                agent_mode: body.agent_mode,
+                agent_mode: body.metadata.agent_mode,
                 level,
             },
             Path::new(&object),
@@ -591,13 +580,12 @@ async fn ephemeral_record_restores_status_mode_and_pending_promises() {
     let storage = InMemoryBlobStorage::new();
     let owned = OwnedAgentId::new(EnvironmentId::new(), &sealed(0, 0, 0).agent_id);
     let mut body = record(&owned);
-    body.agent_mode = AgentMode::Ephemeral;
     body.metadata.agent_mode = AgentMode::Ephemeral;
     body.metadata.last_known_status.agent_mode = AgentMode::Ephemeral;
     body.pending_promises.insert(OplogIndex::from_u64(5));
     put_chunk(&storage, &owned, &mut body, 2, 1, 9).await;
     let key = SealRecordKey {
-        fingerprint: body.fingerprint,
+        fingerprint: body.metadata.fingerprint,
         ..sealed(6, 0, u64::MAX)
     };
     storage
@@ -696,7 +684,7 @@ async fn frozen_manifest_reads_exact_ranges_across_chunks_and_levels() {
             BlobStorageNamespace::CompressedOplog {
                 environment_id: owned.environment_id(),
                 type_tag: owned.agent_id.type_tag(),
-                agent_mode: body.agent_mode,
+                agent_mode: body.metadata.agent_mode,
                 level: 1,
             },
             Path::new(object),
@@ -721,7 +709,12 @@ async fn frozen_manifest_preserves_resident_reads_of_retained_overlapping_chunks
     let owned = OwnedAgentId::new(EnvironmentId::new(), &sealed(0, 0, 0).agent_id);
     let mut body = record(&owned);
     let archive = service
-        .open(&owned, body.agent_mode, None, body.fingerprint)
+        .open(
+            &owned,
+            body.metadata.agent_mode,
+            None,
+            body.metadata.fingerprint,
+        )
         .await
         .unwrap();
     let entries: Vec<_> = (1..=9)
@@ -739,7 +732,7 @@ async fn frozen_manifest_preserves_resident_reads_of_retained_overlapping_chunks
     body.manifest.insert(
         2,
         service
-            .manifest_snapshot(&owned, body.agent_mode)
+            .manifest_snapshot(&owned, body.metadata.agent_mode)
             .await
             .unwrap(),
     );
@@ -758,7 +751,7 @@ async fn frozen_manifest_preserves_resident_reads_of_retained_overlapping_chunks
                 service
                     .read_source(
                         &owned,
-                        body.agent_mode,
+                        body.metadata.agent_mode,
                         OplogIndex::from_u64(start),
                         end - start + 1
                     )
@@ -774,7 +767,7 @@ async fn frozen_manifest_preserves_resident_reads_of_retained_overlapping_chunks
             BlobStorageNamespace::CompressedOplog {
                 environment_id: owned.environment_id(),
                 type_tag: owned.agent_id.type_tag(),
-                agent_mode: body.agent_mode,
+                agent_mode: body.metadata.agent_mode,
                 level: 2,
             },
             Path::new(old),
@@ -796,7 +789,6 @@ async fn frozen_manifest_all_subranges_across_overlapping_tiers() {
         let storage = InMemoryBlobStorage::new();
         let owned = OwnedAgentId::new(EnvironmentId::new(), &sealed(0, 0, 0).agent_id);
         let mut body = record(&owned);
-        body.agent_mode = mode;
         body.metadata.agent_mode = mode;
         let mut expected = BTreeMap::new();
         for (level, first, last) in [
@@ -832,11 +824,10 @@ async fn ephemeral_pending_completed_promise_collision_is_rejected() {
     let storage = InMemoryBlobStorage::new();
     let owned = OwnedAgentId::new(EnvironmentId::new(), &sealed(0, 0, 0).agent_id);
     let mut body = record(&owned);
-    body.agent_mode = AgentMode::Ephemeral;
     body.metadata.agent_mode = AgentMode::Ephemeral;
     body.pending_promises.insert(OplogIndex::from_u64(3));
     let key = SealRecordKey {
-        fingerprint: body.fingerprint,
+        fingerprint: body.metadata.fingerprint,
         ..sealed(6, 0, u64::MAX)
     };
     storage
@@ -885,7 +876,12 @@ async fn frozen_manifest_resident_parity_for_nested_chunks_and_gaps() {
         let owned = OwnedAgentId::new(EnvironmentId::new(), &sealed(0, 0, 0).agent_id);
         let mut body = record(&owned);
         let archive = service
-            .open(&owned, body.agent_mode, None, body.fingerprint)
+            .open(
+                &owned,
+                body.metadata.agent_mode,
+                None,
+                body.metadata.fingerprint,
+            )
             .await
             .unwrap();
         for &(first, last) in &ranges {
@@ -904,7 +900,7 @@ async fn frozen_manifest_resident_parity_for_nested_chunks_and_gaps() {
         body.manifest.insert(
             2,
             service
-                .manifest_snapshot(&owned, body.agent_mode)
+                .manifest_snapshot(&owned, body.metadata.agent_mode)
                 .await
                 .unwrap(),
         );
@@ -914,7 +910,7 @@ async fn frozen_manifest_resident_parity_for_nested_chunks_and_gaps() {
                 let count = last - first + 1;
                 let sealed = read_sealed(storage.as_ref(), &owned, &body, start, count).await;
                 let resident = service
-                    .read_source(&owned, body.agent_mode, start, count)
+                    .read_source(&owned, body.metadata.agent_mode, start, count)
                     .await;
                 // A resident source may return an incomplete suffix; compare exact logical reads.
                 let resident = resident.and_then(|entries| {

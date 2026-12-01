@@ -278,8 +278,7 @@ async fn raised_absent_gc_fence_is_removed_and_old_delete_cannot_reinsert_it() {
                         "test",
                         "old_delete_retry",
                         &pending.state,
-                        Some(ShardEpoch(6)),
-                        true,
+                        DeleteFence::RetainFence(ShardEpoch(6)),
                     )
                     .await,
                 Err(IndexedStorageError::Fenced { actual: None, .. })
@@ -344,8 +343,7 @@ async fn ordinary_unmarked_indexed_delete_does_not_list_seals_or_schedule_collec
                     "test",
                     "remove_blob_manifests",
                     &state,
-                    Some(ShardEpoch(6)),
-                    false,
+                    DeleteFence::Assert(ShardEpoch(6)),
                 )
                 .await
                 .unwrap();
@@ -415,7 +413,7 @@ async fn ordinary_ephemeral_delete_without_a_handle_claims_ownership_even_withou
                     .unwrap();
                 let key = f.id().storage_key();
                 f.indexed
-                    .delete_agent("test", "reset", &state, None, false)
+                    .delete_agent("test", "reset", &state, DeleteFence::Unfenced)
                     .await
                     .unwrap();
                 let namespace = state.fence_namespace();
@@ -428,7 +426,7 @@ async fn ordinary_ephemeral_delete_without_a_handle_claims_ownership_even_withou
                         &key,
                         1,
                         vec![42],
-                        None,
+                        WriteFence::Unfenced,
                     )
                     .await
                     .unwrap();
@@ -493,7 +491,7 @@ async fn ordinary_ephemeral_delete_without_a_handle_claims_ownership_even_withou
                 if refused {
                     assert!(result.is_err(), "stale or unassigned deletion must refuse");
                 } else {
-                    assert_eq!(result.unwrap(), (true, Some(ShardEpoch(6))));
+                    assert_eq!(result.unwrap(), DeletionOutcome::Completed);
                 }
                 assert!(f.blobs.seal_lists().is_empty());
                 assert!(memory.times.lock().unwrap().is_empty());

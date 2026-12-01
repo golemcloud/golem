@@ -167,7 +167,7 @@ use golem_worker_executor::services::{
 };
 use golem_worker_executor::storage::indexed::sqlite::SqliteIndexedStorage;
 use golem_worker_executor::storage::indexed::{
-    IndexedStorage, IndexedStorageNamespace, KeyEpochScope,
+    IndexedStorage, IndexedStorageNamespace, KeyEpochScope, WriteFence,
 };
 use golem_worker_executor::storage::keyvalue::KeyValueStorage;
 use golem_worker_executor::storage::scheduler::SchedulerStorage;
@@ -3499,7 +3499,7 @@ pub async fn truncate_archived_oplog_chunk(
             namespace.clone(),
             &key,
             *last_id,
-            None,
+            WriteFence::Unfenced,
         )
         .await?;
     for (id, value) in &chunks {
@@ -3517,7 +3517,7 @@ pub async fn truncate_archived_oplog_chunk(
                 &key,
                 *id,
                 value,
-                None,
+                WriteFence::Unfenced,
             )
             .await?;
     }
@@ -3569,7 +3569,7 @@ pub async fn copy_create_entry_to(
             &target.storage_key(),
             id,
             golem_common::serialization::serialize(&entry).map_err(|err| anyhow!(err))?,
-            None,
+            WriteFence::Unfenced,
         )
         .await?;
     Ok(())
@@ -3620,7 +3620,7 @@ pub async fn copy_agent_oplog_to(
                 &target.storage_key(),
                 id,
                 value,
-                None,
+                WriteFence::Unfenced,
             )
             .await?;
     }

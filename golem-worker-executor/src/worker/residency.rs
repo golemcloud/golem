@@ -116,7 +116,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
 
     pub(in crate::worker) async fn schedule_seal_after_resident_idle(&self) {
-        if !self.seal_waiting_for_idle.load(Ordering::Acquire) {
+        if !self.state_actor.seal_waits_for_idle() {
             return;
         }
         // Share the retirement lock so an idle publication cannot pass a declined seal before
@@ -124,7 +124,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let instance = self.instance.lock().await;
         if self.owner_retirement_requested.is_cancelled()
             || !self.is_resident_idle_for_seal(&instance).await
-            || !self.seal_waiting_for_idle.swap(false, Ordering::AcqRel)
+            || !self.state_actor.take_seal_idle_demand()
         {
             return;
         }

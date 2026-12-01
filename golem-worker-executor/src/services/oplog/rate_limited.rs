@@ -16,10 +16,10 @@ use crate::metrics::oplog::record_oplog_rate_limited;
 use crate::model::ExecutionStatus;
 use crate::services::oplog::retention::OplogRetention;
 use crate::services::oplog::{
-    CommitLevel, DurableStreamBatchBuilder, IndexedReservedStartBuilder, Oplog, OplogAddReceipt,
-    OplogCloseCompletion, OplogError, OplogLifecycleGuard, OplogService, OrderedOplogStart,
-    RawOplogPayloadDownloadError, ReservedRawStartBuilder, ScanPage, StagePublication,
-    UnreadableOplog,
+    CommitLevel, DurableStreamBatchBuilder, IndexedReservedStartBuilder, OpenContext, Oplog,
+    OplogAddReceipt, OplogCloseCompletion, OplogError, OplogLifecycleGuard, OplogService,
+    OrderedOplogStart, RawOplogPayloadDownloadError, ReservedRawStartBuilder, ScanPage,
+    StagePublication, UnreadableOplog,
 };
 use crate::services::resource_limits::{AtomicResourceEntry, ResourceLimits};
 use crate::storage::indexed::AgentObservationSink;
@@ -510,6 +510,7 @@ impl OplogService for RateLimitedOplogService {
     async fn create(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
+        context: &mut OpenContext,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         initial_entry: OplogEntry,
@@ -525,6 +526,7 @@ impl OplogService for RateLimitedOplogService {
             .inner
             .create(
                 lifecycle,
+                context,
                 owned_agent_id,
                 agent_mode,
                 initial_entry,
@@ -545,6 +547,7 @@ impl OplogService for RateLimitedOplogService {
     async fn create_fresh(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
+        context: &mut OpenContext,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         initial_entry: OplogEntry,
@@ -560,6 +563,7 @@ impl OplogService for RateLimitedOplogService {
             .inner
             .create_fresh(
                 lifecycle,
+                context,
                 owned_agent_id,
                 agent_mode,
                 initial_entry,
@@ -580,6 +584,7 @@ impl OplogService for RateLimitedOplogService {
     async fn open(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
+        context: &mut OpenContext,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         last_oplog_index: Option<OplogIndex>,
@@ -595,6 +600,7 @@ impl OplogService for RateLimitedOplogService {
             .inner
             .open(
                 lifecycle,
+                context,
                 owned_agent_id,
                 agent_mode,
                 last_oplog_index,
@@ -949,6 +955,7 @@ mod tests {
         service
             .open(
                 &mut service.lock_lifecycle(&owned.agent_id).await,
+                &mut OpenContext::default(),
                 &owned,
                 AgentMode::Durable,
                 None,

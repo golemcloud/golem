@@ -1731,7 +1731,7 @@ async fn create_oplog_service_with_presence(
             &owned_agent_id.storage_key(),
             1,
             vec![],
-            None,
+            crate::storage::indexed::WriteFence::Unfenced,
         )
         .await
         .unwrap();
@@ -2201,7 +2201,7 @@ async fn retention_registration_rechecks_authority_after_recreation_and_repairs_
                 &owner.storage_key(),
                 1,
                 serialize(&create(a)).unwrap(),
-                None,
+                crate::storage::indexed::WriteFence::Unfenced,
             )
             .await
             .unwrap();
@@ -2255,7 +2255,7 @@ async fn retention_registration_rechecks_authority_after_recreation_and_repairs_
                 &owner.storage_key(),
                 1,
                 serialize(&create(b)).unwrap(),
-                None,
+                crate::storage::indexed::WriteFence::Unfenced,
             )
             .await
             .unwrap();

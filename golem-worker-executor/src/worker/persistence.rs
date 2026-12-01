@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::services::worker::SealOutcome;
 use crate::worker::state_actor::StoredAppend;
 use crate::worker::*;
 
@@ -87,7 +88,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         .worker_service()
                         .seal_generation(metadata, epoch, worker.retire_for_seal().boxed())
                         .await?;
-                    Ok(Some(sealed == Some(false)))
+                    Ok(Some(sealed == SealOutcome::RetryArchive))
                 })
                 .await
                 .map_err(|error| {

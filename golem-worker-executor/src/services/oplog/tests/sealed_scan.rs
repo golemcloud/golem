@@ -89,11 +89,8 @@ pub(super) async fn seed(
     let record = SealRecord {
         writer_nonce: Uuid::new_v4(),
         writer_epoch: key.epoch,
-        fingerprint: key.fingerprint,
-        agent_mode: mode,
         metadata,
         manifest: Default::default(),
-        last_index: OplogIndex::INITIAL,
         completed_promises: Default::default(),
         pending_promises: Default::default(),
         rejected_periodic_snapshots: Default::default(),

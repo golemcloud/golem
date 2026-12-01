@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::*;
-use crate::services::oplog::OplogArchiveError;
+use crate::services::oplog::{OpenContext, OplogArchiveError};
 use crate::storage::indexed::AgentObservationSink;
 
 impl CreateOplogConstructor {
@@ -83,7 +83,8 @@ impl OplogConstructor for CreateOplogConstructor {
 
     async fn create_oplog(
         self,
-        lifecycle: &mut OplogLifecycleGuard,
+        _lifecycle: &mut OplogLifecycleGuard,
+        context: &mut OpenContext,
         close: Box<dyn FnOnce() + Send + Sync>,
     ) -> Result<Arc<dyn Oplog>, WorkerExecutorError> {
         // Recorded before the oplog is usable, so an executor whose shard has moved is refused
@@ -101,13 +102,14 @@ impl OplogConstructor for CreateOplogConstructor {
                 let service = self.seal_service.as_ref().unwrap();
                 let mut held_claim = None;
                 let result = async {
-                    let prepared = match lifecycle.read_attempt() {
+                    let prepared = match context.attempt.as_ref() {
                         Some(attempt) => attempt.take_claim().await,
                         None => None,
                     };
                     let already_claimed = prepared.is_some();
-                    let observations = lifecycle
-                        .read_attempt()
+                    let observations = context
+                        .attempt
+                        .as_ref()
                         .map(|attempt| attempt.observation.clone())
                         .unwrap_or_else(|| Arc::new(AgentObservationSink::new()));
                     let api = self
@@ -147,7 +149,7 @@ impl OplogConstructor for CreateOplogConstructor {
                         .first()
                         .ok_or_else(super::super::OplogReadAttempt::invalidated)?
                         .has_data;
-                    if let Some(attempt) = lifecycle.read_attempt() {
+                    if let Some(attempt) = context.attempt.as_ref() {
                         attempt.assert_id(&self.owned_agent_id);
                         if present != attempt.is_present()
                             || attempt.is_absent()
@@ -159,14 +161,15 @@ impl OplogConstructor for CreateOplogConstructor {
                         }
                     }
                     if !present {
-                        if lifecycle.open_purpose() == super::super::OplogOpenPurpose::Archive {
+                        if context.purpose == super::super::OplogOpenPurpose::Archive {
                             return Err(WorkerExecutorError::worker_not_found(
                                 self.owned_agent_id.agent_id,
                             ));
                         }
                         let record = if already_claimed {
-                            lifecycle
-                                .read_attempt()
+                            context
+                                .attempt
+                                .as_ref()
                                 .and_then(|attempt| attempt.record())
                                 .cloned()
                                 .map(Box::new)
@@ -176,13 +179,13 @@ impl OplogConstructor for CreateOplogConstructor {
                                 .await?
                         }
                         .ok_or_else(|| {
-                            if lifecycle.read_attempt().is_some() {
+                            if context.attempt.is_some() {
                                 super::super::OplogReadAttempt::invalidated()
                             } else {
                                 WorkerExecutorError::worker_not_found(self.owned_agent_id.agent_id)
                             }
                         })?;
-                        if let Some(attempt) = lifecycle.read_attempt()
+                        if let Some(attempt) = context.attempt.as_ref()
                             && attempt
                                 .record()
                                 .is_none_or(|selected| selected != record.as_ref())
@@ -194,7 +197,7 @@ impl OplogConstructor for CreateOplogConstructor {
                                 &self.owned_agent_id,
                                 shard_epoch,
                                 &record,
-                                lifecycle.open_purpose(),
+                                context.purpose,
                             )
                             .await?;
                         // Unseal changes authority itself. Keep the acquisition's absent sink
@@ -223,7 +226,7 @@ impl OplogConstructor for CreateOplogConstructor {
                         {
                             return Err(super::super::OplogReadAttempt::invalidated());
                         }
-                        lifecycle.set_construction_observation(restored);
+                        context.construction_observation = Some(restored);
                     }
                     Ok::<_, WorkerExecutorError>(())
                 }
@@ -253,7 +256,7 @@ impl OplogConstructor for CreateOplogConstructor {
                 if self.agent_mode == AgentMode::Durable
                     && let Some(service) = &self.seal_service
                 {
-                    if let Some(attempt) = lifecycle.read_attempt() {
+                    if let Some(attempt) = context.attempt.as_ref() {
                         attempt.assert_id(&self.owned_agent_id);
                         if !attempt.is_present() {
                             close();

@@ -68,6 +68,20 @@ pub(crate) const DERIVED_CACHE_EXPIRY: std::time::Duration =
 const INVOCATION_RESULT_INDEX_METADATA_FIELD: &str = "metadata";
 const INVOCATION_RESULT_INDEX_FIELD_PREFIX: &str = "ir:";
 
+pub enum SealAdmission {
+    Admitted(Box<AgentMetadata>),
+    NotEligible,
+    WaitForIdle,
+}
+
+/// Whether archive scheduling must retry storage or wait for an eligibility transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SealOutcome {
+    Sealed,
+    RetryArchive,
+    WaitForIdle,
+}
+
 pub(crate) fn seal_status_is_eligible(status: &AgentStatusRecord) -> bool {
     !matches!(
         status.status,
@@ -305,15 +319,15 @@ pub trait WorkerService: Send + Sync {
     }
 
     /// Retires one worker generation and seals its drained state while excluding local metadata
-    /// readers and promise writers. `Some(false)` retries storage work; `None` waits for the
-    /// resident runtime's idle transition instead of registering an archive polling loop.
+    /// readers and promise writers. Only `RetryArchive` requests another archive pass;
+    /// `WaitForIdle` waits for an eligibility transition instead of polling.
     async fn seal_generation<'a>(
         &self,
         _metadata: AgentMetadata,
         _epoch: ShardEpoch,
-        _retire: BoxFuture<'a, Result<Option<AgentMetadata>, WorkerExecutorError>>,
-    ) -> Result<Option<bool>, WorkerExecutorError> {
-        Ok(Some(false))
+        _retire: BoxFuture<'a, Result<SealAdmission, WorkerExecutorError>>,
+    ) -> Result<SealOutcome, WorkerExecutorError> {
+        Ok(SealOutcome::RetryArchive)
     }
 
     /// Deletes every cached status blob for the worker (live cache, clean checkpoint, the legacy

@@ -6943,6 +6943,7 @@ impl OplogService for TestCase {
     async fn create(
         &self,
         _lifecycle: &mut crate::services::oplog::OplogLifecycleGuard,
+        _context: &mut crate::services::oplog::OpenContext,
         _owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
         _initial_entry: OplogEntry,
@@ -6957,6 +6958,7 @@ impl OplogService for TestCase {
     async fn create_fresh(
         &self,
         _lifecycle: &mut crate::services::oplog::OplogLifecycleGuard,
+        _context: &mut crate::services::oplog::OpenContext,
         _owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
         _initial_entry: OplogEntry,
@@ -6971,6 +6973,7 @@ impl OplogService for TestCase {
     async fn open(
         &self,
         _lifecycle: &mut crate::services::oplog::OplogLifecycleGuard,
+        _context: &mut crate::services::oplog::OpenContext,
         _owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
         _last_oplog_index: Option<OplogIndex>,

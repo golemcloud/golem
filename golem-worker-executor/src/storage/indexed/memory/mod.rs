@@ -13,9 +13,9 @@
 // limitations under the License.
 
 use crate::storage::indexed::{
-    AgentDataObservation, AgentIndexedState, IndexedStorage, IndexedStorageError,
+    AgentDataObservation, AgentIndexedState, DeleteFence, IndexedStorage, IndexedStorageError,
     IndexedStorageMetaNamespace, IndexedStorageNamespace, KeyEpochChange, KeyEpochClaim,
-    ReleaseAgentResult, ScanResume, UnsealAgentResult,
+    ReleaseAgentResult, ScanResume, UnsealAgentResult, WriteFence,
 };
 use async_trait::async_trait;
 use golem_common::model::{OwnedAgentId, ShardEpoch};
@@ -527,14 +527,9 @@ impl IndexedStorage for InMemoryIndexedStorage {
         _svc_name: &'static str,
         _api_name: &'static str,
         agent: &AgentIndexedState,
-        expected_epoch: Option<ShardEpoch>,
-        retain_epoch: bool,
+        fence: DeleteFence,
     ) -> Result<(), IndexedStorageError> {
-        if retain_epoch && expected_epoch.is_none() {
-            return Err(IndexedStorageError::Other(
-                "retaining an epoch requires an asserted epoch".into(),
-            ));
-        }
+        let (expected_epoch, retain_epoch) = fence.parts();
         let mut state = self.state.lock().await;
         let key = agent.owned_agent_id.storage_key();
         let fence = Self::composite_key(agent.fence_namespace(), &key);
@@ -762,10 +757,10 @@ impl IndexedStorage for InMemoryIndexedStorage {
         key: &str,
         id: u64,
         value: Vec<u8>,
-        expected_epoch: Option<ShardEpoch>,
+        fence: WriteFence,
     ) -> Result<(), IndexedStorageError> {
         let mut state = self.state.lock().await;
-        Self::append_checked(&mut state, namespace, key, &[(id, value)], expected_epoch)
+        Self::append_checked(&mut state, namespace, key, &[(id, value)], fence.epoch())
     }
 
     async fn append_many(
@@ -776,7 +771,7 @@ impl IndexedStorage for InMemoryIndexedStorage {
         namespace: &IndexedStorageNamespace,
         key: &str,
         pairs: Arc<[(u64, bytes::Bytes)]>,
-        expected_epoch: Option<ShardEpoch>,
+        fence: WriteFence,
     ) -> Result<(), IndexedStorageError> {
         if pairs.is_empty() {
             return Ok(());
@@ -786,7 +781,7 @@ impl IndexedStorage for InMemoryIndexedStorage {
             .map(|(id, bytes)| (*id, bytes.to_vec()))
             .collect();
         let mut state = self.state.lock().await;
-        Self::append_checked(&mut state, namespace.clone(), key, &pairs, expected_epoch)
+        Self::append_checked(&mut state, namespace.clone(), key, &pairs, fence.epoch())
     }
 
     async fn set_key_epoch(
@@ -845,14 +840,9 @@ impl IndexedStorage for InMemoryIndexedStorage {
         _api_name: &'static str,
         namespace: IndexedStorageNamespace,
         key: &str,
-        expected_epoch: Option<ShardEpoch>,
-        retain_epoch: bool,
+        fence: DeleteFence,
     ) -> Result<(), IndexedStorageError> {
-        if retain_epoch && expected_epoch.is_none() {
-            return Err(IndexedStorageError::Other(
-                "retaining a deletion fence requires an asserted epoch".into(),
-            ));
-        }
+        let (expected_epoch, retain_epoch) = fence.parts();
         let mode = match &namespace {
             IndexedStorageNamespace::OpLog { agent_mode, .. }
             | IndexedStorageNamespace::CompressedOpLog { agent_mode, .. }
@@ -895,8 +885,9 @@ impl IndexedStorage for InMemoryIndexedStorage {
         target_namespace: IndexedStorageNamespace,
         target_key: &str,
         expected_last_id: u64,
-        expected_epoch: Option<ShardEpoch>,
+        fence: WriteFence,
     ) -> Result<bool, IndexedStorageError> {
+        let expected_epoch = fence.epoch();
         let source = Self::composite_key(source_namespace, source_key);
         let target = Self::composite_key(target_namespace, target_key);
         let mut state = self.state.lock().await;
@@ -1088,7 +1079,7 @@ impl IndexedStorage for InMemoryIndexedStorage {
         namespace: IndexedStorageNamespace,
         key: &str,
         last_dropped_id: u64,
-        expected_epoch: Option<ShardEpoch>,
+        fence: WriteFence,
     ) -> Result<(), IndexedStorageError> {
         let delete_if_empty = matches!(
             &namespace,
@@ -1097,7 +1088,7 @@ impl IndexedStorage for InMemoryIndexedStorage {
         );
         let composite_key = Self::composite_key(namespace, key);
         let mut state = self.state.lock().await;
-        Self::check_epoch(&state, &composite_key, key, expected_epoch)?;
+        Self::check_epoch(&state, &composite_key, key, fence.epoch())?;
         if let Some(entries) = state.data.get_mut(&composite_key) {
             entries.retain(|id, _| *id > last_dropped_id);
             if delete_if_empty && entries.is_empty() {
@@ -1113,11 +1104,11 @@ impl IndexedStorage for InMemoryIndexedStorage {
         _api_name: &'static str,
         namespace: IndexedStorageNamespace,
         key: &str,
-        expected_epoch: Option<ShardEpoch>,
+        fence: WriteFence,
     ) -> Result<bool, IndexedStorageError> {
         let composite_key = Self::composite_key(namespace, key);
         let mut state = self.state.lock().await;
-        Self::check_epoch(&state, &composite_key, key, expected_epoch)?;
+        Self::check_epoch(&state, &composite_key, key, fence.epoch())?;
         if state
             .data
             .get(&composite_key)

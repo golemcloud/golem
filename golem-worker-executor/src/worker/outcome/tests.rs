@@ -851,6 +851,7 @@ impl ResidentWorker {
         let oplog = service
             .create_fresh(
                 &mut service.lock_lifecycle(&id.agent_id).await,
+                &mut crate::services::oplog::OpenContext::default(),
                 &id,
                 AgentMode::Durable,
                 create,

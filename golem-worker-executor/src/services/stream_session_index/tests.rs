@@ -87,6 +87,7 @@ async fn open_oplog(fixture: &Fixture) -> Arc<dyn Oplog> {
                 .oplog_service
                 .lock_lifecycle(&fixture.id.agent_id)
                 .await,
+            &mut crate::services::oplog::OpenContext::default(),
             &fixture.id,
             AgentMode::Durable,
             None,
@@ -203,7 +204,7 @@ async fn an_exact_lookup_over_corrupt_coverage_reads_its_own_horizon_below_an_un
             &fixture.id.storage_key(),
             u64::from(unreadable),
             vec![0xff, 0xff, 0xff],
-            None,
+            crate::storage::indexed::WriteFence::Unfenced,
         )
         .await
         .unwrap();
@@ -440,7 +441,7 @@ async fn an_exact_lookup_answers_its_horizon_when_coverage_becomes_corrupt_after
             &fixture.id.storage_key(),
             u64::from(tail.next()),
             vec![0xff, 0xff, 0xff],
-            None,
+            crate::storage::indexed::WriteFence::Unfenced,
         )
         .await
         .unwrap();

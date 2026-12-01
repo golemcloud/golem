@@ -630,6 +630,7 @@ async fn the_retention_service_forwards_every_other_call_to_the_inner_service() 
     let created = service
         .create(
             &mut service.lock_lifecycle(&owner.agent_id).await,
+            &mut OpenContext::default(),
             &owner,
             durable,
             dated_entry(1),
@@ -645,6 +646,7 @@ async fn the_retention_service_forwards_every_other_call_to_the_inner_service() 
     let fresh = service
         .create_fresh(
             &mut service.lock_lifecycle(&other.agent_id).await,
+            &mut OpenContext::default(),
             &other,
             ephemeral,
             dated_entry(2),
@@ -660,6 +662,7 @@ async fn the_retention_service_forwards_every_other_call_to_the_inner_service() 
     let opened = service
         .open(
             &mut service.lock_lifecycle(&owner.agent_id).await,
+            &mut OpenContext::default(),
             &owner,
             durable,
             Some(idx(9)),

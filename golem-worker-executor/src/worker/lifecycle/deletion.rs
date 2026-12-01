@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::services::oplog::OpenContext;
 use crate::worker::*;
 
 impl<Ctx: WorkerCtx> Worker<Ctx> {
@@ -20,12 +21,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub(crate) async fn initialize_for_deletion(
         self: &Arc<Self>,
         lifecycle: &mut OplogLifecycleGuard,
+        context: &mut OpenContext,
         record: &crate::services::oplog::seal::SealRecord,
         epoch: ShardEpoch,
     ) -> Result<(DeleteOutcome, Option<DeletionSender>), WorkerExecutorError> {
         let metadata = Self::hydrate_existing_worker_metadata(
             &self.deps,
             lifecycle,
+            context,
             &self.owned_agent_id,
             GetWorkerMetadataResult {
                 initial_worker_metadata: record.metadata.clone(),

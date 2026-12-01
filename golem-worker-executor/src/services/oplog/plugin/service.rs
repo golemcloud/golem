@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::services::oplog::OpenContext;
 use crate::services::oplog::retention::OplogRetention;
 use crate::storage::indexed::AgentObservationSink;
 
@@ -81,6 +82,7 @@ impl OplogConstructor for CreateOplogConstructor {
     async fn create_oplog(
         self,
         lifecycle: &mut OplogLifecycleGuard,
+        context: &mut OpenContext,
         close: Box<dyn FnOnce() + Send + Sync>,
     ) -> Result<Arc<dyn Oplog>, WorkerExecutorError> {
         let inner = if let Some(initial_entry) = self.initial_entry {
@@ -88,6 +90,7 @@ impl OplogConstructor for CreateOplogConstructor {
                 self.inner
                     .create_fresh(
                         lifecycle,
+                        context,
                         &self.owned_agent_id,
                         self.agent_mode,
                         initial_entry,
@@ -101,6 +104,7 @@ impl OplogConstructor for CreateOplogConstructor {
                 self.inner
                     .create(
                         lifecycle,
+                        context,
                         &self.owned_agent_id,
                         self.agent_mode,
                         initial_entry,
@@ -115,6 +119,7 @@ impl OplogConstructor for CreateOplogConstructor {
             self.inner
                 .open(
                     lifecycle,
+                    context,
                     &self.owned_agent_id,
                     self.agent_mode,
                     self.last_oplog_index,
@@ -279,6 +284,7 @@ impl OplogService for ForwardingOplogService {
     async fn create(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
+        context: &mut OpenContext,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         initial_entry: OplogEntry,
@@ -290,6 +296,7 @@ impl OplogService for ForwardingOplogService {
         self.oplogs
             .get_or_open(
                 lifecycle,
+                context,
                 &owned_agent_id.agent_id,
                 CreateOplogConstructor::new(
                     owned_agent_id.clone(),
@@ -314,6 +321,7 @@ impl OplogService for ForwardingOplogService {
     async fn create_fresh(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
+        context: &mut OpenContext,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         initial_entry: OplogEntry,
@@ -325,6 +333,7 @@ impl OplogService for ForwardingOplogService {
         self.oplogs
             .get_or_open(
                 lifecycle,
+                context,
                 &owned_agent_id.agent_id,
                 CreateOplogConstructor::new(
                     owned_agent_id.clone(),
@@ -349,6 +358,7 @@ impl OplogService for ForwardingOplogService {
     async fn open(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
+        context: &mut OpenContext,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         last_oplog_index: Option<OplogIndex>,
@@ -360,6 +370,7 @@ impl OplogService for ForwardingOplogService {
         self.oplogs
             .get_or_open(
                 lifecycle,
+                context,
                 &owned_agent_id.agent_id,
                 CreateOplogConstructor::new(
                     owned_agent_id.clone(),

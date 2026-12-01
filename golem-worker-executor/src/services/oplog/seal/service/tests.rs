@@ -16,12 +16,13 @@ use super::*;
 use crate::services::oplog::sealed_reader::read_sealed;
 use crate::services::oplog::tests::ReadCountingBlobStorage;
 use crate::services::oplog::{
-    BlobOplogArchiveService, CompressedOplogArchiveService, MultiLayerOplogService,
+    BlobOplogArchiveService, CompressedOplogArchiveService, MultiLayerOplogService, OpenContext,
     OplogArchiveService, OplogService, PrimaryOplogService,
 };
 use crate::services::shard::ShardServiceDefault;
 use crate::storage::indexed::memory::InMemoryIndexedStorage;
 use crate::storage::indexed::sqlite::SqliteIndexedStorage;
+use crate::storage::indexed::{DeleteFence, WriteFence};
 use crate::storage::keyvalue::memory::InMemoryKeyValueStorage;
 use golem_common::config::DbSqliteConfig;
 use golem_common::model::account::AccountId;
@@ -92,13 +93,15 @@ async fn id_only_absence_and_sealed_ephemeral_acquisition_make_no_claim() {
             .get_last_index(&service, &f.id(), AgentMode::Ephemeral)
             .await
             .unwrap(),
-        pending.record.last_index
+        pending.record.metadata.last_known_status.oplog_idx
     );
     let mut lifecycle = service.lock_lifecycle(&f.id().agent_id).await;
-    lifecycle.set_read_attempt(Some(Arc::new(attempt)));
+    let mut context = OpenContext::default();
+    context.attempt = Some(Arc::new(attempt));
     let oplog = service
         .open(
             &mut lifecycle,
+            &mut context,
             &f.id(),
             AgentMode::Ephemeral,
             None,
@@ -136,7 +139,7 @@ async fn stale_may_exist_create_cannot_replace_a_higher_epoch_seal() {
             .indexed_state(&f.id(), mode, &SealManifest::new())
             .unwrap();
         f.indexed
-            .delete_agent("test", "empty_target", &state, None, false)
+            .delete_agent("test", "empty_target", &state, DeleteFence::Unfenced)
             .await
             .unwrap();
         let stale_service = f.oplog_service().await;
@@ -157,7 +160,8 @@ async fn stale_may_exist_create_cannot_replace_a_higher_epoch_seal() {
                 .is_empty()
         );
         assert!(attempt.is_absent());
-        lifecycle.set_read_attempt(Some(Arc::new(attempt)));
+        let mut context = OpenContext::default();
+        context.attempt = Some(Arc::new(attempt));
 
         // The other executor creates and fully releases while the stale constructor is paused.
         f.shard = Arc::new(ShardServiceDefault::new());
@@ -169,6 +173,7 @@ async fn stale_may_exist_create_cannot_replace_a_higher_epoch_seal() {
         let live = higher
             .create_fresh(
                 &mut higher.lock_lifecycle(&f.id().agent_id).await,
+                &mut OpenContext::default(),
                 &f.id(),
                 mode,
                 initial.clone(),
@@ -205,6 +210,7 @@ async fn stale_may_exist_create_cannot_replace_a_higher_epoch_seal() {
         let result = stale_service
             .create(
                 &mut lifecycle,
+                &mut context,
                 &f.id(),
                 mode,
                 initial.clone(),
@@ -275,10 +281,12 @@ async fn ephemeral_open_released_after_its_first_layer_read_leaves_no_epoch_rows
     let metadata = f.metadata.clone();
     let opening = tokio::spawn(async move {
         let mut lifecycle = service.lock_lifecycle(&id.agent_id).await;
-        lifecycle.set_read_attempt(Some(attempt));
+        let mut context = OpenContext::default();
+        context.attempt = Some(attempt);
         service
             .open(
                 &mut lifecycle,
+                &mut context,
                 &id,
                 AgentMode::Ephemeral,
                 None,
@@ -338,7 +346,7 @@ async fn activation_reselects_a_newer_record_after_the_epoch_claim() {
             .get_last_index(&stale_oplog, &f.id(), AgentMode::Durable)
             .await
             .unwrap(),
-        pending.record.last_index
+        pending.record.metadata.last_known_status.oplog_idx
     );
     let requester_shard = f.shard.clone();
 
@@ -373,7 +381,9 @@ async fn activation_reselects_a_newer_record_after_the_epoch_claim() {
             .await
             .unwrap()
             .unwrap()
-            .last_index,
+            .metadata
+            .last_known_status
+            .oplog_idx,
         OplogIndex::from_u64(10)
     );
     assert!(stale_seal.deadline(&f.id(), ShardEpoch(6)).is_some());
@@ -381,10 +391,12 @@ async fn activation_reselects_a_newer_record_after_the_epoch_claim() {
     f.register(8, true);
 
     let mut lifecycle = stale_oplog.lock_lifecycle(&f.id().agent_id).await;
-    lifecycle.set_read_attempt(Some(Arc::new(attempt)));
+    let mut context = OpenContext::default();
+    context.attempt = Some(Arc::new(attempt));
     let opened = stale_oplog
         .open(
             &mut lifecycle,
+            &mut context,
             &f.id(),
             AgentMode::Durable,
             None,
@@ -416,17 +428,18 @@ async fn activation_reselects_a_newer_record_after_the_epoch_claim() {
             .get_last_index(&stale_oplog, &f.id(), AgentMode::Durable)
             .await
             .unwrap(),
-        newer.record.last_index
+        newer.record.metadata.last_known_status.oplog_idx
     );
     assert_eq!(
         selected.record().unwrap().writer_nonce,
         newer.record.writer_nonce
     );
     let metadata = selected.record().unwrap().metadata.clone();
-    lifecycle.set_read_attempt(Some(Arc::new(selected)));
+    context.attempt = Some(Arc::new(selected));
     let opened = stale_oplog
         .open(
             &mut lifecycle,
+            &mut context,
             &f.id(),
             AgentMode::Durable,
             None,
@@ -473,7 +486,7 @@ async fn external_release_during_post_unseal_initialization_invalidates_owner() 
             .get_last_index(&service, &f.id(), AgentMode::Durable)
             .await
             .unwrap(),
-        pending.record.last_index
+        pending.record.metadata.last_known_status.oplog_idx
     );
     let (before_count, resume_count) = indexed.pause_next_read(
         IndexedStorageNamespace::CompressedOpLog {
@@ -488,10 +501,12 @@ async fn external_release_during_post_unseal_initialization_invalidates_owner() 
     let metadata = f.metadata.clone();
     let opening = tokio::spawn(async move {
         let mut lifecycle = service.lock_lifecycle(&id.agent_id).await;
-        lifecycle.set_read_attempt(Some(attempt));
+        let mut context = OpenContext::default();
+        context.attempt = Some(attempt);
         service
             .open(
                 &mut lifecycle,
+                &mut context,
                 &id,
                 AgentMode::Durable,
                 None,
@@ -795,7 +810,6 @@ async fn mode_addressed_records_list_only_the_requested_namespace() {
         .unwrap()
         .unwrap();
     let mut ephemeral = pending.record.clone();
-    ephemeral.agent_mode = AgentMode::Ephemeral;
     ephemeral.metadata.agent_mode = AgentMode::Ephemeral;
     ephemeral.writer_nonce = Uuid::new_v4();
     f.blobs
@@ -1215,7 +1229,7 @@ impl Fixture {
                     &self.id().storage_key(),
                     1000,
                     vec![],
-                    Some(ShardEpoch(1)),
+                    WriteFence::Epoch(ShardEpoch(1)),
                 )
                 .await
                 .unwrap_err();
@@ -1526,7 +1540,7 @@ async fn record_lookup_revalidates_absence_before_using_the_frozen_last_index() 
                     timestamp: Timestamp::from(10000),
                 })
                 .unwrap(),
-                Some(ShardEpoch(6)),
+                WriteFence::Epoch(ShardEpoch(6)),
             )
             .await
             .unwrap();
@@ -1962,6 +1976,7 @@ async fn sealed_oplog_reads_write_nothing_and_open_restores_before_appending() {
         let create = service
             .create(
                 &mut service.lock_lifecycle(&f.id().agent_id).await,
+                &mut OpenContext::default(),
                 &f.id(),
                 AgentMode::Durable,
                 OplogEntry::suspend(),
@@ -1979,6 +1994,7 @@ async fn sealed_oplog_reads_write_nothing_and_open_restores_before_appending() {
         let no_owner = service
             .open(
                 &mut service.lock_lifecycle(&f.id().agent_id).await,
+                &mut OpenContext::default(),
                 &f.id(),
                 AgentMode::Durable,
                 Some(OplogIndex::from_u64(9)),
@@ -1998,10 +2014,11 @@ async fn sealed_oplog_reads_write_nothing_and_open_restores_before_appending() {
         f.register(7, true);
         {
             let mut lifecycle = service.lock_lifecycle(&f.id().agent_id).await;
-            lifecycle.set_open_purpose(crate::services::oplog::OplogOpenPurpose::Archive);
+            let mut context = OpenContext::new(crate::services::oplog::OplogOpenPurpose::Archive);
             let archive = service
                 .open(
                     &mut lifecycle,
+                    &mut context,
                     &f.id(),
                     AgentMode::Durable,
                     Some(OplogIndex::from_u64(9)),
@@ -2021,6 +2038,7 @@ async fn sealed_oplog_reads_write_nothing_and_open_restores_before_appending() {
         let opened = service
             .open(
                 &mut service.lock_lifecycle(&f.id().agent_id).await,
+                &mut OpenContext::default(),
                 &f.id(),
                 AgentMode::Durable,
                 Some(OplogIndex::from_u64(9)),
@@ -2302,6 +2320,7 @@ async fn staging_is_independent_of_present_and_sealed_targets() {
             let create = service
                 .create(
                     &mut service.lock_lifecycle(&target.agent_id).await,
+                    &mut OpenContext::default(),
                     &target,
                     AgentMode::Durable,
                     OplogEntry::suspend(),
@@ -2368,6 +2387,7 @@ async fn release_preserves_independent_stage_and_publication_refuses_sealed_targ
                 service
                     .create(
                         &mut service.lock_lifecycle(&target.agent_id).await,
+                        &mut OpenContext::default(),
                         &target,
                         AgentMode::Durable,
                         initial,
@@ -2408,7 +2428,7 @@ async fn release_preserves_independent_stage_and_publication_refuses_sealed_targ
                 },
                 &target.storage_key(),
                 1,
-                Some(ShardEpoch(6)),
+                WriteFence::Epoch(ShardEpoch(6)),
             )
             .await
             .unwrap();
@@ -2909,6 +2929,7 @@ async fn crashed_stage_does_not_block_create_or_another_fork() {
                 let oplog = service
                     .create(
                         &mut service.lock_lifecycle(&target.agent_id).await,
+                        &mut OpenContext::default(),
                         &target,
                         AgentMode::Durable,
                         Fixture::initial_entry(&f.metadata),
@@ -2957,6 +2978,7 @@ async fn sealed_durable_source_open_is_frozen_and_leaves_no_indexed_rows() {
             assert!(seal.release(&pending).await.unwrap());
             let service = f.oplog_service().await;
             let mut lifecycle = service.lock_lifecycle(&f.id().agent_id).await;
+            let mut context = OpenContext::default();
             if with_attempt {
                 let attempt = seal
                     .begin_read_attempt(&f.id(), Some(AgentMode::Durable))
@@ -2967,13 +2989,14 @@ async fn sealed_durable_source_open_is_frozen_and_leaves_no_indexed_rows() {
                         .get_last_index(&service, &f.id(), AgentMode::Durable)
                         .await
                         .unwrap(),
-                    pending.record.last_index
+                    pending.record.metadata.last_known_status.oplog_idx
                 );
-                lifecycle.set_read_attempt(Some(Arc::new(attempt)));
+                context.attempt = Some(Arc::new(attempt));
             }
             let oplog = service
                 .open(
                     &mut lifecycle,
+                    &mut context,
                     &f.id(),
                     AgentMode::Durable,
                     None,
@@ -2992,7 +3015,10 @@ async fn sealed_durable_source_open_is_frozen_and_leaves_no_indexed_rows() {
                 })
             );
             assert_eq!(oplog.shard_epoch(), None);
-            assert_eq!(oplog.current_oplog_index().await, pending.record.last_index);
+            assert_eq!(
+                oplog.current_oplog_index().await,
+                pending.record.metadata.last_known_status.oplog_idx
+            );
             assert_eq!(
                 oplog.read_exact(OplogIndex::INITIAL, 9).await.unwrap(),
                 f.original
@@ -3037,6 +3063,7 @@ async fn sealed_ephemeral_open_is_frozen_and_leaves_no_indexed_rows() {
             let oplog = service
                 .open(
                     &mut service.lock_lifecycle(&f.id().agent_id).await,
+                    &mut OpenContext::default(),
                     &f.id(),
                     AgentMode::Ephemeral,
                     None,
@@ -3069,7 +3096,10 @@ async fn sealed_ephemeral_open_is_frozen_and_leaves_no_indexed_rows() {
                     },
                 )
                 .await;
-            assert_eq!(raw.watermark, pending.record.last_index);
+            assert_eq!(
+                raw.watermark,
+                pending.record.metadata.last_known_status.oplog_idx
+            );
             assert!(raw.status.unwrap().is_none());
             assert_eq!(oplog.length().await.unwrap(), 9);
             assert_eq!(oplog.add(OplogEntry::suspend()).await, Err(refusal.clone()));
@@ -3134,6 +3164,7 @@ async fn sealed_open_preserves_a_retryable_record_read_failure() {
         let result = service
             .open(
                 &mut service.lock_lifecycle(&f.id().agent_id).await,
+                &mut OpenContext::default(),
                 &f.id(),
                 AgentMode::Durable,
                 None,
@@ -3191,7 +3222,7 @@ async fn prepare_refuses_worker_identity_that_disagrees_with_create_or_trimmed_m
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(pending.record.fingerprint, f.metadata.fingerprint);
+            assert_eq!(pending.record.metadata.fingerprint, f.metadata.fingerprint);
         }
     }
 }
@@ -3229,6 +3260,7 @@ async fn fresh_ephemeral_create_supersedes_stale_marker_identity_when_sealed() {
         let oplog = service
             .create_fresh(
                 &mut service.lock_lifecycle(&f.id().agent_id).await,
+                &mut OpenContext::default(),
                 &f.id(),
                 AgentMode::Ephemeral,
                 Fixture::initial_entry(&replacement),
@@ -3255,7 +3287,7 @@ async fn fresh_ephemeral_create_supersedes_stale_marker_identity_when_sealed() {
                 &f.id().storage_key(),
                 0,
                 serialize(&stale_marker).unwrap(),
-                None,
+                WriteFence::Unfenced,
             )
             .await
             .unwrap();
@@ -3289,7 +3321,7 @@ async fn fresh_ephemeral_create_supersedes_stale_marker_identity_when_sealed() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(pending.record.fingerprint, replacement.fingerprint);
+        assert_eq!(pending.record.metadata.fingerprint, replacement.fingerprint);
         assert!(pending.record.completed_promises.is_empty());
         assert!(pending.record.rejected_periodic_snapshots.is_empty());
         assert_eq!(
@@ -3305,7 +3337,7 @@ async fn fresh_ephemeral_create_supersedes_stale_marker_identity_when_sealed() {
         assert!(cold.release(&pending).await.unwrap());
         assert!(
             matches!(f.service().state(&f.id()).await.unwrap(), AgentSealState::Sealed(record)
-            if record.fingerprint == replacement.fingerprint)
+            if record.metadata.fingerprint == replacement.fingerprint)
         );
     }
 }

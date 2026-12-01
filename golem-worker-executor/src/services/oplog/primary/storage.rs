@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::storage::indexed::WriteFence;
 
 /// Runs a storage operation under the retry policy, panicking on anything it cannot retry away.
 ///
@@ -166,15 +167,16 @@ impl SerializedOplogAppend {
         shard_epoch: Option<ShardEpoch>,
     ) -> Result<(), IndexedStorageError> {
         let storage = indexed_storage.with_entity("oplog", api_name, "entry");
+        let fence = shard_epoch.map_or(WriteFence::Unfenced, WriteFence::Epoch);
         match self {
             Self::Entry((id, value)) => {
                 storage
-                    .append_raw(namespace.clone(), key, *id, value.to_vec(), shard_epoch)
+                    .append_raw(namespace.clone(), key, *id, value.to_vec(), fence)
                     .await
             }
             Self::Batch(entries) => {
                 storage
-                    .append_many_raw(namespace, key, entries.clone(), shard_epoch)
+                    .append_many_raw(namespace, key, entries.clone(), fence)
                     .await
             }
         }
@@ -341,6 +343,7 @@ pub(super) mod tests {
         service
             .create_fresh(
                 &mut service.lock_lifecycle(&agent_id).await,
+                &mut crate::services::oplog::OpenContext::default(),
                 owned_agent_id,
                 AgentMode::Durable,
                 OplogEntry::grow_memory(1),

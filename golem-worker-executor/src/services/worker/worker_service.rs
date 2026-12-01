@@ -549,8 +549,8 @@ impl WorkerService for DefaultWorkerService {
         &self,
         metadata: AgentMetadata,
         epoch: ShardEpoch,
-        retire: BoxFuture<'a, Result<Option<AgentMetadata>, WorkerExecutorError>>,
-    ) -> Result<Option<bool>, WorkerExecutorError> {
+        retire: BoxFuture<'a, Result<SealAdmission, WorkerExecutorError>>,
+    ) -> Result<SealOutcome, WorkerExecutorError> {
         let id = metadata.owned_agent_id();
         let lifecycle_gate = self.lifecycle_gate(&id.agent_id);
         let _lifecycle_guard = lifecycle_gate.gate.write().await;
@@ -559,10 +559,10 @@ impl WorkerService for DefaultWorkerService {
             .seal_service()
             .filter(|seal| seal.can_seal_mode(metadata.agent_mode))
         else {
-            return Ok(Some(false));
+            return Ok(SealOutcome::RetryArchive);
         };
         if seal.deadline(&id, epoch).is_none() {
-            return Ok(Some(false));
+            return Ok(SealOutcome::RetryArchive);
         }
         let assignment = self.shard_service.current_assignment()?;
         let shard_id = ShardId::from_agent_id(&id.agent_id, assignment.number_of_shards);
@@ -581,27 +581,34 @@ impl WorkerService for DefaultWorkerService {
                 .map_err(WorkerExecutorError::runtime)
         };
         if has_running_member(metadata.fingerprint).await? {
-            return Ok(None);
+            return Ok(SealOutcome::WaitForIdle);
         }
-        let Some(metadata) = retire.await? else {
-            return Ok(None);
+        let metadata = match retire.await? {
+            SealAdmission::Admitted(metadata) => *metadata,
+            SealAdmission::NotEligible | SealAdmission::WaitForIdle => {
+                return Ok(SealOutcome::WaitForIdle);
+            }
         };
         if !seal_status_is_eligible(&metadata.last_known_status)
             || has_running_member(metadata.fingerprint).await?
         {
-            return Ok(None);
+            return Ok(SealOutcome::WaitForIdle);
         }
         let Some(pending) = seal.prepare(metadata, epoch).await? else {
-            return Ok(Some(false));
+            return Ok(SealOutcome::RetryArchive);
         };
-        self.remove_cached_status(&id, pending.record.fingerprint)
+        self.remove_cached_status(&id, pending.record.metadata.fingerprint)
             .await?;
         self.stream_session_index
-            .clear(&id, pending.record.fingerprint)
+            .clear(&id, pending.record.metadata.fingerprint)
             .await
             .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?;
         seal.remove_moved_copies(&pending).await?;
-        seal.release(&pending).await.map(Some)
+        Ok(if seal.release(&pending).await? {
+            SealOutcome::Sealed
+        } else {
+            SealOutcome::RetryArchive
+        })
     }
 
     async fn remove_cached_status(

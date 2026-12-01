@@ -108,6 +108,36 @@ pub enum OplogOpenPurpose {
     Delete,
 }
 
+pub struct OpenContext {
+    pub purpose: OplogOpenPurpose,
+    pub attempt: Option<Arc<super::OplogReadAttempt>>,
+    pub construction_observation: Option<Arc<crate::storage::indexed::AgentObservationSink>>,
+}
+
+impl OpenContext {
+    pub fn new(purpose: OplogOpenPurpose) -> Self {
+        Self {
+            purpose,
+            attempt: None,
+            construction_observation: None,
+        }
+    }
+
+    pub fn construction_observation(
+        &self,
+    ) -> Option<&Arc<crate::storage::indexed::AgentObservationSink>> {
+        self.construction_observation
+            .as_ref()
+            .or_else(|| self.attempt.as_ref().map(|attempt| &attempt.observation))
+    }
+}
+
+impl Default for OpenContext {
+    fn default() -> Self {
+        Self::new(OplogOpenPurpose::Activation)
+    }
+}
+
 /// Exclusive ownership of a logical oplog's cold lifecycle. The primary service owns the slot;
 /// wrapper construction uses the same guard, including when no primary handle exists yet.
 pub struct OplogLifecycleGuard {
@@ -115,48 +145,11 @@ pub struct OplogLifecycleGuard {
     slot: Option<OwnedMutexGuard<Option<OpenOplogEntry>>>,
     guard_token: Arc<()>,
     owner: OpenOplogs,
-    open_purpose: OplogOpenPurpose,
-    read_attempt: Option<Arc<super::OplogReadAttempt>>,
-    construction_observation: Option<Arc<crate::storage::indexed::AgentObservationSink>>,
 }
 
 impl OplogLifecycleGuard {
-    pub fn set_read_attempt(&mut self, attempt: Option<Arc<super::OplogReadAttempt>>) {
-        self.read_attempt = attempt;
-        self.construction_observation = None;
-    }
-
-    pub fn read_attempt(&self) -> Option<&Arc<super::OplogReadAttempt>> {
-        self.read_attempt.as_ref()
-    }
-
-    pub fn set_construction_observation(
-        &mut self,
-        observation: Arc<crate::storage::indexed::AgentObservationSink>,
-    ) {
-        self.construction_observation = Some(observation);
-    }
-
-    pub fn construction_observation(
-        &self,
-    ) -> Option<&Arc<crate::storage::indexed::AgentObservationSink>> {
-        self.construction_observation.as_ref().or_else(|| {
-            self.read_attempt
-                .as_ref()
-                .map(|attempt| &attempt.observation)
-        })
-    }
-
     pub fn assert_agent(&self, agent_id: &AgentId) {
         assert_eq!(&self.agent_id, agent_id);
-    }
-
-    pub(crate) fn set_open_purpose(&mut self, purpose: OplogOpenPurpose) {
-        self.open_purpose = purpose;
-    }
-
-    pub(crate) fn open_purpose(&self) -> OplogOpenPurpose {
-        self.open_purpose
     }
 }
 
@@ -200,9 +193,6 @@ impl OpenOplogs {
             slot: Some(slot),
             guard_token: Arc::new(()),
             owner: self.clone(),
-            open_purpose: OplogOpenPurpose::Activation,
-            read_attempt: None,
-            construction_observation: None,
         }
     }
 
@@ -256,19 +246,21 @@ impl OpenOplogs {
     pub async fn get_or_open(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
+        context: &mut OpenContext,
         agent_id: &AgentId,
         constructor: impl OplogConstructor,
     ) -> Result<Arc<dyn Oplog>, WorkerExecutorError> {
         lifecycle.assert_agent(agent_id);
         let requested_epoch = constructor.shard_epoch();
         let slot = self.slot(agent_id).await;
-        if let Some(pin) = lifecycle
-            .read_attempt()
+        if let Some(pin) = context
+            .attempt
+            .as_ref()
             .and_then(|attempt| attempt.reusable())
         {
             return if Arc::ptr_eq(&slot, &pin.slot)
                 && requested_epoch == Some(pin.epoch)
-                && lifecycle.read_attempt().unwrap().reusable_is_live()
+                && context.attempt.as_ref().unwrap().reusable_is_live()
                 && pin.validate(lifecycle).await
             {
                 Ok(pin.oplog.clone())
@@ -317,7 +309,7 @@ impl OpenOplogs {
         let close_slot = slot.clone();
         let close = Box::new(move || owner.release_if_unused(&close_agent_id, &close_slot));
         // A failed open caches nothing: the slot keeps what it held, and the next open tries again.
-        let oplog = constructor.create_oplog(lifecycle, close).await?;
+        let oplog = constructor.create_oplog(lifecycle, context, close).await?;
         let closed = oplog.closed();
         let entry = Some(OpenOplogEntry {
             oplog: Arc::downgrade(&oplog),
@@ -373,6 +365,7 @@ pub trait OplogConstructor: Send {
     async fn create_oplog(
         self,
         lifecycle: &mut OplogLifecycleGuard,
+        context: &mut OpenContext,
         close: Box<dyn FnOnce() + Send + Sync>,
     ) -> Result<Arc<dyn Oplog>, WorkerExecutorError>;
 

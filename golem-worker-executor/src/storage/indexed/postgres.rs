@@ -13,9 +13,9 @@
 // limitations under the License.
 
 use super::{
-    AgentDataObservation, AgentIndexedState, FencedTxError, IndexedStorage, IndexedStorageError,
-    IndexedStorageMetaNamespace, IndexedStorageNamespace, KeyEpochChange, KeyEpochClaim,
-    ReleaseAgentResult, ScanResume, UnsealAgentResult,
+    AgentDataObservation, AgentIndexedState, DeleteFence, FencedTxError, IndexedStorage,
+    IndexedStorageError, IndexedStorageMetaNamespace, IndexedStorageNamespace, KeyEpochChange,
+    KeyEpochClaim, ReleaseAgentResult, ScanResume, UnsealAgentResult, WriteFence,
 };
 use crate::services::golem_config::IndexedStoragePostgresConfig;
 use async_trait::async_trait;
@@ -766,15 +766,10 @@ impl IndexedStorage for PostgresIndexedStorage {
         svc_name: &'static str,
         api_name: &'static str,
         state: &AgentIndexedState,
-        expected_epoch: Option<ShardEpoch>,
-        retain_epoch: bool,
+        fence: DeleteFence,
     ) -> Result<(), IndexedStorageError> {
         let _permit = self.acquire_permit().await;
-        if retain_epoch && expected_epoch.is_none() {
-            return Err(IndexedStorageError::Other(
-                "retaining an epoch requires an asserted epoch".into(),
-            ));
-        }
+        let (expected_epoch, retain_epoch) = fence.parts();
         if let Some(epoch) = expected_epoch {
             Self::to_i64(epoch.0, "epoch")?;
         }
@@ -1069,7 +1064,7 @@ impl IndexedStorage for PostgresIndexedStorage {
         key: &str,
         id: u64,
         value: Vec<u8>,
-        expected_epoch: Option<ShardEpoch>,
+        fence: WriteFence,
     ) -> Result<(), IndexedStorageError> {
         self.append_many(
             svc_name,
@@ -1078,7 +1073,7 @@ impl IndexedStorage for PostgresIndexedStorage {
             &namespace,
             key,
             vec![(id, Bytes::from(value))].into(),
-            expected_epoch,
+            fence,
         )
         .await
     }
@@ -1091,8 +1086,9 @@ impl IndexedStorage for PostgresIndexedStorage {
         namespace: &IndexedStorageNamespace,
         key: &str,
         pairs: Arc<[(u64, Bytes)]>,
-        expected_epoch: Option<ShardEpoch>,
+        fence: WriteFence,
     ) -> Result<(), IndexedStorageError> {
+        let expected_epoch = fence.epoch();
         if pairs.is_empty() {
             return Ok(());
         }
@@ -1313,15 +1309,10 @@ impl IndexedStorage for PostgresIndexedStorage {
         api_name: &'static str,
         namespace: IndexedStorageNamespace,
         key: &str,
-        expected_epoch: Option<ShardEpoch>,
-        retain_epoch: bool,
+        fence: DeleteFence,
     ) -> Result<(), IndexedStorageError> {
         let _permit = self.acquire_permit().await;
-        if retain_epoch && expected_epoch.is_none() {
-            return Err(IndexedStorageError::Other(
-                "retaining an epoch requires an asserted epoch".to_string(),
-            ));
-        }
+        let (expected_epoch, retain_epoch) = fence.parts();
         let retained_epoch = if retain_epoch {
             Some(Self::to_i64(
                 expected_epoch.expect("asserted epoch").0,
@@ -1439,8 +1430,9 @@ impl IndexedStorage for PostgresIndexedStorage {
         api_name: &'static str,
         namespace: IndexedStorageNamespace,
         key: &str,
-        expected_epoch: Option<ShardEpoch>,
+        fence: WriteFence,
     ) -> Result<bool, IndexedStorageError> {
+        let expected_epoch = fence.epoch();
         let _permit = self.acquire_permit().await;
         let mut namespace = Self::namespace(namespace);
         let (env, agent) = Self::key(&mut namespace, key)?;
@@ -1492,8 +1484,9 @@ impl IndexedStorage for PostgresIndexedStorage {
         target_namespace: IndexedStorageNamespace,
         target_key: &str,
         expected_last_id: u64,
-        expected_epoch: Option<ShardEpoch>,
+        fence: WriteFence,
     ) -> Result<bool, IndexedStorageError> {
+        let expected_epoch = fence.epoch();
         if expected_last_id == 0 {
             return Err(IndexedStorageError::Other(
                 "source index expected tip must be greater than zero".to_string(),
@@ -1764,8 +1757,9 @@ impl IndexedStorage for PostgresIndexedStorage {
         namespace: IndexedStorageNamespace,
         key: &str,
         last_dropped_id: u64,
-        expected_epoch: Option<ShardEpoch>,
+        fence: WriteFence,
     ) -> Result<(), IndexedStorageError> {
+        let expected_epoch = fence.epoch();
         let _permit = self.acquire_permit().await;
         let delete_if_empty = matches!(
             &namespace,
