@@ -1784,9 +1784,7 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         "an expired target receipt must not be replayed: {retry_after_target_expiry:?}"
     );
 
-    // The agent starts one invocation at a time, and the open input of `session` keeps its
-    // `echo` running, so a later session of `source` stays queued and has no prepared slots.
-    // A following session that must start therefore runs on an agent of its own.
+    // A separate healthy agent keeps an input open for concurrent forks and queued expiry.
     let concurrent_source = executor
         .start_agent(
             &component.id,
@@ -1890,9 +1888,10 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         "{results:?}"
     );
 
-    // The open input of `session` keeps `source` busy, so this session stays queued until it
-    // expires. Its invocation never starts, so the expiry requests the cancellation of the
-    // invocation and has no streams to cancel.
+    // The concurrent session keeps its healthy owner busy, so this session stays queued until
+    // it expires. Its invocation never starts, so expiry requests invocation cancellation and
+    // has no streams to cancel.
+    let expiry_owner = &concurrent_source;
     let expired_session = Uuid::new_v4().to_string();
     let input = schema_value_to_proto_with_streams(
         SchemaValue::Record {
@@ -1911,7 +1910,7 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         }),
         creation_intent: StreamSessionCreationIntent::ExplicitPut as i32,
         invocation: Some(InvocationStart {
-            target: Some(crate::agent::id_target(&source)),
+            target: Some(crate::agent::id_target(expiry_owner)),
             constructor: None,
             component_id: None,
             environment_id: Some(component.environment_id.into()),
@@ -1937,7 +1936,7 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             let expired = executor
-                .get_oplog(&source, OplogIndex::INITIAL)
+                .get_oplog(expiry_owner, OplogIndex::INITIAL)
                 .await?
                 .iter()
                 .any(|entry| {
@@ -1957,7 +1956,7 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
     .await
     .map_err(|_| anyhow::anyhow!("scheduled stream expiry was not committed"))??;
     let expiry_records = executor
-        .get_oplog(&source, OplogIndex::INITIAL)
+        .get_oplog(expiry_owner, OplogIndex::INITIAL)
         .await?
         .iter()
         .filter_map(|entry| {
@@ -1981,7 +1980,7 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         .clone()
         .read_stream_slot(ReadStreamSlotRequest {
             route_scope: "[\"environment\",\"1\",\"route\"]".into(),
-            agent_id: Some(source.agent_id.into()),
+            agent_id: Some(expiry_owner.agent_id.into()),
             environment_id: Some(component.environment_id.into()),
             auth_ctx: Some(AuthCtx::System.into()),
             session: expired_session.clone(),
@@ -2031,7 +2030,7 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
             }),
             creation_intent: StreamSessionCreationIntent::ExplicitPut as i32,
             invocation: Some(InvocationStart {
-                target: Some(crate::agent::id_target(&source)),
+                target: Some(crate::agent::id_target(expiry_owner)),
                 constructor: None,
                 component_id: None,
                 environment_id: Some(component.environment_id.into()),
@@ -2058,7 +2057,7 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             let expired = executor
-                .get_oplog(&source, OplogIndex::INITIAL)
+                .get_oplog(expiry_owner, OplogIndex::INITIAL)
                 .await?
                 .iter()
                 .any(|entry| {

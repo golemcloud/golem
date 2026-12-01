@@ -1077,9 +1077,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .then(|| {
                 never_started_ephemeral_admission(
                     &current_status.load(),
-                    (initial_worker_metadata.owner_kind != OwnerKind::EphemeralExternalTool)
-                        .then(|| InvocationId::constructor(initial_worker_metadata.fingerprint))
-                        .as_ref(),
+                    Some(&InvocationId::constructor(
+                        initial_worker_metadata.fingerprint,
+                    )),
                 )
             })
             .flatten();
@@ -1457,13 +1457,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             )
             .map_err(WorkerExecutorError::invalid_request)?,
         };
-        if initial_worker_metadata.owner_kind == OwnerKind::EphemeralExternalTool
-            && initial_worker_metadata.agent_mode == AgentMode::Durable
-        {
-            return Err(WorkerExecutorError::invalid_request(
-                "An external tool owner cannot use durable mode",
-            ));
-        }
         if initial_worker_metadata.owner_kind == OwnerKind::StandaloneTool {
             let invocation = initial_worker_metadata
                 .standalone_tool

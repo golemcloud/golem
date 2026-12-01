@@ -17,14 +17,15 @@ use super::{
     InvocationRejectionReason, InvocationRequest, InvocationResponse, InvocationSessionCompletion,
     InvocationSessionResult, InvocationSessionState, ResponseLease, SessionError,
     SessionStreamRole, StreamSession, UsesAllDeps, WorkerCtx, WorkerExecutorError,
-    WorkerExecutorImpl, detach_durable_attachment, durable_stream_mapping_to_proto,
-    end_attachment_on_failure, ends_only_the_attachment, invocation_request, invocation_response,
-    invocation_session_completion, invocation_session_result, mpsc, persisted_invocation_result,
-    pre_acceptance_rejection_reason, proto_agent_id_string, race_invocation_acceptance,
-    rejection_worker_error, request_agent_id, request_idempotency_key, route_durable_request,
-    send_attachment_revocation, send_protocol_failure, send_rejection,
-    send_rejection_with_worker_error, send_unvalidated_rejection, send_worker_failure,
-    until_response_closed, with_input_server_terminals,
+    WorkerExecutorImpl, abort_worker_failure, detach_durable_attachment,
+    durable_stream_mapping_to_proto, end_attachment_on_failure, ends_only_the_attachment,
+    invocation_request, invocation_response, invocation_session_completion,
+    invocation_session_result, persisted_invocation_result, pre_acceptance_rejection_reason,
+    proto_agent_id_string, race_invocation_acceptance, rejection_worker_error, request_agent_id,
+    request_idempotency_key, route_durable_request, send_attachment_revocation,
+    send_protocol_failure, send_rejection, send_rejection_with_worker_error,
+    send_unvalidated_rejection, send_worker_failure, until_response_closed,
+    with_input_server_terminals,
 };
 
 impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 'static>
@@ -34,7 +35,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         &self,
         mut inbound: tonic::Streaming<InvocationRequest>,
         first: Option<InvocationRequest>,
-        outward: mpsc::Sender<InvocationResponse>,
+        outward: super::InvocationSessionSender,
         response_lease: ResponseLease,
         scope: &crate::worker::tasks::TaskScope,
     ) {
@@ -97,7 +98,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         };
 
         let state = Arc::new(tokio::sync::Mutex::new(state));
-        let (responses, mut response_rx) = mpsc::channel(32);
+        let (responses, mut response_rx) = super::InvocationSessionSender::channel(32);
         let response_state = state.clone();
         let response_state_changed = Arc::new(tokio::sync::Notify::new());
         let forwarder_state_changed = response_state_changed.clone();
@@ -107,8 +108,18 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         tokio::spawn(async move {
             let _guard = forwarder_guard;
             while let Some(response) = response_rx.recv().await {
+                let response = match response {
+                    Ok(response) => response,
+                    Err(error) => {
+                        outward_forwarder.abort(error).await;
+                        return;
+                    }
+                };
                 if let Err(error) = response_state.lock().await.validate_response(&response) {
                     tracing::error!(error, ?response, "Invalid invocation session response");
+                    outward_forwarder
+                        .abort(tonic::Status::internal(error))
+                        .await;
                     return;
                 }
                 forwarder_state_changed.notify_waiters();
@@ -301,7 +312,15 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                         .durable_streams
                         .as_ref()
                         .and_then(StreamSession::response_lease);
-                    accepted.durable_streams = Some(streams.with_response_lease(lease));
+                    let projection = accepted
+                        .durable_streams
+                        .as_ref()
+                        .and_then(StreamSession::projection_lease);
+                    accepted.durable_streams = Some(
+                        streams
+                            .with_response_lease(lease)
+                            .with_projection_lease(projection),
+                    );
                 }
                 Err(error) => {
                     send_worker_failure(&responses, error).await;
@@ -594,7 +613,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                                     .and_then(|result| result);
                                 if let Err(error) = result {
                                     if !ends_only_the_attachment(&error) {
-                                        send_protocol_failure(&responses, error).await;
+                                        abort_worker_failure(&responses, error.into_worker_executor_error(WorkerExecutorError::runtime)).await;
                                     }
                                     return;
                                 }
@@ -671,8 +690,21 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     return;
                 }
                 if persisted_result.is_none() {
-                    let _ = durable_streams.pump_input_cancellations(&responses, &high_waters).await;
-                    while output_pump.join_next().await.is_some() {}
+                    if let Err(error) = durable_streams.pump_input_cancellations(&responses, &high_waters).await {
+                        abort_worker_failure(&responses, error.into_worker_executor_error(WorkerExecutorError::runtime)).await;
+                        return;
+                    }
+                    while let Some(pumped) = output_pump.join_next().await {
+                        let result = pumped
+                            .map_err(|error| SessionError::from(format!("durable output pump task failed: {error}")))
+                            .and_then(|result| result);
+                        if let Err(error) = result {
+                            if !ends_only_the_attachment(&error) {
+                                abort_worker_failure(&responses, error.into_worker_executor_error(WorkerExecutorError::runtime)).await;
+                            }
+                            return;
+                        }
+                    }
                     send_worker_failure(&responses, error).await;
                     return;
                 }
@@ -737,10 +769,24 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                                 send_protocol_failure(&responses, finish_error).await;
                                 return;
                             }
-                            let _ = durable_streams
+                            if let Err(error) = durable_streams
                                 .pump_input_cancellations(&responses, &high_waters)
-                                .await;
-                            while output_pump.join_next().await.is_some() {}
+                                .await
+                            {
+                                abort_worker_failure(&responses, error.into_worker_executor_error(WorkerExecutorError::runtime)).await;
+                                return;
+                            }
+                            while let Some(pumped) = output_pump.join_next().await {
+                                let result = pumped
+                                    .map_err(|error| SessionError::from(format!("durable output pump task failed: {error}")))
+                                    .and_then(|result| result);
+                                if let Err(error) = result {
+                                    if !ends_only_the_attachment(&error) {
+                                        abort_worker_failure(&responses, error.into_worker_executor_error(WorkerExecutorError::runtime)).await;
+                                    }
+                                    return;
+                                }
+                            }
                             send_worker_failure(&responses, error).await;
                             return;
                         }
@@ -758,9 +804,9 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                                 output_pump_finished = output_pump.is_empty();
                             },
                             Err(error) => {
-                                end_attachment_on_failure(durable_streams, &responses, &high_waters, error, async {
-                                    while output_pump.join_next().await.is_some() {}
-                                }).await;
+                                if !ends_only_the_attachment(&error) {
+                                    abort_worker_failure(&responses, error.into_worker_executor_error(WorkerExecutorError::runtime)).await;
+                                }
                                 return;
                             }
                         }
@@ -792,7 +838,10 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 }
             }
             if let Some(Err(error)) = completed_output.take() {
-                let _ = durable_streams.pump_input_cancellations(&responses, &high_waters).await;
+                if let Err(error) = durable_streams.pump_input_cancellations(&responses, &high_waters).await {
+                    abort_worker_failure(&responses, error.into_worker_executor_error(WorkerExecutorError::runtime)).await;
+                    return;
+                }
                 send_worker_failure(&responses, error).await;
                 return;
             }
@@ -832,7 +881,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 }
             }
             if let Err(error) = durable_streams.pump_input_cancellations(&responses, &high_waters).await {
-                send_protocol_failure(&responses, error).await;
+                abort_worker_failure(&responses, error.into_worker_executor_error(WorkerExecutorError::runtime)).await;
                 return;
             }
             loop {

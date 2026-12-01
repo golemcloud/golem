@@ -233,10 +233,9 @@ type LocalAgentConfigEntry struct {
 }
 
 const (
-	OwnerKindComponentAgent        uint8 = 0
-	OwnerKindEphemeralExternalTool uint8 = 1
-	OwnerKindOplogProcessor        uint8 = 2
-	OwnerKindStandaloneTool        uint8 = 3
+	OwnerKindComponentAgent uint8 = 0
+	OwnerKindOplogProcessor uint8 = 1
+	OwnerKindStandaloneTool uint8 = 2
 )
 
 type OwnerKind = uint8

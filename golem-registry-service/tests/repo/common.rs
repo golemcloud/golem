@@ -15145,6 +15145,130 @@ pub async fn test_environment_type_ids_rollback_and_environment_isolation(deps: 
     }
 }
 
+pub async fn test_environment_discovered_tool_type_ids(deps: &Deps) {
+    let env = setup_resolve_env(deps).await;
+    let names = |values: &[&str]| {
+        values
+            .iter()
+            .map(|name| ToolName::try_from(*name).unwrap())
+            .collect()
+    };
+    let epoch = deps
+        .full_deployment_repo
+        .get_http_routing_epoch(env.environment_id)
+        .await
+        .unwrap();
+    let creation = type_id_deployment(deps, &env, 2, "shared-name").await;
+    let (first, second, deployed) = tokio::join!(
+        deps.full_deployment_repo
+            .allocate_environment_tool_type_ids(
+                env.environment_id,
+                names(&["shared-name", "discovered-a"])
+            ),
+        deps.full_deployment_repo
+            .allocate_environment_tool_type_ids(
+                env.environment_id,
+                names(&["shared-name", "discovered-b"])
+            ),
+        deps.full_deployment_repo.deploy(creation, false, epoch),
+    );
+    first.unwrap();
+    second.unwrap();
+    deployed
+        .unwrap()
+        .signal_new_events_available(&deps.test_registry_change_notifier());
+    let rows = deps
+        .full_deployment_repo
+        .list_environment_type_ids(env.environment_id)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(
+        rows.iter().map(|row| row.type_id).collect::<BTreeSet<_>>(),
+        BTreeSet::from([1, 2, 3, 4, 5])
+    );
+    let shared = rows
+        .iter()
+        .find(|row| row.kind == "tool" && row.name == "shared-name")
+        .unwrap();
+    let agent = rows
+        .iter()
+        .find(|row| row.kind == "agent-type" && row.name == "shared-name")
+        .unwrap();
+    assert_ne!(shared.type_id, agent.type_id);
+    let registered = deps
+        .full_deployment_repo
+        .list_deployment_registered_tools(env.environment_id, 2)
+        .await
+        .unwrap();
+    assert_eq!(registered.len(), 1);
+    assert_eq!(
+        registered[0].type_id,
+        Some(shared.type_id),
+        "static and discovered names share the retained Tool identity"
+    );
+    assert!(
+        deps.full_deployment_repo
+            .get_environment_tool_type_id(env.environment_id, "never-discovered")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        deps.full_deployment_repo
+            .list_environment_type_ids(env.environment_id)
+            .await
+            .unwrap(),
+        rows
+    );
+    assert_eq!(
+        deps.full_deployment_repo
+            .get_http_routing_epoch(env.environment_id)
+            .await
+            .unwrap(),
+        epoch + 1,
+        "discovery shares deployment's row lock but does not mutate the routing epoch"
+    );
+    deps.full_deployment_repo
+        .allocate_environment_tool_type_ids(env.environment_id, names(&[]))
+        .await
+        .unwrap();
+    deps.full_deployment_repo
+        .allocate_environment_tool_type_ids(
+            env.environment_id,
+            names(&["shared-name", "discovered-a"]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        deps.full_deployment_repo
+            .list_environment_type_ids(env.environment_id)
+            .await
+            .unwrap(),
+        rows
+    );
+    deps.full_deployment_repo
+        .deploy_current(
+            type_id_deployment(deps, &env, 3, "replacement").await,
+            false,
+        )
+        .await
+        .unwrap()
+        .signal_new_events_available(&deps.test_registry_change_notifier());
+    deps.full_deployment_repo
+        .allocate_environment_tool_type_ids(env.environment_id, names(&["shared-name"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        deps.full_deployment_repo
+            .get_environment_tool_type_id(env.environment_id, "shared-name")
+            .await
+            .unwrap()
+            .unwrap(),
+        *shared
+    );
+}
+
 pub async fn test_environment_type_ids_concurrent_deployments(deps: &Deps) {
     let env = setup_resolve_env(deps).await;
     let first = type_id_deployment(deps, &env, 2, "first-contender").await;

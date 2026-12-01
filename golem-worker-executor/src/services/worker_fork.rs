@@ -557,7 +557,7 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
         if source_metadata.initial_worker_metadata.owner_kind != OwnerKind::ComponentAgent {
             if matches!(
                 source_metadata.initial_worker_metadata.owner_kind,
-                OwnerKind::StandaloneTool | OwnerKind::EphemeralExternalTool
+                OwnerKind::StandaloneTool
             ) {
                 return Err(WorkerExecutorError::NotAnAgent {
                     agent_id: *source_agent_id,

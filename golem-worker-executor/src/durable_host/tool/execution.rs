@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::ToolAccess;
 use super::{
     AcceptedToolCall, Accessor, Arc, AsContextMut, AtomicBool, AttachmentMemory, DurableWorkerCtx,
     EntityCallMode, EntityInvocationDescriptor, FutureInvokeResultEntry, FutureToolInvokeGet,
@@ -286,15 +287,11 @@ where
     Ok(output)
 }
 
-pub(super) async fn await_tool_invoke_plans<U, Ctx>(
-    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+pub(super) async fn await_tool_invoke_plans<Ctx: WorkerCtx>(
+    accessor: &impl ToolAccess<Ctx>,
     mut plans: Vec<FutureToolInvokeGet>,
-) -> anyhow::Result<Vec<ToolInvokeResponse>>
-where
-    U: Send + 'static,
-    Ctx: WorkerCtx,
-{
-    let current_parent = accessor.with(|mut access| access.get().owner_invocation_id())?;
+) -> anyhow::Result<Vec<ToolInvokeResponse>> {
+    let current_parent = accessor.with_tool(|mut access| access.get().owner_invocation_id())?;
     let mut observed = Vec::new();
     let mut guards = Vec::new();
     for plan in &mut plans {
@@ -324,7 +321,7 @@ where
         }
     }
 
-    let lane_await = accessor.with(|mut access| {
+    let lane_await = accessor.with_tool(|mut access| {
         access.get().owner_execution.lane().await_invocations(
             &current_parent,
             observed
@@ -350,7 +347,7 @@ where
         }
     }
 
-    let runtime = accessor.with(|mut access| access.get().runtime_suspension.clone());
+    let runtime = accessor.with_tool(|mut access| access.get().runtime_suspension.clone());
     let executions = plans
         .iter()
         .filter_map(|plan| match plan {
@@ -578,16 +575,12 @@ async fn drive_tool_finalization<T: Send + 'static>(
     }
 }
 
-pub(super) async fn spawn_tool_execution<U, Ctx>(
-    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+pub(super) async fn spawn_tool_execution<Ctx: WorkerCtx>(
+    accessor: &impl ToolAccess<Ctx>,
     mut accepted: AcceptedToolCall,
     stdout: Option<Resource<ToolOutputEntry>>,
     stderr: Option<Resource<ToolOutputEntry>>,
-) -> anyhow::Result<Arc<ToolExecution>>
-where
-    U: Send + 'static,
-    Ctx: WorkerCtx,
-{
+) -> anyhow::Result<Arc<ToolExecution>> {
     register_tool_admission(accessor, &mut accepted)?;
     let caller = ToolCaller::capture(accessor)?;
     let execution = ToolExecution::new(
@@ -602,7 +595,7 @@ where
     accepted
         .operation
         .register_execution(Arc::downgrade(&execution))?;
-    if accessor.with(|mut access| {
+    if accessor.with_tool(|mut access| {
         access
             .get()
             .entity_cancellation()
@@ -621,7 +614,7 @@ where
         Some((started, ready)) => (Some(started), Some(ready)),
         None => (None, None),
     };
-    let endpoints = accessor.with(|mut access| -> anyhow::Result<_> {
+    let endpoints = accessor.with_tool(|mut access| -> anyhow::Result<_> {
         let ctx = access.get();
         let stdin = accepted
             .stdin
@@ -689,7 +682,7 @@ where
         .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?
     };
     accepted.durability.accept_execution_ownership();
-    tasks.spawn_entity(async move {
+    let supervisor = tasks.spawn_entity(async move {
         let result = execute_accepted_tool_call(
             &caller,
             accepted,
@@ -701,6 +694,7 @@ where
         .await;
         owned_execution.complete(result);
     });
+    accessor.retain_supervisor_join(supervisor);
     if let Some(ready) = completed_supervisor_ready
         && ready.await.is_err()
     {

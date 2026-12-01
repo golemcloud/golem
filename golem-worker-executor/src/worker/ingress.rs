@@ -454,14 +454,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .standalone_tool
                 .as_ref()
                 .ok_or_else(|| WorkerExecutorError::runtime("standalone owner has no identity"))?;
-            if !matches!(
-                activation.registered_tool.source,
-                golem_common::model::tool::ToolSource::Component { .. }
-            ) {
-                return Err(WorkerExecutorError::invalid_request(
-                    "standalone durable owners require a component tool",
-                ));
-            }
             if accepted.invocation_id != idempotency_key
                 || accepted.tool_name != tool_name
                 || accepted.command_path != command_path
@@ -1182,7 +1174,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     ) -> Result<(), WorkerExecutorError> {
         if matches!(
             self.initial_worker_metadata.owner_kind,
-            OwnerKind::StandaloneTool | OwnerKind::EphemeralExternalTool
+            OwnerKind::StandaloneTool
         ) {
             return Err(WorkerExecutorError::NotAnAgent {
                 agent_id: self.agent_id(),
@@ -1230,16 +1222,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             AgentInvocation::ExternalTool { .. } => kind != OwnerKind::OplogProcessor,
             AgentInvocation::ManualUpdate { .. }
             | AgentInvocation::LoadSnapshot { .. }
-            | AgentInvocation::SaveSnapshot { .. } => !matches!(
-                kind,
-                OwnerKind::EphemeralExternalTool | OwnerKind::StandaloneTool
-            ),
+            | AgentInvocation::SaveSnapshot { .. } => !matches!(kind, OwnerKind::StandaloneTool),
         };
         if !allowed {
-            if matches!(
-                kind,
-                OwnerKind::EphemeralExternalTool | OwnerKind::StandaloneTool
-            ) {
+            if matches!(kind, OwnerKind::StandaloneTool) {
                 return Err(WorkerExecutorError::NotAnAgent {
                     agent_id: self.agent_id(),
                 });

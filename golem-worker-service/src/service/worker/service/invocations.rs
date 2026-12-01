@@ -30,7 +30,7 @@ use golem_common::model::authority::{CatalogOperation, Resource};
 use golem_common::model::caller::Caller;
 use golem_common::model::card::{AgentInvocationIdPattern, AgentResourcePattern, AgentVerb};
 use golem_common::model::environment::EnvironmentId;
-use golem_common::model::tool::{ToolBindingOwner, ToolName, ToolSource};
+use golem_common::model::tool::{ToolBindingOwner, ToolName};
 use golem_common::model::{
     AgentId, AgentInvocationResult, BackgroundFailure, IdempotencyKey, InvocationOwner,
     OwnedAgentId, OwnedInvocationId, RESERVED_TYPE_TAG, StandaloneToolInvocation,
@@ -249,13 +249,6 @@ impl WorkerService {
                         vec![]
                     }
                 } else {
-                    if command.is_none()
-                        && !matches!(tool.registration.source, ToolSource::Component { .. })
-                    {
-                        return Err(WorkerServiceError::InvocationNotFound(format!(
-                            "tool {tool_name} has no standalone invocation lookup"
-                        )));
-                    }
                     state
                         .tool_bindings
                         .iter()
@@ -500,7 +493,7 @@ impl WorkerService {
     }
 
     /// The invocation owner after the caller is authorized for `access`.
-    /// This also accepts standalone tool owners and tag-0 owners for result reads.
+    /// This also accepts standalone tool owners for result reads.
     async fn agent_for_invocation_read(
         &self,
         environment_id: EnvironmentId,

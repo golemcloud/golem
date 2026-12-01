@@ -68,8 +68,7 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::component::Component;
 use std::collections::HashSet;
 use std::sync::{Arc, Weak};
-use wasmtime::component::Instance;
-use wasmtime::{ResourceLimiterAsync, Store};
+use wasmtime::ResourceLimiterAsync;
 use wasmtime_wasi::WasiView;
 use wasmtime_wasi_http::WasiHttpView;
 
@@ -616,7 +615,7 @@ pub trait ExternalOperations<Ctx: WorkerCtx> {
         latest_worker_status: &AgentStatusRecord,
     ) -> impl Future<Output = Result<Option<LastError>, crate::services::oplog::UnreadableOplog>> + Send;
 
-    /// Prepares a wasmtime instance after it has been created, but before it can be invoked.
+    /// Prepares a primary runtime after it has been created, but before it can be invoked.
     /// This can be used to restore the previous state of the worker, but by general it can be no-op.
     ///
     /// If the result is:
@@ -628,8 +627,7 @@ pub trait ExternalOperations<Ctx: WorkerCtx> {
     /// - Ok(PreparedInstance::Retry(RetryDecision::None)) - the preparation has been interrupted and should not be retried, but it is not an error (example: suspend after resuming a previously interrupted invocation)
     fn prepare_instance(
         agent_id: &AgentId,
-        instance: &Instance,
-        store: &mut Store<Ctx>,
+        runtime: &mut crate::worker::instance::PrimaryRuntime<Ctx>,
     ) -> impl Future<Output = Result<PreparedInstance, WorkerExecutorError>> + Send;
 
     /// Callback called when the executor's shard assignment has been changed

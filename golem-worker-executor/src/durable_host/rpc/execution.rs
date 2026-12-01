@@ -509,7 +509,8 @@ pub async fn await_streaming_rpc_acceptance(
             Err(
                 error @ (SessionError::Fenced(_)
                 | SessionError::Unreadable(_)
-                | SessionError::IncompleteOutput(_)),
+                | SessionError::IncompleteOutput(_)
+                | SessionError::RecoveryRequired),
             ) => {
                 return Err(error);
             }
@@ -633,7 +634,8 @@ pub fn spawn_streaming_invoke_and_await_task<Ctx: WorkerCtx>(
                                 Err(
                                     error @ (SessionError::Fenced(_)
                                     | SessionError::Unreadable(_)
-                                    | SessionError::IncompleteOutput(_)),
+                                    | SessionError::IncompleteOutput(_)
+                                    | SessionError::RecoveryRequired),
                                 ) => {
                                     return Err(error.into_trap());
                                 }

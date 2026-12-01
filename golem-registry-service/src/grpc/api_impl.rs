@@ -23,7 +23,7 @@ use crate::services::deployment::{
     DeployedMcpService, DeployedRoutesService, DeploymentError, DeploymentService,
 };
 use crate::services::environment_state::EnvironmentStateService;
-use crate::services::mcp_import::McpImportResolver;
+use crate::services::mcp_import::{McpImportResolver, McpImportResolverError};
 use crate::services::mcp_oauth::McpOAuthService;
 use crate::services::registry_change_notifier::RegistryChangeNotifier;
 use crate::services::resource_definition::ResourceDefinitionService;
@@ -271,20 +271,45 @@ impl RegistryServiceGrpcApi {
         request: ResolveMcpImportRequest,
     ) -> Result<Vec<u8>, GrpcApiError> {
         let source = Self::mcp_source(request.source)?;
-        let auth = request
+        let environment_id = source.environment_id;
+        let auth: AuthCtx = request
             .auth_ctx
             .ok_or("missing auth_ctx field")?
             .try_into()?;
-        let observation = if request.refresh {
+        let observation = if matches!(auth, AuthCtx::User(_) | AuthCtx::AdminImpersonation(_)) {
+            self.mcp_import_resolver
+                .inspect(source, auth, request.refresh)
+                .await?
+        } else if request.refresh {
             self.mcp_import_resolver.refresh(source, auth).await?
         } else {
             self.mcp_import_resolver
                 .resolve_observation(source, auth)
                 .await?
         };
-        observation
+        let names = observation
+            .tools
+            .iter()
+            .map(|tool| {
+                let name = tool.definition.name().ok_or_else(|| {
+                    McpImportResolverError::Projection("missing projected tool name".into())
+                })?;
+                if uuid::Uuid::parse_str(name).is_ok() {
+                    return Err(McpImportResolverError::Projection(
+                        "UUID-shaped projected tool name".into(),
+                    ));
+                }
+                golem_common::model::tool::ToolName::try_from(name)
+                    .map_err(McpImportResolverError::Projection)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let json = observation
             .to_json()
-            .map_err(|error| GrpcApiError::from(error.to_string()))
+            .map_err(|error| GrpcApiError::from(error.to_string()))?;
+        self.deployment_service
+            .allocate_discovered_tool_type_ids(environment_id, names)
+            .await?;
+        Ok(json)
     }
 
     async fn authenticate_token_internal(

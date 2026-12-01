@@ -46,6 +46,110 @@ impl<Ctx: WorkerCtx> NativeToolContext<Ctx> {
         self.shared.get_durable_environment().await
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub async fn test_bodyless_http_head(&mut self, uri: http::Uri) -> anyhow::Result<u16> {
+        crate::durable_host::p3::http::native_head_test_support::head(&mut self.shared, uri).await
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub async fn test_write_scratch(&mut self, bytes: Vec<u8>) -> anyhow::Result<()> {
+        use crate::services::agent_filesystem::{
+            self as fs, AccessMode, FileDisposition, Follow, OpenNode, OpenOptions, PathTarget,
+            WritePlacement,
+        };
+        use crate::wasi_filesystem::run_agent_filesystem_call;
+        anyhow::ensure!(bytes.len() <= 64, "scratch input exceeds 64 bytes");
+        let (generation, target) = self.shared.with_ctx(|ctx| {
+            anyhow::ensure!(
+                ctx.filesystem_capability()
+                    == golem_common::model::entity::FilesystemCapability::Capable,
+                "native scratch requires filesystem capability"
+            );
+            let target = ctx.filesystem_preopen().with_node(|node| match node {
+                OpenNode::Directory(directory) => {
+                    Ok(PathTarget::at(directory, "native-owner-scratch.txt"))
+                }
+                _ => anyhow::bail!("native scratch preopen is not a directory"),
+            })?;
+            Ok::<_, anyhow::Error>((ctx.filesystem_generation_handle(), target))
+        })?;
+        let opened = run_agent_filesystem_call(fs::open(
+            &generation,
+            target,
+            OpenOptions::File {
+                access: AccessMode::ReadWrite,
+                disposition: FileDisposition::CreateExclusive,
+                follow: Follow::No,
+            },
+        ))
+        .await?;
+        let OpenNode::File(file) = opened.node else {
+            anyhow::bail!("native scratch is not a file");
+        };
+        let length = bytes.len() as u64;
+        let written = run_agent_filesystem_call(fs::write(
+            &generation,
+            &file,
+            WritePlacement::At(0),
+            bytes.into(),
+        ))
+        .await?;
+        anyhow::ensure!(
+            written.written == length,
+            "native scratch write is incomplete"
+        );
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub async fn test_read_scratch(&mut self) -> anyhow::Result<Vec<u8>> {
+        use crate::services::agent_filesystem::{
+            self as fs, AccessMode, Follow, ObjectKind, OpenNode, OpenOptions, PathTarget,
+            ReadRange,
+        };
+        use crate::wasi_filesystem::run_agent_filesystem_call;
+        let (generation, target) = self.shared.with_ctx(|ctx| {
+            anyhow::ensure!(
+                ctx.filesystem_capability()
+                    == golem_common::model::entity::FilesystemCapability::Capable,
+                "native scratch requires filesystem capability"
+            );
+            let target = ctx.filesystem_preopen().with_node(|node| match node {
+                OpenNode::Directory(directory) => {
+                    Ok(PathTarget::at(directory, "native-owner-scratch.txt"))
+                }
+                _ => anyhow::bail!("native scratch preopen is not a directory"),
+            })?;
+            Ok::<_, anyhow::Error>((ctx.filesystem_generation_handle(), target))
+        })?;
+        let opened = run_agent_filesystem_call(fs::open(
+            &generation,
+            target,
+            OpenOptions::Existing {
+                expected: ObjectKind::File,
+                access: AccessMode::Read,
+                follow: Follow::No,
+            },
+        ))
+        .await?;
+        let OpenNode::File(file) = opened.node else {
+            anyhow::bail!("native scratch is not a file");
+        };
+        Ok(run_agent_filesystem_call(fs::read_file(
+            &generation,
+            &file,
+            ReadRange {
+                offset: 0,
+                length: 65,
+            },
+        ))
+        .await?
+        .to_vec())
+    }
+
     pub async fn get_config_value(
         &mut self,
         path: Vec<String>,

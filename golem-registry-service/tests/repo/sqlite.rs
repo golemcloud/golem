@@ -777,6 +777,11 @@ async fn test_environment_type_ids_survive_removal_and_readdition(deps: &Deps) {
 }
 
 #[test]
+async fn test_environment_discovered_tool_type_ids(deps: &Deps) {
+    crate::repo::common::test_environment_discovered_tool_type_ids(deps).await;
+}
+
+#[test]
 async fn test_environment_type_ids_rollback_and_environment_isolation(deps: &Deps) {
     crate::repo::common::test_environment_type_ids_rollback_and_environment_isolation(deps).await;
 }

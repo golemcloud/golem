@@ -137,6 +137,7 @@ pub(super) struct StandaloneFixture {
     pub environment: Arc<TestEnvironmentStateService>,
     pub effect_gate: Arc<NativeOrderEffectGate>,
     pub effects: Arc<AtomicUsize>,
+    pub owner_loads: Arc<AtomicUsize>,
     pub checkpoints: UnboundedReceiver<CrashCheckpointArrival>,
     pub promises: UnboundedReceiver<PromiseCheckpointArrival>,
     pub release_wakes: CancellationToken,
@@ -185,6 +186,8 @@ impl StandaloneFixture {
         let release_wakes = CancellationToken::new();
         let storage = Arc::new(std::sync::Mutex::new(None));
         let retention_insert = Arc::new(retention_storage::RetentionInsertGate::default());
+        let owner_loads = Arc::new(AtomicUsize::new(0));
+        let loads = owner_loads.clone();
         let overrides = TestExecutorOverrides {
             environment_state_service: Some(discovery.unwrap_or_else(|| environment.clone())),
             wrap_scheduler_storage: Some(Arc::new({
@@ -207,7 +210,7 @@ impl StandaloneFixture {
             wrap_component_service: Some(Arc::new(move |inner| {
                 Arc::new(BaselineOwnerComponentService {
                     inner,
-                    owner_loads: Default::default(),
+                    owner_loads: loads.clone(),
                     http_port,
                     plugins: Default::default(),
                     extra_env: BTreeMap::from([
@@ -248,6 +251,7 @@ impl StandaloneFixture {
             environment,
             effect_gate,
             effects,
+            owner_loads,
             checkpoints,
             promises,
             release_wakes,

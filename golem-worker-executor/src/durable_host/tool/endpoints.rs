@@ -13,20 +13,20 @@
 // limitations under the License.
 
 use super::StreamError;
+use super::ToolAccess;
 use super::{
     Accessor, Arc, AsContextMut, AttachmentConsumer, AttachmentController, AttachmentMemory,
     AttachmentObserver, AttachmentStreamProducer, ByteStreamFailure, Cancellable,
-    DurableByteInputProducer, DurableCallSession, DurableFunctionType, DurableInputEndpoint,
-    DurableInputProducer, DurableWorkerCtx, GolemToolResponseSecretHoldAdmission, HasActiveAgents,
-    HasSelf, HasWorker, HostRequestGolemToolResponseSecretHoldAdmission,
+    DurableCallSession, DurableFunctionType, DurableInputEndpoint, DurableInputProducer,
+    DurableWorkerCtx, GolemToolResponseSecretHoldAdmission, HasActiveAgents, HasSelf, HasWorker,
+    HostRequestGolemToolResponseSecretHoldAdmission,
     HostResponseGolemToolResponseSecretHoldAdmission, NativeToolOutput, NativeToolStdin, OnceLock,
     Pin, Poll, Resource, SerializableToolError, SerializableToolRpcError, Source, StoreContextMut,
     StreamConsumer, StreamReader, StreamResult, TaskContext, ToolBodyStdin, ToolCallStdin,
     ToolInvokeResponse, ToolOutputEntry, ToolOutputWriterEntry, ToolStdinEntry,
-    ToolStdinStreamConsumer, ToolStdinStreamItem, ToolStdinStreamPumpTask,
-    UnderlyingToolStdinStreamConsumer, WorkerCtx, WorkerExecutorError, attachment_pair,
-    authorize_live_permissions_at_serialized_access, discard_producer, durability, input, mpsc,
-    oneshot, secret_hold_targets_for_value,
+    ToolStdinStreamConsumer, ToolStdinStreamItem, ToolStdinStreamPumpTask, WorkerCtx,
+    WorkerExecutorError, attachment_pair, authorize_live_permissions_at_serialized_access,
+    discard_producer, durability, input, mpsc, oneshot, secret_hold_targets_for_value,
 };
 
 impl<Ctx: WorkerCtx> ToolStdinStreamPumpTask<Ctx> {
@@ -85,25 +85,33 @@ impl<Ctx: WorkerCtx> ToolStdinStreamPumpTask<Ctx> {
                 return;
             }
         }
-        let _ = match self
-            .source_cancel
-            .as_ref()
-            .and_then(|terminal| terminal.get())
-        {
-            Some(StreamError::Cancelled) => self.producer.fail(ByteStreamFailure::Cancelled),
-            Some(StreamError::Abandoned) => self.producer.fail(ByteStreamFailure::Abandoned),
-            Some(StreamError::ResourceExhausted(_)) => {
-                self.producer.fail(ByteStreamFailure::ResourceExhausted)
-            }
-            Some(StreamError::Trapped(message) | StreamError::Interrupted(message)) => self
-                .producer
-                .fail(ByteStreamFailure::Failed(message.clone())),
-            Some(StreamError::Failed(value)) => self
-                .producer
-                .fail(ByteStreamFailure::Failed(format!("{value:?}"))),
-            None => self.producer.finish(),
-        };
+        finish_stdin_source(
+            &self.producer,
+            self.source_cancel
+                .as_ref()
+                .and_then(|terminal| terminal.get()),
+        );
     }
+}
+
+fn finish_stdin_source(
+    producer: &super::attachment::AttachmentProducer,
+    failure: Option<&StreamError>,
+) {
+    let _ = match failure {
+        Some(StreamError::Cancelled) => producer.fail(ByteStreamFailure::Cancelled),
+        Some(StreamError::Abandoned) => producer.fail(ByteStreamFailure::Abandoned),
+        Some(StreamError::ResourceExhausted(_)) => {
+            producer.fail(ByteStreamFailure::ResourceExhausted)
+        }
+        Some(StreamError::Trapped(message) | StreamError::Interrupted(message)) => {
+            producer.fail(ByteStreamFailure::Failed(message.clone()))
+        }
+        Some(StreamError::Failed(value)) => {
+            producer.fail(ByteStreamFailure::Failed(format!("{value:?}")))
+        }
+        None => producer.finish(),
+    };
 }
 
 impl ToolStdinEntry {
@@ -206,80 +214,6 @@ impl<D> StreamConsumer<D> for ToolStdinStreamConsumer {
     }
 }
 
-impl UnderlyingToolStdinStreamConsumer {
-    pub(super) fn new(
-        items: mpsc::UnboundedSender<ToolStdinStreamItem>,
-        observer: AttachmentObserver,
-        max_chunk_bytes: usize,
-    ) -> Self {
-        Self {
-            items: Some(items),
-            pending_acknowledgement: None,
-            attachment_closed: Box::pin(async move { observer.wait_terminal().await }),
-            max_chunk_bytes,
-        }
-    }
-}
-
-impl<D> StreamConsumer<D> for UnderlyingToolStdinStreamConsumer {
-    type Item = u8;
-
-    fn poll_consume(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        mut store: StoreContextMut<'_, D>,
-        source: Source<'_, Self::Item>,
-        finish: bool,
-    ) -> Poll<wasmtime::Result<StreamResult>> {
-        if self.attachment_closed.as_mut().poll(cx).is_ready() {
-            self.items.take();
-            return Poll::Ready(Ok(StreamResult::Dropped));
-        }
-
-        if let Some(acknowledged) = &mut self.pending_acknowledgement {
-            match Pin::new(acknowledged).poll(cx) {
-                Poll::Pending if finish => return Poll::Ready(Ok(StreamResult::Cancelled)),
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Ok(())) => self.pending_acknowledgement = None,
-                Poll::Ready(Err(_)) => {
-                    self.items.take();
-                    return Poll::Ready(Ok(StreamResult::Dropped));
-                }
-            }
-        }
-
-        if finish {
-            return Poll::Ready(Ok(StreamResult::Cancelled));
-        }
-
-        let mut source = source.as_direct(store.as_context_mut());
-        let remaining = source.remaining();
-        if remaining.is_empty() {
-            return Poll::Ready(Ok(StreamResult::Completed));
-        }
-
-        let count = remaining.len().min(self.max_chunk_bytes.max(1));
-        let received = remaining[..count].to_vec();
-        source.mark_read(count);
-        let (acknowledged, acknowledgement) = oneshot::channel();
-        let Some(items) = &self.items else {
-            return Poll::Ready(Ok(StreamResult::Dropped));
-        };
-        if items
-            .send(ToolStdinStreamItem {
-                item: Ok(received),
-                acknowledged,
-            })
-            .is_err()
-        {
-            self.items.take();
-            return Poll::Ready(Ok(StreamResult::Dropped));
-        }
-        self.pending_acknowledgement = Some(acknowledgement);
-        Poll::Ready(Ok(StreamResult::Completed))
-    }
-}
-
 impl ToolOutputEntry {
     pub(crate) fn into_writer(mut self) -> ToolOutputWriterEntry {
         ToolOutputWriterEntry {
@@ -348,17 +282,13 @@ pub(super) fn native_output_handles(
     )
 }
 
-pub(super) async fn admit_tool_response_secret_holds<U, Ctx>(
-    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+pub(super) async fn admit_tool_response_secret_holds<Ctx: WorkerCtx>(
+    accessor: &impl ToolAccess<Ctx>,
     response: ToolInvokeResponse,
     invocation_id: crate::durable_host::concurrent::InvocationIdSource,
     parent_start_index: Option<golem_common::model::oplog::OplogIndex>,
-) -> anyhow::Result<ToolInvokeResponse>
-where
-    U: Send + 'static,
-    Ctx: WorkerCtx,
-{
-    let (value, targets) = accessor.with(|mut access| {
+) -> anyhow::Result<ToolInvokeResponse> {
+    let (value, targets) = accessor.with_tool(|mut access| {
         let ctx = access.get();
         let value = match &response {
             Ok(result) => result.result.as_deref(),
@@ -384,31 +314,32 @@ where
         value: value.expect("secret hold targets require a response value"),
         targets: targets.clone(),
     };
-    let admission =
+    let options = crate::durable_host::concurrent::AccessClaimOptions {
+        invocation_id,
+        parent_start_index,
+        incomplete_repair_authorized_by_scope: parent_start_index.is_some(),
+        ..Default::default()
+    };
+    let live_action = async || {
+        Ok::<_, anyhow::Error>(HostResponseGolemToolResponseSecretHoldAdmission {
+            admitted: authorize_live_permissions_at_serialized_access(
+                accessor,
+                accessor.getter(),
+                &targets,
+            )
+            .await?
+            .is_ok(),
+        })
+    };
+    let admission = if let Some(guest) = accessor.guest_accessor() {
         DurableCallSession::<GolemToolResponseSecretHoldAdmission, Cancellable>::invoke_access_with_options(
-            accessor,
-            accessor.getter(),
-            request,
-            DurableFunctionType::ReadLocal,
-            crate::durable_host::concurrent::AccessClaimOptions {
-                invocation_id,
-                parent_start_index,
-                incomplete_repair_authorized_by_scope: parent_start_index.is_some(),
-                ..Default::default()
-            },
-            async || {
-                Ok::<_, anyhow::Error>(HostResponseGolemToolResponseSecretHoldAdmission {
-                    admitted: authorize_live_permissions_at_serialized_access(
-                        accessor,
-                        accessor.getter(),
-                        &targets,
-                    )
-                    .await?
-                    .is_ok(),
-                })
-            },
-        )
-        .await?;
+            guest, accessor.getter(), request, DurableFunctionType::ReadLocal, options, live_action,
+        ).await?
+    } else {
+        DurableCallSession::<GolemToolResponseSecretHoldAdmission, Cancellable>::invoke_context_with_options(
+            accessor, accessor.getter(), request, DurableFunctionType::ReadLocal, options, live_action,
+        ).await?
+    };
     if admission.admitted {
         Ok(response)
     } else {
@@ -418,17 +349,13 @@ where
     }
 }
 
-pub(super) fn close_stdin<U, Ctx>(
-    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+pub(super) fn close_stdin<Ctx: WorkerCtx>(
+    accessor: &impl ToolAccess<Ctx>,
     stdin: Option<ToolCallStdin>,
-) -> anyhow::Result<()>
-where
-    U: Send + 'static,
-    Ctx: WorkerCtx,
-{
+) -> anyhow::Result<()> {
     match stdin {
         Some(ToolCallStdin::Attachment(stdin)) => {
-            accessor.with(|mut access| access.get().table().delete(stdin).map(|_| ()))?;
+            accessor.with_tool(|mut access| access.get().table().delete(stdin).map(|_| ()))?;
         }
         // The end of the call's session cancels the durable stdin that nobody read.
         Some(ToolCallStdin::Durable(_)) | None => {}
@@ -436,16 +363,12 @@ where
     Ok(())
 }
 
-pub(super) fn reject_output<U, Ctx>(
-    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+pub(super) fn reject_output<Ctx: WorkerCtx>(
+    accessor: &impl ToolAccess<Ctx>,
     output: Option<Resource<ToolOutputEntry>>,
-) -> anyhow::Result<()>
-where
-    U: Send + 'static,
-    Ctx: WorkerCtx,
-{
+) -> anyhow::Result<()> {
     if let Some(output) = output {
-        accessor.with(|mut access| {
+        accessor.with_tool(|mut access| {
             let ctx = access.get();
             let mut output = ctx.table().delete(output)?;
             durability::dispose_producer(
@@ -485,17 +408,13 @@ pub(super) fn cleanup_tool_endpoints(
     }
 }
 
-pub(super) fn cleanup_failed_tool_dispatch<U, Ctx>(
-    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+pub(super) fn cleanup_failed_tool_dispatch<Ctx: WorkerCtx>(
+    accessor: &impl ToolAccess<Ctx>,
     stdin: Option<u32>,
     stdout: Option<u32>,
     stderr: Option<u32>,
     error: anyhow::Error,
-) -> anyhow::Error
-where
-    U: Send + 'static,
-    Ctx: WorkerCtx,
-{
+) -> anyhow::Error {
     cleanup_tool_endpoints(
         error,
         || {
@@ -552,29 +471,143 @@ where
 
 /// Feeds the durable stdin of a call that a client started into an attachment for a native
 /// body. The host reads the durable input; dropping the reader cancels it for the client.
-pub(super) fn create_native_underlying_stdin<Ctx>(
-    accessor: &Accessor<Ctx, HasSelf<DurableWorkerCtx<Ctx>>>,
+pub(super) fn create_native_underlying_stdin<U, Ctx>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     endpoint: DurableInputEndpoint,
 ) -> anyhow::Result<Resource<ToolStdinEntry>>
 where
+    U: Send + 'static,
     Ctx: WorkerCtx,
 {
-    accessor.with(|mut access| {
+    let (stdin, pump) = prepare_host_underlying_stdin(accessor, endpoint)?;
+    let captured = accessor.with_tool(|mut access| access.get().attribution.capture());
+    if let Err(error) = accessor.spawn(async move |accessor| captured.run(pump.run(accessor)).await)
+    {
+        return Err(cleanup_tool_endpoints(
+            error.into(),
+            || close_stdin(accessor, Some(ToolCallStdin::Attachment(stdin))),
+            || Ok(()),
+            || Ok(()),
+        ));
+    }
+    Ok(stdin)
+}
+
+pub(super) fn create_host_underlying_stdin<Ctx: WorkerCtx>(
+    accessor: &super::access::NativeToolAccess<Ctx>,
+    endpoint: DurableInputEndpoint,
+) -> anyhow::Result<Resource<ToolStdinEntry>> {
+    let (stdin, pump) = prepare_host_underlying_stdin(accessor, endpoint)?;
+    let captured = accessor.context.with_ctx(|ctx| ctx.attribution.capture());
+    let owned_access = accessor.clone();
+    if let Err(error) = accessor.tasks.spawn(async move {
+        captured
+            .run(pump.run(&owned_access))
+            .await
+            .map_err(|error| WorkerExecutorError::from(anyhow::Error::from(error)))
+    }) {
+        return Err(cleanup_tool_endpoints(
+            error.into(),
+            || close_stdin(accessor, Some(ToolCallStdin::Attachment(stdin))),
+            || Ok(()),
+            || Ok(()),
+        ));
+    }
+    Ok(stdin)
+}
+
+struct HostStdinPump {
+    input: DurableInputProducer,
+    producer: super::attachment::AttachmentProducer,
+    observer: AttachmentObserver,
+    source_cancel: Arc<OnceLock<StreamError>>,
+}
+
+trait HostStdinReceive: Send {
+    fn receive(
+        &mut self,
+        finish: bool,
+    ) -> impl std::future::Future<Output = anyhow::Result<Option<Vec<u8>>>> + Send;
+}
+
+struct DurableHostStdinReceive<'a, Ctx: WorkerCtx, A: ToolAccess<Ctx>> {
+    input: &'a mut DurableInputProducer,
+    accessor: &'a A,
+    _ctx: std::marker::PhantomData<fn() -> Ctx>,
+}
+
+impl<Ctx: WorkerCtx, A: ToolAccess<Ctx>> HostStdinReceive for DurableHostStdinReceive<'_, Ctx, A> {
+    fn receive(
+        &mut self,
+        finish: bool,
+    ) -> impl std::future::Future<Output = anyhow::Result<Option<Vec<u8>>>> + Send {
+        self.input.receive_host_chunk(
+            self.accessor,
+            self.accessor.getter(),
+            |task| self.accessor.spawn_input_task(task),
+            finish,
+        )
+    }
+}
+
+impl HostStdinPump {
+    async fn run<Ctx: WorkerCtx>(
+        mut self,
+        accessor: &impl ToolAccess<Ctx>,
+    ) -> wasmtime::Result<()> {
+        pump_host_stdin(
+            &self.producer,
+            &self.observer,
+            &self.source_cancel,
+            &mut DurableHostStdinReceive {
+                input: &mut self.input,
+                accessor,
+                _ctx: std::marker::PhantomData,
+            },
+        )
+        .await
+        .map_err(wasmtime::Error::from_anyhow)
+    }
+}
+
+/// A write must finish before another durable observation is admitted. A reader drop
+/// cancels the durable source; an owner fence leaves it available for reconstruction.
+async fn pump_host_stdin(
+    producer: &super::attachment::AttachmentProducer,
+    observer: &AttachmentObserver,
+    source_cancel: &OnceLock<StreamError>,
+    receive: &mut impl HostStdinReceive,
+) -> anyhow::Result<()> {
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = observer.wait_terminal() => {
+                if !observer.owner_fenced() {
+                    receive.receive(true).await?;
+                }
+                return Ok(());
+            }
+            item = receive.receive(false) => item?,
+        };
+        let Some(bytes) = next else {
+            finish_stdin_source(producer, source_cancel.get());
+            return Ok(());
+        };
+        if producer.write(bytes).await.is_err() {
+            if !observer.owner_fenced() {
+                receive.receive(true).await?;
+            }
+            return Ok(());
+        }
+    }
+}
+
+fn prepare_host_underlying_stdin<Ctx: WorkerCtx>(
+    accessor: &impl ToolAccess<Ctx>,
+    endpoint: DurableInputEndpoint,
+) -> anyhow::Result<(Resource<ToolStdinEntry>, HostStdinPump)> {
+    accessor.with_tool(|mut access| {
         let source_cancel = Arc::new(OnceLock::new());
-        let ctx = access.get();
-        let producer = DurableByteInputProducer(
-            DurableInputProducer::new(endpoint)
-                .with_drop_cleanup(
-                    ctx.state
-                        .dropped_call_event_sender()
-                        .expect("dropped-call event sender is always available"),
-                    ctx.stream_runtime_teardown_probe(),
-                )
-                .with_producer_cancel_observer(source_cancel.clone()),
-        );
-        let producer =
-            crate::durable_host::attribution::Attributed::new(ctx.attribution.clone(), producer);
-        let source = StreamReader::new(&mut access, producer)?;
         let ctx = access.get();
         let memory = AttachmentMemory::for_store(
             ctx.public_state.worker().active_agents(),
@@ -582,42 +615,34 @@ where
         );
         let max_attachment_bytes = ctx.state.config.limits.max_tool_attachment_bytes;
         let (producer, consumer, observer) = attachment_pair(max_attachment_bytes, memory);
+        let runtime_teardown = ctx.stream_runtime_teardown_probe();
+        let input_attachment = observer.clone();
+        let input = DurableInputProducer::new(endpoint)
+            .with_drop_cleanup(
+                ctx.state
+                    .dropped_call_event_sender()
+                    .expect("dropped-call event sender is always available"),
+                Arc::new(move || runtime_teardown() || input_attachment.owner_fenced()),
+            )
+            .with_producer_cancel_observer(source_cancel.clone());
         let stdin = ctx.table().push(ToolStdinEntry { consumer })?;
-        let (items, received) = mpsc::unbounded_channel();
-        if let Err(error) = source.pipe(
-            &mut access,
-            UnderlyingToolStdinStreamConsumer::new(items, observer, max_attachment_bytes),
-        ) {
-            return Err(cleanup_tool_endpoints(
-                error.into(),
-                || {
-                    access.get().table().delete(stdin)?;
-                    Ok(())
-                },
-                || Ok(()),
-                || Ok(()),
-            ));
-        }
-        let task = ToolStdinStreamPumpTask::<Ctx> {
-            producer,
-            items: received,
-            source_cancel: Some(source_cancel),
-            _ctx: std::marker::PhantomData,
-        };
-        task.spawn(&mut access)?;
-        Ok(stdin)
+        Ok((
+            stdin,
+            HostStdinPump {
+                input,
+                producer,
+                observer,
+                source_cancel,
+            },
+        ))
     })
 }
 
-pub(super) fn create_output_attachment<U, Ctx>(
-    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+pub(super) fn create_output_attachment<Ctx: WorkerCtx>(
+    accessor: &impl ToolAccess<Ctx>,
     completion_only: bool,
-) -> anyhow::Result<(Resource<ToolOutputEntry>, AttachmentConsumer)>
-where
-    U: Send + 'static,
-    Ctx: WorkerCtx,
-{
-    accessor.with(|mut access| {
+) -> anyhow::Result<(Resource<ToolOutputEntry>, AttachmentConsumer)> {
+    accessor.with_tool(|mut access| {
         let ctx = access.get();
         let memory = AttachmentMemory::for_store(
             ctx.public_state.worker().active_agents(),
@@ -639,6 +664,105 @@ mod tests {
     use crate::durable_host::tool::attachment::AttachmentRead;
     use crate::workerctx::default::Context;
     use test_r::test;
+
+    #[derive(Default)]
+    struct HostInput {
+        observations: std::sync::atomic::AtomicUsize,
+        cancelled: std::sync::atomic::AtomicBool,
+        end: bool,
+        pending: bool,
+    }
+
+    impl HostStdinReceive for &HostInput {
+        async fn receive(&mut self, finish: bool) -> anyhow::Result<Option<Vec<u8>>> {
+            if finish {
+                self.cancelled
+                    .store(true, std::sync::atomic::Ordering::Release);
+                return Ok(None);
+            }
+            self.observations
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            if self.pending {
+                std::future::pending::<()>().await;
+            }
+            Ok((!self.end).then(|| b"abcd".to_vec()))
+        }
+    }
+
+    #[test]
+    #[test_r::timeout("10s")]
+    async fn host_stdin_backpressure_stops_observations_and_reader_drop_cancels_source() {
+        let (producer, consumer, observer) = attachment_pair(4, AttachmentMemory::inert());
+        producer.configure_live();
+        let input = HostInput::default();
+        let observations = &input.observations;
+        let cancelled = &input.cancelled;
+        let source_cancel = OnceLock::new();
+        let mut source = &input;
+        let pump = pump_host_stdin(&producer, &observer, &source_cancel, &mut source);
+        tokio::pin!(pump);
+        assert!(futures::poll!(&mut pump).is_pending());
+        assert_eq!(observations.load(std::sync::atomic::Ordering::Acquire), 2);
+        assert!(futures::poll!(&mut pump).is_pending());
+        assert_eq!(observations.load(std::sync::atomic::Ordering::Acquire), 2);
+        assert!(
+            matches!(consumer.read_next().await, AttachmentRead::Item(Ok(bytes)) if bytes == b"abcd")
+        );
+        assert!(futures::poll!(&mut pump).is_pending());
+        assert_eq!(observations.load(std::sync::atomic::Ordering::Acquire), 3);
+        drop(consumer);
+        pump.await.unwrap();
+        assert!(cancelled.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(observations.load(std::sync::atomic::Ordering::Acquire), 3);
+    }
+
+    #[test]
+    #[test_r::timeout("10s")]
+    async fn host_stdin_reader_drop_cancels_a_pending_receive() {
+        for fenced in [false, true] {
+            let (producer, consumer, observer) = attachment_pair(4, AttachmentMemory::inert());
+            producer.configure_live();
+            let controller = consumer.controller();
+            let input = HostInput {
+                pending: true,
+                ..Default::default()
+            };
+            let source_cancel = OnceLock::new();
+            let mut source = &input;
+            let pump = pump_host_stdin(&producer, &observer, &source_cancel, &mut source);
+            tokio::pin!(pump);
+            assert!(futures::poll!(&mut pump).is_pending());
+            if fenced {
+                controller.fence_owner();
+            }
+            drop(consumer);
+            pump.await.unwrap();
+            assert_eq!(
+                input.cancelled.load(std::sync::atomic::Ordering::Acquire),
+                !fenced
+            );
+        }
+    }
+
+    #[test]
+    #[test_r::timeout("10s")]
+    async fn host_stdin_source_failure_is_not_published_as_success() {
+        let (producer, consumer, observer) = attachment_pair(4, AttachmentMemory::inert());
+        producer.configure_live();
+        let source_cancel = OnceLock::new();
+        source_cancel.set(StreamError::Cancelled).unwrap();
+        let input = HostInput {
+            end: true,
+            ..Default::default()
+        };
+        pump_host_stdin(&producer, &observer, &source_cancel, &mut &input)
+            .await
+            .unwrap();
+        assert!(matches!(
+            consumer.read_next().await,
+            AttachmentRead::Item(Err(ByteStreamFailure::Cancelled))
+        ));
+    }
 
     #[test]
     #[test_r::timeout("10s")]

@@ -215,6 +215,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         epoch: u64,
         attempt: AttemptId,
     ) -> Result<StreamSession, WorkerExecutorError> {
+        let projection_lease = self
+            .durable_stream_producer
+            .retain_projection()
+            .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?;
         let response_lease = if self.agent_mode() == AgentMode::Ephemeral {
             Some(
                 self.durable_stream_producer
@@ -248,7 +252,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         .await
         .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?
         .with_attachment(epoch, attempt)
-        .with_response_lease(response_lease))
+        .with_response_lease(response_lease)
+        .with_projection_lease(Some(projection_lease)))
     }
 
     pub(crate) async fn resume_queued_method(
@@ -570,6 +575,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         instance_guard: OwnedMutexGuard<WorkerLifecycle>,
         route_scope: Option<String>,
     ) -> Result<DurableStreamingInvocationAcceptance, WorkerExecutorError> {
+        let projection_lease = self
+            .durable_stream_producer
+            .retain_projection()
+            .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?;
         let response_lease = if self.agent_mode() == AgentMode::Ephemeral {
             Some(
                 self.durable_stream_producer
@@ -967,7 +976,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             prepared.attempt.invocation.target_component_revision,
             request.input_element_types,
         )
-        .with_response_lease(response_lease);
+        .with_response_lease(response_lease)
+        .with_projection_lease(Some(projection_lease));
         let persisted_foreign_mappings = producer
             .materialize_bindings(persisted_foreign_bindings)
             .await
@@ -1136,6 +1146,19 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         self: &Arc<Self>,
         attempt: ResumeAttemptDescriptor,
     ) -> Result<DurableStreamingResumeAcceptance, WorkerExecutorError> {
+        let projection_lease = self
+            .durable_stream_producer
+            .retain_projection()
+            .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?;
+        self.resume_durable_streaming_invocation_with_projection(attempt, projection_lease)
+            .await
+    }
+
+    pub(crate) async fn resume_durable_streaming_invocation_with_projection(
+        self: &Arc<Self>,
+        attempt: ResumeAttemptDescriptor,
+        projection_lease: Arc<super::SessionProjectionLease>,
+    ) -> Result<DurableStreamingResumeAcceptance, WorkerExecutorError> {
         let operation = match attempt.operation {
             golem_common::model::durable_stream::StreamResumeOperation::Resume => "resume",
             golem_common::model::durable_stream::StreamResumeOperation::Takeover => "takeover",
@@ -1155,7 +1178,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .resume_durable_streaming_invocation_unmetered(attempt)
             .await
             .map(|mut acceptance| {
-                acceptance.streams = acceptance.streams.with_response_lease(response_lease);
+                acceptance.streams = acceptance
+                    .streams
+                    .with_response_lease(response_lease)
+                    .with_projection_lease(Some(projection_lease));
                 acceptance
             });
         match &result {

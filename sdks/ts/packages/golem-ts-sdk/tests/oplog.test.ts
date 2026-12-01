@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   enrichOplogEntries as rawEnrichOplogEntries,
+  type OwnerKind,
   type PublicOplogEntry as RawPublicOplogEntry,
 } from 'golem:api/oplog@1.5.0';
 import { AgentId, enrichOplogEntries } from '../src/host/oplog';
@@ -40,36 +41,41 @@ describe('oplog checkpoint enrichment', () => {
     expect(entry.val.lastBatchStart).toBe(12n);
   });
 
-  it('keeps the never-live mark of a create entry', () => {
-    const environmentId = { uuid: { highBits: 0n, lowBits: 1n } };
-    const agentId = AgentId.parse('00000007-0000-8000-8000-000000000002');
-    const create = (neverLive: boolean): RawPublicOplogEntry => ({
-      tag: 'create',
-      val: {
-        timestamp: { seconds: 1700000000n, nanoseconds: 0 },
-        agentId: AgentId.toWit(agentId),
-        ownerKind: 'component-agent',
-        agentMode: 'durable',
-        componentRevision: 3n,
-        env: [],
-        createdBy: { uuid: { highBits: 0n, lowBits: 4n } },
-        environmentId,
-        componentSize: 1024n,
-        initialTotalLinearMemorySize: 65536n,
-        initialActivePlugins: [],
-        localAgentConfig: [],
-        instanceId: { highBits: 0n, lowBits: 5n },
-        neverLive,
-      },
-    });
-    vi.mocked(rawEnrichOplogEntries).mockReturnValue([create(true), create(false)]);
+  it.each(['component-agent', 'oplog-processor', 'standalone-tool'] satisfies OwnerKind[])(
+    'keeps the owner kind %s and the never-live mark of a create entry',
+    (ownerKind) => {
+      const environmentId = { uuid: { highBits: 0n, lowBits: 1n } };
+      const agentId = AgentId.parse('00000007-0000-8000-8000-000000000002');
+      const create = (neverLive: boolean): RawPublicOplogEntry => ({
+        tag: 'create',
+        val: {
+          timestamp: { seconds: 1700000000n, nanoseconds: 0 },
+          agentId: AgentId.toWit(agentId),
+          ownerKind,
+          agentMode: 'durable',
+          componentRevision: 3n,
+          env: [],
+          createdBy: { uuid: { highBits: 0n, lowBits: 4n } },
+          environmentId,
+          componentSize: 1024n,
+          initialTotalLinearMemorySize: 65536n,
+          initialActivePlugins: [],
+          localAgentConfig: [],
+          instanceId: { highBits: 0n, lowBits: 5n },
+          neverLive,
+        },
+      });
+      vi.mocked(rawEnrichOplogEntries).mockReturnValue([create(true), create(false)]);
 
-    const [marked, unmarked] = enrichOplogEntries(environmentId, agentId, [], 99n);
-    if (marked?.tag !== 'create' || unmarked?.tag !== 'create') {
-      throw new Error('Expected create entries');
-    }
-    expect(marked.val.neverLive).toBe(true);
-    expect(unmarked.val.neverLive).toBe(false);
-    expect(marked.val.agentId.toString()).toBe('00000007-0000-8000-8000-000000000002');
-  });
+      const [marked, unmarked] = enrichOplogEntries(environmentId, agentId, [], 99n);
+      if (marked?.tag !== 'create' || unmarked?.tag !== 'create') {
+        throw new Error('Expected create entries');
+      }
+      expect(marked.val.neverLive).toBe(true);
+      expect(unmarked.val.neverLive).toBe(false);
+      expect(marked.val.ownerKind).toBe(ownerKind);
+      expect(unmarked.val.ownerKind).toBe(ownerKind);
+      expect(marked.val.agentId.toString()).toBe('00000007-0000-8000-8000-000000000002');
+    },
+  );
 });

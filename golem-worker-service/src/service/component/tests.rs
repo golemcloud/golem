@@ -114,6 +114,8 @@ pub(crate) struct TestRegistry {
     pub(crate) auth_contexts: Mutex<HashMap<TokenSecret, AuthCtx>>,
     pub(crate) auth_reads: std::sync::atomic::AtomicUsize,
     pub(crate) resolution_reads: std::sync::atomic::AtomicUsize,
+    pub(crate) mcp_observation: Mutex<Option<Result<McpImportObservation, RegistryServiceError>>>,
+    pub(crate) mcp_requests: Mutex<Vec<(McpImportSource, AuthCtx, bool)>>,
 }
 
 /// Holds the next deployed lookup after it read the registry state, until the test releases it.
@@ -151,6 +153,8 @@ impl TestRegistry {
             auth_contexts: Mutex::new(HashMap::new()),
             auth_reads: std::sync::atomic::AtomicUsize::new(0),
             resolution_reads: std::sync::atomic::AtomicUsize::new(0),
+            mcp_observation: Mutex::new(None),
+            mcp_requests: Mutex::new(Vec::new()),
         }
     }
 }
@@ -312,11 +316,19 @@ impl RegistryService for TestRegistry {
     }
     async fn resolve_mcp_import(
         &self,
-        _: &McpImportSource,
-        _: &AuthCtx,
-        _: bool,
+        source: &McpImportSource,
+        auth: &AuthCtx,
+        refresh: bool,
     ) -> Result<McpImportObservation, RegistryServiceError> {
-        unimplemented!()
+        self.mcp_requests
+            .lock()
+            .unwrap()
+            .push((source.clone(), auth.clone(), refresh));
+        self.mcp_observation
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("unexpected MCP discovery")
     }
     async fn resolve_agent_type_by_names(
         &self,

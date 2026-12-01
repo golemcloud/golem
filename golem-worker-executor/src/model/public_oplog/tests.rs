@@ -653,7 +653,6 @@ fn make_agent_metadata(
 
 #[test]
 async fn checkpoint_after_plugin_removal_uses_recorded_source_revision() {
-    use golem_common::base_model::component_metadata::ComponentProvisionConfig;
     use golem_common::model::component::PluginInstallationId;
     use golem_common::model::component::PluginPriority;
     use golem_common::model::component_metadata::ComponentMetadata;
@@ -686,7 +685,7 @@ async fn checkpoint_after_plugin_removal_uses_recorded_source_revision() {
                 component.revision = revision;
                 component.metadata = component
                     .metadata
-                    .with_component_config(Default::default(), ComponentProvisionConfig::default());
+                    .with_provision_configs(Default::default());
             }
             Ok(component)
         }
@@ -743,13 +742,22 @@ async fn checkpoint_after_plugin_removal_uses_recorded_source_revision() {
             Vec::new(),
             BTreeMap::new(),
         )
-        .with_component_config(
-            Default::default(),
-            ComponentProvisionConfig {
+        .with_provision_configs(BTreeMap::from([(
+            "Test".parse().unwrap(),
+            golem_common::model::component_metadata::AgentTypeProvisionConfig {
+                initial_permissions:
+                    golem_common::model::component::AgentTypeInitialPermissions::default_for_recipient(
+                        golem_common::model::card::recipient::RecipientPattern::Account {
+                            account: AccountEmail::new("test@golem"),
+                        },
+                    )
+                    .to_polymorphic_card(),
                 plugins: vec![plugin.clone()],
-                ..Default::default()
+                env: BTreeMap::new(),
+                config: Vec::new(),
+                files: Vec::new(),
             },
-        ),
+        )])),
         created_at: jiff::Timestamp::now(),
         wasm_hash: golem_common::model::diff::Hash::empty(),
         package_metadata: None,
@@ -785,8 +793,8 @@ async fn checkpoint_after_plugin_removal_uses_recorded_source_revision() {
         &owner,
         AgentMode::Durable,
         component_id,
-        OwnerKind::EphemeralExternalTool,
-        None,
+        OwnerKind::ComponentAgent,
+        Some(&"Test".parse().unwrap()),
         source_revision,
         ClaimVisibility::Hidden,
         None,
@@ -815,8 +823,8 @@ async fn checkpoint_after_plugin_removal_uses_recorded_source_revision() {
         &owner,
         AgentMode::Durable,
         component_id,
-        OwnerKind::EphemeralExternalTool,
-        None,
+        OwnerKind::ComponentAgent,
+        Some(&"Test".parse().unwrap()),
         updated_revision,
         ClaimVisibility::Hidden,
         None,
@@ -971,7 +979,7 @@ async fn public_oplog_enrichment_uses_authoritative_kind_without_rewriting_creat
         .await,
     );
     let timestamp = Timestamp::now_utc();
-    for owner_kind in [OwnerKind::OplogProcessor, OwnerKind::EphemeralExternalTool] {
+    for owner_kind in [OwnerKind::OplogProcessor] {
         let updated = PublicOplogEntry::from_oplog_entry(
             OplogIndex::INITIAL,
             OplogEntry::SuccessfulUpdate {
@@ -1002,10 +1010,7 @@ async fn public_oplog_enrichment_uses_authoritative_kind_without_rewriting_creat
         let PublicOplogEntry::SuccessfulUpdate(updated) = updated else {
             panic!("expected update")
         };
-        assert_eq!(
-            updated.new_active_plugins.len(),
-            usize::from(owner_kind == OwnerKind::EphemeralExternalTool)
-        );
+        assert!(updated.new_active_plugins.is_empty());
         assert_eq!(
             updated.bootstrap,
             Some(OplogRegion {
@@ -1032,17 +1037,14 @@ async fn public_oplog_enrichment_uses_authoritative_kind_without_rewriting_creat
             None,
         )
         .await;
-        assert_eq!(
-            activated.is_ok(),
-            owner_kind == OwnerKind::EphemeralExternalTool
-        );
+        assert!(activated.is_err());
     }
 
     let projection = CreateProjectionParameters {
         standalone_tool: None,
         agent_id: AgentId::from_parts(0, 1),
         agent_type_name: None,
-        owner_kind: OwnerKind::EphemeralExternalTool,
+        owner_kind: OwnerKind::ComponentAgent,
         agent_mode: AgentMode::Ephemeral,
         component_revision: revision,
         env: vec![("observed".to_string(), "value".to_string())],
@@ -1094,11 +1096,7 @@ async fn public_oplog_enrichment_uses_authoritative_kind_without_rewriting_creat
     );
     assert_eq!(public.instance_id, projection.instance_id);
     assert!(public.never_live);
-    assert_eq!(public.initial_active_plugins.len(), 1);
-    assert_eq!(
-        public.initial_active_plugins.first().unwrap().plugin_name,
-        "component-plugin"
-    );
+    assert!(public.initial_active_plugins.is_empty());
     let wire = crate::preview2::golem_api_1_x::oplog::PublicOplogEntry::try_from(
         PublicOplogEntry::Create(CreateParams {
             owner_kind: OwnerKind::OplogProcessor,

@@ -235,7 +235,7 @@ enum Invoked {
 impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
     pub(super) async fn record_retry_interrupt_failure(
         &self,
-        store: &Mutex<PrimaryStore<Ctx>>,
+        store: &Mutex<PrimaryRuntime<Ctx>>,
         kind: InterruptKind,
     ) {
         // The invocation callback may have committed its outcome while this stop was being
@@ -244,9 +244,11 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
         if !matches!(status.status, AgentStatus::Running | AgentStatus::Retrying) {
             return;
         }
-        store
-            .lock()
-            .await
+        let mut runtime = store.lock().await;
+        if !runtime.is_exclusive() {
+            return;
+        }
+        runtime
             .data_mut()
             .on_invocation_failure("interrupted during retry", &TrapType::Interrupt(kind), None)
             .await;
@@ -254,27 +256,6 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
 }
 
 impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
-    /// Process a queued worker invocation
-    pub(super) async fn process(&mut self, message: QueuedWorkerInvocation) -> CommandOutcome {
-        match message {
-            QueuedWorkerInvocation::GetWalletCards { sender } => {
-                let wallet = self
-                    .store
-                    .data_mut()
-                    .durable_ctx_mut()
-                    .active_agent_wallet_cards_snapshot()
-                    .await;
-                let _ = sender.send(wallet);
-                CommandOutcome::Continue
-            }
-            QueuedWorkerInvocation::AwaitReadyToProcessCommands { sender } => {
-                let _ = sender.send(Ok(()));
-                CommandOutcome::Continue
-            }
-            QueuedWorkerInvocation::SaveSnapshot => self.take_guest_snapshot().await,
-        }
-    }
-
     /// Process an external queued worker invocation - this is either an exported function invocation
     /// or a manual update request (which involves invoking the exported save-snapshot functions, so
     /// it is a special case of the exported function invocation).
@@ -383,7 +364,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             .await;
         // The busy period suspends the execution status when its last invocation ends.
         if start_in == StartIn::Serial {
-            self.store.data().set_suspended();
+            self.store.with_data(|ctx| ctx.set_suspended());
         }
         start
     }
@@ -491,6 +472,22 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                 start_in,
             )
             .await;
+        if !self.store.is_exclusive() {
+            if self.store.deferred_failure_mut().is_some() {
+                return AgentStart::Ended(CommandOutcome::BreakInnerLoop(RetryDecision::None));
+            }
+            let error = match result {
+                Err(
+                    InvocationFailure::Execution(error)
+                    | InvocationFailure::RejectedBeforeGuest(error),
+                ) => error,
+                Ok(_) => WorkerExecutorError::runtime(
+                    "native primary returned without reclaiming its invocation context",
+                ),
+            };
+            self.parent.record_recovery_failure(&error).await;
+            return AgentStart::Ended(self.invocation_failure_recovery(&error));
+        }
         let result = match result {
             Ok(Invoked::Declined) => return AgentStart::Ended(CommandOutcome::Continue),
             Ok(Invoked::Ended(result)) => Ok(result),
@@ -561,8 +558,11 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             span,
         } = busy;
         self.uses_streams = recorder.uses_streams;
+        let PrimaryRuntime::Wasm { store, .. } = &mut *self.store else {
+            unreachable!("only Wasm agent invocations join a busy period")
+        };
         let stepped = in_flight
-            .step(&mut self.store.as_context_mut(), waited, &mut recorder)
+            .step(&mut store.as_context_mut(), waited, &mut recorder)
             .instrument(span.clone())
             .await;
         match stepped {
@@ -776,7 +776,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                         )
                         .await;
                 }
-                let recorded = DurableWorkerCtx::<Ctx>::on_agent_method_failure(
+                let recorded = DurableWorkerCtx::<Ctx>::on_primary_method_failure(
                     self.store,
                     &display_name,
                     error,
@@ -888,10 +888,9 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             .collect::<Vec<_>>();
         let stream_session = self.uses_streams.then_some(&idempotency_key);
         let result = match (lowered, start_in) {
-            (Ok(lowered), StartIn::Serial) => invoke_live_observed_and_traced(
+            (Ok(lowered), StartIn::Serial) => invoke_primary_live(
                 lowered,
                 self.store,
-                self.instance,
                 invocation,
                 stream_session,
                 Some(recorder),
@@ -900,10 +899,13 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             .map(|result| result.map_or(Invoked::Declined, Invoked::Ended))
             .map_err(InvocationFailure::Execution),
             (Ok(lowered), StartIn::BusyPeriod { .. }) => {
+                let PrimaryRuntime::Wasm { store, instance } = &mut *self.store else {
+                    unreachable!("only Wasm agent invocations join a busy period")
+                };
                 match start_overlapping_invocation(
                     lowered,
-                    self.store,
-                    self.instance,
+                    store,
+                    instance,
                     invocation,
                     stream_session,
                     recorder,
@@ -928,6 +930,9 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             }
             (Err(error), _) => Err(InvocationFailure::Execution(error)),
         };
+        if !self.store.is_exclusive() {
+            return result;
+        }
         self.remove_spans(span_ids)
             .map_err(InvocationFailure::Execution)?;
         result
@@ -1018,7 +1023,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                     // Keep driving the Store while protocol-only completion acquires them.
                     let result = self
                         .store
-                        .run_concurrent(async move |_accessor| {
+                        .run_protocol(async move {
                             attribution
                                 .scoped(
                                     Some(invocation_key),
@@ -1348,7 +1353,6 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
 }
 
 pub(super) fn should_terminally_interrupt_ephemeral(
-    owner_kind: OwnerKind,
     agent_mode: AgentMode,
     decision: Option<&RetryDecision>,
 ) -> bool {
@@ -1356,8 +1360,7 @@ pub(super) fn should_terminally_interrupt_ephemeral(
         Some(
             RetryDecision::Immediate | RetryDecision::Delayed(_) | RetryDecision::ReacquirePermits,
         ) => agent_mode == AgentMode::Ephemeral,
-        Some(RetryDecision::TryStop(_)) => owner_kind == OwnerKind::EphemeralExternalTool,
-        None | Some(RetryDecision::None) => false,
+        None | Some(RetryDecision::None | RetryDecision::TryStop(_)) => false,
     }
 }
 

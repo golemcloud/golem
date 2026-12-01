@@ -231,20 +231,16 @@ impl DurableStreamStore {
     async fn download_history_payload<
         T: desert_rust::BinaryCodec + std::fmt::Debug + Clone + PartialEq + Send + Sync + 'static,
     >(
-        &self,
+        oplog: &dyn Oplog,
+        producer: &AgentId,
         oplog_index: OplogIndex,
         payload: OplogPayload<T>,
     ) -> Result<T, UnreadableOplog> {
-        self.oplog
+        oplog
             .download_payload_classified(payload)
             .await
             .map_err(|error| {
-                UnreadableOplog::of_payload(
-                    &self.producer,
-                    "stream history payload",
-                    oplog_index,
-                    error,
-                )
+                UnreadableOplog::of_payload(producer, "stream history payload", oplog_index, error)
             })
     }
 
@@ -252,12 +248,20 @@ impl DurableStreamStore {
         &self,
         oplog_index: OplogIndex,
     ) -> Result<StreamSessionRecord, StreamStoreError> {
-        let OplogEntry::StreamSession { record, .. } = self.oplog.read(oplog_index).await? else {
+        Self::read_session_record_from_oplog(self.oplog.as_ref(), &self.producer, oplog_index).await
+    }
+
+    pub(crate) async fn read_session_record_from_oplog(
+        oplog: &dyn Oplog,
+        producer: &AgentId,
+        oplog_index: OplogIndex,
+    ) -> Result<StreamSessionRecord, StreamStoreError> {
+        let OplogEntry::StreamSession { record, .. } = oplog.read(oplog_index).await? else {
             return Err(StreamStoreError::CorruptHistory(
                 "session metadata points at a non-session record".into(),
             ));
         };
-        let record = self.download_history_payload(oplog_index, record).await?;
+        let record = Self::download_history_payload(oplog, producer, oplog_index, record).await?;
         if !record.has_supported_format() {
             return Err(StreamStoreError::CorruptHistory(
                 "unsupported or malformed durable Stream Session record version".into(),
@@ -275,7 +279,13 @@ impl DurableStreamStore {
                 "stream batch index points at a non-item record".into(),
             ));
         };
-        let mut record = self.download_history_payload(oplog_index, record).await?;
+        let mut record = Self::download_history_payload(
+            self.oplog.as_ref(),
+            &self.producer,
+            oplog_index,
+            record,
+        )
+        .await?;
         self.fork_lineage
             .project_item_batch(oplog_index, &mut record)
             .map_err(StreamStoreError::CorruptHistory)?;

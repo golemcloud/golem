@@ -15,9 +15,11 @@
 use super::*;
 use crate::durable_host::replay_state::InvocationOverlap;
 use crate::worker::RecoveredInvocation;
+use crate::worker::instance::PrimaryRuntime;
 use crate::worker::invocation::{
     BusyStop, GuestCallSettlementError, InFlightInvocation, LoweredInvocation, ReturnRecorded,
-    Stepped, Waited, record_invocation_outcome, record_result_at_return, run_busy_period,
+    Stepped, Waited, invoke_primary_observed, record_invocation_outcome, record_result_at_return,
+    run_busy_period,
 };
 use golem_common::model::agent::AgentInvocationKind;
 use std::future::Future;
@@ -113,6 +115,84 @@ enum ReplayedOutcome {
 }
 
 impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
+    async fn try_load_primary_snapshot(store: &mut PrimaryRuntime<Ctx>) -> SnapshotRecoveryResult {
+        match store {
+            PrimaryRuntime::Wasm { instance, store } => {
+                Self::try_load_snapshot(store, instance).await
+            }
+            PrimaryRuntime::Host(_) => SnapshotRecoveryResult::NotAttempted,
+        }
+    }
+
+    async fn finalize_primary_snapshot_update(
+        store: &mut PrimaryRuntime<Ctx>,
+    ) -> Result<Option<RetryDecision>, WorkerExecutorError> {
+        match store {
+            PrimaryRuntime::Wasm { instance, store } => {
+                Self::finalize_pending_snapshot_update(instance, store).await
+            }
+            PrimaryRuntime::Host(_) => Err(WorkerExecutorError::runtime(
+                "native primary cannot load snapshots",
+            )),
+        }
+    }
+
+    async fn perform_primary_start_action(
+        store: &mut PrimaryRuntime<Ctx>,
+        action: start_outcome::StartAction,
+    ) -> Result<Option<RetryDecision>, WorkerExecutorError> {
+        match store {
+            PrimaryRuntime::Wasm { store, .. } => Self::perform_start_action(store, action).await,
+            PrimaryRuntime::Host(_) => Err(WorkerExecutorError::runtime(
+                "native primary cannot apply component updates",
+            )),
+        }
+    }
+
+    fn primary_rejects_diverged_record(
+        store: &mut PrimaryRuntime<Ctx>,
+        error: &WorkerExecutorError,
+    ) -> bool {
+        match store {
+            PrimaryRuntime::Wasm { store, .. } => Self::rejects_diverged_record(store, error),
+            PrimaryRuntime::Host(_) => false,
+        }
+    }
+
+    fn abandon_primary_snapshot(
+        store: &mut PrimaryRuntime<Ctx>,
+        error: &impl std::fmt::Display,
+        emit: bool,
+    ) -> RetryDecision {
+        match store {
+            PrimaryRuntime::Wasm { store, .. } => {
+                Self::abandon_diverged_automatic_snapshot(store, error, emit)
+            }
+            PrimaryRuntime::Host(_) => RetryDecision::None,
+        }
+    }
+
+    pub(crate) async fn on_primary_method_failure(
+        store: &mut PrimaryRuntime<Ctx>,
+        name: &str,
+        error: golem_common::model::oplog::AgentError,
+        streams: bool,
+        recorded: ResultRecordedAt,
+    ) -> Result<(), crate::worker::MethodFailureSettlementError> {
+        match store {
+            PrimaryRuntime::Wasm { store, .. } => {
+                Self::on_agent_method_failure(store, name, error, streams, recorded).await
+            }
+            PrimaryRuntime::Host(_) => {
+                Err(crate::worker::MethodFailureSettlementError::Invocation(
+                    WorkerExecutorError::runtime(
+                        "native primary cannot return an agent method failure",
+                    ),
+                ))
+            }
+        }
+    }
+
     /// Replays the recorded invocations of the start. A failure says
     /// whether the replay after an application snapshot diverged from the oplog with a typed
     /// divergence while the start still replayed it.
@@ -124,8 +204,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// phase, or the next recorded `AgentInvocationStarted` is at the cursor's head
     /// ([`run_busy_period`]). The entries between belong to the work that consumes them.
     pub(in crate::durable_host) async fn replay(
-        store: &mut Store<Ctx>,
-        instance: &Instance,
+        store: &mut PrimaryRuntime<Ctx>,
         refresh_replay_target: bool,
     ) -> Result<PreparedInstance, ReplayFailure> {
         let mut diverged = false;
@@ -269,8 +348,16 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                         .iter_mut()
                         .map(|invocation| &mut invocation.in_flight)
                         .collect::<Vec<_>>();
-                    let stop =
-                        run_busy_period(&mut store.as_context_mut(), &mut in_flight, wake).await;
+                    let stop = match store {
+                        PrimaryRuntime::Wasm { store, .. } => {
+                            run_busy_period(&mut store.as_context_mut(), &mut in_flight, wake).await
+                        }
+                        PrimaryRuntime::Host(_) => {
+                            break Err(WorkerExecutorError::runtime(
+                                "native primary cannot replay a guest busy period",
+                            ));
+                        }
+                    };
                     match stop {
                         Ok(BusyStop::Woken(Ok(true))) => {
                             match replay_state
@@ -329,11 +416,20 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                             live_at_start,
                         } = busy.remove(index);
                         let span = replay.span.clone();
-                        match in_flight
-                            .step(&mut store.as_context_mut(), waited, &mut replay.recorder)
-                            .instrument(span)
-                            .await
-                        {
+                        let stepped = match store {
+                            PrimaryRuntime::Wasm { store, .. } => {
+                                in_flight
+                                    .step(&mut store.as_context_mut(), waited, &mut replay.recorder)
+                                    .instrument(span)
+                                    .await
+                            }
+                            PrimaryRuntime::Host(_) => {
+                                break Err(WorkerExecutorError::runtime(
+                                    "native primary cannot step a guest invocation",
+                                ));
+                            }
+                        };
+                        match stepped {
                             Stepped::Waiting(in_flight) => {
                                 busy.insert(
                                     index,
@@ -371,15 +467,24 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                         let overlapping = replay_state.invocation_overlap().await
                             == InvocationOverlap::Overlapping;
                         if overlapping && lowered.runs_in_busy_period(stream_session.as_ref()) {
-                            match InFlightInvocation::start_replayed(
-                                lowered,
-                                &mut store.as_context_mut(),
-                                instance,
-                                replay.uses_streams,
-                            )
-                            .instrument(span)
-                            .await
-                            {
+                            let stepped = match store {
+                                PrimaryRuntime::Wasm { instance, store } => {
+                                    InFlightInvocation::start_replayed(
+                                        lowered,
+                                        &mut store.as_context_mut(),
+                                        instance,
+                                        replay.uses_streams,
+                                    )
+                                    .instrument(span)
+                                    .await
+                                }
+                                PrimaryRuntime::Host(_) => {
+                                    break Err(WorkerExecutorError::runtime(
+                                        "native primary cannot start a guest invocation",
+                                    ));
+                                }
+                            };
+                            match stepped {
                                 Stepped::Waiting(in_flight) => {
                                     busy.push(ReplayInFlight {
                                         in_flight,
@@ -394,15 +499,23 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                                 }
                             }
                         } else {
-                            let result = invoke_observed_and_traced(
+                            let result = invoke_primary_observed(
                                 lowered,
                                 store,
-                                instance,
                                 stream_session.as_ref(),
                                 Some(&mut replay.recorder),
                             )
                             .instrument(span)
                             .await;
+                            if !store.is_exclusive() {
+                                let failure = store.deferred_failure_mut().ok_or_else(|| {
+                                    WorkerExecutorError::runtime(
+                                        "shared primary has no invocation settlement",
+                                    )
+                                })?;
+                                failure.mark_startup();
+                                return Ok(PreparedInstance::Retry(RetryDecision::None));
+                            }
                             (replay, result)
                         }
                     }
@@ -441,6 +554,13 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             resume_result
         }
         .await;
+        if !store.is_exclusive() {
+            return result.map_err(|error| ReplayFailure {
+                error,
+                diverged,
+                provenance,
+            });
+        }
         // The Store keeps running the invocations that replay hands over.
         if !matches!(&result, Ok(PreparedInstance::Ready(recovered)) if !recovered.is_empty()) {
             store.data().set_suspended();
@@ -448,11 +568,11 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         // Result validation can consume the final recorded entry before detecting a mismatch.
         // Its typed replay error, rather than the resulting live cursor, identifies divergence.
         if let Err(error @ WorkerExecutorError::UnexpectedOplogEntry { .. }) = &result
-            && Self::rejects_diverged_record(store, error)
+            && Self::primary_rejects_diverged_record(store, error)
         {
-            return Ok(PreparedInstance::Retry(
-                Self::abandon_diverged_automatic_snapshot(store, error, true),
-            ));
+            return Ok(PreparedInstance::Retry(Self::abandon_primary_snapshot(
+                store, error, true,
+            )));
         }
         result.map_err(|error| ReplayFailure {
             error: Self::with_replay_start(store, error),
@@ -467,7 +587,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// context and start index. `others_in_flight` says whether other invocations of the busy
     /// period are in flight; their entries keep their own scope card and anchor.
     async fn begin_replayed_invocation(
-        store: &mut Store<Ctx>,
+        store: &mut PrimaryRuntime<Ctx>,
         entry: replay_state::AgentInvocationStartedEntry,
         agent_mode: AgentMode,
         others_in_flight: bool,
@@ -676,7 +796,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// result that was not recorded at the export's return, and decides what a failure means
     /// for the replay.
     async fn replayed_invocation_outcome(
-        store: &mut Store<Ctx>,
+        store: &mut PrimaryRuntime<Ctx>,
         mut replay: BegunReplay<Ctx>,
         invoke_result: Result<InvokeResult, WorkerExecutorError>,
         diverged: &mut bool,
@@ -768,7 +888,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                     let attribution = store.as_context().data().durable_ctx().attribution.clone();
                     let invocation_key = store.as_context().data().durable_ctx().invocation_key();
                     let result = store
-                        .run_concurrent(async move |_accessor| {
+                        .run_protocol(async move {
                             attribution
                                 .scoped(
                                     Some(invocation_key),
@@ -794,7 +914,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 if let Err(
                     crate::worker::MethodFailureSettlementError::Invocation(error)
                     | crate::worker::MethodFailureSettlementError::Recovery(error),
-                ) = Self::on_agent_method_failure(
+                ) = Self::on_primary_method_failure(
                     store,
                     full_function_name,
                     error,
@@ -834,7 +954,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// Decides what the failure of the replayed invocation `replay` with `invoke_result` means
     /// for the replay: the retry decision of the start, or the error it fails with.
     async fn replayed_invocation_failure(
-        store: &mut Store<Ctx>,
+        store: &mut PrimaryRuntime<Ctx>,
         replay: &BegunReplay<Ctx>,
         invoke_result: Result<InvokeResult, WorkerExecutorError>,
         diverged: &mut bool,
@@ -877,7 +997,9 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 // A rejected periodic snapshot is reported with its own index, so only a
                 // divergence that ends the replay names the snapshot that the replay started
                 // from.
-                let error = if snapshot_divergence && Self::rejects_diverged_record(store, &error) {
+                let error = if snapshot_divergence
+                    && Self::primary_rejects_diverged_record(store, &error)
+                {
                     error
                 } else {
                     Self::with_replay_start(store, error)
@@ -898,12 +1020,12 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             // usable periodic record or from its authoritative baseline.
             Some(TrapType::Error { error, .. })
                 if snapshot_divergence
-                    && Self::rejects_diverged_record(
+                    && Self::primary_rejects_diverged_record(
                         store,
                         &WorkerExecutorError::runtime(error.message()),
                     ) =>
             {
-                Some(Self::abandon_diverged_automatic_snapshot(
+                Some(Self::abandon_primary_snapshot(
                     store,
                     &error.message(),
                     true,
@@ -1033,7 +1155,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// replay of an update keeps no start, because the new code, not a snapshot load, decides its
     /// divergence. A divergence without an oplog index is not a position of the replay and keeps
     /// no start.
-    fn with_replay_start(store: &Store<Ctx>, error: WorkerExecutorError) -> WorkerExecutorError {
+    fn with_replay_start(
+        store: &PrimaryRuntime<Ctx>,
+        error: WorkerExecutorError,
+    ) -> WorkerExecutorError {
         let state = &store.data().durable_ctx().state;
         let mut divergence = match error {
             WorkerExecutorError::UnexpectedOplogEntry { divergence }
@@ -1137,8 +1262,7 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
 
     async fn prepare_instance(
         agent_id: &AgentId,
-        instance: &Instance,
-        store: &mut Store<Ctx>,
+        store: &mut PrimaryRuntime<Ctx>,
     ) -> Result<PreparedInstance, WorkerExecutorError> {
         debug!("Starting prepare_instance");
         let start = Instant::now();
@@ -1148,7 +1272,7 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
             // Ephemeral workers cannot be recovered
 
             // Only typed agent owners have an initialize call to replay.
-            let replay_decision = Self::replay(store, instance, false)
+            let replay_decision = Self::replay(store, false)
                 .await
                 .map_err(|failure| failure.error);
             record_resume_worker(start.elapsed());
@@ -1175,6 +1299,11 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
                 .await
                 .clone();
 
+            if matches!(store, PrimaryRuntime::Host(_)) && pending_update.is_some() {
+                return Err(WorkerExecutorError::runtime(
+                    "native primary cannot prepare a component update",
+                ));
+            }
             match pending_update {
                 Some(hydrated) => match &hydrated.description {
                     UpdateDescription::SnapshotBased { .. } => {
@@ -1185,7 +1314,7 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
                             ));
                         }
 
-                        Self::finalize_pending_snapshot_update(instance, store)
+                        Self::finalize_primary_snapshot_update(store)
                             .await
                             .map(PreparedInstance::from_decision)
                     }
@@ -1196,13 +1325,13 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
                             UpdateDescription::SnapshotAssistedAutomatic { .. }
                         );
                         let attempt = async {
-                            match Self::try_load_snapshot(store, instance).await {
+                            match Self::try_load_primary_snapshot(store).await {
                                 SnapshotRecoveryResult::Success => {}
                                 SnapshotRecoveryResult::NotAttempted if !assisted => {}
                                 failure => return Err(AttemptFailure::Load(failure)),
                             }
                             // An automatic update succeeds at the end of the replay.
-                            let result = Self::replay(store, instance, assisted)
+                            let result = Self::replay(store, assisted)
                                 .await
                                 .map_err(AttemptFailure::Replay)?;
                             record_resume_worker(start.elapsed());
@@ -1249,7 +1378,7 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
                                                 .durable_ctx()
                                                 .start_action(Some(&pending.reference), raw)
                                         };
-                                        Self::perform_start_action(store, action)
+                                        Self::perform_primary_start_action(store, action)
                                             .await
                                             .map(PreparedInstance::from_decision)
                                     }
@@ -1259,9 +1388,9 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
                         }
                     }
                 },
-                None => match Self::try_load_snapshot(store, instance).await {
+                None => match Self::try_load_primary_snapshot(store).await {
                     SnapshotRecoveryResult::Success | SnapshotRecoveryResult::NotAttempted => {
-                        let result = Self::replay(store, instance, false)
+                        let result = Self::replay(store, false)
                             .await
                             .map_err(|failure| failure.error);
                         record_resume_worker(start.elapsed());
@@ -1273,13 +1402,24 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
                             .data()
                             .durable_ctx()
                             .start_action(None, start_outcome::RawStartError::Load(&failure));
-                        Self::perform_start_action(store, action)
+                        Self::perform_primary_start_action(store, action)
                             .await
                             .map(PreparedInstance::from_decision)
                     }
                 },
             }
         };
+        if !store.is_exclusive()
+            && (store.deferred_failure_mut().is_none()
+                || !matches!(
+                    &prepare_result,
+                    Ok(PreparedInstance::Retry(RetryDecision::None))
+                ))
+        {
+            return Err(WorkerExecutorError::runtime(
+                "shared primary must abort preparation for invocation settlement",
+            ));
+        }
         match prepare_result {
             Ok(PreparedInstance::Ready(recovered)) => {
                 store

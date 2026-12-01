@@ -50,15 +50,15 @@ object OplogApi {
   )
 
   enum OwnerKind {
-    case ComponentAgent, EphemeralExternalTool, OplogProcessor
+    case ComponentAgent, OplogProcessor, StandaloneTool
   }
 
   object OwnerKind {
     private[host] def fromJs(raw: String): OwnerKind = raw match {
-      case "component-agent"         => ComponentAgent
-      case "ephemeral-external-tool" => EphemeralExternalTool
-      case "oplog-processor"         => OplogProcessor
-      case other                     => throw new IllegalArgumentException(s"Unknown owner kind: $other")
+      case "component-agent" => ComponentAgent
+      case "oplog-processor" => OplogProcessor
+      case "standalone-tool" => StandaloneTool
+      case other             => throw new IllegalArgumentException(s"Unknown owner kind: $other")
     }
   }
 

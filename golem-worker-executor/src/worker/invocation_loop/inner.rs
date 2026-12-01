@@ -575,12 +575,11 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
             return outcome;
         }
         let start = async {
-            let mut store = self.store.lock().await;
+            let mut runtime = self.store.lock().await;
             let mut invocation = Invocation {
                 owned_agent_id: self.owned_agent_id.clone(),
                 parent: self.parent.clone(),
-                instance: self.instance,
-                store: store.deref_mut(),
+                store: &mut runtime,
                 filesystem: self.filesystem,
                 filesystem_snapshot_slot: self.filesystem_snapshot_slot,
                 uses_streams: false,
@@ -657,25 +656,35 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         &mut self,
         message: QueuedWorkerInvocation,
     ) -> CommandOutcome {
-        let snapshot = matches!(message, QueuedWorkerInvocation::SaveSnapshot);
-        let mut store = self.store.lock().await;
-        let store = store.deref_mut();
-
-        let mut invocation = Invocation {
-            owned_agent_id: self.owned_agent_id.clone(),
-            parent: self.parent.clone(),
-            instance: self.instance,
-            store,
-            filesystem: self.filesystem,
-            filesystem_snapshot_slot: self.filesystem_snapshot_slot,
-            uses_streams: false,
-        };
-        if !snapshot {
-            return invocation.process(message).await;
+        let mut runtime = self.store.lock().await;
+        match message {
+            QueuedWorkerInvocation::GetWalletCards { sender } => {
+                let wallet = runtime
+                    .data_mut()
+                    .durable_ctx_mut()
+                    .active_agent_wallet_cards_snapshot()
+                    .await;
+                let _ = sender.send(wallet);
+            }
+            QueuedWorkerInvocation::AwaitReadyToProcessCommands { sender } => {
+                let _ = sender.send(Ok(()));
+            }
+            QueuedWorkerInvocation::SaveSnapshot => {
+                let mut invocation = Invocation {
+                    owned_agent_id: self.owned_agent_id.clone(),
+                    parent: self.parent.clone(),
+                    store: &mut runtime,
+                    filesystem: self.filesystem,
+                    filesystem_snapshot_slot: self.filesystem_snapshot_slot,
+                    uses_streams: false,
+                };
+                let (outcome, ended) =
+                    with_end(invocation.take_guest_snapshot(), Timestamp::now_utc).await;
+                *self.last_periodic_attempt = Some(ended);
+                return outcome;
+            }
         }
-        let (outcome, ended) = with_end(invocation.process(message), Timestamp::now_utc).await;
-        *self.last_periodic_attempt = Some(ended);
-        outcome
+        CommandOutcome::Continue
     }
 
     /// Performs an interrupt request

@@ -14175,8 +14175,8 @@ async fn wallet_read_answered_before_a_deletion_gets_the_deletion_refusal(
 // An external-tool lookup that names an incarnation is answered by the existing-only guard for
 // that incarnation: the matching incarnation is looked up, another one is not found, and one whose
 // deletion is running gets the deletion's refusal, for a lookup and for a call, rather than an
-// answer from the deleting generation. A virtual receipt can be looked up without a fingerprint,
-// but that lookup never creates an owner. A fresh owner cannot be named by a fingerprint.
+// answer from the deleting generation. A target without a registered type ID is refused without
+// creating an owner. A fresh owner cannot be named by a fingerprint.
 #[test]
 #[tracing::instrument]
 #[timeout("4m")]
@@ -14261,48 +14261,41 @@ async fn expected_fingerprint_external_tool_lookup_is_guarded(
         "{unnamed}"
     );
 
-    let virtual_owner = OwnedAgentId::new(
-        context.default_environment_id,
-        &AgentId::external_tool_owner(
-            context.default_environment_id,
-            component.id,
-            &IdempotencyKey::fresh(),
-        ),
-    );
+    let reserved_owner =
+        OwnedAgentId::new(context.default_environment_id, &AgentId::random_reserved());
     assert!(
         executor
-            .get_worker_metadata_opt(&virtual_owner)
+            .get_worker_metadata_opt(&reserved_owner)
             .await?
             .is_none()
     );
-    let mut virtual_lookup = lookup(fingerprint);
-    virtual_lookup.target = Some(crate::agent::id_target(&virtual_owner));
-    virtual_lookup.expected_callee_fingerprint = None;
+    let mut reserved_lookup = lookup(fingerprint);
+    reserved_lookup.target = Some(crate::agent::id_target(&reserved_owner));
+    reserved_lookup.expected_callee_fingerprint = None;
     for _ in 0..2 {
-        let result = executor
-            .invoke_agent_session(virtual_lookup.clone())
-            .await?;
-        assert_eq!(
-            result.status,
-            Some(golem_api_grpc::proto::golem::worker::InvocationStatus::Unknown as i32)
+        let result = answer(executor.invoke_agent_session(reserved_lookup.clone()).await);
+        assert!(
+            result.contains("VALIDATION")
+                && result.contains("tool target requires a registered type ID"),
+            "{result}"
         );
         assert!(
             executor
-                .get_worker_metadata_opt(&virtual_owner)
+                .get_worker_metadata_opt(&reserved_owner)
                 .await?
                 .is_none()
         );
     }
-    virtual_lookup.mode = golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await as i32;
-    let virtual_call = answer(executor.invoke_agent_session(virtual_lookup).await);
+    reserved_lookup.mode = golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await as i32;
+    let reserved_call = answer(executor.invoke_agent_session(reserved_lookup).await);
     assert!(
-        virtual_call.contains("VALIDATION")
-            && virtual_call.contains("existing tool target must be a real agent"),
-        "{virtual_call}"
+        reserved_call.contains("VALIDATION")
+            && reserved_call.contains("tool target requires a registered type ID"),
+        "{reserved_call}"
     );
     assert!(
         executor
-            .get_worker_metadata_opt(&virtual_owner)
+            .get_worker_metadata_opt(&reserved_owner)
             .await?
             .is_none()
     );

@@ -30,7 +30,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         self.complete_drained(ctx, response, None).await
     }
 
-    pub(super) async fn complete_drained<Ctx: WorkerCtx>(
+    pub(crate) async fn complete_drained<Ctx: WorkerCtx>(
         mut self,
         ctx: &mut impl DurableContext<Ctx>,
         response: Pair::Resp,

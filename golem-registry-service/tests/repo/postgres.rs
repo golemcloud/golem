@@ -1573,6 +1573,11 @@ async fn test_pg_notify_propagates_through_notifier(db: &PostgresDb) {
 }
 
 #[test]
+async fn test_environment_discovered_tool_type_ids(#[dimension(postgres_variant)] deps: &Deps) {
+    crate::repo::common::test_environment_discovered_tool_type_ids(deps).await;
+}
+
+#[test]
 async fn test_environment_type_ids_survive_removal_and_readdition(
     #[dimension(postgres_variant)] deps: &Deps,
 ) {

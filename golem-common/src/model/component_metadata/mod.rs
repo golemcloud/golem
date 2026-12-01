@@ -341,9 +341,6 @@ impl ComponentMetadata {
     ) -> Option<&[InstalledPlugin]> {
         match owner_kind {
             OwnerKind::ComponentAgent => agent_type.and_then(|name| self.agent_type_plugins(name)),
-            OwnerKind::EphemeralExternalTool => {
-                Some(self.component_provision_config().plugins.as_slice())
-            }
             OwnerKind::StandaloneTool | OwnerKind::OplogProcessor => None,
         }
     }

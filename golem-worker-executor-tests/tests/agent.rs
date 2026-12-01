@@ -1133,7 +1133,7 @@ async fn ephemeral_method_failure_keeps_archived_results_and_never_repairs_a_sta
                 .contains(expected),
             "{failure:#}"
         );
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let cleanup = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while executor.worker_is_cached(&worker).await
                 || crate::oplog_sweep::ephemeral_layer_rows(deps, &context, &worker.agent_id)
                     .await?
@@ -1143,7 +1143,16 @@ async fn ephemeral_method_failure_keeps_archived_results_and_never_repairs_a_sta
             }
             anyhow::Ok(())
         })
-        .await??;
+        .await;
+        if cleanup.is_err() {
+            let cached = executor.worker_is_cached(&worker).await;
+            let layer_rows =
+                crate::oplog_sweep::ephemeral_layer_rows(deps, &context, &worker.agent_id).await?;
+            anyhow::bail!(
+                "ephemeral cleanup timed out: incomplete={incomplete}, cached={cached}, layer_rows={layer_rows}"
+            );
+        }
+        cleanup??;
         let invocation_id =
             external_invocation_id(&executor, &worker, &key, "fail_after_http").await?;
         let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;

@@ -61,7 +61,7 @@ use crate::worker::{
 use crate::workerctx::default::Context;
 use golem_common::model::AgentInvocationKind;
 use golem_common::model::InterruptKind;
-use golem_common::model::agent::{AgentMode, OwnerKind};
+use golem_common::model::agent::AgentMode;
 use golem_common::model::oplog::AgentError;
 use golem_common::model::{OplogIndex, Timestamp};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -79,30 +79,21 @@ fn ephemeral_outer_loop_restarts_become_terminal_interruptions() {
         RetryDecision::ReacquirePermits,
     ] {
         assert!(should_terminally_interrupt_ephemeral(
-            OwnerKind::ComponentAgent,
             AgentMode::Ephemeral,
             Some(&decision),
         ));
         assert!(!should_terminally_interrupt_ephemeral(
-            OwnerKind::ComponentAgent,
             AgentMode::Durable,
             Some(&decision),
         ));
     }
     let stop = RetryDecision::TryStop(Timestamp::from(1234));
     assert!(!should_terminally_interrupt_ephemeral(
-        OwnerKind::ComponentAgent,
-        AgentMode::Ephemeral,
-        Some(&stop),
-    ));
-    assert!(should_terminally_interrupt_ephemeral(
-        OwnerKind::EphemeralExternalTool,
         AgentMode::Ephemeral,
         Some(&stop),
     ));
     for decision in [None, Some(&RetryDecision::None)] {
         assert!(!should_terminally_interrupt_ephemeral(
-            OwnerKind::ComponentAgent,
             AgentMode::Ephemeral,
             decision,
         ));

@@ -5177,6 +5177,7 @@ dependencies = [
  "golem-async-trait",
  "golem-client",
  "golem-common",
+ "golem-mcp-import",
  "golem-schema",
  "golem-service-base",
  "golem-test-framework",

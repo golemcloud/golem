@@ -38,6 +38,7 @@ pub(crate) struct NativeReconstructionMonitor(Weak<Mutex<State>>);
 
 struct State {
     children: Option<JoinedChildren<Result<(), WorkerExecutorError>>>,
+    supervisors: std::collections::VecDeque<tokio::task::JoinHandle<Option<()>>>,
     sealed: bool,
     failure: Option<WorkerExecutorError>,
     monitor: Option<Waker>,
@@ -56,6 +57,7 @@ impl NativeReconstructionTasks {
         Ok(Self {
             shared: Arc::new(Mutex::new(State {
                 children: Some(tasks.children()),
+                supervisors: Default::default(),
                 sealed: false,
                 failure: None,
                 monitor: None,
@@ -72,6 +74,32 @@ impl NativeReconstructionTasks {
 
     pub(crate) fn monitor(&self) -> NativeReconstructionMonitor {
         NativeReconstructionMonitor(Arc::downgrade(&self.shared))
+    }
+
+    /// Accepted entity supervisors keep the executor's cancellation boundary. These receipts
+    /// prove their physical cleanup without making them abortable children of the host driver.
+    pub(crate) async fn join_supervisors(&mut self) -> Result<(), WorkerExecutorError> {
+        poll_fn(|cx| {
+            let mut state = self.shared.lock().unwrap();
+            while let Some(supervisor) = state.supervisors.front_mut() {
+                let result = match std::pin::Pin::new(supervisor).poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(result) => result,
+                };
+                state.supervisors.pop_front();
+                match result {
+                    Ok(Some(())) => {}
+                    Ok(None) => return Poll::Ready(Err(closed())),
+                    Err(error) => {
+                        return Poll::Ready(Err(WorkerExecutorError::runtime(format!(
+                            "native tool supervisor failed: {error}"
+                        ))));
+                    }
+                }
+            }
+            Poll::Ready(Ok(()))
+        })
+        .await
     }
 
     /// Whether no task of the set is left to join.
@@ -144,6 +172,12 @@ impl Drop for NativeReconstructionTasks {
 }
 
 impl NativeReconstructionSpawner {
+    pub(crate) fn retain_supervisor_join(&self, supervisor: tokio::task::JoinHandle<Option<()>>) {
+        if let Some(shared) = self.0.upgrade() {
+            shared.lock().unwrap().supervisors.push_back(supervisor);
+        }
+    }
+
     /// A body outcome is handled by entity finalization. Unlike reconstruction failure, it
     /// must not abort accepted writes that finalization still needs to drain.
     pub(crate) fn report_body_failure(

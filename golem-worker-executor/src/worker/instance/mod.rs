@@ -30,7 +30,7 @@ use crate::services::oplog::{CommitLevel, Oplog, OplogRefusal};
 use crate::services::resource_limits::{
     AtomicResourceEntry, MonthlyCapacity, ResourceUsageFlusher,
 };
-use crate::services::{HasActiveAgents, HasComponentService, HasWasmtimeEngine};
+use crate::services::{HasActiveAgents, HasComponentService, HasWasmtimeEngine, HasWorker};
 use crate::workerctx::WorkerCtx;
 use futures::FutureExt;
 #[cfg(any(test, feature = "test-utils"))]
@@ -204,8 +204,261 @@ impl<Ctx: crate::workerctx::FuelManagement + 'static> Drop for StoreFuelGuard<Ct
     }
 }
 
-/// A primary runtime keeps its original host context after disposing a trapped Store.
-pub(super) struct PrimaryStore<Ctx: 'static> {
+/// The primary execution context. Only the Wasm variant owns a guest instance and Store.
+pub enum PrimaryRuntime<Ctx: WorkerCtx> {
+    Wasm {
+        instance: Instance,
+        store: PrimaryStore<Ctx>,
+    },
+    Host(HostPrimary<Ctx>),
+}
+
+pub struct HostPrimary<Ctx: WorkerCtx> {
+    state: HostContext<Ctx>,
+    deferred_failure: Option<Box<crate::durable_host::DeferredPrimaryFailure<Ctx>>>,
+}
+
+enum HostContext<Ctx> {
+    Exclusive(Option<Ctx>),
+    Sharing {
+        tasks: crate::worker::tasks::NativeReconstructionTasks,
+        context: Option<crate::durable_host::concurrent::SharedDurableContext<Ctx>>,
+        finalization: async_lock::Mutex<
+            Option<futures::future::BoxFuture<'static, Result<(), WorkerExecutorError>>>,
+        >,
+        failure: Option<Box<WorkerExecutorError>>,
+    },
+}
+
+impl<Ctx: WorkerCtx> HostPrimary<Ctx> {
+    fn new(context: Ctx) -> Self {
+        Self {
+            state: HostContext::Exclusive(Some(context)),
+            deferred_failure: None,
+        }
+    }
+
+    fn data(&self) -> &Ctx {
+        match &self.state {
+            HostContext::Exclusive(Some(ctx)) => ctx,
+            _ => unreachable!("exclusive primary callback requires joined native work"),
+        }
+    }
+
+    fn data_mut(&mut self) -> &mut Ctx {
+        match &mut self.state {
+            HostContext::Exclusive(Some(ctx)) => ctx,
+            _ => unreachable!("exclusive primary callback requires joined native work"),
+        }
+    }
+}
+
+impl<Ctx: WorkerCtx> HostPrimary<Ctx> {
+    pub(super) fn share(
+        &mut self,
+        finalization: impl Future<Output = Result<(), WorkerExecutorError>> + Send + 'static,
+    ) -> Result<
+        (
+            crate::durable_host::concurrent::SharedDurableContext<Ctx>,
+            crate::worker::tasks::NativeReconstructionSpawner,
+            crate::worker::tasks::NativeReconstructionMonitor,
+        ),
+        WorkerExecutorError,
+    > {
+        let HostContext::Exclusive(context) = &mut self.state else {
+            return Err(WorkerExecutorError::runtime(
+                "native primary still owns an unsettled invocation",
+            ));
+        };
+        let tasks = crate::worker::tasks::NativeReconstructionTasks::new(
+            &context
+                .as_ref()
+                .expect("exclusive primary context")
+                .get_public_state()
+                .worker()
+                .tasks,
+        )?;
+        let context = crate::durable_host::concurrent::SharedDurableContext::primary(
+            context.take().expect("exclusive primary context"),
+        );
+        let result = (context.clone(), tasks.spawner(), tasks.monitor());
+        self.state = HostContext::Sharing {
+            tasks,
+            context: Some(context),
+            finalization: async_lock::Mutex::new(Some(Box::pin(finalization))),
+            failure: None,
+        };
+        Ok(result)
+    }
+
+    pub(super) async fn finish(&mut self) -> Result<(), WorkerExecutorError> {
+        let HostContext::Sharing {
+            tasks,
+            context,
+            finalization,
+            failure,
+        } = &mut self.state
+        else {
+            return Ok(());
+        };
+        if let Some(error) = failure {
+            return Err((**error).clone());
+        }
+        let result = async {
+            use crate::durable_host::concurrent::DurableContext;
+            let mut shared = context.as_ref().expect("native primary context").clone();
+            let mut finalization = finalization.lock().await;
+            if let Some(pending) = finalization.as_mut() {
+                shared.drain().await.map_err(|error| error.source)?;
+                pending.await?;
+                *finalization = None;
+            }
+            tasks.join_supervisors().await?;
+            tasks.seal_and_drain().await?;
+            crate::durable_host::tool::durability::finish_producer_disposals(&mut shared).await
+        }
+        .await;
+        if let Err(error) = result {
+            *failure = Some(Box::new(error.clone()));
+            return Err(error);
+        }
+        // No await separates removing the shared handle from restoring either owned state.
+        match context
+            .take()
+            .expect("native primary retains its context")
+            .try_into_primary()
+        {
+            Ok(context) => {
+                self.state = HostContext::Exclusive(Some(context));
+                Ok(())
+            }
+            Err((retained, error)) => {
+                *context = Some(retained);
+                *failure = Some(Box::new(error.clone()));
+                Err(error)
+            }
+        }
+    }
+}
+
+impl<Ctx: WorkerCtx> PrimaryRuntime<Ctx> {
+    pub(crate) fn deferred_failure_mut(
+        &mut self,
+    ) -> Option<&mut crate::durable_host::DeferredPrimaryFailure<Ctx>> {
+        match self {
+            Self::Host(host) => host.deferred_failure.as_deref_mut(),
+            Self::Wasm { .. } => None,
+        }
+    }
+
+    pub(crate) fn take_deferred_failure(
+        &mut self,
+    ) -> Option<Box<crate::durable_host::DeferredPrimaryFailure<Ctx>>> {
+        match self {
+            Self::Host(host) => host.deferred_failure.take(),
+            Self::Wasm { .. } => None,
+        }
+    }
+
+    pub(crate) fn retain_deferred_failure(
+        &mut self,
+        failure: crate::durable_host::DeferredPrimaryFailure<Ctx>,
+    ) -> Result<(), WorkerExecutorError> {
+        match self {
+            Self::Host(host) if host.deferred_failure.is_none() => {
+                host.deferred_failure = Some(Box::new(failure));
+                Ok(())
+            }
+            _ => Err(WorkerExecutorError::runtime(
+                "primary already retains an unsettled invocation",
+            )),
+        }
+    }
+
+    pub(super) fn host(context: Ctx) -> Self {
+        Self::Host(HostPrimary::new(context))
+    }
+
+    pub(super) fn wasm(instance: Instance, store: Store<Ctx>) -> Self {
+        Self::Wasm {
+            instance,
+            store: PrimaryStore::new(store),
+        }
+    }
+
+    pub fn data(&self) -> &Ctx {
+        match self {
+            Self::Wasm { store, .. } => store.data(),
+            Self::Host(context) => context.data(),
+        }
+    }
+
+    pub fn data_mut(&mut self) -> &mut Ctx {
+        match self {
+            Self::Wasm { store, .. } => store.data_mut(),
+            Self::Host(context) => context.data_mut(),
+        }
+    }
+
+    pub(crate) fn as_context(&self) -> &Self {
+        self
+    }
+
+    pub(crate) fn as_context_mut(&mut self) -> &mut Self {
+        self
+    }
+
+    pub fn is_exclusive(&self) -> bool {
+        !matches!(
+            self,
+            Self::Host(HostPrimary {
+                state: HostContext::Sharing { .. },
+                ..
+            })
+        )
+    }
+
+    pub(super) fn dispose(&mut self)
+    where
+        Ctx: crate::workerctx::FuelManagement,
+    {
+        if let Self::Wasm { store, .. } = self {
+            store.dispose();
+        }
+    }
+}
+
+impl<Ctx: WorkerCtx> PrimaryRuntime<Ctx> {
+    pub(crate) async fn run_protocol<T: Send, F: Future<Output = T> + Send>(
+        &mut self,
+        future: F,
+    ) -> Result<T, WorkerExecutorError> {
+        match self {
+            Self::Wasm { store, .. } => store
+                .run_concurrent(async move |_| future.await)
+                .await
+                .map_err(|error| WorkerExecutorError::runtime(error.to_string())),
+            Self::Host(_) => Ok(future.await),
+        }
+    }
+
+    pub(crate) fn with_data<R>(&mut self, f: impl FnOnce(&mut Ctx) -> R) -> R {
+        match self {
+            Self::Host(HostPrimary {
+                state:
+                    HostContext::Sharing {
+                        context: Some(context),
+                        ..
+                    },
+                ..
+            }) => context.with_worker_ctx(f),
+            _ => f(self.data_mut()),
+        }
+    }
+}
+
+/// A Wasm primary keeps its original host context after disposing a trapped Store.
+pub struct PrimaryStore<Ctx: 'static> {
     state: Option<PrimaryStoreState<Ctx>>,
 }
 
