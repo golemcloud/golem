@@ -5969,8 +5969,9 @@ fn create_entry_with_revision(
 #[test]
 async fn public_reads_seed_conversion_from_the_revision_before_the_retained_start() {
     use golem_common::base_model::component_metadata::AgentTypeProvisionConfig;
-    use golem_common::model::component::{AgentTypeInitialPermissions, PluginPriority};
-    use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
+    use golem_common::model::component::{
+        AgentTypeInitialPermissions, PluginInstallationId, PluginPriority,
+    };
     use golem_common::model::plugin_registration::PluginRegistrationId;
 
     let retained = RetainedAttribution::new().await;
@@ -5980,7 +5981,7 @@ async fn public_reads_seed_conversion_from_the_revision_before_the_retained_star
     let later_revision = ComponentRevision::new(5).unwrap();
     let mut component = metadata_component(&retained.owned_agent_id);
     component.revision = expired_revision;
-    let grant_id = EnvironmentPluginGrantId::new();
+    let installation_id = PluginInstallationId::new();
     component.metadata = component.metadata.with_provision_configs(BTreeMap::from([(
         agent_type.clone(),
         AgentTypeProvisionConfig {
@@ -5988,7 +5989,9 @@ async fn public_reads_seed_conversion_from_the_revision_before_the_retained_star
             env: BTreeMap::new(),
             config: Vec::new(),
             plugins: vec![InstalledPlugin {
-                environment_plugin_grant_id: grant_id,
+                installation_id,
+                installation_name: "historical-installation".to_string(),
+                environment_plugin_grant_id: Default::default(),
                 priority: PluginPriority(7),
                 parameters: BTreeMap::new(),
                 plugin_registration_id: PluginRegistrationId::new(),
@@ -6024,7 +6027,7 @@ async fn public_reads_seed_conversion_from_the_revision_before_the_retained_star
         update(expired_revision),
         OplogEntry::ActivatePlugin {
             timestamp: Timestamp::now_utc(),
-            plugin_grant_id: grant_id,
+            installation_id,
         },
         update(later_revision),
         log_entry(6),
@@ -6100,7 +6103,7 @@ async fn public_reads_seed_conversion_from_the_revision_before_the_retained_star
     let PublicOplogEntry::ActivatePlugin(activation) = &entry.entry else {
         panic!("expected plugin activation, got {entry:?}");
     };
-    assert_eq!(activation.plugin.environment_plugin_grant_id, grant_id);
+    assert_eq!(activation.plugin.installation_id, installation_id);
     assert_eq!(activation.plugin.plugin_name, "historical-plugin");
 
     // The next boundary is an update. It must not enter the seed until it is read.

@@ -1305,7 +1305,7 @@ async fn a_first_batch_starts_at_the_retained_start() {
         oplog_processor_idempotency_key(
             send.metadata.environment_id,
             &send.metadata.agent_id,
-            &send.plugin.environment_plugin_grant_id,
+            &send.plugin.installation_id,
             send.initial_oplog_index,
             send.initial_oplog_index.range_end(send.entry_count as u64),
         )

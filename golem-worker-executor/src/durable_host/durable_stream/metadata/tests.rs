@@ -3636,23 +3636,23 @@ async fn a_projected_record_that_references_a_registration_below_the_start_is_ex
         )
     };
 
-    assert_eq!(
-        project(at(4)).await.err(),
-        Some(
+    let retained = project(at(4)).await;
+    assert!(matches!(
+        retained,
+        Err(ProjectionError::Other(error)) if *error == SessionError::Failed(
             StreamStoreError::Unreadable(crate::services::oplog::UnreadableOplog::new(
                 &identity.agent_id,
-                expired(4)
-            ))
-            .to_string()
+                expired(4),
+            )).to_string()
         )
-    );
-    assert_eq!(
-        project(OplogRetention::FULL).await.err(),
-        Some(
+    ));
+    let full = project(OplogRetention::FULL).await;
+    assert!(matches!(
+        full,
+        Err(ProjectionError::Other(error)) if *error == SessionError::Failed(
             StreamStoreError::CorruptHistory(
                 "producer record references an unknown local stream registration".into()
-            )
-            .to_string()
+            ).to_string()
         )
-    );
+    ));
 }

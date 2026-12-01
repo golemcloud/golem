@@ -6,6 +6,7 @@ use crate::worker::{InterruptEstablishment, PendingWorkerInterrupt, UnloadReason
 use futures::StreamExt;
 use golem_common::model::Timestamp;
 use golem_common::model::oplog::payload::OplogPayload;
+use golem_service_base::error::worker_executor::OplogFailure;
 use test_r::test;
 
 struct ResultServices(Arc<TestOplog>);
@@ -1131,7 +1132,7 @@ async fn a_result_lookup_on_a_detached_status_gives_the_read_error() {
         )));
     let lookup = worker.try_lookup_invocation_result(&key).await;
     assert!(
-        matches!(&lookup, Err(WorkerExecutorError::OplogFailed { details, .. })
+        matches!(&lookup, Err(WorkerExecutorError::OplogFailed { failure: OplogFailure::Failed { details }, .. })
             if details.contains("pending fold entry corrupt")),
         "{lookup:?}"
     );
@@ -2063,7 +2064,7 @@ async fn a_repeated_durable_session_start_reuses_its_prepared_attempt_and_refuse
     let tail = resident.oplog.current_oplog_index().await;
     let (read, read_committed) = start(unreadable, attempt, None).await;
     assert!(
-        matches!(&read, Err(WorkerExecutorError::OplogFailed { agent_id, details, .. })
+        matches!(&read, Err(WorkerExecutorError::OplogFailed { agent_id, failure: OplogFailure::Failed { details } })
             if *agent_id == worker.owned_agent_id.agent_id
                 && details.contains("stream execution config")),
         "an undecodable stored configuration is a read error, not a conflict: {read:?}"
