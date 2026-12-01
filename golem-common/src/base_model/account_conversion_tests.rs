@@ -244,7 +244,12 @@ fn refusals(
     for entry in accounts {
         let account: Account = typed(&entry["account"], "an account");
         typed::<AccountUsage>(&entry["usage"], "usage");
-        typed_list::<Token>(&entry["tokens"], "a token");
+        for token in typed_list::<Token>(&entry["tokens"], "a token") {
+            assert_eq!(
+                token.account_id.0, account.id.0,
+                "a token is listed under its account"
+            );
+        }
         if excluded(entry) {
             continue;
         }

@@ -1783,7 +1783,7 @@
       "refusal": "invalidMapping"
     },
     {
-      "name": "two GitHub mappings for one account",
+      "name": "two GitHub mappings for one account (provisional)",
       "accounts": [
         {
           "account": {
@@ -2829,6 +2829,262 @@
         }
       },
       "refusal": "unmappedActor"
+    },
+    {
+      "name": "a grant by an excluded built-in plugin owner",
+      "accounts": [
+        {
+          "account": {
+            "id": "3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f",
+            "revision": 4,
+            "name": "Acme Research",
+            "email": "ana@acme.example",
+            "planId": "0b7c2d4e-5f60-4a71-8b92-c3d4e5f60718",
+            "roles": [],
+            "accountRootCardId": "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
+          },
+          "segment": "acme-research",
+          "loginMappings": [
+            {
+              "provider": "github",
+              "externalId": "583231",
+              "login": "octocat"
+            }
+          ],
+          "monthlyUsageMode": "hardLimit",
+          "modeHistory": [],
+          "usage": {
+            "accountId": "3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f",
+            "usage": {
+              "period": {
+                "year": 2026,
+                "month": 11
+              },
+              "asOf": "2026-11-17T09:30:00Z",
+              "computeGcu": 12.375,
+              "memoryGbSeconds": 4321,
+              "durableStorageGbMonth": 0.0625,
+              "ephemeralStorageGbMonth": 1.5,
+              "metering": {
+                "compute": "enabled",
+                "memory": "enabled",
+                "durableStorage": "enabled",
+                "ephemeralStorage": "disabled"
+              }
+            }
+          },
+          "adminGrants": [
+            {
+              "dimension": "monthlyComputeGcu",
+              "value": 50,
+              "reason": "promotional",
+              "actorAccountId": "9f0a1b2c-3d4e-4f5a-8b6c-7d8e9f0a1b2c",
+              "grantedAt": "2026-11-02T08:00:00Z",
+              "expiresAt": "2026-12-31T23:59:59Z"
+            }
+          ],
+          "tokens": [
+            {
+              "id": "6f7a8b9c-0d1e-4f2a-8b3c-4d5e6f7a8b9c",
+              "accountId": "3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f",
+              "createdAt": "2026-10-01T12:00:00Z",
+              "expiresAt": "2027-10-01T12:00:00Z"
+            }
+          ],
+          "shares": []
+        },
+        {
+          "account": {
+            "id": "9f0a1b2c-3d4e-4f5a-8b6c-7d8e9f0a1b2c",
+            "revision": 1,
+            "name": "Golem Plugins",
+            "email": "plugins@golem.example",
+            "planId": "0b7c2d4e-5f60-4a71-8b92-c3d4e5f60718",
+            "roles": [
+              "builtin-plugin-owner"
+            ],
+            "accountRootCardId": "0a1b2c3d-4e5f-4a6b-9c7d-8e9f0a1b2c3d"
+          },
+          "segment": null,
+          "loginMappings": [],
+          "monthlyUsageMode": "hardLimit",
+          "modeHistory": [],
+          "usage": {
+            "accountId": "9f0a1b2c-3d4e-4f5a-8b6c-7d8e9f0a1b2c",
+            "usage": {
+              "period": {
+                "year": 2026,
+                "month": 11
+              },
+              "asOf": "2026-11-20T06:15:00Z",
+              "computeGcu": 3.5,
+              "memoryGbSeconds": 120,
+              "durableStorageGbMonth": 0.0,
+              "ephemeralStorageGbMonth": 0.0,
+              "metering": {
+                "compute": "enabled",
+                "memory": "enabled",
+                "durableStorage": "enabled",
+                "ephemeralStorage": "enabled"
+              }
+            }
+          },
+          "adminGrants": [],
+          "tokens": [
+            {
+              "id": "1b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e",
+              "accountId": "9f0a1b2c-3d4e-4f5a-8b6c-7d8e9f0a1b2c",
+              "createdAt": "2026-01-01T00:00:00Z",
+              "expiresAt": "2036-01-01T00:00:00Z"
+            }
+          ],
+          "shares": []
+        }
+      ],
+      "extraPlans": [],
+      "extraActors": {},
+      "refusal": "unmappedActor"
+    },
+    {
+      "name": "a share whose target is an excluded built-in plugin owner",
+      "accounts": [
+        {
+          "account": {
+            "id": "8a9b0c1d-2e3f-4a5b-8c6d-7e8f9a0b1c2d",
+            "revision": 9,
+            "name": "Ana Personal",
+            "email": "ana.personal@acme.example",
+            "planId": "9e8d7c6b-5a49-4f38-a726-1504f3e2d1c0",
+            "roles": [
+              "admin"
+            ],
+            "accountRootCardId": "2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e"
+          },
+          "segment": "ana-personal",
+          "loginMappings": [
+            {
+              "provider": "github",
+              "externalId": "583231",
+              "login": "octocat"
+            }
+          ],
+          "monthlyUsageMode": "allowOverage",
+          "modeHistory": [
+            {
+              "actorAccountId": "8a9b0c1d-2e3f-4a5b-8c6d-7e8f9a0b1c2d",
+              "changedAt": "2026-11-03T10:00:00Z",
+              "source": "owner",
+              "previousMode": "hardLimit",
+              "newMode": "allowOverage"
+            }
+          ],
+          "usage": {
+            "accountId": "8a9b0c1d-2e3f-4a5b-8c6d-7e8f9a0b1c2d",
+            "usage": {
+              "period": {
+                "year": 2026,
+                "month": 11
+              },
+              "asOf": "2026-11-26T23:59:59Z",
+              "computeGcu": 1999.875,
+              "memoryGbSeconds": 500001,
+              "durableStorageGbMonth": 0.0,
+              "ephemeralStorageGbMonth": 3.25,
+              "metering": {
+                "compute": "enabled",
+                "memory": "enabled",
+                "durableStorage": "enabled",
+                "ephemeralStorage": "enabled"
+              }
+            }
+          },
+          "adminGrants": [
+            {
+              "dimension": "maxMemoryPerAgent",
+              "value": 18446744073709551615,
+              "reason": "support",
+              "actorAccountId": "5e6f7a8b-9c0d-4e1f-8a2b-3c4d5e6f7a8b",
+              "grantedAt": "2026-11-05T14:00:00Z"
+            }
+          ],
+          "tokens": [
+            {
+              "id": "7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d",
+              "accountId": "8a9b0c1d-2e3f-4a5b-8c6d-7e8f9a0b1c2d",
+              "createdAt": "2026-06-15T00:00:00Z",
+              "expiresAt": "2026-12-15T00:00:00Z"
+            }
+          ],
+          "shares": [
+            {
+              "id": "4d5e6f7a-8b9c-4d0e-9f1a-2b3c4d5e6f7a",
+              "revision": 1,
+              "ownerAccountId": "8a9b0c1d-2e3f-4a5b-8c6d-7e8f9a0b1c2d",
+              "targetAccountId": "9f0a1b2c-3d4e-4f5a-8b6c-7d8e9f0a1b2c",
+              "name": "research-read",
+              "currentCardId": "3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6a",
+              "data": {
+                "lowerPositive": [],
+                "lowerNegative": [],
+                "upperPositive": [
+                  "environment:read"
+                ],
+                "upperNegative": []
+              }
+            }
+          ]
+        },
+        {
+          "account": {
+            "id": "9f0a1b2c-3d4e-4f5a-8b6c-7d8e9f0a1b2c",
+            "revision": 1,
+            "name": "Golem Plugins",
+            "email": "plugins@golem.example",
+            "planId": "0b7c2d4e-5f60-4a71-8b92-c3d4e5f60718",
+            "roles": [
+              "builtin-plugin-owner"
+            ],
+            "accountRootCardId": "0a1b2c3d-4e5f-4a6b-9c7d-8e9f0a1b2c3d"
+          },
+          "segment": null,
+          "loginMappings": [],
+          "monthlyUsageMode": "hardLimit",
+          "modeHistory": [],
+          "usage": {
+            "accountId": "9f0a1b2c-3d4e-4f5a-8b6c-7d8e9f0a1b2c",
+            "usage": {
+              "period": {
+                "year": 2026,
+                "month": 11
+              },
+              "asOf": "2026-11-20T06:15:00Z",
+              "computeGcu": 3.5,
+              "memoryGbSeconds": 120,
+              "durableStorageGbMonth": 0.0,
+              "ephemeralStorageGbMonth": 0.0,
+              "metering": {
+                "compute": "enabled",
+                "memory": "enabled",
+                "durableStorage": "enabled",
+                "ephemeralStorage": "enabled"
+              }
+            }
+          },
+          "adminGrants": [],
+          "tokens": [
+            {
+              "id": "1b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e",
+              "accountId": "9f0a1b2c-3d4e-4f5a-8b6c-7d8e9f0a1b2c",
+              "createdAt": "2026-01-01T00:00:00Z",
+              "expiresAt": "2036-01-01T00:00:00Z"
+            }
+          ],
+          "shares": []
+        }
+      ],
+      "extraPlans": [],
+      "extraActors": {},
+      "refusal": "shareOutsideImport"
     },
     {
       "name": "a share whose target is not imported",

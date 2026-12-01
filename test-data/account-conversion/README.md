@@ -60,17 +60,21 @@ Dimension names in the output are the names of the 2.0 plan dimensions, such as
 | `reservedId` | The account ID of the reserved system account, the nil UUID. |
 | `duplicateSibling` | Two accounts with the same segment. |
 | `duplicateMapping` | One 1.6 account listed twice. |
-| `invalidMapping` | More than one login mapping, a mapping of another provider, or a GitHub ID that is not canonical decimal text, such as a login name or a leading zero. |
+| `invalidMapping` | More than one login mapping (provisional, see Open), a mapping of another provider, or a GitHub ID that is not canonical decimal text, such as a login name or a leading zero. |
 | `missingLoginEvidence` | No `loginMappings` in the export, or `null`: absence is not proven, so the account is not imported as account-only. |
 | `parentlessShare` | A share without a current card. |
-| `shareOutsideImport` | A share whose target is not in the same import. |
-| `unmappedActor` | An override or a transition by an actor that is neither imported nor in `actors` with a valid GitHub mapping. |
+| `shareOutsideImport` | A share whose target is not in the same import, an excluded built-in plugin owner included. |
+| `unmappedActor` | An override or a transition by an actor that is neither imported nor in `actors` with a valid GitHub mapping. An excluded built-in plugin owner is not imported. |
 | `invalidBounds` | A plan declaration outside its own bounds, such as a memory default above its ceiling or an unlimited default under a finite ceiling, or storage that is disabled in only one of its default and ceiling, or a storage grant at or above `10^16`, which 1.6 reads as disabled and 2.0 cannot express as an override. |
 
 ## Open
 
 Q10, the first external start and the reconciliation of already-paid orders, is not decided.
 These vectors keep the source period and usage and state no allowance for the next period.
+
+Which mapping wins when an account has several GitHub mappings is the decision of the 7.6 plan.
+Until it is decided, the vector `two GitHub mappings for one account (provisional)` refuses as
+`invalidMapping`; it is a provisional reading, not a decided refusal.
 
 ## Consumers
 
