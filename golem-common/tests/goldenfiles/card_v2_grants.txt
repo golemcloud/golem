@@ -47,3 +47,4 @@ oplog(00000007-0000-8000-8000-000000000013) @ 00000007-0000-8000-8000-0000000000
 invocation(00000007-0000-8000-8000-000000000013) @ ?agent : cancel : invocation-123
 promise(00000007-0000-8000-8000-000000000013/00000000-0000-0000-0000-000000000025/81) @ * : send :
 card(?account) @ ?agent : revoke : card_s_aeaaaaaaaaaaaaaaaaaaaaaaaaabo
+card(card_s_aeaaaaaaaaaaaaaaaaaaaaaaaaabo) @ ?agent : install : *

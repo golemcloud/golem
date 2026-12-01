@@ -164,15 +164,13 @@ fn is_domain(text: &str) -> bool {
         })
 }
 
+/// The stored form of a grant: its canonical text and its agent fingerprints. The decoders
+/// parse the text, so a stored grant passes the same checks as a grant that a user writes.
 #[derive(Serialize, Deserialize)]
 #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
 #[cfg_attr(feature = "full", desert(evolution()))]
 pub(super) struct GrantRecord {
-    pub(super) class: Class,
-    pub(super) owner: OwnerPattern,
-    pub(super) recipient: Recipient,
-    pub(super) verb: Option<Verb>,
-    pub(super) resource: ResourcePattern,
+    pub(super) text: String,
     pub(super) agent_fingerprints: BTreeMap<AgentId, AgentFingerprint>,
 }
 
@@ -180,13 +178,7 @@ impl TryFrom<GrantRecord> for Grant {
     type Error = ParseError;
 
     fn try_from(record: GrantRecord) -> Result<Self, Self::Error> {
-        let mut grant = Self::new(
-            record.class,
-            record.owner,
-            record.recipient,
-            record.verb,
-            record.resource,
-        )?;
+        let mut grant: Grant = record.text.parse()?;
         grant.agent_fingerprints = record.agent_fingerprints;
         Ok(grant)
     }
@@ -195,11 +187,7 @@ impl TryFrom<GrantRecord> for Grant {
 impl From<Grant> for GrantRecord {
     fn from(grant: Grant) -> Self {
         Self {
-            class: grant.class,
-            owner: grant.owner,
-            recipient: grant.recipient,
-            verb: grant.verb,
-            resource: grant.resource,
+            text: grant.to_string(),
             agent_fingerprints: grant.agent_fingerprints,
         }
     }
@@ -226,9 +214,7 @@ impl desert_rust::BinaryDeserializer for Grant {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
-#[cfg_attr(feature = "full", desert(evolution()))]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResourcePattern {
     Any,
     Empty,
@@ -294,14 +280,23 @@ impl ResourcePattern {
     /// Whether a grant of `class` with `verb` may name this resource. `card : install` takes a
     /// destination pair, `card : revoke` and `card : inspect` take a card ID, and a wildcard
     /// `card` grant takes only `*`. A wildcard domain registration takes one domain.
+    /// `agent : invoke` and `agent : create` select methods and `tool : invoke` selects commands;
+    /// every other named `agent` or `tool` verb takes an empty resource or `*`.
     fn admitted(&self, class: Class, verb: Option<Verb>) -> bool {
+        let selects = matches!(
+            verb,
+            Some(Verb::Agent(AgentVerb::Invoke | AgentVerb::Create) | Verb::Tool(ToolVerb::Invoke))
+        );
+        let selects_nothing = matches!(verb, Some(Verb::Agent(_) | Verb::Tool(_))) && !selects;
         match self {
             Self::Any => true,
-            Self::Empty => !matches!(class, Class::Card | Class::AccountDomainRegistration),
+            Self::Empty => {
+                !selects && !matches!(class, Class::Card | Class::AccountDomainRegistration)
+            }
             Self::Filesystem(_) => class == Class::Filesystem,
             Self::Network(_) => class == Class::Network,
             Self::Secret(_) => matches!(class, Class::Secret | Class::PrincipalSecret),
-            Self::Tool(_) => class == Class::Tool,
+            Self::Tool(_) => class == Class::Tool && !selects_nothing,
             Self::Oplog(_) => class == Class::Oplog,
             Self::Kv(_) => class == Class::Kv,
             Self::Blob(_) => class == Class::Blob,
@@ -310,6 +305,7 @@ impl ResourcePattern {
             Self::Card(_) => matches!(verb, Some(Verb::Card(CardVerb::Revoke | CardVerb::Inspect))),
             Self::Text(text) => {
                 plain_text(text)
+                    && !selects_nothing
                     && !matches!(
                         class,
                         Class::Filesystem
